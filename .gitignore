@@ -14,9 +14,12 @@ gitcmd.sh
 
 # ---- P6 提交范围控制（2026-10-05）----
 # IDE / 编辑器
+.bloop/
 .metals/
+.bsp/
 .vscode/
 .idea/
+tarpaulin-report.html
 # JS 构建产物与依赖
 node_modules/
 dist/
