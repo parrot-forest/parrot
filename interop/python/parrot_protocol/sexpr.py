@@ -258,11 +258,20 @@ def loads(data: str | bytes, *, max_depth: int = MAX_DEPTH, max_bytes: int = MAX
     return val
 
 
+def _is_alist_entry(entry: Any) -> bool:
+    if isinstance(entry, Pair) and isinstance(entry.car, (Symbol, str)):
+        return True
+    # Canonical R6RS/R7RS Scheme renders (cons key proper-list) as (key elem1 ...).
+    if isinstance(entry, list) and len(entry) >= 1 and isinstance(entry[0], Symbol):
+        return True
+    return False
+
+
 def is_alist(value: Any) -> bool:
     return (
         isinstance(value, list)
         and len(value) > 0
-        and all(isinstance(e, Pair) and isinstance(e.car, (Symbol, str)) for e in value)
+        and all(_is_alist_entry(e) for e in value)
     )
 
 
@@ -277,9 +286,13 @@ def to_python(value: Any) -> Any:
     if isinstance(value, list):
         if is_alist(value):
             out: dict[str, Any] = {}
-            for pair in value:
-                key = pair.car.name if isinstance(pair.car, Symbol) else pair.car
-                out[key] = to_python(pair.cdr)
+            for entry in value:
+                if isinstance(entry, Pair):
+                    key = entry.car.name if isinstance(entry.car, Symbol) else entry.car
+                    out[key] = to_python(entry.cdr)
+                else:
+                    key = entry[0].name
+                    out[key] = to_python(entry[1:])
             return out
         return [to_python(x) for x in value]
     return value

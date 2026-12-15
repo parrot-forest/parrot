@@ -9,7 +9,9 @@
     encode/1,
     to_map/1,
     is_datum_type_key/1,
-    strip_datum_suffix/1
+    strip_datum_suffix/1,
+    with_datum_suffix/1,
+    decode_negotiated/2
 ]).
 
 -define(MAX_DEPTH, 64).
@@ -23,6 +25,23 @@ strip_datum_suffix(Bin) when is_binary(Bin) ->
     case is_datum_type_key(Bin) of
         true -> binary:part(Bin, 0, byte_size(Bin) - 6);
         false -> Bin
+    end.
+
+with_datum_suffix(Bin) when is_binary(Bin) ->
+    case is_datum_type_key(Bin) of
+        true -> Bin;
+        false -> <<Bin/binary, "+datum">>
+    end.
+
+decode_negotiated(TypeKey, Payload) when is_binary(TypeKey), is_binary(Payload) ->
+    case is_datum_type_key(TypeKey) of
+        true ->
+            case decode(Payload) of
+                {ok, Val} -> {ok, datum, to_map(Val)};
+                Err -> Err
+            end;
+        false ->
+            {ok, raw, Payload}
     end.
 
 decode(Input) when is_list(Input) ->
@@ -224,7 +243,9 @@ to_map(List) when is_list(List) ->
             lists:foldl(
                 fun({pair, K, V}, Acc) ->
                     Key = case K of {sym, S} -> S; B when is_binary(B) -> B end,
-                    Acc#{Key => to_native(V)}
+                    Acc#{Key => to_native(V)};
+                   ([{sym, S} | Rest], Acc) ->
+                    Acc#{S => to_native(Rest)}
                 end,
                 #{},
                 List);
@@ -248,6 +269,7 @@ is_alist(List) ->
     lists:all(
         fun({pair, {sym, _}, _}) -> true;
            ({pair, B, _}) when is_binary(B) -> true;
+           ([{sym, _} | _]) -> true;
            (_) -> false
         end,
         List).

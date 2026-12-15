@@ -60,6 +60,16 @@ class TestSExprCodec(unittest.TestCase):
             {"price": Fraction(1, 10), "bytes": b"\x01\x02", "ok": True},
         )
 
+    def test_canonical_scheme_printed_nested_alists(self) -> None:
+        # R6RS/R7RS Scheme renders (cons key proper-list) without dot: (result (doubled . 66))
+        scheme_printed = '((runId . "r1") (outputs (double (doubled . 66))) (result (doubled . 66)) (tags "a" "b") (empty))'
+        obj = sexpr.to_python(sexpr.loads(scheme_printed))
+        self.assertEqual(obj["runId"], "r1")
+        self.assertEqual(obj["outputs"]["double"]["doubled"], 66)
+        self.assertEqual(obj["result"]["doubled"], 66)
+        self.assertEqual(obj["tags"], ["a", "b"])
+        self.assertEqual(obj["empty"], [])
+
     def test_security_limits_and_malformed_rejections(self) -> None:
         # Rejects cyclic datum labels (#0= / #0#)
         with self.assertRaises(sexpr.SExprError):

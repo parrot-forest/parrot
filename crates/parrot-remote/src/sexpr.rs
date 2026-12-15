@@ -63,6 +63,32 @@ impl SExpr {
         }
         None
     }
+
+    /// Look up a key in an association list supporting both dotted `(k . v)` and
+    /// canonical Scheme list-tail `(k elem1 ...)` entries (where `cdr` is a proper list).
+    pub fn alist_get_owned(&self, key: &str) -> Option<SExpr> {
+        let items = match self {
+            SExpr::List(v) => v,
+            _ => return None,
+        };
+        for item in items {
+            match item {
+                SExpr::Pair(k, v) => match k.as_ref() {
+                    SExpr::Sym(s) | SExpr::Str(s) if s == key => return Some(v.as_ref().clone()),
+                    _ => {}
+                },
+                SExpr::List(elems) if !elems.is_empty() => {
+                    if let SExpr::Sym(s) = &elems[0] {
+                        if s == key {
+                            return Some(SExpr::List(elems[1..].to_vec()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 pub fn parse(input: &str) -> Result<SExpr, SExprError> {
