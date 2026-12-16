@@ -66,9 +66,12 @@ class Check:
         self.resolutions = []
         self.archives = {}
         self.hashes = {}
+        self.inputs = {}
 
     def load_archives(self, directory):
         from check_release_archives import release_plan, unpack, check_lock
+        from release_native import release_inputs
+        self.inputs = release_inputs(directory)
         versions = release_plan()
         hashes = json.loads((directory / 'checksums.json').read_bytes())
         require(set(hashes) == {f'{n}-{v}.crate' for n, v in versions.items()},
@@ -116,6 +119,7 @@ class Check:
                 os.killpg(process.pid, signal.SIGKILL)
                 code = process.wait()
         row = dict(name=name, cwd=str(consumer), command=command, exit=code,
+                   stdout_sha256=hashlib.sha256(base.with_suffix('.stdout').read_bytes()).hexdigest(),
                    timeout=timed_out, seconds=time.monotonic() - started)
         self.commands.append(row)
         self.save('running')
@@ -130,6 +134,7 @@ class Check:
     def save(self, status, error=None):
         scope = 'synchronous-loader' if self.loader_only else 'compiled-and-runtime'
         report = dict(status=status, archives=self.hashes,
+                      inputs=self.inputs, platform=platform.system(), libc=platform.libc_ver()[0],
                       scope='resolution' if self.args.resolution_only else scope,
                       cargo_build_jobs=2, commands=self.commands, resolutions=self.resolutions, error=error)
         (self.output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')

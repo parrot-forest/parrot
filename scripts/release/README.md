@@ -58,6 +58,25 @@ The installation receipt records the target, profile and executable digests.
 No package is uploaded. Downloads from the public registry, native plugin
 unload and release signing require separate checks.
 
+## Native release evidence
+
+On Linux GNU, use the verified directory from a `--release-install` run.
+Set `PATCH` to the reviewed, extracted Tokio directory. The full native
+run needs a C compiler. The second command rechecks the results offline.
+
+```sh
+python3 -B scripts/check_native_runtime_dependency.py --verified-dir /tmp/parrot-release \
+  --patch-dir "$PATCH" --output-dir /tmp/native-contracts --target-dir /tmp/native-build
+python3 -B scripts/release_native.py --verified-dir /tmp/parrot-release --native-dir /tmp/native-contracts
+```
+
+Keep both result directories from the same trusted run. The publication
+script requires `--native-dir` and rechecks the archive hashes, source and
+installation records, patch lock, six loader reports and ten finalizer
+reports covering Debug and Release. Reduced checks cannot authorize publication.
+These local consistency checks depend on the integrity of the runner and files.
+They provide no signature or independent authentication.
+
 The publish step rebuilds the inventory from the verified archives in a fresh
 directory and requires byte equality before any registry lookup or upload.
 Manual CI runs default to rehearsal. Only an explicit live run or a matching

@@ -16,6 +16,8 @@ from unittest.mock import patch
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import check_release_archives as archives
     import publish_crates as release
+    import release_native
+    import native_contracts
     import release_registry as registry
     import release_inventory as inventory
 
@@ -83,6 +85,9 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn("github.event.inputs.dry_run == 'false'", publish)
         self.assertIn("startsWith(github.ref, 'refs/tags/rust-v')", publish)
         self.assertIn('scripts/publish_crates.py', publish)
+        self.assertIn('scripts/release_native.py', rehearsal)
+        for phase in [rehearsal, publish]:
+            self.assertIn('--native-dir "$RUNNER_TEMP/native-consumer-contracts"', phase)
 
     def test_lock_rejects_stale_fork_checksum_version_source_or_path(self):
         with tempfile.TemporaryDirectory() as td:
@@ -258,6 +263,86 @@ class OfflineInstallTests(unittest.TestCase):
                 check()
 
 
+class NativeReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.native = self.root / 'native'
+        self.native.mkdir()
+        self.versions = {'parrot-node': '1'}
+        self.hashes = {'parrot-node-1.crate': 'a' * 64}
+        install = dict(source='offline-local-registry', profile='release', version='1', archive='a' * 64,
+                       binaries={name: 'b' * 64 for name in registry.BINS})
+        (self.root / 'installation.json').write_text(json.dumps(install))
+        (self.root / 'source.json').write_text('{"commit":"test"}')
+        self.report = dict(status='passed', scope='compiled-and-runtime', platform='Linux', libc='glibc',
+                           inputs=release_native.release_inputs(self.root), archives=self.hashes, commands=[])
+        self.rows = self.report['commands']
+        for host in ['newer-lock-selected', 'rollback', 'reapplied', 'parrot-abi-loader-patched',
+                     'parrot-node-dylib-patched', 'parrot-app-dylib-patched']:
+            for suffix in ['', '-release']:
+                cmd = ['cargo', 'test', '--locked']
+                if not host.startswith('parrot-'):
+                    cmd += ['--target-dir', host]
+                if suffix:
+                    cmd.append('--release')
+                name = host + suffix
+                if '--target-dir' in cmd:
+                    self.add(name + '-loader', cmd, 'native_loader_roundtrip', '--show-output', [
+                        'running 1 test', 'test external_loader_roundtrip ... ok', 'successes:',
+                        '---- external_loader_roundtrip stdout ----',
+                        'external loader verified both drains, replies, quarantines and finalizers',
+                        'successes:', '    external_loader_roundtrip'], 1)
+                if host != 'rollback':
+                    self.add(name + '-progress', cmd, 'native_runtime_progress', '--test-threads=1', [
+                        'running 16 tests', *(f'test {case} ... ok' for case in sorted(native_contracts.CASES))], 16)
+
+    def add(self, name, cmd, test, option, lines, count):
+        lines.append(f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; '
+                     '0 filtered out; finished in 0.1s')
+        path = self.native / (name + '.stdout')
+        path.write_text('\n'.join(lines))
+        self.rows.append(dict(name=name, exit=0, timeout=False, stdout_sha256=registry.digest(path),
+                              command=[*cmd, '--test', test, '--', option, '--format=pretty', '--color=never']))
+
+    def check(self):
+        (self.native / 'results.json').write_text(json.dumps(self.report))
+        release_native.verify_release(self.root, self.native, self.versions, self.hashes)
+
+    def test_complete_native_receipts_and_candidate_identity(self):
+        self.check()
+        for changes in [dict(scope='synchronous-loader'), dict(scope='resolution'), dict(status='running'),
+                        dict(libc='musl'), dict(platform='Darwin'), dict(archives={}),
+                        dict(commands=self.rows[:-1]), dict(commands=self.rows + self.rows[:1])]:
+            with self.subTest(fields=list(changes)), patch.dict(self.report, changes), self.assertRaises(ValueError):
+                self.check()
+        for key in self.report['inputs']:
+            with self.subTest(key=key), patch.dict(self.report['inputs'], {key: 'changed'}), self.assertRaises(ValueError):
+                self.check()
+
+    def test_installation_requires_matching_release_node_and_binaries(self):
+        path = self.root / 'installation.json'
+        install = json.loads(path.read_text())
+        for changes in [dict(profile='dev'), dict(archive='other'), dict(version='2'), dict(binaries={})]:
+            path.write_text(json.dumps(dict(install, **changes)))
+            self.report['inputs'] = release_native.release_inputs(self.root)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'optimized node'):
+                self.check()
+
+    def test_profile_exit_timeout_and_actual_transcripts_must_match(self):
+        row = self.rows[-1]
+        for changes in [dict(exit=101), dict(timeout=True), dict(command=self.rows[-2]['command']),
+                        dict(stdout_sha256='0' * 64)]:
+            with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(ValueError):
+                self.check()
+        for row in self.rows[:2]:
+            path = self.native / (row['name'] + '.stdout')
+            original = path.read_bytes()
+            path.write_bytes(original.replace(b' ... ok', b' ... FAILED', 1))
+            with patch.dict(row, stdout_sha256=registry.digest(path)), self.assertRaises(RuntimeError):
+                self.check()
+            path.write_bytes(original)
+
+
 class RegistryTests(unittest.TestCase):
     def response(self, **fields):
         data = dict(crate='sample', num='1.0.0', checksum='expected', yanked=False)
@@ -309,6 +394,7 @@ class RegistryTests(unittest.TestCase):
         # These transaction tests use name-only archive bytes. InventoryTests
         # exercises real tar members independently of registry calls.
         self.inventory = self.enterContext(patch.object(release, 'verify_inventory'))
+        self.native = self.enterContext(patch.object(release, 'verify_release'))
         self.run_cargo = self.enterContext(patch.object(release.subprocess, 'run'))
         self.enterContext(patch.dict(os.environ, CARGO_REGISTRY_TOKEN='not-a-real-token'))
         self.replies = []
@@ -331,7 +417,7 @@ class RegistryTests(unittest.TestCase):
         for key in self.source:
             self.prepare.return_value = dict(self.source, **{key: 'unverified'})
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'commit or lockfile'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
         self.run_cargo.assert_not_called()
 
     def test_changed_repackaged_archive_cannot_upload(self):
@@ -339,28 +425,37 @@ class RegistryTests(unittest.TestCase):
         self.repackage = b'different'
         with patch.object(release, 'published', return_value=False):
             with self.assertRaisesRegex(ValueError, 'registry resolution changed'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
         self.run_cargo.assert_called_once()
 
     def test_inventory_failure_precedes_any_registry_request(self):
         self.inventory.side_effect = ValueError('inventory mismatch')
         with patch.object(release, 'published') as lookup:
             with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
+            lookup.assert_not_called()
+        self.run_cargo.assert_not_called()
+
+    def test_native_evidence_failure_precedes_any_registry_request(self):
+        self.native.side_effect = ValueError('different release inputs')
+        with patch.object(release, 'published') as lookup:
+            with self.assertRaisesRegex(ValueError, 'different release inputs'):
+                release.publish(self.root, self.root / 'native')
+            self.native.assert_called_once()
             lookup.assert_not_called()
         self.run_cargo.assert_not_called()
 
     def test_late_conflict_stops_all_uploads(self):
         with patch.object(release, 'published', side_effect=[False, ValueError('conflict')]):
             with self.assertRaisesRegex(ValueError, 'conflict'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
         self.run_cargo.assert_not_called()
 
     def test_local_archive_change_stops_all_uploads(self):
         (self.root / 'parrot-actor-0.1.0.crate').write_bytes(b'changed')
         with patch.object(release, 'published', return_value=False):
             with self.assertRaisesRegex(ValueError, 'archive changed'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
         self.run_cargo.assert_not_called()
 
     def test_already_exists_message_cannot_fake_success(self):
@@ -368,7 +463,7 @@ class RegistryTests(unittest.TestCase):
         self.replies.append(subprocess.CompletedProcess([], 101, '', 'already exists on crates.io'))
         with patch.object(release, 'published', return_value=False), patch.object(release.time, 'sleep'):
             with self.assertRaisesRegex(RuntimeError, 'not confirmed'):
-                release.publish(self.root)
+                release.publish(self.root, self.root / 'native')
         self.assertEqual(self.run_cargo.call_count, 2)
 
     def test_existing_release_and_retried_upload_both_require_confirmation(self):
@@ -377,7 +472,7 @@ class RegistryTests(unittest.TestCase):
                         subprocess.CompletedProcess([], 0, '', '')]
         with patch.object(release, 'published', side_effect=[True, False, False, True]) as check, \
                 patch.object(release.time, 'sleep'):
-            release.publish(self.root)
+            release.publish(self.root, self.root / 'native')
             self.assertEqual(check.call_count, 4)
         self.assertEqual(self.run_cargo.call_count, 3)
         for call in self.run_cargo.call_args_list:

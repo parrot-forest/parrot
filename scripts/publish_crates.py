@@ -16,6 +16,7 @@ import urllib.request
 
 from check_release_archives import MANIFESTS, prepare_source, release_plan, require, unpack
 from release_inventory import inventory
+from release_native import verify_release
 
 
 def verify_inventory(verified, versions, hashes, source):
@@ -48,7 +49,7 @@ def published(name, version, checksum):
             time.sleep(min(int(delay), 620) if delay.isdigit() else 60 * (attempt + 1))
 
 
-def publish(verified):
+def publish(verified, native):
     versions = release_plan()
     hashes = json.loads((verified / 'checksums.json').read_bytes())
     require(set(hashes) == {f'{n}-{v}.crate' for n, v in versions.items()}, 'unexpected archive list')
@@ -63,6 +64,7 @@ def publish(verified):
         expected = json.loads((verified / 'source.json').read_bytes())
         require(prepare_source(source, env) == expected, 'release commit or lockfile changed')
         verify_inventory(verified, versions, hashes, source)
+        verify_release(verified, native, versions, hashes)
         pending = []
         for name, version in versions.items():
             checksum = hashes[f'{name}-{version}.crate']
@@ -108,7 +110,8 @@ def upload(source, pending, env):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verified-dir', type=Path, required=True)
+    parser.add_argument('--native-dir', type=Path, required=True)
     parser.add_argument('--publish', required=True, action='store_true')
     args = parser.parse_args()
     require(os.environ.get('CARGO_REGISTRY_TOKEN'), 'missing crates.io token')
-    publish(args.verified_dir)
+    publish(args.verified_dir, args.native_dir)

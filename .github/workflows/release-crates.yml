@@ -71,6 +71,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py -v
           python3 scripts/check_native_runtime_dependency.py --verified-dir "$RUNNER_TEMP/parrot-release" --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
+          python3 -B scripts/release_native.py --verified-dir "$RUNNER_TEMP/parrot-release" --native-dir "$RUNNER_TEMP/native-consumer-contracts"
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.native_contracts.outcome != 'skipped'
@@ -89,4 +90,4 @@ jobs:
         if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false') }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: python3 scripts/publish_crates.py --verified-dir "$RUNNER_TEMP/parrot-release" --publish
+        run: python3 scripts/publish_crates.py --verified-dir "$RUNNER_TEMP/parrot-release" --native-dir "$RUNNER_TEMP/native-consumer-contracts" --publish
