@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Shared by both Parrot engines and the standalone native Actix baseline.
 use super::BenchResult;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 /// Check after shutdown so a late duplicate cannot escape an earlier observation.
 #[derive(Default)]
@@ -97,7 +96,10 @@ pub fn verify_workload(rows: &[BenchResult], engine: &str) -> Result<(), String>
             || (r.total_messages, samples) != expected
             || (r.name != "send-after-stop" && r.elapsed.is_zero())
         {
-            return Err(format!("invalid workload for {}: expected {engine} {expected:?}, got {} ({}, {samples}) in {:?}", r.name, r.engine, r.total_messages, r.elapsed));
+            return Err(format!(
+                "invalid workload for {}: expected {engine} {expected:?}, got {} ({}, {samples}) in {:?}",
+                r.name, r.engine, r.total_messages, r.elapsed
+            ));
         }
     }
     Ok(())

@@ -123,6 +123,9 @@ async fn bump(node: &RunningNode, name: &str, amount: u64) -> u64 {
 }
 
 enum Fault {
+    Mirror,
+    UnconfirmedActivation,
+    MismatchedSequence,
     ForeignAttempt,
     Duplicate,
     Missing,
@@ -182,8 +185,46 @@ async fn check(fault: Fault) {
     for name in ["old", "live", "bad"] {
         fs::create_dir(root.join(name)).unwrap();
     }
+    if matches!(fault, Fault::Mirror) {
+        let spec = format!("{SPEC}\n[[mirrors]]\nsource='base'\nshadow='tail'\n");
+        fs::write(root.join("app.toml"), spec).unwrap();
+        let error = run(root, "stage", "bad").await.unwrap_err();
+        assert!(error.contains("cluster mirror reconciliation"), "{error}");
+        assert!(
+            fs::read_dir(root.join("bad")).unwrap().next().is_none(),
+            "unsupported manifest created journal files"
+        );
+        assert!(node.thread.get_actor_ref(&base).is_none());
+        assert!(node.thread.get_actor_ref("/user/tail").is_none());
+        fs::write(root.join("app.toml"), SPEC).unwrap();
+        run(root, "stage", "bad").await.unwrap();
+        assert_eq!(bump(&node, &base, 7).await, 7);
+        run(root, "retire", "bad").await.unwrap();
+        node.shutdown().await.unwrap();
+        return;
+    }
     run(root, "stage", "old").await.unwrap();
     run(root, "retire", "old").await.unwrap();
+    if matches!(fault, Fault::UnconfirmedActivation) {
+        let mut damaged: Value =
+            serde_json::from_slice(&fs::read(root.join("old/stage.json")).unwrap()).unwrap();
+        damaged["generations"] = Value::Null;
+        damaged["activation_sequence"] = 1.into();
+        let path = root.join("bad/stage.json");
+        let bytes = serde_json::to_vec_pretty(&damaged).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let result = run(root, "stage", "bad").await;
+        assert!(
+            node.thread.get_actor_ref(&base).is_none(),
+            "recreated retired base"
+        );
+        assert!(node.thread.get_actor_ref("/user/tail").is_none());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        let error = result.unwrap_err();
+        assert!(error.contains("unconfirmed candidate"), "{error}");
+        node.shutdown().await.unwrap();
+        return;
+    }
     run(root, "stage", "live").await.unwrap();
     let old: Value =
         serde_json::from_slice(&fs::read(root.join("old/stage.json")).unwrap()).unwrap();
@@ -200,6 +241,16 @@ async fn check(fault: Fault) {
     assert_eq!(bump(&node, &base, 17).await, 17);
     assert_eq!(bump(&node, "/user/tail", 31).await, 31);
     let (command, expected, corrupt) = match fault {
+        Fault::Mirror | Fault::UnconfirmedActivation => unreachable!(),
+        Fault::MismatchedSequence => {
+            let mut id = [9u8; 16];
+            id[..8].copy_from_slice(&1u64.to_be_bytes());
+            live["activation_sequence"] = 2.into();
+            live["activation"] = serde_json::json!({
+                "id": id, "digest": vec![3u8; 32], "sources": ["base"]
+            });
+            ("stage", "activation sequence", live.to_string())
+        }
         Fault::ForeignAttempt | Fault::PartialPool => {
             live["attempt"] = old["attempt"].clone();
             ("retire", "attempt", live.to_string())
@@ -274,6 +325,30 @@ fn isolated(case: &str, fault: Fault) {
             && log.contains("1 passed; 0 failed; 0 ignored;"),
         "{log}\n{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn unsupported_mirror_leaves_stage_directory_reusable() {
+    isolated(
+        "unsupported_mirror_leaves_stage_directory_reusable",
+        Fault::Mirror,
+    );
+}
+
+#[test]
+fn pending_stage_with_an_activation_cannot_recreate_retired_components() {
+    isolated(
+        "pending_stage_with_an_activation_cannot_recreate_retired_components",
+        Fault::UnconfirmedActivation,
+    );
+}
+
+#[test]
+fn staging_rejects_inconsistent_activation_sequence() {
+    isolated(
+        "staging_rejects_inconsistent_activation_sequence",
+        Fault::MismatchedSequence,
     );
 }
 

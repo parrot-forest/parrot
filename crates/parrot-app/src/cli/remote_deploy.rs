@@ -25,7 +25,16 @@ impl LocalLookup for Controller {
     }
 }
 
-const USAGE: &str = "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml> (on Unix, activate requires --journal <directory> or --directory-journal <settings-toml> and accepts --release-routes <routes-toml>; activate --directory-journal also accepts --resume to finish a pending decision; stage and retire may also use a journal)";
+#[cfg(unix)]
+pub(super) const USAGE: &str = concat!(
+    "usage: parrot-app deploy|stage|activate|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>",
+    " (activate requires --journal <directory> or --directory-journal <settings-toml>",
+    " and accepts --release-routes <routes-toml> or --resume, never both.",
+    " --resume requires --directory-journal. A journal is optional for stage and retire and unavailable for deploy.)"
+);
+#[cfg(not(unix))]
+pub(super) const USAGE: &str =
+    "usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>";
 
 async fn load_inventory(path: PathBuf) -> Result<BTreeMap<String, ObservedNode>, Error> {
     let inventory: BTreeMap<String, ObservedNode> =
@@ -61,7 +70,9 @@ async fn open_journal(
         Sha256::digest(&credentials.ca_pem).to_vec(),
     ))?;
     let plan = Sha256::digest(input).into();
-    tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan, staging)).await?
+    let components = manifest.components.iter().map(|c| c.name.clone()).collect();
+    tokio::task::spawn_blocking(move || journal::Journal::open(dir, plan, staging, &components))
+        .await?
 }
 
 #[cfg(unix)]
@@ -215,7 +226,12 @@ pub(super) async fn execute(
     {
         return Err("activate requires --journal or --directory-journal".into());
     }
-    let manifest = AppManifest::from_file(&manifest.ok_or(USAGE)?)?;
+    // Reject unsupported policies before opening either release's journal.
+    let mut supervisor = AppSupervisor::new(
+        AppManifest::from_file(&manifest.ok_or(USAGE)?)?,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )?;
     let config = parrot_config::ParrotConfig::builder()
         .load_file(config.ok_or(USAGE)?)?
         .build()?;
@@ -271,7 +287,7 @@ pub(super) async fn execute(
         Some(
             open_journal(
                 dir,
-                &manifest,
+                supervisor.desired(),
                 &inventory,
                 &config,
                 matches!(command, Command::Stage),
@@ -289,11 +305,6 @@ pub(super) async fn execute(
     {
         return Err("finish the pending activation before retiring this release".into());
     }
-    let mut supervisor = AppSupervisor::new(
-        manifest,
-        Arc::new(MemStateStore::default()),
-        Arc::new(SystemClock),
-    )?;
     let remote = RemoteActorSystem::new(config.with_seeds(vec![]), Arc::new(Controller))?;
     let outcome: Result<(), Error> = async {
         remote.start().await?;

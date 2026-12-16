@@ -80,46 +80,127 @@ pub async fn execute(arguments: impl IntoIterator<Item = std::ffi::OsString>) ->
     Box::pin(remote_deploy::execute(args, deployment)).await
 }
 
+fn usage() -> String {
+    let mut message = String::from(remote_deploy::USAGE);
+    message.push_str(concat!(
+        "; or parrot-app run --manifest <path>",
+        " [--bind <ip:port>]",
+        " [--record <new-path>]",
+        " [--publish-route-prefix <qualified-actor-prefix>]...",
+        " [--routed-component <manifest-component> <source-node> <binary-key-file>]...",
+        " [--wire-peer <peer-node> <binary-key-file>]",
+        " [--trace-otlp <https-url>]",
+        " [--trace-allow-http]",
+        " [--trace-capacity <1..=65536>]",
+        " [--gateway-process-limit <positive-integer>]",
+        " [--wasm-epoch-ticks <1..=4294967295>]",
+        " [--wasm-messaging-policy <operator-toml>]",
+        " [--wasm-service-policy <operator-toml>]",
+        " [--native-messaging-policy <operator-toml>]",
+        " [--native-service-policy <operator-toml>]",
+        " [--trust-native-sha256 <hex64>]...",
+    ));
+    #[cfg(unix)]
+    message.push_str(concat!(
+        " [--mirror-debug-socket <private-dir/socket>] [--trace-socket <private-dir/socket>]",
+        "; or parrot-app mirror-debug --socket <path> <source-path> inspect [view-id]|pause|step|resume|slow <milliseconds>",
+        "; or parrot-app mirror-debug --config <controller.toml> --scope <target.json> inspect [view-id]",
+        "; or parrot-app mirror-debug --config <controller.toml> --source-scope <source.json> inspect|pause|step <released>|resume|slow <milliseconds>",
+        "; or parrot-app trace <app> --socket <path> [--cid <nonzero-u64>] [--follow [--interval-ms <100..=60000>]]",
+    ));
+    message.push_str(concat!(
+        "; or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]",
+        "; or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path>",
+        " [--trace-otlp <https-url> [--trace-allow-http] [--trace-capacity <1..=65536>]]",
+        " [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>]",
+        " [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]]",
+        " [--call-timeout-ms <1..=86400000>] [--allow-legacy-log]",
+        " [--protected-wire <capture-local-node> <peer-node> <binary-key-file> |",
+        " (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>]",
+        " [--next-routed-hub <next-hub-node> <complete-capture>]... [--wire-archive-key <additional-key-file>]...",
+        " (host options also apply. Native trust executes code and dependencies in this process.)",
+    ));
+    message
+}
+
 async fn execute_command(
     verb: Option<std::ffi::OsString>,
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(), Error> {
     let replay_mode = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
-            Some("routed-call") => return routed_call::execute(args).await,
-            #[cfg(unix)]
-            Some("trace") => return trace_query::execute(args).await,
-            #[cfg(unix)]
-            Some("mirror-debug") => return mirror_debug::execute(args).await,
-            Some("migrate-inbox") => return migrate_inbox::execute(args).await,
-            Some("inspect-inbox") => return inspect_inbox::execute(args).await,
-            Some("inspect-mirror-target") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Target).await,
-            Some("inspect-mirror-dispatch") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Dispatch).await,
-            Some("inspect-mirror-path") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Path).await,
-            Some("compact-mirror-path") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Path).await,
-            Some("archive-mirror-path") => return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Path).await,
-            Some("archive-mirror-path-target") => return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::PathTarget).await,
-            Some("archive-mirror-target") => return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Target).await,
-            Some("archive-mirror-dispatch") => return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Dispatch).await,
-            Some("compact-mirror-path-target") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::PathTarget).await,
-            Some("compact-mirror-target") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Target).await,
-            Some("compact-mirror-dispatch") => return inspect_mirror_target::compact(args,inspect_mirror_target::Mode::Dispatch).await,
-            Some("inspect-mirror-path-target") => return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::PathTarget).await,
-            #[cfg(unix)]
-            Some("prepare-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Prepare).await,
-            #[cfg(unix)]
-            Some("resume-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Resume).await,
-            #[cfg(unix)]
-            Some("cancel-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Cancel).await,
-            #[cfg(unix)]
-            Some("inspect-mirror-upgrade") => return mirror_upgrade::execute(args,mirror_upgrade::Command::Inspect).await,
-            #[cfg(unix)]
-            Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
-            #[cfg(unix)]
-            Some("inbox-authority") => return inbox_authority::execute(args).await,
-            Some("run") => false,
-            Some("replay") => true,
-            _ => return Err("usage: parrot-app deploy|stage|retire --manifest <path> --config <controller-toml> --inventory <nodes-toml>; or parrot-app run --manifest <path> [--bind <ip:port>] [--record <new-path>] [--mirror-debug-socket <private-dir/socket>] [--publish-route-prefix <qualified-actor-prefix>]... [--routed-component <manifest-component> <source-node> <binary-key-file>]... [--wire-peer <peer-node> <binary-key-file>] [--trace-otlp <https-url>] [--trace-allow-http] [--trace-capacity <1..=65536>] [--trace-socket <private-dir/socket>] [--gateway-process-limit <positive-integer>] [--wasm-epoch-ticks <1..=4294967295>] [--wasm-messaging-policy <operator-toml>] [--wasm-service-policy <operator-toml>] [--native-messaging-policy <operator-toml>] [--native-service-policy <operator-toml>] [--trust-native-sha256 <hex64>]...; or parrot-app mirror-debug --socket <path> <source-path> inspect [view-id]|pause|step|resume|slow <milliseconds>; or parrot-app mirror-debug --config <controller.toml> --scope <target.json> inspect [view-id] (Unix only); or parrot-app routed-call <manifest> <hub-node> <actor-address> <binary-key-file> ask|tell <type-key> <payload-hex> [timeout-ms]; or parrot-app trace <app> --socket <path> [--cid <nonzero-u64>] [--follow [--interval-ms <100..=60000>]] (Unix only); or parrot-app replay --manifest <path> --input <complete-capture> --report <new-path> [--trace-otlp <https-url> [--trace-allow-http] [--trace-capacity <1..=65536>]] [--direction rx|tx] [--tell-mode completion|admission] [--target-node <original-node>] [--remote-node <configured-seed-node> [--wire-peer <peer-node> <binary-key-file>]] [--call-timeout-ms <1..=86400000>] [--allow-legacy-log] [--protected-wire <capture-local-node> <peer-node> <binary-key-file> | (--routed-wire|--select-routed-wire) <hub-node> <source-node> <qualified-actor-address> <binary-key-file>] [--next-routed-hub <next-hub-node> <complete-capture>]... [--wire-archive-key <additional-key-file>]... (host options also apply; native trust executes code and dependencies in this process)".into()),
-        };
+        Some("routed-call") => return routed_call::execute(args).await,
+        #[cfg(unix)]
+        Some("trace") => return trace_query::execute(args).await,
+        #[cfg(unix)]
+        Some("mirror-debug") => return mirror_debug::execute(args).await,
+        Some("migrate-inbox") => return migrate_inbox::execute(args).await,
+        Some("inspect-inbox") => return inspect_inbox::execute(args).await,
+        Some("inspect-mirror-target") => {
+            return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Target).await
+        }
+        Some("inspect-mirror-dispatch") => {
+            return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Dispatch)
+                .await
+        }
+        Some("inspect-mirror-path") => {
+            return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::Path).await
+        }
+        Some("compact-mirror-path") => {
+            return inspect_mirror_target::compact(args, inspect_mirror_target::Mode::Path).await
+        }
+        Some("archive-mirror-path") => {
+            return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Path).await
+        }
+        Some("archive-mirror-path-target") => {
+            return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::PathTarget)
+                .await
+        }
+        Some("archive-mirror-target") => {
+            return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Target).await
+        }
+        Some("archive-mirror-dispatch") => {
+            return inspect_mirror_target::archive(args, inspect_mirror_target::Mode::Dispatch)
+                .await
+        }
+        Some("compact-mirror-path-target") => {
+            return inspect_mirror_target::compact(args, inspect_mirror_target::Mode::PathTarget)
+                .await
+        }
+        Some("compact-mirror-target") => {
+            return inspect_mirror_target::compact(args, inspect_mirror_target::Mode::Target).await
+        }
+        Some("compact-mirror-dispatch") => {
+            return inspect_mirror_target::compact(args, inspect_mirror_target::Mode::Dispatch)
+                .await
+        }
+        Some("inspect-mirror-path-target") => {
+            return inspect_mirror_target::execute(args, inspect_mirror_target::Mode::PathTarget)
+                .await
+        }
+        #[cfg(unix)]
+        Some("prepare-mirror-upgrade") => {
+            return mirror_upgrade::execute(args, mirror_upgrade::Command::Prepare).await
+        }
+        #[cfg(unix)]
+        Some("resume-mirror-upgrade") => {
+            return mirror_upgrade::execute(args, mirror_upgrade::Command::Resume).await
+        }
+        #[cfg(unix)]
+        Some("cancel-mirror-upgrade") => {
+            return mirror_upgrade::execute(args, mirror_upgrade::Command::Cancel).await
+        }
+        #[cfg(unix)]
+        Some("inspect-mirror-upgrade") => {
+            return mirror_upgrade::execute(args, mirror_upgrade::Command::Inspect).await
+        }
+        #[cfg(unix)]
+        Some("migrate-inbox-set") => return migrate_inbox_set::execute(args).await,
+        #[cfg(unix)]
+        Some("inbox-authority") => return inbox_authority::execute(args).await,
+        Some("run") => false,
+        Some("replay") => true,
+        _ => return Err(usage().into()),
+    };
     let mut input = None;
     let mut report = None;
     let mut direction = None;
@@ -975,6 +1056,92 @@ fn find_repo_root() -> PathBuf {
         }
         if !directory.pop() {
             return PathBuf::from(".");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::execute;
+
+    async fn diagnostic(args: &[&str]) -> String {
+        execute(args.iter().copied().map(Into::into))
+            .await
+            .expect_err("invalid commands must fail")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn deployment_usage_matches_available_commands() {
+        let message = diagnostic(&["unknown-command"]).await;
+        let deployment = diagnostic(&["deploy", "--invalid"]).await;
+        assert_eq!(diagnostic(&[]).await, message);
+        assert!(message.starts_with(&format!("{deployment}; or parrot-app run ")));
+        assert!(message.contains("parrot-app replay --manifest"));
+        assert!(message.contains("parrot-app routed-call <manifest>"));
+        for verb in ["stage", "retire"] {
+            assert_eq!(diagnostic(&[verb, "--invalid"]).await, deployment);
+        }
+        #[cfg(unix)]
+        {
+            assert!(deployment.starts_with("usage: parrot-app deploy|stage|activate|retire "));
+            assert_eq!(diagnostic(&["activate", "--invalid"]).await, deployment);
+            for flag in [
+                "--journal",
+                "--directory-journal",
+                "--release-routes",
+                "--resume",
+            ] {
+                assert!(deployment.contains(flag), "{deployment}");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(diagnostic(&["activate"]).await, message);
+            assert!(deployment.starts_with("usage: parrot-app deploy|stage|retire "));
+            for flag in [
+                "activate",
+                "--journal",
+                "--directory-journal",
+                "--resume",
+                "--release-routes",
+                "mirror-debug",
+                "--trace-socket",
+            ] {
+                assert!(!message.contains(flag), "{message}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activation_rejects_invalid_recovery_options_before_io() {
+        assert_eq!(
+            diagnostic(&["activate"]).await,
+            "activate requires --journal or --directory-journal"
+        );
+        assert_eq!(
+            diagnostic(&["activate", "--journal", "dir", "--resume"]).await,
+            "--resume requires --directory-journal"
+        );
+        let usage = diagnostic(&["stage", "--invalid"]).await;
+        for args in [
+            &["activate", "--release-routes", "file", "--resume"][..],
+            &["activate", "--resume", "--release-routes", "file"],
+            &["activate", "--resume", "--resume"],
+            &[
+                "activate",
+                "--directory-journal",
+                "file",
+                "--journal",
+                "dir",
+            ],
+            &["stage", "--journal", "dir", "--directory-journal", "file"],
+            &["stage", "--journal", "first", "--journal", "second"],
+            &["deploy", "--journal", "dir"],
+            &["retire", "--resume"],
+        ] {
+            assert_eq!(diagnostic(args).await, usage, "{args:?}");
         }
     }
 }

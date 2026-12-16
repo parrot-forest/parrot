@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::Error;
-use crate::orchestrator::file_state::{regular, Access};
+use crate::orchestrator::file_state::{regular, Access, Owner};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::sync::Arc;
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 
 type Generations = BTreeMap<String, [u8; 16]>;
@@ -85,6 +86,44 @@ struct Decision {
     routes: Option<Box<super::RouteIntent>>,
 }
 
+impl Record {
+    fn validate(&self, components: &BTreeSet<String>) -> Result<(), Error> {
+        let Some(generations) = &self.generations else {
+            // Only a pending stage can create components on retry.
+            if self.activation.is_some()
+                || self.activation_sequence.is_some()
+                || self.retiring == Some(true)
+            {
+                return Err(
+                    "unconfirmed candidate cannot have activation or retirement state".into(),
+                );
+            }
+            return Ok(());
+        };
+        if !generations.keys().eq(components.iter()) {
+            return Err("candidate journal component set differs from manifest".into());
+        }
+        if self.activation_sequence == Some(0) {
+            return Err("invalid activation sequence".into());
+        }
+        if let Some(decision) = &self.activation {
+            if self.retiring == Some(true) {
+                return Err("retiring candidate has a pending activation".into());
+            }
+            // Early file journals used a random UUID without a sequence.
+            if let Some(sequence) = self.activation_sequence {
+                if decision.id[..8] != sequence.to_be_bytes() {
+                    return Err("activation sequence differs from pending decision".into());
+                }
+            }
+            if !decision.sources.is_subset(components) {
+                return Err("unknown activation source in candidate journal".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Journal {
     record: Record,
     storage: Storage,
@@ -92,16 +131,23 @@ pub(super) struct Journal {
 }
 
 enum Storage {
-    File { directory: PathBuf, _lock: File },
+    File {
+        directory: PathBuf,
+        owner: Arc<Owner>,
+    },
     Directory(Box<super::super::inbox_authority::ElectedRegister>),
 }
 
 impl Journal {
-    pub fn open(directory: PathBuf, plan: [u8; 32], staging: bool) -> Result<Self, Error> {
+    pub fn open(
+        directory: PathBuf,
+        plan: [u8; 32],
+        staging: bool,
+        components: &BTreeSet<String>,
+    ) -> Result<Self, Error> {
         let directory = directory.canonicalize()?;
         let lock = regular(&directory.join("stage.lock"), Access::Lock)?;
-        lock.try_lock()
-            .map_err(|e| format!("candidate journal lock: {e}"))?;
+        let owner = Owner::acquire(lock).map_err(|e| format!("candidate journal lock: {e}"))?;
         let path = directory.join("stage.json");
         let record = match std::fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -127,6 +173,7 @@ impl Journal {
         if record.plan != plan {
             return Err("candidate journal belongs to a different deployment plan".into());
         }
+        record.validate(components)?;
         if staging {
             Self::write_file(&directory, &record)?;
             File::open(
@@ -140,7 +187,7 @@ impl Journal {
             record,
             storage: Storage::File {
                 directory,
-                _lock: lock,
+                owner: Arc::new(owner),
             },
             requested_routes: None,
         };
@@ -173,6 +220,7 @@ impl Journal {
         if record.plan != plan {
             return Err("Directory journal belongs to a different deployment plan".into());
         }
+        record.validate(&manifest.components.iter().map(|c| c.name.clone()).collect())?;
         if record.retiring == Some(true) && !matches!(command, super::Command::Retire) {
             return Err("Directory release is retiring".into());
         }
@@ -286,12 +334,12 @@ impl Journal {
                 register.save(serde_json::to_vec(&self.record)?).await?;
                 Ok(())
             }
-            Storage::File { directory, _lock } => {
+            Storage::File { directory, owner } => {
                 let directory = directory.clone();
                 let record = self.record.clone();
                 // A queued write outlives its cancelled async caller. Keep the
                 // same file lock through rename and directory sync.
-                let lock = _lock.try_clone()?;
+                let lock = Arc::clone(owner);
                 tokio::task::spawn_blocking(move || {
                     let _guard = lock;
                     Self::write_file(&directory, &record)
@@ -400,10 +448,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_distinguishes_pending_stages_from_confirmed_decisions() {
+        let components = BTreeSet::from(["base".into(), "tail".into()]);
+        let mut record = Record {
+            plan: [7; 32],
+            attempt: [2; 16],
+            generations: None,
+            activation: None,
+            activation_sequence: None,
+            retiring: None,
+        };
+        record.validate(&components).unwrap();
+        record.retiring = Some(true);
+        assert!(record.validate(&components).is_err());
+        record.retiring = None;
+        record.activation = Some(Decision {
+            id: *uuid::Uuid::new_v4().as_bytes(),
+            digest: [4; 32],
+            sources: BTreeSet::from(["base".into()]),
+            routes: None,
+        });
+        assert!(record.validate(&components).is_err());
+        record.generations = Some(BTreeMap::from([("base".into(), [1; 16])]));
+        assert!(record.validate(&components).is_err());
+        record
+            .generations
+            .as_mut()
+            .unwrap()
+            .insert("tail".into(), [5; 16]);
+        // Old file journals have a pending decision but no sequence field.
+        record.validate(&components).unwrap();
+        record.activation_sequence = Some(0);
+        record.activation.as_mut().unwrap().id[..8].copy_from_slice(&0u64.to_be_bytes());
+        assert!(record.validate(&components).is_err());
+        record.activation_sequence = Some(27);
+        record.activation.as_mut().unwrap().id[..8].copy_from_slice(&27u64.to_be_bytes());
+        record.validate(&components).unwrap();
+        record.retiring = Some(true);
+        assert!(record.validate(&components).is_err());
+        record.retiring = None;
+        record
+            .activation
+            .as_mut()
+            .unwrap()
+            .sources
+            .insert("other".into());
+        assert!(record.validate(&components).is_err());
+        record.activation = None;
+        record.retiring = Some(true);
+        record.validate(&components).unwrap();
+    }
+
+    #[test]
     fn cancelled_confirmation_keeps_the_journal_locked_until_write_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || Journal::open(dir.path().to_owned(), [7; 32], true);
+        let open = || {
+            Journal::open(
+                dir.path().to_owned(),
+                [7; 32],
+                true,
+                &BTreeSet::from(["base".into()]),
+            )
+        };
         let mut journal = open().unwrap();
+        // A child can inherit the file description until exec, even with CLOEXEC.
+        let Storage::File { owner, .. } = &journal.storage else {
+            unreachable!();
+        };
+        let inherited = owner.duplicate_descriptor();
         let rt = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .build()
@@ -433,16 +545,20 @@ mod tests {
             second.is_some_and(|e| e.contains("journal lock")),
             "another writer entered before the queued confirmation"
         );
-        assert_eq!(
-            open().unwrap().confirmed_generations().unwrap(),
-            &generations
+        let recovered = open().expect("inherited descriptor delayed journal recovery");
+        assert_eq!(recovered.confirmed_generations().unwrap(), &generations);
+        drop(inherited);
+        assert!(
+            open().is_err(),
+            "closing an old descriptor unlocked the successor"
         );
     }
 
     #[test]
     fn oversized_confirmation_preserves_the_previous_journal() {
         let root = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(root.path().to_owned(), [7; 32], true).unwrap();
+        let mut journal =
+            Journal::open(root.path().to_owned(), [7; 32], true, &BTreeSet::new()).unwrap();
         let path = root.path().join("stage.json");
         let original = std::fs::read(&path).unwrap();
         journal.record.generations =
@@ -457,7 +573,8 @@ mod tests {
     #[test]
     fn pending_records_reject_ambiguous_sources_and_nested_maps() {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(dir.path().to_owned(), [7; 32], true).unwrap();
+        let journal =
+            Journal::open(dir.path().to_owned(), [7; 32], true, &BTreeSet::new()).unwrap();
         let pending = std::fs::read(dir.path().join("stage.json")).unwrap();
         assert!(serde_json::from_slice::<Record>(&pending)
             .unwrap()

@@ -21,9 +21,23 @@ struct Inner {
     failed: bool,
 }
 
-struct Owner {
+pub(crate) struct Owner {
     file: File,
     pid: u32,
+}
+impl Owner {
+    pub(crate) fn acquire(file: File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self {
+            file,
+            pid: std::process::id(),
+        })
+    }
+
+    #[cfg(all(test, feature = "host", unix))]
+    pub(crate) fn duplicate_descriptor(&self) -> File {
+        self.file.try_clone().unwrap()
+    }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -67,13 +81,7 @@ impl FileStateStore {
         }
         let directory = std::fs::canonicalize(directory).map_err(error)?;
         let owner = regular(&directory.join(".parrot-desired.lock"), Access::Lock)?;
-        owner
-            .try_lock()
-            .map_err(|e| format!("desired owner lock: {e}"))?;
-        let owner = Owner {
-            file: owner,
-            pid: std::process::id(),
-        };
+        let owner = Owner::acquire(owner).map_err(|e| format!("desired owner lock: {e}"))?;
         let main = directory.join("desired.state");
         let next = directory.join("desired.next");
         let mut mirror_hold = false;
