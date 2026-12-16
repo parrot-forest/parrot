@@ -188,6 +188,14 @@ pub enum UnloadError {
         drain_codes: Vec<u32>,
         report: UnloadReport,
     },
+    /// The platform rejected the close. The consumed handle cannot be retried.
+    #[error("native library close failed: {detail} (drain codes {drain_codes:?}, destroy codes {destroy_codes:?}): {report:?}")]
+    CloseFailed {
+        detail: String,
+        drain_codes: Vec<u32>,
+        destroy_codes: Vec<u32>,
+        report: UnloadReport,
+    },
     #[error("invalid trace parent; legacy cleanup completed")]
     InvalidTraceParent,
     #[error("native recording callback panicked; cleanup result: {cleanup}")]
@@ -347,9 +355,27 @@ impl DylibHandle {
         // Release this handle after destroying its instances. Finalizers invoked
         // by this dlclose finish before it returns; the platform may retain the
         // image for other handles or runtime state. This is not proof of unmapping.
-        drop(self.lib.take());
+        // Library::drop discards platform errors. close consumes the handle
+        // even on failure and must not be retried on the same raw address.
+        let closed = self.lib.take().map_or(Ok(()), libloading::Library::close);
         drop(self.staged.take());
-        if !destroy_codes.is_empty() {
+        Self::cleanup_result(report, codes, destroy_codes, closed)
+    }
+
+    fn cleanup_result(
+        report: UnloadReport,
+        codes: Vec<u32>,
+        destroy_codes: Vec<u32>,
+        closed: Result<(), libloading::Error>,
+    ) -> Result<UnloadReport, UnloadError> {
+        if let Err(error) = closed {
+            Err(UnloadError::CloseFailed {
+                detail: error.to_string(),
+                drain_codes: codes,
+                destroy_codes,
+                report,
+            })
+        } else if !destroy_codes.is_empty() {
             Err(UnloadError::DestroyFailed {
                 codes: destroy_codes,
                 drain_codes: codes,
@@ -882,8 +908,10 @@ impl DylibLoader {
     ///
     /// The deadline covers the entire cleanup, starting at this call. A delayed
     /// poll preserves the outcome observed at native cleanup completion. Await
-    /// inside a Tokio runtime **with time enabled**. A handle dropped directly
-    /// instead runs the same cleanup synchronously, without a runtime.
+    /// inside a Tokio runtime **with time enabled**. Without a runtime this
+    /// returns [`UnloadError::NoRuntime`]. Tokio panics on disabled timers;
+    /// unwind builds translate that panic to the same error. A handle dropped
+    /// directly runs cleanup synchronously, without a runtime.
     ///
     /// Ownership prevents unloading while a native caller still borrows the handle:
     ///
@@ -919,8 +947,15 @@ impl DylibLoader {
             let _worker = worker.map_err(|e| UnloadError::WorkerStart(e.to_string()))?;
             let deadline = deadline.ok_or(UnloadError::InvalidTimeout)?;
             tokio::runtime::Handle::try_current().map_err(|_| UnloadError::NoRuntime)?;
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await
-            {
+            // A runtime handle does not guarantee a timer driver. Tokio has
+            // no fallible timeout constructor. Keep polling and native cleanup
+            // outside this boundary so their failures retain their meaning.
+            // The receiver is consumed, never reused after unwinding.
+            let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver)
+            }))
+            .map_err(|_| UnloadError::NoRuntime)?;
+            match wait.await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(UnloadError::WorkerLost),
                 Err(_) => Err(UnloadError::TimedOut),
@@ -1136,6 +1171,35 @@ mod artifact_read_tests {
 #[cfg(test)]
 mod inflight_tests {
     use super::*;
+
+    #[test]
+    fn failed_close_cannot_publish_success_or_hide_hook_errors() {
+        let report = UnloadReport {
+            drained: 2,
+            ..Default::default()
+        };
+        for drain in [vec![], vec![crate::ABI_ERR_STATE]] {
+            for destroy in [vec![], vec![crate::ABI_ERR_PANIC]] {
+                let failure = libloading::Error::DlCloseUnknown;
+                let detail = failure.to_string();
+                let error = DylibHandle::cleanup_result(
+                    report,
+                    drain.clone(),
+                    destroy.clone(),
+                    Err(failure),
+                );
+                assert_eq!(
+                    error,
+                    Err(UnloadError::CloseFailed {
+                        detail,
+                        drain_codes: drain.clone(),
+                        destroy_codes: destroy,
+                        report,
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn cleanup_owns_constructor_pointers_through_cached_and_implicit_drain() {

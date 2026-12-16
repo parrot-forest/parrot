@@ -232,6 +232,25 @@ async fn overflowing_timeout_returns_error_but_does_not_abandon_cleanup() {
 }
 
 #[test]
+fn runtime_without_time_reports_error_while_cleanup_keeps_ownership() {
+    let _lock = common::load_mutex();
+    let observer = Observer::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let pending = DylibLoader.unload(handle(&["gate"]), Duration::from_secs(10));
+    observer.wait(0, 1);
+    assert_eq!(runtime.block_on(pending), Err(UnloadError::NoRuntime));
+    assert_eq!(
+        observer.count(1),
+        0,
+        "destroy ran before the drain returned"
+    );
+    observer.release();
+    observer.finished(1);
+}
+
+#[test]
 fn polling_without_runtime_reports_error_and_still_cleans_up() {
     let _lock = common::load_mutex();
     let observer = Observer::new();

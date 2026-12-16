@@ -54,6 +54,22 @@ fn child(mode: &str) {
         .build()
         .unwrap();
     runtime.block_on(async {
+        if matches!(mode, "blocking" | "await") {
+            counts[1].store(1, Ordering::Release);
+            let report = if mode == "blocking" {
+                DylibLoader.unload_blocking(h)
+            } else {
+                DylibLoader.unload(h, Duration::from_secs(10)).await
+            }
+            .unwrap();
+            assert_eq!(report.drained, 1);
+            // Read immediately on return. Waiting here would allow a receipt
+            // issued before the last handle closed to pass.
+            for (index, phase) in [(0, "drain"), (2, "destroy"), (3, "close")] {
+                assert_eq!(counts[index].load(Ordering::Acquire), 1, "{phase}");
+            }
+            return;
+        }
         let mut cleanup = Box::pin(DylibLoader.unload(h, Duration::from_millis(50)));
         if mode == "timeout" {
             assert_eq!(cleanup.await, Err(UnloadError::TimedOut));
@@ -194,7 +210,10 @@ fn invalid_utf8_is_distinct_from_missing_metadata() {
 #[test]
 fn last_library_owner_survives_timeout_and_cancellation() {
     if let Ok(mode) = std::env::var("PARROT_NATIVE_LIFETIME_CHILD") {
-        assert!(matches!(mode.as_str(), "timeout" | "cancel"));
+        assert!(matches!(
+            mode.as_str(),
+            "timeout" | "cancel" | "blocking" | "await"
+        ));
         child(&mode);
         return;
     }
@@ -213,7 +232,7 @@ fn last_library_owner_survives_timeout_and_cancellation() {
         "lifetime.so"
     });
     compile(&image, "");
-    for mode in ["timeout", "cancel"] {
+    for mode in ["timeout", "cancel", "blocking", "await"] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .env("PARROT_NATIVE_LIFETIME_CHILD", mode)

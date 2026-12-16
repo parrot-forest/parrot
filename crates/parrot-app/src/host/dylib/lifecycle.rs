@@ -76,9 +76,16 @@ pub(super) fn unload_status<T>(result: &Result<T, UnloadError>) -> SpanStatus {
         Err(UnloadError::DrainFailed { codes, .. }) if codes.contains(&ABI_ERR_PANIC) => {
             SpanStatus::Panicked
         }
-        Err(UnloadError::DestroyFailed {
-            codes, drain_codes, ..
-        }) if codes.contains(&ABI_ERR_PANIC) || drain_codes.contains(&ABI_ERR_PANIC) => {
+        Err(
+            UnloadError::DestroyFailed {
+                codes, drain_codes, ..
+            }
+            | UnloadError::CloseFailed {
+                destroy_codes: codes,
+                drain_codes,
+                ..
+            },
+        ) if codes.contains(&ABI_ERR_PANIC) || drain_codes.contains(&ABI_ERR_PANIC) => {
             SpanStatus::Panicked
         }
         Err(UnloadError::RecordingCallbackPanicked { .. }) => SpanStatus::Panicked,
@@ -194,6 +201,24 @@ impl Drain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_error_preserves_guest_panic_status_from_either_phase() {
+        for (drain_codes, destroy_codes, status) in [
+            (vec![], vec![], SpanStatus::Error),
+            (vec![ABI_ERR_STATE], vec![ABI_ERR_STATE], SpanStatus::Error),
+            (vec![ABI_ERR_PANIC], vec![], SpanStatus::Panicked),
+            (vec![], vec![ABI_ERR_PANIC], SpanStatus::Panicked),
+        ] {
+            let result: Result<(), _> = Err(UnloadError::CloseFailed {
+                detail: "close rejected".into(),
+                drain_codes,
+                destroy_codes,
+                report: UnloadReport::default(),
+            });
+            assert_eq!(unload_status(&result), status);
+        }
+    }
 
     #[test]
     fn first_stop_identity_survives_later_requests_and_is_released_after_take() {
