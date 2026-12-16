@@ -47,6 +47,8 @@ jobs:
           python3 -B -O -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_cross_host_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_list_compiled_tests.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_guide_targets.py -v
+          python3 -B scripts/check_guide_targets.py --readmes-only
           python3 -B -m unittest discover -s scripts/tests -p test_jvm_test_gate.py -v
       - name: DEV task namespaces, stale bindings and missing requirements
         run: |
