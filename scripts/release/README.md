@@ -54,3 +54,36 @@ the credential-bearing process. Cargo recreates the package during upload.
 The registry checksum must match before the next crate is attempted.
 Individual uploads are irreversible and a later failure can leave a partial
 release. Retry only with the same verified inputs after checking the registry.
+
+## Directory upgrade rehearsal
+
+Use a checkout containing commit `0a19225efbcfd6da5de031cbba232b54212c2002`,
+or point `--history` at a clone containing that commit. Run from the current
+checkout with a new result path for each invocation.
+
+```sh
+python3 scripts/check_directory_upgrade.py --output /tmp/directory-debug.json
+python3 scripts/check_directory_upgrade.py --release --output /tmp/directory-release.json
+```
+
+The check verifies the old source inventory before compiling it. It exercises
+the previous single-voter journal (PRAFT02) and checkpoint with a later log
+entry (PRAFT03). Both fixtures carry business entries and request receipts.
+The current membership CLI converts them to PRAFT04. The new reader and the
+restored historical reader run against separate copies, each with a subsequent
+write and restart. The test uses temporary storage only.
+
+For an offline conversion, stop traffic and every old voter before copying
+any replica. Keep a verified backup of every data directory with its matching
+old binary and configuration. Preserve the complete old electorate in
+`initial_voters` and include all voters in the configured replication roster.
+With all nodes still stopped, run `parrot-membership migrate CONFIG` once per
+replica. A retry with the same binding must report `converted=false`. Check
+the new state and configuration on all replicas before resuming traffic.
+
+If conversion fails before cutover, keep traffic stopped. Preserve the failed
+copies for diagnosis and restore the complete set of stopped backups with the
+old configuration and binaries. Confirm directory values and request identities
+before reopening writes. Old readers reject PRAFT04. After new writes, restoring
+the earlier backup would discard acknowledged changes. This drill provides no
+lossless downgrade after cutover and does not certify multi-voter rollout.

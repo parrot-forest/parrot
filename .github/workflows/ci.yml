@@ -822,6 +822,37 @@ jobs:
           path: ${{ runner.temp }}/native-consumer-contracts
           if-no-files-found: error
 
+  directory-upgrade-compatibility:
+    name: Directory upgrade and rollback before resuming writes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a19225efbcfd6da5de031cbba232b54212c2002
+          path: .compat/fixed-directory
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise historical journal and checkpoint upgrades
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_directory_upgrade.py -v
+          python3 -B scripts/check_directory_upgrade.py --history .compat/fixed-directory --output "$RUNNER_TEMP/directory-debug.json"
+          python3 -B scripts/check_directory_upgrade.py --history .compat/fixed-directory --release --output "$RUNNER_TEMP/directory-release.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: directory-upgrade-receipts
+          path: ${{ runner.temp }}/directory-*.json
+          if-no-files-found: error
+
   inbox-rollback-compatibility:
     name: Durable inbox rollback with the previous application
     runs-on: ubuntu-24.04
