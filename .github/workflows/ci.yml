@@ -492,6 +492,7 @@ jobs:
             typed_channel::wake_contracts::cancellation_after_failed_wake_cannot_forward_again
             typed_channel::wake_contracts::commit_inside_failed_wake_consumes_the_slot
             typed_channel::wake_contracts::concurrent_dequeue_survives_cancellation_during_failed_wake
+            typed_channel::wake_contracts::concurrent_dequeue_progresses_before_an_unrelated_wake_returns
             typed_channel::wake_contracts::one_dequeue_schedules_one_waiting_sender
             typed_channel::wake_contracts::cancellation_after_selection_hands_the_only_slot_to_the_next_sender
             typed_channel::wake_contracts::failed_callback_passes_capacity_and_seal_still_rejects_every_waiter

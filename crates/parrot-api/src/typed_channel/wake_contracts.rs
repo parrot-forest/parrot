@@ -138,6 +138,15 @@ fn commit_inside_failed_wake_consumes_the_slot() {
 
 #[test]
 fn concurrent_dequeue_survives_cancellation_during_failed_wake() {
+    paused_wake(true);
+}
+
+#[test]
+fn concurrent_dequeue_progresses_before_an_unrelated_wake_returns() {
+    paused_wake(false);
+}
+
+fn paused_wake(cancel_first: bool) {
     use std::sync::{mpsc, Mutex};
 
     struct PausedWake(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
@@ -162,6 +171,7 @@ fn concurrent_dequeue_survives_cancellation_during_failed_wake() {
         .poll(&mut Context::from_waker(&waker))
         .is_pending());
     let observers = std::array::from_fn::<_, 3, _>(|_| Arc::new(Observer::default()));
+    let counts = || observers.each_ref().map(|o| o.calls.load(Ordering::SeqCst));
     let mut senders = [3, 4, 5].map(|id| Box::pin(state.enqueue(&tx, id)));
     for (send, obs) in senders.iter_mut().zip(&observers) {
         assert!(poll(send.as_mut(), obs).is_pending());
@@ -174,22 +184,30 @@ fn concurrent_dequeue_survives_cancellation_during_failed_wake() {
         start
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        drop(first);
-        assert_eq!(rx.try_recv(), Ok(1));
-        state.notify_capacity();
+        // The blocked callback might itself be waiting for a different
+        // sender to make progress. Observe each handoff before releasing it.
+        if cancel_first {
+            drop(first);
+            assert_eq!(counts(), [1, 0, 0], "cancellation stalled");
+            assert_eq!(rx.try_recv(), Ok(1));
+            state.notify_capacity();
+        } else {
+            assert_eq!(rx.try_recv(), Ok(1));
+            state.notify_capacity();
+            assert_eq!(counts(), [1, 0, 0], "dequeue stalled");
+            drop(first);
+        }
+        assert_eq!(counts(), [1, 1, 0]);
+        for i in 0..2 {
+            assert!(matches!(
+                poll(senders[i].as_mut(), &observers[i]),
+                Poll::Ready(Ok(()))
+            ));
+        }
         drop(release);
         worker.join().unwrap();
     });
-    assert_eq!(
-        observers.each_ref().map(|o| o.calls.load(Ordering::SeqCst)),
-        [1, 1, 0]
-    );
-    for i in 0..2 {
-        assert!(matches!(
-            poll(senders[i].as_mut(), &observers[i]),
-            Poll::Ready(Ok(()))
-        ));
-    }
+    assert_eq!(counts(), [1, 1, 0], "late panic forwarded twice");
     assert_eq!(rx.try_recv(), Ok(3));
     state.notify_capacity();
     assert_eq!(observers[2].calls.load(Ordering::SeqCst), 1);

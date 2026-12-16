@@ -4,7 +4,7 @@
 use super::TypedChannelState;
 use crate::owned_input::Input;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::{
@@ -12,6 +12,7 @@ use std::{
         Mutex,
     },
     task::{Context, Poll, Waker},
+    thread::{self, ThreadId},
 };
 
 #[derive(Default)]
@@ -27,9 +28,9 @@ struct Queue {
     // Poll, cancellation and a failed callback can race for the same
     // handoff. Only the first to remove the ticket may act on it.
     selected: BTreeSet<u64>,
-    // A wake can synchronously cancel the chosen sender. Drain its handoff
-    // iteratively so that a chain of such cancellations cannot grow the stack.
-    pending: usize,
+    // Only reentrant calls on the same stack need an iterative drain. An
+    // unrelated thread must never depend on a paused callback returning.
+    pending: HashMap<ThreadId, usize>,
 }
 
 pub(super) struct Wait<'a> {
@@ -55,8 +56,10 @@ impl Capacity {
         if queue.waiting.is_empty() {
             return;
         }
-        queue.pending += 1;
-        if queue.pending > 1 {
+        let thread = thread::current().id();
+        let pending = queue.pending.entry(thread).or_default();
+        *pending += 1;
+        if *pending > 1 {
             return;
         }
         while let Some((id, waker)) = queue.waiting.pop_first() {
@@ -71,13 +74,17 @@ impl Capacity {
             // Retry a failed callback only if the sender has not already
             // consumed or forwarded this particular opportunity.
             if woke || !queue.selected.remove(&id) {
-                queue.pending -= 1;
-                if queue.pending == 0 {
-                    return;
+                let pending = queue
+                    .pending
+                    .get_mut(&thread)
+                    .expect("active capacity drain");
+                *pending -= 1;
+                if *pending == 0 {
+                    break;
                 }
             }
         }
-        queue.pending = 0;
+        queue.pending.remove(&thread);
     }
 
     pub(super) fn notify_all(&self) {
@@ -101,7 +108,7 @@ impl Capacity {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         let queue = self.queue.lock().unwrap();
-        queue.waiting.is_empty() && queue.selected.is_empty()
+        queue.waiting.is_empty() && queue.selected.is_empty() && queue.pending.is_empty()
     }
 }
 
