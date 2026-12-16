@@ -69,6 +69,10 @@ Cargo 不会把依赖仓库的补丁传递给下游项目。请使用锁定的�
 配置 [Tokio 补丁](vendor/tokio/PARROT_PATCH.md#consumer-integration)。
 在 Linux GNU 上执行 `python3 scripts/check_registry_runtime.py --native` 可复测标准版。
 
+原生应用可从已验证的 CI 制品 `parrot-tokio-source` 获取补丁，或从同一版
+Parrot 源码执行 `python3 scripts/tokio_patch.py --workspace . --output-dir target/tokio-r1`。
+请先核对[补丁版本和摘要](TOKIO_PATCH.md)，再在应用工作区启用补丁并提交锁文件。
+
 或在仓库根目录直接运行内置示例：
 
 ```sh

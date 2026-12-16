@@ -1,0 +1,67 @@
+# Tokio patch distribution
+
+Parrot maintains its Tokio changes in `vendor/tokio`. Cargo uses one package
+named `tokio`. The public Parrot crates use ordinary Tokio features. The
+patched dependency is distributed as source, with publication disabled.
+Linux GNU applications using native plugins should pin the reviewed source.
+Registry Tokio 1.54.2 stalled in seven of sixteen finalizer probes.
+
+| Release | SHA-256 |
+|---|---|
+| Upstream tokio-1.53.3.crate | `ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e` |
+| parrot-tokio-1.53.3-r1.tar.gz | `db50778981e457e0155b20a6f0e8507519e0fd83eb236565ad148c7dcd960c31` |
+
+## Application setup
+
+Obtain the archive from a successful trusted CI run or build from a pinned
+Parrot checkout with Python 3.11+. Compare the archive hash with this record
+from the trusted revision. A checksum supplied alongside an untrusted download
+cannot authenticate it. Extract into a clean application directory. Keep the
+original license and notices. The archive contains only the Tokio source tree.
+
+```sh
+shasum -a 256 parrot-tokio-1.53.3-r1.tar.gz
+tar -xzf parrot-tokio-1.53.3-r1.tar.gz
+```
+
+In the application workspace root, merge the following entries into the manifest.
+The patch belongs in the workspace root. Put the feature requirement in a member
+that builds the native host, including in a virtual workspace. Retain other
+Tokio features needed by the application.
+
+```toml
+[patch.crates-io]
+tokio = { path = "vendor/tokio" }
+
+[dependencies]
+tokio = { version = "=1.53.3", features = ["parrot-native-progress"] }
+```
+
+For an existing single Tokio lock, update and verify from the application root.
+Set `PARROT` to the matching checkout. Review any version constraint conflicts
+before upgrading. Commit the application lock and vendored source together.
+
+```sh
+cargo update -p tokio --precise 1.53.3
+python3 "$PARROT/scripts/tokio_patch.py" --source vendor/tokio --workspace .
+cargo test --locked
+```
+
+## Maintenance
+
+1. Keep the previously validated application, lockfile and archive as a set.
+   Roll back all three together if validation or rollout fails.
+2. For each upstream upgrade, verify the crates.io archive checksum and preserve
+   upstream license files. Review all changes against `vendor/tokio/UPSTREAM.json`,
+   reapply only the required changes and review the individual hashes in
+   `scripts/tokio-patch.lock.json`. Increment the revision for every source change.
+   Keep prior archives immutable. Update CI's upstream download and both hashes.
+3. Build twice in clean directories. Verify the extracted tree and single Tokio
+   identity. Run [the complete patch contracts](vendor/tokio/PARROT_PATCH.md),
+   external consumers, Debug and Release native tests, and application smoke tests.
+   Keep the public registry test results separate. CI artifacts expire, so retain
+   the verified archive and digest with any deployment that requires the patch.
+4. Track upstream fixes per capability. Remove the patch only after public Tokio
+   passes the same contracts including the cold-worker, caller and synchronous
+   unload cases, and after a clean consumer migration and rollback drill.
+   No CI job publishes the vendored Tokio crate.

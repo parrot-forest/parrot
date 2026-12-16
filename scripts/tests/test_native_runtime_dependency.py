@@ -22,18 +22,27 @@ def missing_feature(feature, package='tokio'):
 def gate_module():
     spec = importlib.util.spec_from_file_location('consumer_gate_contract', GATE)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+        spec.loader.exec_module(module)
     return module
+
+
+def native_cases():
+    source = (ROOT / 'crates/parrot-app/tests/native_runtime_progress.rs').read_text()
+    names = re.findall(r'(?:fn |trace_contract!\(\s*)(native_finalizer_keeps_\w+)', source)
+    return ['running 16 tests', *(f'test {name} ... ok' for name in names)]
 
 
 class ConsumerGateContracts(unittest.TestCase):
     def test_registry_native_gate_rejects_empty_duplicate_or_truncated_results(self):
         with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
             from check_registry_runtime import verify_native
-        lines = [f'test native_finalizer_keeps_{i}_live ... ok' for i in range(16)]
+        lines = native_cases()
         summary = 'test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2s'
         verify_native('\n'.join([*lines, summary]))
-        for report in [[], [summary], lines, [*lines[:-1], lines[0], summary],
+        for report in [[], [summary], lines, [*lines[:-1], lines[1], summary],
+                       [*lines[:-1], 'test native_finalizer_keeps_unrelated_live ... ok', summary],
+                       [*lines, summary, summary],
                        [*lines, summary.replace('0 ignored', '1 ignored')]]:
             with self.assertRaises(RuntimeError):
                 verify_native('\n'.join(report))
@@ -91,7 +100,9 @@ class ConsumerGateContracts(unittest.TestCase):
                 if name == 'newer-lock-patched-not-selected':
                     return '', '--locked requires lock file update'
                 if name.endswith('-progress'):
-                    return f'test result: ok. {passed} passed; {failed} failed; {ignored} ignored; 0 measured;', ''
+                    summary = (f'test result: ok. {passed} passed; {failed} failed; {ignored} ignored; '
+                               '0 measured; 0 filtered out; finished in 2s')
+                    return '\n'.join([*native_cases(), summary]), ''
                 return '', ''
 
         with tempfile.TemporaryDirectory() as temporary:

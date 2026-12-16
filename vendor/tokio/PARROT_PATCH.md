@@ -2,9 +2,11 @@
 
 This directory is the Tokio 1.53.3 crates.io release under its original MIT
 license. `UPSTREAM.json` records the release archive SHA-256 and all 564 upstream
-file hashes. Eighteen upstream Rust files and the normalized `Cargo.toml` differ;
+file hashes. Twenty-one upstream Rust files and the normalized `Cargo.toml` differ;
 the package version and dependency versions are unchanged. `Cargo.toml.orig`
 is preserved byte-for-byte as upstream provenance, not an editable build input.
+The normalized manifest sets `publish = false`. The archive revision is separate
+from the Cargo version. Keep upstream copyright and MIT license with the source.
 
 On Linux GNU, a native `dlclose` finalizer holds glibc's loader lock. Registering a
 Rust TLS destructor can wait for that lock. A cold parking_lot parker can perform
@@ -135,6 +137,12 @@ warning-denying stable Linux documentation buildable without suppressing lints.
 
 ## Consumer integration
 
+The reviewed distribution is `parrot-tokio-1.53.3-r1.tar.gz`. Verify its SHA-256
+against a trusted release record before extracting at the application workspace
+root. It contains `vendor/tokio/`. Keep that directory and the application
+`Cargo.lock` under version control, or restore the exact verified archive in CI.
+The archive does not include the rest of the dependency cache.
+
 The repository root `[patch.crates-io]` unifies direct and transitive Tokio users
 (including Actix) on this copy. **Cargo does not inherit a dependency's root
 patches into a consuming workspace.** For Linux GNU native
@@ -144,7 +152,7 @@ applies to consumers installing the public crates from crates.io.
 
 ```toml
 [patch.crates-io]
-tokio = { path = "path/to/parrot/vendor/tokio" }
+tokio = { path = "vendor/tokio" }
 ```
 
 The public manifests use standard Tokio features. Without a patch a native

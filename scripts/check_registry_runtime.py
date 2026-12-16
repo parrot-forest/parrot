@@ -6,22 +6,13 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import tempfile
 import tomllib
 
 import project_inputs
-
-
-def verify_native(output):
-    cases = re.findall(r'^test (native_finalizer_keeps_\w+) \.\.\. ok$', output, re.M)
-    final = output.strip().splitlines()[-1:] or ['']
-    if (len(cases) != 16 or len(set(cases)) != 16 or
-            not final[0].startswith('test result: ok. 16 passed; 0 failed; 0 ignored; '
-                                    '0 measured; 0 filtered out;')):
-        raise RuntimeError('expected all 16 distinct native finalizer tests to pass')
+from native_contracts import verify_native
 
 
 def main():

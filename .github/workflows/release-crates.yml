@@ -30,6 +30,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Verify patched native consumers before publishing public packages
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          python3 scripts/tokio_patch.py --workspace . --output-dir "$RUNNER_TEMP/tokio-bundle"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/tokio-bundle/*.tar.gz -C "$RUNNER_TEMP/unpacked"
+          python3 scripts/check_native_runtime_dependency.py --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parrot-tokio-source
+          path: ${{ runner.temp }}/tokio-bundle
+          if-no-files-found: error
+
       - name: Verify Actor runtime with registry Tokio
         run: python3 scripts/check_registry_runtime.py
 

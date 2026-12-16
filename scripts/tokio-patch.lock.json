@@ -1,0 +1,33 @@
+{
+  "revision": 1,
+  "version": "1.53.3",
+  "crate_sha256": "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e",
+  "overrides": {
+    "Cargo.toml": "f3e1c2d6edae7054617b22bc2832f48885db2826bc7940bd7c3ce507aa6c6ec8",
+    "PARROT_PATCH.md": "9857980edda1fe6b073ed74c57ca092ebd353f0d9a50c7b8c1eb835ebbdbd214",
+    "UPSTREAM.json": "69b541b0f5835834e10183ae0f95357e479fe906c444991877fd13acb27f2a5e",
+    "src/loom/std/mod.rs": "63ba3431e81fab27fe6b163c2ec59ff78daf2eb7015ccc51a64d39e02237040a",
+    "src/loom/std/parking_lot.rs": "fd2002d2dd31994ea8474db38e60a636ba5f3decb520471c3f9448e1f059d030",
+    "src/net/mod.rs": "7a7ad0ca2527204c2afbda9c4738772c57e424bec181f05198bc70fbb1da4ce2",
+    "src/runtime/blocking/pool.rs": "3cf22cd68b006f43bcda020dd06675498c53bbad1e14457407fe36b6baa80cdf",
+    "src/runtime/builder.rs": "03adb071bbdd87329485d6fad1bde4c3ccf74dcb0b5b4df7b354d24dd5022ec7",
+    "src/runtime/context/runtime.rs": "80acaa094bd42fb403d662092730f4bf0cc350859b1a64ca139225a723c6a2f0",
+    "src/runtime/handle.rs": "75cacb08b4c25801e445c776c6d2cae2d59d235b85d80d42c17c14ab85532a10",
+    "src/runtime/mod.rs": "4560258cd8743cb9e1223b6ce5346f8e1b8c7e3aa2b022aeb48648359c0966be",
+    "src/runtime/park.rs": "fb117805a081a68d7ca934fc1be64f904436d9aa1f1697521dedbe4374bf677f",
+    "src/runtime/scheduler/multi_thread/worker.rs": "a5478bc831c544566ae49d51d53a441ff99d737302453af942d21ba685dcda44",
+    "src/sync/batch_semaphore.rs": "d17ab45a08650f585a67a28cfc8cc58d0dd0afc7de64c46b73173f48f4b88cea",
+    "src/sync/mpsc/bounded.rs": "b5a955c3a127e17ce8073d41be13f1c533b70599a9e63b5fe4dfa7976d9a8e1d",
+    "src/sync/mpsc/chan.rs": "3827c697d7707a31d6c5dce9fb20aaedf4401f6d1da80a385824672a96bf6086",
+    "src/sync/mpsc/mod.rs": "fcd425b35966a9c648fd09c2cb2c91b4dccd921fe4d5d1fa6c8e7edbf2006bbf",
+    "src/sync/notify.rs": "1fa70c45af65a58cef162e23c04edbb0e4e7c907f378ac6f457967336d93193d",
+    "src/sync/oneshot.rs": "dc598802f94d42ef44931ce7c736b5d482db243c7b2ec4b672874dc2c719fef4",
+    "src/sync/watch.rs": "787337366856e8c97a26abae1938e56332104b5d267a9319f6b222f03bb32f94",
+    "src/task/blocking.rs": "ff8743009dd0f12e46a7076913d5aa24cce1a9838b63f739e445262cf1e2a774",
+    "src/util/mod.rs": "7df7cbf037593da956276f6d6ce3d790c0eb43ce69f82403f8b19dba4c80234e",
+    "src/util/wake_list.rs": "535b5123d74b0b95cffaa20a008ff4606ad722abdd924e9bb647387c84f5e9bc",
+    "tests/parrot_notification_fanout.rs": "34c3e9ec545720d6a7da92e7e04d0778933092f83009bbdf54e536e0e74edcaa",
+    "tests/parrot_worker_startup.rs": "18d233b6af5ed9d13cc38b4c2525d4e61039ff2fd14c07e460cfcf1aaa04d76d",
+    "tests/sync_mpsc.rs": "f12fbec97d55223c59844b38230080aeb0e792957938ccedbb5b4f672a5fc105"
+  }
+}

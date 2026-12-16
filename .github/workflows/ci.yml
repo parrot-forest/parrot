@@ -798,8 +798,22 @@ jobs:
         with:
           python-version: '3.11'
       - uses: Swatinem/rust-cache@v2
+      - name: Verify the pinned Tokio release and build the source bundle
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_tokio_patch.py
+          python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
+          curl -fsSL --retry 3 https://static.crates.io/crates/tokio/tokio-1.53.3.crate -o "$RUNNER_TEMP/upstream.crate"
+          python3 scripts/tokio_patch.py --workspace . --upstream "$RUNNER_TEMP/upstream.crate" --output-dir "$RUNNER_TEMP/tokio-bundle"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/tokio-bundle/*.tar.gz -C "$RUNNER_TEMP/unpacked"
       - name: External feature selection, lock migration and real native contracts
-        run: python3 scripts/check_native_runtime_dependency.py --output-dir '${{ runner.temp }}/native-consumer-contracts' --target-dir target
+        run: |
+          python3 scripts/check_native_runtime_dependency.py --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parrot-tokio-source
+          path: ${{ runner.temp }}/tokio-bundle
+          if-no-files-found: error
       - name: Preserve external consumers and all positive and negative results
         if: always()
         uses: actions/upload-artifact@v4

@@ -3,6 +3,7 @@
 tasks/
 docs/
 !/docs/
+!/vendor/tokio/docs/
 target/
 temp_code/
 gitcmd.sh

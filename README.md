@@ -72,6 +72,10 @@ the [Tokio patch](vendor/tokio/PARROT_PATCH.md#consumer-integration) in your own
 workspace. Reproduce the registry check with
 `python3 scripts/check_registry_runtime.py --native` on Linux GNU.
 
+For native deployments obtain the `parrot-tokio-source` CI artifact or run
+`python3 scripts/tokio_patch.py --workspace . --output-dir target/tokio-r1`
+from the matching checkout. Verify the [release digest and application lock](TOKIO_PATCH.md).
+
 Or run the built-in quickstart directly from the repository root:
 
 ```sh

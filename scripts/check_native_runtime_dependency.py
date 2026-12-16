@@ -16,6 +16,8 @@ import signal
 import subprocess
 import time
 
+from native_contracts import verify_native
+
 
 MARKER = 'parrot-native-progress'
 REMOTE_MARKER = 'parrot-deferred-mpsc'
@@ -49,6 +51,7 @@ class Check:
     def __init__(self, args):
         self.args = args
         self.root = args.root.resolve()
+        self.patch_dir = (getattr(args, 'patch_dir', None) or self.root / 'vendor/tokio').resolve()
         self.output = args.output_dir.resolve()
         self.output.mkdir(parents=True, exist_ok=False)
         self.env = dict(os.environ, CARGO_BUILD_JOBS='2')
@@ -97,7 +100,7 @@ class Check:
                 + json.dumps(dependency['path']) + ', features = ' + json.dumps(features)
                 + (', package = "parrot-actor"' if package == 'parrot' else '') + ' }\n')
         if patch:
-            text += '\n[patch.crates-io]\ntokio = { path = ' + json.dumps(str(self.root / 'vendor/tokio')) + ' }\n'
+            text += '\n[patch.crates-io]\ntokio = { path = ' + json.dumps(str(self.patch_dir)) + ' }\n'
         # Only the consuming workspace can opt in to private Tokio capabilities.
         required = set()
         if strict and (package != 'parrot-abi' or native):
@@ -187,7 +190,7 @@ class Check:
             tokio = packages[0]
             if patch:
                 require(tokio['source'] is None and Path(tokio['manifest_path']).resolve()
-                        == self.root / 'vendor/tokio/Cargo.toml', f'{name}: local patch was not selected')
+                        == self.patch_dir / 'Cargo.toml', f'{name}: local patch was not selected')
                 if required:
                     node = next(n for n in data['resolve']['nodes'] if n['id'] == tokio['id'])
                     require(required <= set(node['features']), f'{name}: required runtime capabilities missing')
@@ -258,8 +261,7 @@ class Check:
                 if native:
                     stdout, _ = self.run(name + '-progress', consumer,
                                          ['test', '--locked', '--test', 'native_runtime_progress'])
-                    require('test result: ok. 16 passed; 0 failed; 0 ignored;' in stdout,
-                            f'{name}: all sixteen actual native contracts must execute')
+                    verify_native(stdout)
             self.run('newer-lock-selected-run', consumer=self.output / 'consumers/newer-registry-lock',
                      arguments=['run', '--locked'])
         self.save('passed')
@@ -270,9 +272,14 @@ def main():
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--target-dir', type=Path, default=Path('target'))
+    parser.add_argument('--patch-dir', type=Path, help='use a verified extracted Tokio source directory')
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--resolution-only', action='store_true')
-    checker = Check(parser.parse_args())
+    args = parser.parse_args()
+    if args.patch_dir:
+        from tokio_patch import inventory
+        inventory(args.patch_dir)
+    checker = Check(args)
     try:
         checker.execute()
     except Exception as error:
