@@ -438,6 +438,13 @@ jobs:
               retiring_worker_observes_every_coalesced_publication \
               terminal_release_discards_only_the_old_turn \
               two_publishers_and_worker_drain_both_messages
+          cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test capacity -- --test-threads=1 --show-output |
+            python3 scripts/require_libtest_cases.py --exact --unfiltered \
+              a_second_thread_can_signal_while_the_first_is_in_wake \
+              close_and_dequeue_wake_each_registration_once \
+              concurrent_cancellation_transfers_to_exactly_one_survivor \
+              first_poll_observes_the_only_dequeue \
+              replacement_receives_or_observes_the_only_dequeue
 
   core-poc-memory-safety:
     name: Production and POC allocation Miri

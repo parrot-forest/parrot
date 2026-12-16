@@ -448,6 +448,8 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
     }
 }
 
+// The standalone Loom harness imports the same queue with modelled primitives.
+use std::{sync, thread};
 mod capacity;
 
 /// Admission and wake state shared by all protocol views of a managed actor.

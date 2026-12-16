@@ -2,23 +2,21 @@
 //! A dequeue lets one blocked producer retry. Admission and the actual send
 //! still happen together under the mailbox gate, including after a wake.
 use super::TypedChannelState;
+use super::{sync, thread};
 use crate::owned_input::Input;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
     task::{Context, Poll, Waker},
-    thread::{self, ThreadId},
 };
+use sync::atomic::{AtomicU64, Ordering};
+use thread::ThreadId;
 
 #[derive(Default)]
 pub(super) struct Capacity {
     generation: AtomicU64,
-    queue: Mutex<Queue>,
+    queue: sync::Mutex<Queue>,
 }
 
 #[derive(Default)]
