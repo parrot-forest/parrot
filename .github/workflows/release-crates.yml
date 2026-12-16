@@ -1,0 +1,58 @@
+name: Publish Rust Crates to crates.io
+
+on:
+  push:
+    tags:
+      - 'rust-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run cargo publish --dry-run / package checks only'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run core sanity tests
+        run: |
+          cargo test -p parrot-api --lib
+          cargo test -p parrot-remote --test mpsc_deferred_contract
+          cargo run -p parrot-actor --example quickstart
+
+      - name: Publish foundation crates (parrot-flume, parrot-api-derive, parrot-wasm, parrot-abi)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          publish_one() {
+            local manifest="$1"
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              cargo package --manifest-path "$manifest" --no-verify --list
+            else
+              cargo publish --manifest-path "$manifest"
+              sleep 25
+            fi
+          }
+          publish_one vendor/flume/Cargo.toml
+          publish_one vendor/rumqttc/Cargo.toml
+          publish_one crates/parrot-api-derive/Cargo.toml
+          publish_one crates/parrot-api/Cargo.toml
+          publish_one crates/parrot-config/Cargo.toml
+          publish_one crates/parrot/Cargo.toml
+          publish_one crates/parrot-remote/Cargo.toml
+          publish_one crates/parrot-wasm/Cargo.toml
+          publish_one crates/parrot-abi/Cargo.toml
+          publish_one crates/parrot-cpp-tls/Cargo.toml
+          publish_one crates/parrot-app/Cargo.toml
+          publish_one crates/parrot-node/Cargo.toml

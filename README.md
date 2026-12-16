@@ -53,10 +53,16 @@
 
 ### 1. Run Your First Rust Actors
 
-From the repository root:
+Add `parrot-actor` to your Cargo project:
 
 ```sh
-cargo run --locked -p parrot --example quickstart
+cargo add parrot-actor
+```
+
+Or run the built-in quickstart directly from the repository root:
+
+```sh
+cargo run --locked -p parrot-actor --example quickstart
 ```
 
 The [quickstart example](crates/parrot/examples/quickstart.rs) creates a counter actor on both the **Actix** and **Thread** engines, sends typed `ask` requests, verifies replies, and performs a clean shutdown:
@@ -66,11 +72,9 @@ Actix: count=5
 Thread: count=5
 ```
 
-> **Note for external Cargo consumers**: Cargo does not inherit `[patch.crates-io]` from path/git dependencies. Downstream workspaces depending on `parrot`, `parrot-api`, or `parrot-remote` via path/git should pin this repository's patched Tokio (`tokio = { path = "path/to/parrot/vendor/tokio" }`). See [vendor/tokio/PARROT_PATCH.md](vendor/tokio/PARROT_PATCH.md).
+### 2. Polyglot SDK Dependencies (Maven Central / PyPI / npm)
 
-### 2. JVM Gateway Dependency (Maven Central)
-
-To host JVM/Scala/Merak components on a Parrot Wire 1.0 gateway:
+- **JVM / Scala (Maven Central)**:
 
 ```xml
 <dependency>
@@ -80,20 +84,23 @@ To host JVM/Scala/Merak components on a Parrot Wire 1.0 gateway:
 </dependency>
 ```
 
+- **Python (PyPI)**: `pip install parrot-protocol-py`
+- **TypeScript / JavaScript (npm)**: `npm install parrot-protocol-lite`
+
 ---
 
 ## Core Examples
 
 | Topic | Command | Contract Doc |
 |---|---|---|
-| Quickstart (Actix + Thread) | `cargo run --locked -p parrot --example quickstart` | [SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md) |
-| Cross-Engine DeathWatch | `cargo run --locked -p parrot --example typed_death_watch` | [DEATH_WATCH.md](docs/DEATH_WATCH.md) |
-| Idle Receive Timeout | `cargo run --locked -p parrot --example receive_timeout` | [RECEIVE_TIMEOUT.md](docs/RECEIVE_TIMEOUT.md) |
-| Backpressured Actor Streams | `cargo run --locked -p parrot --example actor_stream` | [STREAMS.md](docs/STREAMS.md) |
-| Child Supervision & Factories | `cargo run --locked -p parrot --example typed_children` | [TYPED_CHILDREN.md](docs/TYPED_CHILDREN.md) |
-| Root Cohorts (OneForAll) | `cargo run --locked -p parrot --example runtime_root_cohort` | [ROOT_COHORTS.md](docs/ROOT_COHORTS.md) |
-| Engine-Neutral & Local Actors | `cargo run --locked -p parrot --example neutral_runtime` | [ENGINE_MIGRATION_GUIDE.md](docs/ENGINE_MIGRATION_GUIDE.md) |
-| Operation Timeouts | `cargo run --locked -p parrot --example operation_timeouts` | [SYSTEM_TIMEOUTS.md](docs/SYSTEM_TIMEOUTS.md) |
+| Quickstart (Actix + Thread) | `cargo run --locked -p parrot-actor --example quickstart` | [SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md) |
+| Cross-Engine DeathWatch | `cargo run --locked -p parrot-actor --example typed_death_watch` | [DEATH_WATCH.md](docs/DEATH_WATCH.md) |
+| Idle Receive Timeout | `cargo run --locked -p parrot-actor --example receive_timeout` | [RECEIVE_TIMEOUT.md](docs/RECEIVE_TIMEOUT.md) |
+| Backpressured Actor Streams | `cargo run --locked -p parrot-actor --example actor_stream` | [STREAMS.md](docs/STREAMS.md) |
+| Child Supervision & Factories | `cargo run --locked -p parrot-actor --example typed_children` | [TYPED_CHILDREN.md](docs/TYPED_CHILDREN.md) |
+| Root Cohorts (OneForAll) | `cargo run --locked -p parrot-actor --example runtime_root_cohort` | [ROOT_COHORTS.md](docs/ROOT_COHORTS.md) |
+| Engine-Neutral & Local Actors | `cargo run --locked -p parrot-actor --example neutral_runtime` | [ENGINE_MIGRATION_GUIDE.md](docs/ENGINE_MIGRATION_GUIDE.md) |
+| Operation Timeouts | `cargo run --locked -p parrot-actor --example operation_timeouts` | [SYSTEM_TIMEOUTS.md](docs/SYSTEM_TIMEOUTS.md) |
 
 Browse all runnable examples under [`crates/parrot/examples/`](crates/parrot/examples).
 

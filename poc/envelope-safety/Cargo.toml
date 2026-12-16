@@ -32,7 +32,7 @@ path = "../../crates/parrot/tests/test_single_alloc_operations.rs"
 
 [dependencies]
 libfuzzer-sys = { version = "0.4.12", optional = true }
-parrot = { path = "../../crates/parrot" }
+parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }
 tokio = { version = "=1.53.3", features = ["sync"] }
 

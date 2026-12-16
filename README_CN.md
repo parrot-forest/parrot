@@ -53,10 +53,16 @@
 
 ### 1. 运行首个 Rust Actor 示例
 
-在仓库根目录执行：
+在你的 Cargo 项目中直接引入 `parrot-actor`：
 
 ```sh
-cargo run --locked -p parrot --example quickstart
+cargo add parrot-actor
+```
+
+或在仓库根目录直接运行内置示例：
+
+```sh
+cargo run --locked -p parrot-actor --example quickstart
 ```
 
 [quickstart.rs](crates/parrot/examples/quickstart.rs) 会在 **Actix** 和 **Thread** 两个引擎上各创建一个计数器 Actor，发送强类型 `ask` 请求校验返回值，并优雅关闭系统：
@@ -66,11 +72,9 @@ Actix: count=5
 Thread: count=5
 ```
 
-> **外部 Cargo 消费者提示**：Cargo 不会继承 path/git 依赖内部的 `[patch.crates-io]`。若下游 Workspace 通过 path/git 依赖 `parrot`、`parrot-api` 或 `parrot-remote`，请在根 `Cargo.toml` 中显式引入本仓库的 Tokio 补丁（`tokio = { path = "path/to/parrot/vendor/tokio" }`），详见 [vendor/tokio/PARROT_PATCH.md](vendor/tokio/PARROT_PATCH.md)。
+### 2. 多语言 SDK 依赖（Maven Central / PyPI / npm）
 
-### 2. 引入 JVM 网关依赖（Maven Central）
-
-在 JVM / Scala / Merak 应用中接入 Parrot Wire 1.0 网关：
+- **JVM / Scala（Maven Central）**：
 
 ```xml
 <dependency>
@@ -80,20 +84,23 @@ Thread: count=5
 </dependency>
 ```
 
+- **Python（PyPI）**：`pip install parrot-protocol-py`
+- **TypeScript / JavaScript（npm）**：`npm install parrot-protocol-lite`
+
 ---
 
 ## 核心示例索引
 
 | 主题 | 运行命令 | 契约文档 |
 |---|---|---|
-| 快速入门（Actix + Thread） | `cargo run --locked -p parrot --example quickstart` | [SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md) |
-| 跨引擎 DeathWatch | `cargo run --locked -p parrot --example typed_death_watch` | [DEATH_WATCH.md](docs/DEATH_WATCH.md) |
-| 空闲接收超时 | `cargo run --locked -p parrot --example receive_timeout` | [RECEIVE_TIMEOUT.md](docs/RECEIVE_TIMEOUT.md) |
-| 背压 Actor 流 | `cargo run --locked -p parrot --example actor_stream` | [STREAMS.md](docs/STREAMS.md) |
-| 子 Actor 监督与工厂 | `cargo run --locked -p parrot --example typed_children` | [TYPED_CHILDREN.md](docs/TYPED_CHILDREN.md) |
-| 根协作组（OneForAll） | `cargo run --locked -p parrot --example runtime_root_cohort` | [ROOT_COHORTS.md](docs/ROOT_COHORTS.md) |
-| 引擎中立与 Local Actor | `cargo run --locked -p parrot --example neutral_runtime` | [ENGINE_MIGRATION_GUIDE.md](docs/ENGINE_MIGRATION_GUIDE.md) |
-| 操作超时预算 | `cargo run --locked -p parrot --example operation_timeouts` | [SYSTEM_TIMEOUTS.md](docs/SYSTEM_TIMEOUTS.md) |
+| 快速入门（Actix + Thread） | `cargo run --locked -p parrot-actor --example quickstart` | [SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md) |
+| 跨引擎 DeathWatch | `cargo run --locked -p parrot-actor --example typed_death_watch` | [DEATH_WATCH.md](docs/DEATH_WATCH.md) |
+| 空闲接收超时 | `cargo run --locked -p parrot-actor --example receive_timeout` | [RECEIVE_TIMEOUT.md](docs/RECEIVE_TIMEOUT.md) |
+| 背压 Actor 流 | `cargo run --locked -p parrot-actor --example actor_stream` | [STREAMS.md](docs/STREAMS.md) |
+| 子 Actor 监督与工厂 | `cargo run --locked -p parrot-actor --example typed_children` | [TYPED_CHILDREN.md](docs/TYPED_CHILDREN.md) |
+| 根协作组（OneForAll） | `cargo run --locked -p parrot-actor --example runtime_root_cohort` | [ROOT_COHORTS.md](docs/ROOT_COHORTS.md) |
+| 引擎中立与 Local Actor | `cargo run --locked -p parrot-actor --example neutral_runtime` | [ENGINE_MIGRATION_GUIDE.md](docs/ENGINE_MIGRATION_GUIDE.md) |
+| 操作超时预算 | `cargo run --locked -p parrot-actor --example operation_timeouts` | [SYSTEM_TIMEOUTS.md](docs/SYSTEM_TIMEOUTS.md) |
 
 更多示例见 [`crates/parrot/examples/`](crates/parrot/examples)。
 

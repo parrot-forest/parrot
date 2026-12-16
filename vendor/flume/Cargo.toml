@@ -11,15 +11,19 @@
 
 [package]
 edition = "2018"
-name = "flume"
-version = "0.11.1"
-authors = ["Joshua Barretto <joshua.s.barretto@gmail.com>"]
+name = "parrot-flume"
+version = "0.1.0"
+authors = ["Joshua Barretto <joshua.s.barretto@gmail.com>", "Parrot Forest Contributors"]
 exclude = [
     "/.github",
     "/misc",
+    "/.cargo_vcs_info.json",
+    "/Cargo.toml.orig",
+    "/Cargo.lock",
+    "/UPSTREAM.json",
 ]
-description = "A blazingly fast multi-producer channel"
-documentation = "https://docs.rs/flume"
+description = "Flume fork with deferred receiver notifications for Parrot Actor Framework"
+homepage = "https://github.com/parrot-forest/parrot"
 readme = "README.md"
 keywords = [
     "mpsc",
@@ -33,7 +37,7 @@ categories = [
     "data-structures",
 ]
 license = "(Apache-2.0 OR MIT) AND AGPL-3.0-only"
-repository = "https://github.com/zesterer/flume"
+repository = "https://github.com/parrot-forest/parrot"
 
 [package.metadata.docs.rs]
 all-features = true

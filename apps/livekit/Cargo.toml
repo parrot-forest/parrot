@@ -7,7 +7,7 @@ license-file = "../../LICENSE"
 
 [dependencies]
 actix = "0.13"
-parrot = { path = "../../crates/parrot" }
+parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }
 parrot-remote = { path = "../../crates/parrot-remote" }
 async-trait = { workspace = true }

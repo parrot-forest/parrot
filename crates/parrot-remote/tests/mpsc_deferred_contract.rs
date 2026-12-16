@@ -3,10 +3,7 @@ use std::sync::{
     Arc, Barrier,
 };
 use std::task::{Context, Poll, Wake, Waker};
-use tokio::sync::mpsc::{
-    self,
-    error::{TryRecvError, TrySendError},
-};
+use parrot_api::deferred_mpsc::{self as mpsc, TryRecvError, TrySendError};
 
 #[derive(Default)]
 struct Counter(AtomicUsize);
@@ -21,7 +18,7 @@ impl Wake for Counter {
     }
 }
 
-fn park<T>(receiver: &mut mpsc::Receiver<T>, counter: &Arc<Counter>) {
+fn park<T>(receiver: &mut mpsc::DeferredReceiver<T>, counter: &Arc<Counter>) {
     let waker = Waker::from(counter.clone());
     assert!(receiver
         .poll_recv(&mut Context::from_waker(&waker))

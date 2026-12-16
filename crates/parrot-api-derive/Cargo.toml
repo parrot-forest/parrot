@@ -1,9 +1,14 @@
 [package]
 license = "AGPL-3.0-only"
-license-file = "../../LICENSE"
 name = "parrot-api-derive"
 version = "0.1.0"
 edition = "2021"
+description = "Procedural derive macros for Parrot Actor Framework messages and actors"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "macro", "derive", "parrot"]
+categories = ["asynchronous", "concurrency"]
 
 [lib]
 proc-macro = true

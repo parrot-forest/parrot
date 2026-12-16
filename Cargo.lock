@@ -587,7 +587,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "crawler-lab-core",
- "parrot",
+ "parrot-actor",
  "parrot-api",
  "parrot-app",
  "parrot-config",
@@ -1004,16 +1004,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "zlib-rs",
-]
-
-[[package]]
-name = "flume"
-version = "0.11.1"
-dependencies = [
- "futures-core",
- "futures-sink",
- "nanorand",
- "spin",
 ]
 
 [[package]]
@@ -1734,7 +1724,7 @@ version = "0.1.0"
 dependencies = [
  "actix",
  "async-trait",
- "parrot",
+ "parrot-actor",
  "parrot-api",
  "parrot-remote",
  "serde",
@@ -1984,41 +1974,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parrot"
-version = "0.1.0"
-dependencies = [
- "actix",
- "anyhow",
- "async-trait",
- "crossbeam-queue",
- "cu-bincode",
- "downcast-rs",
- "fastrand",
- "flume",
- "futures",
- "libc",
- "libloading",
- "num_cpus",
- "parrot-api",
- "parrot-api-derive",
- "parrot-config",
- "parrot-cpp-tls",
- "parrot-remote",
- "prost",
- "rcgen",
- "ringbuf",
- "rumqttc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "parrot-abi"
 version = "0.1.0"
 dependencies = [
@@ -2035,6 +1990,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-actor"
+version = "0.1.0"
+dependencies = [
+ "actix",
+ "anyhow",
+ "async-trait",
+ "crossbeam-queue",
+ "cu-bincode",
+ "downcast-rs",
+ "fastrand",
+ "futures",
+ "libc",
+ "libloading",
+ "num_cpus",
+ "parrot-api",
+ "parrot-api-derive",
+ "parrot-config",
+ "parrot-cpp-tls",
+ "parrot-flume",
+ "parrot-remote",
+ "parrot-rumqttc",
+ "prost",
+ "rcgen",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "parrot-api"
 version = "0.1.0"
 dependencies = [
@@ -2042,10 +2032,10 @@ dependencies = [
  "async-trait",
  "cu-bincode",
  "fastrand",
- "flume",
  "futures",
  "inventory",
  "parrot-api-derive",
+ "parrot-flume",
  "pin-project-lite",
  "prost",
  "serde",
@@ -2103,8 +2093,8 @@ dependencies = [
  "libc",
  "libloading",
  "parking_lot",
- "parrot",
  "parrot-abi",
+ "parrot-actor",
  "parrot-api",
  "parrot-config",
  "parrot-remote",
@@ -2155,6 +2145,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-flume"
+version = "0.1.0"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "nanorand",
+ "spin",
+]
+
+[[package]]
 name = "parrot-node"
 version = "0.1.0"
 dependencies = [
@@ -2163,7 +2163,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
- "parrot",
+ "parrot-actor",
  "parrot-api",
  "parrot-app",
  "parrot-config",
@@ -2190,7 +2190,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "parrot",
+ "parrot-actor",
  "parrot-api",
  "parrot-remote",
  "serde",
@@ -2213,12 +2213,12 @@ dependencies = [
  "parrot-api",
  "parrot-api-derive",
  "parrot-config",
+ "parrot-rumqttc",
  "prost",
  "prost-build",
  "quinn",
  "rcgen",
  "ring",
- "rumqttc",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -2235,6 +2235,25 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "parrot-rumqttc"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fixedbitset 0.5.7",
+ "futures-util",
+ "log",
+ "parrot-flume",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2755,25 +2774,6 @@ dependencies = [
  "crossbeam-utils",
  "portable-atomic",
  "portable-atomic-util",
-]
-
-[[package]]
-name = "rumqttc"
-version = "0.25.1"
-dependencies = [
- "bytes",
- "fixedbitset 0.5.7",
- "flume",
- "futures-util",
- "log",
- "rustls-native-certs",
- "rustls-pki-types",
- "rustls-webpki",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
 ]
 
 [[package]]
@@ -3471,7 +3471,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.53.3"
+version = "1.54.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -4287,7 +4289,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "getrandom 0.2.17",
- "parrot",
+ "parrot-actor",
  "parrot-api",
  "parrot-app",
  "parrot-config",
