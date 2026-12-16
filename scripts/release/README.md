@@ -78,8 +78,16 @@ electorate and retries the conversion. The restored old group and the upgraded
 group each elect a new leader with the old leader offline, commit with two
 votes, then replace an uncommitted entry on the returning voter. Both groups
 reopen all replicas and check values and request receipts. This uses temporary
-storage and delivers Raft messages in memory. It does not exercise network
-transport, mixed-version service or power loss after rename.
+storage and delivers Raft messages in memory.
+
+The same command also starts three historical node processes on loopback TCP
+with temporary mTLS certificates. A current client checks a quorum read and
+the same committed receipt on every voter. The drill stops the group, copies
+the data, migrates all replicas, and restores the stopped backup separately.
+Both the historical and upgraded groups accept a different second value,
+restart and verify the exact result. Each run records the binary hashes and
+both sets of receipts in the output JSON. The network check requires loopback
+access. It covers neither mixed-version voting nor power loss after rename.
 
 For an offline conversion, stop traffic and every old voter before copying
 any replica. Keep a verified backup of every data directory with its matching

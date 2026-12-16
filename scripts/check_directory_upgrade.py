@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -19,6 +20,7 @@ INPUTS = ['Cargo.toml', 'Cargo.lock', 'LICENSE', 'rust-toolchain.toml', 'crates'
           'apps/crawler-lab', 'apps/websearch', 'tools/federation-lab', 'tools/parrot-obs',
           ':(exclude)crates/parrot-remote/tests/fixtures/pem']
 DRIVER = ROOT / 'scripts/fixtures/directory_upgrade.rs'
+PROCESS_TEST = 'upgrade::stopped_group_migrates_and_restores_over_mtls'
 
 
 def require(ok, message):
@@ -241,6 +243,55 @@ def exercise_cluster(directory, kind, old, current, cli):
     return dict(original=original, migrated=migrated, interrupted_prefix=prefix.hex(), events=events)
 
 
+def process_events(path):
+    require(path.is_file(), 'no process receipt')
+    events = json.loads(path.read_bytes())
+    require([event['phase'] for event in events] == ['rollback', 'upgrade'], 'incomplete process drill')
+    for event in events:
+        require(event['voters'] == 3 and event['original'] == events[0]['original'], 'wrong original group')
+        before = event['original']['Applied']
+        after = event['committed']['Applied']
+        require(before['revision'] == 1 and after['revision'] == 2
+                and 0 < before['term'] < after['term'] and 0 < before['index'] < after['index'],
+                'invalid post-restart request receipt')
+    return events
+
+
+def exercise_processes(prior, work, release):
+    def binaries(root, args):
+        command = ['cargo', *args, '--locked', '--message-format=json-render-diagnostics',
+                   '--target-dir', str(work / 'target'), '-p', 'parrot-node']
+        if release:
+            command.append('--release')
+        result = subprocess.run(command, cwd=root, check=True, text=True, stdout=subprocess.PIPE)
+        paths = {}
+        for line in result.stdout.splitlines():
+            event = json.loads(line)
+            if event['reason'] != 'compiler-artifact' or not event.get('executable'):
+                continue
+            if Path(event['manifest_path']).resolve() == root / 'crates/parrot-node/Cargo.toml':
+                paths[event['target']['name']] = Path(event['executable'])
+        return paths
+
+    historical = binaries(prior, ['build', '--bin', 'parrot-node'])
+    # Cargo places both revisions in the same profile directory.
+    old = work / 'historical-node'
+    shutil.copy2(historical['parrot-node'], old)
+    current = binaries(ROOT, ['test', '--no-run', '--test', 'directory_cluster_process'])
+    artifacts = dict(old=digest(old), current=digest(current['parrot-node']),
+                     cli=digest(current['parrot-membership']),
+                     test=digest(current['directory_cluster_process']))
+    require(len(set(artifacts.values())) == 4, 'unexpected process binary substitution')
+    command = [current['directory_cluster_process'], '--exact', PROCESS_TEST, '--nocapture',
+               '--test-threads=1', '--color=never']
+    receipt = work / 'process-receipt.json'
+    require(not receipt.exists(), 'stale process receipt')
+    subprocess.run(command, cwd=ROOT, check=True, timeout=360,
+                   env=dict(os.environ, PARROT_DIRECTORY_PRIOR_NODE=str(old),
+                            PARROT_DIRECTORY_UPGRADE_RECEIPT=str(receipt)))
+    return dict(binaries=artifacts, events=process_events(receipt))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='pinned historical git archive for offline runs')
@@ -268,6 +319,8 @@ def main():
             name = 'cluster_' + kind
             results[name] = exercise_cluster(work / name, kind, old, current, cli)
             print(name, results[name], flush=True)
+        results['processes'] = exercise_processes(prior, work, args.release)
+        print('processes', json.dumps(results['processes'], sort_keys=True), flush=True)
         with args.output.open('x') as output:
             print(json.dumps(results, sort_keys=True, indent=2), file=output)
 
