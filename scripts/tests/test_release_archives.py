@@ -277,12 +277,25 @@ class NativeReleaseTests(unittest.TestCase):
         self.report = dict(status='passed', scope='compiled-and-runtime', platform='Linux', libc='glibc',
                            inputs=release_native.release_inputs(self.root), archives=self.hashes, commands=[])
         self.rows = self.report['commands']
+        self.migration = self.native / 'migration'
+        for phase in ['original', 'selected', 'newer-lock-selected', 'rollback', 'reapplied']:
+            public = phase in {'original', 'rollback'}
+            directory = self.migration / phase
+            directory.mkdir(parents=True)
+            manifest = ('[dev-dependencies]\ntokio={version="=1.53.2"}\n' if public else
+                        '[patch.crates-io]\ntokio={path="/patch"}\n[dependencies.tokio]\n'
+                        'version="=1.53.3"\nfeatures=["parrot-native-progress"]\n')
+            lock = ('[[package]]\nname="tokio"\n' +
+                    ('version="1.53.2"\nsource="registry+https://github.com/rust-lang/crates.io-index"\n'
+                     if public else 'version="1.53.3"\n'))
+            (directory / 'Cargo.toml').write_text(manifest)
+            (directory / 'Cargo.lock').write_text(lock)
         for host in ['newer-lock-selected', 'rollback', 'reapplied', 'parrot-abi-loader-patched',
                      'parrot-node-dylib-patched', 'parrot-app-dylib-patched']:
             for suffix in ['', '-release']:
                 cmd = ['cargo', 'test', '--locked']
                 if not host.startswith('parrot-'):
-                    cmd += ['--target-dir', host]
+                    cmd += ['--target-dir', str(self.root / 'target' / 'migration' / host)]
                 if suffix:
                     cmd.append('--release')
                 name = host + suffix
@@ -301,6 +314,9 @@ class NativeReleaseTests(unittest.TestCase):
                      '0 filtered out; finished in 0.1s')
         path = self.native / (name + '.stdout')
         path.write_text('\n'.join(lines))
+        if '--target-dir' in cmd:
+            phase = Path(cmd[cmd.index('--target-dir') + 1]).name
+            (self.native / (name + '.Cargo.lock')).write_bytes((self.migration / phase / 'Cargo.lock').read_bytes())
         self.rows.append(dict(name=name, exit=0, timeout=False, stdout_sha256=registry.digest(path),
                               command=[*cmd, '--test', test, '--', option, '--format=pretty', '--color=never']))
 
@@ -318,6 +334,36 @@ class NativeReleaseTests(unittest.TestCase):
         for key in self.report['inputs']:
             with self.subTest(key=key), patch.dict(self.report['inputs'], {key: 'changed'}), self.assertRaises(ValueError):
                 self.check()
+
+    def test_migration_cannot_reuse_another_stage_target(self):
+        for row in self.rows:
+            if row['name'].startswith('rollback-'):
+                cmd = row['command']
+                cmd[cmd.index('--target-dir') + 1] = str(self.root / 'target/migration/reapplied')
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_rollback_must_restore_the_original_manifest(self):
+        (self.migration / 'rollback/Cargo.toml').write_bytes(
+            (self.migration / 'selected/Cargo.toml').read_bytes())
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_reapplied_release_must_use_the_selected_lock(self):
+        (self.native / 'reapplied-release-progress.Cargo.lock').write_bytes(
+            (self.migration / 'original/Cargo.lock').read_bytes())
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_consistently_unpatched_migration_cannot_pass(self):
+        for phase in ['selected', 'newer-lock-selected', 'reapplied']:
+            for filename in ('Cargo.toml', 'Cargo.lock'):
+                (self.migration / phase / filename).write_bytes(
+                    (self.migration / 'original' / filename).read_bytes())
+        for path in self.native.glob('*.Cargo.lock'):
+            path.write_bytes((self.migration / 'original/Cargo.lock').read_bytes())
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_installation_requires_matching_release_node_and_binaries(self):
         path = self.root / 'installation.json'

@@ -74,6 +74,10 @@ Keep both result directories from the same trusted run. The publication
 script requires `--native-dir` and rechecks the archive hashes, source and
 installation records, patch lock, six loader reports and ten finalizer
 reports covering Debug and Release. Reduced checks cannot authorize publication.
+Retain the migration snapshots and each test's Cargo.lock with the report.
+Verification compares both inputs after selection, rollback and reapplication,
+checks the registry and patched Tokio identities, and checks that each phase
+uses its own target directory and the expected execution lock in both profiles.
 These local consistency checks depend on the integrity of the runner and files.
 They provide no signature or independent authentication.
 
