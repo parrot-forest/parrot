@@ -77,6 +77,8 @@ class ConsumerGateContracts(unittest.TestCase):
         self.assertIn('python3 scripts/check_release_archives.py', before)
         self.assertIn('--verified-dir "$RUNNER_TEMP/parrot-release"', after.splitlines()[0])
         self.assertIn('--patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"', after.splitlines()[0])
+        for reduced in ['--loader-only', '--resolution-only']:
+            self.assertNotIn(reduced, after.splitlines()[0])
         self.assertIn('python3 scripts/publish_crates.py', after)
 
     def test_actor_gate_compares_named_receipts_with_the_compiled_inventory(self):
@@ -173,7 +175,7 @@ class ConsumerGateContracts(unittest.TestCase):
                     else:
                         self.assertIsNone(dependency, 'pure ABI must not acquire the trace dependency')
 
-    def runtime_receipt(self, passed, failed=0, ignored=0, fault=None):
+    def runtime_receipt(self, passed, failed=0, ignored=0, fault=None, loader_only=False):
         gate = gate_module()
         calls = []
         class Check(gate.Check):
@@ -220,10 +222,13 @@ class ConsumerGateContracts(unittest.TestCase):
             directory = Path(temporary)
             checker = Check(SimpleNamespace(root=ROOT, output_dir=directory / 'evidence',
                                             target_dir=directory / 'target', offline=True,
-                                            resolution_only=False))
+                                            resolution_only=False, loader_only=loader_only))
             with patch.object(gate.platform, 'system', return_value='Linux'), patch.object(gate.platform, 'libc_ver', return_value=('glibc', 'fixture')):
                 try:
                     checker.execute()
+                    report = json.loads((checker.output / 'results.json').read_bytes())
+                    scope = 'synchronous-loader' if loader_only else 'compiled-and-runtime'
+                    self.assertEqual((report['status'], report['scope']), ('passed', scope))
                 finally:
                     consumer = checker.output / 'consumers/newer-registry-lock'
                     self.assertEqual((consumer / 'Cargo.lock').read_bytes(), b'selected')
@@ -233,17 +238,39 @@ class ConsumerGateContracts(unittest.TestCase):
     def test_runtime_gate_accepts_the_complete_extended_suite(self):
         calls = self.runtime_receipt(16)
         stages = [(name, command) for name, command in calls if '--target-dir' in command]
-        self.assertEqual([name for name, _ in stages],
-                         ['newer-lock-selected-run', 'newer-lock-selected-loader', 'newer-lock-selected-progress',
-                          'rollback-run', 'rollback-loader', 'reapplied-run', 'reapplied-loader', 'reapplied-progress'])
+        expected = ['newer-lock-selected', 'rollback', 'reapplied']
+        self.assertEqual([name for name, _ in stages], [
+            phase + suffix + '-' + what for phase in expected for suffix in ['', '-release']
+            for what in ['run', 'loader', 'progress'] if (phase, what) != ('rollback', 'progress')])
         self.assertTrue(all('--locked' in cmd for _, cmd in stages))
         self.assertEqual(len({cmd[cmd.index('--target-dir')+1] for _, cmd in stages}), 3)
+        hosts = ['parrot-abi-loader-patched', 'parrot-app-dylib-patched', 'parrot-node-dylib-patched']
+        self.assertCountEqual([n for n, _ in calls if n.endswith('-progress')], [
+            host + suffix + '-progress' for host in ['newer-lock-selected', 'reapplied', *hosts]
+            for suffix in ['', '-release']])
+        for name, cmd in calls:
+            if cmd[0] in ['test', 'run']:
+                cargo_args = cmd[:cmd.index('--')] if '--' in cmd else cmd
+                self.assertEqual('--release' in cargo_args, '-release-' in name, name)
+                self.assertIn('--locked', cargo_args)
+
+    def test_loader_only_never_claims_finalizer_progress(self):
+        calls = self.runtime_receipt(16, loader_only=True)
+        tests = [(name, cmd) for name, cmd in calls if cmd[0] == 'test']
+        self.assertEqual(len(tests), 6)
+        self.assertTrue(all(name.endswith('-loader') and 'native_loader_roundtrip' in cmd
+                            for name, cmd in tests))
+        self.assertEqual(sum('--release' in cmd for _, cmd in tests), 3)
 
     def test_migration_checks_both_native_suites_and_restored_runtime(self):
-        for fault in ('newer-lock-selected-loader', 'rollback-loader', 'reapplied-loader'):
+        for fault in ('newer-lock-selected-loader', 'rollback-loader', 'reapplied-loader',
+                      'newer-lock-selected-release-loader', 'rollback-release-loader', 'reapplied-release-loader'):
             with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, 'loader receipt'):
                 self.runtime_receipt(16, fault=fault)
-        for fault in ('newer-lock-selected-progress', 'rollback-resolve', 'reapplied-progress'):
+        for fault in ('newer-lock-selected-progress', 'rollback-resolve', 'reapplied-progress',
+                      'newer-lock-selected-release-progress', 'reapplied-release-progress',
+                      'parrot-abi-loader-patched-release-progress', 'parrot-app-dylib-patched-release-progress',
+                      'parrot-node-dylib-patched-release-progress'):
             reason = 'different Tokio' if fault == 'rollback-resolve' else 'contracts must execute'
             with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, reason):
                 self.runtime_receipt(16, fault=fault)

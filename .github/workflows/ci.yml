@@ -176,6 +176,21 @@ jobs:
           name: tokio-contracts-${{ matrix.os }}
           path: ${{ runner.temp }}/tokio-contracts
           if-no-files-found: error
+      - name: Exercise synchronous native loader migration in both profiles
+        if: runner.os == 'macOS'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: |
+          python3 -B scripts/check_native_runtime_dependency.py --loader-only \
+            --output-dir "$RUNNER_TEMP/native-loader" --target-dir "$RUNNER_TEMP/native-loader-build"
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'macOS'
+        with:
+          name: native-loader-macos
+          path: ${{ runner.temp }}/native-loader
+          if-no-files-found: error
 
   cpp-sanitizers:
     name: C++ ASan and UBSan contracts (${{ matrix.os }})
@@ -819,9 +834,9 @@ jobs:
         run: cargo check --locked -p parrot-abi --no-default-features
 
   native-external-consumers:
-    name: Native external consumers and runtime progress
+    name: Native external consumers and runtime progress (Debug and Release)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -840,6 +855,7 @@ jobs:
           cargo fetch --locked
           python3 -B -m unittest discover -s scripts/tests -p test_tokio_patch.py
           python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
+          python3 -B -O -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
           curl -fsSL --retry 3 https://static.crates.io/crates/tokio/tokio-1.53.3.crate -o "$RUNNER_TEMP/upstream.crate"
           python3 scripts/tokio_patch.py --workspace . --upstream "$RUNNER_TEMP/upstream.crate" --output-dir "$RUNNER_TEMP/tokio-bundle"
           mkdir "$RUNNER_TEMP/unpacked"

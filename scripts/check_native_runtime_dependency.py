@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Exercise native runtime dependency protection from independent workspaces.
 
-Full execution requires Linux GNU and a C compiler. --resolution-only verifies
+Full execution requires Linux GNU and a C compiler. --loader-only runs the
+synchronous migration drill without the GNU finalizer probes. --resolution-only verifies
 Cargo resolution, explicitly without claiming compiled/runtime coverage. Logs,
 generated consumers and every intermediate lockfile are retained under a new
 --output-dir. Cargo uses two build jobs, including metadata/update invocations.
@@ -58,6 +59,8 @@ class Check:
         self.output.mkdir(parents=True, exist_ok=False)
         self.env = dict(os.environ, CARGO_BUILD_JOBS='2')
         self.env.pop('CARGO_REGISTRY_TOKEN', None)
+        self.env.pop('RUST_TEST_NOCAPTURE', None)
+        self.loader_only = getattr(args, 'loader_only', False)
         self.env['CARGO_TARGET_DIR'] = str(args.target_dir.resolve())
         self.commands = []
         self.resolutions = []
@@ -125,8 +128,9 @@ class Check:
         return base.with_suffix('.stdout').read_text(), base.with_suffix('.stderr').read_text()
 
     def save(self, status, error=None):
+        scope = 'synchronous-loader' if self.loader_only else 'compiled-and-runtime'
         report = dict(status=status, archives=self.hashes,
-                      scope='resolution' if self.args.resolution_only else 'compiled-and-runtime',
+                      scope='resolution' if self.args.resolution_only else scope,
                       cargo_build_jobs=2, commands=self.commands, resolutions=self.resolutions, error=error)
         (self.output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
 
@@ -138,24 +142,35 @@ class Check:
             (directory / path).write_bytes(content)
         return files
 
+    def run_consumer(self, label, consumer, *, progress=False, migration=False):
+        target = []
+        if migration:
+            directory = Path(self.env['CARGO_TARGET_DIR']) / 'migration' / label
+            target = ['--target-dir', str(directory)]
+        profiles = [('', [])]
+        if migration or progress:
+            profiles.append(('-release', ['--release']))
+        for suffix, flags in profiles:
+            name = label + suffix
+            options = ['--locked', *target, *flags]
+            self.run(name + '-run', consumer, ['run', *options])
+            if migration:
+                output, _ = self.run(name + '-loader', consumer,
+                                     ['test', *options, '--test', 'native_loader_roundtrip', '--',
+                                      '--show-output', '--format=pretty', '--color=never'])
+                verify_loader(output)
+            if progress:
+                output, _ = self.run(name + '-progress', consumer,
+                                     ['test', *options, '--test', 'native_runtime_progress', '--',
+                                      '--test-threads=1', '--format=pretty', '--color=never'])
+                verify_native(output)
+
     def check_migration(self, consumer, original, seed):
         selected = self.snapshot('selected', consumer)
         require(all(selected[p] != original[p] for p in original), 'migration did not change both inputs')
-        targets = Path(self.env['CARGO_TARGET_DIR']) / 'migration'
-
-        def loader(label):
-            output, _ = self.run(label + '-loader', consumer,
-                                 ['test', '--locked', '--target-dir', str(targets / label),
-                                  '--test', 'native_loader_roundtrip', '--', '--show-output', '--color=never'])
-            verify_loader(output)
 
         def run_selected(label):
-            target = ['--target-dir', str(targets / label)]
-            self.run(label + '-run', consumer, ['run', '--locked', *target])
-            loader(label)
-            stdout, _ = self.run(label + '-progress', consumer,
-                                 ['test', '--locked', *target, '--test', 'native_runtime_progress'])
-            verify_native(stdout)
+            self.run_consumer(label, consumer, migration=True, progress=not self.loader_only)
             require(self.snapshot(label, consumer) == selected, 'native inputs changed during execution')
 
         run_selected('newer-lock-selected')
@@ -168,8 +183,7 @@ class Check:
             require([p['id'] for p in restored if p['name'] == 'tokio'] == [seed['id']],
                     'rollback selected a different Tokio')
             # The original public lock exercises synchronous loading only.
-            self.run('rollback-run', consumer, ['run', '--locked', '--target-dir', str(targets / 'rollback')])
-            loader('rollback')
+            self.run_consumer('rollback', consumer, migration=True)
             require(self.snapshot('rollback', consumer) == original, 'rollback changed the original inputs')
         finally:
             for path, content in selected.items():
@@ -295,9 +309,9 @@ class Check:
                                                          source=p['source']) for p in packages]))
 
     def execute(self):
-        if not self.args.resolution_only:
+        if not self.args.resolution_only and not self.loader_only:
             require(platform.system() == 'Linux' and platform.libc_ver()[0] == 'glibc',
-                    'full native contracts require Linux GNU; use --resolution-only elsewhere')
+                    'full native contracts require Linux GNU; use --loader-only or --resolution-only elsewhere')
         builds = []
         for package, features, native in CASES:
             plain = package + '-' + ('-'.join(features) or 'default') + '-public'
@@ -356,12 +370,9 @@ class Check:
 
         if not self.args.resolution_only:
             self.check_migration(consumer, original, tokio[0])
+        if not self.args.resolution_only and not self.loader_only:
             for name, consumer, native in builds:
-                self.run(name + '-run', consumer, ['run', '--locked'])
-                if native:
-                    stdout, _ = self.run(name + '-progress', consumer,
-                                         ['test', '--locked', '--test', 'native_runtime_progress'])
-                    verify_native(stdout)
+                self.run_consumer(name, consumer, progress=native)
         self.save('passed')
 
 
@@ -373,7 +384,9 @@ def main():
     parser.add_argument('--patch-dir', type=Path, help='use a verified extracted Tokio source directory')
     parser.add_argument('--verified-dir', type=Path, help='test Parrot from the verified release archives')
     parser.add_argument('--offline', action='store_true')
-    parser.add_argument('--resolution-only', action='store_true')
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--resolution-only', action='store_true')
+    scope.add_argument('--loader-only', action='store_true', help='run resolution and synchronous ABI migration only')
     args = parser.parse_args()
     checker = Check(args)
     try:

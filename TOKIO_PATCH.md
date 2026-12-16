@@ -70,15 +70,22 @@ The external ABI example starts from a registry Tokio 1.53.2 lock. The
 check selects the reviewed patch, restores the original manifest and lock,
 then reapplies the selected pair. Each phase uses its own build directory.
 The pairs under `migration/` must match byte for byte after restoration.
-Each phase loads a private C fixture twice through the public Parrot ABI.
+Each phase runs in Debug and Release. In each profile it loads a private C
+fixture twice through the public Parrot ABI.
 The test checks binary replies, quarantine, explicit and automatic drain,
 destruction and finalizer completion. Both patched phases additionally run
-all 16 progress tests while an independent C finalizer holds the loader lock.
+all 16 progress tests per profile while an independent C finalizer holds the
+loader lock. The independent patched ABI, App and Node consumers must also
+pass those 16 probes in each profile.
 
 The registry rollback checks synchronous loading only. It cannot certify
 runtime progress during concurrent unload. Production rollback for a native
 host still needs the previously validated patched application and runtime.
-The `--resolution-only` mode skips compilation, loading and rollback.
+On macOS, add `--loader-only` for the three-phase synchronous ABI drill
+with a C compiler. Its report uses the `synchronous-loader` scope. It skips
+GNU finalizer progress and the separate consumer executables. Only the full
+Linux GNU run qualifies for release. The `--resolution-only` mode skips
+compilation, loading and rollback.
 
 ## Maintenance
 

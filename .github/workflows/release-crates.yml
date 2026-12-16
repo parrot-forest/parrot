@@ -62,7 +62,8 @@ jobs:
           CARGO_INCREMENTAL: 0
         run: python3 scripts/check_release_archives.py --release-install --output-dir "$RUNNER_TEMP/parrot-release"
 
-      - name: Exercise external consumers against the release archives
+      - name: Exercise external native consumers in Debug and Release against the release archives
+        id: native_contracts
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
           CARGO_PROFILE_TEST_DEBUG: 0
@@ -70,6 +71,13 @@ jobs:
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py -v
           python3 scripts/check_native_runtime_dependency.py --verified-dir "$RUNNER_TEMP/parrot-release" --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.native_contracts.outcome != 'skipped'
+        with:
+          name: release-native-consumer-contracts
+          path: ${{ runner.temp }}/native-consumer-contracts
+          if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         with:
