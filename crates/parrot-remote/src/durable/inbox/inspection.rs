@@ -73,11 +73,7 @@ impl TransactionalInbox {
         };
         if let Some(pending) = pending {
             let message = pending.message;
-            if store.prepare(&message)?.is_none() {
-                return Err(InboxError::Storage(
-                    "pending sequence already committed".into(),
-                ));
-            }
+            store.prepare_pending(&message)?;
             if message.source == source
                 && message.session == session
                 && message.sequence == sequence

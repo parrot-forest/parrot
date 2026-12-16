@@ -87,6 +87,62 @@ fn duplicates_must_not_collapse_into_an_apparently_valid_total() {
     reject(2, &[], &[row("a", 1), row("a", 2)]);
 }
 
+#[tokio::test]
+async fn invalid_pending_envelope_cannot_discard_a_recovery_file() {
+    for (sequence, receiver) in [(1, "node"), (3, "node"), (2, "other")] {
+        let dir = checkpoint(1, &[row("a", 1)], &[]);
+        let path = dir.path();
+        let limits = InboxLimits::default();
+        let (store, _) =
+            Store::open(path.into(), "node".into(), "/orders".into(), None, limits).unwrap();
+        let message = DurableEnvelope {
+            source: "sender".into(),
+            session: "a".into(),
+            sequence,
+            receiver: receiver.into(),
+            path: "/orders".into(),
+            type_key: "append".into(),
+            payload: Bytes::from_static(b"A"),
+        };
+        store
+            .write(&store.saved, snapshot::Write::Accept(&message))
+            .unwrap();
+        drop(store);
+        let main = fs::read(path.join("inbox.state")).unwrap();
+        let next = path.join("inbox.next");
+        fs::write(&next, b"preserve").unwrap();
+        let error = inspect(path, "a", 2).unwrap_err();
+        let result =
+            TransactionalInbox::open(path, "node", "/orders", Bytes::new(), limits, |_, _| {
+                panic!("invalid pending input reached a handler")
+            })
+            .await;
+        for failure in [
+            error,
+            result.err().expect("invalid pending input was accepted"),
+        ] {
+            match (sequence, failure) {
+                (1, InboxError::Storage(e)) => assert_eq!(e, "pending sequence already committed"),
+                (
+                    3,
+                    InboxError::Gap {
+                        expected: 2,
+                        received: 3,
+                    },
+                ) => {}
+                (2, InboxError::Invalid(e)) => assert_eq!(e, "receiver binding mismatch"),
+                (_, other) => panic!("unexpected recovery error: {other}"),
+            }
+        }
+        assert!(
+            next.exists(),
+            "removed recovery file before validating pending input"
+        );
+        assert_eq!(fs::read(&next).unwrap(), b"preserve");
+        assert_eq!(fs::read(path.join("inbox.state")).unwrap(), main);
+    }
+}
+
 #[test]
 fn seal_retry_must_validate_even_without_the_live_snapshot() {
     let dir = checkpoint(3, &[row("a", 1)], &[row("a", 2)]);

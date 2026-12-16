@@ -410,12 +410,9 @@ impl TransactionalInbox {
                         if let Some(schema) = migration {
                             store.migrate_state(schema, pending.is_some())?;
                         }
-                        if let Some(pending) = pending {
-                            let saved = store.prepare(&pending.message)?.ok_or_else(|| {
-                                InboxError::Storage("pending sequence already committed".into())
-                            })?;
+                        if let Some(Recovery { pending, prepared }) = pending {
                             parrot_api::trace::in_scope(pending.context, || {
-                                store.commit(saved, &pending.message, transition.value())
+                                store.commit(prepared, &pending.message, transition.value())
                             })?;
                         }
                         status_tx.send_replace(store.view());
@@ -560,6 +557,11 @@ struct Saved {
     #[serde(skip)]
     retired: Arc<Watermarks>,
 }
+struct Recovery {
+    pending: snapshot::Pending,
+    prepared: Saved,
+}
+
 struct Store {
     directory: PathBuf,
     saved: Saved,
@@ -579,6 +581,7 @@ fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
             match std::fs::symlink_metadata(main) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    transfer::require_no_transfer_history(directory)?;
                     temp.write_all(INITIALIZING).map_err(storage)?;
                     temp.rewind().map_err(storage)?;
                 }
@@ -649,7 +652,7 @@ impl Store {
         path: String,
         initial: Option<Bytes>,
         limits: InboxLimits,
-    ) -> Result<(Self, Option<snapshot::Pending>), InboxError> {
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
         let main = directory.join("inbox.state");
         if initial.is_some() {
             let mut builder = std::fs::DirBuilder::new();
@@ -690,6 +693,8 @@ impl Store {
                         "missing committed snapshot; restore inbox.state".into(),
                     ));
                 }
+                // Also cover a pre-existing or interrupted initialization.
+                transfer::require_no_transfer_history(&directory)?;
                 match std::fs::symlink_metadata(&next) {
                     Ok(_) => {
                         return Err(InboxError::Storage(
@@ -721,6 +726,15 @@ impl Store {
             limits,
             owner,
         };
+        // Check the admission against the committed watermarks before cleanup.
+        // A pending transaction cannot change schemas before it is replayed.
+        let pending = pending
+            .map(|pending| {
+                store
+                    .prepare_pending(&pending.message)
+                    .map(|prepared| Recovery { pending, prepared })
+            })
+            .transpose()?;
         if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
@@ -841,6 +855,11 @@ impl Store {
         }
         Ok(())
     }
+    fn prepare_pending(&self, message: &DurableEnvelope) -> Result<Saved, InboxError> {
+        self.prepare(message)?
+            .ok_or_else(|| InboxError::Storage("pending sequence already committed".into()))
+    }
+
     fn prepare(&self, message: &DurableEnvelope) -> Result<Option<Saved>, InboxError> {
         if message.receiver != self.saved.node || message.path != self.saved.path {
             return Err(InboxError::Invalid("receiver binding mismatch".into()));

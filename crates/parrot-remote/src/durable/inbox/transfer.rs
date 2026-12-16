@@ -56,20 +56,37 @@ fn marker(id: Uuid) -> String {
     format!("PINBOX-RECEIVE1:{id}")
 }
 
+// A partial restore can lose the owner marker while retaining proof of an
+// earlier handoff. Never create a second receiver from such a directory.
+pub(super) fn require_no_transfer_history(dir: &Path) -> Result<(), InboxError> {
+    if exists(&dir.join(RECEIVED))? {
+        return Err(InboxError::Storage(
+            "missing inbox state with a retained transfer receipt".into(),
+        ));
+    }
+    for entry in fs::read_dir(dir).map_err(storage)? {
+        let name = entry.map_err(storage)?.file_name();
+        if name.as_encoded_bytes().starts_with(b"inbox.sealed-") {
+            return Err(InboxError::Storage(
+                "cannot initialize a sealed inbox directory".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepare an existing private, unused directory. The lock marker keeps old
 /// and new runtimes from initializing an empty business state during transfer.
 pub fn prepare(directory: &Path) -> Result<Uuid, InboxError> {
     let dir = directory.canonicalize().map_err(storage)?;
     let lock = dir.join(LOCK);
     if !exists(&lock)? {
-        if exists(&dir.join("inbox.state"))?
-            || exists(&dir.join("inbox.next"))?
-            || exists(&dir.join(RECEIVED))?
-        {
+        if exists(&dir.join("inbox.state"))? || exists(&dir.join("inbox.next"))? {
             return Err(InboxError::Invalid(
                 "destination already contains inbox state".into(),
             ));
         }
+        require_no_transfer_history(&dir)?;
         create(&lock, marker(Uuid::new_v4()).as_bytes())?;
     }
     let _owner = existing_owner(&dir)?;
@@ -103,6 +120,20 @@ fn installed_revision(dir: &Path, receipt: &str) -> Result<u64, InboxError> {
         .ok_or_else(|| InboxError::Invalid("destination contains a different transfer".into()))
 }
 
+fn sealed_owner(dir: &Path) -> Result<WalOwner, InboxError> {
+    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
+        return Err(InboxError::Invalid("invalid sealed inbox directory".into()));
+    }
+    let owner = existing_owner(dir)?;
+    if owner.file.metadata().map_err(storage)?.len() != 0
+        || exists(&dir.join("inbox.state"))?
+        || exists(&dir.join("inbox.next"))?
+    {
+        return Err(InboxError::Invalid("source inbox is not sealed".into()));
+    }
+    Ok(owner)
+}
+
 /// Inspect a previously installed group member after its next handoff.
 /// Bind the directory to its original installation even after upload.
 /// `None` means the export is unavailable locally, for example after upload.
@@ -116,16 +147,7 @@ pub fn retained_seal_receipt(
     limits: InboxLimits,
 ) -> Result<Option<String>, InboxError> {
     limits.validate()?;
-    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
-        return Err(InboxError::Invalid("invalid sealed inbox directory".into()));
-    }
-    let owner = existing_owner(dir)?;
-    if owner.file.metadata().map_err(storage)?.len() != 0
-        || exists(&dir.join("inbox.state"))?
-        || exists(&dir.join("inbox.next"))?
-    {
-        return Err(InboxError::Invalid("source inbox is not sealed".into()));
-    }
+    let _owner = sealed_owner(dir)?;
     let revision = installed_revision(dir, installed_receipt)?;
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     if !exists(&sealed)? {
@@ -193,8 +215,8 @@ pub fn lock_for_seal(
         }
         store.owner
     } else {
-        let owner = existing_owner(dir)?;
-        if exists(&main)? || !exists(&sealed)? {
+        let owner = sealed_owner(dir)?;
+        if !exists(&sealed)? {
             return Err(InboxError::Invalid("no matching sealed source".into()));
         }
         owner
@@ -412,11 +434,7 @@ pub fn receive(
         owner: transfer.owner,
     };
     if let Some(pending) = pending {
-        if store.prepare(&pending.message)?.is_none() {
-            return Err(InboxError::Storage(
-                "pending sequence already committed".into(),
-            ));
-        }
+        store.prepare_pending(&pending.message)?;
     }
     store.owner.file.sync_all().map_err(storage)?;
     sync(dir)?;

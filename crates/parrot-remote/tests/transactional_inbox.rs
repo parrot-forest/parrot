@@ -3,6 +3,8 @@
 mod exact_child;
 #[path = "transactional_inbox/fault_cycles.rs"]
 mod fault_cycles;
+#[path = "transactional_inbox/transfer_fencing.rs"]
+mod transfer_fencing;
 
 use bytes::Bytes;
 use parrot_remote::{
