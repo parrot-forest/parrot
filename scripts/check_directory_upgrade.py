@@ -51,25 +51,72 @@ def extract_prior(archive, prior):
         source.extractall(prior, filter='data')
 
 
-def build(root, work, old, release):
-    mode = ['--release'] if release else []
-    command = ['cargo', 'build', '--locked', '--message-format=json-render-diagnostics',
-               '--target-dir', str(work / 'target'), *mode, '-p', 'parrot-remote', '--lib']
-    if not old:
-        command.extend(['-p', 'parrot-node', '--bin', 'parrot-membership'])
-    result = subprocess.run(command, cwd=root, check=True, text=True, stdout=subprocess.PIPE)
+def collect_artifacts(output, root, profile, executables, first):
+    node = root / 'crates/parrot-node'
+    remote = root / 'crates/parrot-remote'
     artifacts = {}
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         event = json.loads(line)
         if event['reason'] != 'compiler-artifact':
             continue
-        manifest = Path(event['manifest_path']).resolve()
-        name = event['target']['name']
-        if name == 'parrot_remote' and manifest == root / 'crates/parrot-remote/Cargo.toml':
-            library, = [Path(p) for p in event['filenames'] if p.endswith('.rlib')]
-            artifacts['library'] = library
-        if name == 'parrot-membership' and manifest == root / 'crates/parrot-node/Cargo.toml':
-            artifacts['cli'] = Path(event['executable'])
+        target = event['target']
+        name = target['name']
+        if name == 'parrot_remote':
+            crate, source = remote, 'src/lib.rs'
+            require(target['kind'] == ['lib'], 'unexpected remote library kind')
+            require(not first or event['fresh'] is False, 'unexpected cached remote library')
+            path, = [Path(p) for p in event['filenames'] if p.endswith('.rlib')]
+            name = 'library'
+        elif name in executables:
+            crate = node
+            kind, source = executables[name]
+            require(target['kind'] == [kind] and event.get('executable'), f'wrong target: {name}')
+            path = Path(event['executable'])
+            require(str(path) in event['filenames'], f'unlisted executable: {name}')
+        else:
+            continue
+        require(name not in artifacts, f'duplicate artifact: {name}')
+        require(Path(event['manifest_path']).resolve() == crate / 'Cargo.toml'
+                and Path(target['src_path']).resolve() == crate / source, f'wrong source: {name}')
+        require(path.is_file() and path.resolve().is_relative_to(profile), f'wrong output: {name}')
+        artifacts[name] = path
+    require(set(artifacts) == {'library', *executables}, f'incomplete build: {list(artifacts)}')
+    return artifacts
+
+
+def cargo(root, work, old, release, args, executables, first=False):
+    # Cargo can report a path dependency from the new checkout as fresh even
+    # when its cached object came from a different root with the same version.
+    target = work / ('old-target' if old else 'current-target')
+    if first:
+        target.mkdir()
+    require(target.is_dir() and target.resolve() == target, 'invalid build directory')
+    command = ['cargo', *args, '--locked', '--message-format=json-render-diagnostics',
+               '--target-dir', str(target)]
+    if release:
+        command.append('--release')
+    # build.build-dir can otherwise redirect intermediate objects and fingerprints.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
+    result = subprocess.run(command, cwd=root, env=env, check=True, text=True, stdout=subprocess.PIPE)
+    profile = target / ('release' if release else 'debug')
+    return collect_artifacts(result.stdout, root, profile, executables, first)
+
+
+def library_hashes(old, current):
+    hashes = dict(old=digest(old), current=digest(current))
+    require(hashes['old'] != hashes['current'], 'identical historical and current remote libraries')
+    return hashes
+
+
+CLI = ('bin', 'src/bin/parrot-membership.rs')
+NODE = ('bin', 'src/main.rs')
+
+
+def build(root, work, old, release):
+    args = ['build', '-p', 'parrot-remote', '--lib']
+    if not old:
+        args.extend(['-p', 'parrot-node', '--bin', 'parrot-membership'])
+    artifacts = cargo(root, work, old, release, args, {} if old else {'parrot-membership': CLI}, first=True)
     library = artifacts['library']
     binary = work / ('historical-reader' if old else 'current-reader')
     rustc = ['rustc', '--edition', '2021', str(DRIVER), '--extern', f'parrot_remote={library}',
@@ -79,7 +126,7 @@ def build(root, work, old, release):
     if release:
         rustc.append('-O')
     subprocess.run(rustc, check=True, cwd=root)
-    return binary, artifacts.get('cli')
+    return binary, artifacts.get('parrot-membership'), library
 
 
 VOTERS = ('a', 'b', 'c')
@@ -265,38 +312,21 @@ def process_events(path):
 
 
 def exercise_processes(prior, work, release):
-    def binaries(root, args):
-        command = ['cargo', *args, '--locked', '--message-format=json-render-diagnostics',
-                   '--target-dir', str(work / 'target'), '-p', 'parrot-node']
-        if release:
-            command.append('--release')
-        result = subprocess.run(command, cwd=root, check=True, text=True, stdout=subprocess.PIPE)
-        paths = {}
-        remote = set()
-        for line in result.stdout.splitlines():
-            event = json.loads(line)
-            if event['reason'] != 'compiler-artifact':
-                continue
-            manifest = Path(event['manifest_path']).resolve()
-            if event['target']['name'] == 'parrot_remote':
-                remote.add(manifest)
-            if event.get('executable') and manifest == root / 'crates/parrot-node/Cargo.toml':
-                paths[event['target']['name']] = Path(event['executable'])
-        require(remote == {root / 'crates/parrot-remote/Cargo.toml'}, f'unexpected remote library: {remote}')
-        return paths
-
     # Add a consumer to the temporary checkout without changing its lockfile or manifests.
     example = prior / 'crates/parrot-node/examples' / PRIOR_CLIENT.name
     example.parent.mkdir(exist_ok=True)
     with example.open('xb') as stream:
         stream.write(PRIOR_CLIENT.read_bytes())
-    historical = binaries(prior, ['build', '--bin', 'parrot-node', '--example', example.stem])
-    # Cargo places both revisions in the same profile directory.
-    old = work / 'historical-node'
-    shutil.copy2(historical['parrot-node'], old)
-    client = work / 'historical-client'
-    shutil.copy2(historical[example.stem], client)
-    current = binaries(ROOT, ['test', '--no-run', '--test', 'directory_cluster_process'])
+    historical = cargo(prior, work, True, release,
+                       ['build', '-p', 'parrot-node', '--bin', 'parrot-node', '--example', example.stem],
+                       {'parrot-node': NODE, example.stem: ('example', 'examples/' + example.name)})
+    old = historical['parrot-node']
+    client = historical[example.stem]
+    current = cargo(ROOT, work, False, release,
+                    ['test', '-p', 'parrot-node', '--no-run', '--test', 'directory_cluster_process'],
+                    {'parrot-node': NODE, 'parrot-membership': CLI,
+                     'directory_cluster_process': ('test', 'tests/directory_cluster_process.rs')})
+    libraries = library_hashes(historical['library'], current['library'])
     artifacts = dict(old=digest(old), client=digest(client), current=digest(current['parrot-node']),
                      cli=digest(current['parrot-membership']),
                      test=digest(current['directory_cluster_process']))
@@ -309,7 +339,7 @@ def exercise_processes(prior, work, release):
                    env=dict(os.environ, PARROT_DIRECTORY_PRIOR_NODE=str(old),
                             PARROT_DIRECTORY_PRIOR_CLIENT=str(client),
                             PARROT_DIRECTORY_UPGRADE_RECEIPT=str(receipt)))
-    return dict(binaries=artifacts, driver=digest(example), events=process_events(receipt))
+    return dict(binaries=artifacts, libraries=libraries, driver=digest(example), events=process_events(receipt))
 
 
 def main():
@@ -329,9 +359,10 @@ def main():
                             REVISION, '--', *INPUTS], cwd=args.history, check=True)
         prior = work / 'prior'
         extract_prior(archive, prior)
-        old, _ = build(prior, work, True, args.release)
-        current, cli = build(ROOT, work, False, args.release)
+        old, _, old_library = build(prior, work, True, args.release)
+        current, cli, current_library = build(ROOT, work, False, args.release)
         results = dict(revision=REVISION, manifest=MANIFEST, release=args.release,
+                       libraries=library_hashes(old_library, current_library),
                        driver=digest(DRIVER), old=digest(old), current=digest(current), cli=digest(cli))
         for kind in ('journal', 'snapshot'):
             results[kind] = exercise(work / kind, kind, old, current, cli)

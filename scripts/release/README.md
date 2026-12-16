@@ -67,7 +67,14 @@ python3 scripts/check_directory_upgrade.py --release --output /tmp/directory-rel
 ```
 
 The check requires Linux or macOS, Python 3.12 and the pinned Rust toolchain.
-It verifies the old source inventory before compiling it. Both single-voter
+It verifies the old source inventory before compiling it. Each revision gets
+its own empty Cargo target and intermediate build directory. The check verifies
+the source and output paths reported by Cargo and rejects a cached first build
+of `parrot-remote`. The `libraries` and `processes.libraries` fields record the
+old and current library SHA-256 hashes for the reader and node builds respectively.
+Each pair must differ. The two stages can use different feature sets.
+
+Both single-voter
 and three-voter groups start with a journal (PRAFT02) or a checkpoint with a
 later log entry (PRAFT03). Both formats carry business entries and request
 receipts. The current membership CLI converts each replica to PRAFT04.

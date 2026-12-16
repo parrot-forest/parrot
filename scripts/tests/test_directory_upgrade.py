@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import io
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -15,6 +16,70 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class HistoryChecks(unittest.TestCase):
+    def test_same_version_path_crates_execute_their_own_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td).resolve()
+            driver = work / 'driver.rs'
+            driver.write_text('fn main() { println!("{}", parrot_remote::value()) }')
+            prior, current = work / 'prior', work / 'current'
+            for root, value in [(prior, 11), (current, 22)]:
+                remote = root / 'crates/parrot-remote'
+                node = root / 'crates/parrot-node'
+                (remote / 'src').mkdir(parents=True)
+                (node / 'src/bin').mkdir(parents=True)
+                (root / 'Cargo.toml').write_text('[workspace]\nresolver="2"\nmembers=["crates/*"]\n')
+                for crate in [remote, node]:
+                    (crate / 'Cargo.toml').write_text(
+                        f'[package]\nname="{crate.name}"\nversion="0.1.0"\nedition="2021"\n'
+                    )
+                (remote / 'src/lib.rs').write_text(f'pub fn value() -> u32 {{ {value} }}')
+                (node / 'src/bin/parrot-membership.rs').write_text('fn main() {}')
+                subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=root, check=True)
+                # A restored checkout can predate the first build.
+                for source in root.rglob('*.rs'):
+                    os.utime(source, (1_600_000_000, 1_600_000_000))
+            shared = str(work / 'shared')
+            with patch.object(upgrade, 'DRIVER', driver), patch.dict(
+                    os.environ, CARGO_TARGET_DIR=shared, CARGO_BUILD_BUILD_DIR=shared):
+                old = upgrade.build(prior, work, True, False)[0]
+                new = upgrade.build(current, work, False, False)[0]
+            self.assertEqual(subprocess.check_output([old]), b'11\n')
+            self.assertEqual(subprocess.check_output([new]), b'22\n')
+            self.assertFalse(Path(shared).exists())
+
+    def test_library_must_come_from_expected_build_and_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            profile = root / 'current-target/debug'
+            profile.mkdir(parents=True)
+            library = profile / 'libparrot_remote.rlib'
+            library.write_bytes(b'current')
+            outside = root / 'previous.rlib'
+            outside.write_bytes(library.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'identical'):
+                upgrade.library_hashes(outside, library)
+            remote = root / 'crates/parrot-remote'
+            target = dict(kind=['lib'], name='parrot_remote', src_path=str(remote / 'src/lib.rs'))
+            event = dict(reason='compiler-artifact', manifest_path=str(remote / 'Cargo.toml'),
+                         target=target, filenames=[str(library)], fresh=False)
+
+            def collect(*events, first=True):
+                stream = '\n'.join(json.dumps(e) for e in events)
+                return upgrade.collect_artifacts(stream, root, profile, {}, first)
+
+            self.assertEqual(collect(event), {'library': library})
+            self.assertEqual(collect(dict(event, fresh=True), first=False), {'library': library})
+            for bad in [(), (event, event), (dict(event, fresh=True),),
+                        (dict(event, filenames=[str(outside)]),),
+                        (dict(event, manifest_path=str(root / 'Cargo.toml')),),
+                        (dict(event, target=dict(target, src_path=str(root / 'lib.rs'))),)]:
+                with self.subTest(events=bad), self.assertRaises(ValueError):
+                    collect(*bad)
+            library.unlink()
+            library.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, 'wrong output'):
+                collect(event, first=False)
+
     def test_missing_partial_or_inconsistent_process_evidence_fails(self):
         with tempfile.TemporaryDirectory() as td:
             receipt = Path(td) / 'process.json'
