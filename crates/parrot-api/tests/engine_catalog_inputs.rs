@@ -1,4 +1,7 @@
 //! Public catalog calls preserve callback panics while separately owning inputs.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::engine::{
     self, AsyncEngineCatalog, AsyncEngineRuntime, BoxedActorRefErased, EngineCatalog,
     EngineRuntime, ErasedActor, InstanceConfig, RuntimeActor, SpawnOptions,
@@ -365,27 +368,12 @@ fn isolated(name: &str, body: impl FnOnce()) {
     let _guard = ISOLATION_LOCK
         .lock()
         .expect("catalog isolation lock was poisoned");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_CATALOG_INPUT_CASE", name)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "catalog input child failed: {name}: {status}"
-            );
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("catalog input callback deadlocked: {name}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_CATALOG_INPUT_CASE",
+        name.as_ref(),
+        std::time::Duration::from_secs(30),
+    );
 }
 macro_rules! operation {
     ($module:ident, $asynchronous:expr, $insert:expr) => {

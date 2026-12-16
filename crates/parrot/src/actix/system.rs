@@ -1264,7 +1264,6 @@ impl ActixActorSystem {
                                     retirement = Err(error.clone());
                             status = Outcome::Failed(error);
                         }
-                        remove_registration(&registry, &path, &control);
                         drop(failure_policy);
                         let reason = match (&status, escalated) {
                             (Outcome::Failed(current), Some(original)) if current.same_error(&original) => Some(parrot_api::supervisor::DeathReason::Escalated(crate::error_receipt::actor_summary(&original))),
@@ -1272,10 +1271,7 @@ impl ActixActorSystem {
                         };
                         Some((status, reason, retirement))
                     }
-                    Err(_) => {
-                        remove_registration(&registry, &path, &control);
-                        None
-                    }
+                    Err(_) => None,
                 }
             };
             tokio::pin!(cleanup);
@@ -1296,7 +1292,12 @@ impl ActixActorSystem {
             match execution {
                 Some((status, reason, retirement)) => {
                     let outcome = status.clone().result();
-                    let notification = control.lifetime.finish(retirement);
+                    let registry_for_finish = registry.clone();
+                    let path_for_finish = path.clone();
+                    let control_for_finish = control.clone();
+                    let notification = control.lifetime.finish_with(retirement, move || {
+                        remove_registration(&registry_for_finish, &path_for_finish, &control_for_finish);
+                    });
                     let reason = reason.unwrap_or_else(|| crate::actix::lifecycle::death_reason_from_result(&outcome, control.deadline_was_enforced()));
                     if !timed_out {
                         crate::owned_payload::publish_watch(&finished, status.clone());
@@ -1308,6 +1309,7 @@ impl ActixActorSystem {
                     }, control.timeout).await;
                 }
                 None => {
+                    remove_registration(&registry, &path, &control);
                     control.death_watch.abandon();
                     if !timed_out {
                         crate::owned_payload::publish_watch(

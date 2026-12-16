@@ -1,5 +1,8 @@
 #![cfg(feature = "runtime")]
 
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_wasm::{
     runtime::{GuestSpan, GuestSpanStatus, GuestTrace, WasmComponent, WasmRuntime},
     ComponentError, HostCtx, TraceParent, WasmConfig,
@@ -236,28 +239,13 @@ early_cases!(
 fn child_parent_failure(test: &str, bad_span: usize) {
     const CHILD: &str = "PARROT_RECORDING_OWNER_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env(CHILD, "1")
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "recording ownership child failed: {status}"
-                );
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("recording ownership child timed out");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        exact_child::run_blocking(
+            test,
+            CHILD,
+            "1".as_ref(),
+            std::time::Duration::from_secs(30),
+        );
+        return;
     }
     let runtime = runtime();
     let mut guest = runtime

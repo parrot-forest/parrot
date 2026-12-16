@@ -40,6 +40,72 @@ fn failing_observer() -> Arc<Observer> {
 }
 
 #[test]
+fn cancelled_first_waiter_leaves_the_only_wake_for_a_survivor() {
+    let state = TypedChannelState::default();
+    let (tx, rx) = flume::bounded(1);
+    for id in 0..16 {
+        futures::executor::block_on(state.enqueue(&tx, id)).unwrap();
+        assert_eq!(rx.try_recv(), Ok(id));
+        state.notify_capacity();
+    }
+    tx.try_send(16).unwrap();
+    let cancelled = Arc::new(Observer::default());
+    let mut first = Box::pin(state.enqueue(&tx, 17));
+    assert!(poll(first.as_mut(), &cancelled).is_pending());
+    drop(first);
+    let survivor = Arc::new(Observer::default());
+    let mut second = Box::pin(state.enqueue(&tx, 18));
+    assert!(poll(second.as_mut(), &survivor).is_pending());
+    assert_eq!(rx.try_recv(), Ok(16));
+    state.notify_capacity();
+    assert_eq!(cancelled.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(survivor.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        poll(second.as_mut(), &survivor),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rx.try_recv(), Ok(18));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_full_races_a_single_dequeue_or_seal_without_a_second_wake() {
+    // Each iteration starts cold. Keep both channel ends alive so dropping a
+    // peer cannot accidentally rescue a lost wake.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for i in 0..512 {
+            let state = Arc::new(TypedChannelState::default());
+            let (tx, rx) = flume::bounded(1);
+            tx.try_send(i).unwrap();
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            let sender = {
+                let gate = gate.clone();
+                let state = state.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    gate.wait().await;
+                    state.enqueue(&tx, i + 1).await
+                })
+            };
+            gate.wait().await;
+            if i % 2 == 0 {
+                assert_eq!(rx.try_recv(), Ok(i));
+                state.notify_capacity();
+                sender.await.unwrap().unwrap();
+                assert_eq!(rx.try_recv(), Ok(i + 1));
+            } else {
+                state.seal_business();
+                assert!(matches!(sender.await.unwrap(), Err(ActorError::Stopped)));
+                assert_eq!(rx.try_recv(), Ok(i));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    })
+    .await
+    .expect("cold mailbox admission lost its only wake");
+}
+
+#[test]
 fn receiver_notification_preserves_committed_send() {
     let state = TypedChannelState::default();
     let (tx, rx) = flume::bounded(1);

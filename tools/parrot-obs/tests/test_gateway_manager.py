@@ -129,6 +129,17 @@ class Ownership(unittest.TestCase):
             self.assertTrue(port_free(port))
         self.assertFalse(manager.owner_active(self.directory))
 
+    def test_business_exec_inherits_only_standard_streams(self):
+        for entry in self.config['gateways']:
+            entry['python_entrypoint'] = entry['name'] == 'ray'
+            record = self.directory / (entry['name'] + '.fds')
+            entry['command'] += ['--mode', 'exec-descriptors', '--tag', str(record)]
+        manager.start(self.config)
+        for entry in self.config['gateways']:
+            with self.subTest(gateway=entry['name']):
+                record = self.directory / (entry['name'] + '.fds')
+                self.assertEqual(json.loads(record.read_text()), [0, 1, 2])
+
     def test_inline_runtime_abrupt_exit_is_not_masked_by_watchdog_control_socket(self):
         entry = self.config['gateways'][0]
         entry['python_entrypoint'] = True

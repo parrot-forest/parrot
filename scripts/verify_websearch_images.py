@@ -441,13 +441,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--skip-build', action='store_true')
     parser.add_argument('--image-prefix')
-    parser.add_argument('--report-dir', type=Path)
+    parser.add_argument('--report-dir', type=Path,
+                        help='report directory; when it already exists, create a separate run inside it')
     args = parser.parse_args()
     if args.skip_build and not args.image_prefix:
         parser.error('--skip-build requires --image-prefix')
     if args.report_dir:
-        args.report_dir.mkdir(parents=True, exist_ok=False)
         directory = args.report_dir.resolve()
+        try:
+            directory.mkdir(parents=True)
+        except FileExistsError:
+            if not directory.is_dir():
+                parser.error(f'--report-dir is not a directory: {args.report_dir}')
+            directory = Path(tempfile.mkdtemp(prefix='run-', dir=directory))
     else:
         directory = Path(tempfile.mkdtemp(prefix='parrot-websearch-images-'))
     print('Artifacts:', directory, flush=True)

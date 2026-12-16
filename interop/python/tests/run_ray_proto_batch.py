@@ -2,6 +2,7 @@
 """Compare a Rust actor's Wire/Protobuf batch with direct Ray on the same cluster."""
 import argparse
 from contextlib import contextmanager
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -95,7 +96,9 @@ def wire_batch(driver, port, first):
     run = subprocess.run([driver, str(port), str(first)], text=True,
                          stdout=subprocess.PIPE, timeout=60, check=True)
     result = json.loads(run.stdout)
-    if result['replies'] != COUNT or result['elapsed_ns'] <= 0:
+    if (not isinstance(result, dict)
+            or type(result.get('replies')) is not int or result['replies'] != COUNT
+            or type(result.get('elapsed_ns')) is not int or result['elapsed_ns'] <= 0):
         raise ValueError(f"invalid coordinator receipt {result}")
     return result['elapsed_ns']
 
@@ -118,14 +121,14 @@ def measure(driver, directory, check_business):
                     else:
                         pure = direct()
                         wire = wire_batch(driver, port, first)
-                    ratios.append(wire / pure - 1)
+                    ratios.append(Fraction(wire - pure, pure))
                     print(json.dumps(dict(pair=pair + 1, replies=COUNT,
                                           wire_ns=wire, pure_ns=pure)), flush=True)
                 if check_business:
                     return
                 median = statistics.median(ratios)
-                print(f"median_wire_overhead={median:.4%} limit=15%", flush=True)
-                if median >= 0.15:
+                print(f"median_wire_overhead={float(median):.4%} limit=15%", flush=True)
+                if median >= Fraction(15, 100):
                     raise RuntimeError("Parrot-to-Ray protobuf batch exceeded the 15% limit")
             finally:
                 _kill_and_confirm(ray, actor, actor.__ray_ready__, time.monotonic() + 10)

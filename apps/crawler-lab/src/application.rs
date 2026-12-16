@@ -4,6 +4,7 @@ use crawler_lab_core::{Config, Hub, MAX_BYTES};
 use parrot::thread::{
     config::{ThreadActorConfig, ThreadActorSystemConfig},
     context::ThreadContext,
+    mailbox::admission::{DrainGate, MessageAdmission},
     system::ThreadActorSystem,
 };
 use parrot_api::{
@@ -21,38 +22,30 @@ use parrot_app::{
     manifest::{wire_endpoint, AppManifest, ArtifactRef, EngineKind, InstancePolicy},
     planner::{plan, LocalNodeTopology},
 };
-use std::{
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Default)]
-struct Admission(AtomicBool);
-impl parrot::thread::mailbox::admission::MessageAdmission for Admission {
+struct Admission(DrainGate);
+impl MessageAdmission for Admission {
     fn prepare(
         &self,
         message: BoxedMessage,
     ) -> Result<BoxedMessage, parrot::thread::error::MailboxError> {
         use parrot::thread::error::MailboxError;
-        if message.is::<parrot_app::assemble::ParrotAppHook>() {
+        use parrot_app::assemble::{hook_phase, ParrotAppHook};
+        if let Some(hook) = message.downcast_ref::<ParrotAppHook>() {
+            if matches!(hook.0, hook_phase::DRAIN | hook_phase::STOP) {
+                return Ok(self.0.drain(message));
+            }
             return Ok(message);
-        }
-        if self.0.load(Ordering::Acquire) {
-            return Err(MailboxError::PushError(
-                "crawler is draining; business admission is closed".into(),
-            ));
         }
         if !message.is::<DylibAsk>() {
             return Err(MailboxError::PushError(
                 "expected crawler business request".into(),
             ));
         }
-        Ok(message)
+        self.0.admit(message)
     }
 }
 struct Embedded {
@@ -61,7 +54,7 @@ struct Embedded {
 }
 impl Embedded {
     fn drain(&mut self) {
-        self.admission.0.store(true, Ordering::Release);
+        self.admission.0.close();
         self.hub.drain();
     }
 }
@@ -74,6 +67,7 @@ impl Actor for Embedded {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let (message, _permit) = DrainGate::unpack(message);
             if let Some(hook) = message.downcast_ref::<parrot_app::assemble::ParrotAppHook>() {
                 use parrot_app::assemble::hook_phase;
                 match hook.0 {
@@ -595,6 +589,61 @@ mod tests {
             assert!(query_ack(&link).await.is_err());
         }
     }
+    #[tokio::test]
+    async fn pending_embedded_drain_fences_producers_and_cancellation_reopens_admission() {
+        use parrot_api::address::ActorRefExt;
+        use parrot_app::assemble::{hook_phase, ParrotAppHook};
+
+        let engine = ThreadActorSystem::shared(Default::default());
+        let admission = Arc::new(Admission::default());
+        let actor: BoxedActorRef = Box::new(
+            engine
+                .spawn_at(
+                    Embedded {
+                        hub: Hub::new(Config::default()).unwrap(),
+                        admission: admission.clone(),
+                    },
+                    "/user/draining-crawler",
+                    None,
+                    ThreadActorConfig {
+                        message_admission: Some(admission.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+        let echo = || DylibAsk {
+            type_key: "crawl/Echo".into(),
+            payload: b"still running".to_vec(),
+        };
+        // Hold one admitted message at the producer, before enqueueing it.
+        let reserved = admission.prepare(Box::new(echo())).unwrap();
+        let drain = || actor.deliver(Box::new(ParrotAppHook(hook_phase::DRAIN)));
+        let mut cancelled = drain();
+        tokio::select! {
+            biased;
+            result = &mut cancelled => panic!("drain crossed an admitted message: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(actor.deliver(Box::new(echo())).await.is_err());
+        drop(cancelled);
+        assert_eq!(actor.ask(echo()).await.unwrap().0, b"still running");
+
+        drop(reserved);
+        actor
+            .send(Box::new(ParrotAppHook(hook_phase::DRAIN)))
+            .await
+            .unwrap();
+        assert!(actor.deliver(Box::new(echo())).await.is_err());
+        actor
+            .send(Box::new(ParrotAppHook(hook_phase::STOP)))
+            .await
+            .unwrap();
+        actor.stop().await.unwrap();
+        engine.shutdown_internal().await.unwrap();
+    }
+
     #[tokio::test]
     async fn closing_context_owned_hub_keeps_it_available_until_context_stops_it() {
         let engine = ThreadActorSystem::shared(Default::default());

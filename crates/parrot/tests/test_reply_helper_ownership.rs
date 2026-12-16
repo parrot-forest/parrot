@@ -1,4 +1,7 @@
 //! Public reply helpers own each unpublished value, including before first poll.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot::thread::{
     envelope::AskEnvelope,
@@ -10,13 +13,12 @@ use parrot_api::{
 };
 use std::{
     future::Future,
-    io::Read,
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -342,46 +344,7 @@ fn isolated(name: &str) -> bool {
     if std::env::var(KEY).as_deref() == Ok(name) {
         return false;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(KEY, name)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
-    let err = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            child.kill().unwrap();
-            break child.wait().unwrap();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let out = out.join().unwrap();
-    let err = err.join().unwrap();
-    assert!(
-        status.success() && !timed_out,
-        "status={status}; timed_out={timed_out}\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out),
-        String::from_utf8_lossy(&err)
-    );
+    exact_child::run_blocking(name, KEY, name.as_ref(), Duration::from_secs(15));
     true
 }
 macro_rules! case {

@@ -597,14 +597,12 @@ impl AsyncEngineRuntime for ParrotActorSystem {
             });
             let mut seen = std::collections::HashSet::new();
             let mut found = None;
-            for (_, system) in systems {
+            for (name, system) in systems {
                 if found.is_none() && seen.insert(system.value().identity()) {
                     found =
                         super::snapshot::callback(system.value().runtime().get_actor(path)).await;
                 }
-                found = finish_selected(system, Ok::<_, parrot_api::errors::ActorError>(found))
-                    .await
-                    .unwrap_or_else(|error| panic!("lookup owner retirement failed: {error}"));
+                found = super::snapshot::finish_lookup(self, &name, system, found).await;
             }
             found
         })

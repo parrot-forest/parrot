@@ -1,4 +1,7 @@
 //! Cancellation ends a cleanup waiter, not ownership of its detached values.
+#[path = "../../parrot-remote/tests/support/exact_report.rs"]
+mod exact_report;
+
 use futures::FutureExt;
 use parrot::thread::{
     BackpressureStrategy,
@@ -264,7 +267,8 @@ fn isolated(name: &str, body: impl std::future::Future<Output = ()>) {
     let output = log.reopen().unwrap();
     let mut child = Child(
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
+            .args(exact_report::args(name))
+            .env_remove("RUST_TEST_NOCAPTURE")
             .env("PARROT_MAILBOX_CLEANUP_CHILD", name)
             .env("RUST_BACKTRACE", "0")
             .stdout(output.try_clone().unwrap())
@@ -280,10 +284,7 @@ fn isolated(name: &str, body: impl std::future::Future<Output = ()>) {
                 status.success(),
                 "mailbox cleanup child failed: {status}\n{text}"
             );
-            assert!(
-                text.contains("1 passed; 0 failed; 0 ignored;"),
-                "child must execute exactly one case: {text}"
-            );
+            exact_report::verify(name, &text, "");
             assert_eq!(
                 text.lines()
                     .filter(|line| *line == format!("MAILBOX_CLEANUP_COMPLETED {name}"))

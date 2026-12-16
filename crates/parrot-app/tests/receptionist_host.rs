@@ -1,6 +1,9 @@
 //! Application assembly must inject the real registry and preserve configured ACLs.
 #![cfg(feature = "host")]
 
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::thread::{
     ThreadActorConfig, ThreadActorSystem, ThreadActorSystemConfig, ThreadContext,
 };
@@ -287,24 +290,13 @@ fn thread_remote_gateway_callbacks_can_replace_the_gateway_without_deadlock() {
         .as_deref()
         != Some(NAME)
     {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env("PARROT_RESOLUTION_CALLBACK_CHILD", NAME)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "gateway callback child failed: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("gateway lookup or destructor deadlocked while replacing the gateway");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        exact_child::run_blocking(
+            NAME,
+            "PARROT_RESOLUTION_CALLBACK_CHILD",
+            NAME.as_ref(),
+            Duration::from_secs(10),
+        );
+        return;
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

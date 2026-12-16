@@ -8,6 +8,35 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "../../parrot-remote/tests/support/exact_report.rs"]
+mod exact_report;
+
+const CHILD: &str = "decode_attack_child";
+
+fn has_receipt(case: &str, stderr: &str) -> bool {
+    let mut records = stderr.lines().filter(|line| line.starts_with("DECODER_"));
+    records.next() == Some(format!("DECODER_READY {case}").as_str())
+        && records.next() == Some(format!("DECODER_REJECTED {case}").as_str())
+        && records.next().is_none()
+}
+
+#[test]
+fn decoder_receipt_requires_one_ordered_pair_for_the_requested_case() {
+    let ready = "DECODER_READY depth";
+    let done = "DECODER_REJECTED depth";
+    assert!(has_receipt("depth", &format!("{ready}\n{done}\n")));
+    for invalid in [
+        ready.to_owned(),
+        format!("prefix {ready}\n{done}"),
+        format!("{done}\n{ready}"),
+        format!("{ready}\nDECODER_REJECTED string"),
+        format!("{ready}\n{done}\n{done}"),
+        format!("{ready}\n{ready}\n{done}"),
+    ] {
+        assert!(!has_receipt("depth", &invalid), "{invalid}");
+    }
+}
+
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -19,7 +48,8 @@ impl Drop for ChildGuard {
 fn attack_must_be_rejected(case: &str) {
     let mut child = ChildGuard(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "decode_attack_child", "--nocapture"])
+            .arg("--ignored")
+            .args(exact_report::args(CHILD))
             .env("PARROT_DECODE_ATTACK", case)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -38,11 +68,12 @@ fn attack_must_be_rejected(case: &str) {
         }
         output
     });
+    let expected_ready = format!("DECODER_READY {case}");
     let stderr_reader = std::thread::spawn(move || {
         let mut output = String::new();
         for line in BufReader::new(stderr).lines() {
             let line = line.unwrap();
-            if line == "DECODER_READY" || line.contains("DECODER_READY") {
+            if line == expected_ready {
                 let _ = ready_tx.send(());
             }
             output.push_str(&line);
@@ -80,6 +111,12 @@ fn attack_must_be_rejected(case: &str) {
         status.unwrap().success(),
         "decoder did not return a rejection for {case}: {stdout}\n{stderr}"
     );
+    assert!(
+        has_receipt(case, &stderr),
+        "missing decoder rejection for {case}: {stdout}\n{stderr}"
+    );
+    exact_report::verify(CHILD, &stdout, &stderr);
+    println!("DECODER_VERIFIED {case}");
 }
 
 #[test]
@@ -100,11 +137,10 @@ fn impossible_string_allocation_is_rejected_without_panicking() {
 #[test]
 #[ignore = "isolated child, invoked by the parent tests"]
 fn decode_attack_child() {
-    let Ok(case) = std::env::var("PARROT_DECODE_ATTACK") else {
-        return;
-    };
-    eprintln!("DECODER_READY");
-    std::io::stderr().flush().unwrap();
+    let case = std::env::var("PARROT_DECODE_ATTACK").expect("run through a decoder parent");
+    // Direct writes bypass libtest capture so the execution timer starts
+    // at readiness even when the harness prints its report on completion.
+    writeln!(std::io::stderr().lock(), "DECODER_READY {case}").unwrap();
     match case.as_str() {
         "elements" => {
             // bincode standard varint: marker 253 followed by a LE u64 length.
@@ -129,6 +165,7 @@ fn decode_attack_child() {
         }
         _ => panic!("unknown child case"),
     }
+    writeln!(std::io::stderr().lock(), "DECODER_REJECTED {case}").unwrap();
 }
 
 use parrot_api::message::{

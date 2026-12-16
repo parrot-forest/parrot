@@ -1722,16 +1722,7 @@ mod panic_contracts {
             terminal(Mode::PollDrop).await;
             return;
         }
-        let child=tokio::time::timeout(Duration::from_secs(10),tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","thread::scheduler::sharded::panic_contracts::simultaneous_poll_and_destructor_panics_cannot_abort_process","--nocapture"])
-            .env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-        assert!(
-            child.status.success(),
-            "child failed: {}\n{}\n{}",
-            child.status,
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+        crate::exact_child::run("thread::scheduler::sharded::panic_contracts::simultaneous_poll_and_destructor_panics_cannot_abort_process", CHILD, "1".as_ref(), Duration::from_secs(10)).await;
     }
 
     #[tokio::test]
@@ -1984,26 +1975,7 @@ mod join_contracts {
             return;
         }
         let name = format!("thread::scheduler::sharded::join_contracts::{name}");
-        let child = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        let output = child
-            .expect("join blocked its executor or reentered a scheduler lock")
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "join child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(&name, CHILD, "1".as_ref(), Duration::from_secs(5)).await;
     }
     #[tokio::test]
     async fn plain_thread_panic_retains_error_for_repeated_shutdown() {
@@ -2077,19 +2049,7 @@ mod join_contracts {
     async fn completed_worker_payload_is_safe_when_owner_is_dropped() {
         const CHILD: &str = "PARROT_SHARD_DROP_OWNER_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "thread::scheduler::sharded::join_contracts::completed_worker_payload_is_safe_when_owner_is_dropped", "--nocapture"])
-                    .env(CHILD, "1").env("RUST_BACKTRACE", "0").kill_on_drop(true).output(),
-            ).await.unwrap().unwrap();
-            assert!(
-                output.status.success(),
-                "owner drop child failed: {}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact_child::run("thread::scheduler::sharded::join_contracts::completed_worker_payload_is_safe_when_owner_is_dropped", CHILD, "1".as_ref(), Duration::from_secs(5)).await;
             return;
         }
         let (scheduler, processor, _release) = start(Mode::Recursive).await;
@@ -2497,15 +2457,7 @@ mod cancellation_contracts {
             run(Mode::PollDrop, false, false, false, false).await;
             return;
         }
-        let output=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","thread::scheduler::sharded::cancellation_contracts::observer_poll_and_drop_cannot_abort_shard","--nocapture"]).env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "observer child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run("thread::scheduler::sharded::cancellation_contracts::observer_poll_and_drop_cannot_abort_shard", CHILD, "1".as_ref(), Duration::from_secs(5)).await;
     }
     #[tokio::test]
     async fn completed_observer_disposal_failure_keeps_shard_alive() {

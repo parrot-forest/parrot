@@ -109,7 +109,7 @@ help: ## 显示本帮助
 # libtest exits successfully when a filter selects zero tests.
 run_lite_case = $(CARGO) test --locked -p parrot --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
 # Run the whole integration binary, then check its required parent test results.
-run_gateway_suite = $(CARGO) test --locked $(CARGO_REL) -p $(1) --test $(2) -- --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py
+run_gateway_suite = env -u RUST_TEST_NOCAPTURE PARROT_ALLOW_NETWORK_TEST_SKIP=0 $(CARGO) test --locked $(CARGO_REL) -p $(1) --test $(2) -- --include-ignored $(TEST_THREADS) --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py --unfiltered
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -127,8 +127,18 @@ PERF_TEST_THREADS := $(if $(strip $(N)),$(TEST_THREADS),--test-threads=1)
 # The original A5 target remains independently executable via check-a5-stretch.
 # Current acceptance uses the owner-authorized >50000/s target.
 CURRENT_PERF_TEST_ARGS := --skip a5_herd_spawn_throughput_thread_stretch
-# Workspace tests include the crawler component integration target.
+# The workspace unifies parrot-app/host via crawler-lab. Selecting just
+# crawler-lab does not run parrot-app's gateway integration tests.
 CRAWLER_PREPARE := $(if $(strip $(CRATE)),$(filter crawler-lab,$(CRATE)),1)
+comma := ,
+APP_FEATURES := $(patsubst parrot-app/%,%,$(subst $(comma), ,$(FEATURE)))
+ifeq ($(strip $(CRATE)),)
+TEST_PREPARE := prepare-workspace-tests
+else ifneq ($(CRAWLER_PREPARE),)
+TEST_PREPARE := build-crawler-business
+else ifeq ($(strip $(CRATE)),parrot-app)
+TEST_PREPARE := $(if $(filter host wasm dylib postgres,$(APP_FEATURES)),build-crawler-components)
+endif
 
 build: ## 编译 Rust（MODE=release 或 RELEASE=1 时编 release）
 	$(CARGO) build $(CARGO_SCOPE) $(CARGO_FEAT) $(CARGO_REL) $(CARGO_VERB)
@@ -210,8 +220,32 @@ test-app-startup-shutdown: build-jvm ## Real CLI TERM/INT during first/partial s
 	python3 -BO crates/parrot-app/tests/test_cli_shutdown_observer.py
 	CARGO_BUILD_JOBS=2 python3 -O crates/parrot-app/tests/run_cli_shutdown.py
 
+# Each binary has a separate final success list. Keep the full suite and
+# require its defining cases, including every explicit JVM contract.
+run_host_suite = env -u RUST_TEST_NOCAPTURE PARROT_ALLOW_NETWORK_TEST_SKIP=0 \
+  $(CARGO) test --locked $(CARGO_REL) -p parrot-app --features host $(1) -- \
+  --include-ignored $(TEST_THREADS) --show-output --format=pretty --color=never | \
+  python3 scripts/require_libtest_cases.py --unfiltered
+
 test-app-host: build-jvm ## 应用配置、真实 JVM 组件及 CLI 业务链路（依赖缺失即失败）
-	$(CARGO) test --locked -p parrot-app --features host --lib --test test_assemble_helper --test application_admission --test application_wiring --test application_lifecycle --test application_ref_disposal --test host_ref_disposal --test chaos_scenarios -- --include-ignored
+	$(call run_host_suite,--lib) assemble::tests::assemble_dependency_order
+	$(call run_host_suite,--test test_assemble_helper) one_component_assembles_and_echoes
+	$(call run_host_suite,--test application_admission) assembly_rejects_loose_plan_and_mutated_plan_before_any_host_callback
+	$(call run_host_suite,--test application_wiring) \
+	  actual_cli_consumes_file_overlay_and_serves_then_shuts_down \
+	  actual_cli_gateway_limit_rejects_second_component_and_rolls_back \
+	  actual_cli_shutdown_finishes_accepted_jvm_write_before_exit \
+	  actual_cli_sigint_cancels_first_deployment \
+	  actual_cli_sigint_cancels_partial_deployment \
+	  actual_cli_sigterm_cancels_first_deployment \
+	  actual_cli_sigterm_cancels_partial_deployment \
+	  gateway_shutdown_retries_only_unfinished_pool_work \
+	  gateway_shutdown_seals_routes_while_another_jvm_is_initializing \
+	  real_jvm_components_preserve_config_version_instances_and_stop_isolation
+	$(call run_host_suite,--test application_lifecycle) real_jvm_child_hooks_round_trip_every_phase_for_every_instance
+	$(call run_host_suite,--test application_ref_disposal) cancelled_wire_resolution_retains_owned_references
+	$(call run_host_suite,--test host_ref_disposal) buffered_handoff_disposal_keeps_retirement_owned
+	$(call run_host_suite,--test chaos_scenarios) chaos_diff_dual_kill
 
 build-erl: ## 构建通用 Erlang 网关及组件宿主
 	cd $(ERL_DIR) && erlc parrot_gw.erl parrot_delivery.erl parrot_outbox.erl parrot_inbox.erl parrot_trace.erl parrot_component_runtime.erl parrot_tls_crl.erl parrot_tls_runtime.erl parrot_beam_snapshot.erl parrot_beam_guest.erl parrot_beam_host.erl
@@ -262,22 +296,30 @@ test-app-polyglot: build-crawler-components test-python-apps test-jvm-apps ## �
 	python3 crates/parrot-app/tests/test_gateway_port_probe.py
 	python3 crates/parrot-app/tests/run_gateway_ownership.py --cargo "$(CARGO)"
 
-build-crawler-business: ## 构建实际 Dylib/Wasm 业务；Wasm 需要 wasm-tools 与对应 Rust target
-	CARGO="$(CARGO)" python3 scripts/crawler_business_artifacts.py build
+build-crawler-business: ## 构建实际 Dylib/Wasm 业务；业务制品与宿主测试 profile 绑定
+	CARGO="$(CARGO)" python3 scripts/crawler_business_artifacts.py build --profile $(if $(CARGO_REL),release,debug)
+
+.PHONY: prepare-workspace-tests
+prepare-workspace-tests: build-crawler-business build-crawler-components build-ts
 
 test-crawler-business: build-crawler-business build-crawler-components build-ts ## 三形态业务、固定 golden 与真实网关退休
-	$(CARGO) test --locked -p crawler-lab-core -p crawler-lab-dylib -p crawler-lab -- --include-ignored
+	$(CARGO) test --locked $(CARGO_REL) -p crawler-lab-core -p crawler-lab-dylib -p crawler-lab -- --include-ignored
 	python3 apps/crawler-lab/tests/run_component_business.py
 
 test-crawler-manifest: build-crawler-business build-crawler-components build-ts ## 标准装配、三形态业务、TS查询与进程回收
-	$(CARGO) test --locked -p crawler-lab -- --include-ignored
+	$(CARGO) test --locked $(CARGO_REL) -p crawler-lab -- --include-ignored
 	python3 apps/crawler-lab/tests/run_manifest_integration.py
 
 .PHONY: build-crawler-business test-crawler-business test-crawler-manifest
 
+# Select the executable from this build, including custom target directories.
+# Keep assignment separate from launch so pipefail propagates Cargo failures.
+crawler_application = $(CARGO) build --locked $(CARGO_REL) -p crawler-lab --bin crawler-lab \
+  --message-format=json-render-diagnostics | python3 -B apps/crawler-lab/deploy/regression.py --print-application
+
 test-crawler-app: build-crawler-components build-ts ## 实际应用 CLI：正常业务及损坏回复不能假成功
-	$(CARGO) build --locked -p crawler-lab
-	python3 apps/crawler-lab/tests/run_integration.py
+	binary="$$( $(crawler_application) )" && \
+	  PARROT_LAB_BIN="$$binary" python3 apps/crawler-lab/tests/run_integration.py
 
 .PHONY: test-ts-jvm
 test-ts-jvm: build-jvm build-ts ## TS bin 编码栈与真实 JVM 网关互通（缺依赖即失败）
@@ -356,10 +398,7 @@ else
 endif
 
 # ---- 快速模式：debug 单测+集成（日常默认）---------------------------------
-test-fast: build
-ifneq ($(CRAWLER_PREPARE),)
-	@$(MAKE) --no-print-directory build-crawler-business
-endif
+test-fast: build $(TEST_PREPARE)
 	$(CARGO) test $(CARGO_SCOPE) $(CARGO_FEAT) $(CARGO_REL) $(CARGO_VERB) -- $(TEST_THREADS) $(EXTRA)
 	@echo "✓ 快速模式完成（当前 scope/profile 测试）"
 
@@ -372,6 +411,9 @@ ifeq ($(strip $(filter-out parrot,$(CRATE))),)
 endif
 	@echo ""
 	@echo "==> release 压测（包含 ignored 用例，A5 stretch 另行执行）"
+ifneq ($(CRAWLER_PREPARE),)
+	@$(MAKE) --no-print-directory build-crawler-business RELEASE=1
+endif
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS)
 ifeq ($(shell uname -s),Linux)
 ifeq ($(strip $(filter-out parrot,$(CRATE))),)
@@ -383,8 +425,8 @@ endif
 
 # ---- 压测模式：release 常规用例与压力/阈值实验，A5 stretch 独立--------------------------
 test-stress:
-ifneq ($(CRAWLER_PREPARE),)
-	@$(MAKE) --no-print-directory build-crawler-business
+ifneq ($(TEST_PREPARE),)
+	@$(MAKE) --no-print-directory $(TEST_PREPARE) RELEASE=1
 endif
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) $(EXTRA)
 ifeq ($(shell uname -s),Linux)
@@ -478,8 +520,8 @@ test-lab: build-crawler-components
 	@if [ -x "$(LAB_SCRIPT)" ] && command -v erl >/dev/null 2>&1 \
 	   && command -v java >/dev/null 2>&1 && command -v node >/dev/null 2>&1 \
 	   && python3 -c "import ray" >/dev/null 2>&1; then \
-		$(CARGO) build --locked -p crawler-lab $(CARGO_Q) && \
-		./$(LAB_SCRIPT) --pages 200 --depth 2 --fanout 3 --batch 32 && \
+		binary="$$( $(crawler_application) )" && \
+		PARROT_LAB_BIN="$$binary" ./$(LAB_SCRIPT) --pages 200 --depth 2 --fanout 3 --batch 32 && \
 		echo "✓ crawler 场景通过（运行时范围见 launcher 的 mode/ts 结果）" ; \
 	else \
 		echo "ERROR: lab requires $(LAB_SCRIPT), erl, java, node and python3/ray" >&2 ; exit 1 ; \

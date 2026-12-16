@@ -1506,6 +1506,34 @@ impl ComponentExecutor for NodeComponentExecutor {
         })
         .await
     }
+    async fn inspect_retirement_owner(
+        &self,
+        req_id: u64,
+        name: &str,
+        generation: [u8; 16],
+        attempt: [u8; 16],
+    ) -> R {
+        let records = self.owner.records.lock().unwrap();
+        match records.get(name) {
+            Some(entry)
+                if entry.committed
+                    && entry.attempt == Some(attempt)
+                    && entry.generation.as_bytes() == &generation =>
+            {
+                R::ComponentGeneration {
+                    req_id,
+                    generation,
+                    remaining: entry.instances.len() as u32,
+                }
+            }
+            None => not_found(req_id, name),
+            Some(_) => failed_v2(
+                req_id,
+                v2_err::COMPONENT_CHANGED,
+                "retirement attempt or generation differs",
+            ),
+        }
+    }
     async fn inspect(&self, req_id: u64, expected: &ComponentDeploy) -> R {
         if let Err((code, detail)) = validate(expected) {
             return failed_v2(req_id, code, detail);
@@ -1747,6 +1775,16 @@ pub async fn exec_command_v2(ts: &Arc<ThreadActorSystem>, command: AdminCommandV
             expected,
             path,
         } => executor.resolve_instance(req_id, &expected, &path).await,
+        AdminCommandV2::InspectRetirementOwner {
+            req_id,
+            name,
+            generation,
+            attempt,
+        } => {
+            executor
+                .inspect_retirement_owner(req_id, &name, generation, attempt)
+                .await
+        }
         AdminCommandV2::InspectComponent { req_id, expected } => {
             executor.inspect(req_id, &expected).await
         }

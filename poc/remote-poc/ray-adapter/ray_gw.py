@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 import ray
 
+# The standalone POC runs from a source checkout, including before SDK installation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'interop/python'))
+from parrot_protocol.ray_startup import guarded_ports
+from ray._private.node import Node
+
 ASK, REPLY, REPLY_ERR, TELL = 0x10, 0x11, 0x12, 0x13
 MAX_BODY = 1024 * 1024
 
@@ -74,8 +79,11 @@ def main(port, runtime):
     def stop(*_):
         raise SystemExit(0)
     try:
-        ray.init(address='local', _temp_dir=runtime, num_cpus=2,
-                 include_dashboard=False, log_to_driver=False)
+        # Ray starts idle workers in their own process groups on Linux. Bind
+        # them to this raylet even if the gateway manager exits abruptly.
+        with guarded_ports(Node, owned_workers=True):
+            ray.init(address='local', _temp_dir=runtime, num_cpus=2,
+                     include_dashboard=False, log_to_driver=False)
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         worker = EchoWorker.remote()

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Independent C ABI fixture: observations live in host memory. No observer
 // Library reference may keep this image alive after the loader releases it.
 #include <stdint.h>
@@ -41,4 +42,7 @@ static void destroy(AbiComponent *comp) {
 __attribute__((destructor)) static void closed(void) {
     if (host) atomic_fetch_add(&host[3], 1);
 }
-const AbiMeta PARROT_ABI_META = { 1, 1, (const uint8_t *)"lifetime", 8, { construct, destroy } };
+#ifndef FIXTURE_METADATA
+#define FIXTURE_METADATA 1, 1, (const uint8_t *)"lifetime", 8
+#endif
+const AbiMeta PARROT_ABI_META = { FIXTURE_METADATA, { construct, destroy } };

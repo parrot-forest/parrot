@@ -48,6 +48,9 @@ def run_cli(command, env=None):
 
 
 def run():
+    binary = (ROOT / os.environ.get('PARROT_LAB_BIN', 'target/debug/crawler-lab')).resolve()
+    require(binary.is_file() and os.access(binary, os.X_OK), f'missing executable {binary}')
+    print(f'CRAWLER_APPLICATION={binary}', flush=True)
     root = Path(tempfile.mkdtemp(prefix='crawler-contract-', dir='/tmp'))
     print(f'CRAWLER_ARTIFACTS={root}', flush=True)
     cases, failures = [], []
@@ -75,13 +78,13 @@ def run():
     try:
         for name, gateway, key, payload, replacement, succeeds in scenarios:
             try:
-                run_case(root, name, gateway, key, payload, replacement, succeeds)
+                run_case(root, binary, name, gateway, key, payload, replacement, succeeds)
                 cases.append(name)
             except Exception as error:
                 failures.append(dict(name=name, error=str(error)))
                 print(f'CRAWLER_CONTRACT_FAIL {name}: {error}', flush=True)
         try:
-            run_registry_case(root)
+            run_registry_case(root, binary)
             cases.append('valid_registry')
         except Exception as error:
             failures.append(dict(name='valid_registry', error=str(error)))
@@ -91,7 +94,7 @@ def run():
     require(not failures and len(cases) == len(scenarios) + 1, 'application reply contracts failed: '+str(failures))
 
 
-def run_case(root, name, gateway, key, payload, replacement, succeeds):
+def run_case(root, binary, name, gateway, key, payload, replacement, succeeds):
     with ExitStack() as stack:
         directory = root / name
         directory.mkdir()
@@ -104,7 +107,7 @@ def run_case(root, name, gateway, key, payload, replacement, succeeds):
             proxy = CorruptFirstBatch(ports[gateway], key=key, payload=payload, replacement_key=replacement)
             stack.callback(proxy.close)
             ports[gateway] = proxy.port
-        command = [str(ROOT/'target/debug/crawler-lab'), '--insecure-development',
+        command = [str(binary), '--insecure-development',
             '--pages','0' if name == 'valid_zero' else '12','--depth','2','--fanout','2','--batch','4']
         host = 'localhost' if name == 'valid_hostname' else '127.0.0.1'
         command.extend(f'{kind}={host}:{port}' for kind, port in sorted(ports.items()))
@@ -134,7 +137,7 @@ def run_case(root, name, gateway, key, payload, replacement, succeeds):
         print(f'CRAWLER_CONTRACT_OK {name} exit={completed.returncode}', flush=True)
 
 
-def run_registry_case(root):
+def run_registry_case(root, binary):
     # Reuse the existing owner of process groups, Ray runtime and runtime HTTP
     # probes; the app listener itself chooses port 0 and reports its bound port.
     sys.path.insert(0, str(ROOT/'apps/websearch/tests'))
@@ -142,7 +145,6 @@ def run_registry_case(root):
     directory = root/'r'  # Ray adds a long session/socket suffix; stay under AF_UNIX limits.
     directory.mkdir()
     with ExitStack() as stack:
-        binary = ROOT/'target/debug/crawler-lab'
         suite = Suite(directory, binary, stack)
         app = suite.process('crawler-registry', [binary, '--insecure-development', '--bind', '127.0.0.1:0',
             '--wait', '30', '--pages', '12', '--depth', '2', '--fanout', '2', '--batch', '4'])

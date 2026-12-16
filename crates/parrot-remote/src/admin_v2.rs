@@ -269,12 +269,20 @@ pub enum AdminCommandV2 {
         req_id: u64,
         component: ComponentDeploy,
     },
+    /// Read-only ownership check for a draining cohort (wire discriminant 22).
+    InspectRetirementOwner {
+        req_id: u64,
+        name: String,
+        generation: [u8; 16],
+        attempt: [u8; 16],
+    },
 }
 
 impl AdminCommandV2 {
     pub fn req_id(&self) -> u64 {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::InspectRetirementOwner { req_id, .. }
             | Self::DeployConnectionComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
             | Self::StageAttempt { req_id, .. }
@@ -302,6 +310,7 @@ impl AdminCommandV2 {
     pub fn set_req_id(&mut self, id: u64) {
         match self {
             Self::DeployComponent { req_id, .. }
+            | Self::InspectRetirementOwner { req_id, .. }
             | Self::DeployConnectionComponent { req_id, .. }
             | Self::StageComponent { req_id, .. }
             | Self::StageAttempt { req_id, .. }
@@ -695,6 +704,19 @@ pub trait ComponentExecutor: Send + Sync {
     async fn drain(&self, req_id: u64, prefix: &str, timeout_ms: u64) -> AdminReplyV2;
     async fn stop(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
     async fn status(&self, req_id: u64, prefix: &str) -> AdminReplyV2;
+    async fn inspect_retirement_owner(
+        &self,
+        req_id: u64,
+        _name: &str,
+        _generation: [u8; 16],
+        _attempt: [u8; 16],
+    ) -> AdminReplyV2 {
+        failed_v2(
+            req_id,
+            v2_err::DIALECT_MISMATCH,
+            "retirement owner inspection unsupported",
+        )
+    }
     async fn inspect(&self, req_id: u64, _expected: &ComponentDeploy) -> AdminReplyV2 {
         failed_v2(
             req_id,
@@ -808,6 +830,20 @@ pub(crate) async fn execute_admin_command_v2(
                 path_prefix,
             },
         ) => unwind::run(cleanup, || ex.status(req_id, &path_prefix)).await,
+        (
+            Some(ex),
+            AdminCommandV2::InspectRetirementOwner {
+                req_id,
+                name,
+                generation,
+                attempt,
+            },
+        ) => {
+            unwind::run(cleanup, || {
+                ex.inspect_retirement_owner(req_id, &name, generation, attempt)
+            })
+            .await
+        }
         (Some(ex), AdminCommandV2::InspectComponent { req_id, expected }) => {
             unwind::run(cleanup, || ex.inspect(req_id, &expected)).await
         }
@@ -1066,6 +1102,27 @@ mod tests {
     use super::*;
 
     // ── 码点常量（2）──────────────────────────────────────
+    #[test]
+    fn retirement_owner_wire_appends_discriminant_22() {
+        let mut cmd = AdminCommandV2::InspectRetirementOwner {
+            req_id: 0,
+            name: "abc".into(),
+            generation: [17; 16],
+            attempt: [31; 16],
+        };
+        cmd.set_req_id(37);
+        assert_eq!(cmd.req_id(), 37);
+        let bytes = encode_admin_cmd_v2(&cmd);
+        let mut expected = vec![0x03, 22, 37, 3, b'a', b'b', b'c'];
+        expected.extend([17; 16]);
+        expected.extend([31; 16]);
+        assert_eq!(bytes.as_ref(), expected);
+        let (decoded, n): (AdminCommandV2, usize) =
+            bincode::serde::decode_from_slice(&expected[1..], bincode::config::standard()).unwrap();
+        assert_eq!(decoded, cmd);
+        assert_eq!(n + 1, expected.len());
+    }
+
     #[test]
     fn tag_constants() {
         assert_eq!(sys_event_tag::ADMIN_CMD_V2, 0x03);

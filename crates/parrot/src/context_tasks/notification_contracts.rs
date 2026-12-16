@@ -721,28 +721,7 @@ fn isolated(name: &str, body: impl FnOnce()) {
         return;
     }
     let name = format!("context_tasks::notification_contracts::{name}");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name, "--nocapture"])
-        .env(CHILD, "1")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "context notification child failed: {status}"
-            );
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("context notification child timed out");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(&name, CHILD, "1".as_ref(), Duration::from_secs(15));
 }
 macro_rules! cases {
     ($($name:ident => $body:expr;)*) => { $(#[test] fn $name() { isolated(stringify!($name), || $body); })* };

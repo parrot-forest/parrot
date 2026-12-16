@@ -1,4 +1,7 @@
 #![cfg(target_os = "linux")]
+#[path = "support/exact_command.rs"]
+mod exact_command;
+
 use parrot_remote::process_group::PinnedProcess;
 use std::{
     process::Command,
@@ -27,21 +30,15 @@ fn denied_session_observation_returns_an_error_within_the_retirement_budget() {
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .env(CHILD, directory.path())
-            .env("LD_PRELOAD", library)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "retirement exceeded its budget or lost the error: {:?}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout)
-            .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+            .env("LD_PRELOAD", library);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exact_command::run(NAME, command, Duration::from_secs(15)));
         return;
     }
     unsafe {

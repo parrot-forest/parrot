@@ -172,7 +172,7 @@ impl Session {
             && report.status.accepted_spans == counts.completed;
         // Machine-readable bounded receipt, without endpoints, credentials,
         // collector response text or arbitrary actor targets.
-        eprintln!(
+        let receipt = super::output::diagnostic(format_args!(
             "PARROT_APP_TRACE={}",
             serde_json::json!({
                 "complete": complete, "end": format!("{:?}", report.end),
@@ -186,7 +186,14 @@ impl Session {
                 "collector_warnings": report.status.accepted_with_warning,
                 "counters_overflowed": counts.counters_overflowed || report.status.counters_overflowed,
             })
-        );
+        ));
+        if let Err(error) = receipt {
+            let outcome = if complete { "complete" } else { "incomplete" };
+            return Err(format!(
+                "application trace export {outcome}; cannot write PARROT_APP_TRACE receipt: {error}"
+            )
+            .into());
+        }
         if complete {
             Ok(())
         } else {

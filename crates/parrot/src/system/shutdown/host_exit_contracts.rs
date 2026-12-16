@@ -182,35 +182,13 @@ async fn isolated(name: &str, started: bool, throwing: usize) {
             .expect("host shutdown worker failed");
         return;
     }
-    let output = tokio::time::timeout(
+    crate::exact_child::run(
+        &format!("system::shutdown::host_exit_contracts::{name}"),
+        KEY,
+        "1".as_ref(),
         Duration::from_secs(25),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("system::shutdown::host_exit_contracts::{name}"),
-                "--nocapture",
-            ])
-            .env(KEY, "1")
-            .env("RUST_BACKTRACE", "0")
-            .kill_on_drop(true)
-            .output(),
     )
-    .await
-    .expect("host-exit worker stalled")
-    .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success()
-            && stdout
-                .lines()
-                .filter(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-                .count()
-                == 1,
-        "host-exit worker must execute exactly one passing contract: status={}\n{}\n{}",
-        output.status,
-        stdout,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    .await;
 }
 macro_rules! case {
     ($name:ident, $started:expr, $throwing:expr) => {

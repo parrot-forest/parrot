@@ -1,4 +1,8 @@
 #![cfg(feature = "host")]
+#[cfg(unix)]
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot::thread::{
     config::{ThreadActorConfig, ThreadActorSystemConfig},
     context::ThreadContext,
@@ -1720,26 +1724,12 @@ async fn gateway_shutdown_seals_routes_while_another_jvm_is_initializing() {
     const CHILD: &str = "PARROT_TEST_GATEWAY_SHUTDOWN_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let fixture = ProcessFixture::new();
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", CASE, "--ignored", "--nocapture"])
-            .env(CHILD, "1")
-            .env(
-                "PARROT_TEST_BLOCKING_STARTUP_MARKER",
-                fixture.0.join("blocked.json"),
-            )
-            .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(Duration::from_secs(60), child)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--ignored").env(CHILD, "1").env(
+            "PARROT_TEST_BLOCKING_STARTUP_MARKER",
+            fixture.0.join("blocked.json"),
         );
+        exact_command::run(CASE, command, Duration::from_secs(60)).await;
         return;
     }
     let engine = ThreadActorSystem::shared(Default::default());

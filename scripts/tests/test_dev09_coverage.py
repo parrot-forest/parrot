@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 import copy
 import hashlib
 import importlib.util
@@ -38,6 +39,70 @@ class CoverageContracts(unittest.TestCase):
         result = coverage.evaluate(self.report, self.root)
         self.assertFalse(result['met'])
         self.assertFalse(result['crates']['parrot-app']['lines']['met'])
+
+    def test_reported_zero_line_file_cannot_hide_behind_a_covered_sibling(self):
+        path = 'crates/parrot-app/src/omitted.rs'
+        (self.root / path).write_text('pub fn absent() {}\n')
+        self.report['data'][0]['files'].append({'filename': path, 'summary': {
+            'lines': {'count': 0, 'covered': 0},
+            'branches': {'count': 0, 'covered': 0},
+        }})
+        result = coverage.evaluate(self.report, self.root)
+        self.assertFalse(result['met'])
+        crate = result['crates']['parrot-app']
+        self.assertEqual(crate['unmeasured_files'], [path])
+        self.assertFalse(crate['lines']['met'])
+        self.assertEqual(crate['missing_files'], [])
+
+    def test_changed_test_parent_revokes_exclusion_even_for_zero_line_records(self):
+        parent = 'crates/parrot-app/src/lib.rs'
+        name = 'crates/parrot-app/src/was_test.rs'
+        (self.root / name).write_text('fn previously_test_only() {}\n')
+        scope = {name: {'reason': 'test only', 'inputs': {
+            p: hashlib.sha256((self.root / p).read_bytes()).hexdigest() for p in (parent, name)
+        }}}
+        self.report['data'][0]['files'].append({'filename': name, 'summary': {
+            'lines': {'count': 0, 'covered': 0}, 'branches': {'count': 0, 'covered': 0},
+        }})
+        self.assertTrue(coverage.evaluate(self.report, self.root, scope)['met'])
+        (self.root / parent).write_text('mod was_test;\n')
+        result = coverage.evaluate(self.report, self.root, scope)
+        self.assertFalse(result['met'])
+        self.assertEqual(result['stale_classifications'], [name])
+
+    def test_branchless_file_is_measured_and_gaps_are_reported_per_file(self):
+        path = 'crates/parrot-abi/src/simple.rs'
+        (self.root / path).write_text('pub fn simple() -> u32 { 1 }\n')
+        self.report['data'][0]['files'].append({'filename': path, 'summary': {
+            'lines': {'count': 1, 'covered': 1},
+            'branches': {'count': 0, 'covered': 0},
+        }})
+        self.assertTrue(coverage.evaluate(self.report, self.root)['met'])
+        self.report['data'][0]['files'][-1]['summary']['lines']['covered'] = 0
+        result = coverage.evaluate(self.report, self.root)
+        self.assertFalse(result['met'])
+        self.assertEqual(result['crates']['parrot-abi']['file_gaps'][path],
+                         {'lines': 1, 'branches': 0})
+
+    def test_nonfinite_json_and_counters_beyond_llvm_u64_are_rejected(self):
+        report = self.root / 'bad.json'
+        command = [sys.executable, SCRIPT, '--root', self.root, '--report', report]
+        valid = json.dumps(self.report)
+        for invalid in ('NaN', 'Infinity', '-Infinity', '1e9999'):
+            with self.subTest(invalid=invalid):
+                report.write_text(valid.replace('"percent": 100', '"percent": ' + invalid, 1))
+                result = subprocess.run(command, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn('Traceback', result.stderr)
+        for total in (2 ** 64, 10 ** 400):
+            with self.subTest(total=total):
+                self.report['data'][0]['files'][0]['summary']['lines'] = {
+                    'count': total, 'covered': total,
+                }
+                report.write_text(json.dumps(self.report))
+                result = subprocess.run(command, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_unmeasured_branches_are_not_a_pass(self):
         for file in self.report['data'][0]['files']:

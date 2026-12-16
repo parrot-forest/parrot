@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Real mTLS controller requests and a direct business-state oracle.
+#![cfg(unix)]
+use parrot_node::{configuration::NodeSettings, runtime::RunningNode, NInc, NTotal};
+use serde_json::Value;
+use std::{fs, path::Path, time::Duration};
+
+const SPEC: &str = r#"name = "journal-contract"
+version = "2.0.0"
+[[components]]
+name = "base"
+engine = "parrot"
+artifact = { Props = { factory = "deploy.counter" } }
+[[components]]
+name = "tail"
+engine = "parrot"
+deps = ["base"]
+artifact = { Props = { factory = "deploy.counter" } }
+"#;
+
+async fn start(dir: &Path) -> RunningNode {
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().unwrap();
+    fs::write(dir.join("ca.pem"), params.self_signed(&key).unwrap().pem()).unwrap();
+    let issuer = rcgen::Issuer::new(params, key);
+    let config = |name: &str, peers: &str| {
+        let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        fs::write(
+            dir.join(format!("{name}.crt")),
+            params.signed_by(&key, &issuer).unwrap().pem(),
+        )
+        .unwrap();
+        fs::write(dir.join(format!("{name}.key")), key.serialize_pem()).unwrap();
+        format!(
+            r#"
+[remote.node]
+node_id="{name}"
+scheme="tcp"
+bind="127.0.0.1:0"
+{peers}
+[remote.security]
+mode="mtls"
+cert_path="{base}/{name}.crt"
+key_path="{base}/{name}.key"
+ca_path="{base}/ca.pem"
+"#,
+            base = dir.display()
+        )
+    };
+    let host = dir.join("host.toml");
+    fs::write(&host, config("host.test", "")).unwrap();
+    let settings = NodeSettings::from_environment(|key| match key {
+        "PARROT_CONFIG" => Some(host.clone().into_os_string()),
+        "PARROT_ACTORS" => Some("".into()),
+        "PARROT_ADMIN_NODES" => Some("deploy.test".into()),
+        _ => None,
+    })
+    .unwrap();
+    let node = RunningNode::start(&settings).await.unwrap();
+    let addr = node.remote.local_addr().unwrap();
+    fs::write(
+        dir.join("controller.toml"),
+        config("deploy.test", &format!("seeds=['tcp://host.test@{addr}']")),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("nodes.toml"),
+        "['host.test']\nengine='parrot'\nrole='primary'\nrealm=''\nlabels=[]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("app.toml"), SPEC).unwrap();
+    node
+}
+
+async fn run(dir: &Path, command: &str, journal: &str) -> Result<(), String> {
+    let mut args = vec![std::ffi::OsString::from(command)];
+    for (flag, name) in [
+        ("--config", "controller.toml"),
+        ("--inventory", "nodes.toml"),
+        ("--manifest", "app.toml"),
+        ("--journal", journal),
+    ] {
+        args.push(flag.into());
+        args.push(dir.join(name).into_os_string());
+    }
+    if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            tokio::process::Command::new(binary)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if result.status.success() {
+            return Ok(());
+        }
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty(), "{result:?}");
+        return Err(String::from_utf8(result.stderr).unwrap());
+    }
+    parrot_app::cli::execute(args)
+        .await
+        .map_err(|e| e.to_string())
+}
+async fn bump(node: &RunningNode, name: &str, amount: u64) -> u64 {
+    node.thread
+        .get_actor_ref(name)
+        .unwrap()
+        .send(Box::new(NInc(amount)))
+        .await
+        .unwrap()
+        .downcast::<NTotal>()
+        .unwrap()
+        .0
+}
+
+enum Fault {
+    ForeignAttempt,
+    Duplicate,
+    Missing,
+    PartialPool,
+}
+
+async fn stop_member(root: &Path, node: &RunningNode, member: &str) {
+    use parrot_remote::{NodeAddr, RemoteActorSystem, RemoteConfig};
+    struct Empty;
+    #[async_trait::async_trait]
+    impl parrot_remote::LocalLookup for Empty {
+        async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
+            None
+        }
+    }
+    let credentials = parrot_remote::tls::TlsConfig {
+        cert_pem: fs::read(root.join("deploy.test.crt")).unwrap(),
+        key_pem: fs::read(root.join("deploy.test.key")).unwrap(),
+        ca_pem: fs::read(root.join("ca.pem")).unwrap(),
+    };
+    let controller = RemoteActorSystem::new(
+        RemoteConfig::tcp("deploy.test", None).with_mtls(credentials, []),
+        std::sync::Arc::new(Empty),
+    )
+    .unwrap();
+    controller.start().await.unwrap();
+    controller
+        .connect(&NodeAddr::tcp(
+            "host.test",
+            node.remote.local_addr().unwrap(),
+        ))
+        .await
+        .unwrap();
+    controller
+        .stop_component("host.test", member)
+        .await
+        .unwrap();
+    controller.shutdown().await.unwrap();
+    assert!(node.thread.get_actor_ref(member).is_none());
+}
+
+async fn check(fault: Fault) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let node = start(root).await;
+    let pool = matches!(fault, Fault::PartialPool);
+    let mut base = String::from("/user/base");
+    let mut stopped = None;
+    if pool {
+        let mut spec = parrot_app::AppManifest::from_toml(SPEC).unwrap();
+        spec.components[0].instances = parrot_app::InstancePolicy::Pool(2);
+        let paths = spec.components[0].instance_paths().unwrap();
+        base = paths[0].clone();
+        stopped = Some(paths[1].clone());
+        fs::write(root.join("app.toml"), spec.to_toml().unwrap()).unwrap();
+    }
+    for name in ["old", "live", "bad"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    run(root, "stage", "old").await.unwrap();
+    run(root, "retire", "old").await.unwrap();
+    run(root, "stage", "live").await.unwrap();
+    let old: Value =
+        serde_json::from_slice(&fs::read(root.join("old/stage.json")).unwrap()).unwrap();
+    let bytes = fs::read(root.join("live/stage.json")).unwrap();
+    let mut live: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(old["attempt"], live["attempt"]);
+    for name in ["base", "tail"] {
+        assert_ne!(old["generations"][name], live["generations"][name]);
+    }
+    if let Some(member) = stopped.as_deref() {
+        assert_eq!(bump(&node, member, 9).await, 9);
+        stop_member(root, &node, member).await;
+    }
+    assert_eq!(bump(&node, &base, 17).await, 17);
+    assert_eq!(bump(&node, "/user/tail", 31).await, 31);
+    let (command, expected, corrupt) = match fault {
+        Fault::ForeignAttempt | Fault::PartialPool => {
+            live["attempt"] = old["attempt"].clone();
+            ("retire", "attempt", live.to_string())
+        }
+        Fault::Duplicate => {
+            let replacement = format!(
+                r#""generations":{{"b\u0061se":{},"#,
+                old["generations"]["base"]
+            );
+            let ambiguous = live
+                .to_string()
+                .replacen(r#""generations":{"#, &replacement, 1);
+            assert_ne!(ambiguous, live.to_string());
+            ("retire", "duplicate", ambiguous)
+        }
+        Fault::Missing => {
+            live.as_object_mut().unwrap().remove("generations").unwrap();
+            ("stage", "generations", live.to_string())
+        }
+    };
+    let path = root.join("bad/stage.json");
+    fs::write(&path, &corrupt).unwrap();
+    let result = run(root, command, "bad").await;
+    let present = |name: &str| node.thread.get_actor_ref(name).is_some();
+    assert!(
+        result.is_err(),
+        "bad {command} accepted; base={} tail={}",
+        present(&base),
+        present("/user/tail")
+    );
+    assert!(
+        result.as_ref().unwrap_err().contains(expected),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+    assert_eq!(bump(&node, &base, 3).await, 20);
+    assert_eq!(bump(&node, "/user/tail", 5).await, 36);
+    assert_eq!(fs::read(root.join("live/stage.json")).unwrap(), bytes);
+    run(root, "retire", "live").await.unwrap();
+    run(root, "retire", "live").await.unwrap();
+    assert!(!present(&base) && !present("/user/tail"));
+    if let Some(member) = stopped {
+        assert!(!present(&member));
+    }
+    node.shutdown().await.unwrap();
+}
+
+// RunningNode owns process-wide state, so each scenario needs a fresh process.
+fn isolated(case: &str, fault: Fault) {
+    const CHILD: &str = "PARROT_DEPLOY_JOURNAL_CASE";
+    if std::env::var(CHILD).as_deref() == Ok(case) {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(3)
+            .build()
+            .unwrap()
+            .block_on(check(fault));
+        println!("journal verified {case}");
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture", "--color=never"])
+        .env(CHILD, case)
+        .output()
+        .unwrap();
+    let log = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success()
+            && log
+                .lines()
+                .any(|line| line == format!("journal verified {case}"))
+            && log.contains("1 passed; 0 failed; 0 ignored;"),
+        "{log}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn retirement_resumes_only_the_original_partial_pool() {
+    isolated(
+        "retirement_resumes_only_the_original_partial_pool",
+        Fault::PartialPool,
+    );
+}
+
+#[test]
+fn retirement_rejects_generations_from_a_different_attempt() {
+    isolated(
+        "retirement_rejects_generations_from_a_different_attempt",
+        Fault::ForeignAttempt,
+    );
+}
+#[test]
+fn retirement_rejects_escaped_duplicate_generation() {
+    isolated(
+        "retirement_rejects_escaped_duplicate_generation",
+        Fault::Duplicate,
+    );
+}
+#[test]
+fn staging_does_not_recreate_a_missing_confirmation_field() {
+    isolated(
+        "staging_does_not_recreate_a_missing_confirmation_field",
+        Fault::Missing,
+    );
+}

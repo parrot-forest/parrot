@@ -85,15 +85,15 @@ fn stat(path: &std::path::Path) -> Result<Option<(i32, i32, u8)>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn member_live(
+fn live_member_group(
     path: &std::path::Path,
     group: u32,
     session_scope: bool,
     deadline: Instant,
-) -> Result<bool, String> {
+) -> Result<Option<u32>, String> {
     check_deadline(deadline)?;
     let Some((actual_group, actual_session, state)) = stat(&path.join("stat"))? else {
-        return Ok(false);
+        return Ok(None);
     };
     if (if session_scope {
         actual_session
@@ -101,14 +101,14 @@ fn member_live(
         actual_group
     }) != group as i32
     {
-        return Ok(false);
+        return Ok(None);
     }
     if !matches!(state, b'Z' | b'X' | b'x') {
-        return Ok(true);
+        return Ok((actual_group > 0).then_some(actual_group as u32));
     }
     let tasks = match std::fs::read_dir(path.join("task")) {
         Ok(tasks) => tasks,
-        Err(error) if disappeared(&error) => return Ok(false),
+        Err(error) if disappeared(&error) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     for task in tasks {
@@ -124,13 +124,14 @@ fn member_live(
             } else {
                 actual_group
             }) == group as i32
+                && actual_group > 0
                 && !matches!(state, b'Z' | b'X' | b'x')
             {
-                return Ok(true);
+                return Ok(Some(actual_group as u32));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -147,11 +148,13 @@ fn has_live_scope(group: u32, session_scope: bool, deadline: Instant) -> Result<
             .as_encoded_bytes()
             .iter()
             .all(u8::is_ascii_digit)
-            && member_live(&process.path(), group, session_scope, deadline)?
+            && live_member_group(&process.path(), group, session_scope, deadline)?.is_some()
         {
+            check_deadline(deadline)?;
             return Ok(true);
         }
     }
+    check_deadline(deadline)?;
     Ok(false)
 }
 
@@ -180,13 +183,12 @@ pub(super) fn session_groups(session: u32, deadline: Instant) -> Result<Vec<u32>
         {
             continue;
         }
-        let Some((group, actual_session, state)) = stat(&process.path().join("stat"))? else {
-            continue;
-        };
-        if actual_session == session as i32 && group > 0 && !matches!(state, b'Z' | b'X' | b'x') {
-            groups.insert(group as u32);
+        // A zombie main thread can still have workers holding sockets.
+        if let Some(group) = live_member_group(&process.path(), session, true, deadline)? {
+            groups.insert(group);
         }
     }
+    check_deadline(deadline)?;
     Ok(groups.into_iter().collect())
 }
 
@@ -328,8 +330,7 @@ pub fn has_live_group(group: u32, deadline: Instant) -> Result<bool, String> {
 }
 
 /// Ray workers may create their own groups within the guardian's session.
-/// Success requires their exit too, even though only the owned leader group
-/// receives signals. A member that escaped the group can cause a failure receipt.
+/// Success requires every observed group in the pinned session to retire.
 pub(super) fn has_live_session(session: u32, deadline: Instant) -> Result<bool, String> {
     has_live_scope(session, true, deadline)
 }
@@ -349,6 +350,34 @@ mod tests {
             pids.len()
         );
         assert!(pids.contains(&(std::process::id() as i32)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reaped_between_enumeration_and_observation_is_not_a_live_member() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let listed = list_pids(Some(group), deadline);
+        let live = live_member_group(group as i32, None);
+        // Closing stdin makes this exact member exit after the list snapshot.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let snapshot = listed.unwrap();
+        assert!(snapshot.contains(&(group as i32)));
+        assert_eq!(live.unwrap(), Some(group));
+        assert_eq!(live_member_group(group as i32, None).unwrap(), None);
+        assert!(!any_live_member(snapshot, deadline, |pid| {
+            Ok(live_member_group(pid, None)? == Some(group))
+        })
+        .unwrap());
     }
 
     #[cfg(target_os = "macos")]

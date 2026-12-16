@@ -1,5 +1,8 @@
 #![cfg(feature = "host")]
 
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
 use parrot_api::{
@@ -20,7 +23,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Default, Debug)]
@@ -538,44 +541,12 @@ fn isolated_nested(name: &str, gateway: bool, hook: bool, site: FaultSite, mode:
             .block_on(nested_case(gateway, hook, site, mode));
         return;
     }
-    let mut log = tempfile::tempfile().unwrap();
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture", "--test-threads=1"])
-            .env(FLAG, name)
-            .env("RUST_BACKTRACE", "0")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log.try_clone().unwrap())
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        FLAG,
+        name.as_ref(),
+        std::time::Duration::from_secs(20),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            use std::io::{Read, Seek};
-            log.rewind().unwrap();
-            let mut output = String::new();
-            log.read_to_string(&mut output).unwrap();
-            assert!(status.success(), "{name}: {status}\n{output}");
-            assert!(
-                output.contains("1 passed; 0 failed"),
-                "child did not execute the contract: {output}"
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nested callback subprocess exceeded deadline"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 macro_rules! nested_contract {

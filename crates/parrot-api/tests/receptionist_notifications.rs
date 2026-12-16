@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::{
     errors::ActorError,
     receptionist::{ReceptionistKey, RegistrationScope},
@@ -337,28 +340,12 @@ fn isolated(name: &str, body: impl FnOnce()) {
     if std::env::var_os(CHILD).is_some() {
         return body();
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(CHILD, "1")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "registration notification child failed: {status}"
-            );
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("registration notification child timed out");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        CHILD,
+        "1".as_ref(),
+        std::time::Duration::from_secs(15),
+    );
 }
 
 macro_rules! cases {

@@ -42,6 +42,57 @@ class RegisteredDeliverySpec extends AnyFunSuite {
     } finally channel.finishAndReleaseAll()
   }
 
+  test("a completed write frees capacity before a receipt can trigger the next send") {
+    var client: RegisteredDelivery = null
+    var next: CompletableFuture[Void] = null
+    var count = 0
+    val channel = new EmbeddedChannel(new ChannelOutboundHandlerAdapter {
+      override def write(ctx: ChannelHandlerContext, message: Any, promise: ChannelPromise): Unit = {
+        val frame = message.asInstanceOf[Frame]
+        count += 1
+        // The peer can reply before the sending thread returns from writeAndFlush.
+        promise.setSuccess()
+        client.receive(Frame(1, FrameType.REPLY, 0, frame.correlationId, 0, 8, "",
+          WireFrame.CompletionKey, Array.emptyByteArray))
+        if (count == 1) next = client.send("/one", "bin:m", Array[Byte](2), 5000)
+      }
+    })
+    try {
+      client = sender(channel, 1)
+      client.activate()
+      client.send("/one", "bin:m", Array[Byte](1), 5000).get(2, TimeUnit.SECONDS)
+      next.get(2, TimeUnit.SECONDS)
+      assert(count == 2)
+    } finally channel.finishAndReleaseAll()
+  }
+
+  test("submission throwing after promise failure does not release a second write slot") {
+    val failure = new IllegalStateException("injected submission failure")
+    var held: ChannelPromise = null
+    var count = 0
+    val channel = new EmbeddedChannel() {
+      override def writeAndFlush(message: Any, promise: ChannelPromise): io.netty.channel.ChannelFuture = {
+        count += 1
+        if (count == 1) {
+          promise.setFailure(failure)
+          throw failure
+        }
+        held = promise
+        promise
+      }
+    }
+    try {
+      val client = sender(channel, 1)
+      client.activate()
+      def send() = client.send("/one", "bin:m", Array[Byte](7), 5000)
+      assert(intercept[ExecutionException](send().get(2, TimeUnit.SECONDS)).getCause eq failure)
+      assert(send().cancel(false))
+      rejected(send(), ErrCode.Overloaded)
+      assert(count == 2)
+      held.setSuccess()
+    } finally channel.finishAndReleaseAll()
+  }
+
   test("a cancelled request still owns its queued write until transport completion") {
     var queuedWrite: ChannelPromise = null
     var sent: Frame = null

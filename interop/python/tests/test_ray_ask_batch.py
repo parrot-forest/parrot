@@ -165,3 +165,50 @@ def test_rejected_group_returns_each_permit_and_next_group_runs(monkeypatch):
         peer.sock.sendall(ask(3, b'three'))
         assert peer.read().payload == b'three'
         assert calls.called == [b'three']
+
+
+def test_disconnect_releases_group_waiting_for_submission(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from parrot_protocol.ray_ask_batch import RayAskBatch
+
+    calls = Calls()
+    entered = threading.Event()
+    resume = threading.Event()
+    second_running = threading.Event()
+    second_submitted = threading.Event()
+    first_released = threading.Event()
+    second_released = threading.Event()
+
+    def submit(path, key, value):
+        if value == b'first':
+            entered.set()
+            assert resume.wait(5)
+        else:
+            second_submitted.set()
+        return calls.submit(path, key, value)
+
+    worker = SimpleNamespace(ask=SimpleNamespace(remote=submit))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        batch = RayAskBatch(1, pool, worker, calls, lambda path: None,
+                            lambda *args: None, lambda *args: None)
+        original = batch._run
+
+        def observe(items):
+            if items[0][0] == 2:
+                second_running.set()
+            original(items)
+
+        monkeypatch.setattr(batch, '_run', observe)
+        try:
+            batch.add(1, '/reply', '/actor', 'key', b'first', SimpleNamespace(release=first_released.set))
+            assert entered.wait(2)
+            batch.add(2, '/reply', '/actor', 'key', b'second', SimpleNamespace(release=second_released.set))
+            assert second_running.wait(2)
+            assert not second_submitted.wait(0.1)
+            batch.close()
+            assert second_released.wait(2)
+            assert not first_released.is_set()
+            assert calls.called == []
+        finally:
+            resume.set()
+    assert first_released.is_set() and calls.called == [b'first']

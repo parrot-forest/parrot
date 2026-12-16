@@ -426,29 +426,7 @@ async fn isolated(name: &str, mode: u8) {
         }
         return;
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("creation reference worker stalled")
-    .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let executed = stdout
-        .lines()
-        .filter(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-        .count();
-    assert!(
-        output.status.success() && executed == 1,
-        "worker={}\n{}\n{}",
-        output.status,
-        stdout,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    crate::exact_child::run(name, KEY, "1".as_ref(), Duration::from_secs(15)).await;
 }
 macro_rules! contract {
     ($name:ident, $mode:expr) => {

@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::thread::{
     ActorProcessor, BackpressureStrategy, ProcessorInterface, ThreadActor, ThreadActorConfig,
     ThreadContext,
@@ -18,7 +21,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct Echo;
@@ -156,31 +159,12 @@ fn duplicate_disposal_can_reenter_the_actual_processor() {
         assert_eq!(observations.diagnostics.load(Ordering::SeqCst), 0);
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "duplicate_disposal_can_reenter_the_actual_processor",
-            "--nocapture",
-        ])
-        .env(FLAG, "child")
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "reentrant error disposal failed: {status}"
-            );
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("reentrant error disposal deadlocked the failure lock");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        "duplicate_disposal_can_reenter_the_actual_processor",
+        FLAG,
+        "child".as_ref(),
+        Duration::from_secs(20),
+    );
 }
 
 fn duplicate_disposal(disposal: Disposal) {

@@ -1,4 +1,7 @@
 //! Real engine registration and ordered actor stream hooks, not a memory registry mock.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::{
     actor::{ActixEngineExt, Actor, ActorState, EmptyConfig},
     address::ActorRef,
@@ -523,6 +526,9 @@ enum Backend {
 }
 impl Backend {
     async fn new(index: usize, limit: usize) -> Self {
+        Self::with_thread_budget(index, limit, Duration::from_secs(2)).await
+    }
+    async fn with_thread_budget(index: usize, limit: usize, shutdown_timeout: Duration) -> Self {
         if index == 0 {
             Self::Actix(Box::new(
                 parrot::actix::ActixActorSystem::with_settings(
@@ -548,6 +554,8 @@ impl Backend {
                     affinity_key: "stream".into(),
                 },
             };
+            // The native constructor also uses shutdown_timeout for creation.
+            // Only the blocked-disposal test needs a short deadline.
             Self::Thread(parrot::thread::ThreadActorSystem::shared(
                 parrot::thread::ThreadActorSystemConfig {
                     max_context_tasks: limit,
@@ -555,7 +563,7 @@ impl Backend {
                     shared_pool_size: 2,
                     default_mailbox_capacity: 2,
                     default_ask_timeout: Duration::from_millis(100),
-                    shutdown_timeout: Duration::from_millis(100),
+                    shutdown_timeout,
                     ..Default::default()
                 },
             ))
@@ -1068,7 +1076,7 @@ impl Backend {
 #[actix::test]
 async fn slow_stream_disposal_retains_registration_past_stop_timeout() {
     for mode in 0..4 {
-        let backend = Backend::new(mode, 1).await;
+        let backend = Backend::with_thread_budget(mode, 1, Duration::from_millis(100)).await;
         let (mut data, mut events) = Data::new();
         let gate = Arc::new(DropGate::default());
         let release = ReleaseOnDrop(gate.clone());
@@ -1323,24 +1331,7 @@ fn isolated_cleanup_kind(name: &str, callback_pending: bool, cooperative: bool, 
         });
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(FLAG, name)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{name}: {status}");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{name}: deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(25));
 }
 #[test]
 fn real_stop_retires_both_panicking_stream_and_handler() {

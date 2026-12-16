@@ -38,6 +38,29 @@ impl AsyncSignal {
     }
 }
 
+// Cloning a user waker must happen before locking the queue. If the
+// operation completes immediately, retiring the unused clone must not
+// unwind through a claimed message, a committed send or a returned payload.
+struct PreparedSignal(Option<AsyncSignal>);
+
+impl PreparedSignal {
+    fn new(cx: &Context<'_>, stream: bool) -> Self {
+        Self(Some(AsyncSignal::new(cx, stream)))
+    }
+
+    fn take(&mut self) -> AsyncSignal {
+        self.0.take().expect("only one registration per poll")
+    }
+}
+
+impl Drop for PreparedSignal {
+    fn drop(&mut self) {
+        if let Some(unused) = self.0.take() {
+            crate::deferred::notify_safely(|| drop(unused));
+        }
+    }
+}
+
 impl Signal for AsyncSignal {
     fn prepare(&self) {
         self.woken.store(true, Ordering::SeqCst);
@@ -196,6 +219,16 @@ impl<'a, T> SendFut<'a, T> {
                 .unwrap()
                 .1
                 .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
+            // The removed hook can own both a cancelled payload and the last
+            // task waker. Retire them separately, outside the queue lock.
+            if let Some(item) = hook.try_take() {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item)))
+                {
+                    crate::deferred::notify_safely(|| drop(hook));
+                    std::panic::resume_unwind(payload);
+                }
+            }
         }
     }
 
@@ -227,7 +260,11 @@ impl<'a, T> SendFut<'a, T> {
 
 impl<'a, T> Drop for SendFut<'a, T> {
     fn drop(&mut self) {
-        self.reset_hook()
+        if self.hook.is_some() && std::thread::panicking() {
+            crate::deferred::notify_safely(|| self.reset_hook());
+        } else {
+            self.reset_hook();
+        }
     }
 }
 
@@ -249,10 +286,15 @@ impl<'a, T> Future for SendFut<'a, T> {
                 hook.update_waker(cx.waker());
                 Poll::Pending
             }
-        } else if let Some(SendState::NotYetSent(item)) = self.hook.take() {
+        } else if self.hook.is_some() {
+            // A RawWaker clone can panic. Keep the item in the future until
+            // registration succeeds, including across a failed sink flush.
+            let mut signal = PreparedSignal::new(cx, false);
+            let Some(SendState::NotYetSent(item)) = self.hook.take() else {
+                unreachable!("queued send handled above")
+            };
             let this = self.as_mut().get_mut();
             let (shared, this_hook) = (&this.sender.shared, &mut this.hook);
-            let signal = AsyncSignal::new(cx, false);
 
             shared
                 .send(
@@ -261,7 +303,7 @@ impl<'a, T> Future for SendFut<'a, T> {
                     // should_block
                     true,
                     // make_signal
-                    |msg| Hook::slot(Some(msg), signal),
+                    |msg| Hook::slot(Some(msg), signal.take()),
                     // do_block
                     |hook| {
                         *this_hook = Some(SendState::QueuedItem(hook));
@@ -416,30 +458,46 @@ impl<'a, T> RecvFut<'a, T> {
         }
     }
 
-    /// Reset the hook, clearing it and removing it from the waiting receivers queue and waking
-    /// another receiver if this receiver has been woken, so as not to cause any missed wakeups.
-    /// This is called on drop and after a new item is received in `Stream::poll_next`.
-    fn reset_hook(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            let hook: Arc<Hook<T, dyn Signal>> = hook;
-            let mut wakes = DeferredSendWakes::new();
-            let mut chan = wait_lock(&self.receiver.shared.chan);
-            // We'd like to use `Arc::ptr_eq` here but it doesn't seem to work consistently with wide pointers?
+    fn unlink(chan: &mut Chan<T>, hook: &Hook<T, AsyncSignal>, wakes: &mut DeferredSendWakes<T>) {
+        // prepare() marks a removed hook under this same queue lock.
+        if hook.signal().woken.load(Ordering::SeqCst) {
+            chan.try_wake_receiver_if_pending(wakes);
+        } else {
             chan.waiting
                 .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
-            if hook
-                .signal()
-                .as_any()
-                .downcast_ref::<AsyncSignal>()
-                .unwrap()
-                .woken
-                .load(Ordering::SeqCst)
-            {
-                // If this signal has been fired, but we're being dropped (and so not listening to it),
-                // pass the signal on to another receiver
-                chan.try_wake_receiver_if_pending(&mut wakes);
-            }
         }
+    }
+
+    /// Cancellation transfers a notification to the next waiter.
+    fn reset_hook(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            let mut wakes = DeferredSendWakes::new();
+            let mut chan = wait_lock(&self.receiver.shared.chan);
+            Self::unlink(&mut chan, &hook, &mut wakes);
+        }
+    }
+
+    fn poll_registered(&mut self, rearm: bool) -> Poll<Result<T, RecvError>> {
+        let hook = self.hook.as_ref().unwrap();
+        let mut wakes = DeferredSendWakes::new();
+        let mut chan = wait_lock(&self.receiver.shared.chan);
+        let result = if let Some(msg) = chan.take_next(&mut wakes) {
+            Ok(msg)
+        } else if self.receiver.shared.is_disconnected() {
+            Err(RecvError::Disconnected)
+        } else {
+            if rearm && hook.signal().woken.swap(false, Ordering::SeqCst) {
+                chan.waiting.push_back(hook.clone());
+            }
+            return Poll::Pending;
+        };
+        Self::unlink(&mut chan, hook, &mut wakes);
+        drop(chan);
+        // A sibling's wake or the last registration's destructor must not
+        // unwind through a value we have already removed from the queue.
+        crate::deferred::notify_safely(|| drop(wakes));
+        crate::deferred::notify_safely(|| drop(self.hook.take()));
+        Poll::Ready(result)
     }
 
     fn poll_inner(
@@ -448,42 +506,26 @@ impl<'a, T> RecvFut<'a, T> {
         stream: bool,
     ) -> Poll<Result<T, RecvError>> {
         if self.hook.is_some() {
-            match self.receiver.shared.recv_sync(None) {
-                Ok(msg) => return Poll::Ready(Ok(msg)),
-                Err(TryRecvTimeoutError::Disconnected) => {
-                    return Poll::Ready(Err(RecvError::Disconnected))
-                }
-                _ => (),
+            let this = self.get_mut();
+            let result = this.poll_registered(false);
+            if result.is_ready() {
+                return result;
             }
-
-            let hook = self.hook.as_ref().map(Arc::clone).unwrap();
-            hook.update_waker(cx.waker());
-            // Recheck the queue and rearm exactly once under the same lock.
-            // A sender may have committed after the first receive attempt.
-            let mut wakes = DeferredSendWakes::new();
-            let mut chan = wait_lock(&self.receiver.shared.chan);
-            chan.pull_pending(true, &mut wakes);
-            if let Some(msg) = chan.queue.pop_front() {
-                Poll::Ready(Ok(msg))
-            } else if self.receiver.shared.is_disconnected() {
-                Poll::Ready(Err(RecvError::Disconnected))
-            } else {
-                if hook.signal().woken.swap(false, Ordering::SeqCst) {
-                    chan.waiting.push_back(hook);
-                }
-                Poll::Pending
-            }
+            // Cloning a waker can itself commit a send. Recheck and rearm
+            // under the queue lock only after installing the new waker.
+            this.hook.as_ref().unwrap().update_waker(cx.waker());
+            this.poll_registered(true)
         } else {
             let mut_self = self.get_mut();
             let (shared, this_hook) = (&mut_self.receiver.shared, &mut mut_self.hook);
-            let signal = AsyncSignal::new(cx, stream);
+            let mut signal = PreparedSignal::new(cx, stream);
 
             shared
                 .recv(
                     // should_block
                     true,
                     // make_signal
-                    || Hook::trigger(signal),
+                    || Hook::trigger(signal.take()),
                     // do_block
                     |hook| {
                         *this_hook = Some(hook);
@@ -533,7 +575,13 @@ impl<'a, T> Debug for RecvFut<'a, T> {
 
 impl<'a, T> Drop for RecvFut<'a, T> {
     fn drop(&mut self) {
-        self.reset_hook();
+        // Unlink even during unwind. The last registered waker may run a
+        // user destructor, whose panic must not abort the owner's unwind.
+        if self.hook.is_some() && std::thread::panicking() {
+            crate::deferred::notify_safely(|| self.reset_hook());
+        } else {
+            self.reset_hook();
+        }
     }
 }
 
@@ -547,7 +595,6 @@ impl<'a, T> Future for RecvFut<'a, T> {
         let result = self.as_mut().poll_inner(cx, false);
         if result.is_ready() {
             self.completed = true;
-            self.reset_hook();
         }
         result
     }
@@ -615,10 +662,7 @@ impl<'a, T> Stream for RecvStream<'a, T> {
         match Pin::new(&mut self.0).poll_inner(cx, true) {
             // stream = true
             Poll::Pending => Poll::Pending,
-            Poll::Ready(item) => {
-                self.0.reset_hook();
-                Poll::Ready(item.ok())
-            }
+            Poll::Ready(item) => Poll::Ready(item.ok()),
         }
     }
 }
@@ -632,6 +676,119 @@ impl<'a, T> FusedStream for RecvStream<'a, T> {
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Admission {
+        Receive,
+        Query,
+        Cancel,
+        Send,
+    }
+
+    fn mixed_handoff(action: Admission) {
+        let cap = if matches!(action, Admission::Receive) {
+            2
+        } else {
+            1
+        };
+        let (tx, rx) = crate::bounded(cap);
+        let noop = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&noop);
+        let mut initial: Vec<_> = (0..cap).map(|_| Box::pin(rx.recv_async())).collect();
+        for waiter in &mut initial {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        let other = rx.clone();
+        let (done, receipt) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || done.send(other.recv()).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wait_lock(&rx.shared.chan).waiting.len() != cap + 1 {
+            if Instant::now() >= deadline {
+                drop(tx);
+                worker.join().unwrap();
+                panic!("blocking receiver never registered");
+            }
+            std::thread::yield_now();
+        }
+        let notified = Arc::new(AtomicBool::new(false));
+        let flag = notified.clone();
+        let waker = waker_fn::waker_fn(move || flag.store(true, Ordering::SeqCst));
+        let mut last = Box::pin(rx.recv_async());
+        assert!(last
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        for value in 0..cap {
+            tx.try_send(value).unwrap();
+        }
+        let cancel = matches!(action, Admission::Cancel);
+        let last_value = if cancel { 1 } else { 2 * cap };
+        let mut offers: Vec<_> = (cap..=last_value)
+            .map(|v| Box::pin(tx.send_async(v)))
+            .collect();
+        for offer in &mut offers {
+            assert!(offer.as_mut().poll(&mut cx).is_pending());
+        }
+        if !cancel {
+            assert!(rx.drain().eq(0..cap));
+        }
+        assert!(!notified.load(Ordering::SeqCst));
+        drop(initial);
+        let received = matches!(action, Admission::Receive).then(|| rx.try_recv());
+        let queried = matches!(action, Admission::Query).then(|| rx.len());
+        let sent = matches!(action, Admission::Send).then(|| tx.try_send(99));
+        // No speculative poll, queue query or timeout fallback may provide
+        // the missing notification. Only the blocking receiver can run here.
+        let completed = receipt.recv_timeout(Duration::from_secs(5));
+        if completed.is_err() {
+            drop(offers);
+            drop(tx);
+            worker.thread().unpark();
+            worker.join().unwrap();
+            panic!("blocking receiver did not complete");
+        }
+        worker.join().unwrap();
+        assert_eq!(completed, Ok(Ok(last_value - 1)));
+        if let Some(value) = received {
+            assert_eq!(value, Ok(cap));
+        }
+        if let Some(len) = queried {
+            assert_eq!(len, 1, "slot left vacant after query");
+        }
+        if let Some(result) = sent {
+            assert_eq!(
+                result,
+                Err(crate::TrySendError::Full(99)),
+                "new send overtook queued offer"
+            );
+        }
+        assert!(notified.load(Ordering::SeqCst), "stranded after handoff");
+        for offer in &mut offers {
+            assert_eq!(offer.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        }
+        assert_eq!(last.as_mut().poll(&mut cx), Poll::Ready(Ok(last_value)));
+        assert_eq!(rx.try_recv(), Err(crate::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn handoff_notifies_all_after_batch_receive() {
+        mixed_handoff(Admission::Receive);
+    }
+
+    #[test]
+    fn handoff_refills_after_query() {
+        mixed_handoff(Admission::Query);
+    }
+
+    #[test]
+    fn handoff_refills_after_cancellation() {
+        mixed_handoff(Admission::Cancel);
+    }
+
+    #[test]
+    fn handoff_keeps_queued_send_ahead_of_new_send() {
+        mixed_handoff(Admission::Send);
+    }
 
     #[test]
     fn cancelled_async_receiver_hands_message_to_blocking_receiver() {

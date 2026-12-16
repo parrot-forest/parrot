@@ -364,6 +364,40 @@ pub(super) async fn execute(arguments: impl IntoIterator<Item = OsString>) -> Re
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn socket_ownership_preserves_a_live_replacement_and_removes_its_own_inode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("query.sock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if std::env::var_os("PARROT_TEST_CHOWN").is_some() {
+            use std::os::unix::fs::chown;
+            let uid = dir.path().metadata().unwrap().uid();
+            chown(dir.path(), Some(uid ^ 1), None).unwrap();
+            let error = validate_path(&path).unwrap_err();
+            chown(dir.path(), Some(uid), None).unwrap();
+            assert!(error.to_string().contains("owned by this user"));
+            assert!(!path.exists());
+            eprintln!("foreign query directory rejected");
+        }
+        let (original, old_guard) = bind_private(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("retired.sock")).unwrap();
+        let (replacement, guard) = bind_private(&path).unwrap();
+        assert_ne!(old_guard.inode, guard.inode);
+        drop((original, old_guard));
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (_server, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), replacement.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        drop((client, replacement, guard));
+        assert_eq!(
+            std::fs::symlink_metadata(path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
     #[test]
     fn object_decoder_rejects_duplicate_request_fields_and_preserves_object_contract() {
         for request in [

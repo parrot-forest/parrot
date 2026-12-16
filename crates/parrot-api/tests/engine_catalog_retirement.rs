@@ -1,4 +1,7 @@
 //! Directory destruction owns each remaining runtime reference independently.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::engine::{
     AsyncEngineCatalog, AsyncEngineRegistration, AsyncEngineRuntime, BoxedActorRefErased,
     EngineCatalog, EngineRegistration, EngineRuntime, ErasedActor, InstanceConfig, RuntimeActor,
@@ -152,27 +155,12 @@ fn isolated(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_CATALOG_RETIREMENT_CASE", name)
-        .spawn()
-        .unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "catalog retirement child failed: {name}: {status}"
-            );
-            return;
-        }
-        if std::time::Instant::now() >= end {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("catalog retirement deadlocked: {name}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_CATALOG_RETIREMENT_CASE",
+        name.as_ref(),
+        std::time::Duration::from_secs(5),
+    );
 }
 fn throwing_members(asynchronous: bool, unwinding: bool, payload: bool) {
     let catalog = Catalog::new(asynchronous);

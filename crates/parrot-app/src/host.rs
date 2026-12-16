@@ -394,7 +394,7 @@ impl ParrotSpawner for ThreadPropsSpawner {
         let owner = self.clone();
         let artifact = artifact.clone();
         let config = config.cloned();
-        let (reply, result) = tokio::sync::oneshot::channel();
+        let (mut reply, result) = tokio::sync::oneshot::channel();
         let (claimed, claim) = tokio::sync::oneshot::channel();
         let creation_context = parrot_api::trace::TraceContext::current();
         // Keep the running factory and partial pool owned if the caller goes away.
@@ -403,6 +403,20 @@ impl ParrotSpawner for ThreadPropsSpawner {
         runtime.spawn(parrot_api::trace::scope(creation_context, async move {
             match owner.spawn_owned_artifact(&reply, &artifact, &cleanup, config.as_ref()).await {
                 Ok(owned) => {
+                    if let Some(roots) = &cleanup.ingress {
+                        let ready = tokio::select! {
+                            biased;
+                            _ = reply.closed() => Err("application startup cancelled".to_owned()),
+                            ready = roots.wait_started() => ready,
+                        };
+                        if let Err(reason) = ready {
+                            let error = cleanup.rollback(owned, DeployError::Engine(reason)).await;
+                            if let Err(error) = reply.send(Err(error)) {
+                                tracing::warn!(?error, "cancelled application startup cleanup");
+                            }
+                            return;
+                        }
+                    }
                     // Factory references are application code too. Preserve the
                     // originals if preparing the caller's views panics, so the
                     // owner can still retire every successfully created actor.

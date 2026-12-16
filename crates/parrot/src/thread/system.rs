@@ -1295,6 +1295,7 @@ impl ThreadActorSystem {
                     SystemError::Panic(message) => SpawnError::DisposalFailed(message),
                     error => SpawnError::InvalidConfig(error.to_string()),
                 })?
+                .with_host_startup(lifetime.host_startup.get().cloned())
                 .with_group_activation(group.clone()),
             );
 
@@ -1899,18 +1900,6 @@ impl ThreadActorSystem {
                                         .saturating_duration_since(tokio::time::Instant::now())
                                 )
                             );
-                            progress.enter(super::stop_deadline::Phase::RegistryRemoval);
-                            {
-                                let mut registry = registry.write().unwrap();
-                                if registry
-                                    .get(&path)
-                                    .and_then(ActorRegistryEntry::dynamic)
-                                    .is_some_and(|entry| Arc::ptr_eq(&entry.mailbox, &mailbox))
-                                {
-                                    registry.remove(&path);
-                                }
-                            }
-                            progress.enter(super::stop_deadline::Phase::Finished);
                             result.and(notified)
                         };
                         let (result, timed_out) =
@@ -1922,11 +1911,23 @@ impl ThreadActorSystem {
                             })
                             .await;
                         let result = result.map_err(crate::error_receipt::SystemReceipt::new);
-                        let notification = lifetime.finish(
+                        let notification = lifetime.finish_dynamic(
                             result
                                 .as_ref()
                                 .map(|_| ())
                                 .map_err(|error| error.actor_receipt()),
+                            move || {
+                                progress.enter(super::stop_deadline::Phase::RegistryRemoval);
+                                let mut registry = registry.write().unwrap();
+                                if registry
+                                    .get(&path)
+                                    .and_then(ActorRegistryEntry::dynamic)
+                                    .is_some_and(|entry| Arc::ptr_eq(&entry.mailbox, &mailbox))
+                                {
+                                    registry.remove(&path);
+                                }
+                                progress.enter(super::stop_deadline::Phase::Finished);
+                            },
                         );
                         let outcome = StopOutcome::from_result(
                             result.map_err(crate::error_receipt::SystemReceipt::into_error),

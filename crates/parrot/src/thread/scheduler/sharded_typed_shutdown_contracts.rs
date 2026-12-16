@@ -2,7 +2,9 @@
 use super::*;
 use parrot_api::{
     Message,
+    errors::ActorError,
     typed::{ParrotMsgVariant, ParrotTypedDispatch},
+    typed_channel::TypedActorRef,
     types::ActorResult,
 };
 
@@ -68,6 +70,31 @@ fn native(scheduler: Arc<ShardedScheduler>) -> Arc<ThreadActorSystem> {
     system
 }
 
+async fn check_retired(actor: &TypedActorRef<StaticProbe, MessageProbe>) {
+    assert!(matches!(
+        actor.retirement_status(),
+        RetirementStatus::Retired(Ok(()))
+    ));
+    assert!(!actor.is_alive());
+    let (tx, drops) = flume::unbounded();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(matches!(
+            actor.ask(MessageProbe(Mark("stale ask", tx.clone()))).await,
+            Err(ActorError::Stopped)
+        ));
+        assert!(matches!(
+            actor.tell(MessageProbe(Mark("stale tell", tx))).await,
+            Err(ActorError::Stopped)
+        ));
+        actor.stop().await.unwrap();
+    })
+    .await
+    .expect("retired reference blocked on a closed shard");
+    let labels: Vec<_> = drops.try_iter().map(|(label, _)| label).collect();
+    assert_eq!(labels, ["stale ask", "stale tell"]);
+    assert!(drops.is_disconnected());
+}
+
 async fn unpolled(factory: bool) {
     let (arm, dequeued, resume) = pause(PauseAt::Dequeued);
     let scheduler = ShardedScheduler::start_with_startup(1, 1, arm);
@@ -113,12 +140,8 @@ async fn unpolled(factory: bool) {
         0,
         "joined shard retained the unpolled static registration"
     );
-    assert!(matches!(
-        actor.retirement_status(),
-        RetirementStatus::Retired(Ok(()))
-    ));
-    assert!(!actor.is_alive());
-    actor.stop().await.unwrap();
+    check_retired(&actor).await;
+    assert!(events.is_disconnected(), "an unpolled input is still held");
     let got: Vec<_> = events.try_iter().collect();
     assert!(got.contains(&("queued message dropped", owner)), "{got:?}");
     if factory {
@@ -181,11 +204,8 @@ async fn typed_shard_close_suspended_handler_finishes_its_lifecycle() {
         .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(3))
         .await
         .unwrap();
+    assert!(events.is_disconnected(), "a suspended input is still held");
     let got: Vec<_> = events.try_iter().collect();
-    assert!(
-        got.contains(&("stop", owner)),
-        "owner discarded the suspended lifecycle: {got:?}"
-    );
     assert_eq!(
         got,
         [
@@ -196,10 +216,6 @@ async fn typed_shard_close_suspended_handler_finishes_its_lifecycle() {
         ]
     );
     assert_eq!(system.actor_count(), 0);
-    assert!(matches!(
-        actor.retirement_status(),
-        RetirementStatus::Retired(Ok(()))
-    ));
-    actor.stop().await.unwrap();
+    check_retired(&actor).await;
     system.shutdown_internal().await.unwrap();
 }

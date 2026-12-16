@@ -1,4 +1,5 @@
 use super::*;
+use crate::exact_child;
 
 #[tokio::test]
 async fn handoff_preserves_outstanding_sender_records_until_they_are_drained() {
@@ -354,6 +355,52 @@ fn exhausted_epoch_does_not_wrap_or_discard_a_temporary() {
 }
 
 #[test]
+fn state_ownership_refusals_preserve_bytes_and_do_not_advance_epoch() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    for entry in ["", ".parrot-ordered.lock", "ordered.state", "ordered.next"] {
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(directory.path());
+        let owner = ReceiverOwner::open(&cfg, "node").unwrap();
+        let previous = (owner.receiver(), owner.epoch());
+        drop(owner);
+        let path = directory.path().join(entry);
+        let main = directory.path().join("ordered.state");
+        let next = directory.path().join("ordered.next");
+        std::fs::write(&next, b"unpublished").unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let original = std::fs::read(&main).unwrap();
+        let metadata = path.metadata().unwrap();
+        let refused = || {
+            let error = ReceiverOwner::open(&cfg, "node").err().unwrap();
+            let expected = if entry.is_empty() {
+                "directory must be owned"
+            } else {
+                "private single-link ordered state file"
+            };
+            assert!(error.contains(expected), "{entry}: {error}");
+            assert_eq!(std::fs::read(&main).unwrap(), original);
+            assert_eq!(std::fs::read(&next).unwrap(), b"unpublished");
+        };
+        for bit in [0o020, 0o002] {
+            let mode = metadata.mode() | bit;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            refused();
+        }
+        std::fs::set_permissions(&path, metadata.permissions()).unwrap();
+        if std::env::var_os("PARROT_TEST_CHOWN").is_some() {
+            chown(&path, Some(metadata.uid() ^ 1), None).unwrap();
+            refused();
+            chown(&path, Some(metadata.uid()), None).unwrap();
+            eprintln!("foreign receiver entry rejected: {entry:?}");
+        }
+        let resumed = ReceiverOwner::open(&cfg, "node").unwrap();
+        assert_eq!(resumed.epoch(), previous.1 + 1);
+        assert!(resumed.proves_retired(previous.0, previous.1));
+        assert!(!next.exists());
+    }
+}
+
+#[test]
 fn symlinks_hardlinks_and_nonregular_entries_are_not_opened_as_state() {
     use std::os::unix::fs::symlink;
     for entry in [".parrot-ordered.lock", "ordered.state", "ordered.next"] {
@@ -391,12 +438,11 @@ fn symlinks_hardlinks_and_nonregular_entries_are_not_opened_as_state() {
 fn inherited_owner_cannot_attest_or_unlock_the_original_process() {
     const CASE: &str = "PARROT_ORDERED_RECEIVER_FORK_CASE";
     if std::env::var_os(CASE).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ordered::recovery::tests::inherited_owner_cannot_attest_or_unlock_the_original_process", "--test-threads=1"])
-            .env(CASE, "1").status().unwrap();
-        assert!(
-            status.success(),
-            "isolated fork owner contract failed: {status}"
+        exact_child::run_blocking(
+            "ordered::recovery::tests::inherited_owner_cannot_attest_or_unlock_the_original_process",
+            CASE,
+            "1".as_ref(),
+            std::time::Duration::from_secs(15),
         );
         return;
     }

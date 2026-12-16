@@ -2,33 +2,54 @@
   "crates/parrot-app/src/lib.rs": {
     "reason": "Only module declarations, re-exports and documentation; no executable body.",
     "inputs": {
-      "crates/parrot-app/src/lib.rs": "88b6afdcb9a6edf1f0ff8270d597c7f2bee9a100d2af2e9d38d9f2e40265e67e"
+      "crates/parrot-app/src/lib.rs": "8bb20bf59a60a961265d0b5d4bdb3fb02c227650dea89f710f6189906f1c8f6a"
     }
   },
   "crates/parrot-app/src/debug/mod.rs": {
     "reason": "Only module declarations, re-exports and documentation; no executable body.",
     "inputs": {
-      "crates/parrot-app/src/debug/mod.rs": "9d8f6b6644bba9ad970da43b4dc95bdd7210578d1e5797a96101a91a71319ac2"
+      "crates/parrot-app/src/debug/mod.rs": "e4cbc67033e55b76c1fc5bbd10b430dece90fbdbb9b9c0ae07afb9aa5b6ea04c"
     }
   },
   "crates/parrot-app/src/orchestrator/mod.rs": {
     "reason": "Only module declarations, re-exports and documentation; no executable body.",
     "inputs": {
-      "crates/parrot-app/src/orchestrator/mod.rs": "e17da244eb8fdb9a0bbd520fa8ace93343fbd1d1fc130c0818b065a9a2e57ee5"
+      "crates/parrot-app/src/orchestrator/mod.rs": "766529e4b99b9b69ae080efeb6db9bf2f16366e67b2a7f287dd8f25275f20872"
     }
   },
   "crates/parrot-app/src/assemble/tests/retirement_contract.rs": {
     "reason": "Test-only module behind cfg(test); excluded from production source inventory.",
     "inputs": {
-      "crates/parrot-app/src/assemble/tests/retirement_contract.rs": "4d1e39f4731916c46be29fde8f278e8bea2d67452ca89628e40f3975ce328593",
-      "crates/parrot-app/src/assemble.rs": "2061b3d4f901db248f051a5b9120b2ba2736d7dc272f062d109b42fd279bf19a"
+      "crates/parrot-app/src/assemble/tests/retirement_contract.rs": "93ee2e503375461d5c77e611d3142a30ddf3afc824acaafe84970658951573dc",
+      "crates/parrot-app/src/assemble.rs": "589d0566a762b30dcae748cedb18a331a79c211e4c2cc0c9e2ba0ad730f59709"
     }
   },
   "crates/parrot-app/src/host/gateway_process_tests.rs": {
     "reason": "Test-only module behind cfg(test); excluded from production source inventory.",
     "inputs": {
-      "crates/parrot-app/src/host/gateway_process_tests.rs": "60a6b62eb683e6b6ac2bf56748d663ce941f88791e39b44f6118fc489d1b1c53",
-      "crates/parrot-app/src/host.rs": "b090265013fc684d19ce27fd10ee584fe8128c34f4a29ce93568958b60f89f70"
+      "crates/parrot-app/src/host/gateway_process_tests.rs": "a2b95380a4a9b4d268885eb1d42e7bd40f97b4c5f1ca3195dc38c0cf40777bf1",
+      "crates/parrot-app/src/host.rs": "1bead58cdfead59c39a3318b7cb25c80ad22f243863a26e09e8882ce9e665a38"
+    }
+  },
+  "crates/parrot-app/src/host/group_liveness.rs": {
+    "reason": "Test-only module behind cfg(test); excluded from production source inventory.",
+    "inputs": {
+      "crates/parrot-app/src/host/group_liveness.rs": "894362361aa4984e7441d97c5f9c9d96d3da828d1d245c5210fa3a2acf06ee79",
+      "crates/parrot-app/src/host.rs": "1bead58cdfead59c39a3318b7cb25c80ad22f243863a26e09e8882ce9e665a38"
+    }
+  },
+  "crates/parrot-app/src/host/inbox/admission_tests.rs": {
+    "reason": "Test-only module behind cfg(test); excluded from production source inventory.",
+    "inputs": {
+      "crates/parrot-app/src/host/inbox/admission_tests.rs": "9d79283a4d88ef0fe9bb4a805dc8d0d1f42f44ad7b7c52386d5b7dc10f0b58bc",
+      "crates/parrot-app/src/host/inbox.rs": "fbc2f1a6be56bae9957a0c4b4d2607dbda8c7f82896e9f954794d5dcf180ae89"
+    }
+  },
+  "crates/parrot-app/src/host/wasm/recording/recovery.rs": {
+    "reason": "Test-only module behind cfg(test); excluded from production source inventory.",
+    "inputs": {
+      "crates/parrot-app/src/host/wasm/recording/recovery.rs": "1fcd2ae6fffc14c2bd745a0c476b8d2e6722a7694177ab9a529d076bfe62d384",
+      "crates/parrot-app/src/host/wasm/recording.rs": "60153c1e216cd4d39c04be63d0605754324074a32cd0b4ff77b832ac89acbbc3"
     }
   }
 }

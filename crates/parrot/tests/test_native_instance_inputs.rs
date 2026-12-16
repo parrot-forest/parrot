@@ -1,4 +1,7 @@
 //! Native creation owns independent inputs before polling and through rejection.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot::{
     actix::{ActixActor, ActixActorSystem, ActixContext},
@@ -17,7 +20,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -325,24 +328,7 @@ fn isolated(name: &str, mode: usize) {
         actix::System::new().block_on(probe(mode));
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(FLAG, name)
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{name}: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{name}: child exceeded deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(20));
 }
 macro_rules! case {
     ($name:ident, $mode:expr) => {

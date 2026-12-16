@@ -77,6 +77,9 @@ def retire_group(control):
 
 
 def run(control):
+    # The launcher passes this socket across one exec to reach the guardian.
+    # Only the watchdog below needs an explicit copy on a later exec.
+    control.set_inheritable(False)
     signal.signal(signal.SIGTERM, lambda *_: None)
     signal.signal(signal.SIGINT, lambda *_: None)
     control.settimeout(5)
@@ -89,6 +92,8 @@ def run(control):
         if len(buf) > 262144:
             raise ValueError('worker configuration exceeds limit')
     cfg = json.loads(bytes(buf).split(b'\n', 1)[0])
+    if cfg.get('ownership_fd') is not None:
+        os.set_inheritable(cfg['ownership_fd'], False)
     if 'command_os_bytes' in cfg:
         cfg['command'] = [os.fsdecode(bytes(arg)) for arg in cfg['command_os_bytes']]
     # Rust sends native path bytes. The Python manager already supplies strings.

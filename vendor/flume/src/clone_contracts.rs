@@ -232,6 +232,47 @@ fn send_clone_panic_does_not_poison_queue() {
 }
 
 #[test]
+fn cancelling_queued_send_races_receiver_without_stealing_its_value() {
+    struct Tracked(usize, Arc<AtomicUsize>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (tx, rx) = bounded::<Tracked>(0);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let idle = futures::task::noop_waker();
+    for i in 0..256 {
+        let mut offer = Box::pin(tx.send_async(Tracked(i, drops.clone())));
+        assert!(offer
+            .as_mut()
+            .poll(&mut Context::from_waker(&idle))
+            .is_pending());
+        let gate = std::sync::Barrier::new(2);
+        let claim = std::thread::scope(|scope| {
+            let receiver = scope.spawn(|| {
+                gate.wait();
+                rx.try_recv()
+            });
+            gate.wait();
+            drop(offer);
+            receiver.join().unwrap()
+        });
+        match claim {
+            Ok(value) => {
+                assert_eq!(value.0, i);
+                assert_eq!(drops.load(Ordering::SeqCst), i);
+                drop(value);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => panic!("sender disconnected"),
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), i + 1);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+}
+
+#[test]
 fn replacement_clone_panic_preserves_registered_receiver() {
     let (tx, rx) = bounded(1);
     let (old, probe) = waker(|| {});

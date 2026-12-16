@@ -106,13 +106,18 @@ sh deploy/images/install-ray.sh
 python3 -m pip install --no-deps -e ./interop/python
 rustup target add wasm32-unknown-unknown
 cargo install wasm-tools --version 1.261.0 --locked
-make build-crawler-components build-ts build-crawler-business
+make prepare-workspace-tests
 
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem -- -D warnings
 cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
 cargo run --locked -p parrot --example quickstart
 ```
+
+Use `make prepare-workspace-tests RELEASE=1` before invoking Cargo in release mode.
+The workspace modes of `make test` and `scripts/run_tests.sh` prepare these artifacts
+automatically. Set `PARROT_PREPARE_CRAWLER=0` only when reusing a complete debug
+build of the same checkout with the shell script.
 
 Every source workspace includes its `Cargo.lock`, including standalone Wasm applications, POCs, benchmarks and fixtures. The lockfile check discovers workspace roots through Cargo and rejects missing or Git-ignored locks. The dependency security gate uses the same discovery before auditing them.
 

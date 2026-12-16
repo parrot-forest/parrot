@@ -79,6 +79,80 @@ async fn duplicate_typed_path_is_rejected() {
 }
 
 #[tokio::test]
+async fn host_startup_requires_the_same_initialized_typed_pool_members() {
+    for replace in [false, true] {
+        check_pool_startup(replace, false).await;
+    }
+}
+
+#[tokio::test]
+async fn host_startup_observes_retirement_behind_blocked_member() {
+    check_pool_startup(true, true).await;
+}
+
+async fn check_pool_startup(replace: bool, blocked_first: bool) {
+    let mut paths = ["/first".to_owned(), "/second".to_owned()];
+    if blocked_first {
+        paths.reverse();
+    }
+    let first_slot = usize::from(blocked_first);
+    let system = ThreadActorSystem::shared(Default::default());
+    let roots = system
+        .reserve_inbound_roots(&paths, Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        .unwrap();
+    assert!(roots.wait_started().await.is_err());
+    let first = system
+        .spawn_typed::<Counter, Read>(counter(11), "/first")
+        .await
+        .unwrap();
+    assert_eq!(first.ask(Read).await.unwrap(), 11);
+    roots
+        .confirm(first_slot, &*first.clone().into_dyn())
+        .unwrap();
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let second = system
+        .spawn_typed::<Managed, Command>(
+            Managed {
+                events,
+                hook: Hook::Initialize(release.clone()),
+            },
+            "/second",
+        )
+        .await
+        .unwrap();
+    roots
+        .confirm(1 - first_slot, &*second.clone().into_dyn())
+        .unwrap();
+    event(&mut rx, "init").await;
+    let readiness = roots.wait_started();
+    tokio::pin!(readiness);
+    assert!(futures::poll!(&mut readiness).is_pending());
+    if replace {
+        first.stop().await.unwrap();
+        let other = system
+            .spawn_typed::<Counter, Read>(counter(23), "/first")
+            .await
+            .unwrap();
+        assert_eq!(other.ask(Read).await.unwrap(), 23);
+        let error = tokio::time::timeout(Duration::from_secs(1), readiness)
+            .await
+            .expect("a blocked initializer hid another member's retirement")
+            .unwrap_err();
+        assert!(error.contains("/first"), "{error}");
+        release.notify_one();
+    } else {
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), readiness)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(second.ask(Command::Ping).await.unwrap(), 42);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_stops_typed_actor_even_when_references_survive() {
     let system = ThreadActorSystem::shared(Default::default());
     let state = counter(42);
@@ -146,8 +220,9 @@ struct Managed {
     events: tokio::sync::mpsc::UnboundedSender<&'static str>,
     hook: Hook,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Hook {
+    Initialize(Arc<tokio::sync::Notify>),
     Ready,
     Pending,
     Error,
@@ -172,6 +247,9 @@ impl parrot_api::typed::ParrotTypedDispatch for Managed {
     fn init(&mut self) -> BoxedFuture<'_, ActorResult<()>> {
         Box::pin(async move {
             let _ = self.events.send("init");
+            if let Hook::Initialize(gate) = &self.hook {
+                gate.notified().await;
+            }
             Ok(())
         })
     }
@@ -179,8 +257,8 @@ impl parrot_api::typed::ParrotTypedDispatch for Managed {
         Box::pin(async move {
             let _drop = EventOnDrop(self.events.clone(), "hook_drop");
             let _ = self.events.send("hook");
-            match self.hook {
-                Hook::Ready => Ok(()),
+            match &self.hook {
+                Hook::Ready | Hook::Initialize(_) => Ok(()),
                 Hook::Pending => std::future::pending().await,
                 Hook::Error => Err(parrot_api::errors::ActorError::MessageHandlingError(
                     "stop hook failed".into(),

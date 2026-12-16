@@ -70,16 +70,27 @@ private[jvm] final class RegisteredDelivery(channel: Channel, limits: GatewayAsk
     }
     result.whenComplete { (_: Void, _: Throwable) => synchronized { releaseReceipt(cid); () } }
     result.orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
-    def writeFinished(): Unit = synchronized { writes -= 1; writeBytes -= weight }
+    var ownsWrite = true
+    def writeFinished(): Unit = synchronized {
+      if (ownsWrite) {
+        ownsWrite = false
+        writes -= 1
+        writeBytes -= weight
+      }
+    }
     try {
       val bytes = parent.fold(payload.clone())(p => p.encode ++ payload)
       val flags = WireFrame.FLAG_TELL_ACK | parent.fold(0)(_ => WireFrame.FLAG_TRACE_CONTEXT)
       val frame = Frame(1, FrameType.TELL, flags, cid, 0, 8, path, key, bytes)
-      channel.writeAndFlush(frame).addListener { (write: ChannelFuture) =>
+      // A fast reply can arrive before writeAndFlush returns to the caller.
+      // Attach cleanup before submission. Cancellation alone cannot free a queued write.
+      val promise = channel.newPromise()
+      promise.addListener { (write: ChannelFuture) =>
         writeFinished()
         if (!write.isSuccess) result.completeExceptionally(write.cause())
         ()
       }
+      channel.writeAndFlush(frame, promise)
     } catch { case NonFatal(error) => writeFinished(); result.completeExceptionally(error) }
     result
   }

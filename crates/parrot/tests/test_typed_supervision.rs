@@ -1,4 +1,7 @@
 //! Static protocol failures must retain typed replies and execute supervision.
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot::{actix::ActixActorSystem, thread::ThreadActorSystem};
 use parrot_api::{
     errors::ActorError,
@@ -582,23 +585,9 @@ async fn rejected_inputs_double_panic_is_isolated(actix: bool) {
     } else {
         "thread_rejected_actor_and_policy_panics_do_not_abort_the_process"
     };
-    let output = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("PARROT_TYPED_DOUBLE_DROP_CHILD", "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "rejection must isolate each destructor, child status={:?}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env("PARROT_TYPED_DOUBLE_DROP_CHILD", "1");
+    exact_command::run(test, command, Duration::from_secs(20)).await;
 }
 #[actix::test]
 async fn thread_rejected_actor_and_policy_panics_do_not_abort_the_process() {

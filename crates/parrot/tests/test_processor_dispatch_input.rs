@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use async_trait::async_trait;
 use parrot::thread::{
     ActorProcessor, BackpressureStrategy, ProcessorInterface, ThreadActor, ThreadActorConfig,
@@ -143,46 +146,14 @@ fn caught(action: impl FnOnce()) -> Option<String> {
             text
         })
 }
-fn isolated(test: &str) -> bool {
+async fn isolated(test: &str) -> bool {
     const CHILD: &str = "PARROT_DISPATCH_INPUT_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD, test)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let drain = |mut stream: Box<dyn std::io::Read + Send>| {
-        std::thread::spawn(move || {
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut stream, &mut output).unwrap();
-            output
-        })
-    };
-    let stdout = drain(Box::new(child.stdout.take().unwrap()));
-    let stderr = drain(Box::new(child.stderr.take().unwrap()));
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break (status, false);
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            break (child.wait().unwrap(), true);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = stdout.join().unwrap();
-    let stderr = stderr.join().unwrap();
-    assert!(
-        status.success() && !timed_out,
-        "input child failed (status={status}, timed_out={timed_out}): {}\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(CHILD, test);
+    exact_command::run(test, command, Duration::from_secs(15)).await;
     true
 }
 fn mailbox() -> Arc<dyn Mailbox> {
@@ -644,9 +615,9 @@ waiting_tests!(
 );
 macro_rules! isolated_tests {
     ($function:ident $(, $extra:expr)?; $clean:ident, $panic:ident, $recursive:ident) => {
-        #[tokio::test] async fn $clean() { if !isolated(stringify!($clean)) { $function(0 $(, $extra)?).await; } }
-        #[tokio::test] async fn $panic() { if !isolated(stringify!($panic)) { $function(1 $(, $extra)?).await; } }
-        #[tokio::test] async fn $recursive() { if !isolated(stringify!($recursive)) { $function(2 $(, $extra)?).await; } }
+        #[tokio::test] async fn $clean() { if !isolated(stringify!($clean)).await { $function(0 $(, $extra)?).await; } }
+        #[tokio::test] async fn $panic() { if !isolated(stringify!($panic)).await { $function(1 $(, $extra)?).await; } }
+        #[tokio::test] async fn $recursive() { if !isolated(stringify!($recursive)).await { $function(2 $(, $extra)?).await; } }
     };
 }
 isolated_tests!(predicate, 1; first_predicate_clean, first_predicate_panic, first_predicate_recursive);

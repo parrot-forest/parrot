@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::rollback::{send, success};
+use super::rollback::{legacy_counter_runner, send, success};
 use super::*;
+#[path = "inbox_set_documents.rs"]
+mod documents;
 use parrot_remote::durable::OutboxConfig;
 use std::{
     collections::BTreeMap, io::Write, os::fd::OwnedFd, os::unix::net::UnixStream, path::Path,
@@ -38,6 +40,381 @@ fn command_for(
         .args([command, "--manifest", "transfer.toml"])
         .args(flags);
     cmd
+}
+
+#[tokio::test]
+async fn unpublished_members_must_still_match_the_staged_transfer() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_parrot-app"));
+    staged_members(bin, bin, false).await;
+    if let Some(old) = std::env::var_os("PARROT_TEST_V1_STAGE_RUNNER") {
+        staged_members(Path::new(&old), bin, true).await;
+        println!("v1 stage proof retained through publication");
+    }
+}
+
+async fn staged_members(writer: &Path, bin: &Path, legacy: bool) {
+    let dir = Scratch::new();
+    let command = "migrate-inbox-set";
+    let dest = tempfile::tempdir().unwrap();
+    let root = dest.path().canonicalize().unwrap();
+    let cohort = uuid::Uuid::new_v4().to_string();
+    let node = "warehouse.test";
+    let mut manifest = inbox_manifest(&dir, "parrot.counter.v1");
+    let mut ledger = manifest.components[0].clone();
+    ledger.name = "ledger".into();
+    manifest.components.push(ledger);
+    for spec in &mut manifest.components {
+        spec.config.as_mut().unwrap().insert(
+            "directory".into(),
+            root.join("live").join(&spec.name).to_str().unwrap().into(),
+        );
+    }
+    provision(&dir, &mut manifest, node, pki::Pki::new().node(node));
+    let flags = ["--directory", root.to_str().unwrap(), "--cohort", &cohort];
+    let invoke = |runner: &Path, extra: &[&str]| {
+        let mut cmd = command_for(&dir, runner, &manifest, command, &flags);
+        cmd.args(extra);
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), cmd.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let request = |extra: &[&str]| invoke(bin, extra);
+    let prepared = success(invoke(writer, &["--prepare"]).await);
+    let tickets: BTreeMap<String, uuid::Uuid> =
+        serde_json::from_str(prepared.trim().strip_prefix("tickets ").unwrap()).unwrap();
+    assert_eq!(tickets.len(), 2);
+    let mut transfers = BTreeMap::new();
+    for (name, ticket) in tickets {
+        let path = format!("/user/{name}");
+        let source = dir.0.join(&name);
+        let mut inbox = InboxHandler::named("parrot.counter.v1")
+            .unwrap()
+            .open(&source, node, &path)
+            .await
+            .unwrap();
+        inbox.close().await.unwrap();
+        let (snapshot, receipt) = parrot_remote::durable::inbox_transfer::seal(
+            &source,
+            ticket,
+            node,
+            &path,
+            Default::default(),
+        )
+        .unwrap();
+        transfers.insert(
+            name,
+            serde_json::json!({"snapshot":snapshot,"receipt":receipt}),
+        );
+    }
+    let input = dir.0.join("transfers.json");
+    std::fs::write(&input, serde_json::to_vec(&transfers).unwrap()).unwrap();
+    let staged = success(invoke(writer, &["--stage", "transfers.json"]).await);
+    let group: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("group.json")).unwrap()).unwrap();
+    assert_eq!(group.get("staged_digest").is_none(), legacy);
+    let proof = staged.trim().strip_prefix("staged ").unwrap();
+    let publish = ["--publish", proof];
+    std::fs::remove_file(input).unwrap();
+    for transfer in transfers.values() {
+        std::fs::remove_file(transfer["snapshot"].as_str().unwrap()).unwrap();
+    }
+    let member = root.join("members/orders");
+    let lock = std::fs::File::open(member.join(".parrot-inbox.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let busy = request(&publish).await;
+    assert_eq!(busy.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("owner lock"),
+        "{busy:?}"
+    );
+    drop(lock);
+    for (file, replacement) in [
+        ("inbox.state", None),
+        ("inbox.state", Some(b"corrupt".as_slice())),
+        ("inbox.received", Some(b"wrong receipt".as_slice())),
+        (".parrot-inbox.lock", Some(b"not committed".as_slice())),
+    ] {
+        let path = member.join(file);
+        let bytes = std::fs::read(&path).unwrap();
+        match replacement {
+            Some(data) => std::fs::write(&path, data).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        for action in [publish.as_slice(), &["--stage-proof"]] {
+            let refused = request(action).await;
+            assert_eq!(
+                refused.status.code(),
+                Some(1),
+                "{file} {action:?}: {refused:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("orders"),
+                "{refused:?}"
+            );
+            assert!(refused.stdout.is_empty());
+            assert_eq!(
+                std::fs::read_link(root.join("live")).unwrap(),
+                Path::new("group.lock")
+            );
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+    if !legacy {
+        // Another valid snapshot has the same node, path, revision and schema.
+        let other = dir.0.join("alternate");
+        let mut alternate = parrot_remote::durable::TransactionalInbox::open(
+            &other,
+            node,
+            "/user/orders",
+            bytes::Bytes::copy_from_slice(&999u64.to_le_bytes()),
+            Default::default(),
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        alternate.close().await.unwrap();
+        let state = member.join("inbox.state");
+        let original = std::fs::read(&state).unwrap();
+        std::fs::copy(other.join("inbox.state"), &state).unwrap();
+        for action in [publish.as_slice(), &["--stage-proof"]] {
+            let refused = request(action).await;
+            assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("snapshot digest mismatch"),
+                "{refused:?}"
+            );
+            assert!(!root.join("live/ledger").exists());
+        }
+        std::fs::write(state, original).unwrap();
+    }
+    assert_eq!(success(request(&["--stage-proof"]).await), staged);
+    let published = success(request(&publish).await);
+    assert_eq!(published.trim(), format!("published {proof}"));
+    let mut live = Vec::new();
+    for name in ["ledger", "orders"] {
+        let inbox = InboxHandler::named("parrot.counter.v1")
+            .unwrap()
+            .open(
+                &root.join("live").join(name),
+                node,
+                &format!("/user/{name}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox.handle().snapshot().state.as_ref(), 0u64.to_le_bytes());
+        live.push(inbox);
+    }
+    // Replay must not require an exclusive inbox lock after publication.
+    assert_eq!(success(request(&publish).await), published);
+    assert_eq!(success(request(&["--stage-proof"]).await), staged);
+    for mut inbox in live {
+        inbox.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_receive_rechecks_each_private_member_before_publication() {
+    resume_interrupted_group("--receive").await;
+}
+
+#[tokio::test]
+async fn interrupted_stage_rechecks_each_private_member_before_issuing_proof() {
+    resume_interrupted_group("--stage").await;
+}
+
+#[tokio::test]
+async fn interrupted_sealed_stage_rechecks_members_with_committed_receipts() {
+    resume_interrupted_group("--stage-sealed").await;
+}
+
+fn increment(name: &str, sequence: u64, amount: u64) -> parrot_remote::durable::DurableEnvelope {
+    parrot_remote::durable::DurableEnvelope {
+        source: "writer".into(),
+        session: "session".into(),
+        sequence,
+        receiver: "warehouse.test".into(),
+        path: format!("/user/{name}"),
+        type_key: "bin:deploy::NInc#v1".into(),
+        payload: parrot_api::message::serde_remote_serialize(&amount)
+            .unwrap()
+            .into(),
+    }
+}
+
+async fn seed_counter(dir: &Path, name: &str, amount: u64) {
+    let mut inbox = InboxHandler::named("parrot.counter.v1")
+        .unwrap()
+        .open(dir, "warehouse.test", &format!("/user/{name}"))
+        .await
+        .unwrap();
+    inbox
+        .handle()
+        .apply(increment(name, 1, amount))
+        .await
+        .unwrap();
+    let snap = inbox.handle().snapshot();
+    assert_eq!((snap.revision, snap.streams), (1, 1));
+    assert_eq!(snap.state.as_ref(), amount.to_le_bytes());
+    inbox.close().await.unwrap();
+}
+
+async fn resume_interrupted_group(action: &str) {
+    let coordinated = action != "--receive";
+    let dir = Scratch::new();
+    let bin = Path::new(env!("CARGO_BIN_EXE_parrot-app"));
+    let dest = tempfile::tempdir().unwrap();
+    let root = dest.path().canonicalize().unwrap();
+    let mut manifest = inbox_manifest(&dir, "parrot.counter.v1");
+    let mut ledger = manifest.components[0].clone();
+    ledger.name = "ledger".into();
+    manifest.components.push(ledger);
+    for spec in &mut manifest.components {
+        spec.config.as_mut().unwrap().insert(
+            "directory".into(),
+            root.join("live").join(&spec.name).to_str().unwrap().into(),
+        );
+    }
+    provision(
+        &dir,
+        &mut manifest,
+        "warehouse.test",
+        pki::Pki::new().node("warehouse.test"),
+    );
+    let cohort = uuid::Uuid::new_v4().to_string();
+    let mut flags = vec!["--directory", root.to_str().unwrap()];
+    if coordinated {
+        flags.extend(["--cohort", &cohort]);
+    }
+    let request = |extra: &[&str]| {
+        let mut cmd = command_for(&dir, bin, &manifest, "migrate-inbox-set", &flags);
+        if extra.first() == Some(&"--stage-sealed") {
+            cmd.stdin(std::fs::File::open(dir.0.join("receipts.json")).unwrap());
+        }
+        cmd.args(extra);
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), cmd.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let prepared = success(request(&["--prepare"]).await);
+    let tickets: BTreeMap<String, uuid::Uuid> =
+        serde_json::from_str(prepared.trim().strip_prefix("tickets ").unwrap()).unwrap();
+    let mut transfers = BTreeMap::new();
+    for (name, amount) in [("ledger", 17), ("orders", 31)] {
+        let source = dir.0.join(name);
+        seed_counter(&source, name, amount).await;
+        let (snapshot, receipt) = parrot_remote::durable::inbox_transfer::seal(
+            &source,
+            tickets[name],
+            "warehouse.test",
+            &format!("/user/{name}"),
+            Default::default(),
+        )
+        .unwrap();
+        transfers.insert(
+            name,
+            serde_json::json!({"snapshot":snapshot,"receipt":receipt}),
+        );
+    }
+    std::fs::write(
+        dir.0.join("uploads.json"),
+        serde_json::to_vec(&transfers).unwrap(),
+    )
+    .unwrap();
+    let receipts: BTreeMap<_, _> = transfers
+        .iter()
+        .map(|(name, transfer)| (*name, &transfer["receipt"]))
+        .collect();
+    std::fs::write(
+        dir.0.join("receipts.json"),
+        serde_json::to_vec(&receipts).unwrap(),
+    )
+    .unwrap();
+    let actions = [action, "uploads.json"];
+    let remaining = Path::new(transfers["orders"]["snapshot"].as_str().unwrap());
+    let paused = dir.0.join("paused");
+    std::fs::rename(remaining, &paused).unwrap();
+    let partial = request(&actions).await;
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    assert!(
+        String::from_utf8_lossy(&partial.stderr).contains("orders:"),
+        "{partial:?}"
+    );
+    let member = root.join("members/ledger");
+    assert!(std::fs::read(member.join(".parrot-inbox.lock"))
+        .unwrap()
+        .is_empty());
+    let installed = member.join("inbox.state");
+    let original = std::fs::read(&installed).unwrap();
+    let group = std::fs::read(root.join("group.json")).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&group).unwrap()["received"].is_null());
+    std::fs::rename(paused, remaining).unwrap();
+    let alternate = dir.0.join("alternate");
+    seed_counter(&alternate, "ledger", 999).await;
+    let other = std::fs::read(alternate.join("inbox.state")).unwrap();
+    assert_ne!(other, original);
+    std::fs::write(&installed, &other).unwrap();
+    let refused = request(&actions).await;
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("ledger: invalid inbox input: pending transfer snapshot mismatch"),
+        "{refused:?}"
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(std::fs::read(&installed).unwrap(), other);
+    assert_eq!(std::fs::read(root.join("group.json")).unwrap(), group);
+    assert!(!root.join("members/orders/inbox.state").exists());
+    assert_eq!(
+        std::fs::read_link(root.join("live")).unwrap(),
+        Path::new("group.lock")
+    );
+    std::fs::write(installed, original).unwrap();
+    let complete = success(request(&actions).await);
+    if coordinated {
+        let proof = complete.trim().strip_prefix("staged ").unwrap();
+        assert_eq!(
+            success(request(&["--publish", proof]).await).trim(),
+            format!("published {proof}")
+        );
+    } else {
+        assert_eq!(complete.trim(), r#"revisions {"ledger":1,"orders":1}"#);
+    }
+    for (name, amount) in [("ledger", 17u64), ("orders", 31u64)] {
+        let mut inbox = InboxHandler::named("parrot.counter.v1")
+            .unwrap()
+            .open(
+                &root.join("live").join(name),
+                "warehouse.test",
+                &format!("/user/{name}"),
+            )
+            .await
+            .unwrap();
+        let snapshot = inbox.handle().snapshot();
+        assert_eq!((snapshot.revision, snapshot.streams), (1, 1));
+        assert_eq!(snapshot.state.as_ref(), amount.to_le_bytes());
+        inbox
+            .handle()
+            .apply(increment(name, 1, amount))
+            .await
+            .unwrap();
+        inbox.handle().apply(increment(name, 2, 7)).await.unwrap();
+        let after = inbox.handle().snapshot();
+        assert_eq!(after.revision, 2);
+        assert_eq!(after.state.as_ref(), (amount + 7).to_le_bytes());
+        inbox.close().await.unwrap();
+    }
+    if !coordinated {
+        let state = root.join("live/ledger/inbox.state");
+        let advanced = std::fs::read(&state).unwrap();
+        assert_eq!(success(request(&actions).await), complete);
+        assert_eq!(std::fs::read(state).unwrap(), advanced);
+    }
 }
 
 async fn interrupted_seal(
@@ -109,7 +486,7 @@ async fn interrupted_seal(
     assert_eq!(std::fs::read(&sealed).unwrap(), original);
     let second = source_root.join("members/orders/inbox.state");
     let remaining = std::fs::read(&second).unwrap();
-    let old = PathBuf::from(std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").unwrap());
+    let old = legacy_counter_runner().await;
     last.components[0]
         .config
         .as_mut()
@@ -285,7 +662,7 @@ async fn transfer_set(
 #[ignore = "requires VERSIONED_INBOX_EXAMPLE and PARROT_TEST_LEGACY_COUNTER_RUNNER"]
 async fn two_inboxes_publish_and_roll_back_together_after_a_partial_transfer() {
     let bin = PathBuf::from(std::env::var_os("VERSIONED_INBOX_EXAMPLE").unwrap());
-    let old_bin = PathBuf::from(std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").unwrap());
+    let old_bin = legacy_counter_runner().await;
     let dir = Scratch::new();
     let wal = Scratch::new();
     let ca = pki::Pki::new();

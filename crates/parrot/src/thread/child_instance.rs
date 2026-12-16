@@ -537,14 +537,16 @@ impl ThreadActorSystem {
                         ) => Err(error.receipt()),
                         _ => Ok(()),
                     };
-                    {
-                        let mut registry = system.registry.write().unwrap();
-                        if matches!(registry.get(&path), Some(ActorRegistryEntry::Instance(current)) if Arc::ptr_eq(current, &pending))
+                    let registry_for_finish = system.clone();
+                    let path_for_finish = path.clone();
+                    let pending_for_finish = pending.clone();
+                    let notification = pending.lifetime.finish_with(retirement.clone(), move || {
+                        let mut registry = registry_for_finish.registry.write().unwrap();
+                        if matches!(registry.get(&path_for_finish), Some(ActorRegistryEntry::Instance(current)) if Arc::ptr_eq(current, &pending_for_finish))
                         {
-                            registry.remove(&path);
+                            registry.remove(&path_for_finish);
                         }
-                    }
-                    let notification = pending.lifetime.finish(retirement.clone());
+                    });
                     let outcome = StopOutcome::from_result(retirement.map_err(|error| {
                         SystemError::Other(anyhow::Error::new(error.into_error()))
                     }));

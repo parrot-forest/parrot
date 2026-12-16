@@ -89,16 +89,26 @@ fn directory_is_an_io_error_in_both_file_loaders() {
 }
 
 #[cfg(unix)]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
+#[cfg(unix)]
 mod unix {
     use super::*;
     use std::{
         os::unix::{ffi::OsStrExt, fs::symlink},
         path::Path,
-        process::{Child, Command, ExitStatus, Stdio},
-        time::{Duration, Instant},
+        time::Duration,
+    };
+    #[cfg(feature = "host")]
+    use std::{
+        process::{Child, Command, ExitStatus},
+        time::Instant,
     };
 
+    #[cfg(feature = "host")]
     struct OwnedChild(Child);
+    #[cfg(feature = "host")]
     impl Drop for OwnedChild {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -106,6 +116,7 @@ mod unix {
         }
     }
 
+    #[cfg(feature = "host")]
     fn wait(child: &mut OwnedChild) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -135,13 +146,12 @@ mod unix {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("no-writer.fifo");
         fifo(&path);
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", test, "--nocapture"])
-            .env("PARROT_MANIFEST_INPUT_CHILD", path)
-            .stdout(Stdio::null());
-        let mut child = OwnedChild(command.spawn().unwrap());
-        assert!(wait(&mut child).success(), "manifest input child failed");
+        exact_child::run_blocking(
+            test,
+            "PARROT_MANIFEST_INPUT_CHILD",
+            path.as_os_str(),
+            Duration::from_secs(5),
+        );
     }
 
     #[test]

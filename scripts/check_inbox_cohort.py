@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 
-from check_inbox_cross_host import require, run, terminate
+from check_inbox_cross_host import TEST_FLAGS, require, run, terminate, verify_sender
 
 
 class Sender:
@@ -30,9 +30,9 @@ class Sender:
         listener.bind(address)
         listener.listen(1)
         listener.settimeout(30)
-        self.proc = subprocess.Popen([args.test, "--ignored", "--exact",
-            "application_inbox::cross_host::interrupted_upload_and_return", "--nocapture"],
-            stdout=sys.stderr, env={**os.environ, "TMPDIR": str(self.root),
+        self.log = stack.enter_context(tempfile.TemporaryFile())
+        self.proc = subprocess.Popen([args.test, *TEST_FLAGS],
+            stdout=self.log, stderr=subprocess.STDOUT, env={**os.environ, "TMPDIR": str(self.root),
                 "VERSIONED_INBOX_EXAMPLE": str(args.local), "PARROT_TEST_CROSSHOST_SOCKET": address,
                 "PARROT_TEST_CROSSHOST_INITIAL": "19" if name == "remote" else "11",
                 "PARROT_TEST_CROSSHOST_NODE": f"{name}.test"})
@@ -168,7 +168,7 @@ def joint_return(args, root, stack, plan, base, senders, inside, upload, remote,
         final[key] = s.event("verified")
         verify_readback(key, final[key])
         s.reply("done")
-        require(s.proc.wait(timeout=15) == 0, key)
+        verify_sender(s.log, s.proc.wait(timeout=15))
     return final, dict(decision=json.loads((journal/"cohort.json").read_text())["decision"],
         downgrade_refusal=denied, pending_per_wal=1, old_local=hashlib.sha256(args.old_local.read_bytes()).hexdigest(),
         old_linux=run(inside("sha256sum", "/old")).decode().split()[0])
@@ -331,7 +331,7 @@ def check(args, root, stack):
         final[key] = s.event("verified")
         verify_readback(key, final[key])
         s.reply("done")
-        require(s.proc.wait(timeout=15) == 0, key)
+        verify_sender(s.log, s.proc.wait(timeout=15))
     return dict(report, final=final)
 
 

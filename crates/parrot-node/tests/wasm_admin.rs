@@ -298,6 +298,7 @@ async fn start_node_binary(
         r#"
 [remote.security.actor_acl]
 "/user/counter" = ["operator.test", "second-node.test", "wasm-node.test", "offline.test"]
+"/user/candidate-probe" = ["operator.test"]
 "/user/next-service" = ["second-node.test"]
 "/user/drain-target" = ["operator.test", "second-node.test"]
 "/wiring/reader/count" = ["ordinary.test"]

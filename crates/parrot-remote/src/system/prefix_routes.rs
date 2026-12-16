@@ -472,8 +472,10 @@ impl RemoteActorSystem {
                     path: vec![id.clone()],
                 };
                 // Admission reserves this exact cost for all local publications.
-                budget -= route.wire_budget();
-                routes.push(route);
+                if let Some(remaining) = budget.checked_sub(route.wire_budget()) {
+                    budget = remaining;
+                    routes.push(route);
+                }
             }
         }
         let local_count = routes.len();
@@ -519,6 +521,15 @@ impl RemoteActorSystem {
 mod tests {
     use super::*;
 
+    fn test_memory_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        format!(
+            "prefix-routes-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
     fn route() -> Route {
         Route {
             entry: RouteEntry {
@@ -541,8 +552,9 @@ mod tests {
 
     #[tokio::test]
     async fn newest_live_connection_owns_its_prefix_view() {
+        let hub_id = test_memory_id();
         let system =
-            RemoteActorSystem::new(super::super::RemoteConfig::mem("hub"), Arc::new(Empty))
+            RemoteActorSystem::new(super::super::RemoteConfig::mem(&hub_id), Arc::new(Empty))
                 .unwrap();
         let add_link = |sender: &FrameSender| {
             system
@@ -568,7 +580,7 @@ mod tests {
             routes,
         };
         let bytes = bincode::serde::encode_to_vec(view, bincode::config::standard()).unwrap();
-        assert!(state.receive(&bytes, "border", "hub"));
+        assert!(state.receive(&bytes, "border", &hub_id));
         first.prefix_routes = Some(state);
         add_link(&first);
         let path = "parrot://worker/echo/child";
@@ -593,19 +605,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_transit_prefix_cannot_hide_a_later_route_that_fits() {
+        let hub_id = test_memory_id();
         let system =
-            RemoteActorSystem::new(super::super::RemoteConfig::mem("hub"), Arc::new(Empty))
+            RemoteActorSystem::new(super::super::RemoteConfig::mem(&hub_id), Arc::new(Empty))
                 .unwrap();
         let mut round = PrefixGossip::default();
         round.direct.insert("attached".into());
-        for n in 0..63 {
-            let prefix = format!(
-                "parrot://attached/user/{n:02}/{}tail",
-                "segment/".repeat(115)
-            );
+        // Leave one route slot and 256..319 bytes, independently of the
+        // generated hub ID. A page containing only the long route must advance.
+        let attached = LEGACY_ROUTE_PREFIXES - 1;
+        let budget_per_local = (MAX_BYTES - 64 - 256) / attached;
+        for n in 0..attached {
+            let mut prefix = format!("parrot://attached/user/{n:02}/");
+            let padding = budget_per_local - (73 + 2 * hub_id.len()) - prefix.len();
+            prefix.push_str(&"segment/".repeat((padding - 1) / 8));
+            prefix.push_str(&"x".repeat((padding - 1) % 8 + 1));
             assert_eq!(destination(&prefix), Some("attached"));
-            round.publications.insert(prefix, n + 1);
+            round.publications.insert(prefix, n as u64 + 1);
         }
+        // A stale oversize local publication must not consume the slot or
+        // underflow the budget while constructing the outgoing advertisement.
+        let excess_local = format!("parrot://attached/user/z/{}tail", "segment/".repeat(100));
+        round.publications.insert(excess_local.clone(), 1);
         let mut oversized = route();
         oversized.entry.prefix = format!("parrot://a/user/{}tail", "segment/".repeat(250));
         let short = route();
@@ -623,7 +644,7 @@ mod tests {
         let frame = rx.try_recv().unwrap();
         assert!(frame.payload.len() <= MAX_BYTES + 1);
         let peer = PeerRoutes::new(false);
-        assert!(peer.receive(&frame.payload[1..], "hub", "consumer"));
+        assert!(peer.receive(&frame.payload[1..], &hub_id, "consumer"));
         let view = peer.received.lock().unwrap();
         assert!(
             view.routes
@@ -631,6 +652,7 @@ mod tests {
                 .any(|r| r.entry.prefix == short.entry.prefix),
             "the small transit route must fill the remaining publication slot"
         );
+        assert!(view.routes.iter().all(|r| r.entry.prefix != excess_local));
         assert_eq!(view.routes.len(), LEGACY_ROUTE_PREFIXES);
     }
 

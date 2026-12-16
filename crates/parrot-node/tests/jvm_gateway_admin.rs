@@ -204,6 +204,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> RawClient<S> {
         let mut enc = BytesMut::new();
         hs.encode(&mut enc).map_err(|e| e.to_string())?;
         stream.write_all(&enc).await.map_err(|e| e.to_string())?;
+        stream.flush().await.map_err(|e| e.to_string())?;
         let mut c = Self {
             stream,
             buf: BytesMut::new(),
@@ -243,10 +244,13 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> RawClient<S> {
     async fn send(&mut self, f: Frame) -> R<()> {
         let mut enc = BytesMut::new();
         f.encode(&mut enc).map_err(|e| e.to_string())?;
-        tokio::time::timeout(Duration::from_secs(15), self.stream.write_all(&enc))
-            .await
-            .map_err(|_| "frame write deadline exceeded".to_string())?
-            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            self.stream.write_all(&enc).await?;
+            self.stream.flush().await
+        })
+        .await
+        .map_err(|_| "frame write deadline exceeded".to_string())?
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

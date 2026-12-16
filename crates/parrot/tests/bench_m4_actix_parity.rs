@@ -4,6 +4,11 @@
 //! release and keeps the original median paired latency ratio <= 1.15 target.
 //! Samples alternate execution order; these local results do not certify an
 //! uncontrolled host or broader lifecycle/supervision feature parity.
+//! On Linux, PARROT_M4_CPUS=0,2,4 pins caller, pure, typed respectively.
+//! Choose three available physical cores. Repeat with worker positions reversed.
+
+#[path = "bench_m4_actix_parity/placement.rs"]
+mod placement;
 
 use actix::prelude::*;
 use futures::FutureExt;
@@ -50,24 +55,29 @@ struct Work {
 struct EchoCounter {
     work: Work,
     retired: mpsc::Sender<Work>,
+    placement: Option<Arc<placement::Slot>>,
 }
 
 impl EchoCounter {
-    fn new() -> (Self, mpsc::Receiver<Work>) {
+    fn new(placement: Option<Arc<placement::Slot>>) -> (Self, mpsc::Receiver<Work>) {
         let (retired, receipt) = mpsc::channel();
         (
             Self {
                 work: Work::default(),
                 retired,
+                placement,
             },
             receipt,
         )
     }
 
     fn echo(&mut self, payload: u64) -> u64 {
-        self.work
-            .worker
-            .get_or_insert_with(|| thread::current().id());
+        self.work.worker.get_or_insert_with(|| {
+            if let Some(slot) = &self.placement {
+                slot.bind();
+            }
+            thread::current().id()
+        });
         if payload != self.work.handled && self.work.first_mismatch.is_none() {
             self.work.first_mismatch = Some((self.work.handled, payload));
         }
@@ -165,11 +175,22 @@ impl Sample {
 
 fn samples(count: u64, rounds: usize, warmup: u64) -> Vec<Sample> {
     assert!(count > 0 && rounds > 0 && rounds.is_multiple_of(2));
+    if let Some(slots) = placement::requested() {
+        assert!(warmup > 0, "binding must happen outside measured samples");
+        // Keep the libtest thread's original CPU mask for subsequent cases.
+        return thread::spawn(move || run(count, rounds, warmup, Some(slots)))
+            .join()
+            .unwrap_or_else(|err| std::panic::resume_unwind(err));
+    }
+    run(count, rounds, warmup, None)
+}
+
+fn run(count: u64, rounds: usize, warmup: u64, slots: Option<placement::Slots>) -> Vec<Sample> {
     let runner = System::new();
     let baseline = BaselineWorker(Some(runner.block_on(async { Arbiter::new() })));
     let caller = thread::current().id();
-    let (pure_counter, pure_retired) = EchoCounter::new();
-    let (typed_counter, typed_retired) = EchoCounter::new();
+    let (pure_counter, pure_retired) = EchoCounter::new(slots.as_ref().map(|s| s[1].clone()));
+    let (typed_counter, typed_retired) = EchoCounter::new(slots.as_ref().map(|s| s[2].clone()));
     let samples = runner.block_on(async {
         // The old baseline ran on the producer's own arbiter while typed used
         // another worker. Both now cross the producer/worker thread boundary.
@@ -183,21 +204,30 @@ fn samples(count: u64, rounds: usize, warmup: u64) -> Vec<Sample> {
             .await
             .unwrap();
         let result = std::panic::AssertUnwindSafe(async {
+            if let Some(slots) = &slots {
+                slots[0].bind();
+            }
             let mut samples = Vec::with_capacity(rounds);
             for round in 0..rounds {
                 let start = (count + warmup) * round as u64;
                 let warm = start..start + warmup;
                 let measured = warm.end..warm.end + count;
-                let (pure_time, typed_time) = if round % 2 == 0 {
+                if round % 2 == 0 {
                     measure_pure(&pure, warm.clone()).await;
                     measure_typed(&typed, warm.clone()).await;
+                } else {
+                    measure_typed(&typed, warm.clone()).await;
+                    measure_pure(&pure, warm.clone()).await;
+                }
+                if round == 0 {
+                    placement::verify(&slots, "before");
+                }
+                let (pure_time, typed_time) = if round % 2 == 0 {
                     (
                         measure_pure(&pure, measured.clone()).await,
                         measure_typed(&typed, measured.clone()).await,
                     )
                 } else {
-                    measure_typed(&typed, warm.clone()).await;
-                    measure_pure(&pure, warm.clone()).await;
                     let typed_time = measure_typed(&typed, measured.clone()).await;
                     (measure_pure(&pure, measured.clone()).await, typed_time)
                 };
@@ -206,6 +236,7 @@ fn samples(count: u64, rounds: usize, warmup: u64) -> Vec<Sample> {
                     typed: typed_time,
                 });
             }
+            placement::verify(&slots, "after");
             samples
         })
         .catch_unwind()

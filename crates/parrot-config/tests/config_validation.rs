@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot_config::{ConfigError, ParrotConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -173,8 +176,8 @@ fn optional_file_skips_only_not_found() {
         .unwrap();
 }
 
-#[test]
-fn environment_path_is_required_but_default_file_is_optional() {
+#[tokio::test]
+async fn environment_path_is_required_but_default_file_is_optional() {
     const CHILD: &str = "PARROT_CONFIG_PATH_TEST";
     if let Ok(case) = std::env::var(CHILD) {
         let result = ParrotConfig::builder().load_default_locations();
@@ -190,11 +193,6 @@ fn environment_path_is_required_but_default_file_is_optional() {
     for case in ["optional", "required", "empty"] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args([
-                "--exact",
-                "environment_path_is_required_but_default_file_is_optional",
-                "--nocapture",
-            ])
             .env(CHILD, case)
             .env_remove("PARROT_CONFIG")
             .current_dir(&directory);
@@ -204,20 +202,12 @@ fn environment_path_is_required_but_default_file_is_optional() {
                 if case == "empty" { "" } else { "missing.toml" },
             );
         }
-        let mut child = command.spawn().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{case}");
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("config child timed out: {case}");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        exact_command::run(
+            "environment_path_is_required_but_default_file_is_optional",
+            command,
+            std::time::Duration::from_secs(20),
+        )
+        .await;
     }
     std::fs::remove_dir(directory).unwrap();
 }

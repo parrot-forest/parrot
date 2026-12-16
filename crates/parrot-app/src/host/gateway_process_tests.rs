@@ -1,3 +1,8 @@
+#[path = "../../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+#[path = "../../../parrot-remote/tests/support/guardian_pipe.rs"]
+mod guardian_pipe;
+
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -240,6 +245,53 @@ fn gateway_reservation_survives_runtime_destruction_until_process_exit() {
 }
 
 #[tokio::test]
+async fn guardian_does_not_inherit_unrelated_writer() {
+    const CHILD: &str = "PARROT_HOST_PIPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        let name = std::thread::current().name().unwrap().to_owned();
+        exact_command::run(&name, command, Duration::from_secs(30)).await;
+        return;
+    }
+    let fixture = Fixture::new();
+    let pipe = guardian_pipe::InheritanceCheck::new();
+    let mut child = OwnedGateway::spawn(&fixture.command("ordinary"), &root(), false).unwrap();
+    fixture.ready().await;
+    child.check_running().unwrap();
+    let eof = pipe.observe();
+    child.retire().await.unwrap();
+    fixture.assert_retired();
+    assert_eq!(eof.expect("guardian retained an unrelated writer"), 0);
+}
+
+#[tokio::test]
+async fn failed_guardian_exec_returns_host_descriptors_and_private_directory() {
+    const CHILD: &str = "PARROT_HOST_EXEC_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let empty = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env(CHILD, empty.path())
+            .env("PATH", empty.path())
+            .env("TMPDIR", empty.path());
+        let name = std::thread::current().name().unwrap().to_owned();
+        exact_command::run(&name, command, Duration::from_secs(30)).await;
+        return;
+    }
+    let scratch = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let fds = || std::fs::read_dir("/dev/fd").unwrap().count();
+    let before = fds();
+    for _ in 0..8 {
+        let command = tokio::process::Command::new("unused");
+        let error = OwnedGateway::spawn(&command, &root(), false).err().unwrap();
+        assert!(error.to_string().contains("gateway owner:"));
+        assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
+        assert_eq!(fds(), before);
+    }
+}
+
+#[tokio::test]
 async fn gateway_cleanup_retires_listening_descendant() {
     let fixture = Fixture::new();
     let mut child = OwnedGateway::spawn(&fixture.command("ordinary"), &root(), false).unwrap();
@@ -292,32 +344,19 @@ async fn unproven_group_retirement_preserves_private_compilation() {
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let tested = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "host::gateway_process_tests::unproven_group_retirement_preserves_private_compilation",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("LD_PRELOAD", preload)
-            .output()
-            .unwrap();
-        assert!(
-            tested.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&tested.stdout),
-            String::from_utf8_lossy(&tested.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&tested.stdout)
-                .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-            "isolated artifact contract did not execute exactly once"
-        );
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1").env("LD_PRELOAD", preload);
+        exact_command::run(
+            "host::gateway_process_tests::unproven_group_retirement_preserves_private_compilation",
+            command,
+            Duration::from_secs(60),
+        )
+        .await;
         return;
     }
 
     // A regression in error-path reaping must fail this isolated contract rather
-    // than leave the whole host test binary waiting indefinitely on output().
+    // than leave the whole host test binary waiting indefinitely.
     unsafe {
         libc::alarm(30);
     }

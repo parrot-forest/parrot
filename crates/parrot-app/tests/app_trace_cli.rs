@@ -66,6 +66,9 @@ impl Case {
         self.start_command("run", flags)
     }
     fn start_command(&self, command: &str, flags: &[&str]) -> tokio::process::Child {
+        self.command(command, flags).spawn().unwrap()
+    }
+    fn command(&self, command: &str, flags: &[&str]) -> tokio::process::Command {
         let mut args = vec![
             command.to_owned(),
             "--manifest".to_owned(),
@@ -77,7 +80,8 @@ impl Case {
             serde_json::to_vec(&args).unwrap(),
         )
         .unwrap();
-        tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
             .args(["--exact", "fixture_command", "--nocapture"])
             .env(
                 "PARROT_TRACE_TEST_ARGS",
@@ -89,9 +93,8 @@ impl Case {
             .current_dir(self.dir.path())
             .stdout(std::fs::File::create(self.path("stdout.log")).unwrap())
             .stderr(std::fs::File::create(self.path("stderr.log")).unwrap())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
+            .kill_on_drop(true);
+        child
     }
     async fn ready(&self, child: &mut tokio::process::Child) -> String {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -112,11 +115,24 @@ impl Case {
         .expect("readiness deadline")
     }
     async fn wait(&self, child: &mut tokio::process::Child) -> bool {
-        tokio::time::timeout(Duration::from_secs(20), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
             .await
             .expect("child exit deadline")
-            .unwrap()
-            .success()
+            .unwrap();
+        // The fixture exits 1 for a CLI error. Crashes must fail the test
+        // even if the command already produced an expected error message.
+        match status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            Some(code) => panic!(
+                "unexpected child exit code {code}: {}",
+                self.text("stderr.log")
+            ),
+            None => panic!(
+                "unexpected child signal ({status}): {}",
+                self.text("stderr.log")
+            ),
+        }
     }
     fn receipt(&self) -> serde_json::Value {
         let stderr = self.text("stderr.log");
@@ -166,6 +182,32 @@ impl Drop for Case {
         }
     }
 }
+#[tokio::test]
+#[should_panic(expected = "unexpected child exit code 101")]
+async fn child_contract_rejects_fixture_panic_as_cli_error() {
+    let case = Case::new("");
+    // Malformed harness arguments panic in fixture_command, before CLI dispatch.
+    let mut child = case
+        .command("run", &[])
+        .env("PARROT_TRACE_TEST_ARGS", "[")
+        .spawn()
+        .unwrap();
+    case.wait(&mut child).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "unexpected child signal")]
+async fn child_contract_rejects_signal_as_cli_error() {
+    let case = Case::new("");
+    let mut child = tokio::process::Command::new("/bin/sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child.start_kill().unwrap();
+    case.wait(&mut child).await;
+}
+
 struct Collector {
     url: String,
     documents: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -279,6 +321,8 @@ mod mirror_debug;
 #[cfg(feature = "dylib")]
 #[path = "support/native_fixture.rs"]
 mod native_fixture;
+#[path = "app_trace_cli/output_failure.rs"]
+mod output_failure;
 #[path = "app_trace_cli/python_cancellation.rs"]
 mod python_cancellation;
 #[path = "app_trace_cli/python_sampling.rs"]
@@ -425,6 +469,27 @@ impl parrot_api::actor::Actor for StartupHook {
     fn state(&self) -> parrot_api::actor::ActorState {
         parrot_api::actor::ActorState::Running
     }
+    fn init<'a>(
+        &'a mut self,
+        _: &'a mut Self::Context,
+    ) -> parrot_api::types::BoxedFuture<'a, parrot_api::types::ActorResult<()>> {
+        Box::pin(async move {
+            if self.behavior == "gate" || self.behavior == "reject" {
+                self.note("initializing")?;
+                while !self.journal.with_file_name("release").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if self.behavior == "reject" {
+                    self.note("rejected")?;
+                    return Err(parrot_api::errors::ActorError::InitializationError(
+                        "injected initialization failure".into(),
+                    ));
+                }
+                self.note("initialized")?;
+            }
+            Ok(())
+        })
+    }
     fn receive_message<'a>(
         &'a mut self,
         message: parrot_api::types::BoxedMessage,
@@ -434,6 +499,10 @@ impl parrot_api::actor::Actor for StartupHook {
         parrot_api::types::ActorResult<parrot_api::types::BoxedMessage>,
     > {
         Box::pin(async move {
+            if self.behavior == "gate" && message.is::<counter::Count>() {
+                self.note("handled")?;
+                return Ok(message);
+            }
             assert!(message.is::<parrot_app::assemble::ParrotAppHook>());
             self.note("hook-entered")?;
             match self.behavior.as_str() {
@@ -1086,6 +1155,297 @@ async fn interrupted_one_shot_query_cancels_pending_io_without_claiming_a_snapsh
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_waits_for_initialization() {
+    initialization_case("gate", false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_rejects_failed_initialization() {
+    initialization_case("reject", false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_cancelled_during_initialization_retires_owner() {
+    initialization_case("gate", true).await;
+}
+fn initialization_fixture(behavior: &str) -> Case {
+    let case = Case::new(&format!("startup_behavior = '{behavior}'"));
+    let manifest = case
+        .text("app.toml")
+        .replace("example.replay-counter", "test.trace-startup-hook");
+    std::fs::write(case.path("app.toml"), manifest).unwrap();
+    case
+}
+async fn wait_for_initializer(case: &Case, child: &mut tokio::process::Child) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !case.text("actor.log").contains("initializing\n") {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{}",
+                case.text("stderr.log")
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initializer did not enter");
+}
+async fn initialization_case(behavior: &str, cancel: bool) {
+    // No start hook or business messages to implicitly wait for initialization.
+    let case = initialization_fixture(behavior);
+    let mut child = case.start(&[]);
+    wait_for_initializer(&case, &mut child).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !case.path("ready").exists(),
+        "premature file: {:?}",
+        case.text("ready")
+    );
+    assert!(!case.text("stdout.log").contains("PARROT_APP_READY="));
+    if cancel {
+        case.signal(&child);
+    } else {
+        std::fs::write(case.path("release"), "").unwrap();
+        if behavior == "gate" {
+            case.ready(&mut child).await;
+            assert_eq!(
+                case.text("actor.log"),
+                "started\ninitializing\ninitialized\n"
+            );
+            case.signal(&child);
+        }
+    }
+    let success = case.wait(&mut child).await;
+    let log = case.text("actor.log");
+    let stderr = case.text("stderr.log");
+    if cancel || behavior == "reject" {
+        assert!(!case.path("ready").exists());
+        assert!(!case.text("stdout.log").contains("PARROT_APP_READY="));
+        if cancel {
+            assert!(success, "{stderr}");
+            assert_eq!(log, "started\ninitializing\ndisposed\n");
+        } else {
+            assert!(!success, "{stderr}");
+            assert!(stderr.contains("initialization"), "{stderr}");
+            assert_eq!(log, "started\ninitializing\nrejected\ndisposed\n");
+        }
+    } else {
+        assert!(success, "{stderr}");
+        assert_eq!(
+            log,
+            "started\ninitializing\ninitialized\nstopped\ndisposed\n"
+        );
+    }
+}
+
+enum FullOutput {
+    File,
+    Merged,
+    Cancel,
+    Resume,
+}
+
+async fn full_stdout_shutdown(mode: FullOutput) {
+    use std::os::fd::AsRawFd;
+    let case = initialization_fixture("gate");
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut command = case.command("run", &[]);
+    let file = matches!(mode, FullOutput::File | FullOutput::Merged);
+    if matches!(mode, FullOutput::Merged) {
+        command.stderr(writer.try_clone().unwrap());
+    }
+    if !file {
+        command.env_remove("PARROT_APP_READY_FILE");
+    }
+    let mut child = command.stdout(writer.try_clone().unwrap()).spawn().unwrap();
+    wait_for_initializer(&case, &mut child).await;
+    output_failure::fill(&mut writer);
+    drop(command);
+    drop(writer);
+    std::fs::write(case.path("release"), "").unwrap();
+    let mut output = Vec::new();
+    if file {
+        case.ready(&mut child).await;
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !case.text("actor.log").contains("initialized\n") {
+                assert!(child.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if matches!(mode, FullOutput::Resume) {
+        use std::io::Read;
+        // Reader and writer have distinct file descriptions.
+        let fd = reader.as_raw_fd();
+        // SAFETY: the reader is live and its read end is owned by this test.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        let mut input = &reader;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match input.read_to_end(&mut output) {
+                    Ok(_) => panic!("early EOF"),
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+                }
+                if output.ends_with(b"\n") && output.windows(17).any(|s| s == b"PARROT_APP_READY=")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stdout never resumed");
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    case.signal(&child);
+    let result = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    if result.is_err() {
+        child.kill().await.unwrap();
+        panic!("full stdout blocked SIGTERM: {:?}", case.text("actor.log"));
+    }
+    assert!(
+        result.unwrap().unwrap().success(),
+        "{}",
+        case.text("stderr.log")
+    );
+    assert_eq!(case.path("ready").exists(), file);
+    if matches!(mode, FullOutput::Resume) {
+        use std::io::Read;
+        (&reader).read_to_end(&mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let (_, endpoint) = text.split_once("PARROT_APP_READY=").unwrap();
+        let addr = endpoint.trim().parse::<std::net::SocketAddr>().unwrap();
+        assert!(addr.ip().is_loopback() && addr.port() != 0);
+    }
+    assert_eq!(
+        case.text("actor.log"),
+        "started\ninitializing\ninitialized\nstopped\ndisposed\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_full_stdout_after_file_allows_shutdown() {
+    full_stdout_shutdown(FullOutput::File).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_full_stdout_and_stderr_allow_shutdown() {
+    full_stdout_shutdown(FullOutput::Merged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_full_stdout_only_allows_cancellation() {
+    full_stdout_shutdown(FullOutput::Cancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_full_stdout_resumes_when_drained() {
+    full_stdout_shutdown(FullOutput::Resume).await;
+}
+
+async fn wait_for_broken_stdout(mut writer: std::io::PipeWriter) {
+    use std::io::{ErrorKind, Write};
+    // A concurrent fork can temporarily retain a reader until exec. Probe at
+    // most 100 bytes while the fixture is gated and only the test prefix exists.
+    for _ in 0..100 {
+        match writer.write(b".") {
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return,
+            Ok(1) => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => panic!("unexpected stdout probe result: {other:?}"),
+        }
+    }
+    panic!("stdout reader still open before releasing initialization")
+}
+
+#[tokio::test]
+async fn disconnect_waits_for_the_last_stdout_reader() {
+    use std::{future::Future, task::Poll};
+    let (reader, writer) = std::io::pipe().unwrap();
+    let inherited = reader.try_clone().unwrap();
+    drop(reader);
+    let mut probe = Box::pin(wait_for_broken_stdout(writer));
+    std::future::poll_fn(|cx| {
+        assert!(probe.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(inherited);
+    probe.await;
+}
+
+async fn disconnect_readiness_reader(file: bool) -> (Case, tokio::process::Child) {
+    let case = initialization_fixture("gate");
+    let mut command = case.command("run", &[]);
+    if !file {
+        command.env_remove("PARROT_APP_READY_FILE");
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut child = command.stdout(writer.try_clone().unwrap()).spawn().unwrap();
+    wait_for_initializer(&case, &mut child).await;
+    // Libtest has written its prefix. Disconnect before the CLI can publish.
+    drop(reader);
+    wait_for_broken_stdout(writer).await;
+    assert!(!case.path("ready").exists());
+    std::fs::write(case.path("release"), "").unwrap();
+    (case, child)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_closed_stdout_keeps_published_endpoint_serving() {
+    let (case, mut child) = disconnect_readiness_reader(true).await;
+    let endpoint = case.ready(&mut child).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !case.text("stderr.log").contains("readiness file published") {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "published {endpoint}, then exited: {}",
+                case.text("stderr.log")
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("missing secondary channel failure diagnostic");
+    let remote = client(&endpoint).await;
+    let actor = remote.remote_ref("parrot://app-host/user/counter").unwrap();
+    let reply = actor
+        .send_with_timeout(Box::new(counter::Count(37)), Some(Duration::from_secs(3)))
+        .await
+        .unwrap()
+        .downcast::<counter::Count>()
+        .unwrap();
+    assert_eq!(reply.0, 37);
+    remote.shutdown().await.unwrap();
+    case.signal(&child);
+    assert!(case.wait(&mut child).await, "{}", case.text("stderr.log"));
+    assert_eq!(
+        case.text("actor.log"),
+        "started\ninitializing\ninitialized\nhandled\nstopped\ndisposed\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_closed_stdout_without_file_fails_and_retires() {
+    let (case, mut child) = disconnect_readiness_reader(false).await;
+    assert!(!case.wait(&mut child).await);
+    assert!(!case.path("ready").exists());
+    assert_eq!(
+        case.text("actor.log"),
+        "started\ninitializing\ninitialized\nstopped\ndisposed\n"
+    );
+    let error = case.text("stderr.log");
+    assert!(
+        error.contains("CLI_ERROR=publish application readiness to stdout:"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_startup_joins_trace_worker_and_keeps_startup_error() {
     for (case, message, expected) in [
         (Case::new("delay_ms = -1"), "delay_ms must be", 1),
@@ -1137,8 +1497,22 @@ async fn failed_startup_joins_trace_worker_and_keeps_startup_error() {
     assert!(!case.wait(&mut child).await);
     assert!(case.path("ready").is_dir());
     assert!(!case.text("stdout.log").contains("PARROT_APP_READY="));
-    assert!(case.text("stderr.log").contains("CLI_ERROR="));
-    assert!(case.text("actor.log").ends_with("stopped\ndisposed\n"));
+    let stderr = case.text("stderr.log");
+    let journal = case.text("actor.log");
+    let expected = format!(
+        "CLI_ERROR=publish application readiness: {}",
+        std::io::Error::from_raw_os_error(libc::EISDIR)
+    );
+    assert!(
+        stderr.lines().any(|line| line == expected),
+        "expected {expected:?}, stderr={stderr:?}, actor log={journal:?}"
+    );
+    assert_eq!(journal, "started\nstopped\ndisposed\n", "{stderr}");
+    assert!(std::fs::read_dir(case.dir.path()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        !(name.starts_with("ready.") && name.ends_with(".tmp"))
+    }));
     assert_eq!(case.receipt()["complete"], true);
     assert_eq!(case.receipt()["accepted_spans"], 4);
     let spans = collector.spans(&case);

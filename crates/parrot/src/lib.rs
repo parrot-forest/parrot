@@ -45,6 +45,9 @@ mod constructor;
 mod context_message;
 mod context_tasks;
 mod error_receipt;
+#[cfg(test)]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
 mod io_runtime;
 pub mod logging;
 pub mod mirror;

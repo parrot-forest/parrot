@@ -2,6 +2,9 @@
 
 // Public runtime progress contracts while an independent C finalizer owns the
 // glibc loader lock. Each case has an external, reaped subprocess watchdog.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -376,44 +379,12 @@ fn contract(name: &str, mode: &str) {
         exercise(mode, &image);
         return;
     }
-    let log = tempfile::NamedTempFile::new().unwrap();
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let output = log.reopen().unwrap();
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, name)
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        CHILD,
+        name.as_ref(),
+        std::time::Duration::from_secs(20),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let text = std::fs::read_to_string(log.path()).unwrap();
-            assert!(status.success(), "{name}: {status}\n{text}");
-            assert!(
-                text.contains("test result: ok. 1 passed; 0 failed;"),
-                "{text}"
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "native progress child stalled: {}",
-            std::fs::read_to_string(log.path()).unwrap()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[test]

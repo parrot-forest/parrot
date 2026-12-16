@@ -1,8 +1,10 @@
 #![cfg(all(target_os = "macos", feature = "runtime"))]
 
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_wasm::{WasmConfig, WasmRuntime};
 use std::{
-    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -125,33 +127,7 @@ fn isolated(name: &str, interrupt: bool) {
         worker(interrupt);
         return;
     }
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(KEY, name)
-        .env("RUST_BACKTRACE", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("Wasm signal worker exceeded its deadline");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success()
-            && stdout.contains("running 1 test")
-            && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "Wasm signal contract must execute once: {}\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    exact_child::run_blocking(name, KEY, name.as_ref(), std::time::Duration::from_secs(20));
 }
 
 #[test]

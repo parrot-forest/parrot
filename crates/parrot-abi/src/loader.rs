@@ -28,7 +28,7 @@ use lifecycle::LifecycleCall;
 pub enum LoadError {
     #[error("dylib open failed: {0}")]
     Open(String),
-    #[error("symbol {ABI_META_SYMBOL} missing: {0}")]
+    #[error("symbol {ABI_META_SYMBOL}: {0}")]
     Symbol(String),
     #[error("abi version mismatch: dylib {dylib:?} vs host {host}")]
     AbiVersion { dylib: u32, host: u32 },
@@ -470,7 +470,7 @@ impl DylibLoader {
             let lib = libloading::Library::new(path).map_err(|e| LoadError::Open(e.to_string()))?;
             let meta: libloading::Symbol<*const AbiMeta> = lib
                 .get(ABI_META_SYMBOL.as_bytes())
-                .map_err(|e| LoadError::Symbol(e.to_string()))?;
+                .map_err(|e| LoadError::Symbol(format!("lookup failed: {e}")))?;
             let meta = *meta;
             if (*meta).abi_version != PARROT_ABI_VERSION {
                 return Err(LoadError::AbiVersion {
@@ -487,7 +487,12 @@ impl DylibLoader {
             let name = (*meta)
                 .try_name_str()
                 .ok_or_else(|| {
-                    LoadError::Symbol("PARROT_ABI_META contains invalid UTF-8 metadata name".into())
+                    let reason = if (*meta).name.is_null() {
+                        "null metadata name with nonzero length"
+                    } else {
+                        "invalid UTF-8 metadata name"
+                    };
+                    LoadError::Symbol(reason.into())
                 })?
                 .to_string();
             let trace_v1 = lib

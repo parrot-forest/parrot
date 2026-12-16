@@ -754,6 +754,9 @@ async fn exercise(mode: &str) {
     );
 }
 // Baselines with two panicking destructors can abort, so isolate every case.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 fn child(name: &str, mode: &str) {
     if std::env::var("PARROT_NODE_DISPOSAL_CHILD").as_deref() == Ok(name) {
         tokio::runtime::Builder::new_current_thread()
@@ -762,33 +765,11 @@ fn child(name: &str, mode: &str) {
             .unwrap()
             .block_on(exercise(mode));
     } else {
-        let output = tempfile::NamedTempFile::new().unwrap();
-        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_NODE_DISPOSAL_CHILD", name)
-            .stdout(output.as_file().try_clone().unwrap())
-            .stderr(output.as_file().try_clone().unwrap())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let status = loop {
-            if let Some(status) = process.try_wait().unwrap() {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                process.kill().unwrap();
-                process.wait().unwrap();
-                panic!(
-                    "disposal child timed out: {}",
-                    std::fs::read_to_string(output.path()).unwrap()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(
-            status.success(),
-            "disposal child failed: {status}\n{}",
-            std::fs::read_to_string(output.path()).unwrap()
+        exact_child::run_blocking(
+            name,
+            "PARROT_NODE_DISPOSAL_CHILD",
+            name.as_ref(),
+            Duration::from_secs(20),
         );
     }
 }

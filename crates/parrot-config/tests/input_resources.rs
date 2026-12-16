@@ -1,10 +1,13 @@
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot_config::{ConfigError, ParrotConfig};
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // Independent contract value: both source and expanded UTF-8 are limited to 1 MiB.
@@ -82,31 +85,18 @@ fn invalid_utf8_is_an_input_error_even_when_optional() {
     );
 }
 
-struct OwnedChild(Child);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+#[tokio::main(flavor = "current_thread")]
+async fn child(test: &str, path: &Path, setup: impl FnOnce(&mut Command)) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env("PARROT_INPUT_RESOURCE_CHILD", path);
+    setup(&mut command);
+    exact_command::run(test, command, Duration::from_secs(5)).await;
 }
 
-fn child(test: &str, path: &Path, setup: impl FnOnce(&mut Command)) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", test, "--nocapture"])
-        .env("PARROT_INPUT_RESOURCE_CHILD", path)
-        .stdout(Stdio::null());
-    setup(&mut command);
-    let mut process = OwnedChild(command.spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "input child failed: {test}: {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "input child blocked: {test}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn resource_probe_rejects_missing_child() {
+    child("__missing_resource_test__", Path::new("unused"), |_| {});
 }
 
 #[test]

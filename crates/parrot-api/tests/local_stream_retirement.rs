@@ -1,4 +1,7 @@
 //! User destructors must not escape into another source's unwind boundary.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::Stream;
 use parrot_api::{
     errors::ActorError,
@@ -10,7 +13,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 type Observed = Rc<RefCell<Vec<(&'static str, Option<TraceContext>)>>>;
 #[derive(Clone, Copy)]
@@ -74,24 +77,12 @@ fn isolated(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_LOCAL_RETIREMENT_CASE", name)
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "retirement child {name}: {status}");
-            return;
-        }
-        if Instant::now() >= end {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("retirement deadlocked: {name}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_LOCAL_RETIREMENT_CASE",
+        name.as_ref(),
+        Duration::from_secs(10),
+    );
 }
 fn message(result: std::thread::Result<()>) -> String {
     let payload = result.expect_err("cleanup failure must be reported");

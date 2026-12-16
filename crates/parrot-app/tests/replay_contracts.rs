@@ -35,27 +35,23 @@ fn rec(seq: u64) -> JsonlRecord {
         &[0, 255],
     )
 }
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 // A regressed blocking open/lock must fail this test without stranding its
 // parent. Re-exec the already running harness, and kill/reap only this child.
 fn run_probe(test: &str, variable: &str, value: &std::ffi::OsStr) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(variable, value)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "probe {test} failed: {status}");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("probe {test} blocked for 120 seconds");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(test, variable, value, std::time::Duration::from_secs(120));
+}
+
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn replay_probe_rejects_missing_child() {
+    run_probe(
+        "__missing_replay__",
+        "PARROT_REPLAY_LOCK_PROBE",
+        "unused".as_ref(),
+    );
 }
 
 #[test]

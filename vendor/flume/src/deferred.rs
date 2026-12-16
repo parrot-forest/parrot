@@ -92,17 +92,47 @@ impl<T> Chan<T> {
         msg: T,
         wakes: &mut DeferredSendWakes<T>,
     ) -> Result<(), T> {
-        if !self.waiting.is_empty() {
-            self.deliver(msg, wakes);
-        } else if self
-            .sending
-            .as_ref()
-            .map(|(cap, _)| self.queue.len() < *cap)
-            .unwrap_or(true)
-        {
+        self.try_deliver_inner(
+            msg,
+            wakes,
+            #[cfg(feature = "select")]
+            None,
+        )
+    }
+
+    pub(super) fn try_deliver_inner(
+        &mut self,
+        msg: T,
+        wakes: &mut DeferredSendWakes<T>,
+        #[cfg(feature = "select")] sender: Option<&crate::select::Arm>,
+    ) -> Result<(), T> {
+        // drain() can leave space behind pending offers. Preserve their FIFO
+        // priority on the next admission without committing them at drain time.
+        self.refill(wakes);
+        // A parked async receiver only promises to poll again. Until it
+        // dequeues a value, that value still occupies its buffer slot.
+        if let Some((cap, _)) = &self.sending {
+            #[cfg(feature = "select")]
+            if *cap == 0 {
+                return self.rendezvous(msg, sender, wakes);
+            }
+            let full = if *cap == 0 {
+                self.waiting.is_empty()
+            } else {
+                self.queue.len() >= *cap
+            };
+            if full {
+                return Err(msg);
+            }
+        }
+        #[cfg(feature = "select")]
+        if sender.is_some_and(|arm| !arm.claim()) {
+            return Err(msg);
+        }
+        if self.waiting.is_empty() {
             self.queue.push_back(msg);
         } else {
-            return Err(msg);
+            self.deliver(msg, wakes);
         }
         Ok(())
     }
@@ -114,8 +144,9 @@ impl<T> Sender<T> {
     /// Queue insertion or synchronous receiver handoff finishes before return.
     /// No receiver waker runs until the returned notification guard is dropped.
     /// This lets callers release their own admission lock before a receiver
-    /// callback reenters channel lifecycle operations. Full/disconnected errors
-    /// retain the original message and have no associated receiver wakes.
+    /// callback reenters channel lifecycle operations. Errors retain the
+    /// original message. A Full result may carry notifications for older
+    /// offers promoted into capacity previously freed by drain().
     pub fn try_send_deferred(&self, msg: T) -> (Result<(), TrySendError<T>>, DeferredSendWakes<T>) {
         let mut wakes = DeferredSendWakes::new();
         let result = {

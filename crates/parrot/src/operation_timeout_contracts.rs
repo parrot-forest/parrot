@@ -182,6 +182,9 @@ enum System {
 }
 impl System {
     async fn new(actix: bool) -> Self {
+        Self::with_timeouts(actix, timeouts()).await
+    }
+    async fn with_timeouts(actix: bool, limits: SystemTimeouts) -> Self {
         if actix {
             Self::Actix(Arc::new(
                 ActixActorSystem::with_guardian_and_timeouts(
@@ -190,7 +193,7 @@ impl System {
                         ..Default::default()
                     },
                     guardian(),
-                    timeouts(),
+                    limits,
                 )
                 .await
                 .unwrap(),
@@ -204,7 +207,7 @@ impl System {
                         ..Default::default()
                     },
                     guardian(),
-                    timeouts(),
+                    limits,
                 )
                 .await
                 .unwrap(),

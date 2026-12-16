@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub mod contracts;
 #[path = "../../../../bench/actix-bench/src/oracle.rs"]
 pub mod oracle;
+#[path = "../../../../bench/actix-bench/src/suite.rs"]
+pub mod suite;
 
 // ---------------------------------------------------------------------------
 // 消息类型（引擎无关）
@@ -264,7 +266,7 @@ impl Report {
     /// when individual scenarios collected errors instead of returning early.
     pub fn verify(&self) -> anyhow::Result<()> {
         let results = self.results.lock().unwrap();
-        anyhow::ensure!(!results.is_empty(), "stress suite recorded no scenarios");
+        suite::verify_rows(&results).map_err(anyhow::Error::msg)?;
         let failures: Vec<_> = results
             .iter()
             .filter(|result| !result.correctness)
@@ -276,6 +278,20 @@ impl Report {
             failures.join("; ")
         );
         Ok(())
+    }
+
+    pub fn verify_full(&self, engine: &str) -> anyhow::Result<()> {
+        self.verify()?;
+        let rows = self.results.lock().unwrap();
+        for row in rows.iter() {
+            let unit = if row.name == "spawn-stop-storm-5k" {
+                "lifecycle operations"
+            } else {
+                "messages"
+            };
+            anyhow::ensure!(row.unit == unit, "wrong unit for {}", row.name);
+        }
+        suite::verify_workload(&rows, engine).map_err(anyhow::Error::msg)
     }
 
     /// 输出对比小结（markdown 表格行）。

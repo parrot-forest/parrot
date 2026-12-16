@@ -6,6 +6,7 @@
 mod liveness;
 pub use liveness::has_live_group;
 use std::os::unix::process::CommandExt;
+use std::os::{fd::AsRawFd, unix::net::UnixStream};
 use std::{
     io,
     process::{Child, Command},
@@ -16,7 +17,110 @@ pub struct PinnedProcess {
     child: Option<Child>,
     result: Option<Result<(), String>>,
 }
+
+// Resolve the kernel ceiling before fork. A process can inherit descriptors
+// above its current soft limit, so _SC_OPEN_MAX alone is insufficient.
+#[cfg(target_os = "macos")]
+fn descriptor_ceiling() -> io::Result<i32> {
+    let mut value = 0i32;
+    let mut len = std::mem::size_of_val(&value);
+    // SAFETY: sysctl receives an integer-sized writable buffer and its length.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut value as *mut i32).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if len != std::mem::size_of_val(&value) || value <= 3 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(value)
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_ceiling() -> io::Result<i32> {
+    std::fs::read_to_string("/proc/sys/fs/nr_open")?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|limit| *limit > 3)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+// Only called after fork. Mark descriptors instead of closing them here:
+// Command still needs its error pipe if setsid or exec fails.
+fn isolate_descriptors(limit: i32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this direct kernel call only marks the child's private fd table.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    if limit <= 3 {
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+    }
+    for fd in 3..limit {
+        // SAFETY: fcntl is async-signal-safe, and holes in this range are normal.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PinnedProcess {
+    /// Append the private control descriptor to the guardian's arguments.
+    /// Inheritable application pipes must not keep unrelated owners alive.
+    pub fn spawn_guardian(mut command: Command) -> io::Result<(Self, UnixStream)> {
+        let (channel, inherited) = UnixStream::pair()?;
+        // A host may have closed a standard stream. Keep the control endpoint
+        // outside the range overwritten by Command's stdio setup.
+        let inherited = if inherited.as_raw_fd() < 3 {
+            inherited.try_clone()?
+        } else {
+            inherited
+        };
+        let fd = inherited.as_raw_fd();
+        if fd < 3 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        command.arg(fd.to_string());
+        #[cfg(target_os = "macos")]
+        let limit = descriptor_ceiling()?;
+        #[cfg(target_os = "linux")]
+        let limit = descriptor_ceiling().unwrap_or(0);
+        // SAFETY: no allocation or locks in the child. Only the inherited
+        // endpoint loses CLOEXEC, and only in the child's descriptor table.
+        unsafe {
+            command.pre_exec(move || {
+                isolate_descriptors(limit)?;
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = Self::spawn(command)?;
+        drop(inherited);
+        Ok((child, channel))
+    }
+
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         // setsid is async-signal-safe; the child becomes its own session and
         // group leader before executing the trusted guardian.
@@ -33,8 +137,8 @@ impl PinnedProcess {
             result: None,
         })
     }
-    /// A result is retained for repeated waiters. Zero budgets do not transfer
-    /// ownership or prevent a subsequent real retirement attempt.
+    /// Terminal results are retained for repeated waiters. A timeout or failed
+    /// session observation preserves ownership for a subsequent attempt.
     pub fn retire(&mut self, budget: Duration) -> Result<(), String> {
         if let Some(result) = &self.result {
             return result.clone();
@@ -46,7 +150,6 @@ impl PinnedProcess {
         let deadline = Instant::now()
             .checked_add(budget)
             .ok_or("group retirement deadline overflow")?;
-        let mut errors = Vec::new();
         let mut signal_error = None;
         loop {
             // No competing child reaper or SIGCHLD=SIG_IGN is supported.
@@ -58,66 +161,57 @@ impl PinnedProcess {
                 self.result = Some(result.clone());
                 return result;
             }
-            if let Err(error) = signal_session_groups(child.id(), deadline) {
-                signal_error.get_or_insert(error);
+            if let Err(mut failure) = signal_session_groups(child.id(), deadline) {
                 // Even when enumeration is unavailable, the unreaped child
                 // still pins its original group. Retire that anchor without
                 // pretending that unobservable sibling groups were proven dead.
                 if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } == -1 {
                     let error = io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
-                        errors.push(format!("kill pinned gateway group: {error}"));
+                        failure.push_str(&format!("; kill pinned gateway group: {error}"));
                     }
                 }
+                signal_error.get_or_insert(failure);
             }
-            match liveness::has_live_session(child.id(), deadline) {
+            let observation_error = match liveness::has_live_session(child.id(), deadline) {
                 Ok(false) => break,
-                Ok(true) => {}
-                Err(error) => {
-                    errors.push(error);
-                    break;
+                Ok(true) if Instant::now() < deadline => {
+                    std::thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
                 }
-            }
-            if Instant::now() >= deadline {
-                errors.push("gateway session remained live at retirement deadline".into());
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+                Ok(true) => "gateway session remained live at retirement deadline".to_owned(),
+                Err(error) => error,
+            };
+            // Even a dead guardian pins the session. Reaping it before an
+            // empty observation would make a retry unsafe for sibling groups.
+            return Err(match signal_error {
+                Some(error) if error != observation_error => {
+                    format!("{error}; {observation_error}")
+                }
+                _ => observation_error,
+            });
         }
-        if let Some(error) = signal_error {
-            // A transient EPERM/ESRCH can race a descendant's exit. Report it
-            // only when the session remained live through the full retry
-            // window; otherwise the observed empty session is stronger.
-            if liveness::has_live_session(child.id(), Instant::now() + Duration::from_millis(1))
-                .unwrap_or(true)
-            {
-                errors.push(error);
-            }
-        }
-        loop {
+        let result = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(_)) => break Ok(()),
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
                 Ok(None) => {
-                    errors.push("gateway guardian reap deadline exceeded".into());
                     // Keep the unreaped identity for a later attempt or Drop.
                     // A timeout is not a completed retirement receipt.
-                    return Err(errors.join("; "));
+                    return Err("gateway guardian reap deadline exceeded".into());
                 }
-                Err(error) => {
-                    errors.push(format!("wait gateway guardian: {error}"));
-                    break;
-                }
+                Err(error) => break Err(format!("wait gateway guardian: {error}")),
             }
-        }
-        self.child.take();
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
         };
+        self.child.take();
         self.result = Some(result.clone());
         result
     }
@@ -204,19 +298,7 @@ mod tests {
         assert_eq!(process.retire(Duration::ZERO), Ok(()));
         assert!(!has_live_group(group, Instant::now() + Duration::from_secs(3)).unwrap());
     }
-    #[test]
-    fn dead_unreaped_leader_keeps_descendants_owned() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("ready");
-        let mut cmd = command("import subprocess,sys;from pathlib import Path;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);Path(sys.argv[1]).write_text(str(p.pid))");
-        cmd.arg(&record);
-        let mut process = PinnedProcess::spawn(cmd).unwrap();
-        let group = process.child.as_ref().unwrap().id();
-        let until = Instant::now() + Duration::from_secs(5);
-        while !record.exists() {
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn wait_for_unreaped_exit(group: u32, until: Instant) {
         loop {
             let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
             assert_eq!(
@@ -236,6 +318,95 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn retirement_observation_timeout_preserves_retry_after_guardian_exit() {
+        let mut process = PinnedProcess::spawn(command("pass")).unwrap();
+        let group = process.child.as_ref().unwrap().id();
+        wait_for_unreaped_exit(group, Instant::now() + Duration::from_secs(5));
+        let error = process.retire(Duration::from_nanos(1)).unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert_eq!(process.retire(Duration::from_secs(5)), Ok(()));
+        assert_eq!(process.retire(Duration::ZERO), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_includes_listener_after_main_thread_exit() {
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("port");
+        let mut cmd = command(
+            r#"import ctypes, os, socket, sys, threading, time
+from pathlib import Path
+def serve():
+    listener = socket.socket()
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    path = Path(sys.argv[1])
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(str(listener.getsockname()[1]))
+    tmp.replace(path)
+    time.sleep(15)
+    os._exit(1)
+threading.Thread(target=serve).start()
+ctypes.CDLL(None).pthread_exit(None)
+"#,
+        );
+        cmd.arg(&record);
+        let mut process = PinnedProcess::spawn(cmd).unwrap();
+        let group = process.child.as_ref().unwrap().id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !record.exists()
+            || !std::fs::read_to_string(format!("/proc/{group}/status"))
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("State:\tZ"))
+        {
+            assert!(Instant::now() < deadline, "main thread did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let port = std::fs::read_to_string(record)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let address = ("127.0.0.1", port);
+        assert_eq!(
+            TcpListener::bind(address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(has_live_group(group, deadline).unwrap());
+        let groups = liveness::session_groups(group, deadline).unwrap();
+        let result = process.retire(Duration::from_secs(2));
+        if let Some(child) = process.child.as_mut() {
+            // Bound cleanup even if the regression leaves the worker running.
+            let _ = child.kill();
+        }
+        assert!(
+            groups.contains(&group),
+            "live listener absent from session groups"
+        );
+        assert_eq!(result, Ok(()));
+        TcpListener::bind(address).expect("retired listener still owns its port");
+    }
+
+    #[test]
+    fn dead_unreaped_leader_keeps_descendants_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("ready");
+        let mut cmd = command(
+            "import subprocess,sys;from pathlib import Path;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);Path(sys.argv[1]).write_text(str(p.pid))",
+        );
+        cmd.arg(&record);
+        let mut process = PinnedProcess::spawn(cmd).unwrap();
+        let group = process.child.as_ref().unwrap().id();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !record.exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_for_unreaped_exit(group, until);
         assert!(has_live_group(group, until).unwrap());
         assert_eq!(process.retire(Duration::from_secs(5)), Ok(()));
         assert!(!has_live_group(group, Instant::now() + Duration::from_secs(3)).unwrap());

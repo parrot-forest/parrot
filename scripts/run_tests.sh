@@ -17,11 +17,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$WORKSPACE_ROOT"
 
-# The workspace contains an integration target that loads the generated
-# crawler Dylib/Wasm artifacts. Prepare a current-source receipt before Cargo
-# starts tests; set PARROT_PREPARE_CRAWLER=0 for intentionally core-only runs.
+# PARROT_PREPARE_CRAWLER=0 reuses both the business receipt and gateway builds.
 if [[ "${PARROT_PREPARE_CRAWLER:-1}" != "0" ]]; then
-    make --no-print-directory build-crawler-business
+    # The cargo test invocation below always runs the default test profile.
+    make --no-print-directory prepare-workspace-tests MODE=fast RELEASE=0
 fi
 
 echo "Running all tests (excluding doctests)..."

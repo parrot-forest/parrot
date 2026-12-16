@@ -659,7 +659,8 @@ async fn scenario_failure_kills_gateway_procs() {
         .await
         .expect_err("bad factory must fail");
     assert!(
-        matches!(err, parrot_app::DeployError::Artifact(ref s) if s.contains("no.such.factory"))
+        matches!(err, parrot_app::DeployError::Artifact(ref s) if s.contains("no.such.factory")),
+        "expected rollback after missing factory, got {err:?}"
     );
     assert!(ctx.started().is_empty(), "回滚清空");
     // 网关进程清理（防泄漏）

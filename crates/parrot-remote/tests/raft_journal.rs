@@ -416,6 +416,14 @@ fn append_rejects_a_replaced_symlink_without_writing_its_target() {
     target_env = "gnu",
     not(target_feature = "crt-static")
 ))]
+#[path = "support/exact_command.rs"]
+mod exact_command;
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
 #[test]
 fn append_sync_failure_is_fenced_and_full_uncertain_record_can_recover() {
     const CHILD: &str = "PARROT_RAFT_SYNC_CHILD";
@@ -468,23 +476,17 @@ fn append_sync_failure_is_fenced_and_full_uncertain_record_can_recover() {
         "{}",
         String::from_utf8_lossy(&compiler.stderr)
     );
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(CHILD, data.path()).env("LD_PRELOAD", library);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exact_command::run(
             "append_sync_failure_is_fenced_and_full_uncertain_record_can_recover",
-            "--nocapture",
-        ])
-        .env(CHILD, data.path())
-        .env("LD_PRELOAD", library)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "child {:?}\n{}\n{}",
-        child.status,
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
+            command,
+            std::time::Duration::from_secs(30),
+        ));
 }
 
 #[test]

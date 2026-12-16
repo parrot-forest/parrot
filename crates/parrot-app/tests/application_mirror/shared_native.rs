@@ -281,7 +281,7 @@ async fn release_only_unbinds_unconfirmed_factory_identities() {
     assert!(!original.is_open() && !other.is_open());
     reservation.confirm(0, &*first).unwrap();
     first.stop().await.unwrap();
-    let _replacement = tree(ts.clone(), paths[0].clone(), None).await.unwrap();
+    let current = tree(ts.clone(), paths[0].clone(), None).await.unwrap();
     let (_, replacement) = ts.inbound_actor(&paths[0]).unwrap();
     assert!(replacement.is_open());
     let next_flag = Arc::new(AtomicBool::new(false));
@@ -291,9 +291,31 @@ async fn release_only_unbinds_unconfirmed_factory_identities() {
     assert!(reservation.confirm(0, &*first).is_err());
     drop(reservation);
     assert!(ts.reserve_inbound_roots(&paths[..1], next_flag).is_err());
-    successor.confirm(0, &*first).unwrap();
+    use parrot_api::address::RetirementStatus;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while matches!(first.retirement_status(), RetirementStatus::Pending) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        first.retirement_status(),
+        RetirementStatus::Retired(Ok(()))
+    ));
+    assert_eq!(
+        successor.confirm(0, &*first),
+        Err("actor already retired during initialization")
+    );
     assert!(!original.is_open());
     assert!(replacement.is_open() && other.is_open());
+    let gate = Arc::new(AtomicBool::new(false));
+    let active = ts.reserve_inbound_roots(&paths[..1], gate.clone()).unwrap();
+    active.confirm(0, &*current).unwrap();
+    active.wait_started().await.unwrap();
+    assert!(!replacement.is_open() && other.is_open());
+    gate.store(true, std::sync::atomic::Ordering::Release);
+    assert!(replacement.is_open() && other.is_open() && !original.is_open());
     ts.shutdown_internal().await.unwrap();
 }
 

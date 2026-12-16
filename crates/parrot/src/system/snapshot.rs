@@ -61,11 +61,81 @@ pub(super) async fn result_callback<R>(future: BoxedFuture<'_, ActorResult<R>>) 
 }
 
 pub(super) async fn lookup(
+    facade: &super::ParrotActorSystem,
+    name: &str,
     owner: OwnedPayload<ActorSystemImpl>,
     path: &ActorPath,
 ) -> Option<BoxedActorRef> {
     let result = owner.value().get_actor(path).await;
+    finish_lookup(facade, name, owner, result).await
+}
+
+pub(super) async fn finish_lookup(
+    facade: &super::ParrotActorSystem,
+    name: &str,
+    owner: OwnedPayload<ActorSystemImpl>,
+    result: Option<BoxedActorRef>,
+) -> Option<BoxedActorRef> {
+    // The callback has finished. A matching registration pins the identical
+    // Arc through the decrement, so this snapshot cannot run engine teardown.
+    // A strong-count sample alone would race concurrent unregistration.
+    if let ActorSystemImpl::Thread(selected) = owner.value()
+        && let Ok(registered) = facade.systems.try_read()
+        && let Some(ActorSystemImpl::Thread(current)) = registered.get(name)
+        && std::sync::Arc::ptr_eq(selected, current)
+    {
+        drop(owner.take());
+        drop(registered);
+        return result;
+    }
     super::runtime::finish_selected(owner, Ok::<_, ActorError>(result))
         .await
         .unwrap_or_else(|error| panic!("lookup owner retirement failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{ActorSystemConfig, ParrotActorSystem, ThreadActorSystem};
+
+    #[tokio::test]
+    async fn replaced_thread_lookup_retains_disposal_until_its_own_receipt() {
+        let facade = ParrotActorSystem::new(ActorSystemConfig::default())
+            .await
+            .unwrap();
+        let old = ThreadActorSystem::shared(Default::default());
+        let old_weak = std::sync::Arc::downgrade(&old);
+        facade
+            .register_thread_system("same".into(), old, true)
+            .await
+            .unwrap();
+        let owner = facade.own(facade.get_system_impl("same").unwrap());
+        drop(facade.unregister_system("same").unwrap().unwrap());
+        let new = ThreadActorSystem::shared(Default::default());
+        facade
+            .register_thread_system("same".into(), new.clone(), true)
+            .await
+            .unwrap();
+        let held = facade
+            .cleanup_slots
+            .try_acquire_many(facade.cleanup_slots.available_permits().try_into().unwrap())
+            .unwrap();
+        let mut release = Box::pin(finish_lookup(&facade, "same", owner, None));
+        assert!(futures::poll!(&mut release).is_pending());
+        tokio::task::yield_now().await;
+        assert!(old_weak.upgrade().is_some());
+        drop(held);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), release)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(old_weak.upgrade().is_none());
+        assert!(std::sync::Arc::ptr_eq(
+            &new,
+            &facade.get_thread_system("same").unwrap()
+        ));
+        facade.internal_shutdown().await.unwrap();
+    }
 }

@@ -1,4 +1,7 @@
 //! Real actor contexts -> TCP discovery -> context resolution -> codec/ASK/reply.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::{
     actix::{ActixActor, ActixActorSystem, ActixContext},
     system::{ParrotActorSystem, RemoteGateway},
@@ -24,7 +27,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[path = "support/network.rs"]
@@ -525,28 +528,12 @@ fn isolated(name: &str, future: impl std::future::Future<Output = ()>) {
         actix::System::new().block_on(future);
         return;
     }
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_NETWORK_ACTOR_CASE", name)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_NETWORK_ACTOR_CASE",
+        name.as_ref(),
+        Duration::from_secs(120),
     );
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(
-                status.success(),
-                "actor network child failed: {name}: {status}"
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "actor network child watchdog: {name}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 #[test]
 fn shared_to_all_real_engines() {

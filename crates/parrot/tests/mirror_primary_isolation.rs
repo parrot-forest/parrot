@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot::{
     mirror::{MirrorCopier, MirrorHandle, MirrorPolicy},
@@ -263,6 +266,12 @@ contract!(measure_panic_payload_preserves_options_tell, 2, 4);
 
 // These independent destructor boundaries can abort a broken implementation.
 // Keep that failure inside a bounded subprocess, including both original captures.
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn mirror_probe_rejects_unmatched_child() {
+    isolated("__missing_mirror_capture__", 0);
+}
+
 fn isolated(name: &str, mode: u8) {
     if std::env::var("PARROT_MIRROR_CAPTURE_CHILD").as_deref() == Ok(name) {
         tokio::runtime::Builder::new_multi_thread()
@@ -273,24 +282,12 @@ fn isolated(name: &str, mode: u8) {
             .block_on(exercise(mode, 0));
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_MIRROR_CAPTURE_CHILD", name)
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "child {name}: {status}");
-            return;
-        }
-        if started.elapsed() > std::time::Duration::from_secs(30) {
-            child.kill().unwrap();
-            let _ = child.wait();
-            panic!("child {name} did not retire");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_MIRROR_CAPTURE_CHILD",
+        name.as_ref(),
+        std::time::Duration::from_secs(30),
+    );
 }
 #[test]
 fn replaced_copier_captures_and_returned_copy_retire_independently() {

@@ -32,6 +32,7 @@ BUILD_ENV = ['RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC', 'RUSTC_WRAPPER',
              'CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
              'CARGO_BUILD_RUSTFLAGS']
 NATIVE_UNLOAD_RUST_FLAG = ('-C', 'prefer-dynamic')
+BUSINESS_PROFILES = {'debug', 'release'}
 
 
 class ArtifactError(RuntimeError):
@@ -260,12 +261,19 @@ def atomic_copy(source, destination, executable=False):
         Path(temporary).unlink(missing_ok=True)
 
 
-def build(root=ROOT, environment=None):
+def profile_args(profile):
+    if profile not in BUSINESS_PROFILES:
+        raise ArtifactError('unsupported crawler business profile: ' + profile)
+    return ['--release'] if profile == 'release' else []
+
+
+def build(root=ROOT, environment=None, profile='debug'):
     root = Path(root).resolve()
     environment = dict(os.environ if environment is None else environment)
     # Cargo will run at root. Preserve the caller's relative target-dir meaning.
     if environment.get('CARGO_TARGET_DIR'):
         environment['CARGO_TARGET_DIR'] = str(Path(environment['CARGO_TARGET_DIR']).resolve())
+    profile_flags = profile_args(profile)
     cargo = environment.get('CARGO', 'cargo')
     with receipt_lock(root, True):
         (root / RECEIPT).unlink(missing_ok=True)
@@ -296,7 +304,7 @@ def build(root=ROOT, environment=None):
         versions = {name: run([tool, '--version'], root, environment, True).stdout.strip()
                     for name, tool in [('cargo', cargo), ('rustc', wasm_compiler),
                                        ('wasm-tools', 'wasm-tools')]}
-        application = cargo_artifact([cargo, 'build', '--locked', '-p', 'crawler-lab', '--bin', 'crawler-lab'], root, environment, 'crawler-lab', 'crawler-lab', application_identity, binary=True)
+        application = cargo_artifact([cargo, 'build', '--locked', *profile_flags, '-p', 'crawler-lab', '--bin', 'crawler-lab'], root, environment, 'crawler-lab', 'crawler-lab', application_identity, binary=True)
         application_output = target_directory / 'parrot-business' / digest(application) / application.name
         atomic_copy(application, application_output, executable=True)
         native_target = target_directory / 'parrot-business-build/native'
@@ -308,12 +316,12 @@ def build(root=ROOT, environment=None):
         cache_key = hashlib.sha256(''.join(recipe).encode()).hexdigest()
         wasm_target = target_directory / 'parrot-business-build/wasm' / cache_key
         native_env = native_environment(environment)
-        native = cargo_artifact([cargo, 'build', '--locked', '--target-dir', str(native_target), '-p', 'crawler-lab-dylib', '--lib'], root, native_env, 'crawler-lab-dylib', 'crawler_lab_dylib', native_identity)
+        native = cargo_artifact([cargo, 'build', '--locked', *profile_flags, '--target-dir', str(native_target), '-p', 'crawler-lab-dylib', '--lib'], root, native_env, 'crawler-lab-dylib', 'crawler_lab_dylib', native_identity)
         wasm_env = wasm_environment(root, wasm_target, wasm_metadata, wasm_compiler, environment)
         raw_wasm = cargo_artifact([cargo, 'build', '--locked', '--manifest-path', 'apps/crawler-lab/wasm/Cargo.toml', '--target-dir', str(wasm_target), '--target', 'wasm32-unknown-unknown', '--release'], root, wasm_env, 'crawler-lab-wasm', 'crawler_lab_wasm', wasm_identity)
         native_build_path = native
         layout = native.relative_to(native_target).parts
-        if len(layout) < 2 or layout[-2] != 'debug':
+        if len(layout) < 2 or layout[-2] != profile:
             raise ArtifactError('unexpected Cargo native artifact layout')
         test_platform_directory = target_directory.joinpath(*layout[:-2])
         output = root / 'apps/crawler-lab/wasm/crawler-hub.wasm'
@@ -342,7 +350,7 @@ def build(root=ROOT, environment=None):
             raise ArtifactError('Cargo source graph or target directory changed during the build')
         if source_inputs(root, roots) != inputs or cargo_configs(root, environment) != configs:
             raise ArtifactError('source/build configuration changed during the build')
-        receipt = dict(schema=1, repository=str(root), source_roots=roots, inputs=inputs,
+        receipt = dict(schema=2, profile=profile, repository=str(root), source_roots=roots, inputs=inputs,
                        cargo_configs=configs, build_environment=env_inputs,
                        native_build_environment=environment_inputs(native_env), tools=versions,
                        target_directory=str(target_directory),
@@ -361,7 +369,7 @@ def build(root=ROOT, environment=None):
         return receipt['artifacts']
 
 
-def verify(root=ROOT, environment=None, test_executable=None):
+def verify(root=ROOT, environment=None, test_executable=None, profile=None):
     root = Path(root).resolve()
     environment = dict(os.environ if environment is None else environment)
     with receipt_lock(root, False):
@@ -370,10 +378,20 @@ def verify(root=ROOT, environment=None, test_executable=None):
             if not receipt_path.is_file() or receipt_path.stat().st_size > 1024 * 1024:
                 raise ArtifactError('missing/non-regular/oversized business receipt; rebuild required')
             receipt = json.loads(receipt_path.read_text())
-            if receipt['schema'] != 1 or receipt['repository'] != str(root):
+            if receipt['schema'] != 2 or receipt['repository'] != str(root):
                 raise ArtifactError('receipt belongs to another repository or schema')
-            if source_inputs(root, receipt['source_roots']) != receipt['inputs']:
-                raise ArtifactError('business source inputs changed; rebuild required')
+            receipt_profile = receipt['profile']
+            profile_args(receipt_profile)
+            if profile is not None and profile != receipt_profile:
+                raise ArtifactError('business receipt profile does not match requested profile')
+            inputs = source_inputs(root, receipt['source_roots'])
+            recorded = receipt['inputs']
+            if not isinstance(recorded, dict):
+                raise ArtifactError('invalid business receipt inputs; rebuild required')
+            if inputs != recorded:
+                changed = sorted(p for p in inputs.keys() | recorded.keys() if inputs.get(p) != recorded.get(p))
+                raise ArtifactError(f'business source inputs changed ({len(changed)}): '
+                                    + ', '.join(changed[:5]) + '; rebuild required')
             if cargo_configs(root, environment) != receipt['cargo_configs']:
                 raise ArtifactError('business Cargo configuration changed; rebuild required')
             # Cargo injects compiler/profile variables into test processes. The
@@ -392,6 +410,9 @@ def verify(root=ROOT, environment=None, test_executable=None):
                 if (not executable.is_file() or not executable.is_relative_to(target)
                         or executable.parent.parent.parent != platform_directory):
                     raise ArtifactError('test executable belongs to a different Cargo target directory')
+                if executable.parent != platform_directory / receipt_profile / 'deps':
+                    raise ArtifactError(f'business receipt profile {receipt_profile!r} does not match '
+                                        f'test executable under {executable.parent}')
             elif environment.get('CARGO_TARGET_DIR') and Path(environment['CARGO_TARGET_DIR']).resolve() != target:
                 raise ArtifactError('receipt belongs to a different Cargo target directory')
             artifacts = receipt['artifacts']
@@ -415,10 +436,12 @@ def verify(root=ROOT, environment=None, test_executable=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['build', 'verify'])
+    parser.add_argument('--profile', choices=sorted(BUSINESS_PROFILES))
     parser.add_argument('--test-executable', type=Path)
     args = parser.parse_args()
     try:
-        artifacts = build() if args.operation == 'build' else verify(test_executable=args.test_executable)
+        artifacts = (build(profile=args.profile or 'debug') if args.operation == 'build'
+                     else verify(test_executable=args.test_executable, profile=args.profile))
         print(json.dumps(artifacts, sort_keys=True))
     except (ArtifactError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
         print('crawler business artifacts: ' + str(error), file=sys.stderr)

@@ -65,6 +65,14 @@ IFS= read -r invitation </dev/ttyS1
 printf '%s\n' "$invitation" >/runlab/invitation
 digest=$(sha256sum /runlab/invitation | cut -d' ' -f1)
 if external; then
+    if /handoff enroll-guest /dev/null </runlab/invitation >/tmp/non-tty-proof 2>/tmp/non-tty-error; then
+        exit 1
+    else
+        test "$?" -eq 1
+    fi
+    test ! -s /tmp/non-tty-proof
+    grep -Fq 'os error 25' /tmp/non-tty-error
+    echo PARROT_REJECTED_NON_TTY
     /handoff enroll-guest /dev/ttyS1 </runlab/invitation >/runlab/proof 2>/runlab/witness.log &
 else
     /handoff witness /runlab/witness </runlab/invitation >/runlab/proof 2>/runlab/witness.log &
@@ -75,8 +83,20 @@ until grep -Fq "parrot.standby.$digest" /proc/net/unix; do
     sleep .05
 done
 echo PARROT_LISTENING
+started=$(cut -d. -f1 /proc/uptime)
 echo "$digest" >/runlab/invite-digest.next
 mv /runlab/invite-digest.next /runlab/invite-digest
+if grep -qw parrot_uart_timeout /proc/cmdline; then
+    if wait "$witness"; then exit 1; else test "$?" -eq 1; fi
+    elapsed=$(( $(cut -d. -f1 /proc/uptime) - started ))
+    test "$elapsed" -ge 9 && test "$elapsed" -le 30 || exit 1
+    grep -Fq 'failed to fill whole buffer' /runlab/witness.log
+    test ! -s /runlab/proof
+    test ! -e /runlab/address
+    echo "PARROT_UART_TIMEOUT ${elapsed}s"
+    poweroff -f
+    exit 0
+fi
 until test -s /runlab/address; do kill -0 "$owner" || { cat /runlab/original.log /runlab/witness.log; exit 1; }; sleep .05; done
 touch /runlab/enrolled
 sync

@@ -86,6 +86,10 @@ fn mandatory_digest_and_uri_authority_are_not_test_bypasses() {
     }
 }
 #[cfg(unix)]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
+#[cfg(unix)]
 #[test]
 fn fifo_does_not_wait_for_a_writer() {
     if let Some(path) = std::env::var_os("PARROT_ARTIFACT_FIFO_PROBE") {
@@ -103,22 +107,10 @@ fn fifo_does_not_wait_for_a_writer() {
         .status()
         .unwrap()
         .success());
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fifo_does_not_wait_for_a_writer"])
-        .env("PARROT_ARTIFACT_FIFO_PROBE", path)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("artifact read blocked on FIFO");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        "fifo_does_not_wait_for_a_writer",
+        "PARROT_ARTIFACT_FIFO_PROBE",
+        path.as_os_str(),
+        std::time::Duration::from_secs(5),
+    );
 }

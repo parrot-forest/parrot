@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use futures::FutureExt;
 use parrot::thread::{
     ActorProcessor, BackpressureStrategy, ProcessorInterface, ThreadActor, ThreadActorConfig,
@@ -151,46 +154,14 @@ fn escaped(payload: Box<dyn std::any::Any + Send>) -> ! {
     }
     panic!("orphan result destructor escaped direct dispatch");
 }
-fn isolated(test: &str) -> bool {
+async fn isolated(test: &str) -> bool {
     const CHILD: &str = "PARROT_DISPATCH_OUTCOME_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD, test)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let drain = |mut stream: Box<dyn std::io::Read + Send>| {
-        std::thread::spawn(move || {
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut stream, &mut output).unwrap();
-            output
-        })
-    };
-    let stdout = drain(Box::new(child.stdout.take().unwrap()));
-    let stderr = drain(Box::new(child.stderr.take().unwrap()));
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break (status, false);
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            break (child.wait().unwrap(), true);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = stdout.join().unwrap();
-    let stderr = stderr.join().unwrap();
-    assert!(
-        status.success() && !timed_out,
-        "independent result disposal failed (status={status}, timed_out={timed_out}): {}\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(CHILD, test);
+    exact_command::run(test, command, Duration::from_secs(15)).await;
     true
 }
 async fn fixture(
@@ -413,21 +384,21 @@ async fn fallback_live() {
 
 #[tokio::test]
 async fn single_erased_cancel() {
-    if isolated("single_erased_cancel") {
+    if isolated("single_erased_cancel").await {
         return;
     }
     orphan_execution(Mode::Single, Delivery::Cancelled, 2, true).await;
 }
 #[tokio::test]
 async fn batch_erased_cancel() {
-    if isolated("batch_erased_cancel") {
+    if isolated("batch_erased_cancel").await {
         return;
     }
     orphan_execution(Mode::Batch, Delivery::Cancelled, 2, true).await;
 }
 #[tokio::test]
 async fn fallback_erased_cancel() {
-    if isolated("fallback_erased_cancel") {
+    if isolated("fallback_erased_cancel").await {
         return;
     }
     orphan_execution(Mode::Fallback, Delivery::Cancelled, 2, true).await;
@@ -488,14 +459,14 @@ async fn multiple_outputs(live_siblings: bool) {
 }
 #[tokio::test]
 async fn batch_completed_siblings_are_published_after_orphan_failure() {
-    if isolated("batch_completed_siblings_are_published_after_orphan_failure") {
+    if isolated("batch_completed_siblings_are_published_after_orphan_failure").await {
         return;
     }
     multiple_outputs(true).await;
 }
 #[tokio::test]
 async fn batch_each_orphan_is_retired_independently() {
-    if isolated("batch_each_orphan_is_retired_independently") {
+    if isolated("batch_each_orphan_is_retired_independently").await {
         return;
     }
     multiple_outputs(false).await;
@@ -503,7 +474,7 @@ async fn batch_each_orphan_is_retired_independently() {
 
 #[tokio::test]
 async fn orphan_failure_rejects_and_retires_lookahead() {
-    if isolated("orphan_failure_rejects_and_retires_lookahead") {
+    if isolated("orphan_failure_rejects_and_retires_lookahead").await {
         return;
     }
     let (processor, counts, mailbox) = fixture(Mode::Batch, 2, false).await;
@@ -532,7 +503,7 @@ async fn orphan_failure_rejects_and_retires_lookahead() {
 
 #[tokio::test]
 async fn invalid_batch_retires_each_discarded_result() {
-    if isolated("invalid_batch_retires_each_discarded_result") {
+    if isolated("invalid_batch_retires_each_discarded_result").await {
         return;
     }
     let (processor, counts, mailbox) = fixture(Mode::Batch, 2, true).await;

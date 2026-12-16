@@ -72,7 +72,8 @@ class BuildReceipts(unittest.TestCase):
             self.target = Path(environment.get('CARGO_TARGET_DIR', str(self.root / 'target')))
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps(self.metadata('--manifest-path' in command)))
         if '--message-format=json' in command and '--bin' in command:
-            path = self.target / 'debug/crawler-lab'
+            profile = 'release' if '--release' in command else 'debug'
+            path = self.target / profile / 'crawler-lab'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'compiled-application'); path.chmod(0o755)
             event = dict(reason='compiler-artifact', package_id='crawler-lab', target=dict(name='crawler-lab', crate_types=['bin']), filenames=[str(path)], executable=str(path))
@@ -80,8 +81,9 @@ class BuildReceipts(unittest.TestCase):
         if '--message-format=json' in command:
             wasm = '--target' in command
             build_target = Path(command[command.index('--target-dir') + 1])
+            profile = 'release' if '--release' in command else 'debug'
             path = (build_target / 'wasm32-unknown-unknown/release/crawler_lab_wasm.wasm'
-                    if wasm else build_target / 'debug/libcrawler_lab_dylib.so')
+                    if wasm else build_target / profile / 'libcrawler_lab_dylib.so')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'compiled-wasm' if wasm else b'compiled-native')
             if self.change_during_build:
@@ -104,6 +106,24 @@ class BuildReceipts(unittest.TestCase):
         with patch.object(business, 'run', side_effect=AssertionError('verification must not build')):
             self.assertEqual(self.verify(), artifacts)
         self.assertEqual(self.commands, [])
+
+    def test_receipt_binds_the_host_profile_and_release_build_uses_release_outputs(self):
+        artifacts = business.build(self.root, self.environment, profile='release')
+        receipt = json.loads((self.root / business.RECEIPT).read_text())
+        self.assertEqual(receipt['schema'], 2)
+        self.assertEqual(receipt['profile'], 'release')
+        self.assertIn('/release/', receipt['native_build_path'])
+        self.assertTrue(any('--release' in command and '--bin' in command for command in self.commands))
+        self.assertTrue(any('--release' in command and 'crawler-lab-dylib' in command for command in self.commands))
+        executable = self.root / 'target/release/deps/component-business'
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        self.assertEqual(self.verify(test_executable=executable), artifacts)
+        debug_executable = self.root / 'target/debug/deps/component-business'
+        debug_executable.parent.mkdir(parents=True)
+        debug_executable.touch()
+        with self.assertRaisesRegex(business.ArtifactError, 'profile'):
+            self.verify(test_executable=debug_executable)
 
     def test_wasm_unit_identity_distinguishes_source_and_features_but_ignores_host_paths(self):
         args = ['--crate-name', 'test_lib', '--crate-type', 'lib', '--cfg', 'feature="x"',
@@ -221,7 +241,7 @@ class BuildReceipts(unittest.TestCase):
         artifacts = self.build()
         self.assertTrue(Path(artifacts['dylib']['path']).is_relative_to(self.root / 'relative target'))
         self.assertEqual(self.verify(), artifacts)
-        executable = self.root / 'relative target/release/deps/component-business'
+        executable = self.root / 'relative target/debug/deps/component-business'
         executable.parent.mkdir(parents=True)
         executable.touch()
         self.environment['CARGO_TARGET_DIR'] = 'a-different-runtime-working-directory'

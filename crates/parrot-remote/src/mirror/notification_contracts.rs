@@ -1,4 +1,5 @@
 use super::*;
+use crate::exact_child;
 use futures::FutureExt;
 use std::{
     future::Future,
@@ -82,44 +83,12 @@ pub(crate) fn isolated_named(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let log = tempfile::NamedTempFile::new().unwrap();
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let output = log.reopen().unwrap();
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_MIRROR_CHILD", name)
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_MIRROR_CHILD",
+        name.as_ref(),
+        std::time::Duration::from_secs(20),
     );
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let output = std::fs::read_to_string(log.path()).unwrap();
-            assert!(status.success(), "{name}: {status}\n{output}");
-            assert!(
-                output.contains("test result: ok. 1 passed; 0 failed;"),
-                "contract not executed: {output}"
-            );
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < end,
-            "mirror child stalled: {}",
-            std::fs::read_to_string(log.path()).unwrap()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 pub(crate) fn run(body: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()

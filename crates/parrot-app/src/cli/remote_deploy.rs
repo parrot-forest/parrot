@@ -69,9 +69,12 @@ async fn open_journal(
 #[serde(deny_unknown_fields)]
 struct RouteIntent {
     manifest: String,
+    #[serde(deserialize_with = "journal::unique_map")]
     inventory: BTreeMap<String, ObservedNode>,
     attempt: [u8; 16],
+    #[serde(deserialize_with = "journal::unique_map")]
     generations: BTreeMap<String, [u8; 16]>,
+    #[serde(deserialize_with = "journal::unique_map")]
     aliases: BTreeMap<String, String>,
 }
 
@@ -420,14 +423,14 @@ pub(super) async fn execute(
                     j.begin_retirement().await?;
                 }
                 #[cfg(unix)]
-                let generations = journal
+                let ownership = journal
                     .as_ref()
-                    .map(journal::Journal::confirmed_generations)
+                    .map(|j| j.confirmed_generations().map(|g| (j.attempt().0, g)))
                     .transpose()?;
                 #[cfg(not(unix))]
-                let generations = None;
+                let ownership = None;
                 let retired = supervisor
-                    .retire_generations(&remote, &inventory, Duration::from_secs(5), generations)
+                    .retire_generations(&remote, &inventory, Duration::from_secs(5), ownership)
                     .await?;
                 for (component, node, count) in retired {
                     println!("retired {component} on {node} ({count} instances)");

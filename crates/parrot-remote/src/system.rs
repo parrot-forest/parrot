@@ -2422,7 +2422,9 @@ impl RemoteActorSystem {
             }
             _ => Duration::from_secs(30),
         };
-        self.admin_exchange(
+        // Keep the transport future out of each enclosing deployment and
+        // wiring future. Deeply nested admin calls can overflow a debug stack.
+        Box::pin(self.admin_exchange(
             target,
             &self.admin_pending_v2,
             req_id,
@@ -2437,7 +2439,7 @@ impl RemoteActorSystem {
                 }
                 _ => 0,
             },
-        )
+        ))
         .await
     }
 

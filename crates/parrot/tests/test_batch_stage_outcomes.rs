@@ -1,4 +1,7 @@
 //! Completed batch results remain owned when their user future fails disposal.
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use futures::FutureExt;
 use parrot::thread::{
     ActorProcessor, BackpressureStrategy, ProcessorInterface, ThreadActor, ThreadActorConfig,
@@ -22,7 +25,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -162,46 +165,14 @@ fn caught<T>(result: std::thread::Result<T>) -> T {
         }
     }
 }
-fn isolated(test: &str) -> bool {
+async fn isolated(test: &str) -> bool {
     const FLAG: &str = "PARROT_BATCH_STAGE_OUTCOMES";
     if std::env::var(FLAG).as_deref() == Ok(test) {
         return false;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(FLAG, test)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let drain = |mut stream: Box<dyn std::io::Read + Send>| {
-        std::thread::spawn(move || {
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut stream, &mut output).unwrap();
-            output
-        })
-    };
-    let stdout = drain(Box::new(child.stdout.take().unwrap()));
-    let stderr = drain(Box::new(child.stderr.take().unwrap()));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break (status, false);
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            break (child.wait().unwrap(), true);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = stdout.join().unwrap();
-    let stderr = stderr.join().unwrap();
-    assert!(
-        status.success() && !timed_out,
-        "batch stage subprocess (status={status}, timed_out={timed_out}): {}\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(FLAG, test);
+    exact_command::run(test, command, Duration::from_secs(15)).await;
     true
 }
 
@@ -432,7 +403,7 @@ macro_rules! case {
     ($name:ident, $erased:expr, $future:expr, $replies:expr, $business:expr, $extra:expr, $delivery:ident) => {
         #[tokio::test]
         async fn $name() {
-            if isolated(stringify!($name)) {
+            if isolated(stringify!($name)).await {
                 return;
             }
             run(

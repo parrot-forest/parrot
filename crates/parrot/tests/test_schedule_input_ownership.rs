@@ -1,4 +1,7 @@
 //! Registration owns each input before polling and rejects before publishing work.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::actix::ActixContext;
 use parrot::thread::context::ThreadContext;
 use parrot_api::{
@@ -250,6 +253,12 @@ async fn clock<C: ActorContext + ActorContextScheduler>(context: &C) {
             .expect("rejected clock consumed a task slot");
     }
 }
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn schedule_probe_rejects_missing_child() {
+    isolated("__missing_schedule_child__");
+}
+
 fn isolated(case: &str) {
     const FLAG: &str = "PARROT_PUBLIC_SCHEDULE_INPUT";
     if std::env::var(FLAG).as_deref() == Ok(case) {
@@ -274,24 +283,7 @@ fn isolated(case: &str) {
         });
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", case, "--nocapture"])
-        .env(FLAG, case)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{case}: {status}");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{case}: deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(case, FLAG, case.as_ref(), Duration::from_secs(15));
 }
 macro_rules! case {
     ($name:ident) => {
@@ -514,24 +506,7 @@ mod generated_schedule_inputs {
             });
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(FLAG, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(15));
     }
     macro_rules! contract {
         ($name:ident, $engine:literal, $case:literal) => {

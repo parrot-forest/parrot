@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Application runner: validate/resolve first, then build and own host resources.
 use crate::{
     assemble::{effective_config, ApplicationAdmission, AssemblingContext, LocalDeployer},
@@ -15,6 +16,18 @@ use std::{
     sync::Arc,
 };
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Map an [`execute`] result to the stock CLI exit status. On failure, try to
+/// print the diagnostic without letting a stderr error replace the original failure.
+pub fn exit_code(result: Result<(), Error>) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = output::diagnostic(format_args!("[app] {error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
 
 fn next_path(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
@@ -511,6 +524,7 @@ mod migrate_inbox_set;
 mod mirror_debug;
 #[cfg(unix)]
 mod mirror_upgrade;
+mod output;
 mod remote_deploy;
 mod replay_command;
 mod routed_call;
@@ -804,12 +818,7 @@ async fn cmd_run(
                     } else {
                         remote.local_addr().ok_or("host has no listening endpoint")?.to_string()
                     };
-                    if let Some(path) = std::env::var_os("PARROT_APP_READY_FILE") {
-                        publish_readiness(Path::new(&path), &endpoint)?;
-                    }
-                    use std::io::Write;
-                    writeln!(std::io::stdout(), "PARROT_APP_READY={endpoint}")?;
-                    std::io::stdout().flush()?;
+                    announce_readiness(&endpoint).await?;
                 }
                 Ok::<(), Error>(())
             };
@@ -832,11 +841,12 @@ async fn cmd_run(
             #[cfg(unix)]
             if let Some(hup) = &mut wire_reload {
                 while hup.recv().await.is_some() {
-                    match parrot_remote::wire_protection::WirePair::reload_all(&reloadable).await {
-                        Ok(0) => eprintln!("[parrot-app] Wire key unchanged"),
-                        Ok(count) => eprintln!("[parrot-app] Wire key reloaded ({count} pairs)"),
-                        Err(error) => eprintln!("[parrot-app] Wire key reload rejected: {error}"),
-                    }
+                    let message = match parrot_remote::wire_protection::WirePair::reload_all(&reloadable).await {
+                        Ok(0) => "Wire key unchanged".to_string(),
+                        Ok(count) => format!("Wire key reloaded ({count} pairs)"),
+                        Err(error) => format!("Wire key reload rejected: {error}"),
+                    };
+                    let _ = output::diagnostic(format_args!("[parrot-app] {message}"));
                 }
                 return Err("Wire key reload signal stream closed".into());
             }
@@ -873,11 +883,13 @@ async fn cmd_run(
     }
     if let Some(recording) = recording {
         match tokio::task::spawn_blocking(move || recording.finish()).await {
-            Ok(Ok(report)) => eprintln!(
-                "[app] recorded {} frames to {}",
-                report.written,
-                report.path.display()
-            ),
+            Ok(Ok(report)) => {
+                let _ = output::diagnostic(format_args!(
+                    "[app] recorded {} frames to {}",
+                    report.written,
+                    report.path.display()
+                ));
+            }
             Ok(Err(error)) => errors.push(error.to_string()),
             Err(error) => errors.push(error.to_string()),
         }
@@ -896,6 +908,40 @@ async fn cmd_run(
         Err(errors.join("; ").into())
     }
 }
+
+async fn notify_stdout(endpoint: &str, secondary: bool) -> std::io::Result<()> {
+    let line = format!("PARROT_APP_READY={endpoint}\n");
+    loop {
+        match output::line(std::io::stdout(), &line) {
+            Err(error) if !secondary && error.kind() == std::io::ErrorKind::WouldBlock => {
+                // Leave the outer signal branch live until the only reader catches up.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn announce_readiness(endpoint: &str) -> Result<(), Error> {
+    let file = std::env::var_os("PARROT_APP_READY_FILE");
+    if let Some(path) = &file {
+        publish_readiness(Path::new(path), endpoint)
+            .map_err(|error| format!("publish application readiness: {error}"))?;
+    }
+    // A file observer can already be using this endpoint. Losing the secondary
+    // notification must not turn a committed startup into an immediate shutdown.
+    if let Err(error) = notify_stdout(endpoint, file.is_some()).await {
+        if file.is_none() {
+            return Err(format!("publish application readiness to stdout: {error}").into());
+        }
+        // The operator may have redirected both descriptors to the same pipe.
+        let _ = output::diagnostic(format_args!(
+            "[app] readiness file published, stdout notification failed: {error}"
+        ));
+    }
+    Ok(())
+}
+
 fn publish_readiness(path: &Path, endpoint: &str) -> Result<(), Error> {
     use std::io::Write;
     let mut name = path

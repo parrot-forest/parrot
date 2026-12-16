@@ -1,3 +1,6 @@
+#[path = "../../../parrot-remote/tests/support/exact_report.rs"]
+mod exact_report;
+
 use super::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -151,7 +154,8 @@ fn isolated(name: &str, body: impl FnOnce()) {
     }
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(exact_report::args(name))
+        .env_remove("RUST_TEST_NOCAPTURE")
         .env(FLAG, name)
         .stdout(log.as_file().try_clone().unwrap())
         .stderr(log.as_file().try_clone().unwrap())
@@ -183,7 +187,7 @@ fn isolated(name: &str, body: impl FnOnce()) {
         1,
         "isolated child did not execute exactly once"
     );
-    assert!(output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+    exact_report::verify(name, &output, "");
 }
 macro_rules! contract {
     ($name:ident, $body:expr) => {

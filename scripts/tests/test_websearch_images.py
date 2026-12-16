@@ -100,6 +100,23 @@ class AcceptanceContracts(unittest.TestCase):
             self.acceptance.cleanup()
         docker.assert_not_called()
 
+    def test_reruns_preserve_previous_failure_and_get_distinct_reports(self):
+        report = self.path/'previous'
+        report.mkdir()
+        previous = '{"status":"failed","cases":["original"]}\n'
+        (report/'result.json').write_text(previous)
+        args = ['verify', '--skip-build', '--image-prefix', 'provided', '--report-dir', str(report)]
+        with patch.object(sys, 'argv', args), patch.object(images.signal, 'signal'), \
+             patch.object(images.Acceptance, 'exercise'), patch.object(images.Acceptance, 'cleanup'):
+            for _ in range(2):
+                self.assertEqual(images.main(), 0)
+        self.assertEqual((report/'result.json').read_text(), previous)
+        outputs = list(report.glob('*/result.json'))
+        self.assertEqual(len(outputs), 2)
+        for output in outputs:
+            self.assertEqual(json.loads(output.read_text())['status'], 'passed')
+            self.assertTrue(output.with_name('commands.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

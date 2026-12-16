@@ -153,6 +153,14 @@ mod tests {
         }
     }
     #[test]
+    fn duplicate_native_rows_cannot_replace_a_missing_experiment() {
+        let report = Report::new();
+        for _ in 0..22 {
+            report.push(row(true));
+        }
+        assert!(report.verify().is_err());
+    }
+    #[test]
     fn report_rejects_empty_and_failed_runs_even_after_rendering() {
         assert!(Report::new().verify().is_err());
         let report = Report::new();

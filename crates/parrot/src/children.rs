@@ -357,6 +357,9 @@ struct ParentReceipts {
 pub(crate) struct ChildLifetime {
     pub(crate) id: Uuid,
     pub(crate) ingress: crate::thread::system::IngressAdmission,
+    // Only roots published under a host reservation need a startup receipt.
+    // Descendants share ingress admission but cannot start their parent.
+    pub(crate) host_startup: OnceLock<watch::Sender<bool>>,
     business_seal: OnceLock<Arc<AtomicBool>>,
     recovery: Mutex<Option<Arc<recovery::Recovery>>>,
     stopping: AtomicBool,
@@ -394,6 +397,7 @@ impl ChildLifetime {
         });
         Arc::new(Self {
             id: Uuid::new_v4(),
+            host_startup: OnceLock::new(),
             ingress: parent
                 .upgrade()
                 .and_then(|scope| scope.ingress.get().cloned())
@@ -985,43 +989,16 @@ impl ChildLifetime {
     pub(crate) fn release_publication(&self, result: Result<(), ActorReceipt>) {
         crate::owned_payload::publish_watch(&self.member_receipts().publication, result);
     }
-    pub(crate) fn finish(
-        self: &Arc<Self>,
-        result: Result<(), ActorReceipt>,
-    ) -> BoxedFuture<'static, ()> {
-        let Some(receipts) = &self.parent_receipts else {
-            return self.finish_actual(result);
-        };
-        let mut publication = receipts.publication.subscribe();
-        if let Some(published) = publication.borrow().clone() {
-            return self.finish_actual(published.and(result));
-        }
-        let lifetime = self.clone();
-        Box::pin(async move {
-            let published = loop {
-                if let Some(result) = publication.borrow_and_update().clone() {
-                    break result;
-                }
-                if publication.changed().await.is_err() {
-                    break Err(ActorReceipt::from_error(ActorError::InternalError(
-                        "child creation owner lost its retirement receipt".into(),
-                    )));
-                }
-            };
-            lifetime.finish_actual(published.and(result)).await;
-        })
-    }
-    fn finish_actual(&self, result: Result<(), ActorReceipt>) -> BoxedFuture<'static, ()> {
+    /// Record any failure before a joining parent can observe the empty slot.
+    fn retire_membership(&self, early_error: Option<&ActorReceipt>) -> Option<RetiredChild> {
         let parent = self.parent.upgrade();
         let child = parent.as_ref().and_then(|scope| {
             let mut children = scope.children.lock().unwrap();
             let child = children.remove(&self.id);
             if child.is_some()
                 && scope.closed.load(Ordering::Acquire)
-                && let Err(error) = &result
+                && let Some(error) = early_error
             {
-                // Publish failure while holding the membership lock. A join
-                // that sees no member must already be able to see its outcome.
                 scope
                     .retirement_failure
                     .lock()
@@ -1036,13 +1013,93 @@ impl ChildLifetime {
             recovery.abort("member terminated during cohort recovery");
             recovery.retired_after_abort(self.id);
         }
+        child
+    }
+    pub(crate) fn finish(
+        self: &Arc<Self>,
+        result: Result<(), ActorReceipt>,
+    ) -> BoxedFuture<'static, ()> {
+        self.finish_with(result, || {})
+    }
+    /// A stopped dynamic actor releases its path even if a creation bridge
+    /// still owns the parent slot. Once published, detach from the parent
+    /// first so a later parent stop cannot inherit an already retired failure.
+    pub(crate) fn finish_dynamic(
+        self: &Arc<Self>,
+        result: Result<(), ActorReceipt>,
+        forget_registration: impl FnOnce() + Send + 'static,
+    ) -> BoxedFuture<'static, ()> {
+        if self
+            .parent_receipts
+            .as_ref()
+            .is_some_and(|receipts| receipts.publication.borrow().is_none())
+        {
+            forget_registration();
+            self.finish(result)
+        } else {
+            self.finish_with(result, forget_registration)
+        }
+    }
+    /// Retire this member, then let the caller drop its own registry entry, and
+    /// only afterwards publish completion. A reader that observes the finished
+    /// receipt therefore sees the same membership in both views.
+    pub(crate) fn finish_with<F>(
+        self: &Arc<Self>,
+        result: Result<(), ActorReceipt>,
+        forget_registration: F,
+    ) -> BoxedFuture<'static, ()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let Some(receipts) = &self.parent_receipts else {
+            self.retire_membership(result.as_ref().err());
+            forget_registration();
+            crate::owned_payload::publish_watch(&self.done, result);
+            return Box::pin(std::future::ready(()));
+        };
+        // An unpublished creation still owns its parent slot. A cancelled or
+        // failed spawn relies on that slot until the creation receipt settles,
+        // so membership retires only after the publication is observed.
+        let mut publication = receipts.publication.subscribe();
+        // Release the watch guard before registry cleanup and receipt wakeups.
+        let published = publication.borrow().clone();
+        if let Some(published) = published {
+            let result = published.and(result);
+            let retired = self.retire_membership(result.as_ref().err());
+            forget_registration();
+            return self.finish_retired(retired, result);
+        }
+        let lifetime = self.clone();
+        Box::pin(async move {
+            let published = loop {
+                if let Some(result) = publication.borrow_and_update().clone() {
+                    break result;
+                }
+                if publication.changed().await.is_err() {
+                    break Err(ActorReceipt::from_error(ActorError::InternalError(
+                        "child creation owner lost its retirement receipt".into(),
+                    )));
+                }
+            };
+            let result = published.and(result);
+            let retired = lifetime.retire_membership(result.as_ref().err());
+            forget_registration();
+            lifetime.finish_retired(retired, result).await;
+        })
+    }
+    fn finish_retired(
+        &self,
+        retired: Option<RetiredChild>,
+        result: Result<(), ActorReceipt>,
+    ) -> BoxedFuture<'static, ()> {
         crate::owned_payload::publish_watch(&self.done, result);
         let Some(receipts) = &self.parent_receipts else {
             return Box::pin(std::future::ready(()));
         };
+        let parent = self.parent.upgrade();
         let notification = receipts.notification.clone();
         Box::pin(async move {
-            if let (Some(parent), Some(child)) = (parent, child) {
+            if let (Some(parent), Some(child)) = (parent, retired) {
                 parent.notify(child).await;
             }
             crate::owned_payload::publish_watch(&notification, ());
@@ -1458,6 +1515,37 @@ mod source_receipt_contracts {
             })
             .unwrap();
         (scope, owned.unwrap())
+    }
+    #[tokio::test]
+    async fn dynamic_path_release_distinguishes_pending_creation_from_retired_child() {
+        for pending in [false, true] {
+            let (scope, child) = child();
+            let identity = Arc::new(AtomicUsize::new(0));
+            if pending {
+                child.hold_publication();
+            }
+            let observer = scope.clone();
+            let removed = Arc::new(AtomicUsize::new(0));
+            let count = removed.clone();
+            let mut finish = child.finish_dynamic(Err(failure(&identity)), move || {
+                assert_eq!(observer.view().len(), usize::from(pending));
+                observer.close();
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(removed.load(Ordering::SeqCst), 1);
+            if pending {
+                assert!(futures::poll!(&mut finish).is_pending());
+                child.release_publication(Ok(()));
+            }
+            finish.await;
+            original(child.wait().await, &identity);
+            if pending {
+                original(scope.join().await, &identity);
+            } else {
+                scope.join().await.unwrap();
+            }
+            assert_eq!(removed.load(Ordering::SeqCst), 1);
+        }
     }
     #[tokio::test]
     async fn first_scope_wait_preserves_source_before_any_repeated_join() {

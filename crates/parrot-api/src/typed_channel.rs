@@ -14,6 +14,7 @@
 //! 不能由共享通道推断两个引擎具备相同的生命周期能力。
 
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -51,50 +52,71 @@ impl<A: ParrotTypedDispatch, R> TypedEnvelope<A, R> {
     }
 }
 
+// Normal disposal propagates the user's panic. If the caller is already
+// unwinding, isolate a secondary panic so it cannot abort the process.
+struct StandaloneOwned<T>(Option<T>);
+
+impl<T> Drop for StandaloneOwned<T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            drop(crate::owned_input::Input::new(self.0.take()));
+        }
+    }
+}
+
 /// Standalone dispatch-and-reply helper without managed supervision.
 ///
 /// This returns ordinary handler errors to ASK callers and propagates panics.
 /// Managed Thread and Actix systems use their own supervised dispatch owner;
 /// using this helper directly does not create engine lifecycle guarantees.
-pub async fn consume_one<A: ParrotTypedDispatch>(actor: &mut A, env: TypedEnvelope<A>) {
+pub fn consume_one<A: ParrotTypedDispatch>(
+    actor: &mut A,
+    env: TypedEnvelope<A>,
+) -> impl std::future::Future<Output = ()> + Send + '_ {
+    // Capture ownership before the first poll, including unpolled cancellation.
+    consume_owned(actor, StandaloneOwned(Some(env)))
+}
+
+async fn consume_owned<A: ParrotTypedDispatch>(
+    actor: &mut A,
+    mut env: StandaloneOwned<TypedEnvelope<A>>,
+) {
     let TypedEnvelope {
         msg,
         reply,
         trace_context,
-    } = env;
+    } = env.0.take().expect("unconsumed typed envelope");
     crate::trace::scope(trace_context.map(|parent| parent.child()), async move {
-        let mut recording = Some(crate::trace::SpanGuard::current(
-            crate::trace::SpanKind::TypedHandler,
-            std::any::type_name::<A>(),
-        ));
-        let mut future =
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actor.dispatch(msg))) {
-                Ok(future) => future,
-                Err(payload) => {
-                    recording
-                        .take()
-                        .unwrap()
-                        .finish(crate::trace::SpanStatus::Panicked);
-                    std::panic::resume_unwind(payload);
-                }
-            };
-        let result = std::future::poll_fn(|cx| {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                future.as_mut().poll(cx)
-            })) {
-                Ok(poll) => poll,
-                Err(payload) => {
-                    recording
-                        .take()
-                        .unwrap()
-                        .finish(crate::trace::SpanStatus::Panicked);
-                    std::panic::resume_unwind(payload);
-                }
+        use crate::owned_input::Input;
+        use crate::trace::{SpanGuard, SpanKind, SpanStatus};
+        use futures::FutureExt;
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+        let recording = SpanGuard::current(SpanKind::TypedHandler, std::any::type_name::<A>());
+        let mut future = match catch_unwind(AssertUnwindSafe(|| actor.dispatch(msg))) {
+            Ok(future) => StandaloneOwned(Some(future)),
+            Err(payload) => {
+                recording.finish(SpanStatus::Panicked);
+                resume_unwind(payload);
             }
-        })
-        .await;
-        drop(future);
-        recording.take().unwrap().finish_result(&result);
+        };
+        // Borrow for polling. A failing destructor must not run while the
+        // original panic is unwinding or replace its payload.
+        let handler = future.0.as_mut().expect("active typed handler");
+        let result = match AssertUnwindSafe(handler.as_mut()).catch_unwind().await {
+            Ok(result) => result,
+            Err(payload) => {
+                drop(Input::new(future));
+                recording.finish(SpanStatus::Panicked);
+                resume_unwind(payload);
+            }
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(future))) {
+            drop(Input::new(result));
+            recording.finish(SpanStatus::Panicked);
+            resume_unwind(payload);
+        }
+        recording.finish_result(&result);
         if let Some(rtx) = reply {
             let _ = rtx.send_async(result).await;
         }
@@ -225,9 +247,9 @@ impl TypedChannelState {
         Self::notify(|| self.available.notify_waiters());
     }
     pub async fn closed(&self) {
+        // Both signals use notify_waiters exclusively. Tokio records the
+        // broadcast generation at construction, even before the first poll.
         let closed = self.closed.notified();
-        tokio::pin!(closed);
-        closed.as_mut().enable();
         if !self.is_sealed() {
             closed.await;
         }
@@ -235,9 +257,9 @@ impl TypedChannelState {
     async fn enqueue<T: Send>(&self, tx: &flume::Sender<T>, message: T) -> ActorResult<()> {
         let mut message = crate::owned_input::Input::new(message);
         loop {
+            // Snapshot before try_send so a concurrent dequeue cannot be
+            // missed. Only join the waiter list if the mailbox was full.
             let available = self.available.notified();
-            tokio::pin!(available);
-            available.as_mut().enable();
             {
                 // Keep checking and sending atomic with respect to seal.
                 let admission = self.admission.lock().unwrap();
@@ -526,6 +548,45 @@ impl<A: ParrotTypedDispatch> crate::death_watch::TerminationRecipient
     }
 }
 
+// Dropping a timer or a losing close branch can run a caller's last waker
+// destructor. Keep the registration pinned until the reply is in our hands.
+pin_project_lite::pin_project! {
+    struct AskWait<F> {
+        #[pin]
+        future: Option<F>,
+    }
+
+    impl<F> PinnedDrop for AskWait<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let _ = this.retire();
+        }
+    }
+}
+
+impl<F> AskWait<F> {
+    fn new(future: F) -> Self {
+        Self {
+            future: Some(future),
+        }
+    }
+
+    fn wait(self: Pin<&mut Self>) -> Pin<&mut F> {
+        self.project().future.as_pin_mut().expect("active ASK wait")
+    }
+
+    fn retire(self: Pin<&mut Self>) -> ActorResult<()> {
+        let mut future = self.project().future;
+        if future.is_none() {
+            return Ok(());
+        }
+        crate::owned_input::call(|| future.set(None))
+    }
+
+    fn finish<T>(self: Pin<&mut Self>, result: ActorResult<T>) -> ActorResult<T> {
+        crate::owned_input::finish_after_retirement(result, self.retire())
+    }
+}
+
 enum AskTimeout {
     Declared,
     Unbounded,
@@ -604,13 +665,11 @@ where
                     reply: Some(send),
                     trace_context,
                 };
+                let mut receive = crate::owned_input::Input::new(recv.value().recv_async());
                 let result = self
-                    .exchange(
-                        enqueue_raw(state, tx, env),
-                        recv.value().recv_async(),
-                        timeout,
-                    )
+                    .exchange(enqueue_raw(state, tx, env), receive.value_mut(), timeout)
                     .await;
+                let result = receive.finish(result);
                 recv.finish(result)
             }
             TypedMailbox::Managed(tx) => {
@@ -656,22 +715,37 @@ where
                 })?
             };
             if let Some(lifecycle) = &self.lifecycle {
-                tokio::select! {
+                tokio::pin!(response);
+                let mut closed = std::pin::pin!(AskWait::new(lifecycle.channel().closed()));
+                let result = tokio::select! {
                     biased;
-                    reply = response => reply,
-                    _ = lifecycle.channel().closed() => Err(ActorError::Stopped),
-                }
+                    reply = &mut response => reply,
+                    _ = closed.as_mut().wait() => {
+                        // The reply may have been committed after its Pending
+                        // poll but before seal. Check once without yielding to
+                        // the task budget or waiting for a future publication.
+                        match futures::poll!(tokio::task::unconstrained(response.as_mut())) {
+                            std::task::Poll::Ready(reply) => reply,
+                            std::task::Poll::Pending => Err(ActorError::Stopped),
+                        }
+                    }
+                };
+                closed.finish(result)
             } else {
                 response.await
             }
         };
         match timeout {
-            Some(d) => tokio::time::timeout(d, exchange)
-                .await
-                .map_err(|_| {
-                    ActorError::TimeoutDetail(format!("typed ask {} timed out", self.path))
-                })
-                .and_then(|result| result),
+            Some(d) => {
+                let mut timed = std::pin::pin!(AskWait::new(tokio::time::timeout(d, exchange)));
+                let result = timed.as_mut().wait().await.unwrap_or_else(|_| {
+                    Err(ActorError::TimeoutDetail(format!(
+                        "typed ask {} timed out",
+                        self.path
+                    )))
+                });
+                timed.finish(result)
+            }
             None => exchange.await,
         }
     }
@@ -841,6 +915,7 @@ mod wake_contracts;
 
 #[cfg(test)]
 mod tests {
+    mod closure;
     mod rendezvous;
     use super::*;
 
@@ -959,29 +1034,13 @@ mod tests {
     fn managed_receiver_wakeup_can_seal_without_deadlocking_admission() {
         const CHILD: &str = "PARROT_TYPED_WAKE_SEAL_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "typed_channel::tests::managed_receiver_wakeup_can_seal_without_deadlocking_admission",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .spawn()
-                .unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success(), "seal callback contract failed: {status}");
-                    return;
-                }
-                if std::time::Instant::now() >= deadline {
-                    child.kill().unwrap();
-                    let status = child.wait().unwrap();
-                    panic!("seal callback deadlocked; isolated child reaped: {status}");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            crate::exact_child::run_blocking(
+                "typed_channel::tests::managed_receiver_wakeup_can_seal_without_deadlocking_admission",
+                CHILD,
+                "1".as_ref(),
+                Duration::from_secs(5),
+            );
+            return;
         }
         use futures::{task::ArcWake, Future};
         use std::sync::Arc;
@@ -1017,32 +1076,13 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             // A lock regression can also block receiver destruction while
             // unwinding. Isolate it so a failed test cannot hang the suite.
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "typed_channel::tests::managed_receiver_wakeup_can_query_admission_state",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .spawn()
-                .unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(
-                        status.success(),
-                        "receiver wakeup contract failed: {status}"
-                    );
-                    return;
-                }
-                if std::time::Instant::now() >= deadline {
-                    child.kill().unwrap();
-                    let status = child.wait().unwrap();
-                    panic!("receiver wakeup deadlocked; isolated child reaped: {status}");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            crate::exact_child::run_blocking(
+                "typed_channel::tests::managed_receiver_wakeup_can_query_admission_state",
+                CHILD,
+                "1".as_ref(),
+                Duration::from_secs(10),
+            );
+            return;
         }
         use futures::{task::ArcWake, Future};
         use std::sync::{mpsc, Arc};
@@ -1108,6 +1148,35 @@ mod tests {
             Err(ActorError::Stopped)
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn managed_broadcasts_survive_dequeue_and_seal_before_first_poll() {
+        use std::future::Future;
+        use std::task::Context;
+
+        let state = TypedChannelState::default();
+        let (tx, rx) = flume::bounded(1);
+        tx.try_send(1).unwrap();
+        let mut first = std::pin::pin!(state.available.notified());
+        let mut second = std::pin::pin!(state.available.notified());
+        let mut closed = std::pin::pin!(state.closed.notified());
+        assert!(matches!(tx.try_send(2), Err(flume::TrySendError::Full(2))));
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        state.notify_capacity();
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(closed.as_mut().poll(&mut cx).is_pending());
+
+        let mut later = std::pin::pin!(state.available.notified());
+        let mut terminal = std::pin::pin!(state.closed.notified());
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        state.seal();
+        assert!(later.as_mut().poll(&mut cx).is_ready());
+        assert!(closed.as_mut().poll(&mut cx).is_ready());
+        assert!(terminal.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]
@@ -1409,14 +1478,21 @@ mod tests {
             Arc,
         };
         use std::task::{Context, Wake, Waker};
-        struct LastWaker(Arc<AtomicUsize>);
+        struct LastWaker {
+            retired: Arc<AtomicUsize>,
+            wakes: Arc<AtomicUsize>,
+        }
         impl Wake for LastWaker {
-            fn wake(self: Arc<Self>) {}
-            fn wake_by_ref(self: &Arc<Self>) {}
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
         }
         impl Drop for LastWaker {
             fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.retired.fetch_add(1, Ordering::SeqCst);
                 panic!("reply registration retirement");
             }
         }
@@ -1433,7 +1509,11 @@ mod tests {
                 DEFAULT_ASK_TIMEOUT,
             );
             let count = Arc::new(AtomicUsize::new(0));
-            let waker = Waker::from(Arc::new(LastWaker(count.clone())));
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let waker = Waker::from(Arc::new(LastWaker {
+                retired: count.clone(),
+                wakes: wakes.clone(),
+            }));
             let mut ask = Box::pin(actor.ask_unbounded(BenchMsg::Echo(7)));
             assert!(ask
                 .as_mut()
@@ -1446,6 +1526,7 @@ mod tests {
                 Ok(BenchReply::Echo(7))
             };
             sender.send(value).unwrap();
+            let woke_before_seal = wakes.load(Ordering::SeqCst);
             lifecycle.channel.seal();
             drop(waker);
             assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -1460,6 +1541,7 @@ mod tests {
                 );
             }
             assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(woke_before_seal > 0, "reply failed to wake its caller");
         }
     }
 

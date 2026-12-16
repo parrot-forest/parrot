@@ -1,13 +1,17 @@
 //! The OS thread owns the guardian until confirmed retirement, even when the
 //! calling future or runtime is dropped. A private socket also covers abrupt
 //! launcher death. Group ownership does not contain deliberately escaping code.
+#[cfg(test)]
+#[path = "../../../tests/support/exact_command.rs"]
+mod exact_command;
+#[cfg(test)]
+#[path = "../../../tests/support/guardian_pipe.rs"]
+mod guardian_pipe;
+
 use parrot_remote::process_group::PinnedProcess;
 use std::{
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
-    },
+    os::unix::{ffi::OsStrExt, net::UnixStream},
     path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc,
@@ -147,27 +151,16 @@ fn own(
     ready: &watch::Sender<Option<Result<u16, String>>>,
     startup: Duration,
 ) -> Result<(), String> {
-    let (mut channel, inherited) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let fd = inherited.as_raw_fd();
     let mut command = Command::new("python3");
     command
         .arg(root.join("tools/parrot-obs/gateway_worker.py"))
-        .arg(fd.to_string())
         .env_remove("RAY_AUTH_TOKEN")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = PinnedProcess::spawn(command).map_err(|e| format!("spawn guardian: {e}"))?;
-    drop(inherited);
+    let (mut child, mut channel) =
+        PinnedProcess::spawn_guardian(command).map_err(|e| format!("spawn guardian: {e}"))?;
     // Keep bounded gateway logs for diagnosis, but remove the private credential
     // only after group retirement. Ray's own runtime logs have separate retention.
     let logs = directory.keep();
@@ -277,6 +270,90 @@ mod tests {
     }
     fn root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+    #[test]
+    fn guardian_does_not_inherit_unrelated_writer() {
+        const CHILD: &str = "PARROT_PROBE_PIPE_CHILD";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env(CHILD, "1");
+            let name = std::thread::current().name().unwrap().to_owned();
+            runtime.block_on(super::exact_command::run(
+                &name,
+                command,
+                Duration::from_secs(30),
+            ));
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let config = fixture_config(
+            &directory,
+            "import time;print('READY=31234');time.sleep(120)",
+        );
+        let (stop, stopped) = mpsc::channel();
+        let (ready, mut receipt) = watch::channel(None);
+        let pipe = super::guardian_pipe::InheritanceCheck::new();
+        let worker = std::thread::spawn(move || {
+            own(
+                root(),
+                directory,
+                config,
+                stopped,
+                &ready,
+                Duration::from_secs(8),
+            )
+        });
+        runtime.block_on(receipt.changed()).unwrap();
+        assert_eq!(*receipt.borrow(), Some(Ok(31234)));
+        let eof = pipe.observe();
+        drop(stop);
+        worker.join().unwrap().unwrap();
+        assert_eq!(eof.expect("guardian retained an unrelated writer"), 0);
+    }
+    #[test]
+    fn failed_guardian_exec_releases_socket_pair_and_private_directory() {
+        // Run alone so the fd count and PATH cannot race other harness threads.
+        const CHILD: &str = "PARROT_TEST_GUARDIAN_EXEC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let empty = tempfile::tempdir().unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env("PATH", empty.path()).env(CHILD, empty.path());
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(super::exact_command::run(
+                    &name,
+                    command,
+                    Duration::from_secs(30),
+                ));
+            return;
+        }
+        let scratch = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let open_fds = || std::fs::read_dir("/dev/fd").unwrap().count();
+        let baseline = open_fds();
+        for _ in 0..8 {
+            let directory = tempfile::tempdir_in(&scratch).unwrap();
+            let path = directory.path().to_owned();
+            let (_stop, stopped) = mpsc::channel();
+            let (ready, _) = watch::channel(None);
+            let result = own(
+                root(),
+                directory,
+                vec![],
+                stopped,
+                &ready,
+                Duration::from_secs(1),
+            );
+            assert!(result.unwrap_err().starts_with("spawn guardian:"));
+            assert!(!path.exists());
+            assert_eq!(open_fds(), baseline);
+        }
     }
     #[test]
     fn cancelled_readiness_retires_and_preserves_repeated_receipt() {

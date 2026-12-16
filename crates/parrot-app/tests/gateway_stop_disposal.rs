@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,6 +293,9 @@ async fn scenario(mode: Mode, cancel: bool) {
     host.engine.shutdown_internal().await.unwrap();
     assert!(!escaped, "gateway stop disposal escaped cancellation");
 }
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 fn isolated(name: &str, mode: Mode, cancel: bool) {
     const FLAG: &str = "PARROT_GATEWAY_STOP_DISPOSAL_CHILD";
     if std::env::var(FLAG).as_deref() == Ok(name) {
@@ -303,33 +306,7 @@ fn isolated(name: &str, mode: Mode, cancel: bool) {
             .block_on(scenario(mode, cancel));
         return;
     }
-    let log = tempfile::tempfile().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(FLAG, name)
-        .env("RUST_BACKTRACE", "0")
-        .stdout(log.try_clone().unwrap())
-        .stderr(log.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            use std::io::{Read, Seek};
-            let mut log = log;
-            log.rewind().unwrap();
-            let mut output = String::new();
-            log.read_to_string(&mut output).unwrap();
-            assert!(status.success(), "child {name}: {status}\n{output}");
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("gateway cleanup contract exceeded process deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(20));
 }
 #[test]
 fn gateway_stop_cancellation_isolates_disposal_and_retains_originals() {

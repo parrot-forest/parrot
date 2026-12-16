@@ -25,6 +25,19 @@ import time
 import uuid
 
 
+CASE = "application_inbox::cross_host::interrupted_upload_and_return"
+TEST_FLAGS = ["--ignored", "--exact", CASE, "--format=terse", "--show-output", "--color=never"]
+
+
+def verify_sender(log, code):
+    log.seek(0)
+    output = log.read()
+    sys.stderr.buffer.write(output)
+    require(code == 0, f"{CASE} exited with {code}")
+    subprocess.run([sys.executable, Path(__file__).with_name("require_libtest_cases.py"),
+                    "--exact", CASE], input=output, stdout=subprocess.DEVNULL, check=True)
+
+
 def require(condition, detail):
     if not condition:
         raise RuntimeError(str(detail))
@@ -71,9 +84,8 @@ def exercise(args, root):
         listener.bind(address)
         listener.listen(1)
         listener.settimeout(30)
-        test = subprocess.Popen([args.test, "--ignored", "--exact",
-                                 "application_inbox::cross_host::interrupted_upload_and_return",
-                                 "--nocapture"], stdout=sys.stderr, env={
+        log_file = stack.enter_context(tempfile.TemporaryFile())
+        test = subprocess.Popen([args.test, *TEST_FLAGS], stdout=log_file, stderr=subprocess.STDOUT, env={
                                      **os.environ, "TMPDIR": str(root),
                                      "VERSIONED_INBOX_EXAMPLE": str(args.local),
                                      "PARROT_TEST_CROSSHOST_SOCKET": address})
@@ -167,7 +179,7 @@ def exercise(args, root):
         require(report["final"] == dict(stage="verified", balance=47, revision=3, streams=1, acked=3),
                 report["final"])
         reply("done")
-        require(test.wait(timeout=20) == 0, "local business test failed")
+        verify_sender(log_file, test.wait(timeout=20))
         report["acked"] = [sealed["acked"], rollback["acked"], report["final"]["acked"]]
     return report
 

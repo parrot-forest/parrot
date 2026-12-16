@@ -415,6 +415,7 @@ fn main() {
         .as_secs();
     System::new().block_on(async {
         let report = Report::new();
+        let mut counts = suite::FinalCounts::default();
         println!("==================== ACTIX RAW (no parrot wrapper) ====================");
 
         println!("Preparing independent CPU reference outputs (outside measurements)...");
@@ -427,6 +428,7 @@ fn main() {
         // ---------- 1. Echo ask 基线 ----------
         {
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("sequential", &ops, 1000);
             let a1 = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let mut samples = Vec::with_capacity(1_000);
             let start = Instant::now();
@@ -452,6 +454,7 @@ fn main() {
             ("conc-ask-echo-c64-m200", 64, 200),
         ] {
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("concurrent", &ops, conc as u64 * per);
             let addr = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let mut samples = Vec::with_capacity(conc * per as usize);
             let start = Instant::now();
@@ -462,8 +465,9 @@ fn main() {
                     let mut local = Vec::with_capacity(per as usize);
                     for i in 0..per {
                         let t0 = Instant::now();
-                        let r = ar.send(Echo { v: i + c as u64 }).timeout(REQUEST_TIMEOUT).await.unwrap();
-                        assert_eq!(r, i + c as u64);
+                        let id = suite::request_id(c as u64, per, i);
+                        let r = ar.send(Echo { v: id }).timeout(REQUEST_TIMEOUT).await.unwrap();
+                        assert_eq!(r, id);
                         local.push(t0.elapsed().as_micros());
                     }
                     local
@@ -492,6 +496,7 @@ fn main() {
         // ---------- 2. Sequential request/reply throughput----------
         {
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("request", &ops, 100000);
             let a4 = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let n = 100_000u64;
             let start = Instant::now();
@@ -518,6 +523,7 @@ fn main() {
         // 附加：原生 do_send 纯投递（actix 原生 fire-and-forget 上限参考）
         {
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("tell", &ops, 100000);
             let a4 = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let n = 100_000u64;
             let start = Instant::now();
@@ -550,6 +556,7 @@ fn main() {
         // ---------- 3. CPU 密集 ----------
         {
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("serial CPU", &ops, 400);
             let a5 = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let mut samples = Vec::new();
             let start = Instant::now();
@@ -573,6 +580,7 @@ fn main() {
         }
         {
             let ops_multi = Arc::new(AtomicU64::new(0));
+            counts.expect("parallel CPU", &ops_multi, 3200);
             let mut addrs = Vec::new();
             for _ in 0..64 {
                 addrs.push(spawn_in_pool(&pool, ops_multi.clone(), cpu_sink.clone()));
@@ -612,6 +620,7 @@ fn main() {
         // ---------- 4. 洪泛（对齐 parrot：4 任务并发 send().await 往返）----------
         {
             let ops_flood = Arc::new(AtomicU64::new(0));
+            counts.expect("flood", &ops_flood, 500000);
             let af = spawn_in_pool(&pool, ops_flood.clone(), cpu_sink.clone());
             let n = 500_000u64;
             let start = Instant::now();
@@ -620,7 +629,8 @@ fn main() {
                 let ar = af.clone();
                 jhs.push(tokio::spawn(async move {
                     for i in 0..(n / 4) {
-                        assert_eq!(ar.send(Echo { v: i + p }).timeout(REQUEST_TIMEOUT).await.unwrap(), i + p);
+                        let id = suite::request_id(p, n / 4, i);
+                        assert_eq!(ar.send(Echo { v: id }).timeout(REQUEST_TIMEOUT).await.unwrap(), id);
                     }
                 }));
             }
@@ -655,6 +665,7 @@ fn main() {
         // 附加：原生 do_send 洪泛
         {
             let ops_flood = Arc::new(AtomicU64::new(0));
+            counts.expect("flood do_send", &ops_flood, 500000);
             let af = spawn_in_pool(&pool, ops_flood.clone(), cpu_sink.clone());
             let n = 500_000u64;
             let start = Instant::now();
@@ -663,7 +674,7 @@ fn main() {
                 let ar = af.clone();
                 jhs.push(tokio::spawn(async move {
                     for i in 0..(n / 4) {
-                        ar.do_send(Echo { v: i + p });
+                        ar.do_send(Echo { v: suite::request_id(p, n / 4, i) });
                     }
                 }));
             }
@@ -682,9 +693,8 @@ fn main() {
             .await;
             let elapsed = start.elapsed();
             let checksum = af.send(GetEchoSum).timeout(REQUEST_TIMEOUT).await.unwrap();
-            let per = n / 4;
             let drained = drained && ops_flood.load(Ordering::Acquire) == n
-                && checksum == 4 * per * (per - 1) / 2 + 6 * per;
+                && checksum == n * (n - 1) / 2;
             report.push(BenchResult {
                 name: "flood-500k-dosend".into(),
                 engine: "actix-raw",
@@ -724,6 +734,7 @@ fn main() {
         // ---------- 6. 停止后发送 ----------
         {
             let ops_s = Arc::new(AtomicU64::new(0));
+            counts.expect("send after stop", &ops_s, 0);
             let asref = spawn_in_pool(&pool, ops_s.clone(), cpu_sink.clone());
             let alive_before = asref.connected();
             asref.send(StopNow).timeout(REQUEST_TIMEOUT).await.unwrap();
@@ -788,6 +799,7 @@ fn main() {
         // ---------- 8. 长时程 ----------
         {
             let ops_l = Arc::new(AtomicU64::new(0));
+            counts.expect("long CPU", &ops_l, 2);
             let al = spawn_in_pool(&pool, ops_l.clone(), cpu_sink.clone());
             let start = Instant::now();
             let r = al.send(LongRun { iters: 2_000_000_000 }).timeout(REQUEST_TIMEOUT).await.unwrap();
@@ -846,6 +858,7 @@ fn main() {
         // ---------- 10. IO 密集：handler 内真实 await sleep(10ms) ----------
         {
             let io_done = Arc::new(AtomicU64::new(0));
+            counts.expect("async IO", &io_done, 1280);
             let mut addrs = Vec::new();
             for _ in 0..64 {
                 let done = io_done.clone();
@@ -991,6 +1004,7 @@ fn main() {
             const MEDIUM_ITERS: u64 = 2_400_000_000;
             const TINY: u64 = 4_000;
             let ops = Arc::new(AtomicU64::new(0));
+            counts.expect("backlog", &ops, 2 + MEDIUM * 2 + TINY + 1);
             let shared = spawn_in_pool(&pool, ops.clone(), cpu_sink.clone());
             let start = Instant::now();
             let (gate, entered, release) = start_gate();
@@ -1045,15 +1059,20 @@ fn main() {
         pool.drain().await;
         // ---------- E1. Caller-mediated sequential request pair ----------
         {
-            let pa = spawn_in_pool(&pool, Arc::new(AtomicU64::new(0)), cpu_sink.clone());
-            let pb = spawn_in_pool(&pool, Arc::new(AtomicU64::new(0)), cpu_sink.clone());
             const BOUNCES: u64 = 10_000;
+            let first = Arc::new(AtomicU64::new(0));
+            let second = Arc::new(AtomicU64::new(0));
+            counts.expect("first actor", &first, BOUNCES);
+            counts.expect("second actor", &second, BOUNCES);
+            let pa = spawn_in_pool(&pool, first, cpu_sink.clone());
+            let pb = spawn_in_pool(&pool, second, cpu_sink.clone());
             let mut samples = Vec::with_capacity(BOUNCES as usize / 10);
             let start = Instant::now();
             let mut i = 0u64;
             while i < BOUNCES {
                 let t0 = Instant::now();
                 let va = pa.send(Echo { v: i }).timeout(REQUEST_TIMEOUT).await.unwrap();
+                assert_eq!(va, i, "first actor changed the payload");
                 let vb = pb.send(Echo { v: va }).timeout(REQUEST_TIMEOUT).await.unwrap();
                 assert_eq!(vb, i);
                 if i.is_multiple_of(10) {
@@ -1077,6 +1096,7 @@ fn main() {
         // ---------- E2. Back-to-back requests to one actor ----------
         {
             let ops_c = Arc::new(AtomicU64::new(0));
+            counts.expect("chain", &ops_c, 40000);
             let ca = spawn_in_pool(&pool, ops_c.clone(), cpu_sink.clone());
             const CHAIN_TICKS: u64 = 20_000;
             let start = Instant::now();
@@ -1113,6 +1133,7 @@ fn main() {
             let iters_per_msg: u64 = 170_000;
 
             let ops_cons = Arc::new(AtomicU64::new(0));
+            counts.expect("slow consumer", &ops_cons, 80000);
             let consumer = spawn_in_pool(&pool, ops_cons.clone(), cpu_sink.clone());
 
             let start = Instant::now();
@@ -1199,7 +1220,8 @@ fn main() {
 
         pool.drain().await;
         assert!(pool.shutdown(), "all arbiters must join and all actors must drop");
-        assert_eq!(report.results.lock().unwrap().len(), 22, "all planned scenarios must run");
+        counts.verify().expect("final operation counts");
+        suite::verify_workload(&report.results.lock().unwrap(), "actix-raw").expect("native workload");
         report.verify().expect("benchmark correctness");
         println!("==================== ACTIX RAW REPORT ====================");
         println!("{}", report.dump_markdown());

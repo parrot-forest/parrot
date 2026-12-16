@@ -19,7 +19,7 @@ RESOURCE_DEFAULTS = {
 
 
 class TestEntrypoint(unittest.TestCase):
-    def check_entrypoint(self, prepare, overrides=None):
+    def check_entrypoint(self, prepare, overrides=None, make_environment=None, make_exit=0):
         with tempfile.TemporaryDirectory(prefix='parrot entrypoint ') as temporary:
             directory = Path(temporary)
             root = directory / 'checkout with spaces'
@@ -41,6 +41,7 @@ class TestEntrypoint(unittest.TestCase):
                 '}\n'
                 'with pathlib.Path(os.environ["PARROT_TEST_LOG"]).open("a") as stream:\n'
                 '    stream.write(json.dumps(record) + "\\n")\n'
+                f'if record["tool"] == "make": sys.exit({make_exit})\n'
                 'sys.exit(0 if os.getcwd() == os.environ["PARROT_TEST_ROOT"] else 43)\n'
             )
             for name in ['make', 'cargo']:
@@ -58,17 +59,22 @@ class TestEntrypoint(unittest.TestCase):
             for variable in RESOURCE_DEFAULTS:
                 environment.pop(variable, None)
             environment.update(overrides or {})
+            environment.update(make_environment or {})
             result = subprocess.run(['bash', str(entrypoint)], cwd=caller, env=environment,
                                     text=True, capture_output=True, timeout=10)
             commands = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(result.returncode, 0, result.stderr + repr(commands))
+            self.assertEqual(result.returncode, make_exit, result.stderr + repr(commands))
             self.assertEqual([command['tool'] for command in commands],
-                             ['make', 'cargo'] if prepare else ['cargo'])
+                             (['make'] if prepare else []) + ([] if make_exit else ['cargo']))
             self.assertTrue(all(command['cwd'] == str(root.resolve()) for command in commands))
             for command in commands:
                 self.assertEqual(command['resources'], dict(RESOURCE_DEFAULTS, **(overrides or {})))
             if prepare:
-                self.assertEqual(commands[0]['args'], ['--no-print-directory', 'build-crawler-business'])
+                self.assertEqual(commands[0]['args'],
+                                 ['--no-print-directory', 'prepare-workspace-tests', 'MODE=fast', 'RELEASE=0'])
+            if make_exit:
+                self.assertNotIn('successfully', result.stdout)
+                return
             self.assertEqual(commands[-1]['args'],
                              ['test', '--locked', '--workspace', '--all-targets', '--lib',
                               '--bins', '--tests', '--benches'])
@@ -76,8 +82,14 @@ class TestEntrypoint(unittest.TestCase):
     def test_preparation_and_tests_use_checkout_from_unrelated_directory(self):
         self.check_entrypoint(prepare=True)
 
+    def test_failed_workspace_preparation_stops_before_cargo(self):
+        self.check_entrypoint(prepare=True, make_exit=23)
+
     def test_skipping_preparation_still_tests_checkout_from_unrelated_directory(self):
         self.check_entrypoint(prepare=False)
+
+    def test_release_make_settings_cannot_select_different_artifacts_from_cargo_test(self):
+        self.check_entrypoint(prepare=True, make_environment={'MODE': 'release', 'RELEASE': '1'})
 
     def test_caller_resource_overrides_reach_both_preparation_and_cargo(self):
         self.check_entrypoint(prepare=True, overrides={

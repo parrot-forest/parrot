@@ -2095,26 +2095,7 @@ mod stage_contracts {
             return;
         }
         let name = format!("thread::scheduler::shared::worker::stage_contracts::{name}");
-        let output = tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "stage child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(&name, CHILD, "1".as_ref(), Duration::from_secs(8)).await;
     }
     #[tokio::test]
     async fn initialization_construct() {
@@ -3037,26 +3018,7 @@ mod cancellation_contracts {
             return;
         }
         let name = format!("thread::scheduler::shared::worker::cancellation_contracts::{name}");
-        let output = tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "observer child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(&name, CHILD, "1".as_ref(), Duration::from_secs(8)).await;
     }
     #[tokio::test]
     async fn construction() {
@@ -3243,15 +3205,7 @@ mod cancellation_contracts {
     async fn shutdown_finishes_observer_before_data_and_lease() {
         const CHILD: &str = "PARROT_SHARED_OBSERVER_ORDER_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output=tokio::time::timeout(Duration::from_secs(8),tokio::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","thread::scheduler::shared::worker::cancellation_contracts::shutdown_finishes_observer_before_data_and_lease","--nocapture"]).env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-                "ordered cleanup child failed: {}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact_child::run("thread::scheduler::shared::worker::cancellation_contracts::shutdown_finishes_observer_before_data_and_lease", CHILD, "1".as_ref(), Duration::from_secs(8)).await;
             return;
         }
         let queue = Arc::new(SchedulingQueue::new(10));

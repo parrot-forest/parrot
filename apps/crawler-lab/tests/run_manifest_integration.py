@@ -5,6 +5,7 @@ Requires build-crawler-business, build-crawler-components, build-ts and Ray.
 Every run samples actual process identities; no skipped runtime counts as pass.
 """
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -89,11 +90,15 @@ def main():
     # real request; rejecting just the TOML parser cannot make this case pass.
     artifacts = verify_business_artifacts()
     (output / 'artifacts.json').write_text(json.dumps(artifacts, indent=2) + '\n')
+    staged_native = output / Path(artifacts['dylib']['path']).name
+    shutil.copyfile(artifacts['dylib']['path'], staged_native)
+    native_options = ['--hub-dylib', str(staged_native), '--trust-native-sha256', artifacts['dylib']['sha256']]
     cases = []
-    for form in ['props', 'dylib', 'wasm']:
-        flags = [] if form == 'props' else ['--hub-' + form, artifacts[form]['path'], '--trust-native-sha256' if form == 'dylib' else '--hub-sha256', artifacts[form]['sha256']]
+    wasm_options = ['--hub-wasm', artifacts['wasm']['path'], '--hub-sha256', artifacts['wasm']['sha256']]
+    for form, flags in [('props', []), ('dylib', native_options), ('wasm', wasm_options)]:
         cases.append((form, dict(pages=None, hub_options=flags), True, form))
     cases.extend([
+        ('replaced-native', dict(pages=None, hub_options=native_options, expected_code=1), False, None),
         ('renamed-config-version', dict(pages=None, hub_options=['--manifest', str(custom)]), False, 'props'),
         ('zero-explicit-override', dict(pages=0, hub_options=['--manifest', str(custom)]), False, 'props'),
         ('wrong-business-wire', dict(pages=None, hub_options=['--manifest', str(broken)], expected_code=1), False, None),
@@ -122,6 +127,11 @@ def main():
     for name, options, golden, form in cases:
         run = None
         try:
+            if name == 'replaced-native':
+                require('dylib' in passed, 'missing successful assembly at the same native path')
+                # Change only the private artifact bytes. Keep the manifest, URI
+                # and authorized digest identical to the successful deployment.
+                staged_native.write_bytes(b'replaced crawler component')
             run = Run(output / name, mode='manifest', application=artifacts['application']['path'], **options)
             while not run.sample():
                 if name == 'query-invalid-ack' and (run.directory / 'query-ready.json').exists() and not (run.directory / 'query-done.txt').exists():
@@ -134,6 +144,14 @@ def main():
             if golden:
                 compare(GOLDEN.read_text(), text)
             terminal = json.loads((run.directory / 'result.json').read_text()) if not run.raw_application else None
+            if name == 'replaced-native':
+                app_log = (run.directory / 'app.log').read_text()
+                actual = hashlib.sha256(staged_native.read_bytes()).hexdigest()
+                require(f"sha256 mismatch: want {artifacts['dylib']['sha256']}, got {actual}" in app_log,
+                        'application did not report both native artifact digests')
+                require(terminal['ts'] == 'not-run' and '[lab] assembled application' not in app_log
+                        and '[lab] hub business:' not in app_log,
+                        'crawler business started with a replaced component')
             if form:
                 require('[lab] hub business: form=' + form in text, 'selected business did not execute')
                 require(terminal['ts'] == 'passed', 'actual TS query missing')

@@ -1,5 +1,46 @@
 # Deferred receiver notifications
 
+An already registered asynchronous receive removes its registration while
+claiming the queued item under the same lock. Sibling wake callbacks and
+registration destruction run after unlock. A panic at that point cannot
+revoke the claimed item. This applies to both futures and streams. Cancelled
+waiters still transfer notifications to another receiver.
+
+Cancelling an asynchronous receive or stream during an owner panic still
+unregisters the waiter. A secondary panic from the last waker's destructor
+is contained. Normal cancellation propagates the destructor panic after
+unlinking. The zero-capacity checks in `mailbox_capacity.rs` verify that
+no stale registration can admit a send and that a new handoff succeeds.
+
+On the first poll, a send or receive prepares a waker outside the queue
+lock. Only an operation that needs to wait transfers it to a hook. The
+unused registration is retired after unlock with panic containment, so
+immediate sends, disconnected payloads and dequeued items retain their
+original outcomes even if the cloned waker's destructor panics.
+
+Ordinary, deferred and revocable sends share the same capacity check.
+An asynchronous waiter does not free a buffered slot until a value is
+removed. Zero-capacity handoff still requires a registered receiver.
+When a competing receiver dequeues a value, a promoted sender can wake
+another parked receiver. Draining takes a snapshot without filling the
+released slots. New sends first admit older pending offers in order, so
+dropping the last receiver immediately after drain can still reject them.
+Length, empty and full queries can also admit these offers. When they do,
+the same refill operation schedules notifications for waiting receivers.
+No subsequent send or unsolicited receiver poll is required for progress.
+On receive, each newly admitted value left in the queue also needs a
+notification. A handoff to a blocking receiver frees a slot immediately.
+The notification loop gives that slot to an older queued offer before a
+fresh send can take it, including when a cancelled async receiver passes
+its notification on. This is iterative even with many blocking receivers.
+The mixed blocking/async tests in `src/async.rs` exercise these transitions.
+The standalone Cargo.lock updates the async-std test dependency chain
+to log 0.4.35 and value-bag 1.14.1. The previous value-bag alpha used
+TypeId constants in patterns that current nightly rejects. CI interprets
+the mixed handoffs and Parrot mailbox tests with strict-provenance Miri.
+The integration tests
+in `crates/parrot-api/tests/mailbox_capacity.rs` exercise these contracts.
+
 The rendezvous regression test establishes the absence of a waiting receiver
 through ownership, then checks zero-capacity Full/Timeout results, retained
 payloads, empty queues, real handoffs and disconnection. It does not infer
@@ -20,7 +61,8 @@ before that callback runs.
 It completes queue insertion or synchronous receiver handoff under Flume's
 existing channel lock. Dropping the guard then notifies all selected receivers.
 Parrot releases its admission lock before dropping this guard. Full and closed
-errors retain their original payload and produce no notifications. Stream
+errors retain their original payload. A full result can carry notifications
+for previously waiting senders after a drain. Stream
 waiters remain distinct from one-shot waiters, so all required receivers are
 notified without duplicating the message. A panicking callback does not suppress
 other selected notifications. Disposal of the retained hook is separately caught
@@ -103,6 +145,18 @@ the signalled value. Repeated empty polls retain a single registration.
 The selector consumes queued operation tokens before parking because multiple
 thread notifications can share a single unpark permit.
 
+Selector arms share a single decision. Choosing a queued send, receiving
+a value, reporting a disconnection and timing out compete for that decision.
+Zero-capacity selector receives use a dedicated slot. A rendezvous between
+two selectors reserves both decisions in a stable lock order and cannot
+pair two arms of the same selector. A timeout checks for a committed
+handoff even when its notification has not run. The decision precedes
+mapper callbacks. Each arm stores its selected result until all registrations
+are detached and any pending notifications are transferred. A mapper can
+then send to a sibling's channel or wait for its receiver without the losing
+arm intercepting the notification. Dropping the selector also detaches arms
+during unwind. Buffered receives retain their rearm behavior.
+
 Async send and receive futures report termination after their own result has
 been observed. This lets a fused select deliver the queued handoff or the
 unsent value on disconnect and prevents a completed receive from consuming
@@ -124,3 +178,12 @@ notifications run after the transport lock is released. A panic in a sender
 callback must allow the receiver to return the previously queued head and the
 next receiver to obtain the newly admitted value. The mixed-sender regression
 checks both values, the sender receipt and the empty queue after both reads.
+
+An async sender keeps the unsent item until the task waker clone succeeds.
+After an unwinding registration failure, a retained sink can flush that same
+item exactly once. Cancelling a queued send first withdraws the offer under
+the queue lock. After releasing the lock it retires any unclaimed value and
+the observer separately. If the owner is already unwinding, secondary cleanup
+panics are contained. Ordinary cancellation still propagates the first failure.
+The receiver race in `src/clone_contracts.rs` and the Parrot integration test
+`test_typed_delivery_unwind` exercise these contracts.

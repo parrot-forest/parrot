@@ -261,7 +261,7 @@ mod callback_cleanup_contracts {
             Arc,
         },
         task::{Context, Poll},
-        time::{Duration, Instant},
+        time::Duration,
     };
     struct View(());
     impl StreamContextAccess for View {
@@ -347,24 +347,7 @@ mod callback_cleanup_contracts {
             return;
         }
         let full = format!("stream_dispatch::callback_cleanup_contracts::{name}");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &full, "--nocapture"])
-            .env(FLAG, name)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                return;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(&full, FLAG, name.as_ref(), Duration::from_secs(15));
     }
     fn check(poll_panic: bool, ready: bool, drop_panic: bool, poll: bool) {
         let drops = Arc::new(AtomicUsize::new(0));

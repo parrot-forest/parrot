@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot_api::{
     context::ActorTerminated,
@@ -158,58 +161,12 @@ fn isolated(name: &str, body: impl Future<Output = ()>) {
             .block_on(body);
         return;
     }
-    struct Log(std::path::PathBuf);
-    impl Drop for Log {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let log =
-        Log(std::env::temp_dir().join(format!("parrot-delivery-{}.log", uuid::Uuid::new_v4())));
-    let output = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&log.0)
-        .unwrap();
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_DELIVERY_CHILD", name)
-            .env("RUST_BACKTRACE", "0")
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_DELIVERY_CHILD",
+        name.as_ref(),
+        Duration::from_secs(30),
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let output = std::fs::read_to_string(&log.0).unwrap();
-            assert!(
-                status.success(),
-                "isolated delivery failed: {status}\n{output}"
-            );
-            assert!(
-                output.contains("1 passed; 0 failed"),
-                "contract did not execute: {output}"
-            );
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "isolated delivery timed out"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[test]

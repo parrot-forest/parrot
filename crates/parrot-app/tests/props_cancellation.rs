@@ -1,6 +1,9 @@
 //! Public host contracts: cancellation must not orphan a partial pool or a late result.
 #![cfg(feature = "host")]
 
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -1594,26 +1597,10 @@ fn diagnostic_formatting_and_disposal_panics_are_independently_contained() {
             });
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "diagnostic_formatting_and_disposal_panics_are_independently_contained",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "diagnostic child failed: {status}");
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            let _ = child.wait();
-            panic!("diagnostic child watchdog expired");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        "diagnostic_formatting_and_disposal_panics_are_independently_contained",
+        CHILD,
+        "1".as_ref(),
+        Duration::from_secs(20),
+    );
 }

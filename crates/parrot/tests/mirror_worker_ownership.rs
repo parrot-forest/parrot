@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::{
     mirror::{MirrorCopier, MirrorOptions, MirrorPolicy},
     system::ParrotActorSystem,
@@ -352,24 +355,12 @@ fn isolated(name: &str, mode: u8) {
             .block_on(exercise(mode));
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_MIRROR_WORKER_CHILD", name)
-        .spawn()
-        .unwrap();
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{name}: {status}");
-            return;
-        }
-        if start.elapsed() > Duration::from_secs(30) {
-            child.kill().unwrap();
-            let _ = child.wait();
-            panic!("worker failed to retire");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_MIRROR_WORKER_CHILD",
+        name.as_ref(),
+        Duration::from_secs(30),
+    );
 }
 macro_rules! contract {
     ($name:ident,$mode:expr) => {

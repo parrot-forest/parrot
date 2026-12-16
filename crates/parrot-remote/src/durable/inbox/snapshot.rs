@@ -98,7 +98,7 @@ pub(super) fn decode_state(bytes: &[u8], limits: InboxLimits) -> Result<Saved, I
 }
 
 pub(super) fn read(
-    mut file: File,
+    mut file: impl Read,
     limits: InboxLimits,
 ) -> Result<(Bytes, Option<Pending>), InboxError> {
     let corrupt = || InboxError::Storage("corrupt inbox snapshot".into());

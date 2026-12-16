@@ -140,7 +140,7 @@ mod tests {
         check_reply("crawl/Stat", &[], &1u64.to_le_bytes());
     }
     #[test]
-    fn tick_reply_obeys_capacity_without_committing_on_failure() {
+    fn tick_reply_obeys_capacity_at_each_byte_boundary() {
         let request =
             crawler_lab_core::encode_request(1, &[(0, crawler_lab_core::url_of(0), 0)]).unwrap();
         let mut hub = crawler_lab_core::Hub::new(Default::default()).unwrap();
@@ -148,6 +148,32 @@ mod tests {
             .handle("crawl/Tick", &request, crawler_lab_core::MAX_BYTES)
             .unwrap();
         check_reply("crawl/Tick", &request, &expected);
+    }
+
+    #[test]
+    fn tick_overflow_preserves_progress_and_drain_rejects_exact_replay() {
+        let instance = Instance::new();
+        let call = |key: &str, payload: &[u8], storage: &mut [u8]| {
+            let mut out = AbiReplyBuf::new(storage);
+            let code =
+                unsafe { handle_msg((*instance.0).self_, AbiMsg::new(key, payload), &mut out) };
+            (code, out.written as usize)
+        };
+        let request =
+            crawler_lab_core::encode_request(1, &[(0, crawler_lab_core::url_of(0), 0)]).unwrap();
+        let mut progress = [0xa5; 16];
+        assert_eq!(call("crawl/Tick", &request, &mut []), (ABI_ERR_OVERFLOW, 0));
+        assert_eq!(call("crawl/Progress", &[], &mut progress), (ABI_OK, 16));
+        assert_eq!(progress, [0; 16]);
+        let mut bytes = [0; 4096];
+        let (status, len) = call("crawl/Tick", &request, &mut bytes);
+        assert_eq!(status, ABI_OK);
+        let tick = crawler_lab_core::Tick::decode(&bytes[..len]).unwrap();
+        assert_eq!((tick.sequence, tick.fetched, tick.pages.len()), (1, 1, 1));
+        assert_eq!(unsafe { on_drain((*instance.0).self_) }, ABI_OK);
+        assert_eq!(call("crawl/Tick", &request, &mut bytes), (ABI_ERR_STATE, 0));
+        assert_eq!(call("crawl/Progress", &[], &mut progress), (ABI_OK, 16));
+        assert_eq!(progress.as_slice(), [1u64.to_le_bytes(); 2].concat());
     }
     #[test]
     fn echo_reply_obeys_capacity_and_preserves_payload() {

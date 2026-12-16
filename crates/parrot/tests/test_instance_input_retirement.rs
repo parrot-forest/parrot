@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot::actix::system::ActixActorSystem;
 use parrot::thread::system::ThreadActorSystem;
@@ -403,19 +406,11 @@ async fn actix_boxed_success_retires_config_once_before_real_message_and_lifecyc
 fn simultaneous_config_and_actor_destructor_panics_do_not_abort_the_process() {
     const CHILD: &str = "PARROT_INSTANCE_INPUT_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "simultaneous_config_and_actor_destructor_panics_do_not_abort_the_process",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+        exact_child::run_blocking(
+            "simultaneous_config_and_actor_destructor_panics_do_not_abort_the_process",
+            CHILD,
+            "1".as_ref(),
+            std::time::Duration::from_secs(30),
         );
         return;
     }

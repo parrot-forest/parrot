@@ -1,3 +1,6 @@
+#[path = "support/exact_child.rs"]
+mod exact_child;
+
 use bytes::Bytes;
 use parrot_remote::{durable::*, LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
 use serde_json::Value;
@@ -658,21 +661,12 @@ fn diagnostics_disabled_preserve_real_delivery() {
         assert!(rows.is_empty());
         return;
     }
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "diagnostics_disabled_preserve_real_delivery",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    exact_child::run_blocking(
+        "diagnostics_disabled_preserve_real_delivery",
+        CHILD,
+        "1".as_ref(),
+        std::time::Duration::from_secs(60),
     );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed;"));
 }
 
 #[test]

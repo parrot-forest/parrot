@@ -1,8 +1,10 @@
+import runpy
 import sys
+from types import ModuleType
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from process_observer import command_line, record_raylet
 
 
@@ -14,6 +16,25 @@ class Process:
 
 
 class ProcessObserverContracts(unittest.TestCase):
+    def test_private_ray_gateway_owns_workers_in_both_connection_modes(self):
+        script = Path(__file__).resolve().parents[1] / 'deploy/ray_gateway.py'
+        for target in ['', '127.0.0.1:12345']:
+            with self.subTest(target=target):
+                ray = ModuleType('ray')
+                ray.shutdown = Mock()
+                gateway = ModuleType('parrot_protocol.ray_gw')
+                gateway.serve = Mock(side_effect=KeyboardInterrupt)
+                with patch.dict(sys.modules, {'ray': ray, 'parrot_protocol.ray_gw': gateway}), \
+                        patch.object(sys, 'argv', [str(script), '/tmp/private-ray', target]), \
+                        patch('signal.signal'):
+                    runpy.run_path(str(script))
+                gateway.serve.assert_called_once()
+                options = gateway.serve.call_args.kwargs
+                self.assertIs(options.get('owned_workers'), True)
+                self.assertEqual(options['ray_kwargs']['address'], 'local')
+                self.assertEqual(options['parrot_addr'], target or None)
+                ray.shutdown.assert_called_once_with()
+
     def test_only_the_installed_raylet_executable_proves_runtime_presence(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

@@ -131,20 +131,31 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
         quote! { #m(<#m as #api::message::Message>::Result) }
     });
 
-    // dispatch 分派臂：Msg::Add(m) => self.receive_typed(m).map(Reply::Add)
-    let dispatch_arms = msgs.iter().map(|m| {
+    // An async wrapper would drop the receiver future while unwinding its poll,
+    // before the engine can catch the panic or protect an already produced reply.
+    // Keep it pinned in the dispatch object until the owner retires it separately.
+    let dispatch_arm = |m: &Ident, contextual: bool| {
+        let (method, context) = if contextual {
+            (quote!(receive_typed_with_context), quote!(, context))
+        } else {
+            (quote!(receive_typed), quote!())
+        };
         quote! {
             #msg_enum::#m(inner) => {
-                <Self as #receiver<#m>>::receive_typed(self, inner)
-                    .await
-                    .map(#reply_enum::#m)
+                let mut start = ::std::option::Option::Some((self, inner #context));
+                let mut handler = ::std::option::Option::None;
+                ::std::boxed::Box::pin(::std::future::poll_fn(move |cx| {
+                    let future = handler.get_or_insert_with(|| {
+                        let (actor, message #context) = start.take().expect("typed handler already started");
+                        <Self as #receiver<#m>>::#method(actor, message #context)
+                    });
+                    future.as_mut().poll(cx).map(|result| result.map(#reply_enum::#m))
+                }))
             }
         }
-    });
-
-    let context_arms = msgs.iter().map(|m| quote! {
-        #msg_enum::#m(inner) => <Self as #receiver<#m>>::receive_typed_with_context(self, inner, context).await.map(#reply_enum::#m)
-    });
+    };
+    let dispatch_arms = msgs.iter().map(|m| dispatch_arm(m, false));
+    let context_arms = msgs.iter().map(|m| dispatch_arm(m, true));
 
     let termination_protocols = msgs.iter().map(|m| {
         quote! {
@@ -219,7 +230,7 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
                     ::std::option::Option::None
                 }
                 fn dispatch<'a>(&'a mut self, msg: Self::Msg, context: &'a #api::typed_context::TypedContext) -> #api::local_typed::LocalBoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
-                    ::std::boxed::Box::pin(async move { match msg { #(#context_arms,)* } })
+                    match msg { #(#context_arms,)* }
                 }
             }
         }
@@ -239,18 +250,14 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
             }
 
             fn dispatch_with_context<'a>(&'a mut self, msg: Self::Msg, context: &'a #api::typed_context::TypedContext) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
-                ::std::boxed::Box::pin(async move { match msg { #(#context_arms,)* } })
+                match msg { #(#context_arms,)* }
             }
 
             fn dispatch<'a>(
                 &'a mut self,
                 msg: Self::Msg,
             ) -> #api::types::BoxedFuture<'a, #api::types::ActorResult<Self::Reply>> {
-                ::std::boxed::Box::pin(async move {
-                    match msg {
-                        #(#dispatch_arms)*
-                    }
-                })
+                match msg { #(#dispatch_arms,)* }
             }
         }
         }

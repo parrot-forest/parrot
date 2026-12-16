@@ -45,6 +45,71 @@ impl ComponentRetirement<'_> {
         Ok(())
     }
 
+    /// Require the journal's attempt as well as the exact observed generation.
+    /// A live candidate can be checked with the original read-only stage RPC.
+    pub async fn confirm_attempt(
+        &self,
+        expected: ComponentDeploy,
+        attempt: [u8; 16],
+    ) -> Result<(), RemoteError> {
+        if expected.name != self.name {
+            return Err(RemoteError::Transport(
+                "different retirement component".into(),
+            ));
+        }
+        let observed = match self
+            .peer
+            .stage_with_attempt(expected, Some((attempt, true)))
+            .await
+        {
+            Ok(receipt) => (receipt.generation, receipt.remaining),
+            Err(RemoteError::AdminRejected {
+                code: v2_err::SPAWN_FAILED,
+                ..
+            }) => {
+                // StageAttempt refuses a draining or partially retired group.
+                // Only an explicit proof from the same peer can authorize a retry.
+                let command = AdminCommandV2::InspectRetirementOwner {
+                    req_id: 0,
+                    name: self.name.clone(),
+                    generation: self.generation,
+                    attempt,
+                };
+                match self
+                    .peer
+                    .system
+                    .admin_roundtrip_at(AdminTarget::Pinned(self.peer), command)
+                    .await?
+                {
+                    AdminReplyV2::ComponentGeneration {
+                        generation,
+                        remaining,
+                        ..
+                    } => (generation, remaining),
+                    AdminReplyV2::Failed { code, detail, .. } => {
+                        return Err(RemoteError::AdminRejected {
+                            operation: "inspect-retirement-owner",
+                            code,
+                            detail,
+                        })
+                    }
+                    _ => {
+                        return Err(RemoteError::Transport(
+                            "unexpected retirement owner response".into(),
+                        ))
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if observed != (self.generation, self.remaining) {
+            return Err(RemoteError::Transport(
+                "retirement generation or membership changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn forwarding_barrier(
         &self,
         phase: crate::admin_v2::ForwardingBarrier,

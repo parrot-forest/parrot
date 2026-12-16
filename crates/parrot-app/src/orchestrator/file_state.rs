@@ -162,6 +162,7 @@ impl FileStateStore {
             Ok(())
         }
     }
+    #[cfg(any(feature = "host", test))]
     pub(super) fn mirror_hold(&self) -> Result<bool, String> {
         self.ensure_pid()?;
         let inner = self

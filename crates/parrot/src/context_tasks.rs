@@ -188,13 +188,16 @@ struct ScheduleCancellation {
     notify: Notify,
 }
 impl ScheduleCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
     }
     async fn wait(&self) {
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if self.is_cancelled() {
             return;
         }
         notify_safely(self.wait_inner()).await;
@@ -203,7 +206,7 @@ impl ScheduleCancellation {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.is_cancelled() {
             notified.await;
         }
     }
@@ -476,7 +479,9 @@ impl ContextTasks {
                         tokio::select! {
                             biased;
                             _ = cancellation.wait() => { task_failures.cancelled(); Ok(()) },
-                            result = ScheduledDelivery::new(target.value().deliver(message.take()), delivery_state, task_failures.clone()) => result,
+                            result = async {
+                                ScheduledDelivery::new(target.value().deliver(message.take()), delivery_state, task_failures.clone()).await
+                            } => result,
                         }
                     },
                 }
@@ -540,6 +545,12 @@ impl ContextTasks {
                                 _ = cancellation.wait() => { task_failures.cancelled(); return Ok(()) },
                                 result = async {
                                     let payload = message.value().clone().into_boxed();
+                                    // Clone runs user code and can outlive a completed cancellation.
+                                    if cancellation.is_cancelled() {
+                                        task_failures.cancelled();
+                                        drop(ScheduleInput::new(payload, task_failures.clone()));
+                                        return Ok(());
+                                    }
                                     ScheduledDelivery::new(target.value().deliver(payload), delivery_state.clone(), task_failures.clone()).await
                                 } => result,
                             }?;
@@ -1097,24 +1108,7 @@ mod recursive_panic_tests {
                 });
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env(FLAG, "1")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "isolated task panics: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("isolated task panics: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(NAME, FLAG, "1".as_ref(), Duration::from_secs(15));
     }
 }
 
@@ -1416,24 +1410,7 @@ mod schedule_ownership_tests {
                 .block_on(delivery_failure(periodic, Mode::BothPanic));
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(FLAG, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "isolated schedule: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("isolated schedule timeout");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(15));
     }
     #[test]
     fn once_independent_delivery_panics_keep_first_receipt() {
@@ -1620,6 +1597,96 @@ mod schedule_ownership_tests {
             "two payload clones plus original"
         );
         retired(&owner, &counts, 2, None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_during_periodic_clone_prevents_delivery_and_returns_capacity() {
+        struct Message {
+            entered: flume::Sender<()>,
+            release: flume::Receiver<()>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Clone for Message {
+            fn clone(&self) -> Self {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                Self {
+                    entered: self.entered.clone(),
+                    release: self.release.clone(),
+                    drops: self.drops.clone(),
+                }
+            }
+        }
+        impl Drop for Message {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for close_generation in [false, true] {
+            let owner = ContextTasks::new(1);
+            let drops = Arc::new(AtomicUsize::new(0));
+            let counts = Arc::new(Counts::default());
+            let (entered, cloning) = flume::bounded(1);
+            let (resume, release) = flume::bounded(1);
+            let (id, task) = owner
+                .periodic_with_id(
+                    Box::new(Target {
+                        mode: Mode::Success,
+                        counts: counts.clone(),
+                    }),
+                    CloneableMessage::from_cloneable(Message {
+                        entered,
+                        release,
+                        drops: drops.clone(),
+                    }),
+                    Duration::ZERO,
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+            let cancel = owner.schedule_canceller(id);
+            let worker = tokio::spawn(task);
+            tokio::time::timeout(Duration::from_secs(3), cloning.recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+            if close_generation {
+                owner.close();
+            } else {
+                cancel();
+            }
+            let active = owner.state.status.lock().unwrap().active;
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(active, 1, "capacity released while clone held its inputs");
+            assert_eq!(drops.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                counts.deliveries.load(Ordering::SeqCst),
+                0,
+                "cancelled clone reached target"
+            );
+            assert_eq!(counts.polls.load(Ordering::SeqCst), 0);
+            cancel();
+            if close_generation {
+                tokio::time::timeout(Duration::from_secs(1), owner.join())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(owner.state.status.lock().unwrap().scheduled.is_empty());
+                assert_eq!(counts.targets.load(Ordering::SeqCst), 1);
+                assert!(matches!(
+                    owner.user_task(async { Ok(()) }),
+                    Err(ActorError::Stopped)
+                ));
+            } else {
+                retired(&owner, &counts, 0, None).await;
+            }
+            let active = owner.state.status.lock().unwrap().active;
+            assert_eq!(active, 0);
+        }
     }
 }
 
@@ -1922,24 +1989,7 @@ mod schedule_input_tests {
             }
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture"])
-            .env(FLAG, case)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{case}: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{case}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(&name, FLAG, case.as_ref(), Duration::from_secs(15));
     }
     macro_rules! case {
         ($name:ident) => {

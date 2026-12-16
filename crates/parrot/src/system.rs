@@ -695,7 +695,7 @@ impl ParrotActorSystem {
         let default_system = self.get_default_system_name().ok();
         if let Some(default_name) = default_system.as_ref()
             && let Ok(system) = self.get_system_impl(default_name)
-            && let Some(actor) = snapshot::lookup(self.own(system), path).await
+            && let Some(actor) = snapshot::lookup(self, default_name, self.own(system), path).await
         {
             return Some(actor);
         }
@@ -709,7 +709,7 @@ impl ParrotActorSystem {
                 }
 
                 if let Ok(system) = self.get_system_impl(&name)
-                    && let Some(actor) = snapshot::lookup(self.own(system), path).await
+                    && let Some(actor) = snapshot::lookup(self, &name, self.own(system), path).await
                 {
                     return Some(actor);
                 }
@@ -1437,6 +1437,51 @@ mod tests {
         assert!(parrot.set_default_system("missing").is_err());
 
         parrot.internal_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registered_thread_lookup_does_not_queue_disposal_behind_busy_destructors() {
+        use futures::FutureExt;
+        let facade = ParrotActorSystem::new(ActorSystemConfig::default())
+            .await
+            .unwrap();
+        let thread = ThreadActorSystem::shared(Default::default());
+        facade
+            .register_thread_system("lookup".into(), thread, true)
+            .await
+            .unwrap();
+        let actor = facade
+            .spawn_root_thread(EchoActor::default(), EmptyConfig)
+            .await
+            .unwrap();
+        let hit = ActorPath::placeholder(actor.path());
+        let miss = ActorPath::placeholder("/user/absent");
+        let held = facade
+            .cleanup_slots
+            .try_acquire_many(facade.cleanup_slots.available_permits().try_into().unwrap())
+            .unwrap();
+        assert_eq!(facade.cleanup_slots.available_permits(), 0);
+        let found = facade.internal_get_actor(&hit).now_or_never();
+        let absent = facade.internal_get_actor(&miss).now_or_never();
+        let neutral =
+            parrot_api::engine::AsyncEngineRuntime::get_actor(&facade, &hit.path).now_or_never();
+        drop(held);
+        facade.internal_shutdown().await.unwrap();
+        assert_eq!(
+            found
+                .expect("registered lookup waited for disposal")
+                .unwrap()
+                .path(),
+            hit.path
+        );
+        assert!(absent.expect("missing path waited for disposal").is_none());
+        assert_eq!(
+            neutral
+                .expect("runtime lookup waited for disposal")
+                .unwrap()
+                .path(),
+            hit.path
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

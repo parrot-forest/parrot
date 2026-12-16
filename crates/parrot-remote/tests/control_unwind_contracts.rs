@@ -1,4 +1,7 @@
 //! Application control callbacks must not unwind through independently owned resources.
+#[path = "support/exact_report.rs"]
+mod exact_report;
+
 use parrot_api::types::{BoxedActorRef, BoxedFuture};
 use parrot_remote::{
     admin::SysEvent,
@@ -492,7 +495,8 @@ fn run(name: &str, case: Case) {
         .open(&path)
         .unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(exact_report::args(name))
+        .env_remove("RUST_TEST_NOCAPTURE")
         .env(CHILD, name)
         .stdout(log.try_clone().unwrap())
         .stderr(Stdio::from(log.try_clone().unwrap()))
@@ -521,10 +525,7 @@ fn run(name: &str, case: Case) {
         "{name}: {status}; log={}\n{text}",
         path.display()
     );
-    assert!(
-        text.contains("test result: ok. 1 passed; 0 failed;"),
-        "{text}"
-    );
+    exact_report::verify(name, &text, "");
 }
 macro_rules! contract {
     ($name:ident,$case:expr) => {

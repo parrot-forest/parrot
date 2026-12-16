@@ -929,7 +929,7 @@ mod registration_input_contracts {
         pin::Pin,
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll},
-        time::{Duration, Instant},
+        time::Duration,
     };
     #[derive(Default)]
     struct Counts {
@@ -972,6 +972,12 @@ mod registration_input_contracts {
             Box::pin(async { Ok(()) })
         }
     }
+    #[test]
+    #[should_panic(expected = "expected one successful child test")]
+    fn registration_probe_rejects_unmatched_child() {
+        isolated("__missing_stream_registration__", || unreachable!());
+    }
+
     fn isolated(name: &str, body: impl FnOnce()) {
         const FLAG: &str = "PARROT_STREAM_INPUT_REGRESSION";
         if std::env::var(FLAG).as_deref() == Ok(name) {
@@ -979,24 +985,7 @@ mod registration_input_contracts {
             return;
         }
         let full = format!("streams::registration_input_contracts::{name}");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &full, "--nocapture"])
-            .env(FLAG, name)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                return;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(&full, FLAG, name.as_ref(), Duration::from_secs(15));
     }
     fn check(case: &str, source_panics: bool, handler_panics: bool) {
         let counts = Arc::new(Counts::default());

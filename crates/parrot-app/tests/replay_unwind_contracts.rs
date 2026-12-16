@@ -1,4 +1,7 @@
 //! User callbacks and each replay-owned value must have their own unwind boundary.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::FutureExt;
 use parrot_api::{
     address::ActorRef,
@@ -679,11 +682,6 @@ async fn exercise(case: Case, state: Arc<State>) {
     }
 }
 fn run_case(name: &str, case: Case) {
-    use std::{
-        io::{Read, Seek},
-        process::{Command, Stdio},
-        time::Instant,
-    };
     const CHILD: &str = "PARROT_REPLAY_UNWIND_CASE";
     if std::env::var(CHILD).as_deref() == Ok(name) {
         let state = Arc::new(State::new(case));
@@ -695,33 +693,11 @@ fn run_case(name: &str, case: Case) {
             .block_on(exercise(case, state));
         return;
     }
-    let mut log = tempfile::tempfile().unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(CHILD, name)
-        .stdout(log.try_clone().unwrap())
-        .stderr(Stdio::from(log.try_clone().unwrap()))
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("probe did not exit: {result:?}");
-            }
-        }
-    };
-    log.rewind().unwrap();
-    let mut text = String::new();
-    log.read_to_string(&mut text).unwrap();
-    assert!(status.success(), "{name}: {status}\n{text}");
-    assert!(
-        text.contains("test result: ok. 1 passed; 0 failed;"),
-        "child did not execute the contract: {text}"
+    exact_child::run_blocking(
+        name,
+        CHILD,
+        name.as_ref(),
+        std::time::Duration::from_secs(30),
     );
 }
 macro_rules! contract {

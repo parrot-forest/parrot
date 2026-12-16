@@ -201,3 +201,73 @@ fn transfer_resumes_installed_but_unpublished_state_and_preserves_retired_stream
     assert_eq!(&restored.saved.state[..], b"v2:old");
     assert_eq!(restored.saved.retired.get(&stream), Some(&1));
 }
+
+#[test]
+fn private_retry_checks_converted_retirement_watermarks_and_keeps_the_owner() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let limits = InboxLimits::default();
+    let (mut store, _) = Store::open(
+        src.path().into(),
+        "node".into(),
+        "/orders".into(),
+        Some(Bytes::from_static(b"v1:old")),
+        limits,
+    )
+    .unwrap();
+    let stream = ("writer".to_owned(), "first".to_owned());
+    store.saved.streams.insert(stream.clone(), 1);
+    store.saved.revision = 1;
+    store
+        .retire(&[StreamRetirement {
+            source: stream.0.clone(),
+            session: stream.1.clone(),
+            through: 1,
+        }])
+        .unwrap();
+    drop(store);
+    let id = transfer::prepare(dst.path()).unwrap();
+    let (sealed, receipt) = transfer::seal(src.path(), id, "node", "/orders", limits).unwrap();
+    let stage = || {
+        transfer::receive_staged(
+            dst.path(),
+            &sealed,
+            &receipt,
+            "node",
+            "/orders",
+            schema(),
+            limits,
+        )
+    };
+    let open = || {
+        Store::open(
+            dst.path().into(),
+            "node".into(),
+            "/orders".into(),
+            None,
+            limits,
+        )
+    };
+    let (revision, guard) = stage().unwrap();
+    assert_eq!(revision, 1);
+    let digest = guard.digest();
+    assert!(matches!(open(), Err(InboxError::Storage(e)) if e.contains("owner lock")));
+    drop(guard);
+    let main = dst.path().join("inbox.state");
+    let original = std::fs::read(&main).unwrap();
+    assert_ne!(original, std::fs::read(&sealed).unwrap());
+    let (store, _) = open().unwrap();
+    assert_eq!(&store.saved.state[..], b"v2:old");
+    let mut changed = store.saved.clone();
+    Arc::make_mut(&mut changed.retired).insert(stream, 2);
+    store.write(&changed, snapshot::Write::Retire).unwrap();
+    drop(store);
+    let replaced = std::fs::read(&main).unwrap();
+    assert_ne!(replaced, original);
+    assert!(matches!(stage(), Err(InboxError::Invalid(e)) if e.contains("snapshot mismatch")));
+    assert_eq!(std::fs::read(&main).unwrap(), replaced);
+    std::fs::write(&main, original).unwrap();
+    let (revision, guard) = stage().unwrap();
+    assert_eq!((revision, guard.digest()), (1, digest));
+    assert!(matches!(open(), Err(InboxError::Storage(e)) if e.contains("owner lock")));
+}

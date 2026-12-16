@@ -44,20 +44,26 @@ impl<T> Input<T> {
         }
     }
     pub(crate) fn finish<R>(mut self, result: ActorResult<R>) -> ActorResult<R> {
-        let cleanup = self.retire();
-        match result {
-            // A secondary cleanup error cannot replace a metadata/admission error.
-            Err(error) => Err(error),
-            Ok(value) => match cleanup {
-                Ok(()) => Ok(value),
-                Err(error) => {
-                    // A failed final input retirement must not publish success.
-                    // The suppressed output gets its own independent Drop boundary.
-                    drop(Input::new(value));
-                    Err(error)
-                }
-            },
-        }
+        finish_after_retirement(result, self.retire())
+    }
+}
+
+pub(crate) fn finish_after_retirement<R>(
+    result: ActorResult<R>,
+    cleanup: ActorResult<()>,
+) -> ActorResult<R> {
+    match result {
+        // A secondary cleanup error cannot replace a metadata/admission error.
+        Err(error) => Err(error),
+        Ok(value) => match cleanup {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                // A failed final input retirement must not publish success.
+                // The suppressed output gets its own independent Drop boundary.
+                drop(Input::new(value));
+                Err(error)
+            }
+        },
     }
 }
 impl<T> Drop for Input<T> {

@@ -63,8 +63,7 @@ static void require(bool ok, const char *message) {
   if (!ok) { std::fprintf(stderr, "TLS admission: %s\n", message); std::exit(1); }
 }
 
-static void echo() {
-  const uint8_t value = 42;
+static void echo(uint8_t value = 42) {
   uint8_t *reply = nullptr;
   size_t len = 0;
   const int rc = pl_ask("/user/echo", "bin:deploy::NEcho#v1", &value, 1, &reply, &len, 2000);
@@ -107,38 +106,48 @@ int main(int argc, char **argv) {
     require(open_fds() == baseline && bridges_started == bridges_joined, "failed bridge retained resources");
     return 0;
   }
-  int rc = -99;
-  std::thread preparing([&] { pause_at = gate; rc = connect(argv[2]); });
-  {
-    std::unique_lock<std::mutex> lock(gate_mu);
-    require(gate_changed.wait_for(lock, std::chrono::seconds(5), [] { return entered; }),
-            "connect did not reach handoff");
-  }
-  if (action == "replace") {
-    require(connect(argv[2]) == 0, "new connect");
-    echo();
-  } else if (action == "invalid") {
-    const std::string missing = std::string(argv[2]) + "/missing";
-    require(connect(missing.c_str()) == -1, "invalid credentials accepted");
-  } else {
+  require(phase == "credentials" || phase == "bridge", "unknown handoff");
+  require(action == "replace" || action == "close" || action == "invalid", "unknown action");
+  // Reuse this process, its connection generations and its original fd baseline.
+  for (unsigned round = 1; round <= 8; ++round) {
+    entered = released = false;  // previous caller has joined
+    const auto started = bridges_started.load();
+    int rc = -99;
+    std::thread preparing([&] { pause_at = gate; rc = connect(argv[2]); });
+    {
+      std::unique_lock<std::mutex> lock(gate_mu);
+      require(gate_changed.wait_for(lock, std::chrono::seconds(5), [] { return entered; }),
+              "connect did not reach handoff");
+    }
+    if (action == "replace") {
+      require(connect(argv[2]) == 0, "new connect");
+      echo(static_cast<uint8_t>(round));
+    } else if (action == "invalid") {
+      const std::string missing = std::string(argv[2]) + "/missing";
+      require(connect(missing.c_str()) == -1, "invalid credentials accepted");
+    } else {
+      pl_close();
+    }
+    {
+      std::lock_guard<std::mutex> lock(gate_mu);
+      released = true;
+    }
+    gate_changed.notify_all();
+    preparing.join();
+    require(rc == (action == "invalid" ? 0 : -2), "unexpected pending connect result");
+    if (action == "close") {
+      size_t active = 0, limit = 0;
+      require(pl_pending_status(&active, &limit) == -2, "closed connection reopened");
+      require(connect(argv[2]) == 0, "reconnect after close");
+    }
+    echo(static_cast<uint8_t>(64 + round));
     pl_close();
+    require(open_fds() == baseline, "descriptors retained after join and close");
+    require(bridges_started == bridges_joined, "TLS worker not joined");
+    require(private_fds, "transport descriptor lacks close-on-exec");
+    const unsigned expected = gate == Gate::Bridge && action != "invalid" ? 2 : 1;
+    require(bridges_started.load() - started == expected, "unexpected TLS handoff count");
+    std::printf("%s %s pending connect returned %d round=%u\n",
+                phase.c_str(), action.c_str(), rc, round);
   }
-  {
-    std::lock_guard<std::mutex> lock(gate_mu);
-    released = true;
-  }
-  gate_changed.notify_all();
-  preparing.join();
-  std::printf("%s %s pending connect returned %d\n", phase.c_str(), action.c_str(), rc);
-  require(rc == (action == "invalid" ? 0 : -2), "unexpected pending connect result");
-  if (action == "close") {
-    size_t active = 0, limit = 0;
-    require(pl_pending_status(&active, &limit) == -2, "closed connection reopened");
-    require(connect(argv[2]) == 0, "reconnect after close");
-  }
-  echo();
-  pl_close();
-  require(open_fds() == baseline, "descriptors retained after join and close");
-  require(bridges_started == bridges_joined, "TLS worker not joined");
-  require(private_fds, "transport descriptor lacks close-on-exec");
 }

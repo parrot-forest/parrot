@@ -1,6 +1,6 @@
 #[cfg(unix)]
-#[path = "support/storage_probe.rs"]
-mod storage_probe;
+#[path = "support/exact_child.rs"]
+mod exact_child;
 
 use parrot_api::{
     address::ActorRef,
@@ -1084,10 +1084,11 @@ async fn identity_symlink_and_special_file_are_rejected_without_following_or_blo
     const ENV: &str = "PARROT_OUTBOX_SPECIAL_CHILD";
     let Some(path) = std::env::var_os(ENV) else {
         let scratch = Scratch::new();
-        storage_probe::run(
+        exact_child::run(
             "identity_symlink_and_special_file_are_rejected_without_following_or_blocking",
             ENV,
-            &scratch.0,
+            scratch.0.as_os_str(),
+            std::time::Duration::from_secs(120),
         )
         .await;
         return;
@@ -1192,10 +1193,11 @@ fn actual_partial_write_stops_worker_rejects_future_commands_and_recovers_prior_
         return;
     }
     let scratch = Scratch::new();
-    storage_probe::run_blocking(
+    exact_child::run_blocking(
         "actual_partial_write_stops_worker_rejects_future_commands_and_recovers_prior_acceptance",
         ENV,
-        &scratch.0,
+        scratch.0.as_os_str(),
+        std::time::Duration::from_secs(120),
     );
     let wal = Wal::open(&scratch.0).unwrap();
     let pending = wal.replay("io-target").unwrap();
@@ -1208,30 +1210,8 @@ fn actual_partial_write_stops_worker_rejects_future_commands_and_recovers_prior_
 }
 
 #[cfg(unix)]
-#[test]
-#[should_panic(expected = "expected one successful child test")]
-fn storage_probe_rejects_an_empty_exact_selection() {
-    let scratch = Scratch::new();
-    storage_probe::run_blocking(
-        "__missing_storage_probe__",
-        "PARROT_STORAGE_MISSING",
-        &scratch.0,
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn storage_probe_drains_both_output_streams() {
-    const KEY: &str = "PARROT_STORAGE_OUTPUT_CHILD";
-    if std::env::var_os(KEY).is_some() {
-        let diagnostic = "x".repeat(256 * 1024);
-        eprintln!("{diagnostic}");
-        println!("{diagnostic}");
-        return;
-    }
-    let scratch = Scratch::new();
-    storage_probe::run_blocking("storage_probe_drains_both_output_streams", KEY, &scratch.0);
-}
+#[path = "support/storage_probe.rs"]
+mod storage_probe;
 
 #[tokio::test]
 async fn group_commit_configuration_is_checked_before_creating_storage() {

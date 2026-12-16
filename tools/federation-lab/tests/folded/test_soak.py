@@ -6,10 +6,37 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from soak import check_growth, DISK_GROWTH, GROWTH, sample
+from soak import check_growth, DISK_GROWTH, GROWTH, sample, thread_snapshot
 
 
 class ResourceGrowthTests(unittest.TestCase):
+    def test_thread_snapshot_distinguishes_reuse_and_counts_vanished_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "17").mkdir()
+            (root / "18").mkdir()
+            path = root / "17/stat"
+            for ticks in (427, 806):
+                path.write_text("17 (worker ) pool) S " + "0 " * 18 + f"{ticks} 999")
+                threads = thread_snapshot(root)
+                self.assertEqual(threads, {
+                    "17": {"name": "worker ) pool", "state": "S", "start_ticks": ticks},
+                    "18": {"exited_during_sample": True},
+                })
+            path.write_text("17 (worker) S 1")
+            with self.assertRaisesRegex(ValueError, "invalid thread stat"):
+                thread_snapshot(root)
+
+    @unittest.skipUnless(Path("/proc/self/task").is_dir(), "Linux thread counters")
+    def test_live_threads_account_for_every_counted_task(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+            metrics = sample(Path(tmp), {"node": proc})
+            threads = metrics["threads"]["node"]
+            self.assertEqual(metrics["nodes"]["node"]["linux_tasks"], len(threads))
+            self.assertGreater(threads[str(threading.get_native_id())]["start_ticks"], 0)
+
     def test_disk_sample_counts_hard_links_once_and_excludes_symlink_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "deployment"

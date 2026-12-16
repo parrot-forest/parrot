@@ -7,32 +7,29 @@ use std::{
         Arc,
     },
     task::{Context, Wake, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[path = "support/exact_child.rs"]
+mod exact_child;
 
 fn isolated(name: &str, scenario: impl FnOnce()) {
     if std::env::var("PARROT_MQTT_WAKE_CHILD").as_deref() == Ok(name) {
         scenario();
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_MQTT_WAKE_CHILD", name)
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "MQTT callback child failed: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("MQTT cleanup deadlocked in publisher wake callback");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_MQTT_WAKE_CHILD",
+        name.as_ref(),
+        Duration::from_secs(5),
+    );
+}
+
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn mqtt_probe_rejects_missing_child() {
+    isolated("__missing_mqtt__", || unreachable!());
 }
 
 macro_rules! cleanup_contract {

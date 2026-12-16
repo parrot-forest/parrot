@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -609,6 +609,9 @@ async fn scenario(stage: Stage, mode: Mode, throwing_refs: bool) {
             + reference_payloads
     );
 }
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 fn isolated(name: &str, stage: Stage, mode: Mode, throwing_refs: bool) {
     const FLAG: &str = "PARROT_HOST_FUTURE_OWNERSHIP_CHILD";
     if std::env::var(FLAG).as_deref() == Ok(name) {
@@ -619,32 +622,7 @@ fn isolated(name: &str, stage: Stage, mode: Mode, throwing_refs: bool) {
             .block_on(scenario(stage, mode, throwing_refs));
         return;
     }
-    let mut log = tempfile::tempfile().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(FLAG, name)
-        .env("RUST_BACKTRACE", "0")
-        .stdout(log.try_clone().unwrap())
-        .stderr(log.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            use std::io::{Read, Seek};
-            log.rewind().unwrap();
-            let mut output = String::new();
-            log.read_to_string(&mut output).unwrap();
-            assert!(status.success(), "child {name}: {status}\n{output}");
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("host callback contract exceeded process deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(20));
 }
 macro_rules! contract {
     ($name:ident, $stage:ident, $mode:ident) => {

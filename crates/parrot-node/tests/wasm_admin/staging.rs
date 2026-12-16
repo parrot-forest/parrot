@@ -112,4 +112,90 @@ pub(super) async fn exercise(
     args[0] = "retire".into();
     manifest_wiring::deploy(&args).await.unwrap();
     assert_eq!(read_live().await, 7u64.to_le_bytes());
+    Box::pin(public_stage_collision(candidate, admin)).await;
+    assert_eq!(read_live().await, 7u64.to_le_bytes());
+}
+
+async fn public_stage_collision(
+    candidate: parrot_app::AppManifest,
+    admin: &Arc<RemoteActorSystem>,
+) {
+    // The public API has no CLI attempt journal. A name collision on the
+    // dependent must roll back only the prerequisite created by this pass.
+    use parrot_app::orchestrator::{MemStateStore, ObservedNode, SystemClock};
+    let peer = admin.component_peer("second-node.test").unwrap();
+    let mut supervisor = AppSupervisor::new(
+        candidate,
+        Arc::new(MemStateStore::default()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let inventory = std::collections::BTreeMap::from([(
+        "second-node.test".to_string(),
+        ObservedNode {
+            engine: parrot_app::EngineKind::Parrot,
+            role: "candidate".into(),
+            realm: String::new(),
+            labels: vec![],
+        },
+    )]);
+    let probe = supervisor
+        .deploy_payload(&supervisor.desired().components[1])
+        .unwrap();
+    let existing = peer.stage(probe.clone()).await.unwrap();
+    let actor: BoxedActorRef = Box::new(
+        admin
+            .remote_ref("parrot://second-node.test/user/candidate-probe")
+            .unwrap(),
+    );
+    actor
+        .ask(WasmTell {
+            type_key: "bump".into(),
+            payload: vec![23],
+        })
+        .await
+        .unwrap();
+    let error = supervisor
+        .stage_remote_components(admin, &inventory)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("stage candidate-probe on second-node.test"),
+        "{error}"
+    );
+    assert!(!error.contains("rollback incomplete"), "{error}");
+    assert!(matches!(
+        peer.status("/user/counter").await,
+        Err(parrot_remote::RemoteError::AdminRejected {
+            code: parrot_remote::admin_v2::v2_err::COMPONENT_NOT_FOUND,
+            ..
+        })
+    ));
+    existing.confirm(probe.clone()).await.unwrap();
+    assert_eq!(ask(&actor, "counter", &[]).await, 23u64.to_le_bytes());
+    let timeout = Duration::from_secs(5);
+    assert_eq!(existing.retire(timeout).await.unwrap(), 1);
+    supervisor
+        .stage_remote_components(admin, &inventory)
+        .await
+        .unwrap();
+    let replacement = peer
+        .prepare_retirement(probe.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(existing.generation(), replacement.generation());
+    assert!(existing.retire(timeout).await.is_err());
+    replacement.confirm(probe).await.unwrap();
+    assert_eq!(ask(&actor, "counter", &[]).await, 0u64.to_le_bytes());
+    assert_eq!(
+        supervisor
+            .retire_remote_components(admin, &inventory, timeout)
+            .await
+            .unwrap(),
+        vec![
+            ("candidate-probe".into(), "second-node.test".into(), 1),
+            ("counter".into(), "second-node.test".into(), 1),
+        ]
+    );
 }

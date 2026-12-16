@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot::thread::{
     SchedulingMode, ThreadActorConfig, ThreadActorSystem, ThreadActorSystemConfig, ThreadContext,
 };
@@ -374,30 +377,9 @@ async fn isolated(name: &str, consuming: bool, scheduler: u8, scenario: u8) {
         }
         return;
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(25),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, "1")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("public shutdown worker stalled")
-    .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success()
-            && stdout
-                .lines()
-                .filter(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-                .count()
-                == 1,
-        "public shutdown worker did not execute exactly one successful contract: status={}\n{}\n{}",
-        output.status,
-        stdout,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(KEY, "1");
+    exact_command::run(name, command, Duration::from_secs(25)).await;
 }
 macro_rules! case {
     ($name:ident, $consuming:expr, $scheduler:expr, $scenario:expr) => {

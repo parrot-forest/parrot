@@ -1,4 +1,7 @@
 //! Timers register promptly, deliver without ask semantics, and belong to their creator.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::actix::{ActixActor, ActixActorSystem, ActixContext};
 use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
 use parrot_api::{
@@ -1254,24 +1257,7 @@ fn independent_schedule_panics(actix: bool, periodic: bool, name: &str) {
         });
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(FLAG, name)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "isolated native timer: {status}");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("native timer timeout");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(20));
 }
 #[test]
 fn thread_once_independent_schedule_panics() {

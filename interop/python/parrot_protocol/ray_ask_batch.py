@@ -18,6 +18,8 @@ class RayAskBatch:
         self.fail = fail
         self.queued = deque()
         self.stopped = threading.Event()
+        self.submission = threading.Condition()
+        self.submitting = False
 
     def add(self, cid, address, path, key, payload, permit):
         self.queued.append((cid, address, path, key, payload, permit))
@@ -30,7 +32,9 @@ class RayAskBatch:
             items.popleft()[-1].release()
 
     def close(self):
-        self.stopped.set()
+        with self.submission:
+            self.stopped.set()
+            self.submission.notify_all()
         self._discard(self.queued)
 
     def flush(self):
@@ -101,10 +105,22 @@ class RayAskBatch:
 
     def _run(self, items):
         pending = {}
-        # Drop submitted request bodies before waiting on slow peers or Ray.
-        with transferred_scope(None):
-            while items:
-                self._submit_one(items.popleft(), pending)
+        # Concurrent submissions on a single Ray handle contend in the driver.
+        # Other groups can still collect results while this group submits.
+        with self.submission:
+            self.submission.wait_for(lambda: not self.submitting or self.stopped.is_set())
+            if self.stopped.is_set():
+                self._discard(items)
+                return
+            self.submitting = True
+        try:
+            with transferred_scope(None):
+                while items:
+                    self._submit_one(items.popleft(), pending)
+        finally:
+            with self.submission:
+                self.submitting = False
+                self.submission.notify()
         while pending:
             refs = list(pending)
             ready = refs

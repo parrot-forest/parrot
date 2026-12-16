@@ -26,6 +26,46 @@ const RECORD: &str = "group.json";
 const SEALED_TRANSFERS: &str = "sealed-transfers.json";
 const LIMIT: u64 = 8 * 1024 * 1024;
 
+// Serde's BTreeMap normally keeps the last value for a repeated JSON key.
+// Compare decoded names before accepting any member, including escaped aliases.
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "V: Deserialize<'de>"))]
+struct Members<V>(#[serde(deserialize_with = "unique_members")] BTreeMap<String, V>);
+
+fn unique_members<'de, V: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Visitor<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with one entry per inbox member")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(name) else {
+                    return Err(serde::de::Error::custom("duplicate inbox member"));
+                };
+                entry.insert(map.next_value()?);
+            }
+            Ok(entries)
+        }
+    }
+    decoder.deserialize_map(Visitor(std::marker::PhantomData))
+}
+
+fn optional_members<'de, V: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<BTreeMap<String, V>>, D::Error> {
+    Ok(Option::<Members<V>>::deserialize(decoder)?.map(|entries| entries.0))
+}
+
 enum Action {
     ClaimTarget,
     ClaimSource,
@@ -46,9 +86,17 @@ enum Action {
 #[serde(deny_unknown_fields)]
 struct Group {
     plan: [u8; 32],
+    #[serde(deserialize_with = "unique_members")]
     tickets: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "optional_members")]
     received: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_digest: Option<[u8; 32]>,
+    #[serde(
+        default,
+        deserialize_with = "optional_members",
+        skip_serializing_if = "Option::is_none"
+    )]
     outgoing: Option<BTreeMap<String, uuid::Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cohort: Option<uuid::Uuid>,
@@ -133,7 +181,7 @@ fn seal_group(
     if group.received.is_none() || link == Path::new(LOCK) {
         return Err("only a published inbox set can be sealed".into());
     }
-    let tickets: BTreeMap<String, uuid::Uuid> = if input == Path::new("-") {
+    let Members(tickets): Members<uuid::Uuid> = if input == Path::new("-") {
         decode_json(std::io::stdin().lock())?
     } else {
         read_json(input)?
@@ -194,12 +242,137 @@ fn seal_group(
 }
 
 impl Group {
+    fn check_exports(
+        &self,
+        root: &Path,
+        node: &str,
+        members: &BTreeMap<String, (String, InboxStateMigration)>,
+        transfers: &BTreeMap<String, Transfer>,
+    ) -> Result<(), Error> {
+        let tickets = self
+            .outgoing
+            .as_ref()
+            .ok_or("source has no outgoing tickets")?;
+        let received = self
+            .received
+            .as_ref()
+            .ok_or("missing source installation receipts")?;
+        let distinct: BTreeSet<_> = tickets.values().collect();
+        if tickets.keys().ne(members.keys())
+            || distinct.len() != members.len()
+            || received.keys().ne(members.keys())
+            || transfers.keys().ne(tickets.keys())
+        {
+            return Err("source exports do not cover this sealed group".into());
+        }
+        if !fs::symlink_metadata(root.join(STAGED))?.is_dir() {
+            return Err("invalid inbox set member directory".into());
+        }
+        for (name, transfer) in transfers {
+            let ticket = tickets[name];
+            let member = root.join(STAGED).join(name);
+            let digest = transfer
+                .receipt
+                .strip_prefix(&format!("{ticket}:"))
+                .unwrap_or("");
+            if !received[name].starts_with(&format!("{}:", self.tickets[name]))
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || transfer.snapshot != member.join(format!("inbox.sealed-{ticket}"))
+            {
+                return Err("source export does not match the sealed member".into());
+            }
+            // A legacy Raft record may outlive the uploaded file. If the
+            // snapshot is still here, the controller must match its bytes.
+            if let Some(actual) = inbox_transfer::retained_seal_receipt(
+                &member,
+                ticket,
+                &received[name],
+                node,
+                &members[name].0,
+                InboxLimits::default(),
+            )
+            .map_err(|e| format!("{name}: {e}"))?
+            {
+                if actual != transfer.receipt {
+                    return Err(format!("{name}: sealed snapshot digest mismatch").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn stage_proof(&self) -> Result<String, Error> {
         let receipts = self.received.as_ref().ok_or("inbox set is not staged")?;
-        let bytes =
-            serde_json::to_vec(&("parrot-inbox-stage-v1", self.cohort, self.plan, receipts))?;
+        // A previously issued proof can already be in a committed controller journal.
+        let bytes = match self.staged_digest {
+            Some(digest) => serde_json::to_vec(&(
+                "parrot-inbox-stage-v2",
+                self.cohort,
+                self.plan,
+                receipts,
+                digest,
+            ))?,
+            None => {
+                serde_json::to_vec(&("parrot-inbox-stage-v1", self.cohort, self.plan, receipts))?
+            }
+        };
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
+
+    fn check_staged(
+        &self,
+        root: &Path,
+        node: &str,
+        members: &BTreeMap<String, (String, InboxStateMigration)>,
+    ) -> Result<Vec<inbox_transfer::StagedInbox>, Error> {
+        let receipts = self.received.as_ref().ok_or("inbox set is not staged")?;
+        if receipts.keys().ne(members.keys()) || !fs::symlink_metadata(root.join(STAGED))?.is_dir()
+        {
+            return Err("staged inbox set does not match its manifest".into());
+        }
+        let mut guards = Vec::with_capacity(members.len());
+        for (name, (path, schema)) in members {
+            let receipt = &receipts[name];
+            if !receipt.starts_with(&format!("{}:", self.tickets[name])) {
+                return Err(format!("{name}: staged inbox ticket mismatch").into());
+            }
+            guards.push(
+                inbox_transfer::lock_staged(
+                    &root.join(STAGED).join(name),
+                    receipt,
+                    node,
+                    path,
+                    *schema,
+                    InboxLimits::default(),
+                )
+                .map_err(|e| format!("{name}: {e}"))?,
+            );
+        }
+        self.check_digest(&guards)?;
+        Ok(guards)
+    }
+
+    fn check_digest(&self, guards: &[inbox_transfer::StagedInbox]) -> Result<(), Error> {
+        if self
+            .staged_digest
+            .is_some_and(|saved| saved != staged_digest(guards))
+        {
+            return Err("staged inbox snapshot digest mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+fn staged_digest(guards: &[inbox_transfer::StagedInbox]) -> [u8; 32] {
+    // Fixed-width digests in the same sorted member order as the receipt map.
+    let mut hasher = Sha256::new();
+    for guard in guards {
+        hasher.update(guard.digest());
+    }
+    hasher.finalize().into()
 }
 
 fn run(
@@ -260,6 +433,7 @@ fn run(
                 plan,
                 tickets: BTreeMap::new(),
                 received: None,
+                staged_digest: None,
                 outgoing: None,
                 cohort,
                 target_control: None,
@@ -373,6 +547,9 @@ fn run(
             return Ok(());
         }
         Action::StageProof => {
+            if link == Path::new(LOCK) {
+                group.check_staged(&root, &node, &members)?;
+            }
             println!("staged {}", group.stage_proof()?);
             return Ok(());
         }
@@ -380,43 +557,22 @@ fn run(
             if group.outgoing.is_none() || link != Path::new(RECORD) {
                 return Err("source has no sealed transfer receipts".into());
             }
-            let transfers: BTreeMap<String, Transfer> = read_json(&root.join(SEALED_TRANSFERS))?;
+            let Members(transfers) = read_json(&root.join(SEALED_TRANSFERS))?;
+            group.check_exports(&root, &node, &members, &transfers)?;
             println!("transfers {}", serde_json::to_string(&transfers)?);
             return Ok(());
         }
         Action::RememberTransfers => {
             // An inline Raft journal from an earlier runner may already have
             // the only remaining copy of these receipts after snapshot upload.
-            let tickets = group
-                .outgoing
-                .as_ref()
-                .ok_or("source has no outgoing tickets")?;
-            let transfers: BTreeMap<String, Transfer> = decode_json(std::io::stdin().lock())?;
-            if link != Path::new(RECORD) || transfers.keys().ne(tickets.keys()) {
+            let Members(transfers) = decode_json(std::io::stdin().lock())?;
+            if link != Path::new(RECORD) {
                 return Err("source exports do not cover this sealed group".into());
             }
-            for (name, transfer) in &transfers {
-                let ticket = tickets[name];
-                let digest = transfer
-                    .receipt
-                    .strip_prefix(&format!("{ticket}:"))
-                    .unwrap_or("");
-                if digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    || transfer.snapshot
-                        != root
-                            .join(STAGED)
-                            .join(name)
-                            .join(format!("inbox.sealed-{ticket}"))
-                {
-                    return Err("source export does not match the sealed member".into());
-                }
-            }
+            group.check_exports(&root, &node, &members, &transfers)?;
             match fs::symlink_metadata(root.join(SEALED_TRANSFERS)) {
                 Ok(_)
-                    if read_json::<BTreeMap<String, Transfer>>(&root.join(SEALED_TRANSFERS))?
+                    if read_json::<Members<Transfer>>(&root.join(SEALED_TRANSFERS))?.0
                         != transfers =>
                 {
                     return Err("source already has different sealed receipts".into())
@@ -451,6 +607,7 @@ fn run(
             return Err("wrong inbox set stage proof".into());
         }
         if link == Path::new(LOCK) {
+            let _guards = group.check_staged(&root, &node, &members)?;
             switch_live(&root, STAGED)?;
         }
         File::open(&root)?.sync_all()?;
@@ -477,7 +634,7 @@ fn run(
         Action::Stage(input) | Action::StageSealed(input) | Action::Receive(input) => input,
         _ => unreachable!(),
     };
-    let transfers: BTreeMap<String, Transfer> = read_json(input)?;
+    let Members(transfers): Members<Transfer> = read_json(input)?;
     if transfers.keys().ne(members.keys()) {
         return Err("transfers must cover exactly the manifest inbox set".into());
     }
@@ -492,7 +649,7 @@ fn run(
         receipts.insert(name.clone(), transfer.receipt.clone());
     }
     if matches!(action, Action::StageSealed(_)) {
-        let expected: BTreeMap<String, String> = decode_json(std::io::stdin().lock())?;
+        let Members(expected): Members<String> = decode_json(std::io::stdin().lock())?;
         if expected != receipts {
             return Err("target transfers do not match committed source receipts".into());
         }
@@ -504,23 +661,50 @@ fn run(
     {
         return Err("inbox set already received different snapshots".into());
     }
+    if !fs::symlink_metadata(&staged)?.is_dir() {
+        return Err("invalid inbox set member directory".into());
+    }
+    let private = link == Path::new(LOCK);
+    let mut guards = Vec::with_capacity(members.len());
     let mut revisions = BTreeMap::new();
-    for (name, (path, schema)) in members {
-        let transfer = &transfers[&name];
-        let revision = inbox_transfer::receive(
-            &staged.join(&name),
-            &transfer.snapshot,
-            &transfer.receipt,
-            &node,
-            &path,
-            schema,
-            InboxLimits::default(),
-        )
+    for (name, (path, schema)) in &members {
+        let transfer = &transfers[name];
+        let dir = staged.join(name);
+        let revision = if private {
+            inbox_transfer::receive_staged(
+                &dir,
+                &transfer.snapshot,
+                &transfer.receipt,
+                &node,
+                path,
+                *schema,
+                InboxLimits::default(),
+            )
+            .map(|(revision, guard)| {
+                guards.push(guard);
+                revision
+            })
+        } else {
+            inbox_transfer::receive(
+                &dir,
+                &transfer.snapshot,
+                &transfer.receipt,
+                &node,
+                path,
+                *schema,
+                InboxLimits::default(),
+            )
+        }
         .map_err(|e| format!("{name}: {e}"))?;
         revisions.insert(name, revision);
     }
-    if link == Path::new(LOCK) {
+    if private {
+        let first_stage = group.received.is_none();
         group.received = Some(receipts);
+        group.check_digest(&guards)?;
+        if first_stage && cohort.is_some() {
+            group.staged_digest = Some(staged_digest(&guards));
+        }
         save(&root, &group)?;
         if matches!(action, Action::Stage(_) | Action::StageSealed(_)) {
             println!("staged {}", group.stage_proof()?);

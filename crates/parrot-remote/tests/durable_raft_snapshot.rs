@@ -452,6 +452,14 @@ fn snapshot_term_cannot_precede_an_existing_committed_term() {
     target_env = "gnu",
     not(target_feature = "crt-static")
 ))]
+#[path = "support/exact_command.rs"]
+mod exact_command;
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
 #[test]
 fn actual_checkpoint_file_and_directory_sync_failures_fence_all_success_paths() {
     const CHILD: &str = "PARROT_SNAPSHOT_FAULT_CHILD";
@@ -529,28 +537,25 @@ fn actual_checkpoint_file_and_directory_sync_failures_fence_all_success_paths() 
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for mode in ["file", "directory"] {
         for incoming in ["no", "yes"] {
             let data = tempfile::tempdir().unwrap();
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "actual_checkpoint_file_and_directory_sync_failures_fence_all_success_paths",
-                    "--nocapture",
-                ])
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .env(CHILD, data.path())
                 .env("PARROT_SNAPSHOT_FAIL_AT", mode)
                 .env("PARROT_SNAPSHOT_INCOMING", incoming)
-                .env("LD_PRELOAD", &library)
-                .output()
-                .unwrap();
-            assert_eq!(
-                child.status.code(),
-                Some(0),
-                "sync={mode} incoming={incoming}:\n{}\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr)
-            );
+                .env("LD_PRELOAD", &library);
+            runtime.block_on(exact_command::run(
+                "actual_checkpoint_file_and_directory_sync_failures_fence_all_success_paths",
+                command,
+                std::time::Duration::from_secs(30),
+            ));
+            println!("snapshot sync failure verified: mode={mode} incoming={incoming}");
         }
     }
 }

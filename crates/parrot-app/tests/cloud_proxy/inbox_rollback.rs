@@ -3,6 +3,44 @@ use super::*;
 use parrot_remote::durable::{DurableOutbox, InboxLimits, OutboxConfig, TransactionalInbox};
 use std::path::{Path, PathBuf};
 
+// The pinned v1 application can serve counters but predates migrate-inbox.
+// Check the actual executable, including copies built in another target directory.
+async fn predates_inbox_migration(binary: &Path) -> bool {
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(binary)
+            .arg("migrate-inbox")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("legacy counter probe timed out")
+    .expect("cannot launch legacy counter probe");
+    let error = String::from_utf8_lossy(&output.stderr);
+    output.status.code() == Some(1)
+        && error.starts_with("[app] usage: parrot-app deploy|stage|retire ")
+        && !error.contains("migrate-inbox")
+}
+
+pub(super) async fn legacy_counter_runner() -> PathBuf {
+    let binary = PathBuf::from(
+        std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").expect(
+            "set PARROT_TEST_LEGACY_COUNTER_RUNNER to a separately built previous parrot-app",
+        ),
+    );
+    assert!(
+        predates_inbox_migration(&binary).await,
+        "expected the pre-migration v1 parrot-app, got {}",
+        binary.display()
+    );
+    binary
+}
+
+#[tokio::test]
+async fn current_application_cannot_stand_in_for_the_v1_counter() {
+    assert!(!predates_inbox_migration(Path::new(env!("CARGO_BIN_EXE_parrot-app"))).await);
+}
+
 async fn migrate(binary: &Path, dir: &Scratch, manifest: &AppManifest) -> std::process::Output {
     transfer_command(binary, dir, manifest, &[]).await
 }
@@ -52,7 +90,7 @@ pub(super) fn success(output: std::process::Output) -> String {
 #[ignore = "requires versioned_inbox and the previous parrot-app binary"]
 async fn sealed_state_moves_to_new_storage_and_back_to_the_previous_binary() {
     let new_bin = PathBuf::from(std::env::var_os("VERSIONED_INBOX_EXAMPLE").unwrap());
-    let old_bin = PathBuf::from(std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").unwrap());
+    let old_bin = legacy_counter_runner().await;
     let dir = Scratch::new();
     let wal = Scratch::new();
     let ca = pki::Pki::new();
@@ -211,11 +249,7 @@ pub(super) async fn send(out: &DurableOutbox, delta: u64, sequence: u64) {
 #[ignore = "requires VERSIONED_INBOX_EXAMPLE and PARROT_TEST_LEGACY_COUNTER_RUNNER"]
 async fn previous_executable_recovers_latest_state_after_manifest_rollback() {
     let new_bin = PathBuf::from(std::env::var_os("VERSIONED_INBOX_EXAMPLE").unwrap());
-    let old_bin = PathBuf::from(
-        std::env::var_os("PARROT_TEST_LEGACY_COUNTER_RUNNER").expect(
-            "set PARROT_TEST_LEGACY_COUNTER_RUNNER to a separately built previous parrot-app",
-        ),
-    );
+    let old_bin = legacy_counter_runner().await;
     let dir = Scratch::new();
     let wal = Scratch::new();
     let ca = pki::Pki::new();

@@ -1030,9 +1030,13 @@ impl ActixActorSystem {
                     status = Outcome::Failed(error);
                     reason = None;
                 }
-                remove_registration(&registry, &owner.path, &owner.control);
                 owner.control.release_creation();
-                let notification = owner.control.lifetime.finish(retirement);
+                let registry_for_finish = registry.clone();
+                let path_for_finish = owner.path.clone();
+                let control_for_finish = owner.control.clone();
+                let notification = owner.control.lifetime.finish_with(retirement, move || {
+                    remove_registration(&registry_for_finish, &path_for_finish, &control_for_finish);
+                });
                 (status, notification, reason)
             };
             tokio::pin!(work);
@@ -1052,7 +1056,8 @@ impl ActixActorSystem {
             creation_reply(&send, Err(status.clone().result().err().unwrap_or(ActorError::Stopped)));
             let observed = owner.control.death_watch.clone();
             let event = ActorTerminated { generation: observed.id(), path: owner.path.clone(), reason: reason.unwrap_or_else(|| super::lifecycle::death_reason_from_result(&status.result(), false)) };
-            let _ = tokio::join!(notification, observed.terminated(event, owner.control.timeout));
+            notification.await;
+            let _ = observed.terminated(event, owner.control.timeout).await;
         });
         Ok(Ticket {
             logical,

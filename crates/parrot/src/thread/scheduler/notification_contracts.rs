@@ -111,24 +111,11 @@ pub(super) async fn isolated_async(
     } else {
         "thread::scheduler::sharded::cancellation_contracts"
     };
-    let output = tokio::time::timeout(
+    crate::exact_child::run(
+        &format!("{module}::{name}"),
+        CHILD,
+        "1".as_ref(),
         Duration::from_secs(10),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
-            .env(CHILD, "1")
-            .env("RUST_BACKTRACE", "0")
-            .kill_on_drop(true)
-            .output(),
     )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-        "notification child failed: {}\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    .await;
 }

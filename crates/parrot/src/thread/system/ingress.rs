@@ -18,6 +18,13 @@ pub(super) struct FactoryGate(Arc<AtomicBool>);
 pub struct InboundRoots {
     system: Arc<ThreadActorSystem>,
     paths: Vec<(String, Weak<FactoryGate>)>,
+    startups: Vec<OnceLock<Option<Startup>>>,
+}
+
+struct Startup {
+    id: uuid::Uuid,
+    started: tokio::sync::watch::Receiver<bool>,
+    retired: crate::children::RetirementReceipt,
 }
 
 fn take_reservation(
@@ -84,6 +91,7 @@ impl ThreadActorSystem {
         let mut reservation = InboundRoots {
             system: self.clone(),
             paths: Vec::with_capacity(paths.len()),
+            startups: (0..paths.len()).map(|_| OnceLock::new()).collect(),
         };
         let mut roots = self.factory_roots.lock().unwrap();
         for path in paths {
@@ -103,6 +111,9 @@ impl ThreadActorSystem {
         if lifetime.is_root()
             && let Some(gate) = self.factory_roots.lock().unwrap().get(path)
         {
+            lifetime
+                .host_startup
+                .get_or_init(|| tokio::sync::watch::channel(false).0);
             lifetime
                 .ingress
                 .0
@@ -131,9 +142,74 @@ impl ActorRegistryEntry {
 }
 
 impl InboundRoots {
+    /// Wait after the entire pool has been created. Only newly bound Thread
+    /// roots participate. Custom references own their own startup protocol.
+    pub async fn wait_started(&self) -> Result<(), String> {
+        use futures::{StreamExt, stream::FuturesUnordered};
+
+        let deadline = tokio::time::Instant::now() + self.system.creation_timeout();
+        let mut activations = FuturesUnordered::new();
+        let mut retirements = FuturesUnordered::new();
+        for ((path, _), slot) in self.paths.iter().zip(&self.startups) {
+            let Some(startup) = slot
+                .get()
+                .ok_or_else(|| format!("actor {path} not confirmed"))?
+            else {
+                continue;
+            };
+            let mut started = startup.started.clone();
+            let mut retired = startup.retired.clone();
+            activations.push(async move {
+                started
+                    .wait_for(|value| *value)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| format!("actor {path} lost its initialization owner"))
+            });
+            // Keep observing this member even after it has started. Another
+            // initializer may need a resource that this member can no longer supply.
+            retirements.push(async move {
+                let _ = retired.wait_for(Option::is_some).await;
+                path
+            });
+        }
+        let timeout = tokio::time::sleep_until(deadline);
+        tokio::pin!(timeout);
+        while !activations.is_empty() {
+            tokio::select! {
+                biased;
+                Some(path) = retirements.next() => return Err(format!("actor {path} retired during initialization")),
+                Some(result) = activations.next() => result?,
+                _ = &mut timeout => return Err(format!("initialization timed out with {} pending actors", activations.len())),
+            }
+        }
+        // A previous member can stop while another is still initializing.
+        let registry = self.system.registry.read().unwrap();
+        for ((path, _), slot) in self.paths.iter().zip(&self.startups) {
+            if let Some(Some(startup)) = slot.get()
+                && !registry.get(path).is_some_and(|entry| {
+                    let lifetime = entry.lifetime();
+                    lifetime.id == startup.id && !lifetime.is_stopping()
+                })
+            {
+                return Err(format!(
+                    "actor {path} changed or stopped during initialization"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Associate only a factory's actual registered worker with its host. A
     /// custom reference without a matching runtime identity has its own ingress.
     pub fn confirm(&self, index: usize, owner: &dyn ActorRef) -> Result<(), &'static str> {
+        let startup = self.adopt(index, owner)?;
+        self.startups[index]
+            .set(startup)
+            .map_err(|_| "factory root already confirmed")
+    }
+
+    fn adopt(&self, index: usize, owner: &dyn ActorRef) -> Result<Option<Startup>, &'static str> {
         let (path, token) = self.paths.get(index).ok_or("unknown factory root")?;
         // Release only this path. Its old publications keep observing the
         // provisional gate until the identity check and adoption are finished.
@@ -147,20 +223,31 @@ impl InboundRoots {
                     entry.actor_ref(),
                     lifetime.ingress.clone(),
                     lifetime.is_root(),
+                    lifetime.host_startup.get().map(|started| Startup {
+                        id: lifetime.id,
+                        started: started.subscribe(),
+                        retired: lifetime.retirement_receipt(),
+                    }),
                 )
             })
         };
-        let Some((registered, admission, root)) = snapshot else {
-            return Ok(());
+        if matches!(
+            owner.retirement_status(),
+            parrot_api::address::RetirementStatus::Retired(_)
+        ) {
+            return Err("actor already retired during initialization");
+        }
+        let Some((registered, admission, root, startup)) = snapshot else {
+            return Ok(None);
         };
         let Some(watch) = owner.death_watch() else {
-            return Ok(());
+            return Ok(None);
         };
         if !registered
             .death_watch()
             .is_some_and(|current| current.id() == watch.id())
         {
-            return Ok(());
+            return Ok(None);
         }
         let gate = &pending.0;
         if !root
@@ -173,7 +260,7 @@ impl InboundRoots {
             return Err("a child cannot be adopted independently of its parent");
         }
         if Arc::ptr_eq(admission.0.owner.get_or_init(|| gate.clone()), gate) {
-            Ok(())
+            Ok(startup)
         } else {
             Err("worker tree already belongs to another ingress owner")
         }

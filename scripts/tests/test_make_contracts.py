@@ -4,6 +4,7 @@
 PARROT_MAKE selects another make executable; PARROT_MAKEFILE selects a frozen
 baseline. Tool shims inject process failures, without running gateways or builds.
 """
+import json
 import os
 import shlex
 import sys
@@ -39,9 +40,10 @@ class MakeContracts(unittest.TestCase):
             PARROT_MAKE_TEST_EVENTS=str(self.events),
             PARROT_MAKE_FAIL_TOOL="", PARROT_MAKE_FAIL_ARG="",
         )
-        for directory in ['interop/erlang', 'interop/jvm', 'apps/crawler-lab/erlang', 'apps/crawler-lab/jvm']:
+        for directory in ['interop/erlang', 'interop/jvm', 'interop/typescript-lite',
+                          'apps/crawler-lab/erlang', 'apps/crawler-lab/jvm']:
             (self.directory / directory).mkdir(parents=True)
-        for name in ["cargo", "erl", "erlc", "mvn", "java", "node", "python3", "launcher"]:
+        for name in ["cargo", "erl", "erlc", "mvn", "java", "node", "npm", "python3", "launcher"]:
             path = self.bin / name
             path.write_text(
                 '#!/bin/sh\n'
@@ -104,6 +106,48 @@ class MakeContracts(unittest.TestCase):
         self.assertTrue(any(line.startswith("cargo:build") for line in events), events)
         self.assertFalse(any(line.startswith("launcher:") for line in events), events)
 
+    def test_crawler_build_selection(self):
+        for name in ['apps/crawler-lab/deploy/regression.py', 'apps/crawler-lab/deploy/launcher.py',
+                     'tools/parrot-obs/process_owner.py', 'tools/parrot-obs/process_session.py']:
+            destination = self.directory / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, destination)
+        recorded = self.directory / 'launched'
+        selected = self.directory / 'custom target' / 'release' / 'crawler-lab'
+        selected.parent.mkdir(parents=True)
+        shutil.copy(self.directory / 'launcher', selected)
+        stale = self.directory / 'target/debug/crawler-lab'
+        stale.parent.mkdir(parents=True)
+        shutil.copy(selected, stale)
+        self.environment.update(PARROT_LAB_BIN=str(stale), CARGO_TARGET_DIR=str(selected.parents[1]))
+        event = json.dumps(dict(reason='compiler-artifact',
+                                target=dict(name='crawler-lab', kind=['bin'],
+                                            src_path=str(self.directory.resolve() / 'apps/crawler-lab/src/main.rs')),
+                                profile=dict(test=False), executable=str(selected)))
+        python = self.bin / 'python3'
+        python.write_text('#!/bin/sh\n'
+                          'case "$*" in *--print-application*) exec ' + shlex.quote(sys.executable) + ' "$@";;\n'
+                          '*run_integration.py*) printf "%s" "$PARROT_LAB_BIN" > launched;; esac\n')
+        (self.directory / 'launcher').write_text('#!/bin/sh\nprintf "%s" "$PARROT_LAB_BIN" > launched\n')
+        for target, option in [('test-crawler-app', 'MODE=release'), ('test-lab', 'RELEASE=1')]:
+            for output, code in [(event, 0), ('', 0), (event + '\n' + event, 0), (event, 23)]:
+                with self.subTest(target=target, records=len(output.splitlines()), code=code):
+                    recorded.unlink(missing_ok=True)
+                    self.events.unlink(missing_ok=True)
+                    (self.bin / 'cargo').write_text(
+                        '#!/bin/sh\nprintf "cargo:%s\\n" "$*" >> "$PARROT_MAKE_TEST_EVENTS"\n'
+                        'printf "%s\\n" ' + shlex.quote(output) + '\nexit ' + str(code) + '\n')
+                    result, events = self.run_make(target, option)
+                    if not code and output == event:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(recorded.read_text(), str(selected))
+                        build, = [line for line in events if line.startswith('cargo:build')]
+                        for arg in ['--locked', '--release', '--bin', 'crawler-lab']:
+                            self.assertIn(arg, build.split())
+                    else:
+                        self.failed(result)
+                        self.assertFalse(recorded.exists())
+
     def test_lab_scenario_failure_is_not_success(self):
         result, events = self.run_make("test-lab", fail_tool="launcher", fail_arg="--pages")
         self.failed(result)
@@ -137,8 +181,50 @@ class MakeContracts(unittest.TestCase):
     def test_recursive_test_target_preserves_test_failure(self):
         result, events = self.run_make("test", "MODE=fast", fail_tool="cargo", fail_arg="test")
         self.failed(result)
-        self.assertEqual([line.split(":", 1)[0] for line in events], ["cargo", "python3", "cargo"])
+        self.assertEqual([line.split(" ", 1)[0] for line in events if line.startswith("cargo:")],
+                         ["cargo:build", "cargo:test"])
+        self.assertIn('erlc:frontier.erl', events)
         self.assertTrue(events[-1].startswith("cargo:test"), events)
+
+    def test_workspace_builds_all_gateway_artifacts_before_tests(self):
+        self.performance_failure('no-performance-failure')
+        for target in ['test-fast', 'test-full', 'test-stress']:
+            with self.subTest(target=target):
+                self.events.unlink(missing_ok=True)
+                result, events = self.run_make(target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                first_test = next(i for i, line in enumerate(events) if line.startswith('cargo:test'))
+                for step in ['erlc:frontier.erl', 'python3:-c import ray',
+                             'mvn:-q -s ../../../interop/jvm/settings-central.xml package -DskipTests',
+                             'npm:run build', 'npm:run bundle']:
+                    self.assertEqual(events[:first_test].count(step), 1, events)
+                    self.assertEqual(events.count(step), 1, events)
+                self.assertTrue(any(line.startswith('erlc:parrot_gw.erl') for line in events[:first_test]))
+
+    def test_gateway_compile_failure_blocks_workspace_and_host_tests(self):
+        scopes = [('test-fast', []), ('test-full', []), ('test-stress', [])]
+        scopes.extend(('test-fast', ['CRATE=parrot-app', 'FEATURE=' + feature])
+                      for feature in ['host', 'wasm', 'dylib', 'postgres', 'default,parrot-app/host'])
+        for target, scope in scopes:
+            with self.subTest(target=target, scope=scope):
+                self.events.unlink(missing_ok=True)
+                result, events = self.run_make(target, *scope, fail_tool='erlc', fail_arg='frontier.erl')
+                self.failed(result)
+                self.assertIn('erlc:frontier.erl', events)
+                self.assertFalse(any(line.startswith('cargo:test') for line in events), events)
+
+    def test_only_workspace_prepares_both_gateway_and_business_artifacts(self):
+        for crate, feature, needs_gateway in [('parrot-app', 'default', False),
+                                               ('parrot-app', 'wasm,dylib', True),
+                                               ('parrot-api', '', False)]:
+            with self.subTest(crate=crate, feature=feature):
+                self.events.unlink(missing_ok=True)
+                result, events = self.run_make('test-fast', 'CRATE=' + crate, 'FEATURE=' + feature)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual('erlc:frontier.erl' in events, needs_gateway, events)
+                self.assertFalse(any('crawler_business_artifacts.py' in line or line.startswith('npm:')
+                                     for line in events), events)
+                self.assertTrue(events[-1].startswith('cargo:test -p ' + crate), events)
 
 
     def test_erlang_compile_failure_prevents_runtime_tests_and_cleans_temporary_beams(self):
@@ -160,13 +246,14 @@ class MakeContracts(unittest.TestCase):
                 self.assertEqual(remaining, [])
 
     def test_component_preparation_failure_prevents_cargo_tests(self):
-        for target in ['test-fast', 'test-stress']:
-            with self.subTest(target=target):
+        for target, release, profile in [('test-fast', '0', 'debug'), ('test-fast', '1', 'release'),
+                                          ('test-stress', '0', 'release')]:
+            with self.subTest(target=target, release=release):
                 self.events.unlink(missing_ok=True)
-                result, events = self.run_make(target, fail_tool='python3',
+                result, events = self.run_make(target, 'RELEASE=' + release, fail_tool='python3',
                                                fail_arg='scripts/crawler_business_artifacts.py')
                 self.failed(result)
-                self.assertTrue(any(line.startswith('python3:scripts/crawler_business_artifacts.py build') for line in events), events)
+                self.assertIn('python3:scripts/crawler_business_artifacts.py build --profile ' + profile, events)
                 self.assertFalse(any(line.startswith('cargo:test') for line in events), events)
 
     def test_erlang_targets_execute_lease_activation_once(self):
@@ -418,7 +505,8 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
             with self.subTest(progress=progress, names=names, count=count, status=status):
                 rows = [f'test {name} ... ok' for name in progress]
                 summary = f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
-                output = '\n'.join([*rows, 'successes:', *('    ' + name for name in names), '', summary])
+                output = '\n'.join([f'running {len(progress)} tests', *rows, 'successes:',
+                                    *('    ' + name for name in names), '', summary])
                 cargo.write_text('#!/bin/sh\n' + 'printf "%s\\n" ' + shlex.quote(output) + f'\nexit {status}\n')
                 cargo.chmod(0o755)
                 result, _ = self.run_make('check-m4-perf')
@@ -602,6 +690,75 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         self.failed(result)
         self.assertIn('delivery failed', result.stdout)
 
+    def test_host_gate_requires_real_jvm_cases_and_unfiltered_runs(self):
+        tests = self.prepare_cargo_fixture()
+        (self.directory / 'Cargo.toml').write_text(
+            '[package]\nname="parrot-app"\nversion="0.1.0"\nedition="2021"\n[features]\nhost=[]\n'
+        )
+        (self.directory / 'src').mkdir()
+        (self.directory / 'src/lib.rs').write_text(
+            'mod assemble { mod tests { #[test] fn assemble_dependency_order() {} } }'
+        )
+        for target, case in [
+            ('test_assemble_helper', 'one_component_assembles_and_echoes'),
+            ('application_admission', 'assembly_rejects_loose_plan_and_mutated_plan_before_any_host_callback'),
+            ('application_ref_disposal', 'cancelled_wire_resolution_retains_owned_references'),
+            ('host_ref_disposal', 'buffered_handoff_disposal_keeps_retirement_owned'),
+            ('chaos_scenarios', 'chaos_diff_dual_kill'),
+        ]:
+            (tests / (target + '.rs')).write_text(f'#[test] fn {case}() {{}}')
+        wiring = (
+            'actual_cli_consumes_file_overlay_and_serves_then_shuts_down',
+            'actual_cli_gateway_limit_rejects_second_component_and_rolls_back',
+            'actual_cli_shutdown_finishes_accepted_jvm_write_before_exit',
+            'actual_cli_sigint_cancels_first_deployment',
+            'actual_cli_sigint_cancels_partial_deployment',
+            'actual_cli_sigterm_cancels_first_deployment',
+            'actual_cli_sigterm_cancels_partial_deployment',
+            'gateway_shutdown_retries_only_unfinished_pool_work',
+            'gateway_shutdown_seals_routes_while_another_jvm_is_initializing',
+            'real_jvm_components_preserve_config_version_instances_and_stop_isolation',
+        )
+        hooks = 'real_jvm_child_hooks_round_trip_every_phase_for_every_instance'
+        self.environment['CARGO_NET_OFFLINE'] = 'true'
+        subprocess.run([self.bin / 'cargo', 'generate-lockfile', '--offline'],
+                       cwd=self.directory, env=self.environment, check=True)
+        for missing in [wiring[0], wiring[-1], hooks, None]:
+            with self.subTest(missing=missing):
+                for target, cases in [('application_wiring', wiring), ('application_lifecycle', [hooks])]:
+                    # An unrelated test may print the missing name, including a fake success list.
+                    rows = [f'#[test] fn unrelated() {{ println!("successes:\\n    {missing}"); }}']
+                    rows.extend(f'#[test] #[ignore] fn {name}() {{}}' for name in cases if name != missing)
+                    (tests / (target + '.rs')).write_text('\n'.join(rows))
+                result, _ = self.run_make('test-app-host')
+                if missing:
+                    self.failed(result)
+                    self.assertIn('Missing required libtest cases: ' + missing, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # A runner may still filter other cases while every required name passes.
+        runner = self.bin / 'filter-host'
+        runner.write_text('#!/bin/sh\nexec "$@" --skip unrelated\n')
+        runner.chmod(0o755)
+        host = subprocess.check_output(['rustc', '-vV'], text=True).split('host: ')[1].splitlines()[0]
+        self.environment['CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'] = str(runner)
+        result, _ = self.run_make('test-app-host')
+        self.failed(result)
+        self.assertIn('filtered out', result.stderr)
+
+    def test_named_gate_rejects_truncated_or_invalid_summary_timing(self):
+        start = ('running 1 test\ntest target ... ok\nsuccesses:\n    target\n\n'
+                 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
+        for suffix in ['', ' finished in 0.', ' finished in NaNs', ' finished in -1.00s',
+                       ' finished in 0.00s garbage']:
+            with self.subTest(suffix=suffix):
+                result = subprocess.run(
+                    [sys.executable, ROOT / 'scripts/require_libtest_cases.py', '--exact', 'target'],
+                    input=start + suffix + '\n', text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('inconsistent final libtest', result.stderr)
+
     def test_named_gate_requires_each_summary_to_have_its_own_case_list(self):
         def report(*cases):
             return ('successes:\n' + ''.join(f'    {name}\n' for name in cases)
@@ -611,14 +768,20 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         child = report('child')
         parent = report('parent')
         for log, names, accepted in [
-            (child + parent, ['--exact', 'parent'], True),
-            (child + parent, ['child'], False),
-            (child + parent.splitlines(keepends=True)[-1], ['child'], False),
-            (child + '\nrunning 1 test\n', ['child'], False),
-            (report('parent', 'other'), ['--exact', 'parent'], False),
-            (report('parent', 'other'), ['parent'], True),
-            (report('parent', 'parent'), ['--exact', 'parent'], False),
-            (report('other'), ['--exact', 'parent'], False),
+            ('running 1 test\n' + child + parent, ['--exact', 'parent'], True),
+            ('running 1 test\n' + parent, ['--unfiltered', 'parent'], False),
+            (parent.replace('3 filtered', '0 filtered'), ['--unfiltered', 'parent'], False),
+            ('running 2 tests\n' + parent.replace('3 filtered', '0 filtered'),
+             ['--unfiltered', 'parent'], False),
+            ('running 1 test\n' + child + parent.replace('3 filtered', '0 filtered'),
+             ['--unfiltered', 'parent'], True),
+            ('running 1 test\n' + child + parent, ['child'], False),
+            ('running 1 test\n' + child + parent.splitlines(keepends=True)[-1], ['child'], False),
+            ('running 1 test\n' + child + '\nrunning 1 test\n', ['child'], False),
+            ('running 2 tests\n' + report('parent', 'other'), ['--exact', 'parent'], False),
+            ('running 2 tests\n' + report('parent', 'other'), ['parent'], True),
+            ('running 2 tests\n' + report('parent', 'parent'), ['--exact', 'parent'], False),
+            ('running 1 test\n' + report('other'), ['--exact', 'parent'], False),
         ]:
             with self.subTest(log=log, names=names):
                 result = subprocess.run([sys.executable, ROOT / 'scripts/require_libtest_cases.py', *names],

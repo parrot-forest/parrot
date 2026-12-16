@@ -8,6 +8,7 @@ use std::{
 };
 
 struct State {
+    init_delay: Duration,
     stage: usize,
     bad_drop: bool,
     custom: bool,
@@ -91,6 +92,14 @@ impl Actor for Owner {
     fn use_async_handler(&self) -> bool {
         true
     }
+    fn init<'a>(&'a mut self, _: &'a mut Self::Context) -> BoxedFuture<'a, ActorResult<()>> {
+        Box::pin(async move {
+            if !self.0.init_delay.is_zero() {
+                tokio::time::sleep(self.0.init_delay).await;
+            }
+            Ok(())
+        })
+    }
     fn receive_message<'a>(
         &'a mut self,
         command: BoxedMessage,
@@ -168,8 +177,29 @@ impl Drop for Owner {
     }
 }
 async fn exercise(mode: usize, custom: bool, stage: usize, bad_drop: bool, factory: bool) {
+    exercise_after_init(mode, custom, stage, bad_drop, factory, Duration::ZERO).await;
+}
+
+#[actix::test]
+async fn sharded_slow_start_still_exercises_finished_timeout() {
+    exercise_after_init(3, false, 2, false, false, Duration::from_millis(150)).await;
+}
+
+async fn exercise_after_init(
+    mode: usize,
+    custom: bool,
+    stage: usize,
+    bad_drop: bool,
+    factory: bool,
+    init_delay: Duration,
+) {
+    // Allow setup to finish independently of the short callback deadline.
+    let limits = SystemTimeouts {
+        actor_creation: WAIT,
+        ..timeouts()
+    };
     let system = if mode < 2 {
-        System::new(mode == 0).await
+        System::with_timeouts(mode == 0, limits).await
     } else {
         System::Thread(
             ThreadActorSystem::with_guardian_and_timeouts(
@@ -186,13 +216,14 @@ async fn exercise(mode: usize, custom: bool, stage: usize, bad_drop: bool, facto
                     ..Default::default()
                 },
                 guardian(),
-                timeouts(),
+                limits,
             )
             .await
             .unwrap(),
         )
     };
     let state = Arc::new(State {
+        init_delay,
         stage,
         custom,
         bad_drop,

@@ -390,27 +390,14 @@ async fn isolated(name: &str, mode: u8) {
         return;
     }
     for kind in 0..3 {
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, kind.to_string())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(15), command.output())
-            .await
-            .expect("registry worker stalled")
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let executed = stdout
-            .lines()
-            .filter(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-            .count();
-        assert!(
-            output.status.success() && executed == 1,
-            "mode={mode} kind={kind} status={}\n{}\n{}",
-            output.status,
-            stdout,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(
+            name,
+            KEY,
+            kind.to_string().as_ref(),
+            Duration::from_secs(15),
+        )
+        .await;
+        println!("child notification verified: mode={mode} kind={kind}");
     }
 }
 macro_rules! contract {
@@ -446,4 +433,55 @@ async fn healthy_identity_and_lifecycle_remain_valid() {
     lifetime.wait().await.unwrap();
     assert!(scope.view().is_empty());
     assert_eq!(scope.slots.available_permits(), MAX_CHILDREN);
+}
+
+#[tokio::test]
+async fn registration_cleanup_runs_after_membership_and_outside_publication_lock() {
+    let (scope, counts) = fixture();
+    let lifetime = admit(&scope, &counts, &Arc::new(()), 0, 0);
+    let writer = lifetime.clone();
+    let (start, ready) = std::sync::mpsc::channel();
+    let (done, written) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        ready.recv().unwrap();
+        writer.release_publication(Ok(()));
+        let _ = done.send(());
+    });
+    let receipt = lifetime.retirement_receipt();
+    lifetime
+        .finish_with(Ok(()), move || {
+            assert!(scope.view().is_empty());
+            assert!(receipt.borrow().is_none());
+            start.send(()).unwrap();
+            written
+                .recv_timeout(Duration::from_secs(3))
+                .expect("registration cleanup held the creation publication lock");
+        })
+        .await;
+    worker.join().unwrap();
+    lifetime.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpublished_child_keeps_membership_and_registration_until_creation_settles() {
+    let (scope, counts) = fixture();
+    let lifetime = admit(&scope, &counts, &Arc::new(()), 0, 0);
+    lifetime.hold_publication();
+    let retired_scope = scope.clone();
+    let (removed, mut registration) = tokio::sync::oneshot::channel();
+    let mut finish = lifetime.finish_with(Ok(()), move || {
+        assert!(retired_scope.view().is_empty());
+        removed.send(()).unwrap();
+    });
+    assert!(futures::poll!(&mut finish).is_pending());
+    assert_eq!(scope.view().len(), 1);
+    assert!(matches!(
+        registration.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(lifetime.retirement_receipt().borrow().is_none());
+    lifetime.release_publication(Err(ActorReceipt::from_error(ActorError::Stopped)));
+    finish.await;
+    registration.await.unwrap();
+    assert!(matches!(lifetime.wait().await, Err(ActorError::Stopped)));
 }

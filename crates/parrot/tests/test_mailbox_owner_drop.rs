@@ -3,6 +3,9 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "../../parrot-remote/tests/support/exact_report.rs"]
+mod exact_report;
+
 use parrot::thread::{
     BackpressureStrategy, MailboxError,
     envelope::AskEnvelope,
@@ -223,7 +226,8 @@ fn isolated(name: &str, body: impl FnOnce()) {
         .unwrap();
     let mut child = Child(
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
+            .args(exact_report::args(name))
+            .env_remove("RUST_TEST_NOCAPTURE")
             .env("PARROT_MAILBOX_DROP_CHILD", name)
             .env("RUST_BACKTRACE", "0")
             .stdout(output.try_clone().unwrap())
@@ -247,7 +251,7 @@ fn isolated(name: &str, body: impl FnOnce()) {
                 1,
                 "child must execute the actual contract exactly once"
             );
-            assert!(output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+            exact_report::verify(name, &output, "");
             if name.contains("_diagnostic_") {
                 for marker in [
                     "MAILBOX_DIAGNOSTIC_CONTROL_OK",

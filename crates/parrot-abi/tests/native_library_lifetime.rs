@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A child process tests the last library owner, including its C finalizer.
 //! A crash/early unmap must fail the parent test, never kill the test harness.
 #![cfg(all(feature = "loader", any(target_os = "linux", target_os = "macos")))]
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 use parrot_abi::{DylibLoader, UnloadError};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +89,108 @@ fn child(mode: &str) {
     watchdog.join().unwrap();
 }
 
+fn compile(image: &std::path::Path, define: &str) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lifetime.c");
+    let output = std::process::Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC"])
+        .arg(if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        })
+        .args((!define.is_empty()).then(|| format!("-D{define}")))
+        .arg(source)
+        .arg("-o")
+        .arg(image)
+        .output()
+        .expect("C compiler required for the independent ABI fixture");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn metadata(define: &str, check: impl Fn(Result<parrot_abi::DylibHandle, parrot_abi::LoadError>)) {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir
+        .path()
+        .join(format!("meta.{}", std::env::consts::DLL_EXTENSION));
+    compile(&image, define);
+    let bytes = std::fs::read(&image).unwrap();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let snapshot =
+        parrot_abi::NativeArtifact::prepare(&image, &digest, Default::default()).unwrap();
+    // SAFETY: trusted C fixture with static metadata storage and valid hooks.
+    // The negative cases change only the exported name or checked metadata fields.
+    check(unsafe { DylibLoader::load(&image, &digest) });
+    std::fs::remove_file(image).unwrap();
+    check(unsafe { snapshot.load() });
+}
+
+#[test]
+fn current_metadata_loads_from_original_and_retained_copy() {
+    metadata("", |result| assert_eq!(result.unwrap().name, "lifetime"));
+}
+
+#[test]
+fn incompatible_metadata_preserves_both_versions() {
+    use parrot_abi::{LoadError, PARROT_ABI_VERSION};
+    assert_eq!(PARROT_ABI_VERSION, 1);
+    metadata("FIXTURE_METADATA=2,1,NULL,0", |result| {
+        assert_eq!(
+            result.unwrap_err(),
+            LoadError::AbiVersion { dylib: 2, host: 1 }
+        );
+    });
+    metadata("FIXTURE_METADATA=1,2,NULL,0", |result| {
+        assert_eq!(
+            result.unwrap_err(),
+            LoadError::ParrotMin { min: 2, host: 1 }
+        );
+    });
+}
+
+#[test]
+fn absent_metadata_reports_lookup_failure() {
+    metadata("PARROT_ABI_META=OTHER_EXPORT", |result| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, parrot_abi::LoadError::Symbol(_)));
+        let text = error.to_string();
+        assert!(
+            text.contains("PARROT_ABI_META") && text.contains("lookup failed"),
+            "{text}"
+        );
+    });
+}
+
+fn invalid_name(define: &str, reason: &str) {
+    metadata(define, |result| {
+        let error = result.unwrap_err();
+        assert!(matches!(error, parrot_abi::LoadError::Symbol(_)));
+        let text = error.to_string();
+        assert!(
+            text.contains("PARROT_ABI_META") && text.contains(reason),
+            "{text}"
+        );
+        assert!(
+            !text.contains("missing") && !text.contains("lookup failed"),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn nonempty_null_name_is_distinct_from_missing_metadata() {
+    invalid_name("FIXTURE_METADATA=1,1,NULL,1", "null");
+}
+
+#[test]
+fn invalid_utf8_is_distinct_from_missing_metadata() {
+    invalid_name(r#"FIXTURE_METADATA=1,1,(const uint8_t *)"\xff",1"#, "UTF-8");
+}
+
 #[test]
 fn last_library_owner_survives_timeout_and_cancellation() {
     if let Ok(mode) = std::env::var("PARROT_NATIVE_LIFETIME_CHILD") {
@@ -106,59 +212,22 @@ fn last_library_owner_survives_timeout_and_cancellation() {
     } else {
         "lifetime.so"
     });
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lifetime.c");
-    let output = std::process::Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC"])
-        .arg(if cfg!(target_os = "macos") {
-            "-dynamiclib"
-        } else {
-            "-shared"
-        })
-        .arg(source)
-        .arg("-o")
-        .arg(&image)
-        .output()
-        .expect("C compiler required for the independent ABI fixture");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compile(&image, "");
     for mode in ["timeout", "cancel"] {
-        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "last_library_owner_survives_timeout_and_cancellation",
-                "--nocapture",
-            ])
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .env("PARROT_NATIVE_LIFETIME_CHILD", mode)
-            .env("PARROT_NATIVE_LIFETIME_IMAGE", &image)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Allows macOS's first executable verification; the native gate itself
-        // has a separate 10-second watchdog and cannot pass via that fallback.
-        let end = Instant::now() + Duration::from_secs(300);
-        while process.try_wait().unwrap().is_none() {
-            if Instant::now() >= end {
-                let _ = process.kill();
-                let _ = process.wait();
-                panic!("native lifetime child {mode} timed out");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let output = process.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success()
-                && stdout.lines().any(|line| {
-                    line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
-                }),
-            "child {mode}: {:?}\n{}\n{}",
-            output.status,
-            stdout,
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .env("PARROT_NATIVE_LIFETIME_IMAGE", &image);
+        // The native gate has its own 10-second watchdog. Allow first-time macOS image verification.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exact_command::run(
+                "last_library_owner_survives_timeout_and_cancellation",
+                command,
+                Duration::from_secs(300),
+            ));
+        println!("native lifetime verified: {mode}");
     }
 }

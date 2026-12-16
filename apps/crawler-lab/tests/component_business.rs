@@ -1,5 +1,5 @@
 //! Executes the actual built ABI library and Wasm component through public hosts.
-//! Build both with `make build-crawler-business` before running this test.
+//! Build both with `make build-crawler-business` before running this test. For Release, add `RELEASE=1`.
 #[path = "../src/cli.rs"]
 #[allow(dead_code)]
 mod cli;
@@ -21,7 +21,7 @@ fn forms() -> Vec<cli::Hub> {
         .expect("Python 3 is required to verify business build receipts");
     assert!(
         output.status.success(),
-        "business artifact verification failed: {}. Build first with make build-crawler-business",
+        "business artifact verification failed: {}. Rebuild with make build-crawler-business (RELEASE=1 for Release tests)",
         String::from_utf8_lossy(&output.stderr)
     );
     let artifacts: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -188,4 +188,53 @@ async fn real_artifact_digest_mismatch_is_rejected() {
             }
         }
     }
+}
+
+#[test]
+fn loaded_native_hub_rejects_work_after_drain_and_replacement_starts_fresh() {
+    use parrot_abi::{AbiMsg, AbiReplyBuf, DylibLoader, ABI_ERR_STATE};
+    let (path, digest) = forms()
+        .into_iter()
+        .find_map(|form| match form {
+            cli::Hub::Dylib { path, digest } => Some((path, digest)),
+            _ => None,
+        })
+        .unwrap();
+    // The build receipt above identifies the locally compiled, trusted component.
+    let handle = unsafe { DylibLoader::load(path.as_ref(), &digest) }.unwrap();
+    let loader = DylibLoader;
+    let first = loader.construct(&handle, "{}").unwrap();
+    let request =
+        crawler_lab_core::encode_request(1, &[(0, crawler_lab_core::url_of(0), 0)]).unwrap();
+    let tick = |instance| {
+        let mut bytes = [0; 4096];
+        let mut out = AbiReplyBuf::new(&mut bytes);
+        // Instances used here remain live on this handle, with sequential access.
+        let result = unsafe {
+            loader.handle_msg(
+                &handle,
+                instance,
+                AbiMsg::new("crawl/Tick", &request),
+                &mut out,
+            )
+        };
+        match result {
+            Ok(()) => Ok(Tick::decode(&bytes[..out.written as usize]).unwrap()),
+            Err(error) => {
+                assert_eq!(out.written, 0);
+                Err(error.0)
+            }
+        }
+    };
+    let initial = tick(first).unwrap();
+    assert_eq!(
+        (initial.sequence, initial.fetched, initial.pages.len()),
+        (1, 1, 1)
+    );
+    unsafe { loader.drain_instance(&handle, first) }.unwrap();
+    assert_eq!(tick(first), Err(ABI_ERR_STATE));
+    let replacement = loader.construct(&handle, "{}").unwrap();
+    assert_eq!(tick(replacement).unwrap(), initial);
+    assert_eq!(tick(first), Err(ABI_ERR_STATE));
+    loader.unload_blocking(handle).unwrap();
 }

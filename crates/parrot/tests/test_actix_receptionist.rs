@@ -1,4 +1,7 @@
 //! Managed Actix actors must use the same receptionist publication as the facade.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::{
     actix::{ActixActor, ActixActorSystem, ActixContext},
     system::{ParrotActorSystem, ReceptionistGateway},
@@ -18,7 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -153,15 +156,6 @@ async fn stream(actor: &BoxedActorRef) -> ReceptionistStream {
         .expect("configured actor must forward receptionist subscriptions")
 }
 
-struct Child(std::process::Child);
-impl Drop for Child {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
 fn isolated(name: &str, future: impl std::future::Future<Output = ()>) {
     if std::env::var("PARROT_ACTIX_RECEPTIONIST_CASE")
         .ok()
@@ -171,22 +165,12 @@ fn isolated(name: &str, future: impl std::future::Future<Output = ()>) {
         actix::System::new().block_on(future);
         return;
     }
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_ACTIX_RECEPTIONIST_CASE", name)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_ACTIX_RECEPTIONIST_CASE",
+        name.as_ref(),
+        Duration::from_secs(30),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success(), "child contract failed: {name}: {status}");
-            return;
-        }
-        assert!(Instant::now() < deadline, "child watchdog expired: {name}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 async fn roundtrip(gateway_first: bool, neutral: bool) {
     let f = facade().await;

@@ -317,12 +317,9 @@ async fn bench_concurrent_ask(
             let mut local = Vec::with_capacity(per_task as usize);
             for i in 0..per_task {
                 let t0 = Instant::now();
-                let r = ar
-                    .ask(Echo {
-                        value: i + c as u64,
-                    })
-                    .await?;
-                assert_eq!(r, i + c as u64);
+                let id = suite::request_id(c as u64, per_task, i);
+                let r = ar.ask(Echo { value: id }).await?;
+                assert_eq!(r, id);
                 local.push(t0.elapsed().as_micros());
             }
             anyhow::Ok(local)
@@ -480,26 +477,31 @@ fn thread_engine_full_suite() {
         let expected = oracle::prepare(std::thread::available_parallelism().unwrap().get());
         let (_parrot, ts) = setup().await.expect("setup");
         let scope = ActorScope::default();
+        let mut counts = suite::FinalCounts::default();
         let result = std::panic::AssertUnwindSafe(async {
 
         // ---------- 1. Echo ask 基线 ----------
         let ops = Arc::new(AtomicU64::new(0));
+        counts.expect("sequential", &ops, 1000);
         let cpu_sink = Arc::new(AtomicU64::new(0));
         let a1 = spawn_actor(&scope, &ts, "/bench/echo", ops.clone(), cpu_sink.clone()).await;
         bench_sequential_ask(&report, "seq-ask-echo-1k", a1.as_ref(), Echo { value: 0 }, 1_000).await.unwrap();
         scope.cleanup().await?;
 
         let ops2 = Arc::new(AtomicU64::new(0));
+        counts.expect("concurrent c8", &ops2, 8000);
         let a2 = spawn_actor(&scope, &ts, "/bench/echo2", ops2.clone(), cpu_sink.clone()).await;
         bench_concurrent_ask(&report, "conc-ask-echo-c8-m1000", a2, 8, 1_000).await.unwrap();
         scope.cleanup().await?;
 
         let ops3 = Arc::new(AtomicU64::new(0));
+        counts.expect("concurrent c64", &ops3, 12800);
         let a3 = spawn_actor(&scope, &ts, "/bench/echo3", ops3.clone(), cpu_sink.clone()).await;
         bench_concurrent_ask(&report, "conc-ask-echo-c64-m200", a3, 64, 200).await.unwrap();
         scope.cleanup().await?;
         // ---------- 2. request/reply throughput ----------
         let ops4 = Arc::new(AtomicU64::new(0));
+        counts.expect("request", &ops4, 100000);
         spawn_actor(&scope, &ts, "/bench/tell", ops4.clone(), cpu_sink.clone()).await;
         bench_request_throughput(&report, "request-echo-100k", &ts, "/bench/tell", 100_000, ops4.clone()).await.unwrap();
 
@@ -507,6 +509,7 @@ fn thread_engine_full_suite() {
         // ---------- 3. CPU 密集 ----------
         // 单 actor 串行 CPU：每次200000迭代
         let ops5 = Arc::new(AtomicU64::new(0));
+        counts.expect("serial CPU", &ops5, 400);
         let a5 = spawn_actor(&scope, &ts, "/bench/cpu1", ops5.clone(), cpu_sink.clone()).await;
         {
             let mut samples = Vec::new();
@@ -534,6 +537,7 @@ fn thread_engine_full_suite() {
         {
             scope.cleanup().await?;
             let ops_multi = Arc::new(AtomicU64::new(0));
+            counts.expect("parallel CPU", &ops_multi, 3200);
             let mut refs = Vec::new();
             for i in 0..64 {
                 let p = format!("/bench/cpu-parallel-{}", i);
@@ -574,6 +578,7 @@ fn thread_engine_full_suite() {
         // ---------- 4. 高压边界：邮箱洪泛 ----------
         {
             let ops_flood = Arc::new(AtomicU64::new(0));
+            counts.expect("flood", &ops_flood, 500000);
             spawn_actor(&scope, &ts, "/bench/flood", ops_flood.clone(), cpu_sink.clone()).await;
             let actor = ts.get_actor_ref("/bench/flood").unwrap();
             let n = 500_000u64;
@@ -584,7 +589,8 @@ fn thread_engine_full_suite() {
                 let ar = actor.clone_boxed();
                 jhs.push(tokio::spawn(async move {
                     for i in 0..(n / 4) {
-                        checked_u64(ar.as_ref(), Box::new(Echo { value: i + p }), i + p).await?;
+                        let id = suite::request_id(p, n / 4, i);
+                        checked_u64(ar.as_ref(), Box::new(Echo { value: id }), id).await?;
                     }
                     anyhow::Ok(())
                 }));
@@ -630,6 +636,7 @@ fn thread_engine_full_suite() {
         // ---------- 6. 停止后发送边界 ----------
         {
             let ops_s = Arc::new(AtomicU64::new(0));
+            counts.expect("send after stop", &ops_s, 0);
             let asref = spawn_actor(&scope, &ts, "/bench/stop", ops_s.clone(), cpu_sink.clone()).await;
             scope.cleanup().await?;
             let r = asref.send(Box::new(Echo { value: 1 }) as BoxedMessage).await;
@@ -687,6 +694,7 @@ fn thread_engine_full_suite() {
         // ---------- 8. 长时程任务（分片 CPU） ----------
         {
             let ops_l = Arc::new(AtomicU64::new(0));
+            counts.expect("long CPU", &ops_l, 2);
             let al = spawn_actor(&scope, &ts, "/bench/longrun", ops_l.clone(), cpu_sink.clone()).await;
             let start = Instant::now();
             // 一次 2 秒级别的计算（约 2G 迭代）；显式放宽超时以覆盖长时程
@@ -773,6 +781,7 @@ fn thread_engine_full_suite() {
         // Thread 引擎的 receive_message 是 async fn，可以在 handler 内做真实 IO 等待。
         {
             let io_done = Arc::new(AtomicU64::new(0));
+            counts.expect("async IO", &io_done, 1280);
             // 独立的 IO actor 类型：handler 内 sleep 10ms（模拟 IO 等待）
             // 64 actors × 20 requests × 10ms async IO; observe actual elapsed time.
             let mut refs = Vec::new();
@@ -863,10 +872,13 @@ fn thread_engine_full_suite() {
         scope.cleanup().await?;
         // ---------- E1. Caller-mediated pair of requests ----------
         {
-            let ops_p = Arc::new(AtomicU64::new(0));
-            let pa = spawn_actor(&scope, &ts, "/bench/e1/pa", ops_p.clone(), cpu_sink.clone()).await;
-            let pb = spawn_actor(&scope, &ts, "/bench/e1/pb", ops_p.clone(), cpu_sink.clone()).await;
             const BOUNCES: u64 = 10_000;
+            let first = Arc::new(AtomicU64::new(0));
+            let second = Arc::new(AtomicU64::new(0));
+            counts.expect("first actor", &first, BOUNCES);
+            counts.expect("second actor", &second, BOUNCES);
+            let pa = spawn_actor(&scope, &ts, "/bench/e1/pa", first, cpu_sink.clone()).await;
+            let pb = spawn_actor(&scope, &ts, "/bench/e1/pb", second, cpu_sink.clone()).await;
             let mut samples = Vec::with_capacity(BOUNCES as usize / 10);
             let start = Instant::now();
             // Both requests are initiated by the caller.
@@ -874,6 +886,7 @@ fn thread_engine_full_suite() {
             while i < BOUNCES {
                 let t0 = Instant::now();
                 let va = pa.ask(Echo { value: i }).await?;
+                assert_eq!(va, i, "first actor changed the payload");
                 let vb = pb.ask(Echo { value: va }).await?;
                 assert_eq!(vb, i);
                 if i.is_multiple_of(10) { samples.push(t0.elapsed().as_micros()); }
@@ -898,6 +911,7 @@ fn thread_engine_full_suite() {
             // （handler 内自 ask 会死锁邮箱，故用外部驱动的退化链式衡量
             // "对同一 actor 连续 request/reply" 的引擎开销。）
             let ops_c = Arc::new(AtomicU64::new(0));
+            counts.expect("chain", &ops_c, 40000);
             let ca = spawn_actor(&scope, &ts, "/bench/e2/chain", ops_c.clone(), cpu_sink.clone()).await;
             const CHAIN_TICKS: u64 = 20_000;
             let start = Instant::now();
@@ -935,6 +949,7 @@ fn thread_engine_full_suite() {
             let iters_per_msg: u64 = 170_000; // fixed iterations, not a duration guarantee
 
             let ops_cons = Arc::new(AtomicU64::new(0));
+            counts.expect("slow consumer", &ops_cons, 80000);
             let consumer = spawn_actor(&scope, &ts, "/bench/e3/slow", ops_cons.clone(), cpu_sink.clone()).await;
 
             let start = Instant::now();
@@ -972,7 +987,7 @@ fn thread_engine_full_suite() {
                     "8 producers × 5000 × 170000-iteration requests into ONE consumer; send-all={:.2}s; drain={} backlog≈{:.0}k",
                     send_elapsed.as_secs_f64(),
                     if drained { "ok" } else { "TIMEOUT" },
-                    (target - (ops_cons.load(Ordering::Relaxed) / 2)) as f64 / 1000.0,
+                    target.saturating_sub(ops_cons.load(Ordering::Relaxed) / 2) as f64 / 1000.0,
                 ),
             });
         }
@@ -1018,13 +1033,12 @@ fn thread_engine_full_suite() {
 
 
         scope.cleanup().await?;
-        anyhow::ensure!(report.results.lock().unwrap().len() == 20, "all scenarios must execute");
         println!("[stress-owners] thread created={} destroyed={}", scope.counts().0, scope.counts().1);
-        report.verify()
+        report.verify_full("thread")
         }).catch_unwind().await;
         let shutdown = _parrot.internal_shutdown().await;
         match result {
-            Ok(result) => { shutdown?; result?; report.save(std::env::var_os("PARROT_STRESS_REPORT").unwrap_or_else(|| "/tmp/parrot_bench_thread.md".into())) },
+            Ok(result) => { shutdown?; result?; counts.verify().map_err(anyhow::Error::msg)?; report.save(std::env::var_os("PARROT_STRESS_REPORT").unwrap_or_else(|| "/tmp/parrot_bench_thread.md".into())) },
             Err(panic) => { shutdown.expect("cleanup after failed stress run"); std::panic::resume_unwind(panic) },
         }
     }).unwrap();

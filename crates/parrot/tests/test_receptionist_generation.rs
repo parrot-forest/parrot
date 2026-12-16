@@ -1,4 +1,7 @@
 //! Real engine generations, including failures, escaped writes and replacement gateways.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::{
     actix::{ActixActor, ActixActorSystem, ActixContext},
     system::ParrotActorSystem,
@@ -378,22 +381,10 @@ fn actix_generation_retirement() {
         actix::System::new().block_on(matrix(&[3]));
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "actix_generation_retirement", "--nocapture"])
-        .env("PARROT_GENERATION_CHILD", "1")
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("Actix generation watchdog");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        "actix_generation_retirement",
+        "PARROT_GENERATION_CHILD",
+        "1".as_ref(),
+        Duration::from_secs(90),
+    );
 }

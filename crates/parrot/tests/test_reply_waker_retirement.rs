@@ -1,4 +1,7 @@
 //! Returning a reply and retiring its last notification owner are independent.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::Future;
 use parrot::thread::envelope::AskEnvelope;
 use std::{
@@ -9,7 +12,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Wake, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -39,60 +42,32 @@ impl Drop for Notification {
     }
 }
 
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn reply_probe_rejects_premature_success() {
+    isolated("reply_probe_rejects_premature_success", || {
+        use std::io::Write;
+        // Bypass libtest capture, as a nested program can do before an early exit.
+        writeln!(
+            std::io::stdout(),
+            "\nsuccesses:\n    reply_probe_rejects_premature_success\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+        )
+        .unwrap();
+        std::process::exit(0);
+    });
+}
+
 fn isolated(name: &str, body: impl FnOnce()) {
     if std::env::var("PARROT_REPLY_RETIREMENT_CHILD").as_deref() == Ok(name) {
         body();
         return;
     }
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    fn read(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut output = String::new();
-            pipe.read_to_string(&mut output).unwrap();
-            output
-        })
-    }
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_REPLY_RETIREMENT_CHILD", name)
-            .env("RUST_BACKTRACE", "0")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_REPLY_RETIREMENT_CHILD",
+        name.as_ref(),
+        Duration::from_secs(20),
     );
-    let stdout = read(child.0.stdout.take().unwrap());
-    let stderr = read(child.0.stderr.take().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let stdout = stdout.join().unwrap();
-            let stderr = stderr.join().unwrap();
-            assert!(
-                status.success(),
-                "reply retirement child failed: {status}\n{stdout}\n{stderr}"
-            );
-            assert!(
-                stdout.contains("1 passed; 0 failed; 0 ignored;"),
-                "child must execute one case: {stdout}"
-            );
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reply retirement child timed out"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn received(mode: u8) {

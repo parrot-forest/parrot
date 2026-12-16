@@ -176,8 +176,10 @@ fn oversized_node_snapshot_rejects_without_duplicating_resident_payloads() {
 
 #[test]
 fn compressed_blocks_validate_frame_boundaries_counts_and_order() {
-    let mut sm = DirectoryState::<CompactNodes>::default();
-    sm.version = 1;
+    let mut sm = DirectoryState::<CompactNodes> {
+        version: 1,
+        ..Default::default()
+    };
     let encode = |sm: &DirectoryState<CompactNodes>| {
         blocks::encode_compressed(
             1,

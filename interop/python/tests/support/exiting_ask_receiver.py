@@ -26,7 +26,9 @@ def main():
     def count(key, payload):
         assert current_parent() is not None and payload == b'\x0e'
         if phase == 'ray-graceful':
-            (root / 'worker.pid').write_text(str(os.getpid()))
+            import psutil
+            worker = psutil.Process()
+            (root / 'worker.json').write_text(json.dumps([worker.pid, worker.create_time()]))
         journal('entered 7')
         if phase in ('reply', 'kill-after'):
             journal('committed 7')
@@ -45,17 +47,19 @@ def main():
     if phase == 'ray-graceful':
         import ray
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from ray_test_cluster import owned_ray_cluster
+        from ray_test_cluster import live, owned_ray_cluster
         with graceful_sigterm(), owned_ray_cluster(ray, evidence=root / 'cluster'):
             try:
                 serve(0, dispatcher, trace_config=config)
             except KeyboardInterrupt:
                 pass
         cluster = json.loads((root / 'cluster/cluster-retirement.json').read_bytes())
-        worker_pid = int((root / 'worker.pid').read_text())
+        worker_pid, created = json.loads((root / 'worker.json').read_bytes())
         assert worker_pid != os.getpid() and cluster['ok'] and not cluster['errors']
+        assert not live([(worker_pid, created)]), 'request handler survived Ray shutdown'
         (root / 'receiver.json').write_text(json.dumps(dict(
-            driver_pid=os.getpid(), worker_pid=worker_pid, cluster=cluster), indent=2))
+            driver_pid=os.getpid(), worker_pid=worker_pid, worker_created=created,
+            cluster=cluster), indent=2))
         return
 
     state = RayAdminState()

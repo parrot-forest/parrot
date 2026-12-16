@@ -46,14 +46,60 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(stream.read()).hexdigest()
 
 
-def failed_stage_names(stages):
-    failed = []
+def stage_results(stages, historical_controls=None, *, report_dir=None, hashes=None):
+    controls = dict(historical_controls or {})
+    failed, missing = [], []
     for stage in stages:
-        actual = stage.get("exit_code", stage.get("code"))
-        expected = stage.get("expected_code", stage.get("expected_exit_code", 0))
-        if stage.get("passed") is False or stage.get("timed_out") or (actual is not None and actual != expected):
-            failed.append(stage.get("name", "未命名阶段"))
-    return failed
+        name = stage.get("name") or stage.get("stage") or stage.get("log") or "未命名阶段"
+        observed = [stage[k] for k in ("exit_code", "code", "actual_exit") if k in stage]
+        targets = [stage[k] for k in ("expected_code", "expected_exit_code", "expected_exit") if k in stage]
+        if "exit_codes" in stage:
+            codes = stage["exit_codes"]
+            if (not isinstance(codes, list) or not codes
+                    or ("commands" in stage and (not isinstance(stage["commands"], list)
+                                                or len(stage["commands"]) != len(codes)))):
+                failed.append(name)
+                continue
+            observed.extend(codes)
+        if name in controls:
+            expected = controls.pop(name)
+            if type(expected) is not int or expected == 0 or not observed or targets:
+                raise ValueError("历史反例必须有实测退出码且原报告未标注预期：" + name)
+            targets.append(expected)
+        # Some older reports pin the actual result beside the log.
+        if targets and not observed and report_dir and isinstance(hashes, dict) and stage.get("log"):
+            relative = str(Path(stage["log"]).with_suffix(".exit"))
+            if relative in hashes:
+                path = within(report_dir, relative)
+                data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() != hashes[relative]:
+                    raise ValueError("阶段退出码文件摘要已改变：" + name)
+                if not re.fullmatch(rb"-?[0-9]+", data.strip()):
+                    raise ValueError("阶段退出码文件格式错误：" + name)
+                observed.append(int(data))
+        expected = targets[0] if targets else 0
+        # Older test suites use integer counts, including zero for negative controls.
+        passed = stage.get("passed", True)
+        executable = any(key in stage for key in ("command", "commands", "args", "log", "logs", "expected_failure"))
+        if (not (passed is True or (type(passed) is int and passed >= 0))
+                or stage.get("success", True) is not True or stage.get("timed_out") or stage.get("oom")
+                or stage.get("expected_failure_observed", True) is not True
+                or (expected == 0 and stage.get("failed"))
+                or any(type(code) is not int or code != expected for code in targets + observed)):
+            failed.append(name)
+        elif (targets and not observed
+              or "commands" in stage and "exit_codes" not in stage
+              or executable and not observed and "passed" not in stage and "success" not in stage
+              or type(passed) is int and passed == 0 and not observed):
+            missing.append(name)
+    if controls:
+        raise ValueError("原始报告缺少指定的历史反例阶段")
+    return failed, missing
+
+
+def failed_stage_names(stages, historical_controls=None):
+    failed, missing = stage_results(stages, historical_controls)
+    return failed + missing
 
 
 def within(root, relative):
@@ -205,7 +251,8 @@ def load_state(root):
     if not isinstance(notes.get("limits"), list) or any(not isinstance(v, str) for v in notes["limits"]):
         raise ValueError("限制说明不合法")
     queue = task_ids(notes.get("queue"), set(by_id), "执行队列")
-    notes["queue"] = [dict(title=by_id[t]["title"], status=by_id[t]["status"], detail=by_id[t]["remaining"]) for t in queue]
+    notes["queue"] = [dict(id=t, title=by_id[t]["title"], status=by_id[t]["status"], detail=by_id[t]["remaining"])
+                      for t in queue if by_id[t]["status"] != "已验证"]
     delivery = []
     groups = notes.get("delivery_groups")
     if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
@@ -234,17 +281,27 @@ def load_state(root):
         covered = task_ids(batch.get("task_ids", []), set(by_id), "批次任务")
         verified = task_ids(batch.get("verified_task_ids", []), set(covered), "完整验收裁定")
         path = within(repositories[batch["repository"]], batch["report"])
-        batch.update(report_exists=path.is_file(), passed=False, failed_stages=[], check_count=0)
+        batch.update(report_exists=path.is_file(), passed=False, outcome="missing", failed_stages=[], check_count=0)
         if path.is_file():
             raw, batch["report_sha256"] = read_json_with_digest(path)
             if batch.get("sha256") is not None and batch["sha256"] != batch["report_sha256"]:
                 raise ValueError(identity + " 原始报告摘要已改变")
-            batch["passed"] = raw.get("passed", raw.get("success")) is True
+            verdict = raw.get("passed", raw.get("success"))
             batch["report_updated_at"] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
             stages = raw.get("stages", [])
             if not isinstance(stages, list) or any(not isinstance(stage, dict) for stage in stages):
                 raise ValueError(identity + " 报告stages须为对象数组")
-            batch["failed_stages"] = failed_stage_names(stages)
+            controls = batch.get("historical_controls", {})
+            if controls and (not isinstance(controls, dict) or verified or not batch.get("sha256")):
+                raise ValueError(identity + " 历史反例补注仅适用于已固定的局部证据")
+            batch["failed_stages"], batch["missing_exit_codes"] = stage_results(
+                stages, controls, report_dir=path.parent, hashes=raw.get("sha256"))
+            if batch["failed_stages"] or verdict is False or raw.get("success") is False:
+                batch["outcome"] = "failed"
+            elif verdict is True and not batch["missing_exit_codes"]:
+                batch.update(outcome="passed", passed=True)
+            else:
+                batch["outcome"] = "unverified"
             if verified:
                 report_ids = raw.get("verified_task_ids")
                 if (not isinstance(report_ids, list)
@@ -256,9 +313,16 @@ def load_state(root):
         else:
             warnings.append(identity + " 报告缺失")
         batches[identity] = batch
+    for identity, batch in batches.items():
+        for task_id in batch["task_ids"]:
+            if identity not in by_id[task_id]["evidence_ids"]:
+                raise ValueError(task_id + " 的证据清单缺少已关联批次：" + identity)
     for task in tasks:
-        if any(identity not in batches for identity in task["evidence_ids"]):
-            raise ValueError(task["id"] + " 引用了不存在的证据编号")
+        for identity in task["evidence_ids"]:
+            if identity not in batches:
+                raise ValueError(task["id"] + " 引用了不存在的证据编号")
+            if task["id"] not in batches[identity].get("task_ids", []):
+                raise ValueError(task["id"] + " 不在证据批次的任务范围内：" + identity)
         if task["status"] == "已验证" and not any(batches[e]["passed"] and batches[e].get("sha256")
                 and task["id"] in batches[e].get("verified_task_ids", []) for e in task["evidence_ids"]):
             raise ValueError(task["id"] + " 缺少成功、摘要固定且覆盖完整退出条件的证据裁定")

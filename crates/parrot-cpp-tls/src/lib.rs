@@ -2,6 +2,8 @@
 //! Private transport for the POSIX C++ lite ABI. One worker owns each TLS session.
 #![cfg(unix)]
 mod durable_ffi;
+#[cfg(test)]
+mod ffi_contracts;
 mod inbox;
 mod outbox;
 use parrot_remote::handshake::TopologyRole;
@@ -75,9 +77,8 @@ pub unsafe extern "C" fn pl_tls_prepare(
             server_name,
         })))
     };
-    std::panic::catch_unwind(prepare)
-        .ok()
-        .and_then(Result::ok)
+    durable_ffi::guard(|| prepare().ok())
+        .flatten()
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -86,7 +87,7 @@ pub unsafe extern "C" fn pl_tls_prepare(
 #[no_mangle]
 pub unsafe extern "C" fn pl_tls_free(config: *mut Credentials) {
     if !config.is_null() {
-        drop(Box::from_raw(config));
+        durable_ffi::guard(|| drop(Box::from_raw(config)));
     }
 }
 
@@ -179,8 +180,8 @@ pub unsafe extern "C" fn pl_tls_start(
         ))
     };
     // Credentials are only borrowed for cloning; neither output is published until success.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(start)) {
-        Ok(Ok((local, bridge))) => {
+    match durable_ffi::guard(|| start().ok()).flatten() {
+        Some((local, bridge)) => {
             *local_fd = local.into_raw_fd();
             *handle = Box::into_raw(Box::new(bridge));
             0
@@ -203,8 +204,10 @@ pub unsafe extern "C" fn pl_tls_permits_role(handle: *const Bridge, role: u8) ->
 #[no_mangle]
 pub unsafe extern "C" fn pl_tls_stop(handle: *mut Bridge) {
     if !handle.is_null() {
-        let Bridge { stop, worker, .. } = *Box::from_raw(handle);
-        let _ = stop.send(());
-        let _ = worker.join();
+        durable_ffi::guard(|| {
+            let Bridge { stop, worker, .. } = *Box::from_raw(handle);
+            let _ = stop.send(());
+            durable_ffi::recover(worker.join());
+        });
     }
 }

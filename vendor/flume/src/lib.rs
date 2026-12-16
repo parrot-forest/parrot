@@ -447,7 +447,8 @@ struct Chan<T> {
 }
 
 impl<T> Chan<T> {
-    fn pull_pending(&mut self, pull_extra: bool, wakes: &mut DeferredSendWakes<T>) {
+    fn pull_pending(&mut self, pull_extra: bool, wakes: &mut DeferredSendWakes<T>) -> usize {
+        let before = self.queue.len();
         if let Some((cap, sending)) = &mut self.sending {
             let effective_cap = cap.saturating_add(usize::from(pull_extra));
 
@@ -463,6 +464,28 @@ impl<T> Chan<T> {
                 }
             }
         }
+        self.queue.len() - before
+    }
+
+    // After drain(), even a length query can commit older offers. Every
+    // newly buffered value needs a receiver notification after unlock.
+    fn refill(&mut self, wakes: &mut DeferredSendWakes<T>) {
+        if let Some((cap, pending)) = &self.sending {
+            if !pending.is_empty() && self.queue.len() < *cap {
+                let added = self.pull_pending(false, wakes);
+                self.wake_receivers(added, wakes);
+            }
+        }
+    }
+
+    fn take_next(&mut self, wakes: &mut DeferredSendWakes<T>) -> Option<T> {
+        let added = self.pull_pending(true, wakes);
+        let value = self.queue.pop_front();
+        if added != 0 && !self.waiting.is_empty() {
+            // The caller may have consumed one of the newly admitted values.
+            self.wake_receivers(added.min(self.queue.len()), wakes);
+        }
+        value
     }
 
     /// Commit a send before callbacks can observe the channel.
@@ -483,19 +506,31 @@ impl<T> Chan<T> {
     }
 
     fn try_wake_receiver_if_pending(&mut self, wakes: &mut DeferredSendWakes<T>) {
-        if self.queue.is_empty() {
-            return;
-        }
-        while let Some(hook) = self.waiting.pop_front() {
+        self.wake_receivers(1, wakes);
+    }
+
+    fn wake_receivers(&mut self, mut count: usize, wakes: &mut DeferredSendWakes<T>) {
+        while count != 0 && !self.queue.is_empty() {
+            let Some(hook) = self.waiting.pop_front() else {
+                break;
+            };
             // A blocking receiver needs its slot filled, not merely an unpark.
             // Async receivers leave the oldest message in place until polled.
             if let Some(mut slot) = hook.lock() {
+                #[cfg(feature = "select")]
+                if !select::claim_slot(hook.signal()) {
+                    continue;
+                }
                 *slot = self.queue.pop_front();
+                drop(slot);
+                // The handoff freed another slot. Give it to an older offer
+                // before a new send can claim it, without recursing per waiter.
+                count += self.pull_pending(false, wakes);
             }
             let stream = hook.signal().is_stream();
             wakes.push(hook);
             if !stream {
-                break;
+                count -= 1;
             }
         }
     }
@@ -534,30 +569,22 @@ impl<T> Shared<T> {
 
         if self.is_disconnected() {
             Err(TrySendTimeoutError::Disconnected(msg)).into()
-        } else if !chan.waiting.is_empty() {
-            chan.deliver(msg, &mut wakes);
-            drop(chan);
-            drop(wakes);
-
-            Ok(()).into()
-        } else if chan
-            .sending
-            .as_ref()
-            .map(|(cap, _)| chan.queue.len() < *cap)
-            .unwrap_or(true)
-        {
-            chan.queue.push_back(msg);
-            Ok(()).into()
-        } else if should_block {
-            // Only bounded from here on
-            let hook = make_signal(msg);
-            chan.sending.as_mut().unwrap().1.push_back(hook.clone());
-            drop(chan);
-            drop(wakes);
-
-            do_block(hook)
         } else {
-            Err(TrySendTimeoutError::Full(msg)).into()
+            match chan.try_deliver(msg, &mut wakes) {
+                Ok(()) => {
+                    drop(chan);
+                    drop(wakes);
+                    Ok(()).into()
+                }
+                Err(msg) if should_block => {
+                    let hook = make_signal(msg);
+                    chan.sending.as_mut().unwrap().1.push_back(hook.clone());
+                    drop(chan);
+                    drop(wakes);
+                    do_block(hook)
+                }
+                Err(msg) => Err(TrySendTimeoutError::Full(msg)).into(),
+            }
         }
     }
 
@@ -618,9 +645,7 @@ impl<T> Shared<T> {
     ) -> R {
         let mut wakes = DeferredSendWakes::new();
         let mut chan = wait_lock(&self.chan);
-        chan.pull_pending(true, &mut wakes);
-
-        if let Some(msg) = chan.queue.pop_front() {
+        if let Some(msg) = chan.take_next(&mut wakes) {
             drop(chan);
             Ok(msg).into()
         } else if self.is_disconnected() {
@@ -722,7 +747,7 @@ impl<T> Shared<T> {
     fn len(&self) -> usize {
         let mut wakes = DeferredSendWakes::new();
         let mut chan = wait_lock(&self.chan);
-        chan.pull_pending(false, &mut wakes);
+        chan.refill(&mut wakes);
         chan.queue.len()
     }
 

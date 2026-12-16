@@ -1,6 +1,5 @@
 [package]
 license = "AGPL-3.0-only"
-license-file = "../../LICENSE"
 name = "crawler-lab"
 version = "0.1.0"
 edition = "2021"
@@ -31,5 +30,6 @@ url = "2"
 # Component execution uses only the public application host APIs.
 
 [dev-dependencies]
+parrot-abi = { path = "../../crates/parrot-abi", features = ["loader"] }
 sha2 = "0.10"
 tempfile = "3"

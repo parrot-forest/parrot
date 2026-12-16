@@ -1,6 +1,9 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[path = "suite.rs"]
+pub mod suite;
+
 #[derive(Debug, Clone)]
 pub struct LatencyStats {
     pub count: u64,
@@ -112,9 +115,7 @@ impl Report {
     /// when individual scenarios collected errors instead of returning early.
     pub fn verify(&self) -> Result<(), String> {
         let results = self.results.lock().unwrap();
-        if results.is_empty() {
-            return Err("stress suite recorded no scenarios".into());
-        }
+        suite::verify_rows(&results)?;
         let failures: Vec<_> = results
             .iter()
             .filter(|result| !result.correctness)

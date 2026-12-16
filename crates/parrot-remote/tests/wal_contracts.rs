@@ -32,26 +32,22 @@ fn rec(seq: u64) -> WalRecord {
         payload: vec![7; 64].into(),
     }
 }
+#[path = "support/exact_child.rs"]
+mod exact_child;
+
 fn child(test: &str, key: &str, value: &std::ffi::OsStr) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(key, value)
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "child failed: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("WAL operation blocked");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    exact_child::run_blocking(test, key, value, Duration::from_secs(120));
 }
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn wal_probe_rejects_missing_child() {
+    child(
+        "__missing_wal__",
+        "PARROT_WAL_LOCK_CHILD",
+        "unused".as_ref(),
+    );
+}
+
 #[test]
 fn second_writer_cannot_open_or_recover_an_active_wal() {
     let scratch = Scratch::new();

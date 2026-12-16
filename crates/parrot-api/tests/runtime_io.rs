@@ -13,6 +13,93 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_queues_retire_all_inputs_and_wake_every_shutdown_waiter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountDrop(Arc<[AtomicUsize]>, usize);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0[self.1].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    const QUEUED: usize = 256;
+    for strategy in [
+        LoadBalancingStrategy::RoundRobin,
+        LoadBalancingStrategy::Random,
+        LoadBalancingStrategy::LeastLoaded,
+    ] {
+        let runtime = TokioActorRuntime::start(RuntimeConfig {
+            worker_threads: Some(2),
+            io_threads: Some(2),
+            scheduler_config: SchedulerConfig {
+                load_balancing: strategy,
+                task_queue_capacity: 1,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(WAIT, async {
+            let (release_actor, actor) = oneshot::channel::<usize>();
+            let (release_io, io) = oneshot::channel::<usize>();
+            let mut active = runtime.spawn(async move { actor.await.unwrap() });
+            let mut active_io = runtime.spawn_io(async move { io.await.unwrap() });
+            assert!(futures::poll!(&mut active).is_pending());
+            assert!(futures::poll!(&mut active_io).is_pending());
+            while runtime.metrics().active_actors != 2 {
+                tokio::task::yield_now().await;
+            }
+            let drops: Arc<[AtomicUsize]> = (0..QUEUED).map(|_| AtomicUsize::new(0)).collect();
+            let polled = Arc::new(AtomicUsize::new(0));
+            let mut queued = Vec::new();
+            for i in 0..QUEUED {
+                let input = CountDrop(drops.clone(), i);
+                let seen = polled.clone();
+                let task = async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    drop(input);
+                };
+                let mut submission = if i % 2 == 0 {
+                    runtime.spawn(task)
+                } else {
+                    runtime.spawn_io(task)
+                };
+                assert!(futures::poll!(&mut submission).is_pending());
+                queued.push(submission);
+            }
+            assert_eq!(runtime.metrics().pending_messages, QUEUED);
+            let mut waiters = Vec::new();
+            for i in 0..64 {
+                let mut shutdown = runtime.clone().shutdown();
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                if i % 3 != 0 {
+                    waiters.push(tokio::spawn(shutdown));
+                }
+            }
+            // Neither active permit is available to rescue a missed queue wake.
+            for result in futures::future::join_all(queued).await {
+                assert!(matches!(result, Err(ActorError::Stopped)));
+            }
+            assert_eq!(polled.load(Ordering::SeqCst), 0);
+            assert!(drops.iter().all(|n| n.load(Ordering::SeqCst) == 1));
+            assert_eq!(runtime.metrics().pending_messages, 0);
+            release_actor.send(41).unwrap();
+            assert_eq!(active.await.unwrap(), 41);
+            assert_eq!(runtime.metrics().active_actors, 1);
+            assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+            release_io.send(42).unwrap();
+            assert_eq!(active_io.await.unwrap(), 42);
+            for waiter in waiters {
+                waiter.await.unwrap().unwrap();
+            }
+            assert_eq!(runtime.metrics().active_actors, 0);
+            runtime.clone().shutdown().await.unwrap();
+        })
+        .await
+        .expect("dual-queue shutdown failed to retire all owners");
+    }
+}
+
 #[tokio::test]
 async fn actor_can_await_independent_io_with_capacity_one_and_real_tcp() {
     for strategy in [

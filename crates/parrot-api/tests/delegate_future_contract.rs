@@ -1,5 +1,8 @@
 //! Exercise public adapters with user-supplied, independently owned futures.
 //! Each case runs in a subprocess so a baseline double panic cannot abort the suite.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use async_trait::async_trait;
 use futures::{task::noop_waker, FutureExt};
 use parrot_api::{
@@ -14,7 +17,6 @@ use std::{
     marker::PhantomPinned,
     panic::AssertUnwindSafe,
     pin::Pin,
-    process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -492,18 +494,7 @@ fn isolated(name: &str, api: Api, scenario: Scenario) {
             .block_on(exercise(api, scenario));
         return;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(CHILD, name)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "isolated contract failed: {}\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    exact_child::run_blocking(name, CHILD, name.as_ref(), Duration::from_secs(30));
 }
 macro_rules! case {
     ($name:ident, $api:ident, $scenario:ident) => {

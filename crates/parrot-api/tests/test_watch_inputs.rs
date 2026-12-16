@@ -1,4 +1,7 @@
 //! Direct watch adapters own their watcher input even before first poll.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::{
     address::ActorRef,
     death_watch::{DeathWatch, TerminationRecipient},
@@ -196,58 +199,12 @@ fn isolated(test: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    struct Log(std::path::PathBuf);
-    impl Drop for Log {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let log =
-        Log(std::env::temp_dir().join(format!("parrot-watch-inputs-{}.log", uuid::Uuid::new_v4())));
-    let output = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&log.0)
-        .unwrap();
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("PARROT_WATCH_INPUT_CHILD", test)
-            .env("RUST_BACKTRACE", "0")
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        test,
+        "PARROT_WATCH_INPUT_CHILD",
+        test.as_ref(),
+        std::time::Duration::from_secs(30),
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let output = std::fs::read_to_string(&log.0).unwrap();
-            assert!(
-                status.success(),
-                "isolated watch contract failed: {status}\n{output}"
-            );
-            assert!(
-                output.contains("1 passed; 0 failed"),
-                "contract did not execute: {output}"
-            );
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "isolated watch contract timed out"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }
 fn callback_failure_body(remove: bool, target_fails: bool) {
     let drops = Arc::new(AtomicUsize::new(0));

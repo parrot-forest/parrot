@@ -395,24 +395,27 @@ impl ThreadActorSystem {
             )
         );
 
-        {
-            let mut registry = self.registry.write().unwrap();
-            if let Some(entry) = registry.get(path).and_then(|entry| entry.dynamic())
-                && Arc::ptr_eq(&entry.mailbox, &mailbox)
-            {
-                // Publish the terminal logical owner's receipt before removing
-                // its registration. Successful restarts returned above and must
-                // not pin an obsolete generation into this shared OnceCell.
-                let _ = entry.stop_request.set(completion.subscribe());
-                registry.remove(path);
-            }
-        }
+        let registry = self.registry.clone();
+        let path = path.to_owned();
+        let retiring_mailbox = mailbox.clone();
+        let stop_request = completion.subscribe();
         let result = result.map_err(crate::error_receipt::SystemReceipt::new);
-        let notification = lifetime.finish(
+        let notification = lifetime.finish_dynamic(
             result
                 .as_ref()
                 .map(|_| ())
                 .map_err(|error| error.actor_receipt()),
+            move || {
+                let mut registry = registry.write().unwrap();
+                if let Some(entry) = registry.get(&path).and_then(|entry| entry.dynamic())
+                    && Arc::ptr_eq(&entry.mailbox, &retiring_mailbox)
+                {
+                    // A successful restart returned above. Publish this terminal
+                    // generation's stop receipt before releasing its path.
+                    let _ = entry.stop_request.set(stop_request);
+                    registry.remove(&path);
+                }
+            },
         );
         let outcome = StopOutcome::from_result(
             result

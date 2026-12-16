@@ -117,7 +117,15 @@ class Regression(Launcher):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--keep-output', action='store_true', help='compatibility option; all runs retain private logs')
-    parser.parse_args()
+    parser.add_argument('--print-application', action='store_true',
+                        help='read Cargo JSON from stdin and print the unique application path')
+    if parser.parse_args().print_application:
+        try:
+            print(built_application(sys.stdin.read()))
+        except RunFailure as error:
+            print(str(error), file=sys.stderr)
+            return error.code
+        return 0
     if os.environ.get('LAB_MODE', 'direct') != 'direct':
         parser.error('fixed golden regression requires LAB_MODE=direct')
     os.environ['LAB_MODE'] = 'direct'

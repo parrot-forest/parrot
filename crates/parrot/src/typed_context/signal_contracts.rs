@@ -316,29 +316,13 @@ impl std::task::Wake for Reenter {
         self.wakes.fetch_add(1, Ordering::SeqCst);
     }
 }
-fn child_contract(name: &str) -> bool {
+async fn child_contract(name: &str) -> bool {
     const CHILD: &str = "PARROT_SIGNAL_CONTRACT_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return true;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(CHILD, name)
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "signal subprocess failed: {status}");
-            return false;
-        }
-        if started.elapsed() > Duration::from_secs(10) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("signal callback deadlocked while reentering control locks");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::exact_child::run(name, CHILD, name.as_ref(), Duration::from_secs(10)).await;
+    false
 }
 async fn hook_waker(engine: u8) {
     use std::{
@@ -379,7 +363,9 @@ macro_rules! waker_test {
             if child_contract(concat!(
                 "typed_context::signal_contracts::",
                 stringify!($test)
-            )) {
+            ))
+            .await
+            {
                 hook_waker($engine).await;
             }
         }
@@ -639,7 +625,9 @@ macro_rules! duplicate_test {
             if child_contract(concat!(
                 "typed_context::signal_contracts::",
                 stringify!($test)
-            )) {
+            ))
+            .await
+            {
                 duplicate_hook($engine, $recursive).await;
             }
         }

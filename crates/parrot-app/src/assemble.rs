@@ -1204,7 +1204,7 @@ impl AssemblingContext {
             .map(|handle| handle.stats())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "host"))]
     pub(crate) fn debug_mirrors(
         &self,
         manifest: &AppManifest,

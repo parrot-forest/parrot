@@ -204,6 +204,9 @@ impl TypedControl {
     fn finish_initialization(&self) {
         self.initialization_deadline.lock().unwrap().take();
         self.release_instance_admission();
+        if let Some(started) = self.lifetime.host_startup.get() {
+            crate::owned_payload::publish_watch_value(started, true);
+        }
     }
     fn release_instance_admission(&self) {
         let reservation = self.instance_reservation.lock().unwrap().take();
@@ -1218,7 +1221,8 @@ impl ThreadActorSystem {
                     reason = reason.map(|_| DeathReason::Failed(crate::error_receipt::system_summary(error.error())));
                     result = Err(error);
                 }
-                if let Some(system) = system.upgrade() {
+                let owner_system = system.upgrade();
+                if let Some(system) = &owner_system {
                     if let Some(reason) = &reason {
                         // Late disposal gets a new notification budget; the
                         // original stop receipt remains timed out forever.
@@ -1229,12 +1233,18 @@ impl ThreadActorSystem {
                     } else {
                         system.forget_termination_watchers(&path);
                     }
-                    let mut registry = system.registry.write().unwrap();
-                    if matches!(registry.get(&path), Some(ActorRegistryEntry::Typed(entry)) if Arc::ptr_eq(&entry.control, &control)) {
-                        registry.remove(&path);
-                    }
                 }
-                let notification=control.lifetime.finish(retirement);
+                let forget_path = path.clone();
+                let forget_control = control.clone();
+                let notification = control.lifetime.finish_with(retirement, move || {
+                    let Some(registry) = owner_system.as_ref() else {
+                        return;
+                    };
+                    let mut registry = registry.registry.write().unwrap();
+                    if matches!(registry.get(&forget_path), Some(ActorRegistryEntry::Typed(entry)) if Arc::ptr_eq(&entry.control, &forget_control)) {
+                        registry.remove(&forget_path);
+                    }
+                });
                 let outcome = StopOutcome::from_result(result.map_err(crate::error_receipt::SystemReceipt::into_error));
                 if !timed_out {
                     crate::owned_payload::publish_watch(&finished, outcome.clone());

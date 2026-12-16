@@ -9,6 +9,10 @@
 //! WIT 契约：`wit/parrot-actor.wit`（C2 冻结件——semver 管理）。
 //! 消息边界与 codec_registry 同构：type_key + bytes（组件内部序列化自由）。
 
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 pub mod wit_include {
     //! 冻结 WIT 文本嵌入（运行时校验用——防止分发目录漂移）。
     pub const PARROT_ACTOR_WIT: &str = include_str!("../wit/parrot-actor.wit");
@@ -1156,30 +1160,13 @@ pub mod runtime {
         fn hostile_panic_payload_destructor_is_contained() {
             const CHILD: &str = "PARROT_WASM_HOSTILE_PANIC_CHILD";
             if std::env::var_os(CHILD).is_none() {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "runtime::tests::hostile_panic_payload_destructor_is_contained",
-                    ])
-                    .env(CHILD, "1")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        assert!(status.success(), "panic boundary child failed: {status}");
-                        return;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        panic!("panic boundary child did not terminate");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                crate::exact_child::run_blocking(
+                    "runtime::tests::hostile_panic_payload_destructor_is_contained",
+                    CHILD,
+                    "1".as_ref(),
+                    std::time::Duration::from_secs(5),
+                );
+                return;
             }
             struct Secondary;
             impl Drop for Secondary {

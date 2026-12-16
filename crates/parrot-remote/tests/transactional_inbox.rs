@@ -1,6 +1,6 @@
 #[cfg(unix)]
-#[path = "support/storage_probe.rs"]
-mod storage_probe;
+#[path = "support/exact_child.rs"]
+mod exact_child;
 
 use bytes::Bytes;
 use parrot_remote::{
@@ -1103,10 +1103,11 @@ fn partial_snapshot_write_never_publishes_half_a_business_dedup_transaction() {
         return;
     }
     let dir = Scratch::new();
-    storage_probe::run_blocking(
+    exact_child::run_blocking(
         "partial_snapshot_write_never_publishes_half_a_business_dedup_transaction",
         ENV,
-        &dir.0,
+        dir.0.as_os_str(),
+        std::time::Duration::from_secs(120),
     );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1237,10 +1238,11 @@ fn special_snapshot_paths_fail_without_following_symlinks_or_blocking() {
         return;
     }
     let dir = Scratch::new();
-    storage_probe::run_blocking(
+    exact_child::run_blocking(
         "special_snapshot_paths_fail_without_following_symlinks_or_blocking",
         ENV,
-        &dir.0,
+        dir.0.as_os_str(),
+        std::time::Duration::from_secs(120),
     );
 }
 #[tokio::test]

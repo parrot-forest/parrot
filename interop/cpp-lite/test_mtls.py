@@ -292,8 +292,14 @@ class MutualTls(unittest.TestCase):
         for phase in ("credentials", "bridge"):
             for action in ("close", "replace", "invalid"):
                 with self.subTest(phase=phase, action=action):
-                    subprocess.run([probe, self.url, self.reader, phase, action],
-                                   check=True, timeout=20)
+                    result = subprocess.run([probe, self.url, self.reader, phase, action],
+                                            stdout=subprocess.PIPE, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    expected_rc = 0 if action == "invalid" else -2
+                    expected = [f"{phase} {action} pending connect returned {expected_rc} round={i}"
+                                for i in range(1, 9)]
+                    self.assertEqual(result.stdout.splitlines(), expected)
+                    print(result.stdout, end="", flush=True)
         subprocess.run([probe, self.url, self.reader, "bridge", "write-shutdown"],
                        check=True, timeout=20)
 

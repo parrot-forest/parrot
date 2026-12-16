@@ -55,6 +55,10 @@ async fn native_runtime_is_explicitly_feature_gated() {
 }
 
 #[cfg(feature = "dylib")]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
+#[cfg(feature = "dylib")]
 mod enabled {
     // Each contract owns a loader namespace. Independent tests must not spend
     // one another's lifecycle deadlines waiting for dyld/glibc loader locks.
@@ -1584,44 +1588,12 @@ mod enabled {
         static CONTRACT: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _contract = CONTRACT.lock().unwrap_or_else(|error| error.into_inner());
         fixture();
-        let log = tempfile::NamedTempFile::new().unwrap();
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                if self.0.try_wait().ok().flatten().is_none() {
-                    let _ = self.0.kill();
-                }
-                let _ = self.0.wait();
-            }
-        }
-        let output = log.reopen().unwrap();
-        let mut child = Child(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env("PARROT_NATIVE_CHILD", test)
-                .stdout(output.try_clone().unwrap())
-                .stderr(output)
-                .spawn()
-                .unwrap(),
+        crate::exact_child::run_blocking(
+            test,
+            "PARROT_NATIVE_CHILD",
+            test.as_ref(),
+            std::time::Duration::from_secs(60),
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                let output = std::fs::read_to_string(log.path()).unwrap();
-                assert!(status.success(), "{test}: {status}\n{output}");
-                assert!(
-                    output.contains("1 passed; 0 failed"),
-                    "child did not execute contract: {output}"
-                );
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "native subprocess exceeded deadline: {}",
-                std::fs::read_to_string(log.path()).unwrap()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

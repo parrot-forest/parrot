@@ -1,4 +1,7 @@
 //! Exercise ActorContext through real handlers, including cross-engine calls.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use actix::Actor as _;
 use parrot::actix::system::{ActixActorSystem, ActixSystemSettings};
 use parrot::actix::{ActixActor, ActixActorRef, ActixContext};
@@ -505,6 +508,12 @@ mod context_input_cancellation {
         .expect("cancelled inputs did not both retire");
         assert_eq!(counts.operations.load(Ordering::SeqCst), 0);
     }
+    #[test]
+    #[should_panic(expected = "expected one successful child test")]
+    fn context_probe_rejects_missing_child() {
+        isolated("__missing_context_child__");
+    }
+
     fn isolated(case: &str) {
         const FLAG: &str = "PARROT_CONTEXT_INPUT_CANCELLATION";
         if std::env::var(FLAG).as_deref() == Ok(case) {
@@ -522,32 +531,12 @@ mod context_input_cancellation {
             });
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("context_input_cancellation::{case}"),
-                "--nocapture",
-            ])
-            .env(FLAG, case)
-            .env("RUST_BACKTRACE", "0")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{case}: isolated input retirement failed: {status}"
-                );
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{case}: input retirement exceeded deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(
+            &format!("context_input_cancellation::{case}"),
+            FLAG,
+            case.as_ref(),
+            Duration::from_secs(15),
+        );
     }
     macro_rules! case {
         ($name:ident) => {
@@ -874,32 +863,12 @@ mod context_delegate_ownership {
             });
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("context_delegate_ownership::{case}"),
-                "--nocapture",
-            ])
-            .env(FLAG, case)
-            .env("RUST_BACKTRACE", "0")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{case}: isolated delegate contract failed: {status}"
-                );
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{case}: delegate deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(
+            &format!("context_delegate_ownership::{case}"),
+            FLAG,
+            case.as_ref(),
+            Duration::from_secs(15),
+        );
     }
     macro_rules! case {
         ($name:ident, $ask:literal, $mode:ident) => {
@@ -1188,32 +1157,12 @@ mod context_cancellation_receipt {
             }
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("context_cancellation_receipt::{case}"),
-                "--nocapture",
-            ])
-            .env(FLAG, case)
-            .env("RUST_BACKTRACE", "0")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{case}: managed cancellation receipt failed: {status}"
-                );
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{case}: cancellation receipt deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(
+            &format!("context_cancellation_receipt::{case}"),
+            FLAG,
+            case.as_ref(),
+            Duration::from_secs(15),
+        );
     }
     macro_rules! case {
         ($name:ident, $actix:literal, $ask:literal, $hostile:literal) => {
@@ -1605,39 +1554,12 @@ mod context_watch_ownership {
             });
             return;
         }
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                if self.0.try_wait().ok().flatten().is_none() {
-                    let _ = self.0.kill();
-                }
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Child(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    &format!("context_watch_ownership::{case}"),
-                    "--nocapture",
-                ])
-                .env(FLAG, case)
-                .env("RUST_BACKTRACE", "0")
-                .spawn()
-                .unwrap(),
+        crate::exact_child::run_blocking(
+            &format!("context_watch_ownership::{case}"),
+            FLAG,
+            case.as_ref(),
+            Duration::from_secs(15),
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                assert!(status.success(), "{case}: {status}");
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "watch subprocess deadline: {case}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
     macro_rules! case {
         ($name:ident, $remove:literal, $mode:ident) => {
@@ -1942,32 +1864,12 @@ mod context_watch_receipt {
             }
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("context_watch_receipt::{case}"),
-                "--nocapture",
-            ])
-            .env(FLAG, case)
-            .env("RUST_BACKTRACE", "0")
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{case}: managed cancellation receipt failed: {status}"
-                );
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{case}: cancellation receipt deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(
+            &format!("context_watch_receipt::{case}"),
+            FLAG,
+            case.as_ref(),
+            Duration::from_secs(15),
+        );
     }
     macro_rules! case {
         ($name:ident, $actix:literal, $ask:literal, $hostile:literal) => {

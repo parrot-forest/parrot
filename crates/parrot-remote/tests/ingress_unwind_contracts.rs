@@ -1,4 +1,7 @@
 //! User poll and independent cleanup failures must not abort ingress or publish success.
+#[path = "support/exact_report.rs"]
+mod exact_report;
+
 use parrot_api::{
     address::ActorRef,
     errors::ActorError,
@@ -489,7 +492,8 @@ fn run(name: &str, mode: u8, kind: Kind) {
         .open(&path)
         .unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(exact_report::args(name))
+        .env_remove("RUST_TEST_NOCAPTURE")
         .env(CHILD, name)
         .stdout(log.try_clone().unwrap())
         .stderr(Stdio::from(log.try_clone().unwrap()))
@@ -518,10 +522,7 @@ fn run(name: &str, mode: u8, kind: Kind) {
         "{name}: {status}; log={}\n{text}",
         path.display()
     );
-    assert!(
-        text.contains("test result: ok. 1 passed; 0 failed;"),
-        "{text}"
-    );
+    exact_report::verify(name, &text, "");
 }
 macro_rules! contract {
     ($name:ident,$mode:expr,$kind:expr) => {

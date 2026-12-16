@@ -12,20 +12,68 @@ mod wake_contracts;
 
 // A unique token corresponding to an event in a selector
 type Token = usize;
+type Choice = Arc<Spinlock<Option<Token>>>;
+const CANCELLED: Token = usize::MAX;
+
+#[derive(Clone)]
+pub(super) struct Arm {
+    token: Token,
+    choice: Choice,
+}
+
+impl Arm {
+    // Only commit while holding the channel lock. Never call user code,
+    // acquire a channel lock or notify a waiter under a choice lock.
+    pub(super) fn claim(&self) -> bool {
+        self.claim_if(|| true)
+    }
+
+    fn claim_if(&self, ready: impl FnOnce() -> bool) -> bool {
+        let mut winner = self.choice.lock();
+        if winner.is_some() || !ready() {
+            return false;
+        }
+        *winner = Some(self.token);
+        true
+    }
+
+    fn pair(&self, peer: &Self) -> bool {
+        if Arc::ptr_eq(&self.choice, &peer.choice) {
+            return false;
+        }
+        // Crossed selectors can meet concurrently on different channels.
+        let (a, b) = if Arc::as_ptr(&self.choice) < Arc::as_ptr(&peer.choice) {
+            (self, peer)
+        } else {
+            (peer, self)
+        };
+        let mut first = a.choice.lock();
+        let mut second = b.choice.lock();
+        if first.is_some() || second.is_some() {
+            return false;
+        }
+        *first = Some(a.token);
+        *second = Some(b.token);
+        true
+    }
+}
 
 struct SelectSignal(
     thread::Thread,
-    Token,
+    Arm,
     AtomicBool,
     Arc<Spinlock<VecDeque<Token>>>,
 );
 
 impl Signal for SelectSignal {
+    fn accepts_send(&self) -> bool {
+        self.1.claim()
+    }
     fn prepare(&self) {
         self.2.store(true, Ordering::SeqCst);
     }
     fn fire(&self) -> bool {
-        self.3.lock().push_back(self.1);
+        self.3.lock().push_back(self.1.token);
         self.0.unpark();
         false
     }
@@ -38,10 +86,79 @@ impl Signal for SelectSignal {
     }
 }
 
+// Only zero-capacity selector receivers use a slot. A notification
+// transferred from a cancelled waiter may encounter a losing arm.
+pub(super) fn claim_slot(signal: &dyn Signal) -> bool {
+    signal
+        .as_any()
+        .downcast_ref::<SelectSignal>()
+        .is_none_or(|s| s.1.claim())
+}
+
+impl<U> Chan<U> {
+    // A zero-capacity selector receiver owns a slot. Reserve both choices
+    // before transferring the value. A selector must skip its own arms.
+    pub(super) fn rendezvous(
+        &mut self,
+        value: U,
+        sender: Option<&Arm>,
+        wakes: &mut DeferredSendWakes<U>,
+    ) -> Result<(), U> {
+        let index = self.waiting.iter().position(|hook| {
+            let receiver = hook.signal().as_any().downcast_ref::<SelectSignal>();
+            match (sender, receiver) {
+                (Some(a), Some(b)) => a.pair(&b.1),
+                (None, Some(b)) => b.1.claim(),
+                (Some(a), None) => a.claim(),
+                (None, None) => true,
+            }
+        });
+        let Some(index) = index else {
+            return Err(value);
+        };
+        let hook = self.waiting.remove(index).unwrap();
+        let (value, signal) = hook.fire_send(value);
+        let stream = signal.is_stream();
+        wakes.push(hook);
+        if let Some(value) = value {
+            self.queue.push_back(value);
+            if stream {
+                self.try_wake_receiver_if_pending(wakes);
+            }
+        }
+        Ok(())
+    }
+
+    fn select_value(&mut self, receiver: &Arm, wakes: &mut DeferredSendWakes<U>) -> Option<U> {
+        if !self.queue.is_empty() {
+            return if receiver.claim() {
+                self.take_next(wakes)
+            } else {
+                None
+            };
+        }
+        let (_, sending) = self.sending.as_mut()?;
+        let index = sending.iter().position(|hook| {
+            let signal = hook.signal();
+            if let Some(sender) = signal.as_any().downcast_ref::<SelectSignal>() {
+                receiver.pair(&sender.1)
+            } else {
+                receiver.claim_if(|| signal.accepts_send())
+            }
+        })?;
+        let sender = sending.remove(index).unwrap();
+        let (value, _) = sender.fire_recv();
+        wakes.push_pending_sender(sender);
+        self.refill(wakes);
+        Some(value)
+    }
+}
+
 trait Selection<'a, T> {
-    fn init(&mut self) -> Option<T>;
-    fn poll(&mut self) -> Option<T>;
+    fn init(&mut self) -> bool;
+    fn poll(&mut self) -> bool;
     fn deinit(&mut self);
+    fn finish(&mut self) -> T;
 }
 
 /// An error that may be emitted when attempting to wait for a value on a receiver.
@@ -65,6 +182,8 @@ impl std::error::Error for SelectError {}
 ///
 /// A [`Selector`] implements [`select`](https://en.wikipedia.org/wiki/Select_(Unix))-like behaviour,
 /// allowing a thread to wait upon the result of more than one operation at once.
+/// Only the selected operation can commit. A send and a receive in this same
+/// selector cannot rendezvous with each other on a zero-capacity channel.
 ///
 /// # Examples
 /// ```
@@ -83,6 +202,7 @@ impl std::error::Error for SelectError {}
 /// ```
 pub struct Selector<'a, T: 'a> {
     selections: Vec<Box<dyn Selection<'a, T> + 'a>>,
+    choice: Choice,
     next_poll: usize,
     signalled: Arc<Spinlock<VecDeque<Token>>>,
     #[cfg(feature = "eventual-fairness")]
@@ -107,6 +227,7 @@ impl<'a, T> Selector<'a, T> {
     pub fn new() -> Self {
         Self {
             selections: Vec::new(),
+            choice: Arc::default(),
             next_poll: 0,
             signalled: Arc::default(),
             phantom: PhantomData,
@@ -127,10 +248,11 @@ impl<'a, T> Selector<'a, T> {
         struct SendSelection<'a, T, F, U> {
             sender: &'a Sender<U>,
             msg: Option<U>,
-            token: Token,
+            arm: Arm,
             signalled: Arc<Spinlock<VecDeque<Token>>>,
             hook: Option<Arc<Hook<U, SelectSignal>>>,
             mapper: F,
+            result: Option<Result<(), SendError<U>>>,
             phantom: PhantomData<T>,
         }
 
@@ -138,63 +260,65 @@ impl<'a, T> Selector<'a, T> {
         where
             F: FnMut(Result<(), SendError<U>>) -> T,
         {
-            fn init(&mut self) -> Option<T> {
-                let token = self.token;
-                let signalled = self.signalled.clone();
-                let r = self.sender.shared.send(
-                    self.msg.take().unwrap(),
-                    true,
-                    |msg| {
-                        Hook::slot(
-                            Some(msg),
-                            SelectSignal(
-                                thread::current(),
-                                token,
-                                AtomicBool::new(false),
-                                signalled,
-                            ),
-                        )
-                    },
-                    // Always runs
-                    |h| {
-                        self.hook = Some(h);
-                        Ok(())
-                    },
-                );
-
-                if self.hook.is_none() {
-                    Some((self.mapper)(match r {
-                        Ok(()) => Ok(()),
-                        Err(TrySendTimeoutError::Disconnected(msg)) => Err(SendError(msg)),
-                        _ => unreachable!(),
-                    }))
+            fn init(&mut self) -> bool {
+                let shared = &self.sender.shared;
+                let mut wakes = DeferredSendWakes::new();
+                let mut chan = wait_lock(&shared.chan);
+                let result = if shared.is_disconnected() {
+                    if !self.arm.claim() {
+                        return false;
+                    }
+                    Err(SendError(self.msg.take().unwrap()))
                 } else {
-                    None
-                }
+                    let value = self.msg.take().unwrap();
+                    if let Err(value) = chan.try_deliver_inner(value, &mut wakes, Some(&self.arm)) {
+                        if self.arm.choice.lock().is_some() {
+                            self.msg = Some(value);
+                            return false;
+                        }
+                        let signal = SelectSignal(
+                            thread::current(),
+                            self.arm.clone(),
+                            AtomicBool::new(false),
+                            self.signalled.clone(),
+                        );
+                        let hook = Hook::slot(Some(value), signal);
+                        chan.sending.as_mut().unwrap().1.push_back(hook.clone());
+                        self.hook = Some(hook);
+                        return false;
+                    }
+                    Ok(())
+                };
+                drop(chan);
+                drop(wakes);
+                self.result = Some(result);
+                true
             }
 
-            fn poll(&mut self) -> Option<T> {
-                let res = if self.sender.shared.is_disconnected() {
-                    // Check the hook one last time
-                    if let Some(msg) = self.hook.as_ref()?.try_take() {
-                        Err(SendError(msg))
-                    } else {
-                        Ok(())
-                    }
-                } else if self.hook.as_ref().unwrap().is_empty() {
-                    // The message was sent
-                    Ok(())
-                } else {
-                    return None;
+            fn poll(&mut self) -> bool {
+                let Some(hook) = self.hook.as_ref() else {
+                    return false;
                 };
+                let chan = wait_lock(&self.sender.shared.chan);
+                let res = if hook.is_empty() {
+                    Ok(())
+                } else if self.sender.shared.is_disconnected() && self.arm.claim() {
+                    Err(SendError(hook.try_take().unwrap()))
+                } else {
+                    return false;
+                };
+                drop(chan);
+                self.result = Some(res);
+                true
+            }
 
-                Some((self.mapper)(res))
+            fn finish(&mut self) -> T {
+                (self.mapper)(self.result.take().expect("selected result"))
             }
 
             fn deinit(&mut self) {
-                if let Some(hook) = self.hook.take() {
-                    // Remove hook
-                    let hook: Arc<Hook<U, dyn Signal>> = hook;
+                // Defer losing payload destruction until all arms are detached.
+                if let Some(hook) = &self.hook {
                     wait_lock(&self.sender.shared.chan)
                         .sending
                         .as_mut()
@@ -209,10 +333,14 @@ impl<'a, T> Selector<'a, T> {
         self.selections.push(Box::new(SendSelection {
             sender,
             msg: Some(msg),
-            token,
+            arm: Arm {
+                token,
+                choice: self.choice.clone(),
+            },
             signalled: self.signalled.clone(),
             hook: None,
             mapper,
+            result: None,
             phantom: PhantomData,
         }));
 
@@ -229,11 +357,11 @@ impl<'a, T> Selector<'a, T> {
     ) -> Self {
         struct RecvSelection<'a, T, F, U> {
             receiver: &'a Receiver<U>,
-            token: Token,
+            arm: Arm,
             signalled: Arc<Spinlock<VecDeque<Token>>>,
             hook: Option<Arc<Hook<U, SelectSignal>>>,
             mapper: F,
-            received: bool,
+            result: Option<Result<U, RecvError>>,
             phantom: PhantomData<T>,
         }
 
@@ -241,60 +369,56 @@ impl<'a, T> Selector<'a, T> {
         where
             F: FnMut(Result<U, RecvError>) -> T,
         {
-            fn init(&mut self) -> Option<T> {
-                let token = self.token;
-                let signalled = self.signalled.clone();
-                let r = self.receiver.shared.recv(
-                    true,
-                    || {
-                        Hook::trigger(SelectSignal(
-                            thread::current(),
-                            token,
-                            AtomicBool::new(false),
-                            signalled,
-                        ))
-                    },
-                    // Always runs
-                    |h| {
-                        self.hook = Some(h);
-                        Err(TryRecvTimeoutError::Timeout)
-                    },
-                );
-
-                if self.hook.is_none() {
-                    Some((self.mapper)(match r {
-                        Ok(msg) => Ok(msg),
-                        Err(TryRecvTimeoutError::Disconnected) => Err(RecvError::Disconnected),
-                        _ => unreachable!(),
-                    }))
-                } else {
-                    None
-                }
+            fn init(&mut self) -> bool {
+                self.poll()
             }
 
-            fn poll(&mut self) -> Option<T> {
+            fn poll(&mut self) -> bool {
                 let res = {
                     let shared = &self.receiver.shared;
                     let mut wakes = DeferredSendWakes::new();
                     let mut chan = wait_lock(&shared.chan);
-                    chan.pull_pending(true, &mut wakes);
-                    if let Some(msg) = chan.queue.pop_front() {
-                        self.received = true;
+                    let handoff = self.hook.as_ref().and_then(|h| h.lock()?.take());
+                    if let Some(msg) = handoff.or_else(|| chan.select_value(&self.arm, &mut wakes))
+                    {
                         Ok(msg)
-                    } else if shared.is_disconnected() {
+                    } else if shared.is_disconnected() && self.arm.claim() {
                         Err(RecvError::Disconnected)
                     } else {
-                        // A competing consumer may have taken the value after
-                        // our registration was removed. Rearm exactly once.
-                        let hook = self.hook.as_ref()?;
-                        if hook.signal().2.swap(false, Ordering::SeqCst) {
-                            chan.waiting.push_back(hook.clone());
+                        if self.arm.choice.lock().is_some() {
+                            return false;
                         }
-                        return None;
+                        if let Some(hook) = &self.hook {
+                            // A competing consumer may have taken the buffered
+                            // value after notification. Rearm exactly once.
+                            if hook.signal().2.swap(false, Ordering::SeqCst) {
+                                chan.waiting.push_back(hook.clone());
+                            }
+                        } else {
+                            let signal = SelectSignal(
+                                thread::current(),
+                                self.arm.clone(),
+                                AtomicBool::new(false),
+                                self.signalled.clone(),
+                            );
+                            let hook = if matches!(chan.sending, Some((0, _))) {
+                                Hook::slot(None, signal)
+                            } else {
+                                Hook::trigger(signal)
+                            };
+                            chan.waiting.push_back(hook.clone());
+                            self.hook = Some(hook);
+                        }
+                        return false;
                     }
                 };
 
-                Some((self.mapper)(res))
+                self.result = Some(res);
+                true
+            }
+
+            fn finish(&mut self) -> T {
+                (self.mapper)(self.result.take().expect("selected result"))
             }
 
             fn deinit(&mut self) {
@@ -305,7 +429,7 @@ impl<'a, T> Selector<'a, T> {
                         .waiting
                         .retain(|s| s.signal().as_ptr() != hook.signal().as_ptr());
                     // If we were woken, but never polled, wake up another
-                    if !self.received
+                    if self.result.is_none()
                         && hook
                             .signal()
                             .as_any()
@@ -325,11 +449,14 @@ impl<'a, T> Selector<'a, T> {
         let token = self.selections.len();
         self.selections.push(Box::new(RecvSelection {
             receiver,
-            token,
+            arm: Arm {
+                token,
+                choice: self.choice.clone(),
+            },
             signalled: self.signalled.clone(),
             hook: None,
             mapper,
-            received: false,
+            result: None,
             phantom: PhantomData,
         }));
 
@@ -342,18 +469,18 @@ impl<'a, T> Selector<'a, T> {
             self.next_poll = self.rng.generate_range(0..self.selections.len());
         }
 
-        let res = 'outer: {
+        let ready = 'outer: {
             // Init signals
             for _ in 0..self.selections.len() {
-                if let Some(val) = self.selections[self.next_poll].init() {
-                    break 'outer Some(val);
+                if self.selections[self.next_poll].init() {
+                    break 'outer true;
                 }
                 self.next_poll = (self.next_poll + 1) % self.selections.len();
             }
 
             // Speculatively poll
-            if let Some(msg) = self.poll() {
-                break 'outer Some(msg);
+            if self.poll() {
+                break 'outer true;
             }
 
             loop {
@@ -365,8 +492,8 @@ impl<'a, T> Selector<'a, T> {
                 // before parking, and release the token lock before polling.
                 let token = self.signalled.lock().pop_front();
                 if let Some(token) = token {
-                    if let Some(msg) = self.selections[token].poll() {
-                        break 'outer Some(msg);
+                    if self.selections[token].poll() {
+                        break 'outer true;
                     }
                     continue;
                 }
@@ -379,22 +506,37 @@ impl<'a, T> Selector<'a, T> {
             }
         };
 
-        // Deinit signals
-        for s in &mut self.selections {
-            s.deinit();
+        let token = *self.choice.lock().get_or_insert(CANCELLED);
+        if token == CANCELLED {
+            return None;
         }
-
-        res
+        if !ready {
+            // The peer committed between the final poll and timeout.
+            assert!(self.selections[token].poll(), "committed handoff");
+        }
+        // A mapper can wait for another receiver. Unlink losing registrations
+        // and transfer pending notifications before invoking any mapper.
+        let mut selections = self.detach();
+        Some(selections[token].finish())
     }
 
-    fn poll(&mut self) -> Option<T> {
+    fn detach(&mut self) -> Vec<Box<dyn Selection<'a, T> + 'a>> {
+        let mut selections = std::mem::take(&mut self.selections);
+        for selection in &mut selections {
+            // A transferred notification can run a panicking sibling waker.
+            crate::deferred::notify_safely(|| selection.deinit());
+        }
+        selections
+    }
+
+    fn poll(&mut self) -> bool {
         for _ in 0..self.selections.len() {
-            if let Some(val) = self.selections[self.next_poll].poll() {
-                return Some(val);
+            if self.selections[self.next_poll].poll() {
+                return true;
             }
             self.next_poll = (self.next_poll + 1) % self.selections.len();
         }
-        None
+        false
     }
 
     /// Wait until one of the events associated with this [`Selector`] has completed. If the `eventual-fairness`
@@ -417,5 +559,12 @@ impl<'a, T> Selector<'a, T> {
     /// that are ready.
     pub fn wait_deadline(self, deadline: Instant) -> Result<T, SelectError> {
         self.wait_inner(Some(deadline)).ok_or(SelectError::Timeout)
+    }
+}
+
+impl<'a, T> Drop for Selector<'a, T> {
+    fn drop(&mut self) {
+        self.choice.lock().get_or_insert(CANCELLED);
+        drop(self.detach());
     }
 }

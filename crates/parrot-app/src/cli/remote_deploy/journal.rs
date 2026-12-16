@@ -7,12 +7,64 @@ use std::io::Write;
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf};
 
 type Generations = BTreeMap<String, [u8; 16]>;
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+// Never let a second spelling of a decoded key replace an ownership receipt.
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "V: Deserialize<'de>"))]
+struct Entries<V>(#[serde(deserialize_with = "unique_map")] BTreeMap<String, V>);
+
+pub(super) fn unique_map<'de, V: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Visitor<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<V> {
+        type Value = BTreeMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique deployment journal entries")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(name) = input.next_key::<String>()? {
+                let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(name) else {
+                    return Err(serde::de::Error::custom(
+                        "duplicate deployment journal entry",
+                    ));
+                };
+                entry.insert(input.next_value()?);
+            }
+            Ok(entries)
+        }
+    }
+    decoder.deserialize_map(Visitor(std::marker::PhantomData))
+}
+
+fn generations<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Generations>, D::Error> {
+    Ok(Option::<Entries<[u8; 16]>>::deserialize(decoder)?.map(|m| m.0))
+}
+
+fn sources<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<BTreeSet<String>, D::Error> {
+    let mut result = BTreeSet::new();
+    for name in Vec::<String>::deserialize(decoder)? {
+        if !result.insert(name) {
+            return Err(serde::de::Error::custom("duplicate activation source"));
+        }
+    }
+    Ok(result)
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     plan: [u8; 32],
     attempt: [u8; 16],
+    // Explicit null is a pending stage. A missing field is a damaged journal.
+    #[serde(deserialize_with = "generations")]
     generations: Option<Generations>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation: Option<Decision>,
@@ -27,6 +79,7 @@ struct Record {
 struct Decision {
     id: [u8; 16],
     digest: [u8; 32],
+    #[serde(deserialize_with = "sources")]
     sources: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routes: Option<Box<super::RouteIntent>>,
@@ -53,7 +106,6 @@ impl Journal {
         let record = match std::fs::symlink_metadata(&path) {
             Ok(_) => {
                 let file = regular(&path, Access::Read)?;
-                const MAX_BYTES: u64 = 8 * 1024 * 1024;
                 if file.metadata()?.len() > MAX_BYTES {
                     return Err("oversized candidate journal".into());
                 }
@@ -234,10 +286,17 @@ impl Journal {
                 register.save(serde_json::to_vec(&self.record)?).await?;
                 Ok(())
             }
-            Storage::File { directory, .. } => {
+            Storage::File { directory, _lock } => {
                 let directory = directory.clone();
                 let record = self.record.clone();
-                tokio::task::spawn_blocking(move || Self::write_file(&directory, &record)).await?
+                // A queued write outlives its cancelled async caller. Keep the
+                // same file lock through rename and directory sync.
+                let lock = _lock.try_clone()?;
+                tokio::task::spawn_blocking(move || {
+                    let _guard = lock;
+                    Self::write_file(&directory, &record)
+                })
+                .await?
             }
         }
     }
@@ -245,6 +304,9 @@ impl Journal {
     fn write_file(directory: &std::path::Path, record: &Record) -> Result<(), Error> {
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(&mut file, record)?;
+        if file.as_file().metadata()?.len() > MAX_BYTES {
+            return Err("oversized candidate journal".into());
+        }
         file.as_file().sync_all()?;
         file.persist(directory.join("stage.json"))?;
         File::open(directory)?.sync_all()?;
@@ -330,5 +392,104 @@ impl crate::orchestrator::ActivationJournal for Journal {
         writeln!(out, "published activation wiring on {node}")
             .and_then(|()| out.flush())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_confirmation_keeps_the_journal_locked_until_write_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Journal::open(dir.path().to_owned(), [7; 32], true);
+        let mut journal = open().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, blocked) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let generations = BTreeMap::from([("base".to_owned(), [3; 16])]);
+        rt.block_on(async {
+            tokio::select! {
+                biased;
+                result=journal.confirm(generations.clone())=>panic!("write was not queued: {result:?}"),
+                ()=std::future::ready(())=>{}
+            }
+        });
+        drop(journal);
+        let second = open().err().map(|e| e.to_string());
+        release.send(()).unwrap();
+        drop(rt);
+        assert!(
+            second.is_some_and(|e| e.contains("journal lock")),
+            "another writer entered before the queued confirmation"
+        );
+        assert_eq!(
+            open().unwrap().confirmed_generations().unwrap(),
+            &generations
+        );
+    }
+
+    #[test]
+    fn oversized_confirmation_preserves_the_previous_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(root.path().to_owned(), [7; 32], true).unwrap();
+        let path = root.path().join("stage.json");
+        let original = std::fs::read(&path).unwrap();
+        journal.record.generations =
+            Some(BTreeMap::from([("x".repeat(MAX_BYTES as usize), [3; 16])]));
+        assert!(Journal::write_file(root.path(), &journal.record)
+            .unwrap_err()
+            .to_string()
+            .contains("oversized"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn pending_records_reject_ambiguous_sources_and_nested_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().to_owned(), [7; 32], true).unwrap();
+        let pending = std::fs::read(dir.path().join("stage.json")).unwrap();
+        assert!(serde_json::from_slice::<Record>(&pending)
+            .unwrap()
+            .generations
+            .is_none());
+        let mut value = serde_json::to_value(&journal.record).unwrap();
+        value["activation"] =
+            serde_json::json!({"id":vec![1u8;16],"digest":vec![2u8;32],"sources":["tail","tail"]});
+        let reason = serde_json::from_value::<Record>(value).err().unwrap();
+        assert!(reason.to_string().contains("duplicate activation source"));
+        for field in ["aliases", "generations", "inventory"] {
+            let mut route = serde_json::json!({"manifest":"unused","inventory":{},"attempt":vec![3u8;16],"generations":{},"aliases":{}});
+            let entry = match field {
+                "aliases" => serde_json::json!("target"),
+                "generations" => serde_json::to_value([5u8; 16]).unwrap(),
+                _ => serde_json::json!({"engine":"parrot","role":"primary","realm":"","labels":[]}),
+            };
+            route[field]["base"] = entry.clone();
+            let raw = route.to_string().replacen(
+                r#""base":"#,
+                &format!(r#""b\u0061se":{entry},"base":"#),
+                1,
+            );
+            let reason = serde_json::from_str::<super::super::RouteIntent>(&raw)
+                .err()
+                .unwrap();
+            assert!(
+                reason
+                    .to_string()
+                    .contains("duplicate deployment journal entry"),
+                "{field}: {reason}"
+            );
+        }
     }
 }

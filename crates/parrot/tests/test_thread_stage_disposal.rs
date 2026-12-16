@@ -1,4 +1,7 @@
 //! Dynamic Thread lifecycle futures must retire independently of poll unwind.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot::thread::{
     SchedulingMode, SupervisorStrategy, ThreadActorConfig, ThreadActorSystem,
     ThreadActorSystemConfig, ThreadContext,
@@ -20,7 +23,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,24 +541,7 @@ fn isolated(name: &str, stage: Stage, exit: Exit, factory: bool, mode: Schedulin
             .block_on(run(stage, exit, factory, mode));
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(FLAG, name)
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{name}: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("{name}: subprocess deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(name, FLAG, name.as_ref(), Duration::from_secs(20));
 }
 macro_rules! case {
     ($name:ident, $stage:ident, $exit:ident) => {

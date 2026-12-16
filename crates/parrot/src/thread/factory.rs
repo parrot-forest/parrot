@@ -430,11 +430,13 @@ impl ThreadActorSystem {
                     Err(error) => parrot_api::supervisor::DeathReason::Failed(crate::error_receipt::system_summary(error)),
                 };
                 let event = parrot_api::context::ActorTerminated { generation: watches.common.id(), path: path.clone(), reason: reason.clone() };
-                {
-                    let mut registry = registry.write().unwrap();
-                    if matches!(registry.get(&path), Some(ActorRegistryEntry::Pending(current)) if Arc::ptr_eq(current, &pending)) { registry.remove(&path); }
-                }
-                let notification = pending.lifetime.finish(retirement);
+                let registry_for_finish = registry.clone();
+                let path_for_finish = path.clone();
+                let pending_for_finish = pending.clone();
+                let notification = pending.lifetime.finish_with(retirement, move || {
+                    let mut registry = registry_for_finish.write().unwrap();
+                    if matches!(registry.get(&path_for_finish), Some(ActorRegistryEntry::Pending(current)) if Arc::ptr_eq(current, &pending_for_finish)) { registry.remove(&path_for_finish); }
+                });
                 let observed = watches.clone();
                 let observed_path = path.clone();
                 let notification: BoxedFuture<'static, ()> = Box::pin(async move {

@@ -170,16 +170,15 @@ def exercise(args, root):
             "-smp", "2", "-no-reboot", "-nodefaults", "-display", "none",
             "-monitor", "none", "-kernel", args.kernel, "-initrd", root / "initrd",
             "-qmp", f"unix:{root}/monitor,server=on,wait=off",
-            "-append", boot_args,
-            "-drive", f"id=receiver-disk,file={disk},format=raw,if=virtio",
             "-object", f"memory-backend-file,id=shm,size=1M,share=on,mem-path={root}/guard.mem",
             "-device", "ivshmem-plain,id=guard,bus=pcie.0,memdev=shm,master=off",
             "-device", "virtio-net-pci,id=guestnic,netdev=n", "-netdev",
             f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8317,"
             f"hostfwd=tcp:127.0.0.1:{health_port}-:8318"]
     proof = root / "proof"
-    def guest(label, admin_serial):
-        return running(qemu + ["-serial", "file:" + str(root / label),
+    def guest(label, admin_serial, volume=disk, cmdline=boot_args):
+        return running(qemu + ["-append", cmdline, "-drive", f"id=receiver-disk,file={volume},format=raw,if=virtio",
+                               "-serial", "file:" + str(root / label),
                                "-serial", admin_serial], root / (label + ".qemu"))
 
     def marker(proc, label, name):
@@ -189,17 +188,37 @@ def exercise(args, root):
         wait_for(proc, lambda: name in contents(), lambda: contents() +
                  (root / (label + ".qemu")).read_text(errors="replace"))
 
-    with contextlib.ExitStack() as stack:
-        admin_socket = root / "enroll.sock"
-        old = stack.enter_context(guest("original", f"unix:{admin_socket},server=on,wait=off"))
-        marker(old, "original", "PARROT_SOURCE ")
-        receiver_id = re.search(r"PARROT_SOURCE ([0-9a-f]{32})\b", (root / "original").read_text())[1]
-        invite = checked([args.handoff, "prepare", state, *params, receiver_id])
+    def invite_guest(proc, label, target, admin_socket):
+        marker(proc, label, "PARROT_SOURCE ")
+        receiver_id = re.search(r"PARROT_SOURCE ([0-9a-f]{32})\b", (root / label).read_text())[1]
+        invite = checked([args.handoff, "prepare", target, *params, receiver_id])
         require(bytes(json.loads(invite)["source"]).hex() == receiver_id, "wrong invitation source")
         with socket.socket(socket.AF_UNIX) as admin:
             admin.connect(str(admin_socket))
             admin.sendall(invite)
-            marker(old, "original", "PARROT_LISTENING")
+            marker(proc, label, "PARROT_LISTENING")
+        return receiver_id, invite
+
+    uart_timeout = None
+    if args.external:
+        timeout_disk = root / "timeout.raw"
+        shutil.copyfile(disk, timeout_disk)
+        timeout_target = root / "timeout-target"
+        timeout_target.mkdir(mode=0o700)
+        serial = root / "timeout.sock"
+        with guest("timeout", f"unix:{serial},server=on,wait=off", timeout_disk,
+                   boot_args + " parrot_uart_timeout") as silent:
+            invite_guest(silent, "timeout", timeout_target, serial)
+            require(silent.wait(timeout=40) == 0, "UART timeout guest did not power off cleanly")
+            console = (root / "timeout").read_text()
+            observed = re.search(r"PARROT_UART_TIMEOUT (\d+)s", console)
+            require(observed and "PARROT_REJECTED_NON_TTY" in console, console)
+            uart_timeout = int(observed[1])
+
+    with contextlib.ExitStack() as stack:
+        admin_socket = root / "enroll.sock"
+        old = stack.enter_context(guest("original", f"unix:{admin_socket},server=on,wait=off"))
+        receiver_id, invite = invite_guest(old, "original", state, admin_socket)
         custody = {}
         if args.external:
             journal = root / "external-journal"
@@ -340,6 +359,7 @@ def exercise(args, root):
         if not args.external:
             digest = activate(proof.read_bytes())
         return dict(passed=True, boot_ids=boots, receiver_id=receiver_id, nic_partition_and_recovery=True,
+                    silent_uart_seconds=uart_timeout,
                     qemu_denials=denied,
                     paused_disk_attach_rejected=True,
                     pending_guest_witness_rejected_after_reboot=not args.external, sealed_receiver_rejoin_rejected=True,

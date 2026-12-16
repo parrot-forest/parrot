@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Copy)]
@@ -302,24 +302,12 @@ fn in_child(flag: &str, action: impl FnOnce()) {
         return;
     }
     let thread = std::thread::current();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", thread.name().unwrap(), "--nocapture"])
-        .env(flag, "1")
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "pause reentry child failed: {status}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("pause reentry deadlocked its cause lock");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::exact_child::run_blocking(
+        thread.name().unwrap(),
+        flag,
+        "1".as_ref(),
+        Duration::from_secs(20),
+    );
 }
 fn runtime_shutdown(duplicate: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()

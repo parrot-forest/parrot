@@ -11,11 +11,32 @@ pub(super) const INVALID: i32 = -1;
 pub(super) const CLOSED: i32 = -2;
 pub(super) const RUNTIME: i32 = -7;
 
+// Both catch_unwind and JoinHandle::join can return a payload with a
+// throwing destructor. Retire it before crossing the non-unwinding C ABI.
+pub(super) fn recover<T>(result: std::thread::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            if let Err(next) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                if let Err(last) = catch_unwind(AssertUnwindSafe(|| drop(next))) {
+                    // Bound a chain of payloads whose destructors keep panicking.
+                    std::mem::forget(last);
+                }
+            }
+            None
+        }
+    }
+}
+
+pub(super) fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
+    recover(catch_unwind(AssertUnwindSafe(f)))
+}
+
 pub(super) fn status(f: impl FnOnce() -> Result<(), i32>) -> i32 {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(rc)) => rc,
-        Err(_) => RUNTIME,
+    match guard(f) {
+        Some(Ok(())) => 0,
+        Some(Err(rc)) => rc,
+        None => RUNTIME,
     }
 }
 

@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
   if (phase == "write") {
     watermarks(0);
     const char bad_text[] = {static_cast<char>(0xff), '\0'};
+    check(plain(nullptr, nullptr, 0) == PL_OUTBOX_INVALID && seq == 0, "missing request ID");
     check(plain(bad_text, nullptr, 0) == PL_OUTBOX_INVALID && seq == 0, "non-UTF-8 request ID");
     seq = 99;
     check(pl_outbox_submit(box, "bad-key", bad_text, nullptr, 0, &seq) == PL_OUTBOX_INVALID &&

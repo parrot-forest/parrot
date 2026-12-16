@@ -1,4 +1,7 @@
 //! Message disposal and reply receiver notification are independent user actions.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use futures::{Future, executor::block_on};
 use parrot::thread::{
     BackpressureStrategy,
@@ -14,7 +17,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Wake, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct Value(Arc<AtomicUsize>, bool);
@@ -96,49 +99,32 @@ fn exercise(kind: usize, close: bool) {
     );
 }
 
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn ask_probe_rejects_premature_success() {
+    isolated("ask_probe_rejects_premature_success", || {
+        use std::io::Write;
+        // Bypass libtest capture, as a nested program can do before an early exit.
+        writeln!(
+            std::io::stdout(),
+            "\nsuccesses:\n    nested_case\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s"
+        )
+        .unwrap();
+        std::process::exit(0);
+    });
+}
+
 fn isolated(name: &str, body: impl FnOnce()) {
     if std::env::var("PARROT_ASK_DISPOSAL_CHILD").as_deref() == Ok(name) {
         body();
         return;
     }
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if self.0.try_wait().ok().flatten().is_none() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let output = log.reopen().unwrap();
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("PARROT_ASK_DISPOSAL_CHILD", name)
-            .env("RUST_BACKTRACE", "0")
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
+    exact_child::run_blocking(
+        name,
+        "PARROT_ASK_DISPOSAL_CHILD",
+        name.as_ref(),
+        Duration::from_secs(20),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let output = std::fs::read_to_string(log.path()).unwrap();
-            assert!(
-                status.success(),
-                "isolated ASK disposal failed: {status}\n{output}"
-            );
-            assert!(
-                output.contains("1 passed; 0 failed; 0 ignored;"),
-                "child must run exactly one case: {output}"
-            );
-            return;
-        }
-        assert!(Instant::now() < deadline, "isolated ASK disposal timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 macro_rules! mailbox_contract {

@@ -1,3 +1,6 @@
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use async_trait::async_trait;
 use parrot_api::address::{ActorPath, ActorRef, ActorRefExt};
 use parrot_api::errors::ActorError;
@@ -559,24 +562,7 @@ mod metadata_ownership {
             body();
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(name, KEY, name.as_ref(), Duration::from_secs(15));
     }
     macro_rules! case {
         ($name:ident,$api:ident,$mode:ident,$drop:expr) => {
@@ -1154,24 +1140,7 @@ mod input_composition {
             body();
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                return;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(name, KEY, name.as_ref(), Duration::from_secs(15));
     }
     macro_rules! case {
         ($name:ident,$body:expr) => {
@@ -1517,24 +1486,7 @@ mod transport_ownership {
             body();
             return;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{name}: {status}");
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("{name}: deadline");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::exact_child::run_blocking(name, KEY, name.as_ref(), Duration::from_secs(15));
     }
     macro_rules! case {
         ($name:ident, $api:ident, $case:ident, $managed:expr, $hostile:expr) => {

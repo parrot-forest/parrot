@@ -1,5 +1,8 @@
 //! Callbacks are arbitrary user code. Exercise reentry in bounded child processes
 //! so a lock regression fails instead of hanging the complete test harness.
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 use parrot_api::engine::EngineCatalog;
 use parrot_api::engine::{self, BoxedActorRefErased, EngineRuntime, ErasedActor};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,24 +56,18 @@ fn isolated(name: &str, body: impl FnOnce()) {
         body();
         return;
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("PARROT_CATALOG_CASE", name)
-        .spawn()
-        .unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "child contract failed: {name}: {status}");
-            return;
-        }
-        if std::time::Instant::now() >= end {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("registry callback deadlocked: {name}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    exact_child::run_blocking(
+        name,
+        "PARROT_CATALOG_CASE",
+        name.as_ref(),
+        std::time::Duration::from_secs(5),
+    );
+}
+
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn catalog_probe_rejects_missing_child() {
+    isolated("__missing_catalog_test__", || unreachable!());
 }
 
 #[test]

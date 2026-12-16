@@ -94,6 +94,55 @@ fn fingerprint(ticket: Uuid, data: &[u8]) -> String {
     format!("{ticket}:{:x}", hash.finalize())
 }
 
+fn installed_revision(dir: &Path, receipt: &str) -> Result<u64, InboxError> {
+    let record = bounded(&dir.join(RECEIVED), 160)?;
+    std::str::from_utf8(&record)
+        .ok()
+        .and_then(|s| s.split_once(' '))
+        .and_then(|(r, v)| (r == receipt).then(|| v.parse::<u64>().ok()).flatten())
+        .ok_or_else(|| InboxError::Invalid("destination contains a different transfer".into()))
+}
+
+/// Inspect a previously installed group member after its next handoff.
+/// Bind the directory to its original installation even after upload.
+/// `None` means the export is unavailable locally, for example after upload.
+/// Only a trusted external journal can supply the receipt in that case.
+pub fn retained_seal_receipt(
+    dir: &Path,
+    ticket: Uuid,
+    installed_receipt: &str,
+    node: &str,
+    path: &str,
+    limits: InboxLimits,
+) -> Result<Option<String>, InboxError> {
+    limits.validate()?;
+    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
+        return Err(InboxError::Invalid("invalid sealed inbox directory".into()));
+    }
+    let owner = existing_owner(dir)?;
+    if owner.file.metadata().map_err(storage)?.len() != 0
+        || exists(&dir.join("inbox.state"))?
+        || exists(&dir.join("inbox.next"))?
+    {
+        return Err(InboxError::Invalid("source inbox is not sealed".into()));
+    }
+    let revision = installed_revision(dir, installed_receipt)?;
+    let sealed = dir.join(format!("inbox.sealed-{ticket}"));
+    if !exists(&sealed)? {
+        return Ok(None);
+    }
+    let data = bounded(&sealed, limits.max_snapshot_bytes)?;
+    let (body, pending) = snapshot::read(data.as_slice(), limits)
+        .map_err(|e| InboxError::Invalid(format!("invalid sealed snapshot: {e}")))?;
+    let saved = snapshot::decode_state(&body, limits)?;
+    if pending.is_some() || saved.node != node || saved.path != path || saved.revision < revision {
+        return Err(InboxError::Invalid(
+            "sealed snapshot binding or phase mismatch".into(),
+        ));
+    }
+    Ok(Some(fingerprint(ticket, &data)))
+}
+
 /// Fence an idle source before returning a receipt. Copy the returned file
 /// to the recipient after success. Retrying with the same ticket recovers a
 /// rename whose directory sync or acknowledgement was interrupted.
@@ -182,17 +231,96 @@ impl InboxSeal {
     }
 }
 
-/// Install a sealed snapshot into its prepared directory. Business conversion
-/// finishes in private staging storage before the destination can open.
-pub fn receive(
+/// Keep a checked, unpublished member idle until the group publication switch.
+#[must_use]
+pub struct StagedInbox {
+    _owner: WalOwner,
+    digest: [u8; 32],
+}
+
+impl StagedInbox {
+    /// Digest of the validated, post-conversion committed snapshot body.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+/// Verify a private, installed transfer without opening a fresh business
+/// receiver or requiring the uploaded source snapshot to still exist.
+pub fn lock_staged(
     dir: &Path,
-    input: &Path,
     receipt: &str,
     node: &str,
     path: &str,
     schema: InboxStateMigration,
     limits: InboxLimits,
-) -> Result<u64, InboxError> {
+) -> Result<StagedInbox, InboxError> {
+    limits.validate()?;
+    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
+        return Err(InboxError::Invalid("invalid staged inbox directory".into()));
+    }
+    let owner = existing_owner(dir)?;
+    checked_member(owner, dir, receipt, node, path, schema, limits)
+}
+
+fn checked_member(
+    owner: WalOwner,
+    dir: &Path,
+    receipt: &str,
+    node: &str,
+    path: &str,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<StagedInbox, InboxError> {
+    if owner.file.metadata().map_err(storage)?.len() != 0 {
+        return Err(InboxError::Invalid("unfinished inbox transfer".into()));
+    }
+    let file =
+        open_regular(&dir.join("inbox.state"), OpenKind::Read).map_err(InboxError::Storage)?;
+    let (body, pending) = snapshot::read(file, limits)?;
+    let saved = snapshot::decode_state(&body, limits)?;
+    if pending.is_some() || saved.node != node || saved.path != path {
+        return Err(InboxError::Invalid(
+            "staged inbox binding or phase mismatch".into(),
+        ));
+    }
+    let expected = format!("{receipt} {}", saved.revision);
+    if bounded(&dir.join(RECEIVED), 160)? != expected.as_bytes() {
+        return Err(InboxError::Invalid(
+            "staged inbox receipt or revision mismatch".into(),
+        ));
+    }
+    validate_received(schema, &saved.state)?;
+    Ok(StagedInbox {
+        _owner: owner,
+        digest: Sha256::digest(&body).into(),
+    })
+}
+
+fn validate_received(schema: InboxStateMigration, state: &[u8]) -> Result<(), InboxError> {
+    match std::panic::catch_unwind(|| (schema.validate)(state)) {
+        Ok(result) => result.map_err(InboxError::Invalid),
+        Err(payload) => {
+            drop_catching(payload);
+            Err(InboxError::Panicked)
+        }
+    }
+}
+
+struct Incoming<'a> {
+    dir: &'a Path,
+    receipt: &'a str,
+    owner: WalOwner,
+    bytes: Vec<u8>,
+    installed: bool,
+}
+
+fn incoming<'a>(
+    dir: &'a Path,
+    input: &Path,
+    receipt: &'a str,
+    limits: InboxLimits,
+) -> Result<Incoming<'a>, InboxError> {
     limits.validate()?;
     let ticket = receipt
         .split_once(':')
@@ -204,54 +332,99 @@ pub fn receive(
     }
     let owner = existing_owner(dir)?;
     let lock = bounded(&dir.join(LOCK), 64)?;
-    let main = dir.join("inbox.state");
-    let received = dir.join(RECEIVED);
-    if lock.is_empty() {
-        if !exists(&main)? || !exists(&received)? {
+    let installed = lock.is_empty();
+    if installed {
+        if !exists(&dir.join("inbox.state"))? || !exists(&dir.join(RECEIVED))? {
             return Err(InboxError::Invalid(
                 "destination is not awaiting this transfer".into(),
             ));
         }
-        let record = bounded(&received, 160)?;
-        let revision = std::str::from_utf8(&record)
-            .ok()
-            .and_then(|s| s.split_once(' '))
-            .and_then(|(r, v)| (r == receipt).then(|| v.parse::<u64>().ok()).flatten())
-            .ok_or_else(|| {
-                InboxError::Invalid("destination contains a different transfer".into())
-            })?;
-        let (body, _) = snapshot::read(
-            open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,
-            limits,
-        )?;
-        let saved = snapshot::decode_state(&body, limits)?;
-        if saved.node != node || saved.path != path || saved.revision < revision {
-            return Err(InboxError::Invalid(
-                "received snapshot binding or revision mismatch".into(),
-            ));
-        }
-        match std::panic::catch_unwind(|| (schema.validate)(&saved.state)) {
-            Ok(result) => result.map_err(InboxError::Invalid)?,
-            Err(payload) => {
-                drop_catching(payload);
-                return Err(InboxError::Panicked);
-            }
-        }
-        owner.file.sync_all().map_err(storage)?;
-        sync(dir)?;
-        return Ok(revision);
-    }
-    if lock != marker(ticket).as_bytes() {
+    } else if lock != marker(ticket).as_bytes() {
         return Err(InboxError::Invalid(
             "transfer ticket does not match destination".into(),
         ));
     }
+    Ok(Incoming {
+        dir,
+        receipt,
+        owner,
+        bytes,
+        installed,
+    })
+}
+
+/// Install or recheck a member of an unpublished group. Even with an empty
+/// member lock, its exact post-conversion bytes must still match the upload.
+/// Hold the returned guard until the group decision is durable.
+pub fn receive_staged(
+    dir: &Path,
+    input: &Path,
+    receipt: &str,
+    node: &str,
+    path: &str,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<(u64, StagedInbox), InboxError> {
+    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
+        return Err(InboxError::Invalid("invalid staged inbox directory".into()));
+    }
+    let transfer = incoming(dir, input, receipt, limits)?;
+    let revision = install(&transfer, node, path, schema, limits)?;
+    let guard = checked_member(transfer.owner, dir, receipt, node, path, schema, limits)?;
+    Ok((revision, guard))
+}
+
+/// Install a sealed snapshot into its prepared directory. A retry can observe
+/// later business commits on a published destination. For a private group
+/// member, use [`receive_staged`] instead.
+pub fn receive(
+    dir: &Path,
+    input: &Path,
+    receipt: &str,
+    node: &str,
+    path: &str,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<u64, InboxError> {
+    let transfer = incoming(dir, input, receipt, limits)?;
+    if !transfer.installed {
+        return install(&transfer, node, path, schema, limits);
+    }
+    let main = dir.join("inbox.state");
+    let revision = installed_revision(dir, receipt)?;
+    let (body, _) = snapshot::read(
+        open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,
+        limits,
+    )?;
+    let saved = snapshot::decode_state(&body, limits)?;
+    if saved.node != node || saved.path != path || saved.revision < revision {
+        return Err(InboxError::Invalid(
+            "received snapshot binding or revision mismatch".into(),
+        ));
+    }
+    validate_received(schema, &saved.state)?;
+    transfer.owner.file.sync_all().map_err(storage)?;
+    sync(dir)?;
+    Ok(revision)
+}
+
+fn install(
+    transfer: &Incoming<'_>,
+    node: &str,
+    path: &str,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<u64, InboxError> {
+    let dir = transfer.dir;
+    let receipt = transfer.receipt;
+    let main = dir.join("inbox.state");
+    let received = dir.join(RECEIVED);
     let staging = tempfile::tempdir_in(dir).map_err(storage)?;
     let staged = staging.path().join("inbox.state");
-    create(&staged, &bytes)?;
+    create(&staged, &transfer.bytes)?;
     let revision = schema.migrate_existing(staging.path(), node, path, limits)?;
     let record = format!("{receipt} {revision}");
-    if exists(&received)? {
+    if transfer.installed || exists(&received)? {
         if bounded(&received, 160)? != record.as_bytes() {
             return Err(InboxError::Invalid("different pending transfer".into()));
         }
@@ -263,7 +436,7 @@ pub fn receive(
         }
         create(&received, record.as_bytes())?;
     }
-    if exists(&main)? {
+    if transfer.installed || exists(&main)? {
         if bounded(&main, limits.max_snapshot_bytes)?
             != bounded(&staged, limits.max_snapshot_bytes)?
         {
@@ -276,7 +449,9 @@ pub fn receive(
     }
     sync(dir)?;
     // Old executables recognize an empty lock as committed. Publish it last.
-    owner.file.set_len(0).map_err(storage)?;
-    owner.file.sync_all().map_err(storage)?;
+    if !transfer.installed {
+        transfer.owner.file.set_len(0).map_err(storage)?;
+    }
+    transfer.owner.file.sync_all().map_err(storage)?;
     Ok(revision)
 }

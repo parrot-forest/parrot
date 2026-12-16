@@ -48,6 +48,9 @@ class TaskDetails(unittest.TestCase):
                 ({'verified_task_ids': task_id}, False),
                 ({'verified_task_ids': [task_id], 'passed': False}, False),
                 ({'verified_task_ids': [task_id], 'stages': [{'exit_code': 1}]}, False),
+                ({'verified_task_ids': [task_id], 'success': False}, False),
+                ({'verified_task_ids': [task_id], 'stages': [{'passed': True, 'expected_exit': 101}]}, False),
+                ({'verified_task_ids': [task_id], 'stages': [{'actual_exit': 0, 'expected_exit': 101}]}, False),
                 ({'verified_task_ids': [task_id]}, True),
                 ({'verified_task_ids': [task_id], 'stages': [{'code': 101, 'expected_code': 101}]}, True),
             ]
@@ -58,10 +61,95 @@ class TaskDetails(unittest.TestCase):
                     batch['sha256'] = tracker.digest(report)
                     save(progress / 'current.json', notes)
                     if valid:
-                        self.assertEqual(tracker.load_state(root)['states'], {'已验证': 1})
+                        state = tracker.load_state(root)
+                        self.assertEqual(state['states'], {'已验证': 1})
+                        self.assertEqual(state['notes']['queue'], [])
                     else:
                         with self.assertRaisesRegex(ValueError, '裁定'):
                             tracker.load_state(root)
+
+            active = task.replace('状态：已验证', '状态：进行中').replace('剩余人日：0-0', '剩余人日：1-1')
+            for filename in ('TASKS.md', 'EXECUTION-PLAN.md'):
+                (docs / filename).write_text(active, encoding='utf-8')
+            batch['verified_task_ids'] = []
+            for fields, outcome in [
+                ({}, 'unverified'), ({'passed': False}, 'failed'), ({'passed': True}, 'passed'),
+                ({'passed': True, 'stages': [{'exit_code': 1}]}, 'failed'),
+                ({'passed': True, 'stages': [{'commands': ['a', 'b'], 'exit_codes': [0, 1]}]}, 'failed'),
+                ({'passed': True, 'stages': [{'log': 'run.log'}]}, 'unverified'),
+                ({'passed': True, 'stages': [{'expected_failure': 'duplicate', 'log': 'old.log'}]}, 'unverified'),
+                ({'passed': True, 'stages': [{'commands': ['a', 'b'], 'exit_codes': [0, 0]}]}, 'passed'),
+                ({'passed': True, 'stages': [{'passed': 4, 'failed': 1}]}, 'failed'),
+                ({'passed': True, 'stages': [{'expected_code': 101}]}, 'unverified'),
+                ({'passed': True, 'stages': [{'exit_code': False}]}, 'failed'),
+                ({'passed': True, 'stages': [{'exit_code': 0, 'actual_exit': 1}]}, 'failed'),
+                ({'passed': True, 'stages': [{'exit_code': 0, 'expected_exit': 1, 'expected_code': 0}]}, 'failed'),
+                ({'passed': True, 'stages': [{'actual_exit': 101, 'expected_exit': 101}]}, 'passed'),
+                ({'passed': True, 'stages': [{'success': False}]}, 'failed'),
+            ]:
+                with self.subTest(outcome=outcome, fields=fields):
+                    save(report, fields)
+                    batch['sha256'] = tracker.digest(report)
+                    save(progress / 'current.json', notes)
+                    state = tracker.load_state(root)['notes']
+                    self.assertEqual([t['id'] for t in state['queue']], [task_id])
+                    self.assertEqual(state['batches'][0]['outcome'], outcome)
+                    self.assertEqual(state['batches'][0]['passed'], outcome == 'passed')
+            batch['task_ids'] = []
+            save(progress / 'current.json', notes)
+            with self.assertRaisesRegex(ValueError, '任务范围'):
+                tracker.load_state(root)
+            batch['task_ids'] = [task_id]
+            save(progress / 'current.json', notes)
+            (docs / 'TASKS.md').write_text(active.replace('证据：receipt', '证据：无'), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'T00-01.*receipt'):
+                tracker.load_state(root)
+
+    def test_multi_command_stage_requires_each_observed_result(self):
+        for codes in ([], [0], [0, 0, 0], [0, False], [0, 1], '00', None):
+            with self.subTest(codes=codes):
+                stage = dict(name='two', commands=['a', 'b'], passed=True, exit_codes=codes)
+                self.assertEqual(tracker.failed_stage_names([stage]), ['two'])
+        for stage in [dict(command='a'), dict(args=['a']), dict(commands=['a']),
+                      dict(log='a.log'), dict(expected_failure='timeout')]:
+            self.assertEqual(tracker.stage_results([dict(name='unknown', **stage)]),
+                             ([], ['unknown']))
+        for stage in [dict(passed='true'), dict(passed=-1), dict(success=1), dict(oom=True),
+                      dict(failed=1, passed=2), dict(expected_failure_observed=False)]:
+            self.assertEqual(tracker.failed_stage_names([dict(name='invalid', **stage)]), ['invalid'])
+        self.assertEqual(tracker.stage_results([dict(name='review'), dict(log='a', passed=True),
+                                                dict(passed=2, failed=0)]), ([], []))
+
+    def test_expected_exit_needs_the_matching_pinned_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = root / 'old.exit'
+            code.write_text('101\n')
+            hashes = {'old.exit': tracker.digest(code)}
+            stages = [dict(name='old', log='old.log', passed=True, expected_exit=101)]
+            def assess():
+                return tracker.stage_results(stages, report_dir=root, hashes=hashes)
+            self.assertEqual(assess(), ([], []))
+            code.write_text('0\n')
+            with self.assertRaisesRegex(ValueError, '摘要'):
+                assess()
+            hashes['old.exit'] = tracker.digest(code)
+            self.assertEqual(assess(), (['old'], []))
+            hashes.clear()
+            self.assertEqual(assess(), ([], ['old']))
+            stages[0]['log'] = '../old.log'
+            hashes['../old.exit'] = 'a' * 64
+            with self.assertRaisesRegex(ValueError, '越出'):
+                assess()
+
+    def test_pinned_historical_control_must_match_the_named_stage_and_code(self):
+        controls = {'old binary': 101}
+        self.assertEqual(tracker.failed_stage_names([dict(name='old binary', exit_code=101)], controls), [])
+        for stage in [dict(exit_code=0), dict(exit_code=101, timed_out=True), dict(exit_code=101, passed=False)]:
+            self.assertEqual(tracker.failed_stage_names([dict(stage, name='old binary')], controls), ['old binary'])
+        for stages in [[], [dict(name='old binary')], [dict(name='old binary', exit_code=101, expected_code=0)]]:
+            with self.assertRaises(ValueError):
+                tracker.failed_stage_names(stages, controls)
 
     def test_expected_nonzero_controls_and_timeouts_have_distinct_results(self):
         stages = [

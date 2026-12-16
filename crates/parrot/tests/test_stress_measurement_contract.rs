@@ -15,6 +15,98 @@ fn scenario(name: &str, correctness: bool) -> BenchResult {
     }
 }
 #[test]
+fn producer_ranges_do_not_alias_and_final_counts_reject_late_duplicates() {
+    use engine_stress_common::suite::{FinalCounts, request_id};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let ids: std::collections::HashSet<_> = (0..64)
+        .flat_map(|p| (0..200).map(move |i| request_id(p, 200, i)))
+        .collect();
+    assert_eq!(ids, (0..12800).collect());
+    let ops = Arc::new(AtomicU64::new(1));
+    let mut counts = FinalCounts::default();
+    counts.expect("first", &ops, 2);
+    assert!(counts.verify().is_err());
+    ops.fetch_add(1, Ordering::Release);
+    counts.verify().unwrap();
+    ops.fetch_add(1, Ordering::Release);
+    assert!(counts.verify().is_err());
+}
+
+#[test]
+fn full_suite_rejects_unknown_rows_wrong_work_and_missing_samples() {
+    let report = Report::new();
+    for (name, messages, samples) in [
+        ("seq-ask-echo-1k", 1000, 1000),
+        ("conc-ask-echo-c8-m1000", 8000, 8000),
+        ("conc-ask-echo-c64-m200", 12800, 12800),
+        ("request-echo-100k", 100000, 0),
+        ("cpu-serial-200x200k", 200, 200),
+        ("cpu-parallel-64actors-200k", 1600, 1600),
+        ("flood-500k-requests", 500000, 0),
+        ("ask-timeout-short", 2, 0),
+        ("send-after-stop", 1, 0),
+        ("herd-20000-actors", 20000, 0),
+        ("longrun-2G-iters", 1, 1),
+        ("starve-echo-during-longrun", 0, 1),
+        ("io-async-64actors-10ms", 1280, 0),
+        ("mixed-minute-cpu-plus-incoming", 50, 2),
+        ("mixed-same-actor-backlog-probe", 4008, 1),
+        ("chunked-vs-solid-longrun", 4, 2),
+        ("caller-two-actor-requests-10k", 20000, 1000),
+        ("back-to-back-requests-20k", 40000, 0),
+        ("slow-consumer-8prod-40k-requests", 40000, 0),
+        ("spawn-stop-storm-5k", 5050, 0),
+    ] {
+        let mut row = scenario(name, true);
+        row.engine = "thread";
+        if name == "spawn-stop-storm-5k" {
+            row.unit = "lifecycle operations";
+        }
+        row.total_messages = messages;
+        row.latencies = latency_stats(vec![1; samples]);
+        report.push(row);
+    }
+    report.verify_full("thread").unwrap();
+    assert!(report.verify_full("actix").is_err());
+    report.results.lock().unwrap()[0].total_messages -= 1;
+    assert!(report.verify_full("thread").is_err());
+    report.results.lock().unwrap()[0].total_messages += 1;
+    report.results.lock().unwrap()[0].latencies.count -= 1;
+    assert!(report.verify_full("thread").is_err());
+    report.results.lock().unwrap()[0].latencies.count += 1;
+    report.results.lock().unwrap()[0].name = "unknown".into();
+    assert!(report.verify_full("thread").is_err());
+    report.results.lock().unwrap().remove(0);
+    assert!(report.verify_full("thread").is_err());
+}
+
+#[test]
+fn duplicate_rows_cannot_replace_a_missing_scenario() {
+    let report = Report::new();
+    for _ in 0..20 {
+        report.push(scenario("seq-ask-echo-1k", true));
+    }
+    assert!(report.verify().is_err());
+}
+
+#[test]
+fn invalid_latency_order_and_inconsistent_engine_fail_the_report() {
+    let report = Report::new();
+    let mut invalid = scenario("slow", true);
+    invalid.latencies.p99_us = invalid.latencies.max_us + 1;
+    report.push(invalid);
+    assert!(report.verify().is_err());
+
+    let report = Report::new();
+    report.push(scenario("first", true));
+    let mut other = scenario("second", true);
+    other.engine = "other";
+    report.push(other);
+    assert!(report.verify().is_err());
+}
+
+#[test]
 fn a_failed_scenario_cannot_be_hidden_by_successful_scenarios_or_report_rendering() {
     let report = Report::new();
     report.push(scenario("reply-lost", false));

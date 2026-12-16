@@ -184,8 +184,10 @@ fn reply_correlation_alone_does_not_confirm_the_requested_revision() {
 fn mirror_session_fields_match_frozen_protocol_vectors() {
     use crate::admin_v2::{AdminCommandV2 as C2, AdminReplyV2 as R2};
     use crate::mirror_control::{MirrorPolicySpec as P, MirrorSessionPhase as Phase};
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../protocol/vectors/mirror_control.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/vectors/mirror_control.json"
+    ))
+    .unwrap();
     let session = MirrorSessionId {
         incarnation: [7; 16],
         sequence: 9,

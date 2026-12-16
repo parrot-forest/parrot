@@ -36,11 +36,14 @@ jobs:
           PYTHONPATH: interop/python
         run: python3 -B -m unittest discover -s interop/python/tests -p test_sdk_annotations.py -v
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - name: Actual Git, submodule, byte integrity and cross-directory compiler contracts
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_project_inputs.py -v
           python3 -B -O -m unittest discover -s scripts/tests -p test_project_inputs.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
+          python3 -B -m unittest discover -s tools/tests -p test_progress_tracker_http.py -v
           python3 -B -O -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_cross_host_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_list_compiled_tests.py -v
@@ -123,6 +126,8 @@ jobs:
         with:
           otp-version: '27'
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Fixed SDK, actual TCP, serial handlers and guest retirement
         env:
@@ -147,6 +152,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -209,6 +216,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -225,6 +234,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Original Flume suite and Parrot notification regressions
         run: |
@@ -232,6 +243,7 @@ jobs:
           cargo test --locked --manifest-path vendor/flume/Cargo.toml --all-features --lib --tests
           cargo test --locked --manifest-path vendor/flume/Cargo.toml --no-default-features --lib --tests
           cargo test --locked --manifest-path vendor/flume/Cargo.toml --no-default-features --features async --lib --tests
+          cargo test --locked --manifest-path vendor/flume/Cargo.toml --no-default-features --features select --lib --tests
           cargo test --locked --release --manifest-path vendor/flume/Cargo.toml --lib --tests
           cargo test --locked -p parrot-api --lib typed_channel::tests::
           cargo test --locked -p parrot-remote --test mqtt_notification_reentrancy
@@ -292,6 +304,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -309,6 +323,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -326,6 +342,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -363,6 +381,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Real engine measurement contracts in debug and release
         run: |
@@ -376,6 +396,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - name: Explore mailbox handoffs with Loom
         env:
           LOOM_LOG: loom::model=info
@@ -416,6 +438,78 @@ jobs:
             python3 scripts/require_libtest_cases.py actor::engine_context_handle_tests::raw_handle_preserves_an_owned_value_across_reborrow_and_unwind
           cargo +nightly miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
             python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
+
+      - name: Check typed ASK close, cancellation and waker disposal
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          cargo +nightly miri test --locked -p parrot-api --lib typed_channel::tests::closure:: -- --show-output |
+            python3 scripts/require_libtest_cases.py \
+              typed_channel::tests::closure::cancellation_contains_waiter_retirement \
+              typed_channel::tests::closure::closure_wait_retirement_preserves_business_error \
+              typed_channel::tests::closure::closure_wait_retirement_vetoes_success \
+              typed_channel::tests::closure::managed_error_published_before_seal_in_same_poll \
+              typed_channel::tests::closure::managed_value_published_before_seal_in_same_poll \
+              typed_channel::tests::closure::raw_error_published_before_seal_in_same_poll \
+              typed_channel::tests::closure::raw_value_published_before_seal_in_same_poll \
+              typed_channel::tests::closure::seal_without_a_reply_does_not_wait_for_disconnect \
+              typed_channel::tests::closure::timer_retirement_preserves_business_error \
+              typed_channel::tests::closure::timer_retirement_vetoes_success
+
+      - name: Check mixed mailbox handoffs and receiver notifications
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          cargo +nightly miri test --locked --manifest-path vendor/flume/Cargo.toml --lib handoff_ -- --show-output |
+            python3 scripts/require_libtest_cases.py \
+              'r#async::notification_tests::handoff_notifies_all_after_batch_receive' \
+              'r#async::notification_tests::handoff_refills_after_query' \
+              'r#async::notification_tests::handoff_refills_after_cancellation' \
+              'r#async::notification_tests::handoff_keeps_queued_send_ahead_of_new_send'
+          cargo +nightly miri test --locked -p parrot-api --test mailbox_capacity -- --show-output |
+            python3 scripts/require_libtest_cases.py --unfiltered \
+              try_send_respects_capacity_with_parked_receivers \
+              deferred_send_respects_capacity_with_parked_receivers \
+              queued_send_waits_and_wakes_the_next_receiver_on_refill \
+              revocation_returns_the_unadmitted_message \
+              zero_capacity_requires_one_registered_receiver_per_send \
+              after_drain_an_arrival_cannot_overtake_queued_senders \
+              len_notifies_receivers_of_promoted_offers \
+              is_empty_notifies_receivers_of_promoted_offers \
+              is_full_notifies_receivers_of_promoted_offers \
+              deferred_stream_notification_cannot_consume_the_next_waker \
+              sibling_waker_panic_cannot_revoke_a_claimed_message \
+              sibling_waker_panic_cannot_revoke_a_claimed_stream_item \
+              normal_reader_cancellation_propagates_registration_failure \
+              receive_cancellation_preserves_owner_unwind \
+              stream_cancellation_preserves_owner_unwind \
+              immediate_receive_survives_unused_registration_panic \
+              immediate_stream_survives_unused_registration_panic \
+              immediate_send_survives_unused_registration_panic \
+              disconnected_send_returns_payload_despite_unused_registration_panic
+
+      - name: Check selector commitment and cancellation
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -o pipefail
+          cargo +nightly miri test --locked --manifest-path vendor/flume/Cargo.toml --lib select::wake_contracts:: -- --show-output |
+            python3 scripts/require_libtest_cases.py \
+              select::wake_contracts::stolen_receive_rearms_once_and_last_sender_delivers \
+              select::wake_contracts::choice_transfers_queued_wake_before_mapper \
+              select::wake_contracts::choice_reentrant_send_reaches_sibling_before_mapper_returns \
+              select::wake_contracts::choice_only_one_queued_sender_can_commit \
+              select::wake_contracts::choice_mapper_cannot_take_losing_send \
+              select::wake_contracts::choice_mapper_panic_cannot_leave_phantom_receiver \
+              select::wake_contracts::choice_cannot_rendezvous_with_itself \
+              select::wake_contracts::choice_zero_capacity_only_accepts_one_handoff \
+              select::wake_contracts::choice_buffered_receivers_cannot_promote_both_offers \
+              select::wake_contracts::choice_timeout_withdraws_every_offer \
+              select::wake_contracts::choice_expired_deadline_observes_deferred_handoff \
+              select::wake_contracts::choice_crossed_selectors_commit_one_matching_pair \
+              select::wake_contracts::queued_ready_arm_is_dispatched_after_a_stale_token
 
   native-service-miri:
     name: Native host callbacks under Miri
@@ -515,6 +609,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Source workspace lockfile discovery and clean-checkout contracts
@@ -605,7 +701,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           key: runtime-${{ matrix.profile }}-${{ matrix.envelope }}
@@ -644,7 +740,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Reject missing or filtered MQTT contracts
+        run: python3 -B -m unittest discover -s scripts/tests -p test_mqtt_gate.py -v
       - name: Install owned broker for the explicit integration gate
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mosquitto
       - name: Deterministic bridge contracts
@@ -663,6 +763,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
         run: cargo test --locked -p parrot-abi --no-fail-fast
@@ -679,6 +781,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -709,6 +813,8 @@ jobs:
           python3 -O scripts/tests/postgres_inbox.py > "$RUNNER_TEMP/postgres-inbox.json"
           jq -e 'select(.pre_restart == [22,2,3] and .post_restart == [22,2,3] and .max_sequence == ["t","f"] and .replay_after_restart == "f")' "$RUNNER_TEMP/postgres-inbox.json"
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/checkout@v4
         with:
           ref: 13b9bb9840dad523b03fa8a8636a2fc9734b1ae6
@@ -718,13 +824,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git -C .compat/inbox-v1 rev-parse HEAD)" = 13b9bb9840dad523b03fa8a8636a2fc9734b1ae6
           cargo build --locked --manifest-path .compat/inbox-v1/Cargo.toml --target-dir "$RUNNER_TEMP/inbox-v1-build" -p parrot-app --features host --bin parrot-app
           cargo build --locked -p parrot-app --features host --example versioned_inbox
           target_dir=$(cargo metadata --locked --no-deps --format-version=1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           export VERSIONED_INBOX_EXAMPLE="$target_dir/debug/examples/versioned_inbox"
           export PARROT_TEST_LEGACY_COUNTER_RUNNER="$RUNNER_TEMP/inbox-v1-build/debug/parrot-app"
           export PARROT_TEST_INBOX_SECOND_VOLUME=/dev/shm
+          sha256sum "$PARROT_TEST_LEGACY_COUNTER_RUNNER" "$VERSIONED_INBOX_EXAMPLE" | tee "$RUNNER_TEMP/inbox-runners.sha256"
           cases=(
+            application_inbox::rollback::current_application_cannot_stand_in_for_the_v1_counter
+            application_inbox::inbox_set::unpublished_members_must_still_match_the_staged_transfer
+            application_inbox::inbox_set::interrupted_receive_rechecks_each_private_member_before_publication
+            application_inbox::inbox_set::interrupted_stage_rechecks_each_private_member_before_issuing_proof
+            application_inbox::inbox_set::interrupted_sealed_stage_rechecks_members_with_committed_receipts
             application_inbox::rollback::previous_executable_recovers_latest_state_after_manifest_rollback
             application_inbox::rollback::sealed_state_moves_to_new_storage_and_back_to_the_previous_binary
             application_inbox::inbox_set::two_inboxes_publish_and_roll_back_together_after_a_partial_transfer
@@ -732,6 +845,7 @@ jobs:
           cargo test --locked -p parrot-app --features host --test cloud_proxy -- \
             --exact --include-ignored --test-threads=2 --show-output --format=pretty --color=never "${cases[@]}" |
             python3 scripts/require_libtest_cases.py --exact "${cases[@]}"
+          sha256sum --check "$RUNNER_TEMP/inbox-runners.sha256"
 
   mirror-playback-compatibility:
     name: Mirror playback retry and previous source (Linux)
@@ -744,6 +858,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: actions/checkout@v4
         with:
           ref: 80fc9de179ed53f84b592b9dd70a8b054e0ed384
@@ -776,6 +892,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Make recipe failure propagation
         run: make check-make check-business-artifacts
@@ -892,6 +1010,7 @@ jobs:
           cache: maven
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
+          components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - name: Prepare native musl and JVM business artifacts
@@ -930,6 +1049,8 @@ jobs:
           java-version: '21'
           cache: maven
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
@@ -1120,6 +1241,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install native toolchain
         run: |
@@ -1140,7 +1263,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: API codec feature boundaries
         run: |

@@ -79,9 +79,10 @@ class LicenseContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'incorrect Rust license'):
                     self.check()
 
-    def test_wrong_rust_distribution_file_is_rejected(self):
-        self.replace('crates/parrot/Cargo.toml', '../../LICENSE', '../../vendor/tokio/LICENSE')
-        with self.assertRaisesRegex(ValueError, 'Rust license-file must resolve'):
+    def test_redundant_rust_distribution_file_is_rejected(self):
+        self.replace('crates/parrot/Cargo.toml', '[package]\n',
+                     '[package]\nlicense-file = "../../LICENSE"\n')
+        with self.assertRaisesRegex(ValueError, 'redundant Rust license-file'):
             self.check()
 
     def test_python_pep639_license_file_cannot_be_omitted(self):

@@ -1172,16 +1172,7 @@ mod control_panic_contracts {
             terminal(Mode::PollDrop, true).await;
             return;
         }
-        let child=tokio::time::timeout(Duration::from_secs(10),tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","thread::scheduler::control_panic_contracts::poll_and_drop_panics_cannot_abort_control_executor","--nocapture"])
-            .env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-        assert!(
-            child.status.success(),
-            "control child failed: {}\n{}\n{}",
-            child.status,
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+        crate::exact_child::run("thread::scheduler::control_panic_contracts::poll_and_drop_panics_cannot_abort_control_executor", CHILD, "1".as_ref(), Duration::from_secs(10)).await;
     }
     async fn business(orphan: bool) {
         let p = Processor::new(Mode::Business);
@@ -1584,26 +1575,7 @@ mod cancellation_contracts {
             return;
         }
         let full = format!("thread::scheduler::cancellation_contracts::{name}");
-        let output = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &full, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "observer child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(&full, CHILD, "1".as_ref(), Duration::from_secs(5)).await;
     }
     #[tokio::test]
     async fn observer_construction_panic_has_stop_receipt() {

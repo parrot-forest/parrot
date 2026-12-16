@@ -19,6 +19,43 @@ async fn public_ray_gateway_retires_worker_after_disconnected_ask() {
     exercise("ray-graceful").await;
 }
 
+fn witnessed_worker(receipt: &serde_json::Value, worker: &serde_json::Value) -> bool {
+    let cluster = &receipt["cluster"];
+    let Some(pid) = worker[0].as_u64().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    worker.as_array().is_some_and(|v| v.len() == 2)
+        && worker[1].as_f64().is_some_and(|created| created > 0.0)
+        && receipt["driver_pid"]
+            .as_u64()
+            .is_some_and(|driver| driver > 0 && driver != pid)
+        && receipt["worker_pid"] == pid
+        && receipt["worker_created"] == worker[1]
+        && cluster["started"] == true
+        && cluster["ok"] == true
+        && cluster["errors"].as_array().is_some_and(Vec::is_empty)
+        && cluster["observed"]
+            .as_array()
+            .is_some_and(|list| list.contains(worker))
+}
+
+#[test]
+fn retirement_receipt_must_include_the_handler_process_generation() {
+    use serde_json::json;
+    let worker = json!([23, 101.5]);
+    let mut receipt = json!({"driver_pid": 7, "worker_pid": 23, "worker_created": 101.5,
+        "cluster":{"started":true, "ok":true, "errors":[], "observed":[[23,101.5],[24,101.5]]}});
+    assert!(witnessed_worker(&receipt, &worker));
+    assert!(!witnessed_worker(&receipt, &json!([24, 101.5])));
+    for list in [json!([]), json!([[24, 101.5]]), json!([[23, 99.0]])] {
+        receipt["cluster"]["observed"] = list;
+        assert!(!witnessed_worker(&receipt, &worker));
+    }
+    receipt["cluster"]["observed"] = json!([worker]);
+    receipt["cluster"]["errors"] = json!(["TimeoutError"]);
+    assert!(!witnessed_worker(&receipt, &worker));
+}
+
 async fn exercise(phase: &str) {
     let case = Case::new("");
     let outgoing = Collector::new(200).await;
@@ -135,6 +172,14 @@ async fn exercise(phase: &str) {
         }
     );
     assert_eq!(case.path("receiver.json").exists(), !killed);
+    if phase == "ray-graceful" {
+        let worker = serde_json::from_str(&case.text("worker.json")).unwrap();
+        let receipt = serde_json::from_str(&case.text("receiver.json")).unwrap();
+        assert!(
+            witnessed_worker(&receipt, &worker),
+            "missing Ray worker identity {worker} in {receipt}"
+        );
+    }
     if killed {
         assert!(handler.is_empty());
     } else {

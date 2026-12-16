@@ -1,49 +1,85 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
+use super::{exact_child, Scratch};
 
-pub async fn run(test: &str, key: &str, directory: &Path) {
-    // RLIMIT_FSIZE in the child must apply to its storage files, not its diagnostics.
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(key, directory)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
-        tokio::try_join!(
-            child.wait(),
-            out.read_to_end(&mut stdout),
-            err.read_to_end(&mut stderr)
-        )
-    })
-    .await;
-    if result.is_err() {
-        let _ = child.kill().await;
-    }
-    let stdout = String::from_utf8_lossy(&stdout);
-    print!("{stdout}");
-    eprint!("{}", String::from_utf8_lossy(&stderr));
-    let (status, _, _) = result.expect("storage probe timed out").unwrap();
-    assert!(status.success(), "{test}: {status}");
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
-        "{test}: expected one successful child test"
+#[test]
+#[should_panic(expected = "expected one successful child test")]
+fn storage_probe_rejects_an_empty_exact_selection() {
+    let scratch = Scratch::new();
+    exact_child::run_blocking(
+        "__missing_storage_probe__",
+        "PARROT_STORAGE_MISSING",
+        scratch.0.as_os_str(),
+        std::time::Duration::from_secs(120),
     );
 }
 
-pub fn run_blocking(test: &str, key: &str, directory: &Path) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(run(test, key, directory));
+#[test]
+fn storage_probe_drains_both_output_streams() {
+    const KEY: &str = "PARROT_STORAGE_OUTPUT_CHILD";
+    if std::env::var_os(KEY).is_some() {
+        let diagnostic = "x".repeat(256 * 1024);
+        use std::io::Write;
+        std::io::stderr().write_all(diagnostic.as_bytes()).unwrap();
+        std::io::stdout().write_all(diagnostic.as_bytes()).unwrap();
+        return;
+    }
+    let scratch = Scratch::new();
+    exact_child::run_blocking(
+        "storage_probe::storage_probe_drains_both_output_streams",
+        KEY,
+        scratch.0.as_os_str(),
+        std::time::Duration::from_secs(120),
+    );
+}
+
+#[test]
+fn storage_probe_rejects_false_completion_and_hung_children() {
+    const KEY: &str = "PARROT_STORAGE_NEGATIVE_CHILD";
+    const NAME: &str = "storage_probe::storage_probe_rejects_false_completion_and_hung_children";
+    match std::env::var(KEY).as_deref() {
+        Ok("partial") => {
+            use std::io::Write;
+            writeln!(
+                std::io::stdout(),
+                "test result: ok. 1 passed; 0 failed; 0 ignored;"
+            )
+            .unwrap();
+            std::process::exit(0);
+        }
+        Ok(mode @ ("wrong" | "truncated")) => {
+            use std::io::Write;
+            let (name, tail) = if mode == "wrong" {
+                ("other_test", "1 filtered out; finished in 0.00s")
+            } else {
+                (NAME, "")
+            };
+            writeln!(
+                std::io::stdout(),
+                "\nsuccesses:\n    {name}\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {tail}"
+            )
+            .unwrap();
+            std::process::exit(0);
+        }
+        Ok("hang") => std::thread::sleep(std::time::Duration::from_secs(60)),
+        _ => {
+            for (mode, message, seconds) in [
+                ("partial", "expected one successful child test", 10),
+                ("wrong", "expected one successful child test", 10),
+                ("truncated", "expected one successful child test", 10),
+                ("hang", "child timed out", 2),
+            ] {
+                let err = std::panic::catch_unwind(|| {
+                    exact_child::run_blocking(
+                        NAME,
+                        KEY,
+                        mode.as_ref(),
+                        std::time::Duration::from_secs(seconds),
+                    );
+                })
+                .expect_err("the probe must reject an incomplete child");
+                let error = err.downcast_ref::<String>().unwrap();
+                assert!(error.contains(message), "{error}");
+            }
+        }
+    }
 }

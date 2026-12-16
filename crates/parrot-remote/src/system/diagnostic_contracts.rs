@@ -1,4 +1,5 @@
 //! Global diagnostic callbacks run only in an owned, bounded test child.
+use crate::exact_child::exact_command;
 use futures::FutureExt;
 use std::{
     panic::AssertUnwindSafe,
@@ -118,26 +119,9 @@ pub(crate) async fn isolated_observed(
         );
         return;
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .env("RUST_BACKTRACE", "0")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("remote diagnostic contract child stalled")
-    .unwrap();
-    assert!(
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-        "remote diagnostic child failed: {}\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(CHILD, "1");
+    exact_command::run(name, command, Duration::from_secs(20)).await;
 }
 
 struct Waiting {

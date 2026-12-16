@@ -9,6 +9,8 @@ use parrot_remote::component_instance::{ComponentAddress, ComponentWiring};
 use parrot_remote::{system::ComponentPeer, RemoteActorSystem};
 use std::{collections::BTreeMap, sync::Arc};
 
+type RetirementOwner<'a> = ([u8; 16], &'a BTreeMap<String, [u8; 16]>);
+
 pub(crate) struct StagedComponents {
     pub(crate) generations: BTreeMap<String, [u8; 16]>,
     observed: ObservedState,
@@ -617,9 +619,10 @@ impl AppSupervisor {
         remote: &Arc<RemoteActorSystem>,
         inventory: &BTreeMap<String, ObservedNode>,
         timeout: std::time::Duration,
-        generations: Option<&BTreeMap<String, [u8; 16]>>,
+        journal: Option<RetirementOwner<'_>>,
     ) -> Result<Vec<(String, String, u32)>, String> {
         self.require_current()?;
+        let generations = journal.map(|(_, generations)| generations);
         let components = &self.desired().components;
         if generations.is_some_and(|g| {
             g.len() != components.len() || components.iter().any(|spec| !g.contains_key(&spec.name))
@@ -651,6 +654,14 @@ impl AppSupervisor {
                             "{} on {node} has changed generation since staging",
                             spec.name
                         ));
+                    }
+                    if let Some((attempt, _)) = journal {
+                        receipt
+                            .confirm_attempt(self.deploy_payload(spec)?, attempt)
+                            .await
+                            .map_err(|e| {
+                                format!("verify {} retirement attempt on {node}: {e}", spec.name)
+                            })?;
                     }
                     if selected.is_some() {
                         return Err(format!(

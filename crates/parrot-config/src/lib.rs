@@ -42,6 +42,10 @@ use std::path::Path;
 /// 配置环境变量：文件路径覆盖（K8s/Docker 注入配置的标准做法）。
 pub const CONFIG_ENV: &str = "PARROT_CONFIG";
 
+#[cfg(test)]
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
+
 mod input;
 #[cfg(test)]
 use input::expand_env_with;
@@ -1757,37 +1761,27 @@ mod tests {
     // 环境变量展开
     // =========================================================================
 
-    #[test]
-    fn e1_env_expansion() {
+    #[tokio::test]
+    async fn e1_env_expansion() {
         // Set the environment before the child test harness starts. Mutating
         // process-global environment in a parallel test harness is unsound on
         // platforms whose environment APIs are not thread-safe.
         const CHILD: &str = "PCFG_ENV_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::e1_env_expansion", "--nocapture"])
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .env(CHILD, "1")
                 .env("PCFG_TEST_NODE", "env-node-42")
                 .env("PCFG_TEST_EMPTY", "")
                 .env("PCFG_TEST_LOOP", "${PCFG_TEST_LOOP}")
-                .env_remove("PCFG_TEST_UNSET")
-                .spawn()
-                .unwrap();
-            // Guard an accidental return of the original infinite loop.
+                .env_remove("PCFG_TEST_UNSET");
             // Include process startup allowance for instrumented/debug hosts.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success());
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("configuration expansion subprocess did not terminate");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            crate::exact_command::run(
+                "tests::e1_env_expansion",
+                command,
+                std::time::Duration::from_secs(180),
+            )
+            .await;
             return;
         }
         let tmp = std::env::temp_dir().join(format!("pcfg_e1_{}.toml", std::process::id()));

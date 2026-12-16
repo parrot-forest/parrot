@@ -255,27 +255,14 @@ async fn isolated(name: &str, mode: u8) {
         return;
     }
     for kind in 0..4 {
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", name, "--nocapture"])
-            .env(KEY, kind.to_string())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(15), command.output())
-            .await
-            .expect("notification contract child stalled")
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let executed = stdout
-            .lines()
-            .filter(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-            .count();
-        assert!(
-            output.status.success() && executed == 1,
-            "mode={mode} kind={kind} status={}\n{}\n{}",
-            output.status,
-            stdout,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(
+            name,
+            KEY,
+            kind.to_string().as_ref(),
+            Duration::from_secs(15),
+        )
+        .await;
+        println!("child notification verified: mode={mode} kind={kind}");
     }
 }
 

@@ -74,6 +74,10 @@
 
 extern crate self as parrot_api;
 
+#[cfg(test)]
+#[path = "../../parrot-remote/tests/support/exact_child.rs"]
+mod exact_child;
+
 pub mod actor;
 pub mod address;
 #[doc(hidden)]

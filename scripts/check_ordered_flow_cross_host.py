@@ -56,22 +56,37 @@ def records(lines, marker):
 
 
 def verify(sender, receiver, mode):
+    require(mode in ("window", "direct", "hub"), mode)
     window = mode == "window"
     prefix = "DIRECT" if window else "FLOW"
     sent = records(sender, prefix + "_TRIAL")
     received = records(receiver, prefix + "_RECEIVED")
     for rows in (sent, received):
-        require([row["round"] for row in rows] == list(range(7)), f"invalid round sequence: {rows}")
+        require(len(rows) == 7 and all(
+            isinstance(row, dict) and type(row.get("round")) is int and row["round"] == i
+            for i, row in enumerate(rows)), f"invalid round sequence: {rows}")
     peers = [f"direct-source-{i}" for i in range(4)]
     if window:
-        require(records(receiver, "DIRECT_WIRE") == [dict(ordered=False, peers=peers)],
+        wire = records(receiver, "DIRECT_WIRE")
+        require(wire == [dict(ordered=False, peers=peers)] and wire[0]["ordered"] is False,
                 "missing windowed TELL capture from all four peers")
     for tx, rx in zip(sent, received):
         count = 1000 if window else (256 if tx["round"] else 64)
-        require(rx["per_source" if window else "counts"] == [count] * 4, rx)
-        require(tx["messages"] == 4 * count and tx["verified_ns"] > 0, tx)
+        counts = rx.get("per_source" if window else "counts")
+        require(counts == [count] * 4 and all(type(n) is int for n in counts), rx)
+        require(type(tx.get("messages")) is int and tx["messages"] == 4 * count, tx)
+        elapsed = tx.get("verified_ns")
+        require(type(elapsed) is int and elapsed > 0, tx)
+        p50 = tx.get("send_p50_ns" if window else "p50_ns")
+        p99 = tx.get("send_p99_ns" if window else "p99_ns")
+        require(type(p50) is int and type(p99) is int and 0 <= p50 <= p99 <= elapsed, tx)
         if window:
             require(rx["peers"] == peers, rx)
+            for field in ("source_send_p99_ns", "source_last_send_ns"):
+                samples = tx.get(field)
+                require(isinstance(samples, list) and len(samples) == 4
+                        and all(type(n) is int and 0 <= n <= elapsed for n in samples), tx)
+            require(all(p <= last for p, last in zip(tx["source_send_p99_ns"], tx["source_last_send_ns"])), tx)
         else:
             require(tx["routed"] is (mode == "hub"), tx)
             require(tx["peer"] == ("flow-hub" if mode == "hub" else "flow-target"), tx)

@@ -77,11 +77,11 @@ def evaluate(root, selected):
             if package is None:
                 continue
             require(package.get('license') == SPDX, 'incorrect Rust license: ' + name)
-            license_file = package.get('license-file')
-            require(isinstance(license_file, str) and bool(license_file),
-                    'missing Rust license-file: ' + name)
-            require((root / name).parent.joinpath(license_file).resolve() == root / 'LICENSE',
-                    'Rust license-file must resolve to the project LICENSE: ' + name)
+            # SPDX already identifies the standard AGPL-3.0-only license. Cargo
+            # warns when the same package also declares license-file, and the
+            # repository-level LICENSE copy is checked above.
+            require('license-file' not in package,
+                    'redundant Rust license-file: ' + name)
             counts['rust_packages'] += 1
         elif base == 'pyproject.toml':
             data = toml(name)

@@ -15,6 +15,8 @@
 #![allow(clippy::await_holding_lock)]
 
 mod common;
+#[path = "../../parrot-remote/tests/support/exact_command.rs"]
+mod exact_command;
 
 use parrot_abi::{
     AbiMsg, AbiReplyBuf, DylibLoader, LoadError, Violation, ABI_ERR_PANIC, ABI_ERR_STATE,
@@ -95,6 +97,10 @@ fn scan_missing_file_is_an_error() {
 fn scanning_does_not_depend_on_nm_or_path_tools() {
     const CHILD: &str = "PARROT_SCAN_ARTIFACT";
     if let Some(path) = std::env::var_os(CHILD) {
+        assert_eq!(
+            std::env::var_os("PATH").as_deref(),
+            Some(std::ffi::OsStr::new(""))
+        );
         let violations = DylibLoader::scan_violations(std::path::Path::new(&path)).unwrap();
         assert!(violations
             .iter()
@@ -105,22 +111,17 @@ fn scanning_does_not_depend_on_nm_or_path_tools() {
         return;
     }
     let path = common::violating();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env(CHILD, path).env("PATH", "");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exact_command::run(
             "scanning_does_not_depend_on_nm_or_path_tools",
-            "--nocapture",
-        ])
-        .env(CHILD, path)
-        .env("PATH", "")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "child failed: {}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+            command,
+            Duration::from_secs(30),
+        ));
 }
 
 #[test]

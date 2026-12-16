@@ -26,6 +26,26 @@ if args.mode in ('inline-child', 'inline-crash'):
 if args.starts:
     with open(args.starts,'a') as f: f.write(str(os.getpid())+'\n')
 if args.mode=='exit': raise SystemExit(7)
+if args.mode == 'exec-descriptors':
+    # Exercise an ordinary exec that keeps inheritable fds. Record only fds
+    # that are still open after the directory enumeration itself has closed.
+    child = """
+import errno, json, os, sys
+descriptors = []
+for name in os.listdir('/dev/fd'):
+    fd = int(name)
+    try:
+        os.fstat(fd)
+    except OSError as error:
+        if error.errno != errno.EBADF:
+            raise
+        continue
+    descriptors.append(fd)
+with open(sys.argv[1], 'w') as output:
+    json.dump(sorted(descriptors), output)
+"""
+    subprocess.run([sys.executable, '-c', child, args.tag], close_fds=False,
+                   check=True, timeout=5)
 listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 listener.bind(('127.0.0.1',args.port));listener.listen(8)
 if args.mode in ('child', 'inline-child', 'inline-crash'):

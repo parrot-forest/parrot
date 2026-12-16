@@ -218,6 +218,7 @@ where
     /// Only initialization inherits publication's caller. Take this owner on
     /// first execution, or retire it if initialization is never dispatched.
     initialization_trace: std::sync::Mutex<Option<parrot_api::trace::TraceContext>>,
+    host_startup: Option<tokio::sync::watch::Sender<bool>>,
 
     /// Actor path (plain string copy, avoids borrow of self-referential ActorPath)
     path: String,
@@ -314,6 +315,7 @@ where
             actor: AsyncMutex::new(Some(actor)),
             context: AsyncMutex::new(Some(context)),
             initialization_trace: std::sync::Mutex::new(parrot_api::trace::TraceContext::current()),
+            host_startup: None,
             path,
             config,
             status: Arc::new(AtomicUsize::new(ProcessorStatus::Initializing as usize)),
@@ -327,6 +329,14 @@ where
             executions: Arc::default(),
             group_activation: None,
         })
+    }
+
+    pub(crate) fn with_host_startup(
+        mut self,
+        receipt: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> Self {
+        self.host_startup = receipt;
+        self
     }
 
     pub(crate) fn with_group_activation(
@@ -480,6 +490,9 @@ where
                     ProcessorStatus::from_usize(status)
                 ))
             })?;
+        if let Some(started) = &self.host_startup {
+            crate::owned_payload::publish_watch_value(started, true);
+        }
         Ok(())
     }
 
@@ -1507,32 +1520,19 @@ mod tests {
 
     // Tracing callsite interest is process-global. Each boundary probe needs
     // its own process so parallel subscribers cannot disable its callback.
-    fn isolated_activation_probe(name: &str) -> bool {
+    async fn isolated_activation_probe(name: &str) -> bool {
         const FLAG: &str = "PARROT_ACTIVATION_BOUNDARY_PROBE";
         if std::env::var(FLAG).as_deref() == Ok(name) {
             return false;
         }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(FLAG, name)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "activation boundary probe failed: {status}"
-                );
-                return true;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("activation boundary probe deadlocked");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        crate::exact_child::run(
+            name,
+            FLAG,
+            name.as_ref(),
+            std::time::Duration::from_secs(20),
+        )
+        .await;
+        true
     }
 
     #[tokio::test]
@@ -1544,7 +1544,9 @@ mod tests {
             )
             .strip_prefix("parrot::")
             .unwrap(),
-        ) {
+        )
+        .await
+        {
             return;
         }
         use std::task::{Context, Poll};
@@ -1631,7 +1633,9 @@ mod tests {
             )
             .strip_prefix("parrot::")
             .unwrap(),
-        ) {
+        )
+        .await
+        {
             return;
         }
         use std::task::{Context, Poll};

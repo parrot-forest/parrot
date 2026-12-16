@@ -60,20 +60,44 @@ def disk_usage(root, descriptors):
     return sum(allocated.values()), sum(unlinked.values())
 
 
+def thread_snapshot(directory):
+    # Count exactly the entries observed, even when a thread exits before stat.
+    tasks = list(directory.iterdir())
+    threads = {}
+    for task in tasks:
+        try:
+            stat_line = (task / "stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            threads[task.name] = {"exited_during_sample": True}
+            continue
+        # Linux comm may itself contain spaces and closing parentheses.
+        prefix, _, tail = stat_line.rpartition(b")")
+        fields = tail.split()
+        tid, sep, name = prefix.partition(b" (")
+        if not sep or tid != task.name.encode() or len(fields) < 20:
+            raise ValueError(f"invalid thread stat for {task.name}")
+        threads[task.name] = {"name": name.decode(errors="replace"),
+                              "start_ticks": int(fields[19]), "state": fields[0].decode()}
+    return threads
+
+
 def sample(root, processes):
     metrics = {}
     descriptors = []
+    threads = {}
     for name, proc in processes.items():
         if proc.poll() is not None:
             raise RuntimeError(f"{name} exited during load with status {proc.returncode}")
         path = Path("/proc") / str(proc.pid)
         rss = next(row for row in (path / "status").read_text().splitlines() if row.startswith("VmRSS:"))
         fds = list((path / "fd").iterdir())
+        threads[name] = thread_snapshot(path / "task")
         metrics[name] = {"rss_kib": int(rss.split()[1]), "fds": len(fds),
-                         "linux_tasks": len(list((path / "task").iterdir()))}
+                         "linux_tasks": len(threads[name])}
         descriptors.extend(fds)
     disk, unlinked = disk_usage(root, descriptors)
-    return {"nodes": metrics, "node_files_allocated_bytes": disk, "open_unlinked_bytes": unlinked}
+    return {"nodes": metrics, "threads": threads, "node_files_allocated_bytes": disk,
+            "open_unlinked_bytes": unlinked}
 
 
 def check_growth(initial, current):

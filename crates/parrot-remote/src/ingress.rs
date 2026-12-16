@@ -5532,29 +5532,20 @@ mod tests {
     }
 
     // EG3（边界）：未注册 type_key 的 TELL → 死信 + UnknownTypeKey 语义
-    fn isolated_metric_contract(name: &str) -> bool {
+    async fn isolated_metric_contract(name: &str) -> bool {
         if std::env::var("PARROT_INGRESS_METRIC_CONTRACT").as_deref() == Ok(name) {
             return true;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"])
-            .env("PARROT_INGRESS_METRIC_CONTRACT", name)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated metric contract failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout)
-            .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env("PARROT_INGRESS_METRIC_CONTRACT", name);
+        crate::exact_child::exact_command::run(name, command, std::time::Duration::from_secs(30))
+            .await;
         false
     }
 
     #[tokio::test]
     async fn eg3_unknown_typekey_dead_letter() {
-        if !isolated_metric_contract("ingress::tests::eg3_unknown_typekey_dead_letter") {
+        if !isolated_metric_contract("ingress::tests::eg3_unknown_typekey_dead_letter").await {
             return;
         }
         let (ig, sink) = recording_ingress();
@@ -5833,7 +5824,7 @@ mod tests {
     // ingress_dispatch_matrix：ASK 命中/ASK miss/REPLY 回调/REPLY_ERR/TELL miss 死信
     #[tokio::test]
     async fn ingress_dispatch_matrix() {
-        if !isolated_metric_contract("ingress::tests::ingress_dispatch_matrix") {
+        if !isolated_metric_contract("ingress::tests::ingress_dispatch_matrix").await {
             return;
         }
         let (ig, ch) = ingress();

@@ -2012,6 +2012,12 @@ mod stage_ownership_contracts {
             }
         }
     }
+    #[tokio::test]
+    #[should_panic(expected = "expected one successful child test")]
+    async fn dedicated_probe_rejects_unmatched_child() {
+        isolated(Phase::Init, Mode::PollDrop, "__missing_dedicated_stage__").await;
+    }
+
     async fn isolated(phase: Phase, mode: Mode, name: &str) {
         const CHILD: &str = "PARROT_DEDICATED_STAGE_DOUBLE_CHILD";
         if std::env::var_os(CHILD).is_some() {
@@ -2020,25 +2026,7 @@ mod stage_ownership_contracts {
         }
         let full =
             format!("thread::scheduler::dedicated_thread::stage_ownership_contracts::{name}");
-        let child = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &full, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            child.status.success(),
-            "double panic child failed: {}\n{}\n{}",
-            child.status,
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+        crate::exact_child::run(&full, CHILD, "1".as_ref(), Duration::from_secs(10)).await;
     }
     #[tokio::test]
     async fn initialization_poll_and_drop_cannot_abort() {
@@ -2418,27 +2406,7 @@ mod join_contracts {
             return;
         }
         let name = format!("thread::scheduler::dedicated_thread::join_contracts::{name}");
-        let child = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(CHILD, "1")
-                .env("RUST_BACKTRACE", "0")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        let output = child
-            .expect("join blocked its executor or reentered a scheduler lock")
-            .unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "join child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run(&name, CHILD, "1".as_ref(), Duration::from_secs(5)).await;
     }
     #[tokio::test]
     async fn plain_thread_panic_retains_error_for_repeated_shutdown() {
@@ -2519,15 +2487,7 @@ mod join_contracts {
     async fn completed_worker_payload_is_safe_when_owner_is_dropped() {
         const CHILD: &str = "PARROT_DEDICATED_DROP_OWNER_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","thread::scheduler::dedicated_thread::join_contracts::completed_worker_payload_is_safe_when_owner_is_dropped","--nocapture"]).env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-                "owner drop failed: {}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            crate::exact_child::run("thread::scheduler::dedicated_thread::join_contracts::completed_worker_payload_is_safe_when_owner_is_dropped", CHILD, "1".as_ref(), Duration::from_secs(5)).await;
             return;
         }
         let (s, p, _release) = start(Mode::Recursive).await;
@@ -3130,15 +3090,7 @@ mod cancellation_contracts {
             run(Mode::PollDrop, false, false, false, false).await;
             return;
         }
-        let output=tokio::time::timeout(Duration::from_secs(5),tokio::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","thread::scheduler::dedicated_thread::cancellation_contracts::observer_poll_and_drop_cannot_abort","--nocapture"]).env(CHILD,"1").env("RUST_BACKTRACE","0").kill_on_drop(true).output()).await.unwrap().unwrap();
-        assert!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"),
-            "observer child failed: {}\n{}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::exact_child::run("thread::scheduler::dedicated_thread::cancellation_contracts::observer_poll_and_drop_cannot_abort", CHILD, "1".as_ref(), Duration::from_secs(5)).await;
     }
     #[tokio::test]
     async fn completed_observer_disposal_failure_preserves_retirement() {

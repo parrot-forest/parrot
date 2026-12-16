@@ -75,6 +75,10 @@ pub use transport::{
     FrameSender, Transport, HEARTBEAT_INTERVAL, HEARTBEAT_MAX_LOSS, LATE_REPLY_DROPPED,
 };
 
+#[cfg(test)]
+#[path = "../tests/support/exact_child.rs"]
+mod exact_child;
+
 /// Shared internal process ownership for workspace launchers.
 #[doc(hidden)]
 #[cfg(any(target_os = "linux", target_os = "macos"))]

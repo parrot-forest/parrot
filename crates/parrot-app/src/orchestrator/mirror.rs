@@ -303,6 +303,7 @@ impl MirrorSupervisor {
         }
         Ok(controller.revision())
     }
+    #[cfg(feature = "host")]
     pub(crate) fn release_upgrade(
         directory: &std::path::Path,
         app: &str,
@@ -319,6 +320,7 @@ impl MirrorSupervisor {
         }
         store.set_mirror_hold(false)
     }
+    #[cfg(feature = "host")]
     pub(crate) fn inspect_upgrade(
         directory: &std::path::Path,
         app: &str,

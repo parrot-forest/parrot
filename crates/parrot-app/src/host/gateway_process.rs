@@ -100,9 +100,6 @@ impl OwnedGateway {
         artifacts: Option<Arc<PrivateArtifacts>>,
         reservation: Option<Arc<super::gateway_admission::Reservation>>,
     ) -> Result<Self, DeployError> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::UnixStream;
-        use std::os::unix::process::CommandExt;
         let io_error = |e| DeployError::Engine(format!("gateway owner: {e}"));
         let utf8 = |s: &std::ffi::OsStr| {
             s.to_str()
@@ -140,33 +137,20 @@ impl OwnedGateway {
                 "gateway configuration exceeds limit".into(),
             ));
         }
-        let (channel, inherited) = UnixStream::pair().map_err(io_error)?;
-        let fd = inherited.as_raw_fd();
         let mut guardian = std::process::Command::new("python3");
         guardian
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .arg(root.join("tools/parrot-obs/gateway_worker.py"))
-            .arg(fd.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit());
-        // Only async-signal-safe syscalls between fork and exec. The inherited
-        // endpoint is private; the host's endpoint remains close-on-exec.
-        unsafe {
-            guardian.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child =
-            parrot_remote::process_group::PinnedProcess::spawn(guardian).map_err(io_error)?;
+        let (child, channel) =
+            parrot_remote::process_group::PinnedProcess::spawn_guardian(guardian)
+                .map_err(io_error)?;
         if let Some(reservation) = &reservation {
             reservation.started();
         }
         let artifacts = artifacts.map(|directory| Arc::new(RetirementArtifacts::new(directory)));
-        drop(inherited);
         let logs = directory.keep();
         tracing::info!(path = %logs.display(), "gateway logs");
         let (stop, receiver) = std::sync::mpsc::channel();
