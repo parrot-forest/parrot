@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use futures::FutureExt;
 use std::{
     future::{poll_fn, Future},
     sync::Arc,
@@ -202,6 +203,165 @@ fn cancellation_contains_waiter_retirement() {
     run(async {
         for (lifecycle, timed) in [(true, false), (false, true), (true, true)] {
             retire(lifecycle, timed, true, false).await;
+        }
+    });
+}
+
+fn lifecycle() -> Arc<EventLifecycle> {
+    Arc::new(EventLifecycle {
+        watch: crate::death_watch::DeathWatch::new(2),
+        channel: TypedChannelState::default(),
+    })
+}
+
+#[test]
+fn managed_view_cannot_reopen_business_admission() {
+    run(async {
+        let owner = lifecycle();
+        let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+            1,
+            "/sealed".into(),
+            owner.clone(),
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let other = lifecycle();
+        let view = actor
+            .clone()
+            .with_lifecycle(other.clone(), Duration::from_secs(1));
+        owner.channel.seal_business();
+        assert!(matches!(
+            actor.tell(BenchMsg::Echo(1)).await,
+            Err(ActorError::Stopped)
+        ));
+        assert!(matches!(
+            view.tell(BenchMsg::Echo(2)).await,
+            Err(ActorError::Stopped)
+        ));
+        assert!(matches!(
+            view.ask_unbounded(BenchMsg::Echo(3)).now_or_never(),
+            Some(Err(ActorError::Stopped))
+        ));
+        assert!(inbox.try_recv().is_err());
+        view.stop().await.unwrap();
+        assert!(!actor.is_alive());
+        assert!(!other.channel.is_sealed());
+    });
+}
+
+#[test]
+fn managed_view_waits_on_the_receivers_capacity_signal() {
+    run(async {
+        let owner = lifecycle();
+        let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+            1,
+            "/capacity".into(),
+            owner.clone(),
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let view = actor
+            .clone()
+            .with_lifecycle(lifecycle(), DEFAULT_ASK_TIMEOUT);
+        actor.tell(BenchMsg::Echo(1)).await.unwrap();
+        let mut next = Box::pin(view.tell(BenchMsg::Echo(2)));
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(1)));
+        owner.channel.notify_capacity();
+        assert!(matches!(futures::poll!(&mut next), Poll::Ready(Ok(()))));
+        assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(2)));
+        assert!(inbox.try_recv().is_err());
+    });
+}
+
+fn cancel_full(ask: bool) {
+    use std::task::{Context, Waker};
+    run(async {
+        let owner = lifecycle();
+        let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+            1,
+            "/cancel".into(),
+            owner.clone(),
+            DEFAULT_ASK_TIMEOUT,
+        );
+        actor.tell(BenchMsg::Echo(1)).await.unwrap();
+        let registration = Arc::new(LastRegistration::default());
+        let drops = registration.drops.clone();
+        let wakes = registration.wakes.clone();
+        let waker = Waker::from(registration);
+        let mut pending = Box::pin(async {
+            if ask {
+                actor.ask_unbounded(BenchMsg::Echo(2)).await.map(drop)
+            } else {
+                actor.tell(BenchMsg::Echo(2)).await
+            }
+        });
+        assert!(pending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        drop(waker);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(pending);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(1)));
+        owner.channel.notify_capacity();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(inbox.try_recv().is_err());
+        actor.tell(BenchMsg::Echo(3)).await.unwrap();
+        assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(3)));
+    });
+}
+
+#[test]
+fn cancelling_full_ask_contains_registration_failure() {
+    cancel_full(true);
+}
+
+#[test]
+fn cancelling_full_tell_contains_registration_failure() {
+    cancel_full(false);
+}
+
+#[test]
+fn capacity_registration_failure_rejects_the_uncommitted_message() {
+    use std::task::{Context, Waker};
+    run(async {
+        for replace in [false, true] {
+            let owner = lifecycle();
+            let (actor, inbox) = TypedActorRef::<BenchActor, BenchMsg>::managed_channel(
+                1,
+                "/registration".into(),
+                owner.clone(),
+                DEFAULT_ASK_TIMEOUT,
+            );
+            actor.tell(BenchMsg::Echo(1)).await.unwrap();
+            let mut next = Box::pin(actor.tell(BenchMsg::Echo(2)));
+            let clone_failure = crate::waker_probe::on_clone(|| panic!("registration clone"));
+            let (waker, reason) = if replace {
+                let first = Waker::from(Arc::new(LastRegistration::default()));
+                assert!(next
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&first))
+                    .is_pending());
+                drop(first);
+                (Waker::noop(), "last ASK registration retired")
+            } else {
+                (&clone_failure, "registration clone")
+            };
+            assert!(matches!(
+                next.as_mut().poll(&mut Context::from_waker(waker)),
+                Poll::Ready(Err(ActorError::Panic(s))) if s == reason
+            ));
+            assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(1)));
+            owner.channel.notify_capacity();
+            assert!(inbox.try_recv().is_err());
+            assert!(owner
+                .channel
+                .available
+                .state
+                .lock()
+                .unwrap()
+                .first
+                .is_none());
         }
     });
 }

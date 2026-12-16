@@ -538,7 +538,20 @@ impl TypedChannelState {
                     }
                 }
             }
-            available.await;
+            // A full mailbox retains the caller's waker until cancellation or
+            // dequeue. Its callbacks can fail before we commit the message.
+            let mut waiting = crate::owned_input::Input::new(available);
+            let result = std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                match crate::owned_input::call(|| {
+                    std::future::Future::poll(Pin::new(waiting.value_mut()), cx)
+                }) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await;
+            waiting.finish(result)?;
         }
     }
 }
@@ -681,7 +694,9 @@ where
         )
     }
 
-    /// Bind this protocol view to its engine's registered lifecycle.
+    /// Set the default timeout and bind a raw protocol view to a lifecycle.
+    /// Managed views always retain the engine's original lifecycle. Only that
+    /// owner publishes capacity and closes admission for the managed inbox.
     /// On a raw channel, receivers can claim pending sends directly, including
     /// on a zero-capacity rendezvous. Closing business admission rejects this
     /// lifecycle's unclaimed offers. Other lifecycles on the same channel and
@@ -691,7 +706,9 @@ where
         lifecycle: std::sync::Arc<dyn TypedActorLifecycle>,
         default_timeout: Duration,
     ) -> Self {
-        self.lifecycle = Some(lifecycle);
+        if matches!(&*self.tx, TypedMailbox::Raw(_)) {
+            self.lifecycle = Some(lifecycle);
+        }
         self.default_timeout = default_timeout;
         self
     }

@@ -473,6 +473,11 @@ jobs:
           cargo +nightly miri test --locked -p parrot-api --lib typed_channel::tests::closure:: -- --show-output |
             python3 scripts/require_libtest_cases.py \
               typed_channel::tests::closure::cancellation_contains_waiter_retirement \
+              typed_channel::tests::closure::cancelling_full_ask_contains_registration_failure \
+              typed_channel::tests::closure::cancelling_full_tell_contains_registration_failure \
+              typed_channel::tests::closure::capacity_registration_failure_rejects_the_uncommitted_message \
+              typed_channel::tests::closure::managed_view_cannot_reopen_business_admission \
+              typed_channel::tests::closure::managed_view_waits_on_the_receivers_capacity_signal \
               typed_channel::tests::closure::closure_wait_retirement_preserves_business_error \
               typed_channel::tests::closure::closure_wait_retirement_vetoes_success \
               typed_channel::tests::closure::managed_error_published_before_seal_in_same_poll \

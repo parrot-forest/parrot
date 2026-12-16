@@ -99,6 +99,25 @@ async fn shutdown_stops_typed_actor_even_when_references_survive() {
     );
 }
 
+#[path = "support/typed_rebind.rs"]
+mod typed_rebind;
+
+#[actix::test]
+async fn managed_view_cannot_redirect_engine_stop() {
+    let system = Arc::new(ActixActorSystem::with_arbiter_count(1).await.unwrap());
+    let state = counter(42);
+    let drops = state.drops.clone();
+    let actor = system
+        .spawn_typed::<Counter, Read>(state, "/typed")
+        .await
+        .unwrap();
+    typed_rebind::stop(actor).await;
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(system.status().active_actors, 0);
+    assert!(system.get_actor(&"/typed".to_owned()).await.is_none());
+    system.as_ref().clone().shutdown().await.unwrap();
+}
+
 #[actix::test]
 async fn dynamic_bridge_stop_stops_all_typed_views() {
     let system = Arc::new(ActixActorSystem::with_arbiter_count(1).await.unwrap());
