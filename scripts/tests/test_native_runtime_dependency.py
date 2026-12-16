@@ -125,6 +125,11 @@ class ConsumerGateContracts(unittest.TestCase):
         for report in [[], [summary], lines, [*lines[:-1], lines[1], summary],
                        [*lines[:-1], 'test native_finalizer_keeps_unrelated_live ... ok', summary],
                        [*lines, summary, summary],
+                       [*lines, 'test extra ... FAILED', summary],
+                       [*lines, 'test extra ... ignored', summary],
+                       [*lines, summary.replace('finished in 2s', 'truncated')],
+                       [*lines, summary + ' trailing text'],
+                       [*lines[:-1], lines[-1].replace(' ...', ' - should panic ...'), summary],
                        [*lines, summary.replace('0 ignored', '1 ignored')]]:
             with self.assertRaises(RuntimeError):
                 verify_native('\n'.join(report))

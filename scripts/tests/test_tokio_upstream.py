@@ -1,15 +1,22 @@
-"""Reject empty suites, registry fallbacks, feature leakage and incorrect build artifacts."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Reject incomplete suites, registry fallbacks, feature leakage and incorrect build artifacts."""
 import copy
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('tokio_upstream_gate', ROOT / 'scripts/check_tokio_upstream.py')
 GATE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(GATE)
+with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+    SPEC.loader.exec_module(GATE)
+
+LISTING = 'first: test\nsecond: test\n\n2 tests, 0 benchmarks\n'
 
 
 class RuntimeGateTests(unittest.TestCase):
@@ -23,20 +30,59 @@ class RuntimeGateTests(unittest.TestCase):
                     resolve=dict(root='consumer', nodes=[dict(id='local-tokio', features=['sync', 'parking_lot'])]))
 
     def test_complete_report_and_minimal_resolution(self):
-        GATE.verify_suite(self.report(), 0, 2)
+        self.assertEqual(GATE.verify_suite(LISTING, self.report(), 0, 2), ['first', 'second'])
+        report = self.report().replace('first ... ok\ntest second', 'second - should panic ... ok\ntest first')
+        self.assertEqual(GATE.verify_suite(LISTING, report, 0, 2), ['first', 'second'])
         self.assertEqual(GATE.verify_resolution(self.resolution(), ROOT, True)['consumer'], 'consumer')
 
     def test_empty_filtered_ignored_or_duplicate_report_rejected(self):
         report = self.report()
         for broken in ['', report.replace('2 passed', '0 passed'), report.replace('0 ignored', '1 ignored'),
                        report.replace('0 filtered out', '1 filtered out'), report + report,
-                       report.replace('test second ... ok\n', '')]:
+                       report.replace('test second ... ok\n', ''), report.replace('second', 'first'),
+                       report.replace('second', 'replacement'), report.replace('second', 'first - should panic'),
+                       report.replace('test result:', 'test extra ... FAILED\ntest result:'),
+                       report.replace('test result:', 'test extra ... ignored\ntest result:'),
+                       report.replace('finished in 0.0s', 'truncated'), report + 'extra output']:
             with self.subTest(report=broken), self.assertRaises(ValueError):
-                GATE.verify_suite(broken, 0, 2)
+                GATE.verify_suite(LISTING, broken, 0, 2)
+
+    def test_invalid_inventory_cannot_certify_a_clean_report(self):
+        for listing in ['', LISTING * 2, LISTING.replace('second', 'first'), LISTING.replace('2 tests', '1 test'),
+                        LISTING.replace('second', 'another'), 'first: test\n1 test, 0 benchmarks\n',
+                        'first: test\nsecond: benchmark\n1 test, 1 benchmark\n']:
+            with self.subTest(listing=listing), self.assertRaises(ValueError):
+                GATE.verify_suite(listing, self.report(), 0, 2)
+
+    def test_same_saved_executable_required_for_inventory_and_run(self):
+        for tamper in [None, 'suite-list', 'suite']:
+            with self.subTest(tamper=tamper), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                binary = base / 'fixture'
+                binary.write_bytes(b'not executed')
+                check = GATE.Check(SimpleNamespace(root=ROOT, output_dir=base / 'results',
+                                                   target_dir=base / 'target', offline=True))
+                def run(stage, command, timeout):
+                    saved = check.output / 'binaries/suite'
+                    self.assertEqual(Path(command[0]), saved)
+                    self.assertEqual('--list' in command, stage == 'suite-list')
+                    if stage == tamper:
+                        saved.write_bytes(b'replaced')
+                    return LISTING if stage == 'suite-list' else self.report()
+
+                with patch.object(check, 'run', side_effect=run) as calls:
+                    if tamper:
+                        with self.assertRaisesRegex(ValueError, 'binary changed'):
+                            check.run_suite('suite', binary, 2)
+                        self.assertFalse(check.suites)
+                    else:
+                        check.run_suite('suite', binary, 2)
+                        self.assertEqual(check.suites, {'suite': ['first', 'second']})
+                    self.assertEqual(calls.call_count, 1 if tamper == 'suite-list' else 2)
 
     def test_failure_exit_cannot_be_hidden_by_a_success_report(self):
         with self.assertRaises(ValueError):
-            GATE.verify_suite(self.report(), 101, 2)
+            GATE.verify_suite(LISTING, self.report(), 101, 2)
 
     def test_registry_fallback_duplicate_identity_and_minimal_feature_leak_rejected(self):
         for fault in ['registry', 'duplicate', 'feature', 'missing-feature']:

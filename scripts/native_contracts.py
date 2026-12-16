@@ -2,6 +2,8 @@
 """Shared exact case inventory for the two Linux native runtime gates."""
 import re
 
+from list_compiled_tests import verify_passes
+
 CASES = {
     'native_finalizer_keeps_cold_worker_timers_live',
     'native_finalizer_keeps_cold_block_on_caller_live',
@@ -34,12 +36,7 @@ def verify_loader(output):
 
 
 def verify_native(output):
-    lines = output.strip().splitlines()
-    passed = re.findall(r'^test (\S+) \.\.\. ok$', output, re.M)
-    count = len(CASES)
-    if (set(passed) != CASES or len(passed) != count or
-            [line for line in lines if line.startswith('running ')] != [f'running {count} tests'] or
-            [line for line in lines if line.startswith('test result:')] != lines[-1:] or
-            not lines[-1].startswith(f'test result: ok. {count} passed; 0 failed; 0 ignored; '
-                                     '0 measured; 0 filtered out;')):
-        raise RuntimeError('all named native contracts must execute exactly once and pass')
+    try:
+        verify_passes(output, CASES)
+    except ValueError as error:
+        raise RuntimeError('all named native contracts must execute exactly once and pass') from error

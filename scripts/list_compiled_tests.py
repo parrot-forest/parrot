@@ -31,6 +31,24 @@ def parse_cases(binary, output):
     return cases
 
 
+def verify_passes(output, expected, *, allow_should_panic=False):
+    """Check one complete pretty libtest run with captured output and no skips."""
+    lines = [line for line in output.splitlines() if line]
+    count = len(expected)
+    header = f"running {count} " + ("test" if count == 1 else "tests")
+    summary = (rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
+               r"0 filtered out; finished in [0-9]+(?:\.[0-9]+)?s")
+    if (not count or len(lines) != count + 2 or lines[0] != header
+            or not re.fullmatch(summary, lines[-1])):
+        raise ValueError("missing or inconsistent libtest report")
+    remaining = set(expected)
+    for line in lines[1:-1]:
+        match = re.fullmatch(r"test (\S+)( - should panic)? \.\.\. ok", line)
+        if not match or (match[2] and not allow_should_panic) or match[1] not in remaining:
+            raise ValueError(f"unexpected or duplicate libtest result: {line!r}")
+        remaining.remove(match[1])
+
+
 def ignore_reasons(binary, names):
     if not names:
         return {}

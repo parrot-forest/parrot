@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Run pinned upstream Tokio suites and a minimal sync consumer with saved evidence."""
 import argparse
 import hashlib
@@ -6,13 +7,15 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import uuid
+
+from list_compiled_tests import parse_cases, verify_passes
+from tokio_patch import inventory
 
 SUITES = {'io_async_fd': {'Linux': 27, 'Darwin': 24},
           'sync_mpsc': {'Linux': 117, 'Darwin': 117},
@@ -73,14 +76,12 @@ def verify_resolution(data, root, minimal):
                 consumer=data['resolve']['root'])
 
 
-def verify_suite(log, code, expected):
-    declared = re.findall(r'^running (\d+) tests?$', log, re.M)
-    summaries = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; '
-                           r'(\d+) measured; (\d+) filtered out;', log, re.M)
-    passed = re.findall(r'^test .+ \.\.\. ok$', log, re.M)
-    require(code == 0 and declared == [str(expected)] and
-            summaries == [('ok', str(expected), '0', '0', '0', '0')] and len(passed) == expected,
-            'upstream test suite is incomplete, filtered, ignored or failed')
+def verify_suite(listing, log, code, expected):
+    cases = parse_cases('Tokio', listing)
+    require(code == 0 and len(cases) == expected and set(cases.values()) == {'test'},
+            'unexpected Tokio test inventory or exit status')
+    verify_passes(log, cases, allow_should_panic=True)
+    return sorted(cases)
 
 
 def build_artifacts(log, package, expected, root, target, profile, minimal=False):
@@ -115,10 +116,12 @@ class Check:
                 not self.output.is_relative_to(self.target), 'evidence must be separate from source and build cache')
         self.output.mkdir(parents=True, exist_ok=False)
         self.env = dict(os.environ, CARGO_BUILD_JOBS='2', CARGO_TARGET_DIR=str(self.target))
+        self.env.pop('RUST_TEST_NOCAPTURE', None)
         self.offline = args.offline
         self.rows = []
         self.resolutions = {}
         self.artifacts = []
+        self.suites = {}
         self.inputs = {}
 
     def capture(self):
@@ -133,6 +136,7 @@ class Check:
                     require(path.is_file() and not path.is_symlink(), 'nonregular runtime input')
                     files.add(path.relative_to(self.root).as_posix())
         for name in ['scripts/check_tokio_upstream.py', 'scripts/tests/test_tokio_upstream.py',
+                     'scripts/list_compiled_tests.py', 'scripts/tokio_patch.py', 'scripts/tokio-patch.lock.json',
                      '.github/workflows/ci.yml', 'Makefile']:
             require((self.root / name).is_file(), 'runtime gate input missing: ' + name)
             files.add(name)
@@ -176,10 +180,21 @@ class Check:
         self.artifacts.append(dict(name=name, path=target.relative_to(self.output).as_posix(), sha256=digest))
         return target
 
+    def run_suite(self, name, binary, expected, timeout=300):
+        saved = self.save_binary(name, binary)
+        digest = self.artifacts[-1]['sha256']
+        args = [str(saved), '--format=pretty', '--color=never']
+        listing = self.run(name + '-list', [*args, '--list'], timeout=60)
+        require(sha(saved) == digest, 'Tokio binary changed during inventory: ' + name)
+        log = self.run(name, [*args, '--test-threads=2'], timeout=timeout)
+        require(sha(saved) == digest, 'Tokio binary changed during execution: ' + name)
+        self.suites[name] = verify_suite(listing, log, 0, expected)
+
     def execute(self):
         system = platform.system()
         require(system in ['Linux', 'Darwin'], 'upstream AsyncFd gate currently supports Linux and macOS')
         self.inputs = self.capture()
+        inventory(self.root / 'vendor/tokio')
         save(self.output / 'source-inputs.json', self.inputs)
         for tool in ['cargo', 'rustc']:
             self.run(tool + '-version', [tool, '--version'], timeout=60)
@@ -197,9 +212,7 @@ class Check:
             binaries = build_artifacts(text, self.resolutions['upstream']['consumer'], SUITES,
                                        self.root, self.target, profile)
             for name, binary in sorted(binaries.items()):
-                saved = self.save_binary(name + '-' + profile, binary)
-                log = self.run(name + '-' + profile, [str(saved), '--test-threads=2'], timeout=300)
-                verify_suite(log, 0, SUITES[name][system])
+                self.run_suite(name + '-' + profile, binary, SUITES[name][system])
             text = self.cargo('minimal-build-' + profile, ['build', '--manifest-path', manifests['minimal'],
                               '--bin', MINIMAL, '--message-format=json', *flags])
             binaries = build_artifacts(text, self.resolutions['minimal']['consumer'], [MINIMAL],
@@ -215,13 +228,17 @@ class Check:
             binaries = build_artifacts(text, self.resolutions['minimal']['consumer'], [MINIMAL, notification],
                                        self.root, self.target, profile, minimal=True)
             require(sha(binaries[MINIMAL]) == sha(saved), 'minimal companion binary changed feature/profile identity')
-            saved = self.save_binary('minimal-notification-' + profile, binaries[notification])
-            log = self.run('minimal-notification-' + profile, [str(saved), '--test-threads=2'], timeout=60)
-            verify_suite(log, 0, SUITES[notification][system])
-        require(len(self.rows) == 48 and self.capture() == self.inputs and len(self.artifacts) == 38 and
+            self.run_suite('minimal-notification-' + profile, binaries[notification], SUITES[notification][system], 60)
+            require(self.suites['minimal-notification-' + profile] == self.suites[notification + '-' + profile],
+                    'minimal and full notification inventories differ')
+        for name in [*SUITES, 'minimal-notification']:
+            require(self.suites[name + '-debug'] == self.suites[name + '-release'],
+                    'debug and release inventories differ: ' + name)
+        require(len(self.rows) == 84 and self.capture() == self.inputs and len(self.artifacts) == 38 and
                 all(sha(self.output / item['path']) == item['sha256'] for item in self.artifacts),
                 'runtime gate stage/source/artifact selection changed')
-        save(self.output / 'verified.json', dict(status='verified', platform=system, stages=48, cargo_build_jobs=2,
+        save(self.output / 'verified.json', dict(status='verified', platform=system, stages=len(self.rows),
+             suites=self.suites, cargo_build_jobs=2,
              upstream_tests_per_profile=sum(counts[system] for counts in SUITES.values()),
              minimal_sync_profiles=2, minimal_notification_tests_per_profile=16,
              resolutions=self.resolutions, artifacts=self.artifacts, source_unchanged=True,
