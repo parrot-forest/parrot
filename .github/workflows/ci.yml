@@ -928,6 +928,8 @@ jobs:
           sha256sum "$PARROT_TEST_LEGACY_COUNTER_RUNNER" "$VERSIONED_INBOX_EXAMPLE" | tee "$RUNNER_TEMP/inbox-runners.sha256"
           cases=(
             application_inbox::rollback::current_application_cannot_stand_in_for_the_v1_counter
+            application_inbox::rollback::cross_volume_rollback_requires_an_explicit_volume
+            application_inbox::rollback::cross_volume_rollback_rejects_another_directory_on_the_same_device
             application_inbox::inbox_set::unpublished_members_must_still_match_the_staged_transfer
             application_inbox::inbox_set::interrupted_receive_rechecks_each_private_member_before_publication
             application_inbox::inbox_set::interrupted_stage_rechecks_each_private_member_before_issuing_proof
