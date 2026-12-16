@@ -400,6 +400,7 @@ impl ThreadActorSystem {
                 let mut result = factory.construct(pending.control.clone(), move |actor| {
                     let system = publish_system.upgrade().ok_or(SpawnError::SystemShutdown)?;
                     system.spawn_at_internal(actor, &publish_path, next_parent, next_config, Some(next_supervision), Some(Replacement::Pending(&publish_pending, publish_pending.control.deadline())), publish_pending.lifetime.clone(), None)
+                        .map(|reference| reference.as_ref().clone())
                 }).await.map_err(SpawnError::from);
                 if matches!(result, Err(SpawnError::Cancelled)) && let Some(group) = pending.lifetime.recovery() {
                     result = match weak.upgrade() {
@@ -886,7 +887,7 @@ impl ThreadActorSystem {
                 }
             }));
             match group.arrive(lifetime.id, Step::Published).await {
-                Ok(()) => Ok(reference),
+                Ok(()) => Ok(reference.as_ref().clone()),
                 Err(error) => {
                     let disposed = self
                         .retire_panicked_actor(&path, published.clone(), mode, group.deadline)
