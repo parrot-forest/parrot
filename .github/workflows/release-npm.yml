@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   publish:
@@ -25,8 +26,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '22'
+
+      - name: Upgrade npm CLI for Trusted Publishing (OIDC requires npm >= 11.5.1)
+        run: npm install -g npm@latest
 
       - name: Install, test, and verify package
         working-directory: interop/typescript-lite
@@ -35,15 +38,11 @@ jobs:
           npm test
           npm run test:package
 
-      - name: Publish to npm
+      - name: Publish to npm via Trusted Publishers (OIDC)
         working-directory: interop/typescript-lite
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             npm pack --dry-run
           else
-            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > .npmrc
-            npm whoami --registry=https://registry.npmjs.org/
-            npm publish --access public --registry=https://registry.npmjs.org/
+            npm publish --provenance --access public
           fi

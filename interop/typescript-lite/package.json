@@ -1,12 +1,12 @@
 {
   "name": "parrot-protocol-lite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "AGPL-3.0-only",
   "description": "Parrot Wire 1.0 TypeScript/JavaScript lite client for Node.js and edge runtimes",
   "homepage": "https://github.com/parrot-forest/parrot",
   "repository": {
     "type": "git",
-    "url": "https://github.com/parrot-forest/parrot.git",
+    "url": "git+https://github.com/parrot-forest/parrot.git",
     "directory": "interop/typescript-lite"
   },
   "bugs": {
