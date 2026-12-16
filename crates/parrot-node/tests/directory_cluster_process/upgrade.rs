@@ -157,11 +157,50 @@ async fn convert(config: &Path, expected: bool) {
     );
 }
 
+async fn run_prior_client(
+    binary: &Path,
+    root: &Path,
+    phase: &str,
+    leader: &NodeAddr,
+    original: &DirectoryRequestStatus,
+    committed: &DirectoryRequestStatus,
+) -> DirectoryRequestStatus {
+    let output = tokio::time::timeout(
+        Duration::from_secs(75),
+        Command::new(binary)
+            .arg(root)
+            .arg(phase)
+            .arg(&leader.node_id)
+            .arg(leader.addr.to_string())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["phase"], phase);
+    assert_eq!(report["id"], format!("prior-{phase}"));
+    assert_eq!(report["original"], serde_json::to_value(original).unwrap());
+    assert_eq!(
+        report["committed"],
+        serde_json::to_value(committed).unwrap()
+    );
+    let written = serde_json::from_value(report["written"].clone()).unwrap();
+    assert!(matches!(
+        written,
+        DirectoryRequestStatus::Applied { revision: 3, .. }
+    ));
+    written
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_group_migrates_and_restores_over_mtls() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let prior = std::env::var_os("PARROT_DIRECTORY_PRIOR_NODE").map(PathBuf::from);
+    let prior_client = std::env::var_os("PARROT_DIRECTORY_PRIOR_CLIENT").map(PathBuf::from);
     let old = prior.as_deref().unwrap_or(Path::new(CURRENT));
     certificates(root, &NAMES, WRITER);
     let reserved = cluster_ports();
@@ -258,19 +297,49 @@ async fn stopped_group_migrates_and_restores_over_mtls() {
 
         let nodes = start_group(binary, configs).await;
         let (transport, client) = connect(root).await;
-        read_leader(&client, &peers, Some((id, 2))).await;
+        let leader = read_leader(&client, &peers, Some((id, 2))).await;
         verify_receipt(&client, &peers, "before", &original).await;
         verify_receipt(&client, &peers, id, &receipt).await;
         transport.shutdown().await.unwrap();
+        // The historical client reconnects under the same authenticated identity.
+        let historical = if let Some(path) = prior_client.as_deref() {
+            Some(run_prior_client(path, root, id, leader, &original, &receipt).await)
+        } else {
+            None
+        };
         stop_group(nodes).await;
+        if let Some(written) = &historical {
+            let nodes = start_group(binary, configs).await;
+            let (transport, client) = connect(root).await;
+            let key = format!("prior-{id}");
+            let leader = read_leader(&client, &peers, Some((&key, 3))).await;
+            verify_receipt(&client, &peers, "before", &original).await;
+            verify_receipt(&client, &peers, id, &receipt).await;
+            verify_receipt(&client, &peers, &key, written).await;
+            assert_eq!(
+                &client
+                    .submit_and_wait(leader, &key, &write(&key), RPC)
+                    .await
+                    .unwrap(),
+                written
+            );
+            assert_eq!(
+                client.submit(leader, &key, &write(id), RPC).await.unwrap(),
+                DirectoryRequestStatus::Conflict
+            );
+            read_leader(&client, &peers, Some((&key, 3))).await;
+            transport.shutdown().await.unwrap();
+            stop_group(nodes).await;
+        }
         events.push(serde_json::json!({
             "phase": id, "voters": peers.len(), "original": original, "committed": receipt,
+            "historical_client": historical,
         }));
     }
     if let Some(path) = std::env::var_os("PARROT_DIRECTORY_UPGRADE_RECEIPT") {
         assert!(
-            prior.is_some(),
-            "historical binary required for release evidence"
+            prior.is_some() && prior_client.is_some(),
+            "historical server and client required for release evidence"
         );
         serde_json::to_writer(fs::File::create_new(path).unwrap(), &events).unwrap();
     }

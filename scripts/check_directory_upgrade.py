@@ -20,6 +20,7 @@ INPUTS = ['Cargo.toml', 'Cargo.lock', 'LICENSE', 'rust-toolchain.toml', 'crates'
           'apps/crawler-lab', 'apps/websearch', 'tools/federation-lab', 'tools/parrot-obs',
           ':(exclude)crates/parrot-remote/tests/fixtures/pem']
 DRIVER = ROOT / 'scripts/fixtures/directory_upgrade.rs'
+PRIOR_CLIENT = ROOT / 'scripts/fixtures/directory_prior_client.rs'
 PROCESS_TEST = 'upgrade::stopped_group_migrates_and_restores_over_mtls'
 
 
@@ -254,6 +255,12 @@ def process_events(path):
         require(before['revision'] == 1 and after['revision'] == 2
                 and 0 < before['term'] < after['term'] and 0 < before['index'] < after['index'],
                 'invalid post-restart request receipt')
+        historical = event.get('historical_client')
+        require(isinstance(historical, dict) and set(historical) == {'Applied'},
+                'no historical client commit')
+        written = historical['Applied']
+        require(written['revision'] == 3 and written['term'] > after['term']
+                and written['index'] > after['index'], 'invalid historical client receipt')
     return events
 
 
@@ -265,31 +272,44 @@ def exercise_processes(prior, work, release):
             command.append('--release')
         result = subprocess.run(command, cwd=root, check=True, text=True, stdout=subprocess.PIPE)
         paths = {}
+        remote = set()
         for line in result.stdout.splitlines():
             event = json.loads(line)
-            if event['reason'] != 'compiler-artifact' or not event.get('executable'):
+            if event['reason'] != 'compiler-artifact':
                 continue
-            if Path(event['manifest_path']).resolve() == root / 'crates/parrot-node/Cargo.toml':
+            manifest = Path(event['manifest_path']).resolve()
+            if event['target']['name'] == 'parrot_remote':
+                remote.add(manifest)
+            if event.get('executable') and manifest == root / 'crates/parrot-node/Cargo.toml':
                 paths[event['target']['name']] = Path(event['executable'])
+        require(remote == {root / 'crates/parrot-remote/Cargo.toml'}, f'unexpected remote library: {remote}')
         return paths
 
-    historical = binaries(prior, ['build', '--bin', 'parrot-node'])
+    # Add a consumer to the temporary checkout without changing its lockfile or manifests.
+    example = prior / 'crates/parrot-node/examples' / PRIOR_CLIENT.name
+    example.parent.mkdir(exist_ok=True)
+    with example.open('xb') as stream:
+        stream.write(PRIOR_CLIENT.read_bytes())
+    historical = binaries(prior, ['build', '--bin', 'parrot-node', '--example', example.stem])
     # Cargo places both revisions in the same profile directory.
     old = work / 'historical-node'
     shutil.copy2(historical['parrot-node'], old)
+    client = work / 'historical-client'
+    shutil.copy2(historical[example.stem], client)
     current = binaries(ROOT, ['test', '--no-run', '--test', 'directory_cluster_process'])
-    artifacts = dict(old=digest(old), current=digest(current['parrot-node']),
+    artifacts = dict(old=digest(old), client=digest(client), current=digest(current['parrot-node']),
                      cli=digest(current['parrot-membership']),
                      test=digest(current['directory_cluster_process']))
-    require(len(set(artifacts.values())) == 4, 'unexpected process binary substitution')
+    require(len(set(artifacts.values())) == 5, 'unexpected process binary substitution')
     command = [current['directory_cluster_process'], '--exact', PROCESS_TEST, '--nocapture',
                '--test-threads=1', '--color=never']
     receipt = work / 'process-receipt.json'
     require(not receipt.exists(), 'stale process receipt')
     subprocess.run(command, cwd=ROOT, check=True, timeout=360,
                    env=dict(os.environ, PARROT_DIRECTORY_PRIOR_NODE=str(old),
+                            PARROT_DIRECTORY_PRIOR_CLIENT=str(client),
                             PARROT_DIRECTORY_UPGRADE_RECEIPT=str(receipt)))
-    return dict(binaries=artifacts, events=process_events(receipt))
+    return dict(binaries=artifacts, driver=digest(example), events=process_events(receipt))
 
 
 def main():

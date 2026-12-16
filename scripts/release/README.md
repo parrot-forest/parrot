@@ -85,8 +85,13 @@ with temporary mTLS certificates. A current client checks a quorum read and
 the same committed receipt on every voter. The drill stops the group, copies
 the data, migrates all replicas, and restores the stopped backup separately.
 Both the historical and upgraded groups accept a different second value,
-restart and verify the exact result. Each run records the binary hashes and
-both sets of receipts in the output JSON. The network check requires loopback
+restart and verify the exact result. A separate example built in the temporary
+historical workspace with its locked dependencies then connects under the same
+client identity. It checks both previous receipts, retries each request, tests
+conflicting payloads and writes a third value. After another full restart the
+current client verifies the three receipts on each voter and retries the old
+client's write. Each run records the five process binary hashes, consumer source
+hash and both sets of receipts in the output JSON. The network check requires loopback
 access. It covers neither mixed-version voting nor power loss after rename.
 
 For an offline conversion, stop traffic and every old voter before copying

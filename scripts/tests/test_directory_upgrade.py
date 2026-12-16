@@ -22,12 +22,18 @@ class HistoryChecks(unittest.TestCase):
                 upgrade.process_events(receipt)
             original = {'Applied': dict(index=2, term=1, revision=1)}
             committed = {'Applied': dict(index=4, term=2, revision=2)}
-            rollback = dict(phase='rollback', voters=3, original=original, committed=committed)
+            historical = {'Applied': dict(index=6, term=3, revision=3)}
+            rollback = dict(phase='rollback', voters=3, original=original, committed=committed,
+                            historical_client=historical)
             migrated = dict(rollback, phase='upgrade')
             for bad in [[], [rollback], [migrated, rollback], [rollback, rollback],
                         [rollback, dict(migrated, voters=2)],
                         [rollback, dict(migrated, original=committed)],
-                        [rollback, dict(migrated, committed=original)]]:
+                        [rollback, dict(migrated, committed=original)],
+                        [rollback, dict(migrated, historical_client=None)],
+                        [rollback, dict(migrated, historical_client=committed)],
+                        [rollback, dict(migrated, historical_client={'Applied': dict(index=4, term=3, revision=3)})],
+                        [rollback, dict(migrated, historical_client={'Applied': dict(index=6, term=2, revision=3)})]]:
                 with self.subTest(events=bad):
                     receipt.write_text(json.dumps(bad))
                     with self.assertRaises(ValueError):
