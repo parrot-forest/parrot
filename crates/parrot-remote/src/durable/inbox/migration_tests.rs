@@ -271,3 +271,155 @@ fn private_retry_checks_converted_retirement_watermarks_and_keeps_the_owner() {
     assert_eq!((revision, guard.digest()), (1, digest));
     assert!(matches!(open(), Err(InboxError::Storage(e)) if e.contains("owner lock")));
 }
+
+// Retry against the public destination, where new commits and retirement
+// are allowed but the original delivery history must still be present.
+fn published_retry(change: &str, accepted: bool) {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let limits = InboxLimits::default();
+    let (mut store, _) = Store::open(
+        src.path().into(),
+        "node".into(),
+        "/orders".into(),
+        Some(Bytes::from_static(b"v1:old")),
+        limits,
+    )
+    .unwrap();
+    let active = ("writer".to_owned(), "current".to_owned());
+    let closed = ("writer".to_owned(), "archived".to_owned());
+    let new = ("other".to_owned(), "later".to_owned());
+    store.saved.streams.insert(active.clone(), 2);
+    store.saved.streams.insert(closed.clone(), 1);
+    store.saved.revision = 3;
+    store
+        .retire(&[StreamRetirement {
+            source: closed.0.clone(),
+            session: closed.1.clone(),
+            through: 1,
+        }])
+        .unwrap();
+    drop(store);
+    let id = transfer::prepare(dst.path()).unwrap();
+    let (sealed, receipt) = transfer::seal(src.path(), id, "node", "/orders", limits).unwrap();
+    let retry = || {
+        transfer::receive(
+            dst.path(),
+            &sealed,
+            &receipt,
+            "node",
+            "/orders",
+            schema(),
+            limits,
+        )
+    };
+    assert_eq!(retry().unwrap(), 3);
+    let (store, _) = Store::open(
+        dst.path().into(),
+        "node".into(),
+        "/orders".into(),
+        None,
+        limits,
+    )
+    .unwrap();
+    let mut saved = store.saved.clone();
+    let mut pending = None;
+    match change {
+        "replaced" => saved.state = Bytes::from_static(b"v2:different"),
+        "receipt" => {
+            std::fs::write(dst.path().join("inbox.received"), format!("{receipt} 1")).unwrap()
+        }
+        "lost" => {
+            saved.streams.remove(&active);
+            saved.streams.insert(new, 3);
+            saved.revision = 4;
+        }
+        "regressed" => {
+            saved.streams.insert(active, 1);
+            saved.streams.insert(new, 2);
+            saved.revision = 4;
+        }
+        "revived" => {
+            Arc::make_mut(&mut saved.retired).remove(&closed);
+            saved.version = 1; // A valid older snapshot with no retirement archive.
+            saved.streams.insert(closed, 2);
+            saved.revision = 4;
+        }
+        "retired" => {
+            saved.streams.remove(&active);
+            Arc::make_mut(&mut saved.retired).insert(active, 2);
+        }
+        "advanced" => {
+            saved.streams.insert(active, 3);
+            saved.revision = 4;
+            saved.state = Bytes::from_static(b"v2:later");
+        }
+        "pending" | "gap" => {
+            pending = Some(DurableEnvelope {
+                source: active.0,
+                session: active.1,
+                sequence: if change == "pending" { 3 } else { 4 },
+                receiver: "node".into(),
+                path: "/orders".into(),
+                type_key: "append".into(),
+                payload: Bytes::from_static(b"next"),
+            });
+        }
+        _ => unreachable!(),
+    }
+    let op = pending
+        .as_ref()
+        .map_or(snapshot::Write::Commit, snapshot::Write::Accept);
+    store.write(&saved, op).unwrap();
+    drop(store);
+    let read = || {
+        ["inbox.state", "inbox.received", ".parrot-inbox.lock"]
+            .map(|name| std::fs::read(dst.path().join(name)).unwrap())
+    };
+    let before = read();
+    let result = retry();
+    assert_eq!(
+        before,
+        read(),
+        "{change}: retry changed the public destination"
+    );
+    if accepted {
+        assert_eq!(result.unwrap(), 3, "{change}");
+    } else {
+        assert!(
+            result.is_err(),
+            "{change}: false installation confirmation {result:?}"
+        );
+    }
+}
+
+#[test]
+fn published_retry_rejects_replaced_state() {
+    published_retry("replaced", false);
+}
+#[test]
+fn published_retry_rejects_wrong_install_revision() {
+    published_retry("receipt", false);
+}
+#[test]
+fn published_retry_rejects_missing_original_stream() {
+    published_retry("lost", false);
+}
+#[test]
+fn published_retry_rejects_regressed_watermark() {
+    published_retry("regressed", false);
+}
+#[test]
+fn published_retry_rejects_resurrected_stream() {
+    published_retry("revived", false);
+}
+#[test]
+fn published_retry_rejects_invalid_pending_sequence() {
+    published_retry("gap", false);
+}
+#[test]
+fn published_retry_allows_commits_retirement_and_pending_work() {
+    for change in ["advanced", "retired", "pending"] {
+        published_retry(change, true);
+    }
+}

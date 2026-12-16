@@ -603,25 +603,39 @@ fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
     })
 }
 
-impl Store {
-    fn migrate_state(
-        &mut self,
-        schema: InboxStateMigration,
+impl InboxStateMigration {
+    fn upgrade(
+        self,
+        original: &Bytes,
         pending: bool,
-    ) -> Result<(), InboxError> {
-        if (schema.validate)(&self.saved.state).is_ok() {
-            return Ok(());
+        limits: InboxLimits,
+    ) -> Result<Option<Bytes>, InboxError> {
+        if (self.validate)(original).is_ok() {
+            return Ok(None);
         }
         if pending {
             return Err(InboxError::Invalid(
                 "recover the admitted message with its previous handler before migration".into(),
             ));
         }
-        let state = (schema.convert)(&self.saved.state).map_err(InboxError::Invalid)?;
-        if state.len() > self.limits.max_state_bytes {
+        let state = (self.convert)(original).map_err(InboxError::Invalid)?;
+        if state.len() > limits.max_state_bytes {
             return Err(InboxError::Capacity);
         }
-        (schema.validate)(&state).map_err(InboxError::Invalid)?;
+        (self.validate)(&state).map_err(InboxError::Invalid)?;
+        Ok(Some(state))
+    }
+}
+
+impl Store {
+    fn migrate_state(
+        &mut self,
+        schema: InboxStateMigration,
+        pending: bool,
+    ) -> Result<(), InboxError> {
+        let Some(state) = schema.upgrade(&self.saved.state, pending, self.limits)? else {
+            return Ok(());
+        };
         let mut saved = self.saved.clone();
         saved.state = Bytes::copy_from_slice(&state);
         self.write(&saved, snapshot::Write::Migrate)?;

@@ -375,8 +375,9 @@ pub fn receive_staged(
 }
 
 /// Install a sealed snapshot into its prepared directory. A retry can observe
-/// later business commits on a published destination. For a private group
-/// member, use [`receive_staged`] instead.
+/// later commits, but every original watermark must still be accounted for.
+/// At the original revision the converted business state must also match.
+/// For a private group member, use [`receive_staged`] instead.
 pub fn receive(
     dir: &Path,
     input: &Path,
@@ -392,7 +393,7 @@ pub fn receive(
     }
     let main = dir.join("inbox.state");
     let revision = installed_revision(dir, receipt)?;
-    let (body, _) = snapshot::read(
+    let (body, pending) = snapshot::read(
         open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,
         limits,
     )?;
@@ -403,9 +404,76 @@ pub fn receive(
         ));
     }
     validate_received(schema, &saved.state)?;
-    transfer.owner.file.sync_all().map_err(storage)?;
+    verify_history(&transfer.bytes, revision, &saved, schema, limits)?;
+    let store = Store {
+        directory: dir.into(),
+        saved,
+        limits,
+        owner: transfer.owner,
+    };
+    if let Some(pending) = pending {
+        if store.prepare(&pending.message)?.is_none() {
+            return Err(InboxError::Storage(
+                "pending sequence already committed".into(),
+            ));
+        }
+    }
+    store.owner.file.sync_all().map_err(storage)?;
     sync(dir)?;
     Ok(revision)
+}
+
+fn verify_history(
+    sealed: &[u8],
+    revision: u64,
+    current: &Saved,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<(), InboxError> {
+    let (body, pending) = snapshot::read(sealed, limits)?;
+    let original = snapshot::decode_state(&body, limits)?;
+    if pending.is_some()
+        || original.node != current.node
+        || original.path != current.path
+        || original.revision != revision
+    {
+        return Err(InboxError::Invalid(
+            "installed revision or binding differs from seal".into(),
+        ));
+    }
+    // New work can advance an active stream or retire it. A retired stream's
+    // final sequence can never advance, disappear or become active again.
+    for (key, through) in &original.streams {
+        let now = current
+            .streams
+            .get(key)
+            .or_else(|| current.retired.get(key));
+        if !now.is_some_and(|seq| seq >= through) {
+            return Err(InboxError::Invalid(
+                "received stream history regressed".into(),
+            ));
+        }
+    }
+    for (key, through) in original.retired.iter() {
+        if current.retired.get(key) != Some(through) {
+            return Err(InboxError::Invalid(
+                "received retirement history changed".into(),
+            ));
+        }
+    }
+    if current.revision == revision {
+        let converted = std::panic::catch_unwind(|| schema.upgrade(&original.state, false, limits))
+            .map_err(|payload| {
+                drop_catching(payload);
+                InboxError::Panicked
+            })??;
+        if converted.as_ref().unwrap_or(&original.state) != &current.state {
+            return Err(InboxError::Invalid(
+                "received business state differs from seal".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn install(
