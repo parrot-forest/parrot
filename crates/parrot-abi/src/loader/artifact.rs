@@ -117,6 +117,9 @@ impl NativeArtifact {
 mod fixtures;
 
 #[cfg(all(test, unix))]
+mod upgrade;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};

@@ -106,6 +106,10 @@ fn child(mode: &str) {
 }
 
 fn compile(image: &std::path::Path, define: &str) {
+    compile_linked(image, define, None)
+}
+
+fn compile_linked(image: &std::path::Path, define: &str, dependency: Option<&std::path::Path>) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lifetime.c");
     let output = std::process::Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC"])
@@ -116,6 +120,7 @@ fn compile(image: &std::path::Path, define: &str) {
         })
         .args((!define.is_empty()).then(|| format!("-D{define}")))
         .arg(source)
+        .args(dependency)
         .arg("-o")
         .arg(image)
         .output()
@@ -148,6 +153,82 @@ fn metadata(define: &str, check: impl Fn(Result<parrot_abi::DylibHandle, parrot_
 #[test]
 fn current_metadata_loads_from_original_and_retained_copy() {
     metadata("", |result| assert_eq!(result.unwrap().name, "lifetime"));
+}
+
+#[test]
+fn dependency_cannot_supply_the_components_required_metadata() {
+    use parrot_abi::{LoadError, NativeArtifact};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let ext = std::env::consts::DLL_EXTENSION;
+    let owner = dir.path().join(format!("owner.{ext}"));
+    let importer = dir.path().join(format!("importer.{ext}"));
+    compile(&owner, "");
+    compile_linked(&importer, "METADATA_IMPORTER", Some(&owner));
+    // SAFETY: both images are built above. Prove that ordinary dlsym finds
+    // the dependency's real descriptor through the importer.
+    unsafe {
+        let lib = libloading::Library::new(&importer).unwrap();
+        let imported = lib
+            .get::<unsafe extern "C" fn() -> *const parrot_abi::AbiMeta>(b"imported_metadata")
+            .unwrap();
+        let meta = lib
+            .get::<*const parrot_abi::AbiMeta>(b"PARROT_ABI_META")
+            .unwrap();
+        assert_eq!(imported(), *meta);
+        assert_eq!((**meta).try_name_str(), Some("lifetime"));
+    }
+    let digest = hex::encode(Sha256::digest(std::fs::read(&importer).unwrap()));
+    let retained = NativeArtifact::prepare(&importer, &digest, Default::default()).unwrap();
+    // SAFETY: neither image has changed. Only the owner defines ABI hooks.
+    let direct = unsafe { DylibLoader::load(&importer, &digest) };
+    let staged = unsafe { retained.load() };
+    for result in [direct, staged] {
+        assert_eq!(
+            result.unwrap_err(),
+            LoadError::Symbol("metadata is not owned by the component".into())
+        );
+    }
+    let handle = unsafe { DylibLoader::load(&owner, "") }.unwrap();
+    assert_eq!(handle.name, "lifetime");
+}
+
+#[test]
+fn bare_filename_loads_the_scanned_file_and_accepts_its_aliases() {
+    const CHILD: &str = "PARROT_NATIVE_LOCAL_PATH_CHILD";
+    if let Some(digest) = std::env::var_os(CHILD) {
+        let load = |name: &str| {
+            // SAFETY: the parent built all three paths in this private directory.
+            unsafe { DylibLoader::load(std::path::Path::new(name), digest.to_str().unwrap()) }
+                .unwrap()
+        };
+        let original = load("local-component");
+        assert_eq!(original.name, "lifetime");
+        for alias in ["local-link", "local-hardlink"] {
+            assert_eq!(load(alias).name, original.name);
+        }
+        return;
+    }
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("local-component");
+    compile(&image, "");
+    std::os::unix::fs::symlink(&image, dir.path().join("local-link")).unwrap();
+    std::fs::hard_link(&image, dir.path().join("local-hardlink")).unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.current_dir(dir.path()).env(
+        CHILD,
+        hex::encode(Sha256::digest(std::fs::read(&image).unwrap())),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exact_command::run(
+            "bare_filename_loads_the_scanned_file_and_accepts_its_aliases",
+            command,
+            Duration::from_secs(30),
+        ));
 }
 
 #[test]

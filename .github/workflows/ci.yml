@@ -784,12 +784,18 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build the pinned native fixture from project history
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
-        run: cargo test --locked -p parrot-abi --no-fail-fast
+        run: cargo test --locked -p parrot-abi --features loader --no-fail-fast
+      - name: Historical native plugin upgrade and rollback
+        run: |
+          python3 -B scripts/check_native_upgrade.py
+          python3 -B scripts/check_native_upgrade.py --release
       - name: ABI types without loader dependencies
         run: cargo check --locked -p parrot-abi --no-default-features
 

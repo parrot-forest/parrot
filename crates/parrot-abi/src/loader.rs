@@ -429,6 +429,8 @@ impl DylibLoader {
     ///
     /// `digest`：`sha256:<hex64>` 或裸 hex64；空 = 跳过（测试便利——
     /// 生产路径 manifest 强制非空）。
+    /// On Unix the component must define its own `PARROT_ABI_META`. Hook
+    /// implementations may still live in trusted dependencies.
     /// # Safety
     /// Loading runs native initializers before ABI validation. The caller must
     /// trust this artifact and its dependencies, keep the path unchanged during
@@ -469,6 +471,10 @@ impl DylibLoader {
         digest: &str,
         limits: NativeArtifactLimits,
     ) -> Result<DylibHandle, LoadError> {
+        // A bare filename would trigger dlopen's library search instead of
+        // loading the file read relative to the working directory.
+        let absolute = std::path::absolute(path).map_err(|e| LoadError::Open(e.to_string()))?;
+        let path = absolute.as_path();
         let bytes = read_artifact(path, limits)?;
         let violations = scan_bytes(&bytes, limits)?;
         if !violations.is_empty() {
@@ -498,6 +504,12 @@ impl DylibLoader {
                 .get(ABI_META_SYMBOL.as_bytes())
                 .map_err(|e| LoadError::Symbol(format!("lookup failed: {e}")))?;
             let meta = *meta;
+            #[cfg(unix)]
+            if !owns_metadata(path, meta) {
+                return Err(LoadError::Symbol(
+                    "metadata is not owned by the component".into(),
+                ));
+            }
             if (*meta).abi_version != PARROT_ABI_VERSION {
                 return Err(LoadError::AbiVersion {
                     dylib: (*meta).abi_version,
@@ -993,6 +1005,26 @@ enum ViolationKind {
     Signal,
     Thread,
     Tls,
+}
+
+// dlsym may have resolved the required descriptor from a dependency. Compare
+// file identities before dereferencing it, allowing symlink and hardlink aliases.
+#[cfg(unix)]
+unsafe fn owns_metadata(path: &Path, meta: *const AbiMeta) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+    if libc::dladdr(meta.cast(), info.as_mut_ptr()) == 0 {
+        return false;
+    }
+    let name = info.assume_init().dli_fname;
+    if name.is_null() {
+        return false;
+    }
+    let owner = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(name).to_bytes());
+    match (path.metadata(), std::fs::metadata(owner)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 // Unix dlsym also searches dependencies. Only the component that owns the ABI

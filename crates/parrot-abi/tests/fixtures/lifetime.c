@@ -12,6 +12,10 @@ typedef struct { uint32_t (*handle_msg)(void*, AbiMsg, AbiReplyBuf*); uint32_t (
 typedef struct { const AbiVt *vt; void *self; } AbiComponent;
 typedef struct { uint32_t (*construct)(AbiStr, AbiComponent**); void (*destroy)(AbiComponent*); } AbiHooks;
 typedef struct { uint32_t abi_version; uint32_t parrot_min; const uint8_t *name; uint32_t name_len; AbiHooks hooks; } AbiMeta;
+#ifdef METADATA_IMPORTER
+extern const AbiMeta PARROT_ABI_META;
+const AbiMeta *imported_metadata(void) { return &PARROT_ABI_META; }
+#else
 _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t), "host atomic layout");
 static _Atomic uint64_t *host;
 static uint32_t handle(void *self, AbiMsg msg, AbiReplyBuf *out) {
@@ -46,3 +50,4 @@ __attribute__((destructor)) static void closed(void) {
 #define FIXTURE_METADATA 1, 1, (const uint8_t *)"lifetime", 8
 #endif
 const AbiMeta PARROT_ABI_META = { FIXTURE_METADATA, { construct, destroy } };
+#endif
