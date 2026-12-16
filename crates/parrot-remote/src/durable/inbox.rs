@@ -242,6 +242,24 @@ impl InboxHandle {
     pub fn snapshot(&self) -> InboxSnapshot {
         self.status.borrow().clone()
     }
+
+    /// Observe the storage worker's terminal result without requesting shutdown.
+    /// Dropping the wait leaves the inbox running. Late observers see the same result.
+    pub async fn wait_closed(&self) -> Result<(), InboxError> {
+        if self.pid != std::process::id() {
+            return Err(InboxError::Closed);
+        }
+        let mut rx = self.status.clone();
+        loop {
+            {
+                let view = rx.borrow_and_update();
+                if view.closed {
+                    return view.terminal_error.clone().map_or(Ok(()), Err);
+                }
+            }
+            rx.changed().await.map_err(|_| InboxError::Panicked)?;
+        }
+    }
     /// Trusted local submission. Network callers must pass through ingress, which
     /// authenticates source/relay identities. Cancellation after processing starts
     /// does not cancel the atomic transaction; retry the same identity/sequence.
@@ -476,7 +494,7 @@ impl TransactionalInbox {
                 join_failed: false,
             };
             if ready_rx.await.is_err() {
-                inbox.wait_closed().await;
+                let _ = inbox.handle.wait_closed().await;
                 inbox.join();
                 return Err(inbox.handle.snapshot().terminal_error.unwrap_or(
                     if inbox.join_failed {
@@ -497,23 +515,13 @@ impl TransactionalInbox {
             return Err(InboxError::Closed);
         }
         self.handle.stop.cancel();
-        self.wait_closed().await;
+        let terminal = self.handle.wait_closed().await;
         self.join();
-        let state = self.handle.snapshot();
-        if let Some(error) = state.terminal_error {
-            Err(error)
-        } else if self.join_failed || !state.closed {
+        terminal?;
+        if self.join_failed {
             Err(InboxError::Panicked)
         } else {
             Ok(())
-        }
-    }
-    async fn wait_closed(&self) {
-        let mut rx = self.handle.status.clone();
-        while !rx.borrow_and_update().closed {
-            if rx.changed().await.is_err() {
-                break;
-            }
         }
     }
     fn join(&mut self) {

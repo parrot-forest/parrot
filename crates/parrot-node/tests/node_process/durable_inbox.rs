@@ -77,7 +77,13 @@ async fn embedded_node_owns_only_its_bound_paths_and_releases_workers_on_shutdow
         assert_eq!(retained[i].snapshot().state.as_ref(), route.as_bytes());
         out.close().await.unwrap();
     }
-    node.shutdown().await.unwrap();
+    let mut monitor = Box::pin(node.wait_inbox_failure());
+    assert!(futures::poll!(&mut monitor).is_pending());
+    tokio::time::timeout(Duration::from_secs(10), node.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(futures::poll!(&mut monitor).is_pending());
     assert!(retained.iter().all(|h| h.snapshot().closed));
     let mut reopened = open(f.0.join("a"), id, "/a").await;
     assert_eq!(reopened.handle().snapshot().revision, 1);
@@ -305,4 +311,117 @@ async fn packaged_node_finishes_a_killed_receivers_admission_with_the_sender_off
     assert_eq!((view.revision, view.streams), (1, 1));
     assert_eq!(view.state.as_ref(), 37u64.to_le_bytes());
     owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn packaged_node_reports_storage_failure_and_replays_only_pending_work() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let (file, identity) = mtls(&f);
+    let full = std::env::var_os("PARROT_TEST_FULL_TMPFS").is_some();
+    let state = if full {
+        let mount = "/parrot-fault";
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+        assert!(mounts.lines().any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            fields.next() == Some(mount)
+                && fields.next() == Some("tmpfs")
+                && fields.next().unwrap().split(',').any(|o| o == "size=1024k")
+        }));
+        tempfile::tempdir_in(mount).unwrap()
+    } else {
+        tempfile::tempdir_in(&f.0).unwrap()
+    };
+    let launch = |addr: &str| {
+        f.command()
+            .env("PARROT_CONFIG", &file)
+            .env("PARROT_BIND", addr)
+            .env("PARROT_DURABLE_COUNTER_DIR", state.path())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let source = RemoteActorSystem::new(
+        RemoteConfig::tcp("orders.test", None).with_mtls(identity, []),
+        Arc::new(EmptyLookup),
+    )
+    .unwrap();
+    source.start().await.unwrap();
+    let mut target = launch("127.0.0.1:0");
+    let address = exited_or_ready(&mut target).await.unwrap();
+    let mut out = open_outbox(&f.0.join("sender"), &source, address.parse().unwrap()).await;
+    let h = out.handle();
+    let encode = |n| parrot_api::message::serde_remote_serialize(&NInc(n)).unwrap();
+    assert_eq!(h.enqueue(KEY, &encode(11)).await.unwrap(), 1);
+    acknowledged(&out, 1).await;
+    let committed = std::fs::read(state.path().join("inbox.state")).unwrap();
+    let fault = if full {
+        let path = state.path().join("ballast");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let err = file.write_all(&vec![1; 2 * 1024 * 1024]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(28));
+        path
+    } else {
+        let path = state.path().join("inbox.next");
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    assert_eq!(h.enqueue(KEY, &encode(31)).await.unwrap(), 2);
+    let status = match tokio::time::timeout(Duration::from_secs(10), target.wait()).await {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            target.kill().await.unwrap();
+            finish(&mut target).await;
+            panic!(
+                "node stayed live after inbox write failure: {:?}",
+                h.status()
+            );
+        }
+    };
+    let mut log = String::new();
+    target
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(
+        log.contains(ROUTE) && log.contains("inbox storage failed"),
+        "{log}"
+    );
+    assert!(
+        log.contains(if full { "os error 28" } else { "inbox.next" }),
+        "{log}"
+    );
+    assert_eq!((h.status().last_acked, h.status().pending), (1, 1));
+    assert_eq!(
+        std::fs::read(state.path().join("inbox.state")).unwrap(),
+        committed
+    );
+    if full {
+        std::fs::remove_file(fault).unwrap();
+    } else {
+        std::fs::remove_dir(fault).unwrap();
+    }
+    let mut restarted = launch(&address);
+    assert_eq!(exited_or_ready(&mut restarted).await.unwrap(), address);
+    acknowledged(&out, 2).await;
+    assert_eq!(h.enqueue(KEY, &encode(5)).await.unwrap(), 3);
+    acknowledged(&out, 3).await;
+    out.close().await.unwrap();
+    source.shutdown().await.unwrap();
+    restarted.kill().await.unwrap();
+    finish(&mut restarted).await;
+    let mut recovered = parrot_node::inboxes::open_counter(state.path(), "store.test")
+        .await
+        .unwrap();
+    let view = recovered.handle().snapshot();
+    assert_eq!((view.revision, view.streams), (3, 1));
+    assert_eq!(view.state.as_ref(), 47u64.to_le_bytes());
+    recovered.close().await.unwrap();
+    println!(
+        "inbox storage failure full={full} exit=1 ack_before=1 pending=1 recovered=3 total=47"
+    );
 }

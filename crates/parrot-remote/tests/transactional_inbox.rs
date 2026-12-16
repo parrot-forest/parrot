@@ -264,11 +264,15 @@ async fn gaps_failed_panicking_or_oversized_transitions_leave_state_and_history_
         assert!(h.apply(message(1)).await.is_err());
         assert_eq!(h.snapshot().revision, 0);
         assert_eq!(value(&h.snapshot().state), 0);
+        assert!(futures::poll!(Box::pin(h.wait_closed())).is_pending());
     }
     mode.store(0, Ordering::SeqCst);
     h.apply(message(1)).await.unwrap();
     assert_eq!(value(&h.snapshot().state), 7);
-    owner.close().await.unwrap();
+    let (observed, closed) = tokio::join!(biased; h.wait_closed(), owner.close());
+    observed.unwrap();
+    closed.unwrap();
+    h.wait_closed().await.unwrap();
 }
 #[tokio::test]
 async fn stream_limits_reject_before_business_but_duplicates_and_existing_streams_progress() {

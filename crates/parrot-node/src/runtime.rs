@@ -422,6 +422,26 @@ impl RunningNode {
             std::future::pending().await
         }
     }
+    /// Observe the first terminal inbox error. A clean shutdown or a rejected
+    /// business message does not count as loss of storage.
+    pub async fn wait_inbox_failure(&self) -> NodeError {
+        use futures::{stream::FuturesUnordered, StreamExt};
+        let mut watchers = FuturesUnordered::new();
+        // Release the owner lock before awaiting any notification so shutdown
+        // can close every worker while an observer is still active.
+        for inbox in self.inboxes.lock().await.iter() {
+            let path = inbox.binding().1.to_owned();
+            let handle = inbox.handle();
+            watchers.push(async move { (path, handle.wait_closed().await) });
+        }
+        while let Some((path, result)) = watchers.next().await {
+            if let Err(error) = result {
+                return format!("transactional inbox {path} terminated: {error}").into();
+            }
+        }
+        std::future::pending().await
+    }
+
     pub fn endpoint(&self) -> Result<String, NodeError> {
         if self.remote.config.scheme == "mem" {
             return Ok(format!("mem://{}", self.remote.config.node_id));

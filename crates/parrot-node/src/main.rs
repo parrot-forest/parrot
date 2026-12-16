@@ -209,6 +209,7 @@ async fn run(healthcheck: bool) -> Result<(), NodeError> {
             biased;
             _ = signal.wait() => Ok::<(), NodeError>(()),
             error = node.wait_directory_failure() => Err(error),
+            error = node.wait_inbox_failure() => Err(error),
             _ = maintain_credentials => unreachable!(),
         }
     }
