@@ -15,6 +15,14 @@ fn kernel_denials() -> u64 {
         .unwrap()
 }
 
+fn pids(file: &str) -> usize {
+    std::fs::read_to_string(format!("/sys/fs/cgroup/pids.{file}"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
 fn check_partial_startup(budget: &Arc<NativeWorkerBudget>) {
     // Keep one PID we can release after the real cgroup limit is reached.
     let (release, wait) = mpsc::channel::<()>();
@@ -24,13 +32,6 @@ fn check_partial_startup(budget: &Arc<NativeWorkerBudget>) {
     let full = thread_budget::ThreadBudget::exhaust();
     drop(release);
     spare.join().unwrap();
-    let pids = |file: &str| -> usize {
-        std::fs::read_to_string(format!("/sys/fs/cgroup/pids.{file}"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
-    };
     let limit = pids("max");
     let deadline = Instant::now() + Duration::from_secs(5);
     while pids("current") != limit - 1 {
@@ -55,6 +56,7 @@ fn check_partial_startup(budget: &Arc<NativeWorkerBudget>) {
 #[ignore = "requires a private Linux cgroup v2 container with --pids-limit=64"]
 fn thread_exhaustion_retries_original_native_join() {
     let timeout = Duration::from_secs(5);
+    let initial = pids("current");
     let budget = Arc::new(NativeWorkerBudget::with_capacity(2));
     check_partial_startup(&budget);
     let first = budget.try_reserve().unwrap();
@@ -68,7 +70,16 @@ fn thread_exhaustion_retries_original_native_join() {
     let (first_done, first_receipt) = mpsc::channel();
     let (second_done, second_receipt) = mpsc::channel();
 
+    // is_finished can precede the kernel releasing the thread's PID. Keep
+    // both original handles unjoined, but wait for only the two persistent
+    // join owners to remain above the isolated process's initial count.
+    let deadline = Instant::now() + timeout;
+    while !peer.is_finished() || !worker.is_finished() || pids("current") != initial + 2 {
+        assert!(Instant::now() < deadline, "worker PIDs did not retire");
+        std::thread::yield_now();
+    }
     let full = thread_budget::ThreadBudget::exhaust();
+    assert_eq!(pids("current"), pids("max"));
     defer_join(peer, move |joined| {
         occupied
             .send(std::thread::current().name().unwrap().to_owned())
@@ -83,6 +94,7 @@ fn thread_exhaustion_retries_original_native_join() {
     );
 
     // No other code in this isolated process starts threads between these reads.
+    assert_eq!(pids("current"), pids("max"));
     let before = kernel_denials();
     defer_join(worker, move |joined| {
         second.release_after_join();
