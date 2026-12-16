@@ -7,6 +7,7 @@ generated consumers and every intermediate lockfile are retained under a new
 --output-dir. Cargo uses two build jobs, including metadata/update invocations.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,9 +56,46 @@ class Check:
         self.output = args.output_dir.resolve()
         self.output.mkdir(parents=True, exist_ok=False)
         self.env = dict(os.environ, CARGO_BUILD_JOBS='2')
+        self.env.pop('CARGO_REGISTRY_TOKEN', None)
         self.env['CARGO_TARGET_DIR'] = str(args.target_dir.resolve())
         self.commands = []
         self.resolutions = []
+        self.archives = {}
+        self.hashes = {}
+
+    def load_archives(self, directory):
+        from check_release_archives import release_plan, unpack, check_lock
+        versions = release_plan()
+        hashes = json.loads((directory / 'checksums.json').read_bytes())
+        require(set(hashes) == {f'{n}-{v}.crate' for n, v in versions.items()},
+                'unexpected release archive list')
+        for name, version in versions.items():
+            path = directory / f'{name}-{version}.crate'
+            require(hashlib.sha256(path.read_bytes()).hexdigest() == hashes[path.name],
+                    f'{name}: archive changed')
+            folder = unpack(path, self.output / 'archives', name, version)
+            check_lock(folder, hashes)
+            self.archives[name] = folder
+        self.hashes = hashes
+
+    def package_path(self, package):
+        if self.archives:
+            return self.archives['parrot-actor' if package == 'parrot' else package]
+        return self.root / 'crates' / package
+
+    def verify_archive_sources(self, packages):
+        if not self.archives:
+            return []
+        selected = []
+        for package in packages:
+            name = package['name']
+            if name.startswith('parrot-'):
+                require(name in self.archives and package['source'] is None
+                        and Path(package['manifest_path']).resolve() == self.archives[name] / 'Cargo.toml',
+                        f'{name}: resolved outside the release archives')
+                selected.append(name)
+        require(selected, 'no Parrot release archive selected')
+        return sorted(selected)
 
     def run(self, name, consumer, arguments, expected=0):
         command = ['cargo', *arguments]
@@ -88,19 +126,24 @@ class Check:
         return base.with_suffix('.stdout').read_text(), base.with_suffix('.stderr').read_text()
 
     def save(self, status, error=None):
-        report = dict(status=status, scope='resolution' if self.args.resolution_only else 'compiled-and-runtime',
+        report = dict(status=status, archives=self.hashes,
+                      scope='resolution' if self.args.resolution_only else 'compiled-and-runtime',
                       cargo_build_jobs=2, commands=self.commands, resolutions=self.resolutions, error=error)
         (self.output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
 
     def manifest(self, consumer, package, features, patch, native, dependency_path=None, *, strict=True):
-        dependency = {"path": str(dependency_path or self.root / 'crates' / package), "features": features}
+        dependency = {"path": str(dependency_path or self.package_path(package)), "features": features}
         # JSON strings/arrays are valid TOML values; construct only known keys.
         text = ('[package]\nname="native-consumer-contract"\nversion="0.0.0"\nedition="2021"\n'
                 '[workspace]\n[dependencies]\n' + package + ' = { path = '
                 + json.dumps(dependency['path']) + ', features = ' + json.dumps(features)
                 + (', package = "parrot-actor"' if package == 'parrot' else '') + ' }\n')
-        if patch:
-            text += '\n[patch.crates-io]\ntokio = { path = ' + json.dumps(str(self.patch_dir)) + ' }\n'
+        if patch or self.archives:
+            text += '\n[patch.crates-io]\n'
+            for name, folder in self.archives.items():
+                text += name + ' = { path = ' + json.dumps(str(folder)) + ' }\n'
+            if patch:
+                text += 'tokio = { path = ' + json.dumps(str(self.patch_dir)) + ' }\n'
         # Only the consuming workspace can opt in to private Tokio capabilities.
         required = set()
         if strict and (package != 'parrot-abi' or native):
@@ -119,7 +162,7 @@ class Check:
             text += ('\n[features]\ndefault=["dylib"]\ndylib=[]\n'
                      '[dev-dependencies]\ntokio={version="1",features=["full"]}\n'
                      'libloading="0.8.9"\nparking_lot="0.12.5"\ntempfile="3"\n'
-                     'parrot-api={path=' + json.dumps(str(self.root / 'crates/parrot-api')) + '}\n')
+                     'parrot-api={path=' + json.dumps(str(self.package_path('parrot-api'))) + '}\n')
         (consumer / 'Cargo.toml').write_text(text)
 
     def consumer(self, name, package, features, patch, native):
@@ -196,7 +239,8 @@ class Check:
                     require(required <= set(node['features']), f'{name}: required runtime capabilities missing')
             else:
                 require((tokio['source'] or '').startswith('registry+'), f'{name}: expected registry Tokio')
-        self.resolutions.append(dict(name=name, tokio=[dict(id=p['id'], version=p['version'],
+        selected = self.verify_archive_sources(data['packages'])
+        self.resolutions.append(dict(name=name, archives=selected, tokio=[dict(id=p['id'], version=p['version'],
                                                          source=p['source']) for p in packages]))
 
     def execute(self):
@@ -234,7 +278,9 @@ class Check:
         manifest.write_text('\n'.join(line for line in manifest.read_text().splitlines()
                                       if not line.startswith('parrot-api=')) + '\n')
         stdout, _ = self.run('newer-lock-seed', consumer, ['metadata', '--format-version', '1'])
-        tokio = [p for p in json.loads(stdout)['packages'] if p['name'] == 'tokio']
+        seed = json.loads(stdout)['packages']
+        self.verify_archive_sources(seed)
+        tokio = [p for p in seed if p['name'] == 'tokio']
         require(len(tokio) == 1 and tokio[0]['version'] == '1.53.2'
                 and (tokio[0]['source'] or '').startswith('registry+'), 'seed must use real registry 1.53.2')
         self.manifest(consumer, 'parrot-abi', ['loader'], False, True)
@@ -273,6 +319,7 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--target-dir', type=Path, default=Path('target'))
     parser.add_argument('--patch-dir', type=Path, help='use a verified extracted Tokio source directory')
+    parser.add_argument('--verified-dir', type=Path, help='test Parrot from the verified release archives')
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--resolution-only', action='store_true')
     args = parser.parse_args()
@@ -281,6 +328,8 @@ def main():
         inventory(args.patch_dir)
     checker = Check(args)
     try:
+        if args.verified_dir:
+            checker.load_archives(args.verified_dir)
         checker.execute()
     except Exception as error:
         checker.save('failed', str(error))

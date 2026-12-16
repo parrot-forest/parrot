@@ -34,6 +34,35 @@ def native_cases():
 
 
 class ConsumerGateContracts(unittest.TestCase):
+    def test_release_consumer_rejects_checkout_or_registry_fallback(self):
+        gate = gate_module()
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td).resolve()
+            checker = gate.Check(SimpleNamespace(root=ROOT, output_dir=directory / 'reports',
+                                                 target_dir=directory / 'target'))
+            checker.archives = {name: directory / name for name in ('parrot-api', 'parrot-actor')}
+            checker.manifest(directory, 'parrot', [], True, True)
+            manifest = (directory / 'Cargo.toml').read_text()
+            self.assertNotIn(str(ROOT / 'crates'), manifest)
+            self.assertIn(str(directory / 'parrot-actor'), manifest)
+            self.assertIn(str(directory / 'parrot-api'), manifest)
+            api = dict(name='parrot-api', source=None,
+                       manifest_path=str(directory / 'parrot-api/Cargo.toml'))
+            self.assertEqual(checker.verify_archive_sources([api]), ['parrot-api'])
+            for bad in [[], [dict(api, source='registry+crates.io')],
+                        [dict(api, manifest_path=str(ROOT / 'crates/parrot-api/Cargo.toml'))],
+                        [api, dict(api, name='parrot-unknown')]]:
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    checker.verify_archive_sources(bad)
+
+    def test_release_gate_precedes_publication_and_uses_both_archives(self):
+        workflow = (ROOT / '.github/workflows/release-crates.yml').read_text()
+        before, after = workflow.split('python3 scripts/check_native_runtime_dependency.py ')
+        self.assertIn('python3 scripts/check_release_archives.py', before)
+        self.assertIn('--verified-dir "$RUNNER_TEMP/parrot-release"', after.splitlines()[0])
+        self.assertIn('--patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"', after.splitlines()[0])
+        self.assertIn('python3 scripts/publish_crates.py', after)
+
     def test_actor_gate_compares_named_receipts_with_the_compiled_inventory(self):
         with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
             from check_registry_runtime import PID_CASE, REQUIRED, verify_actor
