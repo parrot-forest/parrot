@@ -149,24 +149,19 @@ def verify_sources(tree, folders):
 
 
 @contextmanager
-def node(prefix, env, name, seed=''):
+def running_node(prefix, env, name):
     workdir = prefix / name
     workdir.mkdir()
     ready = workdir / 'endpoint'
     process = subprocess.Popen([prefix / 'bin/parrot-node'], cwd=workdir,
-                               env=dict(env, PARROT_NODE_ID=name, PARROT_BIND='127.0.0.1:0',
-                                        PARROT_SEEDS=seed, PARROT_READY_FILE=str(ready),
-                                        PARROT_SECURITY_MODE='insecure-development',
-                                        PARROT_ACTORS='echo,counter,kv,slow'))
+                               env=dict(env, PARROT_READY_FILE=str(ready)))
     try:
         deadline = time.monotonic() + 60
         while not ready.exists():
             require(process.poll() is None, f'{name}: exited before readiness')
             require(time.monotonic() < deadline, f'{name}: readiness timed out')
             time.sleep(0.05)
-        endpoint = ready.read_text().strip()
-        require(endpoint.startswith('127.0.0.1:'), f'{name}: unexpected endpoint')
-        yield f'{name}={endpoint}'
+        yield ready.read_text().strip()
         require(process.poll() is None, f'{name}: exited early')
     finally:
         if process.poll() is None:
@@ -178,6 +173,56 @@ def node(prefix, env, name, seed=''):
             process.wait()
             raise
     require(process.returncode == 0, f'{name}: shutdown failed')
+
+
+@contextmanager
+def node(prefix, env, name, seed=''):
+    local = dict(env, PARROT_NODE_ID=name, PARROT_BIND='127.0.0.1:0', PARROT_SEEDS=seed,
+                 PARROT_SECURITY_MODE='insecure-development', PARROT_ACTORS='echo,counter,kv,slow')
+    with running_node(prefix, local, name) as endpoint:
+        require(endpoint.startswith('127.0.0.1:'), f'{name}: unexpected endpoint')
+        yield f'{name}={endpoint}'
+
+
+def exercise_migration(prefix, env):
+    data = prefix / 'replica'
+    data.mkdir()
+    state = data / 'raft.state'
+    common = ("[remote.node]\nnode_id='voter'\nscheme='mem'\ntopology_role='directory'\n"
+              "[remote.directory]\ngroup='release'\nstorage_dir=" + json.dumps(str(data)) + "\n")
+    fixed = prefix / 'fixed.toml'
+    fixed.write_text(common + 'peers=[]\n')
+    target = prefix / 'target.toml'
+    target.write_text(common + "peers=['mem://standby']\ninitial_voters=['voter']\n")
+    wrong = prefix / 'wrong.toml'
+    wrong.write_text(common + "peers=['mem://standby']\ninitial_voters=['voter','standby']\n")
+
+    def migrate(config, expected):
+        result = subprocess.run([prefix / 'bin/parrot-membership', 'migrate', config],
+                                env=env, cwd=prefix, capture_output=True, text=True, timeout=30)
+        if isinstance(expected, str):
+            require(result.returncode == 1 and expected in result.stderr and not result.stdout,
+                    f'expected migration rejection: {expected}, got {result}')
+        else:
+            require(result.returncode == 0, result.stderr)
+            require(json.loads(result.stdout)['converted'] is expected, 'wrong conversion receipt')
+
+    with running_node(prefix, dict(env, PARROT_CONFIG=str(fixed)), 'before') as endpoint:
+        require(endpoint == 'mem://voter', 'fixed voter not ready')
+        migrate(target, 'owner lock')
+    original = state.read_bytes()
+    migrate(wrong, 'membership mismatch')
+    require(state.read_bytes() == original, 'rejected migration changed fixed state')
+    migrate(target, True)
+    converted = state.read_bytes()
+    require(converted != original, 'conversion did not persist')
+    migrate(target, False)
+    require(state.read_bytes() == converted, 'repeated conversion changed state')
+    migrate(wrong, 'invalid bootstrap binding')
+    require(state.read_bytes() == converted, 'wrong bootstrap changed converted state')
+    with running_node(prefix, dict(env, PARROT_CONFIG=str(target)), 'after') as endpoint:
+        require(endpoint == 'mem://voter', 'converted voter not ready')
+    print('Installed membership migration: lock and both voter mismatches rejected, converted once, reopened')
 
 
 def exercise_install(prefix, env):
@@ -193,6 +238,7 @@ def exercise_install(prefix, env):
                 and all(any(line.startswith(f'[probe] PASS P{i} ') for line in lines)
                         for i in range(1, 8)), 'incomplete installed probe')
     print('Installed nodes shut down cleanly')
+    exercise_migration(prefix, clean)
 
 
 def verify(output, offline, optimized=False):

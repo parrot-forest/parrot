@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import hashlib
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -94,6 +95,25 @@ class ArchiveTests(unittest.TestCase):
 
 
 class OfflineInstallTests(unittest.TestCase):
+    def test_migration_receipt_cannot_replace_a_persisted_conversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td)
+
+            @contextmanager
+            def fixed_node(*args):
+                (prefix / 'replica/raft.state').write_bytes(b'fixed')
+                yield 'mem://voter'
+
+            results = [
+                subprocess.CompletedProcess([], 1, '', 'owner lock'),
+                subprocess.CompletedProcess([], 1, '', 'membership mismatch'),
+                subprocess.CompletedProcess([], 0, '{"converted":true}', ''),
+            ]
+            with patch.object(archives, 'running_node', fixed_node), \
+                    patch.object(archives.subprocess, 'run', side_effect=results):
+                with self.assertRaisesRegex(ValueError, 'conversion did not persist'):
+                    archives.exercise_migration(prefix, {})
+
     def test_exact_sparse_entry_only(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'index'

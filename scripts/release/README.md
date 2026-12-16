@@ -37,6 +37,9 @@ This step requires the pinned Cargo toolchain and the standard crates.io
 sparse index cache. Missing records and unknown cache formats fail the run.
 Run with `--release-install` for the optimized binaries exercised by CI.
 Local runs default to debug binaries. Both modes run a two-node full probe.
+The installed membership tool also converts a fixed local directory replica.
+It must reject an active owner and wrong voters, accept a repeated conversion
+without rewriting the state, and allow the new voter to restart.
 The installation receipt records the target, profile and executable digests.
 No package is uploaded. Downloads from the public registry, native plugin
 unload and release signing require separate checks.
