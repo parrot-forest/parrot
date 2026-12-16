@@ -43,5 +43,7 @@ jobs:
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             npm pack --dry-run
           else
-            npm publish --access public
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > .npmrc
+            npm whoami --registry=https://registry.npmjs.org/
+            npm publish --access public --registry=https://registry.npmjs.org/
           fi
