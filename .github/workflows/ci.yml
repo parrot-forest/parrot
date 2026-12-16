@@ -386,8 +386,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Real engine measurement contracts in debug and release
         run: |
-          cargo test --locked -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
-          cargo test --locked --release -p parrot --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
+          cargo test --locked -p parrot-actor --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
+          cargo test --locked --release -p parrot-actor --test engine_stress_actix --test engine_stress_thread --test test_stress_measurement_contract
 
   scheduler-ownership:
     name: Thread mailbox scheduling ownership
@@ -1201,7 +1201,7 @@ jobs:
       - name: Core, application, node and configuration public API documentation
         env:
           RUSTDOCFLAGS: '-D warnings'
-        run: cargo doc --locked -p parrot -p parrot-remote -p parrot-app -p parrot-node -p parrot-config --features parrot-app/dylib,parrot-node/wasm,parrot-node/dylib --no-deps
+        run: cargo doc --locked -p parrot-actor -p parrot-remote -p parrot-app -p parrot-node -p parrot-config --features parrot-app/dylib,parrot-node/wasm,parrot-node/dylib --no-deps
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -1275,7 +1275,7 @@ jobs:
       - name: Compile and exercise macros without an engine dependency
         run: cargo test --locked -p parrot-api-derive-tests
       - name: Derive dispatch contracts
-        run: cargo test --locked -p parrot --test test_actor_macro --test test_derive_dispatch_paths
+        run: cargo test --locked -p parrot-actor --test test_actor_macro --test test_derive_dispatch_paths
       - name: Run every core actor example from Cargo's executable inventory
         run: python3 scripts/check_core_examples.py
       - name: Actual Wire recording and fresh actor replay example

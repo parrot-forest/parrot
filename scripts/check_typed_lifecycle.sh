@@ -18,5 +18,5 @@ if [ "$envelope" = legacy ]; then set -- "$@" --features parrot_envelope_legacy;
 # Select the whole package, including library, integration and documentation
 # tests. A new contract must enter this gate without editing a target allowlist.
 # Ignored performance/scale tests keep their separate, explicit resource gates.
-cargo test --locked -p parrot --no-fail-fast "$@"
-cargo clippy --locked -p parrot --all-targets "$@" -- -D warnings
+cargo test --locked -p parrot-actor --no-fail-fast "$@"
+cargo clippy --locked -p parrot-actor --all-targets "$@" -- -D warnings

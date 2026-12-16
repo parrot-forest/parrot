@@ -4,7 +4,7 @@
 //! C++ 测试二进制（test_interop：pl_connect + pl_ask + vectors 断言）
 //! → 断言 CABI-INTEROP PASS。
 //!
-//! 跑法：cargo test -p parrot --test test_cpp_interop -- --nocapture
+//! 跑法：cargo test -p parrot-actor --test test_cpp_interop -- --nocapture
 //! C++ 编译在测试内完成；需要 CXX 指定的编译器（默认 clang++），缺失会失败。
 
 #[path = "support/network.rs"]

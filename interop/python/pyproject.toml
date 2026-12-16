@@ -1,11 +1,29 @@
 [project]
 name = "parrot-protocol-py"
 version = "0.1.0"
-description = "Parrot Wire 1.0 Python protocol stack + Ray adapter (DEV_03 §5 / E4)"
+description = "Parrot Wire 1.0 Python protocol stack, +datum S-expr codec, and Ray adapter"
+readme = "README.md"
 requires-python = ">=3.9"
+authors = [{ name = "Parrot Forest Contributors" }]
+keywords = ["parrot", "actor", "rpc", "protocol", "sexpr", "ray"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Distributed Computing",
+]
 dependencies = ["tomli>=2; python_version < '3.11'"]
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
+
+[project.urls]
+Homepage = "https://github.com/parrot-forest/parrot"
+Repository = "https://github.com/parrot-forest/parrot"
+Issues = "https://github.com/parrot-forest/parrot/issues"
 
 [build-system]
 requires = ["setuptools>=77.0.3,<81"]

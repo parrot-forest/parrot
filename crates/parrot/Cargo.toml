@@ -1,8 +1,18 @@
 [package]
 license = "AGPL-3.0-only"
-name = "parrot"
+name = "parrot-actor"
 version = "0.1.0"
 edition = "2024"
+description = "Parrot Actor Framework: Actix and Thread actor runtimes with a unified facade"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "actix", "tokio", "concurrency", "parrot"]
+categories = ["asynchronous", "concurrency"]
+
+[lib]
+name = "parrot"
+path = "src/lib.rs"
 
 [features]
 # M5 工程审慎逃生阀：ask 路径回退历史双装箱（payload Box + envelope Box）。
@@ -10,20 +20,20 @@ edition = "2024"
 parrot_envelope_legacy = []
 
 [dependencies]
-parrot-api = { path = "../parrot-api" }
-parrot-api-derive = { path = "../parrot-api-derive" }
-parrot-config = { path = "../parrot-config" }
+parrot-api = { version = "0.1.0", path = "../parrot-api" }
+parrot-api-derive = { version = "0.1.0", path = "../parrot-api-derive" }
+parrot-config = { version = "0.1.0", path = "../parrot-config" }
 actix = "0.13"
 async-trait = "0.1"
 thiserror = "2.0"
 futures = "0.3"
 fastrand = "2.5"
-tokio = { version = "1.0", features = ["full", "parrot-blocking-ownership", "parrot-blocking-context"] }
+tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
 anyhow = "1.0"
 num_cpus = "1.0"
-flume = { path = "../../vendor/flume" }
+flume = { package = "parrot-flume", version = "0.1.0", path = "../../vendor/flume" }
 ringbuf = { version = "0.5.3", features = ["alloc"] }
 crossbeam-queue = "0.3.10"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }
@@ -39,7 +49,7 @@ parrot-remote = { path = "../parrot-remote" }
 parrot-api = { path = "../parrot-api", features = ["remote"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rumqttc = { path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
+rumqttc = { package = "parrot-rumqttc", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
 bincode = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

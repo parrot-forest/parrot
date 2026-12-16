@@ -28,7 +28,7 @@
 #
 #  ── 作用域裁剪（对 test/build 变体生效）────────────────────────────────────
 #    make test CRATE=parrot-remote        # 只跑一个 crate
-#    make test MODE=stress CRATE=parrot   # 只跑 parrot 的压测
+#    make test MODE=stress CRATE=parrot-actor   # 只跑 parrot 的压测
 #    make test FEATURE=remote             # 打开某个 feature
 #    make test RELEASE=1                  # 快速模式也用 release 二进制
 #
@@ -103,11 +103,11 @@ help: ## 显示本帮助
 	@echo ""
 	@echo "裁剪变量：CRATE= FEATURE= RELEASE=1 V=1 N=4 EXTRA=\"--nocapture\""
 	@echo "示例："
-	@echo "  make test MODE=stress CRATE=parrot"
+	@echo "  make test MODE=stress CRATE=parrot-actor"
 	@echo "  make build-all && make test MODE=full-polyglot"
 
 # libtest exits successfully when a filter selects zero tests.
-run_lite_case = $(CARGO) test --locked -p parrot --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
+run_lite_case = $(CARGO) test --locked -p parrot-actor --test test_lite_interop $(1) -- --exact --include-ignored --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py $(1)
 # Run the whole integration binary, then check its required parent test results.
 run_gateway_suite = env -u RUST_TEST_NOCAPTURE PARROT_ALLOW_NETWORK_TEST_SKIP=0 $(CARGO) test --locked $(CARGO_REL) -p $(1) --test $(2) -- --include-ignored $(TEST_THREADS) --show-output --format=pretty --color=never | python3 scripts/require_libtest_cases.py --unfiltered
 
@@ -169,7 +169,7 @@ build-cpp-mtls: ## Build the authenticated C ABI and its TLS library together
 test-cpp-mtls: build-cpp-mtls ## Authenticate the C ABI against a real Rust node
 	$(CARGO) build --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-node --bin parrot-node
 	python3 $(CPP_DIR)/test_mtls.py "$(CPP_TLS_OUT)/libparrot_lite.$(CPP_TLS_EXT)" "$(CPP_TLS_OUT)/parrot-node"
-	$(CARGO) test --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot --test test_cpp_outbox
+	$(CARGO) test --locked --target-dir "$(CPP_TLS_TARGET)" --profile "$(CPP_TLS_PROFILE)" -p parrot-actor --test test_cpp_outbox
 
 .PHONY: test-erl-cpp-delivery
 test-erl-cpp-delivery: build-cpp-mtls ## Erlang completion sender through Rust to the C++ ledger callback
@@ -404,7 +404,7 @@ test-fast: build $(TEST_PREPARE)
 
 # ---- 全模式：debug 全量 + release 阈值 + ignored 压测 + lint ---------------
 test-full: test-fast lint
-ifeq ($(strip $(filter-out parrot,$(CRATE))),)
+ifeq ($(strip $(filter-out parrot-actor,$(CRATE))),)
 	@echo ""
 	@echo "==> release 当前阈值测试（A5 stretch 另行执行）"
 	@$(MAKE) --no-print-directory check-thread-perf
@@ -416,7 +416,7 @@ ifneq ($(CRAWLER_PREPARE),)
 endif
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS)
 ifeq ($(shell uname -s),Linux)
-ifeq ($(strip $(filter-out parrot,$(CRATE))),)
+ifeq ($(strip $(filter-out parrot-actor,$(CRATE))),)
 	@$(MAKE) --no-print-directory check-mailbox-thread-exhaustion RELEASE=1
 	@$(MAKE) --no-print-directory check-native-join-thread-exhaustion RELEASE=1
 endif
@@ -430,7 +430,7 @@ ifneq ($(TEST_PREPARE),)
 endif
 	$(CARGO) test --release $(CARGO_SCOPE) $(CARGO_FEAT) --lib --bins --tests -- --include-ignored --skip thread_exhaustion_ $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) $(EXTRA)
 ifeq ($(shell uname -s),Linux)
-ifeq ($(strip $(filter-out parrot,$(CRATE))),)
+ifeq ($(strip $(filter-out parrot-actor,$(CRATE))),)
 	@$(MAKE) --no-print-directory check-mailbox-thread-exhaustion RELEASE=1
 	@$(MAKE) --no-print-directory check-native-join-thread-exhaustion RELEASE=1
 endif
@@ -590,7 +590,7 @@ check-ts:
 	@if command -v npm >/dev/null 2>&1; then \
 		echo "==> [npm] TypeScript lite 测试"; \
 		(cd $(TS_DIR) && npm test) && \
-		$(CARGO) test --locked -p parrot --test test_lite_interop; \
+		$(CARGO) test --locked -p parrot-actor --test test_lite_interop; \
 	else \
 		echo "==> [npm] ERROR：未安装 npm" >&2; exit 1; \
 	fi
@@ -730,11 +730,11 @@ test-jvm-apps: ## JVM 应用真实 actor 请求边界、失败恢复与排名存
 
 .PHONY: check-cpp-perf check-cpp-large-frames
 check-cpp-large-frames: ## 两分钟 C++ 大帧 ASK、业务配对与资源回收回归
-	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_large_ask -- --exact --format=pretty --color=never --show-output | \
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_LARGE_SOAK=1 $(CARGO) test --locked --release -p parrot-actor --test test_cpp_interop cpp_large_ask -- --exact --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py --exact cpp_large_ask
 
 check-cpp-perf: ## 独立release性能门禁（20k ASK/s、decoder 300ms；需记录运行环境）
-	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot --test test_cpp_interop cpp_interop_ask -- --exact --format=pretty --color=never --show-output | \
+	PARROT_ALLOW_NETWORK_TEST_SKIP=0 PL_CPP_MIN_QPS=20000 PL_CPP_MAX_DECODE_MS=300 $(CARGO) test --locked --release -p parrot-actor --test test_cpp_interop cpp_interop_ask -- --exact --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py --exact cpp_interop_ask
 
 .PHONY: check-akka-bench
@@ -745,7 +745,7 @@ check-akka-bench: ## Akka Typed 正确性、失败传播及20个小规模场景
 .PHONY: check-ray-protobuf check-ray-protobuf-business check-ray-bench
 check-ray-protobuf-business: ## 两条路径各校验 1000 个 protobuf 回复
 check-ray-protobuf check-ray-protobuf-business: ## 真实 Parrot actor 经 TCP 网关发起 1000 项 protobuf ASK，与同集群纯 Ray 比较
-	$(CARGO) build --locked --release -p parrot --example ray_proto_batch --target-dir "$${CARGO_TARGET_DIR:-target}"
+	$(CARGO) build --locked --release -p parrot-actor --example ray_proto_batch --target-dir "$${CARGO_TARGET_DIR:-target}"
 	PARROT_RAY_GW_MAX_PENDING_ASKS="$${PARROT_RAY_GW_MAX_PENDING_ASKS:-1024}" PARROT_RAY_GW_MAX_REPLY_FRAMES="$${PARROT_RAY_GW_MAX_REPLY_FRAMES:-1024}" PARROT_RAY_GW_ASK_BATCH_SIZE="$${PARROT_RAY_GW_ASK_BATCH_SIZE:-32}" PYTHONPATH=interop/python "$${PYTHON:-python3}" interop/python/tests/run_ray_proto_batch.py $(if $(filter check-ray-protobuf-business,$@),--check-business) --driver "$${CARGO_TARGET_DIR:-target}/release/examples/ray_proto_batch"
 
 check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规模场景
@@ -756,22 +756,22 @@ check-ray-bench: ## Ray 结果/生命周期/双集群隔离契约及20个小规�
 # A5 current acceptance and original stretch are separate, real failing gates.
 .PHONY: check-thread-perf check-a5-perf check-a5-stretch
 check-thread-perf: ## Thread acceptance thresholds; original A5 stretch is explicit
-	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { a++ } $$0 == "a1_dedicated_thread_isolation: test" { b++ } END { if (a != 1 || b != 1) { print "ERROR: expected exactly one current A5 and one A1 isolation test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --format=pretty --color=never --show-output | \
+	@$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { a++ } $$0 == "a1_dedicated_thread_isolation: test" { b++ } END { if (a != 1 || b != 1) { print "ERROR: expected exactly one current A5 and one A1 isolation test"; exit 1 } }'
+	$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages -- --include-ignored $(CURRENT_PERF_TEST_ARGS) $(PERF_TEST_THREADS) --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py a1_dedicated_thread_isolation a5_herd_spawn_throughput_thread
 
 check-a5-perf: ## Current A5 reference-host gate: >50000 registrations/s
-	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --format=pretty --color=never --show-output | \
+	@$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread test"; exit 1 } }'
+	$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages a5_herd_spawn_throughput_thread -- --ignored --exact --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread
 
 check-a5-stretch: ## Original A5 target: >300000 registrations/s; failures are preserved
-	@$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread_stretch: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread_stretch test"; exit 1 } }'
-	$(CARGO) test --locked --release -p parrot --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --format=pretty --color=never --show-output | \
+	@$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --list | awk '$$0 == "a5_herd_spawn_throughput_thread_stretch: test" { n++ } END { if (n != 1) { print "ERROR: expected exactly one a5_herd_spawn_throughput_thread_stretch test"; exit 1 } }'
+	$(CARGO) test --locked --release -p parrot-actor --test test_thread_advantages a5_herd_spawn_throughput_thread_stretch -- --ignored --exact --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py --exact a5_herd_spawn_throughput_thread_stretch
 
 .PHONY: check-m4-perf
 check-m4-perf: ## M4双向交替采样release门禁（跨线程echo，配对延迟中位比值<=1.15）
-	$(CARGO) test --locked --release -p parrot --test bench_m4_actix_parity -- \
+	$(CARGO) test --locked --release -p parrot-actor --test bench_m4_actix_parity -- \
 	  --include-ignored --test-threads=1 --format=pretty --color=never --show-output | \
 	  python3 scripts/require_libtest_cases.py m4_echo_semantics_in_every_profile m4_static_track_matches_pure_actix

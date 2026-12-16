@@ -1,4 +1,4 @@
-//! Run: cargo run --locked -p parrot --example mirror
+//! Run: cargo run --locked -p parrot-actor --example mirror
 use parrot::{
     mirror::{MirrorCopier, MirrorPolicy},
     system::ParrotActorSystem,

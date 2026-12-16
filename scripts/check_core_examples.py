@@ -24,9 +24,9 @@ def main():
     print('Example reports:', output, flush=True)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--locked', '--no-deps', '--format-version=1'], cwd=ROOT))
-    package, = [p for p in metadata['packages'] if p['name'] == 'parrot']
+    package, = [p for p in metadata['packages'] if p['name'] == 'parrot-actor']
     targets = {t['name']: t['src_path'] for t in package['targets'] if 'example' in t['kind']}
-    cmd = ['cargo', 'build', '--locked', '-p', 'parrot', '--examples', '--message-format=json-render-diagnostics']
+    cmd = ['cargo', 'build', '--locked', '-p', 'parrot-actor', '--examples', '--message-format=json-render-diagnostics']
     if args.release:
         cmd.append('--release')
     if args.legacy:

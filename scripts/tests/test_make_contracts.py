@@ -317,11 +317,11 @@ class MakeContracts(unittest.TestCase):
                     self.assertEqual(events[-1], expected, events)
 
     def test_unrelated_crate_scope_does_not_require_business_components(self):
-        result, events = self.run_make('test-fast', 'CRATE=parrot', fail_tool='python3',
+        result, events = self.run_make('test-fast', 'CRATE=parrot-actor', fail_tool='python3',
                                        fail_arg='scripts/crawler_business_artifacts.py')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(line.startswith('python3:') for line in events), events)
-        self.assertTrue(any(line.startswith('cargo:test -p parrot') for line in events), events)
+        self.assertTrue(any(line.startswith('cargo:test -p parrot-actor ') for line in events), events)
 
     def test_crawler_scope_prepares_receipt_before_tests(self):
         result, events = self.run_make('test-fast', 'CRATE=crawler-lab')
@@ -401,7 +401,7 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
             with self.subTest(target=target):
                 self.events.unlink(missing_ok=True)
                 result, events = self.run_make(
-                    target, 'CRATE=parrot', fail_tool='python3',
+                    target, 'CRATE=parrot-actor', fail_tool='python3',
                     fail_arg='scripts/check_mailbox_thread_exhaustion.py',
                 )
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -425,7 +425,7 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
         for target in ['test-full', 'test-stress']:
             with self.subTest(target=target):
                 self.events.unlink(missing_ok=True)
-                result, events = self.run_make(target, 'CRATE=parrot', fail_tool='python3',
+                result, events = self.run_make(target, 'CRATE=parrot-actor', fail_tool='python3',
                                                fail_arg='scripts/check_mailbox_thread_exhaustion.py --native-join --release')
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(events.count(
@@ -540,7 +540,7 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
             (self.bin / name).symlink_to(program)
 
         (self.directory / 'Cargo.toml').write_text(
-            '[package]\nname="parrot"\nversion="0.1.0"\nedition="2021"\n'
+            '[package]\nname="parrot-actor"\nversion="0.1.0"\nedition="2021"\n'
         )
         tests = self.directory / 'tests'
         tests.mkdir()
@@ -791,13 +791,13 @@ sys.exit(23 if os.environ['PARROT_PERF_FAILURE'] in names else 0)
 
     def test_full_stress_preserves_requested_crate_and_feature_scope(self):
         self.performance_failure('no-performance-failure')
-        result, events = self.run_make('test-full', 'CRATE=parrot', 'FEATURE=parrot_envelope_legacy')
+        result, events = self.run_make('test-full', 'CRATE=parrot-actor', 'FEATURE=parrot_envelope_legacy')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         stress = [shlex.split(e[len('cargo:'):]) for e in events
                   if e.startswith('cargo:test ') and '--release' in e and '--tests' in e]
         self.assertEqual(len(stress), 1, events)
         args = stress[0]
-        self.assertEqual(args[args.index('-p') + 1], 'parrot')
+        self.assertEqual(args[args.index('-p') + 1], 'parrot-actor')
         self.assertIn('--features', args)
         self.assertEqual(args[args.index('--features') + 1], 'parrot_envelope_legacy')
 

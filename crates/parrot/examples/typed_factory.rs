@@ -1,4 +1,4 @@
-//! Run with cargo run --locked -p parrot --example typed_factory.
+//! Run with cargo run --locked -p parrot-actor --example typed_factory.
 use parrot::thread::{ThreadActorSystem, typed::SingleVariant};
 use parrot_api::{
     errors::ActorError,

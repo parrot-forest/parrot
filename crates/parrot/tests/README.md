@@ -7,15 +7,15 @@
 运行 `parrot` 包的默认功能测试及 doctest（不包含显式忽略的实验）：
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo test --locked -p parrot
+CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor
 ```
 
 运行一个真实目标，或定位其中一个测试：
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --test test_actor_basics
-CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --test test_actor_basics test_actor_message_handling -- --exact --list
-CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test --locked -p parrot --test test_actor_basics test_actor_message_handling -- --exact --nocapture
+CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --test test_actor_basics
+CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --test test_actor_basics test_actor_message_handling -- --exact --list
+CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test --locked -p parrot-actor --test test_actor_basics test_actor_message_handling -- --exact --nocapture
 ```
 
 使用过滤器时，先确认 `--list` 中出现完整测试名，再检查执行结果包含预期的非零测试数。Cargo 在过滤后运行 **0 tests** 时也可能退出成功；这不表示验证通过。模块内测试的完整名称可能包含 `tests::` 前缀。
@@ -36,7 +36,7 @@ CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test --locked -p parrot --test test_ac
 mailbox 的累计原生排空额度回归位于库内部，三个用例各自在独立子进程运行：
 
 ```bash
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib thread::mailbox::drain_budget_contracts
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --lib thread::mailbox::drain_budget_contracts
 ```
 
 它们混用三种真实 mailbox 占满进程共享的 32 个额度，检查第 33 个关闭在提取消息前等待、等待取消后的重试与最终所有者回收、原 runtime 退出、消息与 TLS 析构中的嵌套关闭、空队列关闭、TLS 析构期间继续保留额度，以及全部析构错误的重复回执。额度限制的是原生排空线程和对应 join 所有者，不是总消息字节或 RSS 上限；消息析构完成回执也不等于辅助线程 TLS 已退出。真实 OS 线程耗尽用例另在 `test_mailbox_thread_exhaustion.rs`，必须在一次性 Linux cgroup v2 容器内显式执行，不能从普通测试通过推断。
@@ -44,8 +44,8 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib threa
 监督策略的清理准入和独立系统退休回归也位于库内部：
 
 ```bash
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib supervision_policy::tests
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib root_cohort::retirement::saturation_contracts
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --lib supervision_policy::tests
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --lib root_cohort::retirement::saturation_contracts
 ```
 
 局部或全局 pending 额度耗尽时，策略保留在已封口的原所有者中等待，不在共享生命周期线程同步析构。测试区分准入前取消/原 host 退出后的重试或最终所有者回收，与准入后独立清理及重复错误回执；还验证单 worker 下的析构重入。两个 root 回归各在独立子进程占满真实预算，观察另一系统退休、仅释放一个额度后继续清理、阻塞析构期间执行器仍有进展，以及取消 stop 等待后仍能取得实际失败。这些断言不表示所有 `OwnedPayload::Drop` 饱和入口或完整生命周期矩阵已完成验收。
@@ -53,7 +53,7 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib root_
 工厂退休的跨宿主 pending 所有权回归：
 
 ```bash
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib constructor::retirement::pending_contracts
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --lib constructor::retirement::pending_contracts
 ```
 
 三个隔离用例分别保留真实阻塞构造器、prepared output，以及宿主退出期间仍在执行的输出析构，耗尽其余 pending 额度后确认许可仍随实际清理所有者保留。最后释放资源，检查恰好一次析构、输出错误优先于较晚 capture 错误、重复退休回执及额度恢复；它们不把宿主任务结束当作资源已清理，也不认证所有工厂饱和入口的独立系统进展。构造器退休的既有隔离用例另要求完成标记和恰好一个子测试通过，保持原15秒期限；空的精确选择必须失败。
@@ -61,7 +61,7 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib const
 工厂停止的饱和准入与独立系统进展回归：
 
 ```bash
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot --lib constructor::retirement::saturation_contracts
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p parrot-actor --lib constructor::retirement::saturation_contracts
 ```
 
 Thread局部/进程累计额度及Actix默认Guardian三条真实公开停止合同，占满实际pending额度、取消首个stop等待者，观察另一系统停止及共享driver心跳；仅归还一个额度后才允许捕获析构，阻塞析构期间driver仍须推进，并保留两个等待者的相同实际错误及恰好一次析构。第四条验证保留的生命周期操作在未轮询/等准入时被放弃，工厂仍已封口且同步回退不会丢失实际错误回执。普通同步Drop继续背压；这些合同不关闭Prepared丢弃、publication或所有辅助线程join入口。
@@ -71,7 +71,7 @@ Thread局部/进程累计额度及Actix默认Guardian三条真实公开停止合
 四个有界示例可直接作为业务与退休烟测运行：
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo build --locked -p parrot --example simple --example actor_ring --example async_message_handling --example ping_pong
+CARGO_BUILD_JOBS=2 cargo build --locked -p parrot-actor --example simple --example actor_ring --example async_message_handling --example ping_pong
 for example in simple actor_ring async_message_handling ping_pong; do
     python3 scripts/with_timeout.py 15 "target/debug/examples/$example"
 done
@@ -82,8 +82,8 @@ done
 先阅读 [压测契约](../../../docs/ENGINE_STRESS_CONTRACT.md)，再在有足够资源、没有同时编译或测量任务的主机执行。双引擎完整实验分别运行，耗时取决于主机，不承诺固定分钟数：
 
 ```bash
-CARGO_BUILD_JOBS=2 cargo test --locked --release -p parrot --test engine_stress_thread thread_engine_full_suite -- --ignored --exact --nocapture --test-threads=1
-CARGO_BUILD_JOBS=2 cargo test --locked --release -p parrot --test engine_stress_actix actix_engine_full_suite -- --ignored --exact --nocapture --test-threads=1
+CARGO_BUILD_JOBS=2 cargo test --locked --release -p parrot-actor --test engine_stress_thread thread_engine_full_suite -- --ignored --exact --nocapture --test-threads=1
+CARGO_BUILD_JOBS=2 cargo test --locked --release -p parrot-actor --test engine_stress_actix actix_engine_full_suite -- --ignored --exact --nocapture --test-threads=1
 ```
 
 显式性能门禁有独立入口：

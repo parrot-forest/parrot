@@ -1,4 +1,4 @@
-//! Run with cargo run --locked -p parrot --example dynamic_escalation_resume.
+//! Run with cargo run --locked -p parrot-actor --example dynamic_escalation_resume.
 use parrot_api::{
     actor::{ActixEngineExt, Actor, ActorState, EmptyConfig},
     context::{ActorContext, ActorSpawnerExt},

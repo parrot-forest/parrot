@@ -10,6 +10,7 @@ use crate::{
         LocalLookup,
     },
 };
+use parrot_api::deferred_mpsc as mpsc;
 use parrot_api::trace::TraceContext;
 use std::{
     collections::BTreeMap,
@@ -19,7 +20,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[cfg(test)]
@@ -283,7 +284,7 @@ struct Entry {
     path_stream: Option<crate::mirror_control::path_journal::PathStream>,
     track_remote_mailbox: bool,
     options: WireMirrorOptions,
-    sender: mpsc::Sender<Job>,
+    sender: mpsc::DeferredSender<Job>,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     cancel: CancellationToken,
@@ -1096,7 +1097,7 @@ struct Worker {
     entry: Arc<Entry>,
     local: Weak<dyn LocalLookup>,
     remote: Weak<crate::RemoteActorSystem>,
-    receiver: mpsc::Receiver<Job>,
+    receiver: mpsc::DeferredReceiver<Job>,
     active: Option<Job>,
 }
 impl Worker {

@@ -21,7 +21,7 @@ def main():
     binary = args.binary
     if binary is None:
         command = [
-            'cargo', 'test', '-p', 'parrot', '--all-features',
+            'cargo', 'test', '-p', 'parrot-actor', '--all-features',
             '--no-run', '--message-format=json',
         ]
         command.extend(['--lib'] if args.native_join else ['--test', target])

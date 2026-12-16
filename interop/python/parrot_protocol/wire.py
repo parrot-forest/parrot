@@ -376,3 +376,44 @@ def decode_handshake(body: bytes, *, acknowledgement: bool = False) -> dict:
     return {"node_id": node, "role": fields[TLV_TOPOLOGY_ROLE][0],
             "capabilities": capabilities, "chosen_codec": chosen,
             "max_frame_len": limit}
+
+
+DATUM_SUFFIX = "+datum"
+
+
+def is_datum_type_key(type_key: str) -> bool:
+    """Return True when ``type_key`` negotiates Parrot S-Expr 1.0 (+datum) payloads."""
+    from . import sexpr
+    return sexpr.is_datum_type_key(type_key)
+
+
+def strip_datum_suffix(type_key: str) -> str:
+    """Strip the ``+datum`` suffix if present."""
+    from . import sexpr
+    return sexpr.strip_datum_suffix(type_key)
+
+
+def with_datum_suffix(type_key: str) -> str:
+    """Append ``+datum`` if not already present."""
+    return type_key if is_datum_type_key(type_key) else f"{type_key}{DATUM_SUFFIX}"
+
+
+def encode_negotiated_payload(type_key: str, data) -> bytes:
+    """Encode ``data`` according to ``type_key`` content negotiation (+datum S-Expr vs JSON)."""
+    if is_datum_type_key(type_key):
+        from . import sexpr
+        raw = sexpr.dumps(data).encode("utf-8")
+        if len(raw) > sexpr.MAX_PAYLOAD_BYTES:
+            raise ValueError("S-Expr +datum payload exceeds Wire 1 MiB budget")
+        return raw
+    import json
+    return json.dumps(data, separators=(",", ":")).encode("utf-8")
+
+
+def decode_negotiated_payload(type_key: str, payload: bytes):
+    """Decode ``payload`` according to ``type_key`` content negotiation (+datum S-Expr vs JSON)."""
+    if is_datum_type_key(type_key):
+        from . import sexpr
+        return sexpr.to_python(sexpr.loads(payload))
+    import json
+    return json.loads(payload.decode("utf-8"))

@@ -197,7 +197,7 @@ class LicenseContracts(unittest.TestCase):
             'schema': project_inputs.SCHEMA, 'exclusions': list(project_inputs.EXCLUSIONS),
                            'omitted_submodules': [],
             'files': {name: project_inputs.identity(self.root / name) for name in self.selection}}))
-        self.replace('crates/parrot/Cargo.toml', 'name = "parrot"', 'name = "tampered"')
+        self.replace('crates/parrot/Cargo.toml', 'name = "parrot-actor"', 'name = "tampered"')
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             with mock.patch.object(sys, 'argv', ['check_licenses', '--root', str(self.root),
                                                          '--manifest', str(manifest)]):

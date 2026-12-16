@@ -1,4 +1,4 @@
-//! Run with cargo run --locked -p parrot --example typed_supervision.
+//! Run with cargo run --locked -p parrot-actor --example typed_supervision.
 use parrot::{actix::ActixActorSystem, thread::ThreadActorSystem};
 use parrot_api::{
     errors::ActorError,

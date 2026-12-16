@@ -4,7 +4,7 @@
 //! 对拉本测试内启动的 TCP echo 节点。
 //!
 //! 前置：cd interop/typescript-lite && npm ci
-//! 跑法：cargo test --locked -p parrot --test test_lite_interop -- --nocapture
+//! 跑法：cargo test --locked -p parrot-actor --test test_lite_interop -- --nocapture
 
 #[path = "support/delivery_relay.rs"]
 mod delivery_relay;

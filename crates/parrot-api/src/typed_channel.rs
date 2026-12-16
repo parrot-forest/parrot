@@ -149,28 +149,240 @@ pub fn reply_channel<A: ParrotTypedDispatch>() -> (ReplyTx<A>, ReplyRx<A>) {
 pub type ManagedEnvelope<A> = TypedEnvelope<A, ManagedReply<<A as ParrotTypedDispatch>::Reply>>;
 
 /// Engine-owned send half of one static ASK.
+struct ManagedReplyInner<T> {
+    state: std::sync::Mutex<ManagedReplyState<T>>,
+}
+
+struct ManagedReplyState<T> {
+    value: Option<ActorResult<T>>,
+    tx_closed: bool,
+    rx_closed: bool,
+    waker: Option<std::task::Waker>,
+}
+
 #[doc(hidden)]
-pub struct ManagedReply<T>(Option<tokio::sync::oneshot::Sender<ActorResult<T>>>);
+pub struct ManagedReply<T>(Option<std::sync::Arc<ManagedReplyInner<T>>>);
+
+#[doc(hidden)]
+pub struct ManagedReplyReceiver<T> {
+    inner: std::sync::Arc<ManagedReplyInner<T>>,
+    retained_waker: Option<std::task::Waker>,
+}
+
+impl<T> Unpin for ManagedReplyReceiver<T> {}
+
+impl<T> ManagedReplyReceiver<T> {
+    #[doc(hidden)]
+    pub fn try_recv(
+        &mut self,
+    ) -> Result<ActorResult<T>, tokio::sync::oneshot::error::TryRecvError> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = state.value.take() {
+            Ok(value)
+        } else if state.tx_closed {
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        } else {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        }
+    }
+}
+
+impl<T> std::future::Future for ManagedReplyReceiver<T> {
+    type Output = Result<ActorResult<T>, ()>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = state.value.take() {
+            let waker = state.waker.take();
+            drop(state);
+            if waker.is_some() {
+                self.retained_waker = waker;
+            }
+            return std::task::Poll::Ready(Ok(value));
+        }
+        if state.tx_closed {
+            let waker = state.waker.take();
+            drop(state);
+            if waker.is_some() {
+                self.retained_waker = waker;
+            }
+            return std::task::Poll::Ready(Err(()));
+        }
+        let previous = state.waker.replace(cx.waker().clone());
+        drop(state);
+        drop(previous);
+        std::task::Poll::Pending
+    }
+}
+
+impl<T> Drop for ManagedReplyReceiver<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.rx_closed = true;
+            let _ = state.value.take();
+            state.waker.take()
+        };
+        drop(waker);
+        drop(self.retained_waker.take());
+    }
+}
 
 impl<T> ManagedReply<T> {
     #[doc(hidden)]
-    pub fn channel() -> (Self, tokio::sync::oneshot::Receiver<ActorResult<T>>) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self(Some(tx)), rx)
+    pub fn channel() -> (Self, ManagedReplyReceiver<T>) {
+        let inner = std::sync::Arc::new(ManagedReplyInner {
+            state: std::sync::Mutex::new(ManagedReplyState {
+                value: None,
+                tx_closed: false,
+                rx_closed: false,
+                waker: None,
+            }),
+        });
+        (
+            Self(Some(std::sync::Arc::clone(&inner))),
+            ManagedReplyReceiver {
+                inner,
+                retained_waker: None,
+            },
+        )
     }
 
     #[doc(hidden)]
     pub fn send(mut self, reply: ActorResult<T>) -> Result<(), ActorResult<T>> {
-        self.0.take().expect("unpublished typed reply").send(reply)
+        let inner = self.0.take().expect("unpublished typed reply");
+        let waker = {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.rx_closed {
+                return Err(reply);
+            }
+            state.value = Some(reply);
+            state.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker.wake_by_ref();
+        }
+        Ok(())
     }
 }
 
 impl<T> Drop for ManagedReply<T> {
     fn drop(&mut self) {
-        // Dropping a queued message may already be unwinding. Closing its
-        // sender runs a caller waker, so isolate that secondary callback.
-        if std::thread::panicking() {
-            let _ = crate::owned_input::call(|| drop(self.0.take()));
+        if let Some(inner) = self.0.take() {
+            let waker = {
+                let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.tx_closed = true;
+                state.waker.clone()
+            };
+            if let Some(waker) = waker {
+                if std::thread::panicking() {
+                    let _ = crate::owned_input::call(|| waker.wake_by_ref());
+                } else {
+                    waker.wake_by_ref();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IsolatedNotifyState {
+    generation: u64,
+    next_id: u64,
+    waiters: Vec<(u64, std::task::Waker)>,
+}
+
+#[derive(Default)]
+struct IsolatedNotify {
+    state: std::sync::Mutex<IsolatedNotifyState>,
+}
+
+struct IsolatedNotified<'a> {
+    notify: &'a IsolatedNotify,
+    generation: u64,
+    waiter_id: Option<u64>,
+}
+
+impl IsolatedNotify {
+    fn notified(&self) -> IsolatedNotified<'_> {
+        IsolatedNotified {
+            notify: self,
+            generation: self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation,
+            waiter_id: None,
+        }
+    }
+
+    fn notify_waiters(&self) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            std::mem::take(&mut state.waiters)
+        };
+        for (_, waker) in waiters {
+            TypedChannelState::notify(move || waker.wake());
+        }
+    }
+}
+
+#[test]
+fn broadcast_before_first_poll_is_observed_once() {
+    use futures::FutureExt;
+    let signal = IsolatedNotify::default();
+    let before = signal.notified();
+    signal.notify_waiters();
+    assert!(before.now_or_never().is_some());
+    assert!(signal.notified().now_or_never().is_none());
+}
+
+impl std::future::Future for IsolatedNotified<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != self.generation {
+            return std::task::Poll::Ready(());
+        }
+        let waker = cx.waker().clone();
+        if let Some(id) = self.waiter_id {
+            if let Some(entry) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
+                let prev = std::mem::replace(&mut entry.1, waker);
+                drop(state);
+                drop(prev);
+            } else {
+                state.waiters.push((id, waker));
+            }
+        } else {
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            self.waiter_id = Some(id);
+            state.waiters.push((id, waker));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for IsolatedNotified<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let removed = {
+                let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id) {
+                    Some(state.waiters.swap_remove(pos))
+                } else {
+                    None
+                }
+            };
+            drop(removed);
         }
     }
 }
@@ -202,8 +414,8 @@ pub struct TypedChannelState {
     // True after business admission closes. Lifecycle stop is independent.
     admission: std::sync::Mutex<bool>,
     raw_gate: std::sync::OnceLock<flume::SendGate>,
-    available: tokio::sync::Notify,
-    closed: tokio::sync::Notify,
+    available: IsolatedNotify,
+    closed: IsolatedNotify,
 }
 impl TypedChannelState {
     // Admission, dequeue and closure are already committed when callbacks run.
@@ -247,7 +459,7 @@ impl TypedChannelState {
         Self::notify(|| self.available.notify_waiters());
     }
     pub async fn closed(&self) {
-        // Both signals use notify_waiters exclusively. Tokio records the
+        // Both signals use notify_waiters exclusively. IsolatedNotify records the
         // broadcast generation at construction, even before the first poll.
         let closed = self.closed.notified();
         if !self.is_sealed() {
@@ -674,7 +886,7 @@ where
             }
             TypedMailbox::Managed(tx) => {
                 let (send, recv) = ManagedReply::channel();
-                let mut recv = crate::owned_input::Input::new(recv.into_retained_receive());
+                let mut recv = crate::owned_input::Input::new(recv);
                 let env = ManagedEnvelope {
                     msg,
                     reply: Some(send),

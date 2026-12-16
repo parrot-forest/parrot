@@ -18,7 +18,7 @@ async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 crawler-lab-core = { path = "core" }
-parrot = { path = "../../crates/parrot" }
+parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-app = { path = "../../crates/parrot-app", features = ["dylib", "wasm"] }
 parrot-wasm = { path = "../../crates/parrot-wasm" }
 toml = "0.8"

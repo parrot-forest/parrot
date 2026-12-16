@@ -12,9 +12,16 @@
 [package]
 edition = "2021"
 rust-version = "1.64.0"
-name = "rumqttc"
-version = "0.25.1"
-authors = ["tekjar <raviteja@bytebeam.io>"]
+name = "parrot-rumqttc"
+version = "0.1.0"
+authors = ["tekjar <raviteja@bytebeam.io>", "Parrot Forest Contributors"]
+exclude = [
+    "/.cargo_vcs_info.json",
+    "/Cargo.toml.orig",
+    "/Cargo.lock",
+    "/UPSTREAM.json",
+    "/certs",
+]
 build = false
 publish = true
 autolib = false
@@ -22,7 +29,8 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "An efficient and robust mqtt client for your connected devices"
+description = "Security-patched rumqttc MQTT client for Parrot Actor Framework"
+homepage = "https://github.com/parrot-forest/parrot"
 readme = "README.md"
 keywords = [
     "mqtt",
@@ -32,7 +40,7 @@ keywords = [
 ]
 categories = ["network-programming"]
 license = "Apache-2.0"
-repository = "https://github.com/bytebeamio/rumqtt"
+repository = "https://github.com/parrot-forest/parrot"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -169,6 +177,8 @@ version = "1.5"
 version = "0.5.7"
 
 [dependencies.flume]
+package = "parrot-flume"
+version = "0.1.0"
 path = "../flume"
 features = ["async"]
 default-features = false

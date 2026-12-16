@@ -1,4 +1,4 @@
-//! Run with: cargo run --locked -p parrot --example receive_timeout
+//! Run with: cargo run --locked -p parrot-actor --example receive_timeout
 //! Both dynamic engines emit idle events through ordinary actor dispatch.
 use parrot_api::{
     actor::{ActixEngineExt, Actor, ActorState, EmptyConfig},

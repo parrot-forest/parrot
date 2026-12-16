@@ -1,4 +1,4 @@
-//! Run with cargo run --locked -p parrot --example typed_escalation_resume.
+//! Run with cargo run --locked -p parrot-actor --example typed_escalation_resume.
 use parrot::{
     actix::ActixActorSystem,
     thread::ThreadActorSystem,

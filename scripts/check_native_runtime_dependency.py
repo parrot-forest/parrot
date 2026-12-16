@@ -89,16 +89,29 @@ class Check:
                       cargo_build_jobs=2, commands=self.commands, resolutions=self.resolutions, error=error)
         (self.output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
 
-    def manifest(self, consumer, package, features, patch, native, dependency_path=None):
+    def manifest(self, consumer, package, features, patch, native, dependency_path=None, *, strict=True):
         dependency = {"path": str(dependency_path or self.root / 'crates' / package), "features": features}
         # JSON strings/arrays are valid TOML values; construct only known keys.
         text = ('[package]\nname="native-consumer-contract"\nversion="0.0.0"\nedition="2021"\n'
                 '[workspace]\n[dependencies]\n' + package + ' = { path = '
-                + json.dumps(dependency['path']) + ', features = ' + json.dumps(features) + ' }\n')
+                + json.dumps(dependency['path']) + ', features = ' + json.dumps(features)
+                + (', package = "parrot-actor"' if package == 'parrot' else '') + ' }\n')
         if patch:
             text += '\n[patch.crates-io]\ntokio = { path = ' + json.dumps(str(self.root / 'vendor/tokio')) + ' }\n'
+        # Only the consuming workspace can opt in to private Tokio capabilities.
+        required = set()
+        if strict and (package != 'parrot-abi' or native):
+            required.update(API_MARKERS)
+            if native:
+                required.add(MARKER)
+            if package in {'parrot-node', 'parrot-app'}:
+                required.add(REMOTE_MARKER)
+            if package in {'parrot', 'parrot-node'} or (package == 'parrot-app' and features):
+                required.update([BLOCKING_MARKER, BLOCKING_CONTEXT_MARKER])
         if package == 'parrot-api':
-            text += '\n[dependencies.tokio]\nversion="1"\nfeatures=["full"]\n'
+            required.add('full')
+        if required:
+            text += '\n[dependencies.tokio]\nversion="1"\nfeatures=' + json.dumps(sorted(required)) + '\n'
         if native:
             text += ('\n[features]\ndefault=["dylib"]\ndylib=[]\n'
                      '[dev-dependencies]\ntokio={version="1",features=["full"]}\n'
@@ -181,6 +194,12 @@ class Check:
                     'full native contracts require Linux GNU; use --resolution-only elsewhere')
         builds = []
         for package, features, native in CASES:
+            plain = package + '-' + ('-'.join(features) or 'default') + '-public'
+            consumer = self.consumer(plain, package, features, False, native)
+            self.manifest(consumer, package, features, False, native, strict=False)
+            self.metadata(plain + '-resolve', consumer, False, False,
+                          pure_abi=package == 'parrot-abi' and not native)
+            builds.append((plain, consumer, False))
             for patch in [False, True]:
                 name = package + '-' + ('-'.join(features) or 'default') + ('-patched' if patch else '-registry')
                 consumer = self.consumer(name, package, features, patch, native)
@@ -195,18 +214,9 @@ class Check:
                 if patch == (native or remote or blocking or startup):
                     builds.append((name, consumer, native))
 
-        # Model an existing loader consumer upgrading Parrot in place. Seed the
-        # complete dependency graph with the previous, unguarded ABI manifest;
-        # never mutate production sources. Keep its package path unchanged.
-        legacy = self.output / 'legacy-abi'
-        shutil.copytree(self.root / 'crates/parrot-abi/src', legacy / 'src')
-        shutil.copytree(self.root / 'crates/parrot-abi/benches', legacy / 'benches')
-        guarded = (self.root / 'crates/parrot-abi/Cargo.toml').read_text()
-        requirement = ', "tokio/' + MARKER + '"'
-        require(guarded.count(requirement) == 1, 'loader capability must occur exactly once')
-        (legacy / 'Cargo.toml').write_text(guarded.replace(requirement, ''))
+        # Migrate an existing public loader consumer to the strict runtime.
         consumer = self.consumer('newer-registry-lock', 'parrot-abi', ['loader'], False, True)
-        self.manifest(consumer, 'parrot-abi', ['loader'], False, True, legacy)
+        self.manifest(consumer, 'parrot-abi', ['loader'], False, True, strict=False)
         manifest = consumer / 'Cargo.toml'
         manifest.write_text(manifest.read_text().replace('tokio={version="1"', 'tokio={version="=1.53.2"'))
         # The historical loader had no API startup capability dependency.
@@ -216,10 +226,9 @@ class Check:
         tokio = [p for p in json.loads(stdout)['packages'] if p['name'] == 'tokio']
         require(len(tokio) == 1 and tokio[0]['version'] == '1.53.2'
                 and (tokio[0]['source'] or '').startswith('registry+'), 'seed must use real registry 1.53.2')
-        (legacy / 'Cargo.toml').write_text(guarded)
-        self.manifest(consumer, 'parrot-abi', ['loader'], False, True, legacy)
+        self.manifest(consumer, 'parrot-abi', ['loader'], False, True)
         self.metadata('newer-lock-unpatched', consumer, True, False, startup=True)
-        self.manifest(consumer, 'parrot-abi', ['loader'], True, True, legacy)
+        self.manifest(consumer, 'parrot-abi', ['loader'], True, True)
         # An existing lock isn't repaired by merely adding [patch]. Preserve
         # the failure and then perform the documented explicit selection.
         _, stderr = self.run('newer-lock-patched-not-selected', consumer,

@@ -22,9 +22,8 @@ async fn check(managed: bool, fail: bool, publish: bool) {
     } else {
         Ok(BenchReply::Echo(73))
     };
-    let (sender, receiver) = ManagedReply::<BenchReply>::channel();
+    let (sender, mut managed_receive) = ManagedReply::<BenchReply>::channel();
     let (raw_sender, raw_receiver) = reply_channel::<BenchActor>();
-    let mut managed_receive = receiver.into_retained_receive();
     let mut raw_receive = raw_receiver.recv_async();
     let mut first = Some((sender, reply));
     // Force the receiver to observe an empty channel, then commit a reply
@@ -32,9 +31,7 @@ async fn check(managed: bool, fail: bool, publish: bool) {
     // halves live in the no-reply case to distinguish closure from disconnect.
     let receive = poll_fn(|cx| {
         let result = if managed {
-            std::pin::Pin::new(&mut managed_receive)
-                .poll(cx)
-                .map_err(|_| ())
+            std::pin::Pin::new(&mut managed_receive).poll(cx)
         } else {
             std::pin::Pin::new(&mut raw_receive)
                 .poll(cx)

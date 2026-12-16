@@ -1,4 +1,5 @@
 use super::ReceptionistEvent;
+use crate::deferred_mpsc::DeferredReceiver;
 use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     pin::Pin,
@@ -9,6 +10,12 @@ use tokio::sync::mpsc::{error::TryRecvError, Receiver};
 trait LifetimeGuard: Send + Sync + UnwindSafe + RefUnwindSafe {}
 impl<T: Send + Sync + UnwindSafe + RefUnwindSafe> LifetimeGuard for T {}
 
+#[derive(Debug)]
+enum InnerReceiver {
+    Tokio(Receiver<ReceptionistEvent>),
+    Deferred(DeferredReceiver<ReceptionistEvent>),
+}
+
 /// An owned service-event receiver and its resource lifetime guards.
 ///
 /// Closing or draining the stream does not release guards. They are released
@@ -17,7 +24,7 @@ impl<T: Send + Sync + UnwindSafe + RefUnwindSafe> LifetimeGuard for T {}
 /// The stream implements `futures::Stream` directly; no ReceiverStream adapter
 /// is required. There is deliberately no way to extract an unguarded receiver.
 pub struct ReceptionistStream {
-    receiver: Receiver<ReceptionistEvent>,
+    receiver: InnerReceiver,
     // Field order ensures channel retirement precedes permit release.
     guards: Vec<Box<dyn LifetimeGuard>>,
 }
@@ -25,7 +32,16 @@ pub struct ReceptionistStream {
 impl From<Receiver<ReceptionistEvent>> for ReceptionistStream {
     fn from(receiver: Receiver<ReceptionistEvent>) -> Self {
         Self {
-            receiver,
+            receiver: InnerReceiver::Tokio(receiver),
+            guards: Vec::new(),
+        }
+    }
+}
+
+impl From<DeferredReceiver<ReceptionistEvent>> for ReceptionistStream {
+    fn from(receiver: DeferredReceiver<ReceptionistEvent>) -> Self {
+        Self {
+            receiver: InnerReceiver::Deferred(receiver),
             guards: Vec::new(),
         }
     }
@@ -51,50 +67,92 @@ impl ReceptionistStream {
     }
 
     pub async fn recv(&mut self) -> Option<ReceptionistEvent> {
-        self.receiver.recv().await
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.recv().await,
+            InnerReceiver::Deferred(rx) => rx.recv().await,
+        }
     }
     pub async fn recv_many(&mut self, buffer: &mut Vec<ReceptionistEvent>, limit: usize) -> usize {
-        self.receiver.recv_many(buffer, limit).await
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.recv_many(buffer, limit).await,
+            InnerReceiver::Deferred(rx) => rx.recv_many(buffer, limit).await,
+        }
     }
     pub fn try_recv(&mut self) -> Result<ReceptionistEvent, TryRecvError> {
-        self.receiver.try_recv()
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.try_recv(),
+            InnerReceiver::Deferred(rx) => rx.try_recv(),
+        }
     }
     pub fn blocking_recv(&mut self) -> Option<ReceptionistEvent> {
-        self.receiver.blocking_recv()
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.blocking_recv(),
+            InnerReceiver::Deferred(rx) => rx.blocking_recv(),
+        }
     }
     pub fn blocking_recv_many(
         &mut self,
         buffer: &mut Vec<ReceptionistEvent>,
         limit: usize,
     ) -> usize {
-        self.receiver.blocking_recv_many(buffer, limit)
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.blocking_recv_many(buffer, limit),
+            InnerReceiver::Deferred(rx) => rx.blocking_recv_many(buffer, limit),
+        }
     }
     pub fn close(&mut self) {
-        self.receiver.close();
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.close(),
+            InnerReceiver::Deferred(rx) => rx.close(),
+        }
     }
     pub fn is_closed(&self) -> bool {
-        self.receiver.is_closed()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.is_closed(),
+            InnerReceiver::Deferred(rx) => rx.is_closed(),
+        }
     }
     pub fn is_empty(&self) -> bool {
-        self.receiver.is_empty()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.is_empty(),
+            InnerReceiver::Deferred(rx) => rx.is_empty(),
+        }
     }
     pub fn len(&self) -> usize {
-        self.receiver.len()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.len(),
+            InnerReceiver::Deferred(rx) => rx.len(),
+        }
     }
     pub fn capacity(&self) -> usize {
-        self.receiver.capacity()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.capacity(),
+            InnerReceiver::Deferred(rx) => rx.capacity(),
+        }
     }
     pub fn max_capacity(&self) -> usize {
-        self.receiver.max_capacity()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.max_capacity(),
+            InnerReceiver::Deferred(rx) => rx.max_capacity(),
+        }
     }
     pub fn sender_strong_count(&self) -> usize {
-        self.receiver.sender_strong_count()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.sender_strong_count(),
+            InnerReceiver::Deferred(rx) => rx.sender_strong_count(),
+        }
     }
     pub fn sender_weak_count(&self) -> usize {
-        self.receiver.sender_weak_count()
+        match &self.receiver {
+            InnerReceiver::Tokio(rx) => rx.sender_weak_count(),
+            InnerReceiver::Deferred(rx) => rx.sender_weak_count(),
+        }
     }
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ReceptionistEvent>> {
-        self.receiver.poll_recv(cx)
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.poll_recv(cx),
+            InnerReceiver::Deferred(rx) => rx.poll_recv(cx),
+        }
     }
     pub fn poll_recv_many(
         &mut self,
@@ -102,7 +160,10 @@ impl ReceptionistStream {
         buffer: &mut Vec<ReceptionistEvent>,
         limit: usize,
     ) -> Poll<usize> {
-        self.receiver.poll_recv_many(cx, buffer, limit)
+        match &mut self.receiver {
+            InnerReceiver::Tokio(rx) => rx.poll_recv_many(cx, buffer, limit),
+            InnerReceiver::Deferred(rx) => rx.poll_recv_many(cx, buffer, limit),
+        }
     }
 }
 

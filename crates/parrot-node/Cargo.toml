@@ -3,18 +3,23 @@ license = "AGPL-3.0-only"
 name = "parrot-node"
 version = "0.1.0"
 edition = "2021"
-description = "Parrot standard node runtime: facade + thread engine + remote TCP (deployment unit)"
+description = "Parrot standalone node runtime combining actor facade, thread engine, remote TCP/QUIC, and directory services"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "node", "distributed", "rpc", "parrot"]
+categories = ["network-programming", "asynchronous"]
 
 # 部署单元（应用层组装 crate）：parrot(facade) + parrot-remote(传输) 在此合流。
 # 这是 E5.2 分层的预期组装点——库 crate 之间互不依赖，部署产物统一组装。
 
 [dependencies]
-parrot = { path = "../parrot" }
-parrot-api = { path = "../parrot-api", features = ["remote"] }
-parrot-remote = { path = "../parrot-remote" }
-parrot-app = { path = "../parrot-app", features = ["host"] }
-parrot-config = { path = "../parrot-config" }
-parrot-wasm = { path = "../parrot-wasm", optional = true }
+parrot = { package = "parrot-actor", version = "0.1.0", path = "../parrot" }
+parrot-api = { version = "0.1.0", path = "../parrot-api", features = ["remote"] }
+parrot-remote = { version = "0.1.0", path = "../parrot-remote" }
+parrot-app = { version = "0.1.0", path = "../parrot-app", features = ["host"] }
+parrot-config = { version = "0.1.0", path = "../parrot-config" }
+parrot-wasm = { version = "0.1.0", path = "../parrot-wasm", optional = true }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"

@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to **Parrot Actor Framework** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+- **Polyglot S-Expression (`+datum`) Wire Negotiation**:
+  - Canonical R6RS/R7RS S-expression codecs in Rust (`crates/parrot-remote/src/sexpr.rs`), Python (`interop/python`), Erlang (`interop/erlang`), and JVM (`interop/jvm`).
+  - Automatic `+datum` content-type negotiation across the Parrot Wire 1.0 remote gateway and cross-language interop adapters.
+- **Maven Central Publication (`parrot-protocol-jvm`)**:
+  - Published `io.github.parrot-forest:parrot-protocol-jvm:0.1.0` with signed artifacts, sources, and Javadocs.
+  - Added GitHub Actions tag-triggered Maven Central release workflow (`.github/workflows/release-maven-central.yml`).
+- **Typed & Local Actor Capabilities**:
+  - Static typed lifecycle (`#[ParrotTypedActor(msgs(...), lifecycle)]`) and thread-confined non-`Send` actors (`#[ParrotTypedActor(msgs(...), local)]` with `LocalTypedReceive` / `LocalTypedLifecycle`).
+  - Engine-neutral `LocalActor` root and child factories (`runtime.local_runtime()`, `context.local_spawner()`).
+  - Native root cohorts (`FacadeRootCohort`) with shared OneForAll reconstruction across typed, dynamic, and Actix Local members.
+- **Persistence, Directory & Observability**:
+  - `CloudProxy` WAL-backed persistent delivery component with optional idempotent durable submission IDs.
+  - Persistent `directory` role (`/system/directory`) with linearizable reads and `RESOLVE_Q/R/INVALIDATE` federation route control plane.
+  - OTLP/HTTP request-chain tracing (`run --trace-otlp`), routed wire capture/replay (`parrot-app replay`), and availability-annotated measured metrics (`docs/MEASURED_METRICS.md`).
+
+### Changed
+- Migrated repository and Maven coordinates under the [`parrot-forest`](https://github.com/parrot-forest) GitHub organization.
+- Updated `ask` / `tell` admission semantics, bounded child supervision (`OneForOne` / `OneForAll` / `Resume`), and system-level operation timeout budgets (see [docs/SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md)).
+
+## [0.1.0] - 2026-12-16
+
+### Added
+- Core Rust actor framework (`parrot-api`, `parrot-api-derive`, `parrot`, `parrot-config`) supporting Actix and Thread runtimes with a unified `ParrotActorSystem` facade.
+- Remote protocol stack (`parrot-remote`, `parrot-app`, `parrot-node`, `parrot-wasm`, `parrot-abi`) with TCP/QUIC mTLS transport and pluggable component hosting.
+- Multi-language interoperability gateways (`interop/jvm`, `interop/python`, `interop/erlang`, `interop/cpp-lite`, `interop/typescript-lite`).
+- DeathWatch, receive-timeout, backpressured actor streams, child supervision trees, and observability tools (`parrot-obs`).

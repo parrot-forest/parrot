@@ -70,8 +70,8 @@ class GateContracts(unittest.TestCase):
         (self.root / 'src').mkdir()
         (self.root / 'tests').mkdir()
         (self.root / 'Cargo.toml').write_text(
-            '[package]\nname="parrot"\nversion="0.0.0"\nedition="2024"\n'
-            '[features]\nparrot_envelope_legacy=[]\n')
+            '[package]\nname="parrot-actor"\nversion="0.0.0"\nedition="2024"\n'
+            '[lib]\nname="parrot"\n[features]\nparrot_envelope_legacy=[]\n')
         (self.root / 'src/lib.rs').write_text(
             '//! ```\n'
             '//! assert_ne!(std::env::var("PARROT_GATE_FAILURE").as_deref(), Ok("doc"), "DOC_FAILURE");\n'

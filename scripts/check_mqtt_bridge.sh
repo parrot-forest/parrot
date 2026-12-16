@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 report=(--show-output --format=pretty --color=never)
 case "${1:-}" in
   "")
-    cargo test --locked -p parrot --test test_mqtt_bridge -- "${report[@]}" |
+    cargo test --locked -p parrot-actor --test test_mqtt_bridge -- "${report[@]}" |
       python3 scripts/require_libtest_cases.py --unfiltered \
         qos0_reaches_a_real_thread_actor_with_all_twenty_distinct_payloads \
         qos1_ack_waits_for_business_commit_and_broker_acceptance_of_wire_receipt \

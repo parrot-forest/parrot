@@ -84,6 +84,8 @@ pub mod address;
 pub mod batch_dispatch;
 pub mod context;
 pub mod death_watch;
+#[doc(hidden)]
+pub mod deferred_mpsc;
 pub mod engine;
 pub mod errors;
 pub mod local_typed;

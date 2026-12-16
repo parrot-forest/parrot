@@ -11,7 +11,7 @@
 //! No zero-allocation or estimated enum-size claims are made. This matrix does not
 //! replace the default-API M4 latency gate with its original 1.15 limit.
 //!
-//! cargo test -p parrot --release --test bench_msg_matrix -- --ignored --nocapture
+//! cargo test -p parrot-actor --release --test bench_msg_matrix -- --ignored --nocapture
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::Future;

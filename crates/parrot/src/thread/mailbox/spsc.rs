@@ -104,9 +104,9 @@ impl Drop for SpscMailbox {
         if let Some(mut receiver) = receiver {
             notification::call(|| receiver.close());
             loop {
-                let (result, wakes) = receiver.try_recv_deferred();
-                super::retire_on_drop(wakes, "capacity notification");
-                let Ok(message) = result else { break };
+                let Ok(message) = receiver.try_recv() else {
+                    break;
+                };
                 drained.push(message);
             }
             super::retire_on_drop(receiver, "receiver");
@@ -139,7 +139,6 @@ impl Mailbox for SpscMailbox {
         use tokio::sync::mpsc::error::TrySendError;
         let mut msg = Some(super::Input::unbound(msg));
         let mut evicted = None;
-        let mut replacement_wakes = None;
         let result = async {
             let closed = self.closed_notify.notified();
             tokio::pin!(closed);
@@ -177,17 +176,12 @@ impl Mailbox for SpscMailbox {
                         if matches!(strategy, BackpressureStrategy::DropOldest) =>
                     {
                         if let Some(receiver) = receiver.as_mut() {
-                            let (value, wakes) = receiver.try_recv_deferred();
-                            if let Ok(value) = value {
-                                evicted = Some(super::Input::unbound(value));
-                                let (result, wakes) = wakes.replace_deferred(msg);
-                                replacement_wakes = Some(wakes);
-                                match result {
-                                    Ok(()) => Ok(()),
-                                    Err(tokio::sync::mpsc::error::SendError(msg)) => Err(TrySendError::Closed(msg)),
+                            match receiver.try_recv() {
+                                Ok(value) => {
+                                    evicted = Some(super::Input::unbound(value));
+                                    self.sender.try_send(msg)
                                 }
-                            } else {
-                                Err(TrySendError::Full(msg))
+                                Err(_) => Err(TrySendError::Full(msg)),
                             }
                         } else {
                             Err(TrySendError::Closed(msg))
@@ -223,7 +217,6 @@ impl Mailbox for SpscMailbox {
             Ok(())
         }
         .await;
-        super::retire_on_drop(replacement_wakes, "replacement notification");
         if result.is_ok() {
             notification::one(&self.notify);
             self.fire_wake_hook();
@@ -233,13 +226,8 @@ impl Mailbox for SpscMailbox {
 
     async fn pop(&self) -> Option<BoxedMessage> {
         // Get exclusive access to the receiver
-        let (result, wakes) = {
-            let mut receiver = notification::lock(&self.receiver).await;
-            let receiver = receiver.as_mut()?;
-            receiver.try_recv_deferred()
-        };
-        super::retire_on_drop(wakes, "capacity notification");
-        result.ok()
+        let mut receiver = notification::lock(&self.receiver).await;
+        receiver.as_mut()?.try_recv().ok()
     }
 
     async fn is_empty(&self) -> bool {
@@ -312,9 +300,9 @@ impl Mailbox for SpscMailbox {
                 if let Some(mut receiver) = receiver {
                     notification::call(|| receiver.close());
                     loop {
-                        let (result, wakes) = receiver.try_recv_deferred();
-                        super::retire_on_drop(wakes, "capacity notification");
-                        let Ok(message) = result else { break };
+                        let Ok(message) = receiver.try_recv() else {
+                            break;
+                        };
                         values.push(message);
                     }
                     super::retire_on_drop(receiver, "receiver");

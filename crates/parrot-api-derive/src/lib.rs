@@ -211,7 +211,7 @@ pub fn derive_remote_message(input: TokenStream) -> TokenStream {
 /// example on both engines, run from the repository root:
 ///
 /// ```text
-/// cargo run --locked -p parrot --example quickstart
+/// cargo run --locked -p parrot-actor --example quickstart
 /// ```
 #[proc_macro_derive(ParrotActor, attributes(ParrotActor))]
 pub fn derive_parrot_actor(input: TokenStream) -> TokenStream {

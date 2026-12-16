@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Keep latency-sensitive requests on a separate Actix worker pool.
-//! cargo run --locked -p parrot --example actix_workload_isolation
+//! cargo run --locked -p parrot-actor --example actix_workload_isolation
 //! The gate stands in for a non-preemptible call. It is released on error too.
 use anyhow::{Context, Result, ensure};
 use parrot::actix::{ActixActor, ActixActorSystem, ActixContext};

@@ -3,7 +3,12 @@ license = "AGPL-3.0-only"
 name = "parrot-api"
 version = "0.1.0"
 edition = "2021"
-description = "An abstract Actor programming model interface layer"
+description = "Unified Actor programming model traits, messages, supervision, and context API for Parrot"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "async", "concurrency", "parrot"]
+categories = ["asynchronous", "concurrency"]
 
 [features]
 # 远程消息契约（DEV_01 §3.4）：启用后暴露 RemoteMessage trait 与 CodecRegistration。
@@ -18,9 +23,8 @@ thiserror = "2.0.11"
 futures = "0.3"
 fastrand = "2.5"
 pin-project-lite = "0.2"
-tokio = { version = "1.0", features = ["full", "parrot-worker-startup", "parrot-oneshot-retirement"] }
-# This fork adds required notification semantics; registry 0.11.1 is not a substitute.
-flume = { path = "../../vendor/flume" }
+tokio = { version = "1.0", features = ["full"] }
+flume = { package = "parrot-flume", version = "0.1.0", path = "../../vendor/flume" }
 tracing = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
 anyhow = "1.0"
@@ -28,4 +32,4 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 inventory = { version = "0.3", optional = true }
 bincode = { workspace = true, optional = true }
 prost = { version = "0.14.4", optional = true }
-parrot-api-derive = { path = "../parrot-api-derive" }
+parrot-api-derive = { version = "0.1.0", path = "../parrot-api-derive" }

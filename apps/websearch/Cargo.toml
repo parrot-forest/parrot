@@ -13,7 +13,7 @@ path = "src/main.rs"
 url = "2"
 parrot-api = { path = "../../crates/parrot-api" }
 parrot-remote = { path = "../../crates/parrot-remote" }
-parrot = { path = "../../crates/parrot" }
+parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-config = { path = "../../crates/parrot-config" }
 parrot-app = { path = "../../crates/parrot-app", features = ["host"] }
 tokio = { workspace = true, features = ["full"] }

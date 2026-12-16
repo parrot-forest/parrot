@@ -36,8 +36,8 @@ pub struct ReceptionistEntry {
 
 #[derive(Default)]
 pub(crate) struct Notifications {
-    wakes: Vec<tokio::sync::mpsc::DeferredSendWakes>,
-    retired: Vec<tokio::sync::mpsc::Sender<ReceptionistEvent>>,
+    wakes: Vec<parrot_api::deferred_mpsc::DeferredSendWakes>,
+    retired: Vec<parrot_api::deferred_mpsc::DeferredSender<ReceptionistEvent>>,
 }
 
 impl Notifications {
@@ -89,7 +89,7 @@ pub struct Receptionist {
     /// key → (node, remote_path) 集合。
     entries: HashMap<String, Vec<ReceptionistEntry>>,
     /// 订阅者（key → 广播通道）。
-    subscribers: HashMap<String, Vec<tokio::sync::mpsc::Sender<ReceptionistEvent>>>,
+    subscribers: HashMap<String, Vec<parrot_api::deferred_mpsc::DeferredSender<ReceptionistEvent>>>,
     owners: HashMap<
         (ReceptionistKey, String),
         std::sync::Weak<parrot_api::receptionist::RegistrationScope>,
@@ -211,7 +211,7 @@ impl Receptionist {
             .map_or(0, Vec::len)
             .saturating_add(buf.max(1))
             .min(tokio::sync::Semaphore::MAX_PERMITS);
-        let (tx, rx) = tokio::sync::mpsc::channel::<ReceptionistEvent>(capacity);
+        let (tx, rx) = parrot_api::deferred_mpsc::channel::<ReceptionistEvent>(capacity);
         if let Some(list) = snapshot {
             for e in list {
                 tx.try_send(ReceptionistEvent::Registered {

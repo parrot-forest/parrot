@@ -23,7 +23,7 @@ if grep -q ': test$' <<< "$listing"; then
 fi
 if [[ "$timer_test" == *"${1:-}"* ]]; then
     # This contract uses the real generation registry and its private admission path.
-    core_command=(cargo +nightly miri test --locked -p parrot --lib)
+    core_command=(cargo +nightly miri test --locked -p parrot-actor --lib)
     listing="$("${core_command[@]}" -- --exact --list "$timer_test")"
     grep -Fxq "$timer_test: test" <<< "$listing"
     "${core_command[@]}" -- --exact "$timer_test"

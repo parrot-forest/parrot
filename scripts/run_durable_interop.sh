@@ -24,6 +24,6 @@ case "$language" in
   *) printf 'Unknown durable interop suite: %s\n' "$language" >&2; exit 2 ;;
 esac
 
-"$@" test --locked -p parrot --test test_cpp_outbox "${language}_" -- \
+"$@" test --locked -p parrot-actor --test test_cpp_outbox "${language}_" -- \
   --include-ignored --test-threads=2 --format=pretty --color=never --show-output | \
   python3 "$(dirname "$0")/require_libtest_cases.py" "${required[@]}"

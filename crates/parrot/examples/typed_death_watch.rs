@@ -1,4 +1,4 @@
-//! Run with: cargo run --locked -p parrot --example typed_death_watch
+//! Run with: cargo run --locked -p parrot-actor --example typed_death_watch
 //! A Thread typed watcher observes an Actix typed actor through a Ping view.
 use parrot_api::{
     Message, ParrotTypedActor,

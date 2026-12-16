@@ -61,12 +61,12 @@ for profile in debug release; do
         feature_flags=()
         if [[ "$feature" == legacy ]]; then feature_flags+=(--features parrot_envelope_legacy); fi
         run_stage "$profile-$feature" cargo test --target-dir "$CARGO_TARGET_DIR" --offline --locked --no-fail-fast "${flags[@]}" \
-            -p parrot "${feature_flags[@]}" "${tests[@]}"
+            -p parrot-actor "${feature_flags[@]}" "${tests[@]}"
     done
 done
 run_stage api-library cargo test --target-dir "$CARGO_TARGET_DIR" --offline --locked -p parrot-api --lib
-run_stage doctest cargo test --target-dir "$CARGO_TARGET_DIR" --offline --locked -p parrot --doc
-run_stage clippy cargo clippy --target-dir "$CARGO_TARGET_DIR" --offline --locked -p parrot --lib --tests --all-features -- -D warnings
+run_stage doctest cargo test --target-dir "$CARGO_TARGET_DIR" --offline --locked -p parrot-actor --doc
+run_stage clippy cargo clippy --target-dir "$CARGO_TARGET_DIR" --offline --locked -p parrot-actor --lib --tests --all-features -- -D warnings
 run_stage fmt cargo fmt --all -- --check
 run_stage execution-input-after python3 scripts/project_inputs.py verify --root . --manifest /workspace/manifest.json --exact
 run_stage input-after python3 scripts/project_inputs.py verify --root /workspace/source --manifest /workspace/manifest.json --exact

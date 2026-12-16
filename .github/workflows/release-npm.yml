@@ -1,0 +1,49 @@
+name: Publish TypeScript Package to npm
+
+on:
+  push:
+    tags:
+      - 'ts-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run build, tests, and npm pack --dry-run without publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install, test, and verify package
+        working-directory: interop/typescript-lite
+        run: |
+          npm ci
+          npm test
+          npm run test:package
+
+      - name: Publish to npm
+        working-directory: interop/typescript-lite
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            npm pack --dry-run
+          else
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > .npmrc
+            npm whoami --registry=https://registry.npmjs.org/
+            npm publish --access public --registry=https://registry.npmjs.org/
+          fi

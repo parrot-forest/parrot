@@ -3,7 +3,12 @@ license = "AGPL-3.0-only"
 name = "parrot-abi"
 version = "0.1.0"
 edition = "2021"
-description = "Parrot dylib component ABI: repr(C) boundary contract + trusted native load/unload protocol (DEV_09 D)"
+description = "Parrot native dylib component ABI: repr(C) boundary contract and trusted load/unload protocol"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "abi", "ffi", "dylib", "parrot"]
+categories = ["api-bindings", "concurrency"]
 
 # D 阶段（DEV_09 §3.4 / 09 §4.3）：
 # - lib.rs   = D1 纯类型（repr(C)——dylib 双端共同依赖，零 std 之外依赖）
@@ -15,8 +20,8 @@ description = "Parrot dylib component ABI: repr(C) boundary contract + trusted n
 default = []
 # 宿主侧加载器（libloading/tokio 重依赖——按需启用；与 parrot-wasm 同策略 R1）
 # Cargo does not inherit this repository's root patch in external workspaces.
-# Require the repaired runtime explicitly; see vendor/tokio/PARROT_PATCH.md.
-loader = ["dep:libloading", "dep:sha2", "dep:hex", "dep:tokio", "tokio/parrot-native-progress", "dep:object", "dep:libc", "dep:tempfile"]
+# For native progress guarantees select the patch in the consuming workspace.
+loader = ["dep:libloading", "dep:sha2", "dep:hex", "dep:tokio", "dep:object", "dep:libc", "dep:tempfile"]
 
 [dependencies]
 # D1 面（default feature）零依赖——thiserror 仅错误类型格式化

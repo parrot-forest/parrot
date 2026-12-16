@@ -4,11 +4,14 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>parrot.protocol</groupId>
+    <groupId>io.github.parrot-forest</groupId>
     <artifactId>parrot-protocol-jvm</artifactId>
     <version>0.1.0</version>
     <packaging>jar</packaging>
 
+    <name>Parrot Protocol JVM</name>
+    <description>Parrot Wire 1.0 JVM/Scala gateway protocol, Akka bridge, and ComponentSpi runtime.</description>
+    <url>https://github.com/parrot-forest/parrot</url>
     <licenses>
         <license>
             <name>AGPL-3.0-only</name>
@@ -16,6 +19,21 @@
             <distribution>repo</distribution>
         </license>
     </licenses>
+    <developers>
+        <developer>
+            <id>zshuo336</id>
+            <name>zshuo336</name>
+            <email>zshuo336@gmail.com</email>
+            <organization>Parrot Forest</organization>
+            <organizationUrl>https://github.com/parrot-forest</organizationUrl>
+        </developer>
+    </developers>
+    <scm>
+        <url>https://github.com/parrot-forest/parrot</url>
+        <connection>scm:git:https://github.com/parrot-forest/parrot.git</connection>
+        <developerConnection>scm:git:https://github.com/parrot-forest/parrot.git</developerConnection>
+        <tag>HEAD</tag>
+    </scm>
 
     <properties>
         <maven.compiler.source>21</maven.compiler.source>
@@ -30,6 +48,8 @@
         <parrot.junitxml>.</parrot.junitxml>
         <scalatest.version>3.2.19</scalatest.version>
         <opentelemetry.version>1.67.0</opentelemetry.version>
+        <parrot.scheme.version>0.3.0</parrot.scheme.version>
+        <central.autoPublish>false</central.autoPublish>
     </properties>
 
     <dependencies>
@@ -62,6 +82,23 @@
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-api</artifactId>
             <version>${opentelemetry.version}</version>
+        </dependency>
+        <!-- Optional execution substrate for a deployed Scheme actor. -->
+        <dependency>
+            <groupId>io.github.parrot-forest</groupId>
+            <artifactId>parrot-scheme-jvm-akka-runtime</artifactId>
+            <version>${parrot.scheme.version}</version>
+        </dependency>
+        <!-- akka-api and core complete the Scheme runtime's published API. -->
+        <dependency>
+            <groupId>io.github.parrot-forest</groupId>
+            <artifactId>parrot-scheme-jvm</artifactId>
+            <version>${parrot.scheme.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.parrot-forest</groupId>
+            <artifactId>parrot-scheme-jvm-akka-api</artifactId>
+            <version>${parrot.scheme.version}</version>
         </dependency>
         <!-- Hosts supply their SDK when opting into Parrot sampling or batch receipts. -->
         <dependency>
@@ -168,4 +205,70 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>attach-sources</id>
+                                <goals><goal>jar-no-fork</goal></goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.11.2</version>
+                        <configuration>
+                            <doclint>none</doclint>
+                            <encoding>UTF-8</encoding>
+                            <docencoding>UTF-8</docencoding>
+                            <charset>UTF-8</charset>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals><goal>jar</goal></goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals><goal>sign</goal></goals>
+                                <configuration>
+                                    <gpgArguments>
+                                        <arg>--pinentry-mode</arg>
+                                        <arg>loopback</arg>
+                                    </gpgArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.12.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>${central.autoPublish}</autoPublish>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

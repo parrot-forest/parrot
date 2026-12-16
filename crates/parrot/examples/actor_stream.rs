@@ -1,4 +1,4 @@
-//! Run with: cargo run --locked -p parrot --example actor_stream
+//! Run with: cargo run --locked -p parrot-actor --example actor_stream
 use parrot_api::{
     actor::{ActixEngineExt, Actor, ActorState, EmptyConfig},
     context::ActorContext,

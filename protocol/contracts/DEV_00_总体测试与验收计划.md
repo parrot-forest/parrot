@@ -137,7 +137,7 @@ bash scripts/check_mqtt_bridge.sh --broker         # 真实Mosquitto，缺依赖
 # 五分钟断连、跨语言durable及Ray开销需各自完整合同，不能以名称过滤零测试抵扣。
 
 # P4 出口
-cargo test --locked -p parrot --all-features --test test_sharding_integration
+cargo test --locked -p parrot-actor --all-features --test test_sharding_integration
 cargo test --locked -p parrot-remote --all-features --test sharding_contracts
 cargo test --locked -p parrot-remote --all-features --test singleton_lease_contracts
 # 上述含本地代次模型、真实本地退休／显式状态交接和facade回归；

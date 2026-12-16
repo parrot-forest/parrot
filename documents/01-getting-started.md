@@ -51,7 +51,7 @@ python3 -c 'import ray, jieba; print("Python dependencies OK")'
 ## 3. 先运行最小 Actor 示例
 
 ```bash
-cargo run --locked -p parrot --example quickstart
+cargo run --locked -p parrot-actor --example quickstart
 ```
 
 预期业务输出包含：

@@ -25,7 +25,7 @@
 //! * V6 M5 单块信封：dyn ask 双引擎往返语义不变
 //! * V7 M1/M6 宏与 API：derive 宏双引擎一致、未声明协议类型化报错
 //!
-//! 运行：`cargo test -p parrot --test test_semantic_regression_m1_m6`
+//! 运行：`cargo test -p parrot-actor --test test_semantic_regression_m1_m6`
 //!
 
 mod engine_stress_common;

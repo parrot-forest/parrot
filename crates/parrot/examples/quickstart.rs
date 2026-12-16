@@ -1,4 +1,4 @@
-//! Run with: cargo run --locked -p parrot --example quickstart
+//! Run with: cargo run --locked -p parrot-actor --example quickstart
 //!
 //! Both engines use the same messages. Each actor has an engine-specific
 //! context; binding __parrot_engine selects the derive's context types.

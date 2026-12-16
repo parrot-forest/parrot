@@ -1,5 +1,5 @@
 //! A real owner-thread actor with Rc state and a Send protocol reference.
-//! Run: cargo run --locked -p parrot --example local_runtime
+//! Run: cargo run --locked -p parrot-actor --example local_runtime
 use parrot::{actix::ActixActorSystem, typed_context::TypedContextExt};
 use parrot_api::{
     ParrotTypedActor,

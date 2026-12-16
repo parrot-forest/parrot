@@ -3,13 +3,18 @@ license = "AGPL-3.0-only"
 name = "parrot-app"
 version = "0.1.0"
 edition = "2021"
-description = "Parrot 应用体系：AppManifest 声明式应用模型 + Planner + AssemblingContext（DEV_09 A 阶段）"
+description = "Parrot declarative application host: AppManifest, CloudProxy WAL delivery, and Wasm/dylib assembly"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+readme = "../../README.md"
+keywords = ["actor", "application", "distributed", "parrot"]
+categories = ["asynchronous", "network-programming"]
 
 # 默认库提供应用定义和宿主注入接口；host feature 启用直接依赖 parrot 的 Runner。
 [dependencies]
-parrot-api = { path = "../parrot-api", features = ["remote"] }
-parrot-config = { path = "../parrot-config" }
-parrot-remote = { path = "../parrot-remote" }
+parrot-api = { version = "0.1.0", path = "../parrot-api", features = ["remote"] }
+parrot-config = { version = "0.1.0", path = "../parrot-config" }
+parrot-remote = { version = "0.1.0", path = "../parrot-remote" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,9 +29,9 @@ futures = "0.3"
 bytes = { version = "1", features = ["serde"] }
 
 # 可选宿主形态：host/wasm/dylib 启用相应引擎适配器。
-parrot = { path = "../parrot", optional = true }
-parrot-wasm = { path = "../parrot-wasm", features = ["runtime"], optional = true }
-parrot-abi = { path = "../parrot-abi", features = ["loader"], optional = true }
+parrot = { package = "parrot-actor", version = "0.1.0", path = "../parrot", optional = true }
+parrot-wasm = { version = "0.1.0", path = "../parrot-wasm", features = ["runtime"], optional = true }
+parrot-abi = { version = "0.1.0", path = "../parrot-abi", features = ["loader"], optional = true }
 sha2 = "0.10"
 zeroize = "1"
 url = { version = "2", optional = true }
@@ -45,7 +50,7 @@ tempfile = "3"
 libloading = "0.8.9"
 parking_lot = "0.12.5"
 # 场景测试需要真实 thread 引擎 + ProcessGatewayFactory（host 同集）
-parrot = { path = "../parrot" }
+parrot = { package = "parrot-actor", path = "../parrot" }
 
 [lib]
 name = "parrot_app"

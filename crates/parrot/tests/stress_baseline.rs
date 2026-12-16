@@ -3,7 +3,7 @@
 //! 设计原则：
 //! - 与具体引擎无关的 thread 引擎核心路径：ask 往返延迟、tell 吞吐
 //! - 断言用**宽松下限**（防严重倒退），精确数字记录在 PERF_BASELINE.md
-//! - 单独可跑：`cargo test --release -p parrot --test stress_baseline -- --nocapture`
+//! - 单独可跑：`cargo test --release -p parrot-actor --test stress_baseline -- --nocapture`
 
 use std::time::{Duration, Instant};
 
