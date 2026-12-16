@@ -16,6 +16,7 @@ LOCK = json.loads(Path(__file__).with_name('tokio-patch.lock.json').read_bytes()
 VERSION = LOCK['version']
 NAME = f"parrot-tokio-{VERSION}-r{LOCK['revision']}.tar.gz"
 SOURCE = ROOT / 'vendor/tokio'
+NATIVE_MARKER = 'parrot-native-progress'
 
 
 def require(condition, message):
@@ -73,7 +74,27 @@ def bundle(files, output):
     return path
 
 
-def verify_resolution(metadata, source):
+def verify_native_member(metadata, package, name):
+    # Workspace feature unification can hide a missing requirement on the host.
+    members = [p for p in metadata['packages']
+               if p['name'] == name and p['id'] in metadata['workspace_members']]
+    require(len(members) == 1, f'expected one native workspace member named {name}')
+    host = members[0]
+    declared = [d for d in host['dependencies']
+                if d['name'] == 'tokio' and d['kind'] is None and d['target'] is None
+                and not d['optional'] and d['req'] == '=' + VERSION
+                and NATIVE_MARKER in d['features']]
+    require(len(declared) == 1,
+            f'{name} must directly require tokio ={VERSION} with {NATIVE_MARKER} '
+            'as an unconditional normal dependency')
+    nodes = {n['id']: n for n in metadata['resolve']['nodes']}
+    require(NATIVE_MARKER in nodes[package['id']]['features'], 'native progress feature was not resolved')
+    require(any(d['pkg'] == package['id'] and
+                any(k['kind'] is None and k['target'] is None for k in d['dep_kinds'])
+                for d in nodes[host['id']]['deps']), f'{name} did not resolve the reviewed Tokio directly')
+
+
+def verify_resolution(metadata, source, native_package=None):
     identities = [p for p in metadata['packages'] if p['name'] == 'tokio']
     require(len(identities) == 1, 'expected one Tokio identity')
     package = identities[0]
@@ -81,7 +102,11 @@ def verify_resolution(metadata, source):
             and Path(package['manifest_path']).resolve() == source.resolve() / 'Cargo.toml',
             'the application did not select the reviewed Tokio path')
     require(any(n['id'] == package['id'] for n in metadata['resolve']['nodes']), 'Tokio is not resolved')
-    print('Verified', package['id'])
+    if native_package:
+        verify_native_member(metadata, package, native_package)
+        print('Verified native dependency for', native_package, package['id'])
+    else:
+        print('Verified workspace Tokio source only', package['id'])
 
 
 def main():
@@ -90,15 +115,19 @@ def main():
     parser.add_argument('--upstream', type=Path, help='original tokio .crate to compare against the pinned index')
     parser.add_argument('--output-dir', type=Path, help='new directory for archive and SHA-256 sidecar')
     parser.add_argument('--workspace', type=Path, help='verify the locked application dependency graph')
+    parser.add_argument('--native-package', help='also verify the direct pin and feature on this host member')
     parser.add_argument('--offline', action='store_true')
     args = parser.parse_args()
+    if args.native_package is not None and (not args.workspace or not args.native_package.strip()):
+        parser.error('--native-package requires --workspace and a nonempty member name')
     files = inventory(args.source, args.upstream)
     print(f'{NAME}: verified {len(files)} source files')
     if args.workspace:
         command = ['cargo', 'metadata', '--locked', '--format-version', '1']
         if args.offline:
             command.append('--offline')
-        verify_resolution(json.loads(subprocess.check_output(command, cwd=args.workspace)), args.source)
+        verify_resolution(json.loads(subprocess.check_output(command, cwd=args.workspace)),
+                          args.source, args.native_package)
     if args.output_dir:
         bundle(files, args.output_dir)
 

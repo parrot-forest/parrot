@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Consumer generation and Cargo migration contracts without a Rust build."""
 import importlib.util
 import itertools
@@ -217,9 +218,13 @@ class ConsumerGateContracts(unittest.TestCase):
     def test_patched_native_remote_consumer_requires_both_runtime_capabilities(self):
         gate = gate_module()
         def metadata(features):
-            return json.dumps(dict(packages=[dict(name='tokio', id='patched', version='1.53.3',
-                source=None, manifest_path=str(ROOT / 'vendor/tokio/Cargo.toml'))],
-                resolve=dict(nodes=[dict(id='patched', features=features)])))
+            direct = dict(name='tokio', req='=' + gate.VERSION, features=[gate.MARKER],
+                          kind=None, target=None, optional=False)
+            host = dict(id='host', name='native-consumer-contract', dependencies=[direct])
+            edge = dict(pkg='patched', dep_kinds=[dict(kind=None, target=None)])
+            return json.dumps(dict(packages=[host, dict(name='tokio', id='patched', version=gate.VERSION,
+                source=None, manifest_path=str(ROOT / 'vendor/tokio/Cargo.toml'))], workspace_members=['host'],
+                resolve=dict(nodes=[dict(id='patched', features=features), dict(id='host', deps=[edge])])))
 
         for features in [[gate.MARKER], [gate.REMOTE_MARKER], []]:
             with self.subTest(features=features), self.assertRaisesRegex(RuntimeError, 'capabilities missing'):

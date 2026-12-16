@@ -38,14 +38,22 @@ tokio = { version = "=1.53.3", features = ["parrot-native-progress"] }
 ```
 
 For an existing single Tokio lock, update and verify from the application root.
-Set `PARROT` to the matching checkout. Review any version constraint conflicts
+Set `PARROT` to the matching checkout and `HOST` to the Cargo package name of
+the application member that loads native plugins. Review any version constraint conflicts
 before upgrading. Commit the application lock and vendored source together.
 
 ```sh
 cargo update -p tokio --precise 1.53.3
-python3 "$PARROT/scripts/tokio_patch.py" --source vendor/tokio --workspace .
+python3 "$PARROT/scripts/tokio_patch.py" --source vendor/tokio --workspace . --native-package "$HOST"
 cargo test --locked
 ```
+
+Run the check for each native host. The strict check requires an unconditional
+normal dependency with the exact version and explicit feature above. It accepts
+workspace inheritance. A dev dependency or another member enabling the feature
+cannot protect a production host after a lock update. Without `--native-package`
+the command checks the shared Tokio source identity only. Keep the Linux runtime
+tests in the deployment pipeline as well.
 
 ## Maintenance
 

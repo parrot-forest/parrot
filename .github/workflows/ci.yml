@@ -800,6 +800,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Verify the pinned Tokio release and build the source bundle
         run: |
+          # The isolated Cargo workspaces in the pin tests resolve offline.
+          cargo fetch --locked
           python3 -B -m unittest discover -s scripts/tests -p test_tokio_patch.py
           python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
           curl -fsSL --retry 3 https://static.crates.io/crates/tokio/tokio-1.53.3.crate -o "$RUNNER_TEMP/upstream.crate"

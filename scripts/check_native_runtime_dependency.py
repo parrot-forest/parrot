@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Exercise native runtime dependency protection from independent workspaces.
 
 Full execution requires Linux GNU and a C compiler. --resolution-only verifies
@@ -18,9 +19,9 @@ import subprocess
 import time
 
 from native_contracts import verify_native
+from tokio_patch import NATIVE_MARKER as MARKER, VERSION, inventory, verify_resolution
 
 
-MARKER = 'parrot-native-progress'
 REMOTE_MARKER = 'parrot-deferred-mpsc'
 BLOCKING_MARKER = 'parrot-blocking-ownership'
 BLOCKING_CONTEXT_MARKER = 'parrot-blocking-context'
@@ -157,7 +158,8 @@ class Check:
         if package == 'parrot-api':
             required.add('full')
         if required:
-            text += '\n[dependencies.tokio]\nversion="1"\nfeatures=' + json.dumps(sorted(required)) + '\n'
+            version = '=' + VERSION if native and patch else '1'
+            text += f'\n[dependencies.tokio]\nversion="{version}"\nfeatures=' + json.dumps(sorted(required)) + '\n'
         if native:
             text += ('\n[features]\ndefault=["dylib"]\ndylib=[]\n'
                      '[dev-dependencies]\ntokio={version="1",features=["full"]}\n'
@@ -237,6 +239,8 @@ class Check:
                 if required:
                     node = next(n for n in data['resolve']['nodes'] if n['id'] == tokio['id'])
                     require(required <= set(node['features']), f'{name}: required runtime capabilities missing')
+                if native:
+                    verify_resolution(data, self.patch_dir, 'native-consumer-contract')
             else:
                 require((tokio['source'] or '').startswith('registry+'), f'{name}: expected registry Tokio')
         selected = self.verify_archive_sources(data['packages'])
@@ -323,11 +327,9 @@ def main():
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--resolution-only', action='store_true')
     args = parser.parse_args()
-    if args.patch_dir:
-        from tokio_patch import inventory
-        inventory(args.patch_dir)
     checker = Check(args)
     try:
+        inventory(checker.patch_dir)
         if args.verified_dir:
             checker.load_archives(args.verified_dir)
         checker.execute()
