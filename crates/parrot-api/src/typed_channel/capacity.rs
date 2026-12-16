@@ -4,7 +4,7 @@
 use super::TypedChannelState;
 use crate::owned_input::Input;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -24,6 +24,9 @@ pub(super) struct Capacity {
 struct Queue {
     next: u64,
     waiting: BTreeMap<u64, Waker>,
+    // Poll, cancellation and a failed callback can race for the same
+    // handoff. Only the first to remove the ticket may act on it.
+    selected: BTreeSet<u64>,
     // A wake can synchronously cancel the chosen sender. Drain its handoff
     // iteratively so that a chain of such cancellations cannot grow the stack.
     pending: usize,
@@ -56,7 +59,8 @@ impl Capacity {
         if queue.pending > 1 {
             return;
         }
-        while let Some((_, waker)) = queue.waiting.pop_first() {
+        while let Some((id, waker)) = queue.waiting.pop_first() {
+            queue.selected.insert(id);
             drop(queue);
             let mut woke = false;
             TypedChannelState::notify(|| {
@@ -64,8 +68,9 @@ impl Capacity {
                 woke = true;
             });
             queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            // A broken callback cannot strand the other producers.
-            if woke {
+            // Retry a failed callback only if the sender has not already
+            // consumed or forwarded this particular opportunity.
+            if woke || !queue.selected.remove(&id) {
                 queue.pending -= 1;
                 if queue.pending == 0 {
                     return;
@@ -79,6 +84,7 @@ impl Capacity {
         let waiting = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             self.advance();
+            queue.selected.clear();
             std::mem::take(&mut queue.waiting)
         };
         for waker in waiting.into_values() {
@@ -94,7 +100,8 @@ impl Capacity {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.queue.lock().unwrap().waiting.is_empty()
+        let queue = self.queue.lock().unwrap();
+        queue.waiting.is_empty() && queue.selected.is_empty()
     }
 }
 
@@ -104,12 +111,13 @@ impl Future for Wait<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         if let Some(id) = this.ticket {
-            let queue = this
+            let mut queue = this
                 .capacity
                 .queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let Some(registered) = queue.waiting.get(&id) else {
+                queue.selected.remove(&id);
                 this.ticket = None;
                 return Poll::Ready(());
             };
@@ -129,6 +137,7 @@ impl Future for Wait<'_> {
             .unwrap_or_else(|e| e.into_inner());
         let previous = if let Some(id) = this.ticket {
             let Some(slot) = queue.waiting.get_mut(&id) else {
+                queue.selected.remove(&id);
                 this.ticket = None;
                 return Poll::Ready(());
             };
@@ -154,14 +163,16 @@ impl Future for Wait<'_> {
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.ticket {
-            let removed = self
+            let mut queue = self
                 .capacity
                 .queue
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .waiting
-                .remove(&id);
-            if removed.is_none() {
+                .unwrap_or_else(|e| e.into_inner());
+            let forward = queue.selected.remove(&id);
+            let removed = queue.waiting.remove(&id);
+            drop(queue);
+            drop(removed);
+            if forward {
                 // Selected but cancelled before polling. Pass the opportunity
                 // on even if the receiver never dequeues another message.
                 self.capacity.notify_one();

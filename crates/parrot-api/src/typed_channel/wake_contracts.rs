@@ -39,6 +39,168 @@ fn failing_observer() -> Arc<Observer> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum OnWake {
+    Cancel,
+    Commit,
+    Keep,
+}
+
+fn failed_wake(action: OnWake) {
+    type SendTask = Pin<Box<dyn Future<Output = crate::types::ActorResult<()>> + Send>>;
+    struct FailingWake {
+        action: OnWake,
+        task: std::sync::Mutex<Option<SendTask>>,
+        calls: AtomicUsize,
+    }
+    impl Wake for FailingWake {
+        fn wake(self: Arc<Self>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.action != OnWake::Keep {
+                let mut task = self.task.lock().unwrap().take().unwrap();
+                if self.action == OnWake::Commit {
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let _ = task.as_mut().poll(&mut cx);
+                }
+                drop(task);
+            }
+            panic!("executor failed after handling the wake");
+        }
+    }
+
+    let state = Arc::new(TypedChannelState::default());
+    let (tx, rx) = flume::bounded(1);
+    tx.try_send(0).unwrap();
+    let failed = Arc::new(FailingWake {
+        action,
+        task: std::sync::Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let mut first = Box::pin({
+        let state = state.clone();
+        let tx = tx.clone();
+        async move { state.enqueue(&tx, 1).await }
+    });
+    let waker = Waker::from(failed.clone());
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    *failed.task.lock().unwrap() = Some(first);
+    let observers = [Arc::new(Observer::default()), Arc::new(Observer::default())];
+    let counts = || observers.each_ref().map(|o| o.calls.load(Ordering::SeqCst));
+    let [mut second, mut third] = [2, 3].map(|n| Box::pin(state.enqueue(&tx, n)));
+    assert!(poll(second.as_mut(), &observers[0]).is_pending());
+    assert!(poll(third.as_mut(), &observers[1]).is_pending());
+    assert_eq!(rx.try_recv(), Ok(0));
+    state.notify_capacity();
+    assert_eq!(failed.calls.load(Ordering::SeqCst), 1);
+    if action == OnWake::Keep {
+        assert_eq!(counts(), [1, 0]);
+        drop(failed.task.lock().unwrap().take().unwrap());
+    }
+    if action == OnWake::Commit {
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(counts(), [0, 0], "already consumed the freed slot");
+        state.notify_capacity();
+    }
+    assert_eq!(counts(), [1, 0], "only one slot can be handed off");
+    assert!(matches!(
+        poll(second.as_mut(), &observers[0]),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rx.try_recv(), Ok(2));
+    state.notify_capacity();
+    assert_eq!(counts(), [1, 1]);
+    assert!(matches!(
+        poll(third.as_mut(), &observers[1]),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rx.try_recv(), Ok(3));
+    assert!(rx.try_recv().is_err());
+    assert!(state.available.is_empty());
+}
+
+#[test]
+fn cancellation_inside_failed_wake_forwards_only_once() {
+    failed_wake(OnWake::Cancel);
+}
+
+#[test]
+fn cancellation_after_failed_wake_cannot_forward_again() {
+    failed_wake(OnWake::Keep);
+}
+
+#[test]
+fn commit_inside_failed_wake_consumes_the_slot() {
+    failed_wake(OnWake::Commit);
+}
+
+#[test]
+fn concurrent_dequeue_survives_cancellation_during_failed_wake() {
+    use std::sync::{mpsc, Mutex};
+
+    struct PausedWake(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl Wake for PausedWake {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).unwrap();
+            let _ = self.1.lock().unwrap().recv();
+            panic!("callback failed after cancellation");
+        }
+    }
+
+    let state = TypedChannelState::default();
+    let (tx, rx) = flume::bounded(2);
+    tx.try_send(0).unwrap();
+    tx.try_send(1).unwrap();
+    let (entered, start) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let waker = Waker::from(Arc::new(PausedWake(entered, Mutex::new(wait))));
+    let mut first = Box::pin(state.enqueue(&tx, 2));
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    let observers = std::array::from_fn::<_, 3, _>(|_| Arc::new(Observer::default()));
+    let mut senders = [3, 4, 5].map(|id| Box::pin(state.enqueue(&tx, id)));
+    for (send, obs) in senders.iter_mut().zip(&observers) {
+        assert!(poll(send.as_mut(), obs).is_pending());
+    }
+    assert_eq!(rx.try_recv(), Ok(0));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| state.notify_capacity());
+        // Release the worker on unwind as well.
+        let release = release;
+        start
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(first);
+        assert_eq!(rx.try_recv(), Ok(1));
+        state.notify_capacity();
+        drop(release);
+        worker.join().unwrap();
+    });
+    assert_eq!(
+        observers.each_ref().map(|o| o.calls.load(Ordering::SeqCst)),
+        [1, 1, 0]
+    );
+    for i in 0..2 {
+        assert!(matches!(
+            poll(senders[i].as_mut(), &observers[i]),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(rx.try_recv(), Ok(3));
+    state.notify_capacity();
+    assert_eq!(observers[2].calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        poll(senders[2].as_mut(), &observers[2]),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [4, 5]);
+    assert!(state.available.is_empty());
+}
+
 #[test]
 fn one_dequeue_schedules_one_waiting_sender() {
     struct Schedule(usize, std::sync::mpsc::Sender<usize>);
