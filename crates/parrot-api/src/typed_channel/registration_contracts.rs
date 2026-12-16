@@ -119,6 +119,58 @@ impl std::task::Wake for Counter {
 }
 
 #[test]
+fn stable_observers_keep_their_wakers_until_replaced() {
+    use std::sync::{atomic::Ordering, Arc};
+    let signal = IsolatedNotify::default();
+    let clones = Arc::new(Counter::default());
+    let observed = clones.clone();
+    let stable = crate::waker_probe::on_clone(move || {
+        observed.0.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut waiters = [signal.notified(), signal.notified()];
+    let mut cx = Context::from_waker(&stable);
+    let polls = if cfg!(miri) { 8 } else { 4096 };
+    for _ in 0..polls {
+        for waiter in &mut waiters {
+            assert!(Pin::new(waiter).poll(&mut cx).is_pending());
+        }
+    }
+    assert_eq!(clones.0.load(Ordering::Relaxed), 2);
+    let wakes = Arc::new(Counter::default());
+    let next = std::task::Waker::from(wakes.clone());
+    for waiter in &mut waiters {
+        assert!(Pin::new(waiter)
+            .poll(&mut Context::from_waker(&next))
+            .is_pending());
+    }
+    signal.notify_waiters();
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn broadcast_during_waker_replacement_does_not_rearm_the_old_observer() {
+    use std::sync::{atomic::Ordering, Arc};
+    let signal = Arc::new(IsolatedNotify::default());
+    let mut waiter = signal.notified();
+    let wakes = Arc::new(Counter::default());
+    let first = std::task::Waker::from(wakes.clone());
+    assert!(Pin::new(&mut waiter)
+        .poll(&mut Context::from_waker(&first))
+        .is_pending());
+    let other = signal.clone();
+    let next = crate::waker_probe::on_clone(move || {
+        assert!(other.state.try_lock().is_ok());
+        other.notify_waiters();
+    });
+    assert!(Pin::new(&mut waiter)
+        .poll(&mut Context::from_waker(&next))
+        .is_ready());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    let state = signal.state.lock().unwrap();
+    assert!(state.first.is_none() && state.others.is_empty());
+}
+
+#[test]
 fn cancellation_after_broadcast_cannot_remove_a_new_registration() {
     let signal = IsolatedNotify::default();
     let mut first = signal.notified();

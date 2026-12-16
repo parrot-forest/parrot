@@ -364,6 +364,22 @@ impl std::future::Future for IsolatedNotified<'_> {
         if self.notify.generation.load(Ordering::Acquire) != self.generation {
             return std::task::Poll::Ready(());
         }
+        // The actor polls the same close observer across receive and dispatch.
+        // Only replace its registration when the executor changes the waker.
+        if let Some(id) = self.waiter_id {
+            let state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.notify.generation.load(Ordering::Relaxed) != self.generation {
+                return std::task::Poll::Ready(());
+            }
+            let registered = if id == 0 {
+                state.first.as_ref()
+            } else {
+                state.others.get(&id)
+            };
+            if registered.is_some_and(|w| w.will_wake(cx.waker())) {
+                return std::task::Poll::Pending;
+            }
+        }
         // Cloning may itself notify the waiters. Recheck before installing it.
         let mut next = crate::owned_input::Input::new(cx.waker().clone());
         let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
