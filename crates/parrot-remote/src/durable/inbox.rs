@@ -683,6 +683,7 @@ impl Store {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
                 let (saved, pending) = snapshot::read_bound(file, &node, &path, limits)?;
+                transfer::history::validate(&directory, &saved, limits)?;
                 (saved, pending, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
