@@ -18,7 +18,7 @@ import signal
 import subprocess
 import time
 
-from native_contracts import verify_native
+from native_contracts import verify_loader, verify_native
 from tokio_patch import NATIVE_MARKER as MARKER, VERSION, inventory, verify_resolution
 
 
@@ -99,9 +99,7 @@ class Check:
         return sorted(selected)
 
     def run(self, name, consumer, arguments, expected=0):
-        command = ['cargo', *arguments]
-        if self.args.offline:
-            command.append('--offline')
+        command = ['cargo', *(['--offline'] if self.args.offline else []), *arguments]
         base = self.output / name
         started = time.monotonic()
         timed_out = False
@@ -131,6 +129,53 @@ class Check:
                       scope='resolution' if self.args.resolution_only else 'compiled-and-runtime',
                       cargo_build_jobs=2, commands=self.commands, resolutions=self.resolutions, error=error)
         (self.output / 'results.json').write_text(json.dumps(report, indent=2) + '\n')
+
+    def snapshot(self, name, consumer):
+        files = {p: (consumer / p).read_bytes() for p in ('Cargo.toml', 'Cargo.lock')}
+        directory = self.output / 'migration' / name
+        directory.mkdir(parents=True)
+        for path, content in files.items():
+            (directory / path).write_bytes(content)
+        return files
+
+    def check_migration(self, consumer, original, seed):
+        selected = self.snapshot('selected', consumer)
+        require(all(selected[p] != original[p] for p in original), 'migration did not change both inputs')
+        targets = Path(self.env['CARGO_TARGET_DIR']) / 'migration'
+
+        def loader(label):
+            output, _ = self.run(label + '-loader', consumer,
+                                 ['test', '--locked', '--target-dir', str(targets / label),
+                                  '--test', 'native_loader_roundtrip', '--', '--show-output', '--color=never'])
+            verify_loader(output)
+
+        def run_selected(label):
+            target = ['--target-dir', str(targets / label)]
+            self.run(label + '-run', consumer, ['run', '--locked', *target])
+            loader(label)
+            stdout, _ = self.run(label + '-progress', consumer,
+                                 ['test', '--locked', *target, '--test', 'native_runtime_progress'])
+            verify_native(stdout)
+            require(self.snapshot(label, consumer) == selected, 'native inputs changed during execution')
+
+        run_selected('newer-lock-selected')
+        try:
+            for path, content in original.items():
+                (consumer / path).write_bytes(content)
+            stdout, _ = self.run('rollback-resolve', consumer, ['metadata', '--locked', '--format-version', '1'])
+            restored = json.loads(stdout)['packages']
+            self.verify_archive_sources(restored)
+            require([p['id'] for p in restored if p['name'] == 'tokio'] == [seed['id']],
+                    'rollback selected a different Tokio')
+            # The original public lock exercises synchronous loading only.
+            self.run('rollback-run', consumer, ['run', '--locked', '--target-dir', str(targets / 'rollback')])
+            loader('rollback')
+            require(self.snapshot('rollback', consumer) == original, 'rollback changed the original inputs')
+        finally:
+            for path, content in selected.items():
+                (consumer / path).write_bytes(content)
+        self.metadata('reapplied-resolve', consumer, True, True, locked=True, startup=True)
+        run_selected('reapplied')
 
     def manifest(self, consumer, package, features, patch, native, dependency_path=None, *, strict=True):
         dependency = {"path": str(dependency_path or self.package_path(package)), "features": features}
@@ -203,6 +248,8 @@ class Check:
             (tests / 'fixtures').mkdir(parents=True)
             source = self.root / 'crates/parrot-app/tests'
             shutil.copy2(source / 'fixtures/native_unload.c', tests / 'fixtures')
+            if package == 'parrot-abi':
+                shutil.copy2(self.root / 'scripts/fixtures/native_loader_roundtrip.rs', tests)
             support = tests / 'support'
             support.mkdir()
             for module in ('exact_child.rs', 'exact_command.rs', 'exact_report.rs'):
@@ -287,6 +334,8 @@ class Check:
         tokio = [p for p in seed if p['name'] == 'tokio']
         require(len(tokio) == 1 and tokio[0]['version'] == '1.53.2'
                 and (tokio[0]['source'] or '').startswith('registry+'), 'seed must use real registry 1.53.2')
+        if not self.args.resolution_only:
+            original = self.snapshot('original', consumer)
         self.manifest(consumer, 'parrot-abi', ['loader'], False, True)
         self.metadata('newer-lock-unpatched', consumer, True, False, startup=True)
         self.manifest(consumer, 'parrot-abi', ['loader'], True, True)
@@ -306,14 +355,13 @@ class Check:
         self.metadata('newer-lock-selected', consumer, True, True, locked=True, startup=True)
 
         if not self.args.resolution_only:
+            self.check_migration(consumer, original, tokio[0])
             for name, consumer, native in builds:
                 self.run(name + '-run', consumer, ['run', '--locked'])
                 if native:
                     stdout, _ = self.run(name + '-progress', consumer,
                                          ['test', '--locked', '--test', 'native_runtime_progress'])
                     verify_native(stdout)
-            self.run('newer-lock-selected-run', consumer=self.output / 'consumers/newer-registry-lock',
-                     arguments=['run', '--locked'])
         self.save('passed')
 
 

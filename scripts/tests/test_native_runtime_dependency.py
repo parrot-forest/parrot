@@ -35,6 +35,21 @@ def native_cases():
 
 
 class ConsumerGateContracts(unittest.TestCase):
+    def test_offline_flag_stays_with_cargo_when_forwarding_test_arguments(self):
+        gate = gate_module()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checker = gate.Check(SimpleNamespace(root=ROOT, output_dir=root / 'receipts',
+                                                target_dir=root / 'target', offline=True,
+                                                resolution_only=False))
+            (root / 'Cargo.toml').write_text('[package]\nname="example"\nversion="0.1.0"\n'
+                                             'edition="2021"\n[workspace]\n')
+            (root / 'src').mkdir()
+            (root / 'src/lib.rs').write_text('#[test] fn marker() { println!("forwarded"); }')
+            output, _ = checker.run('offline', root, ['test', '--lib', '--', '--show-output'])
+            self.assertIn('test marker ... ok', output)
+            self.assertIn('forwarded', output)
+
     def test_release_consumer_rejects_checkout_or_registry_fallback(self):
         gate = gate_module()
         with tempfile.TemporaryDirectory() as td:
@@ -153,8 +168,9 @@ class ConsumerGateContracts(unittest.TestCase):
                     else:
                         self.assertIsNone(dependency, 'pure ABI must not acquire the trace dependency')
 
-    def runtime_receipt(self, passed, failed=0, ignored=0):
+    def runtime_receipt(self, passed, failed=0, ignored=0, fault=None):
         gate = gate_module()
+        calls = []
         class Check(gate.Check):
             def metadata(self, name, consumer, native, patched, pure_abi=False, locked=False, remote=False,
                          blocking=False, startup=False):
@@ -162,14 +178,37 @@ class ConsumerGateContracts(unittest.TestCase):
                     self.resolutions.append(dict(name=name, tokio=[dict(version='1.53.3', source=None)]))
 
             def run(self, name, consumer, arguments, expected=0):
+                calls.append((name, arguments))
+                lock = consumer / 'Cargo.lock'
                 if name == 'newer-lock-seed':
-                    return json.dumps(dict(packages=[dict(name='tokio', version='1.53.2', source='registry+fixture')])), ''
+                    lock.write_bytes(b'original')
+                    return json.dumps(dict(packages=[dict(name='tokio', id='old', version='1.53.2',
+                                                          source='registry+fixture')])), ''
+                if name == 'newer-lock-select-patch':
+                    lock.write_bytes(b'selected')
+                if name == 'rollback-resolve':
+                    if lock.read_bytes() != b'original' or '=1.53.2' not in (consumer / 'Cargo.toml').read_text():
+                        raise AssertionError('original pair was not restored')
+                    identity = 'wrong' if fault == name else 'old'
+                    return json.dumps(dict(packages=[dict(name='tokio', id=identity)])), ''
                 if name == 'newer-lock-patched-not-selected':
                     return '', '--locked requires lock file update'
+                if name.endswith('-loader'):
+                    if not (consumer / 'tests/native_loader_roundtrip.rs').is_file():
+                        raise AssertionError('loader probe missing')
+                    marker = 'external loader verified both drains, replies, quarantines and finalizers'
+                    return '\n'.join(['running 1 test', 'test external_loader_roundtrip ... ok', 'successes:',
+                                      '---- external_loader_roundtrip stdout ----', '' if fault == name else marker,
+                                      'successes:', '    external_loader_roundtrip',
+                                      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                                      '0 filtered out; finished in 0.05s']), ''
                 if name.endswith('-progress'):
                     summary = (f'test result: ok. {passed} passed; {failed} failed; {ignored} ignored; '
                                '0 measured; 0 filtered out; finished in 2s')
-                    return '\n'.join([*native_cases(), summary]), ''
+                    cases = native_cases()
+                    if name == fault:
+                        cases.pop()
+                    return '\n'.join([*cases, summary]), ''
                 return '', ''
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -178,10 +217,31 @@ class ConsumerGateContracts(unittest.TestCase):
                                             target_dir=directory / 'target', offline=True,
                                             resolution_only=False))
             with patch.object(gate.platform, 'system', return_value='Linux'), patch.object(gate.platform, 'libc_ver', return_value=('glibc', 'fixture')):
-                checker.execute()
+                try:
+                    checker.execute()
+                finally:
+                    consumer = checker.output / 'consumers/newer-registry-lock'
+                    self.assertEqual((consumer / 'Cargo.lock').read_bytes(), b'selected')
+                    self.assertIn('parrot-native-progress', (consumer / 'Cargo.toml').read_text())
+        return calls
 
     def test_runtime_gate_accepts_the_complete_extended_suite(self):
-        self.runtime_receipt(16)
+        calls = self.runtime_receipt(16)
+        stages = [(name, command) for name, command in calls if '--target-dir' in command]
+        self.assertEqual([name for name, _ in stages],
+                         ['newer-lock-selected-run', 'newer-lock-selected-loader', 'newer-lock-selected-progress',
+                          'rollback-run', 'rollback-loader', 'reapplied-run', 'reapplied-loader', 'reapplied-progress'])
+        self.assertTrue(all('--locked' in cmd for _, cmd in stages))
+        self.assertEqual(len({cmd[cmd.index('--target-dir')+1] for _, cmd in stages}), 3)
+
+    def test_migration_checks_both_native_suites_and_restored_runtime(self):
+        for fault in ('newer-lock-selected-loader', 'rollback-loader', 'reapplied-loader'):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, 'loader receipt'):
+                self.runtime_receipt(16, fault=fault)
+        for fault in ('newer-lock-selected-progress', 'rollback-resolve', 'reapplied-progress'):
+            reason = 'different Tokio' if fault == 'rollback-resolve' else 'contracts must execute'
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, reason):
+                self.runtime_receipt(16, fault=fault)
 
     def test_runtime_gate_rejects_partial_failed_or_ignored_suites(self):
         for counts in [(8, 0, 0), (15, 0, 0), (16, 1, 0), (16, 0, 1)]:

@@ -55,6 +55,31 @@ cannot protect a production host after a lock update. Without `--native-package`
 the command checks the shared Tokio source identity only. Keep the Linux runtime
 tests in the deployment pipeline as well.
 
+## Migration rehearsal
+
+On Linux GNU with a C compiler, run this from the Parrot checkout. Use
+fresh output paths. To exercise a release candidate, add `--verified-dir`
+with the output of the [release rehearsal](scripts/release/README.md).
+
+```sh
+python3 -B scripts/check_native_runtime_dependency.py \
+  --output-dir /tmp/parrot-native-receipts --target-dir /tmp/parrot-native-target
+```
+
+The external ABI example starts from a registry Tokio 1.53.2 lock. The
+check selects the reviewed patch, restores the original manifest and lock,
+then reapplies the selected pair. Each phase uses its own build directory.
+The pairs under `migration/` must match byte for byte after restoration.
+Each phase loads a private C fixture twice through the public Parrot ABI.
+The test checks binary replies, quarantine, explicit and automatic drain,
+destruction and finalizer completion. Both patched phases additionally run
+all 16 progress tests while an independent C finalizer holds the loader lock.
+
+The registry rollback checks synchronous loading only. It cannot certify
+runtime progress during concurrent unload. Production rollback for a native
+host still needs the previously validated patched application and runtime.
+The `--resolution-only` mode skips compilation, loading and rollback.
+
 ## Maintenance
 
 1. Keep the previously validated application, lockfile and archive as a set.

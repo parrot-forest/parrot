@@ -22,6 +22,17 @@ CASES = {
 }
 
 
+def verify_loader(output):
+    marker = 'external loader verified both drains, replies, quarantines and finalizers'
+    lines = [s for s in output.splitlines() if s]
+    if (lines[:-1] != ['running 1 test', 'test external_loader_roundtrip ... ok', 'successes:',
+                       '---- external_loader_roundtrip stdout ----', marker,
+                       'successes:', '    external_loader_roundtrip']
+            or not re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                                r'0 filtered out; finished in \d+(?:\.\d+)?s', lines[-1])):
+        raise RuntimeError('missing or inconsistent external loader receipt')
+
+
 def verify_native(output):
     lines = output.strip().splitlines()
     passed = re.findall(r'^test (\S+) \.\.\. ok$', output, re.M)
