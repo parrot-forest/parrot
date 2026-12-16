@@ -14,7 +14,16 @@ import time
 import urllib.error
 import urllib.request
 
-from check_release_archives import MANIFESTS, prepare_source, release_plan, require
+from check_release_archives import MANIFESTS, prepare_source, release_plan, require, unpack
+from release_inventory import inventory
+
+
+def verify_inventory(verified, versions, hashes, source):
+    with tempfile.TemporaryDirectory(prefix='parrot-inventory-') as temp:
+        folders = {name: unpack(verified / f'{name}-{version}.crate', Path(temp), name, version)
+                   for name, version in versions.items()}
+        require((verified / 'release.cdx.json').read_bytes() ==
+                inventory(folders, hashes, (source / 'Cargo.lock').read_text()), 'release inventory mismatch')
 
 
 def published(name, version, checksum):
@@ -53,6 +62,7 @@ def publish(verified):
         env.pop('CARGO_REGISTRY_TOKEN', None)
         expected = json.loads((verified / 'source.json').read_bytes())
         require(prepare_source(source, env) == expected, 'release commit or lockfile changed')
+        verify_inventory(verified, versions, hashes, source)
         pending = []
         for name, version in versions.items():
             checksum = hashes[f'{name}-{version}.crate']

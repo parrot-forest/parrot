@@ -15,6 +15,7 @@ import time
 import tomllib
 
 from release_registry import install
+from release_inventory import checked_graph, inventory, release_graph
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_LOCK = ROOT / 'scripts/release/Cargo.lock'
@@ -74,6 +75,9 @@ def prepare_source(directory, env, *, refresh=False):
     commit = git('rev-parse', 'HEAD').decode().strip()
     require(not git('status', '--porcelain', '--untracked-files=all', '--', *inputs),
             'commit the release inputs before packaging')
+    if not refresh:
+        pinned = git('show', f'{commit}:scripts/release/Cargo.lock')
+        require(pinned == RELEASE_LOCK.read_bytes(), 'commit the release lock before packaging')
     directory.mkdir()
     archive = directory.parent / 'inputs.tar'
     git('archive', '--format=tar', '--output', str(archive), commit, '--', *inputs)
@@ -93,24 +97,12 @@ def prepare_source(directory, env, *, refresh=False):
                        env=env, check=True)
         shutil.copyfile(directory / 'Cargo.lock', RELEASE_LOCK)
     else:
-        shutil.copyfile(RELEASE_LOCK, directory / 'Cargo.lock')
-    return {'commit': commit, 'release_lock': hashlib.sha256(RELEASE_LOCK.read_bytes()).hexdigest()}
+        (directory / 'Cargo.lock').write_bytes(pinned)
+    return {'commit': commit, 'release_lock': hashlib.sha256((directory / 'Cargo.lock').read_bytes()).hexdigest()}
 
 
 def check_lock(folder, hashes):
-    packages = tomllib.loads((folder / 'Cargo.lock').read_text())['package']
-    roots = []
-    for dep in packages:
-        name = dep['name']
-        identifier = f"{name}-{dep['version']}"
-        if 'source' not in dep:
-            roots.append(identifier)
-        elif name.startswith('parrot-'):
-            filename = identifier + '.crate'
-            require(dep['source'] == REGISTRY and filename in hashes
-                    and dep.get('checksum') == hashes[filename],
-                    f'{folder.name}: wrong archive referenced by lockfile: {identifier}')
-    require(roots == [folder.name], f'{folder.name}: unexpected lockfile roots')
+    checked_graph(folder, hashes, release_graph(RELEASE_LOCK.read_text()))
 
 
 def unpack(path, destination, name, version):
@@ -264,8 +256,7 @@ def verify(output, offline, optimized=False):
             path = target / 'package' / f'{name}-{version}.crate'
             folders[name] = unpack(path, root, name, version)
             hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        for folder in folders.values():
-            check_lock(folder, hashes)
+        sbom = inventory(folders, hashes, (source / 'Cargo.lock').read_text())
         print(f'Checked {len(folders)} embedded lockfiles')
         vendor = [p.name for name, p in folders.items() if MANIFESTS[name].startswith('vendor/')]
         members = [p.name for p in folders.values() if p.name not in vendor]
@@ -274,7 +265,7 @@ def verify(output, offline, optimized=False):
         for name, folder in folders.items():
             workspace.append(f'{name} = {{ path = "{folder.name}" }}')
         (root / 'Cargo.toml').write_text('\n'.join(workspace) + '\n')
-        shutil.copyfile(RELEASE_LOCK, root / 'Cargo.lock')
+        shutil.copyfile(source / 'Cargo.lock', root / 'Cargo.lock')
         env['CARGO_TARGET_DIR'] = str(Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve())
         def cargo(*args, capture=False):
             return subprocess.run(['cargo', *args], cwd=root, env=env, check=True,
@@ -290,6 +281,7 @@ def verify(output, offline, optimized=False):
                          prefix, env, optimized)
         exercise_install(prefix, env)
         (output / 'installation.json').write_text(json.dumps(report, indent=2) + '\n')
+        (output / 'release.cdx.json').write_bytes(sbom)
         (output / 'Cargo.lock').write_bytes((root / 'Cargo.lock').read_bytes())
         for filename in hashes:
             shutil.copyfile(target / 'package' / filename, output / filename)

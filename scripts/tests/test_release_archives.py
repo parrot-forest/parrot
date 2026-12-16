@@ -17,9 +17,23 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
     import check_release_archives as archives
     import publish_crates as release
     import release_registry as registry
+    import release_inventory as inventory
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_uncommitted_release_lock_is_not_used_for_packaging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lock = root / 'uncommitted.lock'
+            lock.write_bytes(b'changed locally')
+            git = self.enterContext(patch.object(archives.subprocess, 'check_output',
+                                                 side_effect=[b'abc\n', b'', b'committed']))
+            with patch.object(archives, 'RELEASE_LOCK', lock), \
+                    self.assertRaisesRegex(ValueError, 'commit the release lock'):
+                archives.prepare_source(root / 'source', dict(os.environ))
+            self.assertEqual(git.call_args.args[0], ['git', 'show', 'abc:scripts/release/Cargo.lock'])
+            self.assertFalse((root / 'source').exists())
+
     def test_complete_plan_excludes_private_runtime_and_demos(self):
         names = list(archives.release_plan())
         self.assertEqual(len(names), 12)
@@ -77,8 +91,12 @@ class ArchiveTests(unittest.TestCase):
             lock = folder / 'Cargo.lock'
             hashes = {'parrot-flume-1.crate': 'new'}
             entries = ('[[package]]\nname = "parrot-api"\nversion = "1"\n'
+                       'dependencies = ["parrot-flume"]\n'
                        '[[package]]\nname = "parrot-flume"\nversion = "1"\n'
                        f'source = "{archives.REGISTRY}"\nchecksum = "new"\n')
+            pinned = folder / 'pinned'
+            pinned.write_text(entries.split('source')[0])
+            self.enterContext(patch.object(archives, 'RELEASE_LOCK', pinned))
             lock.write_text(entries)
             archives.check_lock(folder, hashes)
             for bad in (entries.replace('new', 'old'), entries.replace('"1"', '"2"'),
@@ -92,6 +110,71 @@ class ArchiveTests(unittest.TestCase):
                                 env={}, text=True, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('--publish', result.stderr)
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name) / 'parrot-demo-1'
+        self.folder.mkdir()
+        self.folders = {'parrot-demo': self.folder}
+        self.hashes = {'parrot-demo-1.crate': 'f' * 64}
+        self.lock = self.folder / 'Cargo.lock'
+        self.root = ('[[package]]\nname="parrot-demo"\nversion="1"\n'
+                     'dependencies=["dep 1", "dep 2+build"]\n')
+        self.dep = ('[[package]]\nname="dep"\nversion="1"\n'
+                    f'source="{archives.REGISTRY}"\nchecksum="{"a"*64}"\n')
+        self.other = self.dep.replace('"1"', '"2+build"').replace('a'*64, 'b'*64)
+        self.pinned = self.root + self.dep + self.other
+
+    def build(self, text):
+        self.lock.write_text(text)
+        return inventory.inventory(self.folders, self.hashes, self.pinned)
+
+    def test_stable_cyclonedx_graph_with_versions_and_checksums(self):
+        raw = self.build(self.pinned)
+        self.assertEqual(raw, self.build(self.other + self.dep + self.root))
+        doc = json.loads(raw)
+        self.assertEqual((doc['bomFormat'], doc['specVersion']), ('CycloneDX', '1.5'))
+        ids = ['pkg:cargo/dep@1', 'pkg:cargo/dep@2%2Bbuild', 'pkg:cargo/parrot-demo@1']
+        for index, item in enumerate(doc['components']):
+            self.assertEqual(item['purl'], ids[index])
+            self.assertEqual(item['bom-ref'], item['purl'])
+            self.assertEqual(item['hashes'], [{'alg': 'SHA-256', 'content': 'abf'[index]*64}])
+        self.assertEqual(doc['dependencies'], [
+            {'ref': ref, 'dependsOn': ids[:2] if ref == ids[-1] else []} for ref in ids])
+
+    def test_invalid_graph_or_registry_identity_is_rejected(self):
+        for bad in (self.pinned + self.dep, self.root + self.dep,
+                    self.pinned.replace('"dep 1"', '"dep"'),
+                    self.pinned.replace('"dep 1"', '"dep 2+build"'),
+                    self.pinned.replace('"dep 1", ', ''),
+                    self.pinned.replace(archives.REGISTRY, 'git+elsewhere'),
+                    self.pinned.replace('a'*64, 'c'*64),
+                    self.pinned.replace('2+build', '3'),
+                    self.pinned + 'dependencies=["dep 1"]\n',
+                    self.root.split('dependencies')[0]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.build(bad)
+
+    def test_publish_recomputes_inventory_from_real_archive_members(self):
+        output = self.folder.parent
+        (output / 'Cargo.lock').write_text(self.pinned)
+        crate = output / 'parrot-demo-1.crate'
+        with tarfile.open(crate, 'w:gz') as archive:
+            for filename, text in [('Cargo.lock', self.pinned),
+                                   ('Cargo.toml', '[package]\nname="parrot-demo"\nversion="1"\n')]:
+                entry = tarfile.TarInfo('parrot-demo-1/' + filename)
+                entry.size = len(text.encode())
+                archive.addfile(entry, io.BytesIO(text.encode()))
+        self.hashes[crate.name] = hashlib.sha256(crate.read_bytes()).hexdigest()
+        document = output / 'release.cdx.json'
+        document.write_bytes(self.build(self.pinned))
+        release.verify_inventory(output, {'parrot-demo': '1'}, self.hashes, output)
+        document.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+            release.verify_inventory(output, {'parrot-demo': '1'}, self.hashes, output)
 
 
 class OfflineInstallTests(unittest.TestCase):
@@ -223,6 +306,9 @@ class RegistryTests(unittest.TestCase):
         self.source = {'commit': 'abc', 'release_lock': 'def'}
         (self.root / 'source.json').write_text(json.dumps(self.source))
         self.prepare = self.enterContext(patch.object(release, 'prepare_source', return_value=self.source))
+        # These transaction tests use name-only archive bytes. InventoryTests
+        # exercises real tar members independently of registry calls.
+        self.inventory = self.enterContext(patch.object(release, 'verify_inventory'))
         self.run_cargo = self.enterContext(patch.object(release.subprocess, 'run'))
         self.enterContext(patch.dict(os.environ, CARGO_REGISTRY_TOKEN='not-a-real-token'))
         self.replies = []
@@ -255,6 +341,14 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'registry resolution changed'):
                 release.publish(self.root)
         self.run_cargo.assert_called_once()
+
+    def test_inventory_failure_precedes_any_registry_request(self):
+        self.inventory.side_effect = ValueError('inventory mismatch')
+        with patch.object(release, 'published') as lookup:
+            with self.assertRaisesRegex(ValueError, 'inventory mismatch'):
+                release.publish(self.root)
+            lookup.assert_not_called()
+        self.run_cargo.assert_not_called()
 
     def test_late_conflict_stops_all_uploads(self):
         with patch.object(release, 'published', side_effect=[False, ValueError('conflict')]):

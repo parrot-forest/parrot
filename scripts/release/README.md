@@ -25,9 +25,23 @@ requires this lock. The output lock belongs to the extracted consumer
 workspace and can differ from the release lock.
 
 Packaging skips Cargo's per-package build during the multi-package operation.
-The script checks all embedded Parrot dependency digests, builds from the
-extracted sources and runs quickstart. This stage uses temporary workspace
-path overrides and checks for a single registry Tokio.
+The script checks embedded Parrot dependencies against candidate archives
+and checks third-party versions, registry sources and SHA-256 values against
+the committed release lock. Each embedded dependency must resolve uniquely,
+be reachable from the crate root and have a corresponding edge in the release
+lock. The union of package identities must cover the pinned inventory.
+The script builds the extracted sources with temporary workspace path
+overrides, checks for a single registry Tokio and runs quickstart.
+
+The output includes `release.cdx.json`, a CycloneDX 1.5 inventory of the
+packaged Cargo lockfiles. It records crate package URLs, SHA-256 values and
+the union of dependency edges across all archives. Development and target
+dependencies can appear even when unused by the installed binaries. A local
+workspace dependency omitted by Cargo during packaging contributes no edge
+unless an archive actually records it. Third-party digests come from locked
+registry records. Only the selected installation needs the corresponding
+archive bytes. This inventory covers Cargo packages and does not establish
+binary composition, license compatibility or vulnerability status.
 
 Installation uses a separate, empty Cargo home and build directory. Cargo
 installs the exact version of parrot-node by name with `--frozen`. A local
@@ -44,6 +58,8 @@ The installation receipt records the target, profile and executable digests.
 No package is uploaded. Downloads from the public registry, native plugin
 unload and release signing require separate checks.
 
+The publish step rebuilds the inventory from the verified archives in a fresh
+directory and requires byte equality before any registry lookup or upload.
 Manual CI runs default to rehearsal. Only an explicit live run or a matching
 release tag should have access to the registry token. Review all versions
 before a live run. Any existing release must match the verified bytes exactly,
