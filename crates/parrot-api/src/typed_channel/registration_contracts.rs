@@ -108,3 +108,142 @@ fn broadcast_during_registration_is_observed() {
         .poll(&mut Context::from_waker(&waker))
         .is_ready());
 }
+
+#[derive(Default)]
+struct Counter(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Counter {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn cancellation_after_broadcast_cannot_remove_a_new_registration() {
+    let signal = IsolatedNotify::default();
+    let mut first = signal.notified();
+    let mut second = signal.notified();
+    let noop = std::task::Waker::noop();
+    for waiter in [&mut first, &mut second] {
+        assert!(Pin::new(waiter)
+            .poll(&mut Context::from_waker(noop))
+            .is_pending());
+    }
+    signal.notify_waiters();
+    let count = std::sync::Arc::new(Counter::default());
+    let waker = std::task::Waker::from(count.clone());
+    let mut new = [signal.notified(), signal.notified()];
+    for waiter in &mut new {
+        assert!(Pin::new(&mut *waiter)
+            .poll(&mut Context::from_waker(noop))
+            .is_pending());
+        assert!(Pin::new(waiter)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+    }
+    drop((first, second));
+    signal.notify_waiters();
+    assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+    for mut waiter in new {
+        assert!(Pin::new(&mut waiter)
+            .poll(&mut Context::from_waker(noop))
+            .is_ready());
+    }
+}
+
+#[test]
+fn recycled_first_slot_and_wrapped_id_preserve_other_observers() {
+    use std::sync::{atomic::Ordering, Arc};
+    let signal = IsolatedNotify::default();
+    let counts = std::array::from_fn::<_, 4, _>(|_| Arc::new(Counter::default()));
+    let register = |index: usize| {
+        let mut waiter = signal.notified();
+        let waker = std::task::Waker::from(counts[index].clone());
+        assert!(Pin::new(&mut waiter)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        waiter
+    };
+    let first = register(0);
+    let _second = register(1);
+    drop(first);
+    let _third = register(2);
+    signal.state.lock().unwrap().next_id = u64::MAX;
+    let _fourth = register(3);
+    signal.notify_waiters();
+    assert_eq!(
+        counts.map(|count| count.0.load(Ordering::Relaxed)),
+        [0, 1, 1, 1]
+    );
+}
+
+#[test]
+fn broadcast_racing_registration_observes_generation_or_wakes_exactly_once() {
+    use std::sync::{atomic::Ordering, Arc, Barrier};
+    let signal = IsolatedNotify::default();
+    let barrier = Barrier::new(2);
+    let rounds = if cfg!(miri) { 4 } else { 512 };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..rounds {
+                barrier.wait();
+                signal.notify_waiters();
+                barrier.wait();
+            }
+        });
+        // Finish every rendezvous even if a registration loses its wake.
+        let mut mismatches = 0;
+        for _ in 0..rounds {
+            let count = Arc::new(Counter::default());
+            let waker = std::task::Waker::from(count.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut waiter = signal.notified();
+            barrier.wait();
+            let registered = Pin::new(&mut waiter).poll(&mut cx).is_pending();
+            barrier.wait();
+            if count.0.load(Ordering::Relaxed) != usize::from(registered)
+                || (registered && Pin::new(&mut waiter).poll(&mut cx).is_pending())
+            {
+                mismatches += 1;
+            }
+        }
+        assert_eq!(mismatches, 0);
+    });
+}
+
+#[test]
+fn bulk_cancellation_notifies_only_remaining_observers() {
+    let sizes: &[usize] = if cfg!(any(miri, debug_assertions)) {
+        &[32, 256]
+    } else {
+        &[2048, 8192, 32768]
+    };
+    for &size in sizes {
+        let signal = IsolatedNotify::default();
+        let count = std::sync::Arc::new(Counter::default());
+        let waker = std::task::Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut waiters: Vec<_> = (0..size).map(|_| signal.notified()).collect();
+        for waiter in &mut waiters {
+            assert!(Pin::new(waiter).poll(&mut cx).is_pending());
+        }
+        // Cancel from the back, forcing a linear search to visit every live
+        // registration on implementations without an index.
+        let started = std::time::Instant::now();
+        while waiters.len() > size / 4 {
+            drop(waiters.pop().unwrap());
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(std::sync::Arc::strong_count(&count), 2 + size / 4);
+        signal.notify_waiters();
+        assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), size / 4);
+        for waiter in &mut waiters {
+            assert!(Pin::new(waiter).poll(&mut cx).is_ready());
+        }
+        println!(
+            "registered={size} retained={} cancel_ns={}",
+            size / 4,
+            elapsed.as_nanos()
+        );
+    }
+}

@@ -297,13 +297,15 @@ impl<T> Drop for ManagedReply<T> {
 
 #[derive(Default)]
 struct IsolatedNotifyState {
-    generation: u64,
     next_id: u64,
-    waiters: Vec<(u64, std::task::Waker)>,
+    // A single in-flight ASK needs no allocation for its close observer.
+    first: Option<std::task::Waker>,
+    others: std::collections::BTreeMap<u64, std::task::Waker>,
 }
 
 #[derive(Default)]
 struct IsolatedNotify {
+    generation: std::sync::atomic::AtomicU64,
     state: std::sync::Mutex<IsolatedNotifyState>,
 }
 
@@ -317,11 +319,7 @@ impl IsolatedNotify {
     fn notified(&self) -> IsolatedNotified<'_> {
         IsolatedNotified {
             notify: self,
-            generation: self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation,
+            generation: self.generation.load(Ordering::Acquire),
             waiter_id: None,
         }
     }
@@ -329,10 +327,18 @@ impl IsolatedNotify {
     fn notify_waiters(&self) {
         let waiters = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.generation = state.generation.wrapping_add(1);
-            std::mem::take(&mut state.waiters)
+            let old = std::mem::take(&mut *state);
+            // Writers are serialized by state. Publish the detached batch
+            // without a second atomic read-modify-write on every dequeue.
+            let next = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+            self.generation.store(next, Ordering::Release);
+            old
         };
-        for (_, waker) in waiters {
+        for waker in waiters
+            .first
+            .into_iter()
+            .chain(waiters.others.into_values())
+        {
             TypedChannelState::notify(move || waker.wake());
         }
     }
@@ -355,33 +361,33 @@ impl std::future::Future for IsolatedNotified<'_> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
-        {
-            let state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation != self.generation {
-                return std::task::Poll::Ready(());
-            }
+        if self.notify.generation.load(Ordering::Acquire) != self.generation {
+            return std::task::Poll::Ready(());
         }
         // Cloning may itself notify the waiters. Recheck before installing it.
         let mut next = crate::owned_input::Input::new(cx.waker().clone());
         let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != self.generation {
+        if self.notify.generation.load(Ordering::Relaxed) != self.generation {
             return std::task::Poll::Ready(());
         }
-        let waker = next.take();
-        if let Some(id) = self.waiter_id {
-            if let Some(entry) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
-                let prev = std::mem::replace(&mut entry.1, waker);
-                drop(state);
-                drop(prev);
-            } else {
-                state.waiters.push((id, waker));
+        let id = *self.waiter_id.get_or_insert_with(|| {
+            if state.first.is_none() {
+                return 0;
             }
+            loop {
+                state.next_id = state.next_id.wrapping_add(1);
+                if state.next_id != 0 && !state.others.contains_key(&state.next_id) {
+                    return state.next_id;
+                }
+            }
+        });
+        let previous = if id == 0 {
+            state.first.replace(next.take())
         } else {
-            let id = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            self.waiter_id = Some(id);
-            state.waiters.push((id, waker));
-        }
+            state.others.insert(id, next.take())
+        };
+        drop(state);
+        drop(previous);
         std::task::Poll::Pending
     }
 }
@@ -391,11 +397,16 @@ impl Drop for IsolatedNotified<'_> {
         if let Some(id) = self.waiter_id.take() {
             let removed = {
                 let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-                state
-                    .waiters
-                    .iter()
-                    .position(|(wid, _)| *wid == id)
-                    .map(|pos| state.waiters.swap_remove(pos))
+                // Broadcast detaches all registrations and permits immediate
+                // reuse of their IDs. A stale future owns no slot in this batch.
+                if self.notify.generation.load(Ordering::Relaxed) != self.generation {
+                    return;
+                }
+                if id == 0 {
+                    state.first.take()
+                } else {
+                    state.others.remove(&id)
+                }
             };
             drop(removed);
         }
