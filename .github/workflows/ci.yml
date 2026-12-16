@@ -942,6 +942,7 @@ jobs:
               --ignored --exact --test-threads=2 --show-output --format=pretty --color=never "$@" |
               python3 scripts/require_libtest_cases.py --exact "$@"
           }
+          run_cases deployment_journal deployment_receipt_failure_is_recoverable
           run_cases wasm_admin cli_recovery::entry_crash_after_business_commit
           run_cases directory_cluster_process \
             release_controller::delayed_publish_expires_before_host_observes_successor \

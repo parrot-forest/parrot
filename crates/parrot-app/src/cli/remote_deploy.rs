@@ -18,6 +18,16 @@ mod quorum;
 
 pub(super) struct Controller;
 
+// A closed output pipe must not unwind past remote.shutdown(). Keep normal
+// backpressure for consumers reading large wiring tables and progress lines.
+fn receipt(message: std::fmt::Arguments<'_>) -> Result<(), Error> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{message}")
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("deployment output failed: {e}").into())
+}
+
 #[async_trait::async_trait]
 impl LocalLookup for Controller {
     async fn lookup(&self, _: &str) -> Option<parrot_api::types::BoxedActorRef> {
@@ -367,11 +377,11 @@ pub(super) async fn execute(
                 if let Some(journal) = &mut journal {
                     journal.confirm(_staged.generations).await?;
                 }
-                println!(
+                receipt(format_args!(
                     "staged candidate {} {}",
                     supervisor.desired().name,
                     supervisor.desired().version
-                );
+                ))?;
                 return Ok(());
             }
             #[cfg(unix)]
@@ -419,13 +429,19 @@ pub(super) async fn execute(
                     }
                 }
                 journal.finish_activation().await?;
-                println!("wiring {}", serde_json::to_string(&addresses)?);
-                println!("entrypoints {}", serde_json::to_string(&entries)?);
-                println!(
+                receipt(format_args!(
+                    "wiring {}",
+                    serde_json::to_string(&addresses)?
+                ))?;
+                receipt(format_args!(
+                    "entrypoints {}",
+                    serde_json::to_string(&entries)?
+                ))?;
+                receipt(format_args!(
                     "activated candidate {} {}",
                     supervisor.desired().name,
                     supervisor.desired().version
-                );
+                ))?;
                 return Ok(());
             }
             if matches!(command, Command::Retire) {
@@ -444,13 +460,15 @@ pub(super) async fn execute(
                     .retire_generations(&remote, &inventory, Duration::from_secs(5), ownership)
                     .await?;
                 for (component, node, count) in retired {
-                    println!("retired {component} on {node} ({count} instances)");
+                    receipt(format_args!(
+                        "retired {component} on {node} ({count} instances)"
+                    ))?;
                 }
-                println!(
+                receipt(format_args!(
                     "confirmed retirement for {} {}",
                     supervisor.desired().name,
                     supervisor.desired().version
-                );
+                ))?;
                 return Ok(());
             }
             for _ in 0..=supervisor.desired().components.len() {
@@ -459,19 +477,22 @@ pub(super) async fn execute(
                     .await?;
                 if pass.converged {
                     if !addresses.is_empty() {
-                        println!("wiring {}", serde_json::to_string(&addresses)?);
+                        receipt(format_args!(
+                            "wiring {}",
+                            serde_json::to_string(&addresses)?
+                        ))?;
                     }
-                    println!(
+                    receipt(format_args!(
                         "confirmed desired components for {} {}",
                         supervisor.desired().name,
                         supervisor.desired().version
-                    );
+                    ))?;
                     return Ok(());
                 }
                 let mut deployed = false;
                 for action in &pass.actions {
                     if let ReconcileAction::Deploy { comp, node } = action {
-                        println!("deployed {comp} on {node}");
+                        receipt(format_args!("deployed {comp} on {node}"))?;
                         deployed = true;
                     }
                 }

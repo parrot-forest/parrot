@@ -77,17 +77,25 @@ ca_path="{base}/ca.pem"
     node
 }
 
-async fn run(dir: &Path, command: &str, journal: &str) -> Result<(), String> {
+fn arguments(dir: &Path, command: &str, journal: &str) -> Vec<std::ffi::OsString> {
     let mut args = vec![std::ffi::OsString::from(command)];
     for (flag, name) in [
         ("--config", "controller.toml"),
         ("--inventory", "nodes.toml"),
         ("--manifest", "app.toml"),
-        ("--journal", journal),
     ] {
         args.push(flag.into());
         args.push(dir.join(name).into_os_string());
     }
+    if command != "deploy" {
+        args.push("--journal".into());
+        args.push(dir.join(journal).into_os_string());
+    }
+    args
+}
+
+async fn run(dir: &Path, command: &str, journal: &str) -> Result<(), String> {
+    let args = arguments(dir, command, journal);
     if let Some(binary) = std::env::var_os("PARROT_TEST_APP_BINARY") {
         let result = tokio::time::timeout(
             Duration::from_secs(45),
@@ -100,6 +108,16 @@ async fn run(dir: &Path, command: &str, journal: &str) -> Result<(), String> {
         .unwrap()
         .unwrap();
         if result.status.success() {
+            let expected = match command {
+                "stage" => "staged candidate",
+                "activate" => "activated candidate",
+                "retire" => "confirmed retirement for",
+                "deploy" => "confirmed desired components for",
+                _ => unreachable!(),
+            };
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let receipt = format!("{expected} journal-contract 2.0.0");
+            assert_eq!(stdout.lines().last(), Some(receipt.as_str()), "{stdout}");
             return Ok(());
         }
         assert_eq!(result.status.code(), Some(1));
@@ -123,6 +141,7 @@ async fn bump(node: &RunningNode, name: &str, amount: u64) -> u64 {
 }
 
 enum Fault {
+    ClosedOutput,
     Mirror,
     UnconfirmedActivation,
     MismatchedSequence,
@@ -130,6 +149,57 @@ enum Fault {
     Duplicate,
     Missing,
     PartialPool,
+}
+
+async fn closed_output(root: &Path, node: &RunningNode) {
+    let binary = std::env::var_os("PARROT_TEST_APP_BINARY").expect("build parrot-app first");
+    for verb in ["stage", "activate", "retire", "deploy"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = tokio::process::Command::new(&binary)
+            .args(arguments(root, verb, "live"))
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(45), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{verb}: {error}");
+        assert!(
+            error.contains("[app] deployment output") && !error.contains("panicked"),
+            "{verb}: {error}"
+        );
+        let journal = root.join("live/stage.json");
+        let record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(record["generations"].as_object().unwrap().len(), 2);
+        match verb {
+            "stage" | "activate" => {
+                let before = if verb == "stage" { 0 } else { 10 };
+                assert_eq!(bump(node, "/user/base", 7).await, before + 7);
+                run(root, verb, "live").await.unwrap();
+                assert_eq!(bump(node, "/user/base", 3).await, before + 10);
+                let after: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                assert_eq!(after["attempt"], record["attempt"]);
+                assert_eq!(after["generations"], record["generations"]);
+            }
+            "retire" => {
+                run(root, verb, "live").await.unwrap();
+                for path in ["/user/base", "/user/tail"] {
+                    assert!(node.thread.get_actor_ref(path).is_none());
+                }
+            }
+            "deploy" => {
+                run(root, verb, "live").await.unwrap();
+                assert_eq!(bump(node, "/user/base", 13).await, 13);
+                assert_eq!(bump(node, "/user/tail", 17).await, 17);
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 async fn stop_member(root: &Path, node: &RunningNode, member: &str) {
@@ -184,6 +254,11 @@ async fn check(fault: Fault) {
     }
     for name in ["old", "live", "bad"] {
         fs::create_dir(root.join(name)).unwrap();
+    }
+    if matches!(fault, Fault::ClosedOutput) {
+        closed_output(root, &node).await;
+        node.shutdown().await.unwrap();
+        return;
     }
     if matches!(fault, Fault::Mirror) {
         let spec = format!("{SPEC}\n[[mirrors]]\nsource='base'\nshadow='tail'\n");
@@ -241,7 +316,7 @@ async fn check(fault: Fault) {
     assert_eq!(bump(&node, &base, 17).await, 17);
     assert_eq!(bump(&node, "/user/tail", 31).await, 31);
     let (command, expected, corrupt) = match fault {
-        Fault::Mirror | Fault::UnconfirmedActivation => unreachable!(),
+        Fault::Mirror | Fault::UnconfirmedActivation | Fault::ClosedOutput => unreachable!(),
         Fault::MismatchedSequence => {
             let mut id = [9u8; 16];
             id[..8].copy_from_slice(&1u64.to_be_bytes());
@@ -311,7 +386,11 @@ fn isolated(case: &str, fault: Fault) {
         println!("journal verified {case}");
         return;
     }
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    if matches!(fault, Fault::ClosedOutput) {
+        command.arg("--ignored");
+    }
+    let result = command
         .args(["--exact", case, "--nocapture", "--color=never"])
         .env(CHILD, case)
         .output()
@@ -325,6 +404,15 @@ fn isolated(case: &str, fault: Fault) {
             && log.contains("1 passed; 0 failed; 0 ignored;"),
         "{log}\n{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires a separately built PARROT_TEST_APP_BINARY with parrot-app/host"]
+fn deployment_receipt_failure_is_recoverable() {
+    isolated(
+        "deployment_receipt_failure_is_recoverable",
+        Fault::ClosedOutput,
     );
 }
 
