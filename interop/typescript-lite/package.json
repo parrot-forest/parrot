@@ -6,7 +6,7 @@
   "homepage": "https://github.com/parrot-forest/parrot",
   "repository": {
     "type": "git",
-    "url": "https://github.com/parrot-forest/parrot.git",
+    "url": "git+https://github.com/parrot-forest/parrot.git",
     "directory": "interop/typescript-lite"
   },
   "bugs": {
