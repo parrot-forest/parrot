@@ -14,6 +14,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 pub use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
+#[cfg(test)]
+mod registration_contracts;
+
 struct State<T> {
     queue: VecDeque<T>,
     rx_closed: bool,
@@ -249,17 +252,25 @@ impl<T> Drop for DeferredReceiver<T> {
     fn drop(&mut self) {
         let mut state = self.inner.lock_state();
         state.rx_closed = true;
-        state.waker = None;
+        let waiter = state.waker.take();
         let drained: VecDeque<T> = std::mem::take(&mut state.queue);
         drop(state);
-        drop(drained);
+        // A waiter may own a sender. Separately retire every queued value
+        // even if another destructor panics during cancellation.
+        let mut cleanup = crate::owned_input::Retirement::default();
+        cleanup.release(waiter);
+        for value in drained {
+            cleanup.release(value);
+        }
+        cleanup.finish();
     }
 }
 
 impl<T> DeferredReceiver<T> {
     pub fn close(&mut self) {
-        let mut state = self.inner.lock_state();
-        state.rx_closed = true;
+        // The last sender still notifies the parked receiver after the
+        // subscription owner has released its table lock.
+        self.inner.lock_state().rx_closed = true;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -304,16 +315,37 @@ impl<T> DeferredReceiver<T> {
         }
     }
 
-    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+    fn poll_queue<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        read: impl FnOnce(&mut VecDeque<T>) -> R,
+    ) -> Poll<R> {
         let mut state = self.inner.lock_state();
-        if let Some(value) = state.queue.pop_front() {
-            return Poll::Ready(Some(value));
+        if !state.queue.is_empty() || state.tx_closed || state.rx_closed {
+            return Poll::Ready(read(&mut state.queue));
         }
-        if state.tx_closed || state.rx_closed {
-            return Poll::Ready(None);
+        if state
+            .waker
+            .as_ref()
+            .is_some_and(|old| old.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
         }
-        state.waker = Some(cx.waker().clone());
+        // RawWaker::clone can synchronously send or close the channel.
+        drop(state);
+        let mut waiter = crate::owned_input::Input::new(cx.waker().clone());
+        let mut state = self.inner.lock_state();
+        if !state.queue.is_empty() || state.tx_closed || state.rx_closed {
+            return Poll::Ready(read(&mut state.queue));
+        }
+        let old = state.waker.replace(waiter.take());
+        drop(state);
+        drop(old);
         Poll::Pending
+    }
+
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        self.poll_queue(cx, VecDeque::pop_front)
     }
 
     pub fn poll_recv_many(
@@ -325,23 +357,12 @@ impl<T> DeferredReceiver<T> {
         if limit == 0 {
             return Poll::Ready(0);
         }
-        let mut state = self.inner.lock_state();
-        let mut count = 0;
-        while count < limit {
-            let Some(value) = state.queue.pop_front() else {
-                break;
-            };
-            buffer.push(value);
-            count += 1;
-        }
-        if count > 0 {
-            return Poll::Ready(count);
-        }
-        if state.tx_closed || state.rx_closed {
-            return Poll::Ready(0);
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
+        self.poll_queue(cx, |queue| {
+            let count = limit.min(queue.len());
+            buffer.reserve(count);
+            buffer.extend(queue.drain(..count));
+            count
+        })
     }
 
     pub async fn recv(&mut self) -> Option<T> {

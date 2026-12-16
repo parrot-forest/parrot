@@ -1300,6 +1300,7 @@ mod wake_boundary_contracts {
             let probe = callback(&facade, false, false);
             park(&mut closed, &probe);
             closed.close();
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
             let live = facade.subscribe(key()).await.unwrap();
             assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
             assert!(!probe.locked.load(Ordering::SeqCst));

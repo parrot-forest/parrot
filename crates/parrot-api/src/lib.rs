@@ -108,6 +108,8 @@ pub mod trace;
 pub mod typed;
 pub mod typed_channel;
 pub mod types;
+#[cfg(test)]
+mod waker_probe;
 mod watch_input;
 
 pub use actor::{

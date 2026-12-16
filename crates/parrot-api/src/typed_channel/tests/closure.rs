@@ -63,38 +63,52 @@ async fn check(managed: bool, fail: bool, publish: bool) {
         other => panic!("unexpected result at closure: {other:?}"),
     }
 }
-#[tokio::test]
-async fn managed_value_published_before_seal_in_same_poll() {
-    check(true, false, true).await;
+// The contracts only need timers. Avoid registering an I/O driver in Miri.
+fn run(future: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(future);
 }
-#[tokio::test]
-async fn managed_error_published_before_seal_in_same_poll() {
-    check(true, true, true).await;
+
+#[test]
+fn managed_value_published_before_seal_in_same_poll() {
+    run(check(true, false, true));
 }
-#[tokio::test]
-async fn raw_value_published_before_seal_in_same_poll() {
-    check(false, false, true).await;
+#[test]
+fn managed_error_published_before_seal_in_same_poll() {
+    run(check(true, true, true));
 }
-#[tokio::test]
-async fn raw_error_published_before_seal_in_same_poll() {
-    check(false, true, true).await;
+#[test]
+fn raw_value_published_before_seal_in_same_poll() {
+    run(check(false, false, true));
 }
-#[tokio::test]
-async fn seal_without_a_reply_does_not_wait_for_disconnect() {
-    for managed in [true, false] {
-        tokio::time::timeout(Duration::from_secs(2), check(managed, false, false))
-            .await
-            .unwrap();
-    }
+#[test]
+fn raw_error_published_before_seal_in_same_poll() {
+    run(check(false, true, true));
+}
+#[test]
+fn seal_without_a_reply_does_not_wait_for_disconnect() {
+    run(async {
+        for managed in [true, false] {
+            tokio::time::timeout(Duration::from_secs(2), check(managed, false, false))
+                .await
+                .unwrap();
+        }
+    });
 }
 
 #[derive(Default)]
 struct LastRegistration {
     drops: Arc<std::sync::atomic::AtomicUsize>,
+    wakes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::task::Wake for LastRegistration {
-    fn wake(self: Arc<Self>) {}
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for LastRegistration {
@@ -122,6 +136,7 @@ async fn retire(with_lifecycle: bool, timed: bool, cancel: bool, failure: bool) 
     };
     let registration = Arc::new(LastRegistration::default());
     let drops = registration.drops.clone();
+    let wakes = registration.wakes.clone();
     let waker = Waker::from(registration);
     let mut ask = Box::pin(actor.ask_checked(
         BenchMsg::Echo(99),
@@ -159,31 +174,34 @@ async fn retire(with_lifecycle: bool, timed: bool, cancel: bool, failure: bool) 
         }
     }
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), usize::from(!cancel));
 }
 
-#[tokio::test]
-async fn closure_wait_retirement_preserves_business_error() {
-    retire(true, false, false, true).await;
+#[test]
+fn closure_wait_retirement_preserves_business_error() {
+    run(retire(true, false, false, true));
 }
 
-#[tokio::test]
-async fn closure_wait_retirement_vetoes_success() {
-    retire(true, false, false, false).await;
+#[test]
+fn closure_wait_retirement_vetoes_success() {
+    run(retire(true, false, false, false));
 }
 
-#[tokio::test]
-async fn timer_retirement_preserves_business_error() {
-    retire(false, true, false, true).await;
+#[test]
+fn timer_retirement_preserves_business_error() {
+    run(retire(false, true, false, true));
 }
 
-#[tokio::test]
-async fn timer_retirement_vetoes_success() {
-    retire(false, true, false, false).await;
+#[test]
+fn timer_retirement_vetoes_success() {
+    run(retire(false, true, false, false));
 }
 
-#[tokio::test]
-async fn cancellation_contains_waiter_retirement() {
-    for (lifecycle, timed) in [(true, false), (false, true), (true, true)] {
-        retire(lifecycle, timed, true, false).await;
-    }
+#[test]
+fn cancellation_contains_waiter_retirement() {
+    run(async {
+        for (lifecycle, timed) in [(true, false), (false, true), (true, true)] {
+            retire(lifecycle, timed, true, false).await;
+        }
+    });
 }

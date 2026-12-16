@@ -456,6 +456,17 @@ jobs:
               typed_channel::tests::closure::seal_without_a_reply_does_not_wait_for_disconnect \
               typed_channel::tests::closure::timer_retirement_preserves_business_error \
               typed_channel::tests::closure::timer_retirement_vetoes_success
+          cargo +nightly miri test --locked -p parrot-api --lib -- deferred_mpsc::registration_contracts:: typed_channel::registration_contracts:: --show-output |
+            python3 scripts/require_libtest_cases.py \
+              deferred_mpsc::registration_contracts::cancelling_a_queue_retires_all_values_before_resuming_the_first_failure \
+              deferred_mpsc::registration_contracts::registration_rechecks_a_send_inside_waker_clone \
+              deferred_mpsc::registration_contracts::replaced_and_closed_waiters_retire_after_unlock \
+              deferred_mpsc::registration_contracts::last_sender_wakes_closed_receiver_once \
+              typed_channel::registration_contracts::unread_reply_and_waiter_are_retired_independently_after_unlock \
+              typed_channel::registration_contracts::reply_during_registration_is_ready_and_consumed_once \
+              typed_channel::registration_contracts::published_reply_has_no_second_sender \
+              typed_channel::registration_contracts::completed_broadcast_needs_no_registration \
+              typed_channel::registration_contracts::broadcast_during_registration_is_observed
 
       - name: Check mixed mailbox handoffs and receiver notifications
         env:

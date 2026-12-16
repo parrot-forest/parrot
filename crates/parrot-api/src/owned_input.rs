@@ -1,6 +1,30 @@
 //! Direct API inputs remain owned outside borrowed user callback unwind scopes.
 use crate::{errors::ActorError, types::ActorResult};
 
+/// Drain independent owners even after a destructor panics. Keep an existing
+/// unwind or resume the first failure with its original payload after cleanup.
+#[derive(Default)]
+pub(crate) struct Retirement(Option<Box<dyn std::any::Any + Send>>);
+
+impl Retirement {
+    pub(crate) fn release<T>(&mut self, value: T) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+        {
+            if self.0.is_none() && !std::thread::panicking() {
+                self.0 = Some(payload);
+            } else {
+                let _ = panic_error(payload);
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(first) = self.0 {
+            std::panic::resume_unwind(first);
+        }
+    }
+}
+
 pub(crate) fn call<T>(callback: impl FnOnce() -> T) -> ActorResult<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).map_err(panic_error)
 }

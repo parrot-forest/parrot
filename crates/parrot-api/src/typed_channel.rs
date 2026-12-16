@@ -153,11 +153,14 @@ struct ManagedReplyInner<T> {
     state: std::sync::Mutex<ManagedReplyState<T>>,
 }
 
+#[cfg(test)]
+mod registration_contracts;
+
 struct ManagedReplyState<T> {
     value: Option<ActorResult<T>>,
     tx_closed: bool,
     rx_closed: bool,
-    waker: Option<std::task::Waker>,
+    waker: Option<std::sync::Arc<std::task::Waker>>,
 }
 
 #[doc(hidden)]
@@ -166,7 +169,6 @@ pub struct ManagedReply<T>(Option<std::sync::Arc<ManagedReplyInner<T>>>);
 #[doc(hidden)]
 pub struct ManagedReplyReceiver<T> {
     inner: std::sync::Arc<ManagedReplyInner<T>>,
-    retained_waker: Option<std::task::Waker>,
 }
 
 impl<T> Unpin for ManagedReplyReceiver<T> {}
@@ -191,27 +193,29 @@ impl<T> std::future::Future for ManagedReplyReceiver<T> {
     type Output = Result<ActorResult<T>, ()>;
 
     fn poll(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
+        // Keep the original registration until receiver retirement. A sender
+        // takes an Arc reference without invoking the executor under the lock.
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = state.value.take() {
-            let waker = state.waker.take();
-            drop(state);
-            if waker.is_some() {
-                self.retained_waker = waker;
-            }
-            return std::task::Poll::Ready(Ok(value));
-        }
         if state.tx_closed {
-            let waker = state.waker.take();
-            drop(state);
-            if waker.is_some() {
-                self.retained_waker = waker;
-            }
-            return std::task::Poll::Ready(Err(()));
+            return std::task::Poll::Ready(state.value.take().ok_or(()));
         }
-        let previous = state.waker.replace(cx.waker().clone());
+        if state
+            .waker
+            .as_ref()
+            .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            return std::task::Poll::Pending;
+        }
+        drop(state);
+        let mut next = crate::owned_input::Input::new(std::sync::Arc::new(cx.waker().clone()));
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.tx_closed {
+            return std::task::Poll::Ready(state.value.take().ok_or(()));
+        }
+        let previous = state.waker.replace(next.take());
         drop(state);
         drop(previous);
         std::task::Poll::Pending
@@ -220,14 +224,15 @@ impl<T> std::future::Future for ManagedReplyReceiver<T> {
 
 impl<T> Drop for ManagedReplyReceiver<T> {
     fn drop(&mut self) {
-        let waker = {
+        let (value, waker) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.rx_closed = true;
-            let _ = state.value.take();
-            state.waker.take()
+            (state.value.take(), state.waker.take())
         };
-        drop(waker);
-        drop(self.retained_waker.take());
+        let mut cleanup = crate::owned_input::Retirement::default();
+        cleanup.release(value);
+        cleanup.release(waker);
+        cleanup.finish();
     }
 }
 
@@ -244,10 +249,7 @@ impl<T> ManagedReply<T> {
         });
         (
             Self(Some(std::sync::Arc::clone(&inner))),
-            ManagedReplyReceiver {
-                inner,
-                retained_waker: None,
-            },
+            ManagedReplyReceiver { inner },
         )
     }
 
@@ -260,10 +262,14 @@ impl<T> ManagedReply<T> {
                 return Err(reply);
             }
             state.value = Some(reply);
+            state.tx_closed = true;
             state.waker.clone()
         };
         if let Some(waker) = waker {
-            waker.wake_by_ref();
+            // A reentrant wake can drop the receiver and leave this as the
+            // final reference. Contain its destructor on callback unwind.
+            let waker = crate::owned_input::Input::new(waker);
+            waker.value().wake_by_ref();
         }
         Ok(())
     }
@@ -278,10 +284,11 @@ impl<T> Drop for ManagedReply<T> {
                 state.waker.clone()
             };
             if let Some(waker) = waker {
+                let waker = crate::owned_input::Input::new(waker);
                 if std::thread::panicking() {
-                    let _ = crate::owned_input::call(|| waker.wake_by_ref());
+                    let _ = crate::owned_input::call(|| waker.value().wake_by_ref());
                 } else {
-                    waker.wake_by_ref();
+                    waker.value().wake_by_ref();
                 }
             }
         }
@@ -348,11 +355,19 @@ impl std::future::Future for IsolatedNotified<'_> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
+        {
+            let state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != self.generation {
+                return std::task::Poll::Ready(());
+            }
+        }
+        // Cloning may itself notify the waiters. Recheck before installing it.
+        let mut next = crate::owned_input::Input::new(cx.waker().clone());
         let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation != self.generation {
             return std::task::Poll::Ready(());
         }
-        let waker = cx.waker().clone();
+        let waker = next.take();
         if let Some(id) = self.waiter_id {
             if let Some(entry) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
                 let prev = std::mem::replace(&mut entry.1, waker);
@@ -376,11 +391,11 @@ impl Drop for IsolatedNotified<'_> {
         if let Some(id) = self.waiter_id.take() {
             let removed = {
                 let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id) {
-                    Some(state.waiters.swap_remove(pos))
-                } else {
-                    None
-                }
+                state
+                    .waiters
+                    .iter()
+                    .position(|(wid, _)| *wid == id)
+                    .map(|pos| state.waiters.swap_remove(pos))
             };
             drop(removed);
         }

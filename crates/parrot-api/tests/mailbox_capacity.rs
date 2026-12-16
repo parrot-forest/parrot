@@ -272,15 +272,20 @@ fn sibling_waker_panic_cannot_revoke_a_claimed_stream_item() {
     sibling_wake(true);
 }
 
-struct LastReader(Arc<AtomicUsize>);
+struct LastReader {
+    drops: Arc<AtomicUsize>,
+    wakes: Arc<AtomicUsize>,
+}
 
 impl Wake for LastReader {
-    fn wake(self: Arc<Self>) {}
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for LastReader {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.drops.fetch_add(1, Ordering::SeqCst);
         panic!("receiver registration retired");
     }
 }
@@ -289,11 +294,15 @@ fn retire_reader(stream: bool, unwinding: bool) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let (tx, rx) = bounded::<u8>(0);
     let drops = Arc::new(AtomicUsize::new(0));
+    let wakes = Arc::new(AtomicUsize::new(0));
     let result = catch_unwind(AssertUnwindSafe(|| {
         use futures::StreamExt;
         let mut receive = rx.recv_async();
         let mut items = rx.stream();
-        let waker = Waker::from(Arc::new(LastReader(drops.clone())));
+        let waker = Waker::from(Arc::new(LastReader {
+            drops: drops.clone(),
+            wakes: wakes.clone(),
+        }));
         if stream {
             assert!(poll(&mut items.next(), &waker).is_pending());
         } else {
@@ -312,6 +321,7 @@ fn retire_reader(stream: bool, unwinding: bool) {
     };
     assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&expected));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert_eq!(tx.try_send(1), Err(TrySendError::Full(1)));
     let mut next = rx.recv_async();
     assert!(poll(&mut next, Waker::noop()).is_pending());
@@ -371,7 +381,10 @@ fn temporary_registration(drops: &Arc<AtomicUsize>) -> Waker {
         // SAFETY: borrow the original Arc count, leaving it for wake or drop.
         let source =
             std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(data.cast::<AtomicUsize>()) });
-        RawWaker::from(Arc::new(LastReader(Arc::clone(&source))))
+        RawWaker::from(Arc::new(LastReader {
+            drops: Arc::clone(&source),
+            wakes: Arc::new(AtomicUsize::new(0)),
+        }))
     }
     unsafe fn release(data: *const ()) {
         // SAFETY: both consuming operations release the one original count.
