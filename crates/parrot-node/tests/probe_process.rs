@@ -262,15 +262,23 @@ async fn config_path_retains_a_literal_option_prefix() {
     assert_eq!(remaining, 4, "probe leaked its temporary actors");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn non_utf8_config_path_is_used_verbatim() {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    check_config_path(OsStr::from_bytes(b"client-\xff.toml")).await;
+}
+
+#[tokio::test]
+async fn unicode_config_path_with_spaces_is_used_verbatim() {
+    check_config_path(std::ffi::OsStr::new("client \u{03b1}.toml")).await;
+}
+
+async fn check_config_path(filename: &std::ffi::OsStr) {
+    use std::ffi::OsString;
     let mut node = Node::start("path-target", "").await;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory
-        .path()
-        .join(OsString::from_vec(b"client-\xff.toml".to_vec()));
+    let path = directory.path().join(filename);
     std::fs::write(
         &path,
         "[remote.node]\nnode_id='path-probe'\n[remote.security]\nmode='insecure-development'\n",
