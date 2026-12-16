@@ -15,6 +15,7 @@ from unittest.mock import patch
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import check_release_archives as archives
     import publish_crates as release
+    import release_registry as registry
 
 
 class ArchiveTests(unittest.TestCase):
@@ -61,6 +62,7 @@ class ArchiveTests(unittest.TestCase):
         rehearsal, publish = workflow.split('- name: Publish the verified Rust release')
         self.assertIn('default: true', rehearsal)
         self.assertIn('scripts/check_release_archives.py', rehearsal)
+        self.assertIn('scripts/check_release_archives.py --release-install', rehearsal)
         self.assertNotIn('CARGO_REGISTRY_TOKEN', rehearsal)
         self.assertNotIn('scripts/publish_crates.py', rehearsal)
         self.assertIn("github.event.inputs.dry_run == 'false'", publish)
@@ -89,6 +91,68 @@ class ArchiveTests(unittest.TestCase):
                                 env={}, text=True, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('--publish', result.stderr)
+
+
+class OfflineInstallTests(unittest.TestCase):
+    def test_exact_sparse_entry_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'index'
+            record = dict(name='tokio', vers='1.0.0', cksum='good', yanked=False)
+
+            def lookup(entries):
+                path.write_bytes(b'header\0' + b''.join(
+                    b'1.0.0\0' + json.dumps(entry).encode() + b'\0' for entry in entries))
+                return registry.cached_entry(path, 'tokio', '1.0.0', 'good')
+
+            self.assertEqual(json.loads(lookup([record])), record)
+            for entries in ([], [record, record], [dict(record, name='else')],
+                            [dict(record, vers='1.2.0')], [dict(record, yanked=True)],
+                            [dict(record, cksum='stale')]):
+                with self.subTest(entries=entries), self.assertRaises(ValueError):
+                    lookup(entries)
+
+    def test_registry_archive_must_agree_with_verified_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            name = 'parrot-node'
+            path = root / 'tmp-registry/index' / registry.index_path(name)
+            path.parent.mkdir(parents=True)
+            digest = hashlib.sha256(b'verified').hexdigest()
+            path.write_text(json.dumps(dict(name=name, vers='1', cksum=digest)))
+            filename = 'parrot-node-1.crate'
+            (root / filename).write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'archive changed'):
+                registry.stage(root / 'registry', root, {name: '1'}, {filename: digest},
+                               root / 'unused', root / 'unused')
+
+    def test_installed_identity_profile_and_all_executables(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td)
+            binaries = prefix / 'bin'
+            binaries.mkdir()
+            for binary in registry.BINS:
+                path = binaries / binary
+                path.write_bytes(binary.encode())
+                path.chmod(0o700)
+            key = 'parrot-node 0.1.0 (' + registry.CRATES_IO + ')'
+            record = dict(profile='release', version_req='=0.1.0', target='test', bins=registry.BINS)
+
+            def check(source=key, **fields):
+                (prefix / '.crates2.json').write_text(json.dumps(
+                    {'installs': {source: dict(record, **fields)}}))
+                return registry.receipt(prefix, '0.1.0', 'release')
+
+            self.assertEqual(sorted(check()['binaries']), registry.BINS)
+            for changed in [dict(source='parrot-node 0.1.0 (path+file:///local)'),
+                            dict(version_req='*'), dict(profile='dev'), dict(bins=registry.BINS[:-1])]:
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    check(**changed)
+            (binaries / 'parrot-node').unlink()
+            with self.assertRaises(ValueError):
+                check()
+            (binaries / 'parrot-node').symlink_to(binaries / 'parrot-probe')
+            with self.assertRaises(ValueError):
+                check()
 
 
 class RegistryTests(unittest.TestCase):

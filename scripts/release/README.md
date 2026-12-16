@@ -26,10 +26,20 @@ workspace and can differ from the release lock.
 
 Packaging skips Cargo's per-package build during the multi-package operation.
 The script checks all embedded Parrot dependency digests, builds from the
-extracted sources, runs quickstart, installs the default node in debug mode,
-and runs a two-node full probe. It checks for a single registry Tokio. The
-temporary consumer workspace supplies the twelve candidates by path. This
-does not test downloads from crates.io, release-mode binaries or plugin unload.
+extracted sources and runs quickstart. This stage uses temporary workspace
+path overrides and checks for a single registry Tokio.
+
+Installation uses a separate, empty Cargo home and build directory. Cargo
+installs the exact version of parrot-node by name with `--frozen`. A local
+registry replaces crates.io for this command only. It contains the candidate
+archives and the third-party packages selected by the embedded node lock.
+This step requires the pinned Cargo toolchain and the standard crates.io
+sparse index cache. Missing records and unknown cache formats fail the run.
+Run with `--release-install` for the optimized binaries exercised by CI.
+Local runs default to debug binaries. Both modes run a two-node full probe.
+The installation receipt records the target, profile and executable digests.
+No package is uploaded. Downloads from the public registry, native plugin
+unload and release signing require separate checks.
 
 Manual CI runs default to rehearsal. Only an explicit live run or a matching
 release tag should have access to the registry token. Review all versions

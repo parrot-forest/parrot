@@ -14,6 +14,8 @@ import tempfile
 import time
 import tomllib
 
+from release_registry import install
+
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_LOCK = ROOT / 'scripts/release/Cargo.lock'
 REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
@@ -193,7 +195,7 @@ def exercise_install(prefix, env):
     print('Installed nodes shut down cleanly')
 
 
-def verify(output, offline):
+def verify(output, offline, optimized=False):
     versions = release_plan()
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -238,9 +240,10 @@ def verify(output, offline):
         require(demo.splitlines() == ['Actix: count=5', 'Thread: count=5'], 'quickstart results differ')
         print(demo, end='')
         prefix = root / 'installed'
-        cargo('install', '--locked', '--debug', '--path', str(folders['parrot-node']),
-              '--root', str(prefix))
+        report = install(target / 'package', versions, hashes, folders['parrot-node'] / 'Cargo.lock',
+                         prefix, env, optimized)
         exercise_install(prefix, env)
+        (output / 'installation.json').write_text(json.dumps(report, indent=2) + '\n')
         (output / 'Cargo.lock').write_bytes((root / 'Cargo.lock').read_bytes())
         for filename in hashes:
             shutil.copyfile(target / 'package' / filename, output / filename)
@@ -255,6 +258,8 @@ if __name__ == '__main__':
     action.add_argument('--output-dir', type=Path)
     action.add_argument('--refresh-lock', action='store_true')
     parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--release-install', action='store_true',
+                        help='install and exercise optimized registry binaries')
     args = parser.parse_args()
     if args.refresh_lock:
         env = dict(os.environ)
@@ -264,4 +269,4 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as temp:
             prepare_source(Path(temp) / 'source', env, refresh=True)
     else:
-        verify(args.output_dir, args.offline)
+        verify(args.output_dir, args.offline, args.release_install)
