@@ -15,6 +15,10 @@
   <img src="https://img.shields.io/badge/Interop-Rust%20%7C%20JVM%20%7C%20Python%20%7C%20Erlang%20%7C%20C%2B%2B%20%7C%20TS-brightgreen.svg" alt="Polyglot Interop" />
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README_CN.md">简体中文</a>
+</p>
+
 ---
 
 ## Overview
