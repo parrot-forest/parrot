@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import io
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -12,6 +14,25 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class HistoryChecks(unittest.TestCase):
+    @unittest.skipUnless(hasattr(signal, 'SIGXFSZ'), 'requires the Unix migration fault injector')
+    def test_interrupted_conversion_requires_signal_and_partial_checkpoint(self):
+        with tempfile.TemporaryDirectory() as td:
+            partial = Path(td) / 'raft.next'
+            prefix = b'PRAFT04\0' + bytes(24)
+            killed = -signal.SIGXFSZ
+            for code, output, data in [(1, '', prefix), (0, '', prefix),
+                                       (killed, '{"converted":true}', prefix),
+                                       (killed, '', b'PRAFT03\0' + bytes(24)),
+                                       (killed, '', prefix[:8]), (killed, '', prefix + b'x')]:
+                with self.subTest(code=code, output=output, data=data):
+                    partial.write_bytes(data)
+                    result = subprocess.CompletedProcess([], code, stdout=output)
+                    with self.assertRaises(ValueError):
+                        upgrade.check_interruption(result, partial)
+            partial.write_bytes(prefix)
+            result = subprocess.CompletedProcess([], killed, stdout='')
+            self.assertEqual(upgrade.check_interruption(result, partial), prefix)
+
     def test_archive_is_verified_before_extraction(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'source.tar'

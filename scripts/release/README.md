@@ -66,12 +66,20 @@ python3 scripts/check_directory_upgrade.py --output /tmp/directory-debug.json
 python3 scripts/check_directory_upgrade.py --release --output /tmp/directory-release.json
 ```
 
-The check verifies the old source inventory before compiling it. It exercises
-the previous single-voter journal (PRAFT02) and checkpoint with a later log
-entry (PRAFT03). Both fixtures carry business entries and request receipts.
-The current membership CLI converts them to PRAFT04. The new reader and the
-restored historical reader run against separate copies, each with a subsequent
-write and restart. The test uses temporary storage only.
+The check requires Linux or macOS, Python 3.12 and the pinned Rust toolchain.
+It verifies the old source inventory before compiling it. Both single-voter
+and three-voter groups start with a journal (PRAFT02) or a checkpoint with a
+later log entry (PRAFT03). Both formats carry business entries and request
+receipts. The current membership CLI converts each replica to PRAFT04.
+
+The three-voter drill limits the second migration process to a 32-byte file
+with `RLIMIT_FSIZE`. It verifies the interrupted checkpoint, rejects the wrong
+electorate and retries the conversion. The restored old group and the upgraded
+group each elect a new leader with the old leader offline, commit with two
+votes, then replace an uncommitted entry on the returning voter. Both groups
+reopen all replicas and check values and request receipts. This uses temporary
+storage and delivers Raft messages in memory. It does not exercise network
+transport, mixed-version service or power loss after rename.
 
 For an offline conversion, stop traffic and every old voter before copying
 any replica. Keep a verified backup of every data directory with its matching
@@ -81,9 +89,13 @@ With all nodes still stopped, run `parrot-membership migrate CONFIG` once per
 replica. A retry with the same binding must report `converted=false`. Check
 the new state and configuration on all replicas before resuming traffic.
 
-If conversion fails before cutover, keep traffic stopped. Preserve the failed
-copies for diagnosis and restore the complete set of stopped backups with the
-old configuration and binaries. Confirm directory values and request identities
+If conversion fails before cutover, keep traffic and all replicas stopped.
+Preserve the failed copies for diagnosis. After correcting the cause of a
+short write, retry the CLI with the same validated configuration on every
+replica. Leave any partial `raft.next` in place for the CLI to handle. If the
+configuration or committed state cannot be validated, restore the complete
+set of stopped backups with the old configuration and binaries. Never combine
+an old backup with converted replicas. Confirm directory values and request identities
 before reopening writes. Old readers reject PRAFT04. After new writes, restoring
 the earlier backup would discard acknowledged changes. This drill provides no
-lossless downgrade after cutover and does not certify multi-voter rollout.
+lossless downgrade after cutover.

@@ -6,7 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -77,6 +79,38 @@ def build(root, work, old, release):
     return binary, artifacts.get('cli')
 
 
+VOTERS = ('a', 'b', 'c')
+MAGIC = {'journal': b'PRAFT02\0', 'snapshot': b'PRAFT03\0'}
+NEW = b'PRAFT04\0'
+
+
+def migrate(cli, live, voter, voters, roster, interrupt=False):
+    config = live.parent / 'migration.toml'
+    peers = ['mem://' + name for name in roster if name != voter]
+    config.write_text(f"[remote.node]\nnode_id='{voter}'\nscheme='mem'\ntopology_role='directory'\n"
+                      f"[remote.directory]\ngroup='upgrade'\npeers={json.dumps(peers)}\n"
+                      f"storage_dir={json.dumps(str(live))}\ninitial_voters={json.dumps(voters)}\n")
+    command = [cli, 'migrate', config]
+    if interrupt:
+        # Only the migration process is limited. Kill it mid-header, before rename.
+        command = [sys.executable, '-I', '-c', """
+import os, resource, signal, sys
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_FSIZE, (32, 32))
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])
+""", *command]
+    return subprocess.run(command, capture_output=True, text=True, timeout=30)
+
+
+def check_interruption(result, partial):
+    require(result.returncode == -signal.SIGXFSZ and not result.stdout,
+            f'expected file-size signal during migration: {result}')
+    data = partial.read_bytes()
+    require(len(data) == 32 and data.startswith(NEW), 'expected a partial PRAFT04 header')
+    return data
+
+
 def exercise(directory, kind, old, current, cli):
     directory.mkdir()
     live = directory / 'live'
@@ -91,16 +125,11 @@ def exercise(directory, kind, old, current, cli):
         events.append(expected)
 
     def convert(wrong=False):
-        config = directory / 'migration.toml'
         voters = ['voter', 'standby'] if wrong else ['voter']
-        config.write_text("[remote.node]\nnode_id='voter'\nscheme='mem'\ntopology_role='directory'\n"
-                          "[remote.directory]\ngroup='upgrade'\npeers=['mem://standby']\n"
-                          f"storage_dir={json.dumps(str(live))}\ninitial_voters={json.dumps(voters)}\n")
-        return subprocess.run([cli, 'migrate', config], capture_output=True, text=True, timeout=30)
+        return migrate(cli, live, 'voter', voters, ['voter', 'standby'])
 
     check(old, 'seed', live, 'old seed revision=2')
-    magic = b'PRAFT02\0' if kind == 'journal' else b'PRAFT03\0'
-    require(state.read_bytes().startswith(magic), 'unexpected historical format')
+    require(state.read_bytes().startswith(MAGIC[kind]), 'unexpected historical format')
     original = digest(state)
     shutil.copytree(live, backup)
     failed = convert(wrong=True)
@@ -111,7 +140,7 @@ def exercise(directory, kind, old, current, cli):
     require(digest(state) == original, 'old data changed on inspection')
     changed = convert()
     require(changed.returncode == 0 and json.loads(changed.stdout)['converted'] is True, changed.stderr)
-    require(state.read_bytes().startswith(b'PRAFT04\0'), 'new binding not written')
+    require(state.read_bytes().startswith(NEW), 'new binding not written')
     migrated = digest(state)
     repeated = convert()
     require(repeated.returncode == 0 and json.loads(repeated.stdout)['converted'] is False,
@@ -132,6 +161,84 @@ def exercise(directory, kind, old, current, cli):
     check(current, 'reopen', upgraded, 'current reopen revision=3')
     require(digest(backup / 'raft.state') == original, 'rollback changed backup')
     return dict(original=original, migrated=migrated, events=events)
+
+
+def exercise_cluster(directory, kind, old, current, cli):
+    live = directory / 'live'
+    backup = directory / 'stopped-backup'
+    upgraded = directory / 'upgraded'
+    for voter in VOTERS:
+        (live / voter).mkdir(parents=True)
+    events = []
+
+    def states(root):
+        return {name: digest(root / name / 'raft.state') for name in VOTERS}
+
+    def check(reader, action, root):
+        version = 'old' if reader == old else 'current'
+        count = 2 if action in ('seed', 'inspect') else 3
+        expected = f'{version} cluster {action} revision={count} replicas=3'
+        output = subprocess.check_output([reader, 'cluster-' + action, root, kind], text=True, timeout=30)
+        require(output.splitlines() == [expected], f'{kind} {action}: unexpected output {output}')
+        events.append(expected)
+
+    def convert(name, expected):
+        result = migrate(cli, live / name, name, VOTERS, VOTERS)
+        require(result.returncode == 0 and json.loads(result.stdout)['converted'] is expected,
+                f'{name} expected converted={expected}: {result}')
+        state = live / name / 'raft.state'
+        require(state.read_bytes().startswith(NEW), f'{name} missing new format')
+        require(not (live / name / 'raft.next').exists(), f'{name} temporary file survived migration')
+        events.append(f'{name} converted={expected}')
+        return digest(state)
+
+    check(old, 'seed', live)
+    original = states(live)
+    for name in VOTERS:
+        require((live / name / 'raft.state').read_bytes().startswith(MAGIC[kind]),
+                f'{name} wrong historical format')
+    check(old, 'inspect', live)
+    require(states(live) == original, 'old reader changed stopped states')
+    shutil.copytree(live, backup)
+    require(states(backup) == original, 'incomplete stopped backup')
+
+    mixed = dict(original, a=convert('a', True))
+    partial = live / 'b' / 'raft.next'
+    require(not partial.exists(), 'unexpected temporary file before interruption')
+    result = migrate(cli, live / 'b', 'b', VOTERS, VOTERS, interrupt=True)
+    prefix = check_interruption(result, partial)
+    require(states(live) == mixed, 'interrupted conversion changed committed files')
+    events.append('b interrupted by SIGXFSZ')
+    for name, reason in (('a', 'invalid bootstrap binding'), ('b', 'membership mismatch')):
+        wrong = migrate(cli, live / name, name, ['a', 'b'], VOTERS)
+        require(wrong.returncode == 1 and reason in wrong.stderr and not wrong.stdout,
+                f'{name} wrong electorate not rejected: {wrong}')
+        require(states(live) == mixed and partial.read_bytes() == prefix,
+                'incorrect configuration modified the interrupted migration')
+        events.append(f'{name} wrong electorate rejected')
+
+    require(convert('a', False) == mixed['a'], 'retry rewrote first voter')
+    require(states(live) == mixed and partial.read_bytes() == prefix, 'retry affected another voter')
+    migrated = dict(mixed, b=convert('b', True))
+    require((live / 'b' / 'raft.state').read_bytes().startswith(prefix), 'unexpected retry header')
+    require(states(live) == migrated, 'second conversion affected another voter')
+    migrated['c'] = convert('c', True)
+    for name in VOTERS:
+        require(convert(name, False) == migrated[name], 'retry changed migrated state')
+    check(current, 'inspect', live)
+    require(states(live) == migrated, 'inspection changed migrated state')
+
+    live.rename(upgraded)
+    shutil.copytree(backup, live)
+    require(states(live) == original, 'partial restore')
+    check(old, 'inspect', live)
+    for reader, root in ((old, live), (current, upgraded)):
+        check(reader, 'resume', root)
+        committed = states(root)
+        check(reader, 'reopen', root)
+        require(states(root) == committed, 'reopen changed committed state')
+    require(states(backup) == original, 'stopped backup changed')
+    return dict(original=original, migrated=migrated, interrupted_prefix=prefix.hex(), events=events)
 
 
 def main():
@@ -158,6 +265,9 @@ def main():
         for kind in ('journal', 'snapshot'):
             results[kind] = exercise(work / kind, kind, old, current, cli)
             print(kind, results[kind], flush=True)
+            name = 'cluster_' + kind
+            results[name] = exercise_cluster(work / name, kind, old, current, cli)
+            print(name, results[name], flush=True)
         with args.output.open('x') as output:
             print(json.dumps(results, sort_keys=True, indent=2), file=output)
 
