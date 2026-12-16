@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -26,6 +27,38 @@ def gate_module():
 
 
 class ConsumerGateContracts(unittest.TestCase):
+    def test_registry_native_gate_rejects_empty_duplicate_or_truncated_results(self):
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from check_registry_runtime import verify_native
+        lines = [f'test native_finalizer_keeps_{i}_live ... ok' for i in range(16)]
+        summary = 'test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2s'
+        verify_native('\n'.join([*lines, summary]))
+        for report in [[], [summary], lines, [*lines[:-1], lines[0], summary],
+                       [*lines, summary.replace('0 ignored', '1 ignored')]]:
+            with self.assertRaises(RuntimeError):
+                verify_native('\n'.join(report))
+
+    def test_external_native_probe_has_its_own_complete_child_harness(self):
+        gate = gate_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checker = gate.Check(SimpleNamespace(root=ROOT, output_dir=directory / 'evidence',
+                                                target_dir=directory / 'target', offline=True,
+                                                resolution_only=True))
+            for package, features, native in gate.CASES:
+                if not native:
+                    continue
+                with self.subTest(package=package):
+                    root = checker.consumer(package, package, features, True, native)
+                    source = root / 'tests/native_runtime_progress.rs'
+                    for name in ['exact_child.rs', 'exact_command.rs', 'exact_report.rs']:
+                        target = re.search(r'#\[path = "([^"]+)"\]', source.read_text())
+                        self.assertIsNotNone(target)
+                        source = (source.parent / target.group(1)).resolve()
+                        self.assertTrue(source.is_relative_to(root.resolve()), source)
+                        expected = ROOT / 'crates/parrot-remote/tests/support' / name
+                        self.assertEqual(source.read_bytes(), expected.read_bytes())
+
     def test_native_consumers_can_import_the_trace_probe_without_changing_pure_abi(self):
         gate = gate_module()
         with tempfile.TemporaryDirectory() as temporary:

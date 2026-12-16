@@ -64,9 +64,13 @@ Registry consumers use standard Tokio. Parrot isolates retirement receipt
 observers and retains ownership of pending cleanup if worker dispatch fails.
 Run `python3 scripts/check_registry_runtime.py` with Python 3.11+ to test the
 Actor library against registry Tokio in a temporary source snapshot.
-Cargo does not propagate a dependency's workspace patch. For native loader
-progress and the other [Tokio patch](vendor/tokio/PARROT_PATCH.md) contracts,
-use the locked source workspace until those paths are verified independently.
+
+**Linux GNU native plugins** require special care. With registry Tokio 1.54.2,
+seven of sixteen native finalizer tests stalled during unload. Cargo does not
+propagate a dependency's workspace patch. Use the locked workspace or configure
+the [Tokio patch](vendor/tokio/PARROT_PATCH.md#consumer-integration) in your own
+workspace. Reproduce the registry check with
+`python3 scripts/check_registry_runtime.py --native` on Linux GNU.
 
 Or run the built-in quickstart directly from the repository root:
 

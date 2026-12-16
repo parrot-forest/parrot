@@ -154,8 +154,16 @@ class Check:
             tests = consumer / 'tests'
             (tests / 'fixtures').mkdir(parents=True)
             source = self.root / 'crates/parrot-app/tests'
-            for relative in ['native_runtime_progress.rs', 'fixtures/native_unload.c']:
-                shutil.copy2(source / relative, tests / relative)
+            shutil.copy2(source / 'fixtures/native_unload.c', tests / 'fixtures')
+            support = tests / 'support'
+            support.mkdir()
+            for module in ('exact_child.rs', 'exact_command.rs', 'exact_report.rs'):
+                shutil.copy2(self.root / 'crates/parrot-remote/tests/support' / module, support)
+            probe = (source / 'native_runtime_progress.rs').read_text()
+            original = '../../parrot-remote/tests/support/exact_child.rs'
+            require(probe.count(original) == 1, 'review the native probe child harness import')
+            (tests / 'native_runtime_progress.rs').write_text(
+                probe.replace(original, 'support/exact_child.rs'))
         return consumer
 
     def metadata(self, name, consumer, native, patch, pure_abi=False, locked=False, remote=False,

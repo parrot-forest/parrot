@@ -5,19 +5,35 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 import project_inputs
 
 
+def verify_native(output):
+    cases = re.findall(r'^test (native_finalizer_keeps_\w+) \.\.\. ok$', output, re.M)
+    final = output.strip().splitlines()[-1:] or ['']
+    if (len(cases) != 16 or len(set(cases)) != 16 or
+            not final[0].startswith('test result: ok. 16 passed; 0 failed; 0 ignored; '
+                                    '0 measured; 0 filtered out;')):
+        raise RuntimeError('expected all 16 distinct native finalizer tests to pass')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--release', action='store_true')
+    parser.add_argument('--native', action='store_true',
+                        help='also exercise native finalizers on Linux GNU with a C compiler')
     parser.add_argument('--tokio', default='1.54.2')
     args = parser.parse_args()
+    if args.native and (platform.system() != 'Linux' or platform.libc_ver()[0] != 'glibc'):
+        parser.error('--native requires Linux GNU')
     root = Path(__file__).resolve().parents[1]
     target = Path(os.environ.get('CARGO_TARGET_DIR', root / 'target')).resolve()
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
@@ -51,8 +67,18 @@ def main():
                 runtimes[0]['source'] != 'registry+https://github.com/rust-lang/crates.io-index'):
             raise RuntimeError('expected exactly one crates.io Tokio at the requested version')
         print('Testing', runtimes[0]['id'], flush=True)
-        cargo('test', '--locked', '-p', 'parrot-actor', '--lib',
-              *(['--release'] if args.release else []))
+        profile = ['--release'] if args.release else []
+        cargo('test', '--locked', '-p', 'parrot-actor', '--lib', *profile)
+        if args.native:
+            try:
+                output = cargo('test', '--locked', '-p', 'parrot-app', '--features', 'dylib',
+                               '--test', 'native_runtime_progress', *profile, '--',
+                               '--test-threads=1', '--format=pretty', '--color=never', capture=True)
+            except subprocess.CalledProcessError as error:
+                sys.stdout.buffer.write(error.stdout)
+                raise
+            sys.stdout.buffer.write(output)
+            verify_native(output.decode('utf-8'))
 
 
 if __name__ == '__main__':

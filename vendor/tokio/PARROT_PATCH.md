@@ -115,9 +115,9 @@ spawn error through `Builder::build` and drops the blocking pool, joining thread
 and TLS before returning. Callback panics retain their original panic behavior.
 User callbacks or TLS that block forever still prevent bounded retirement.
 
-`parrot-api` requires the empty `parrot-worker-startup` feature, so external API
-consumers must configure this workspace patch too. The external consumer gate
-checks missing-patch rejection and real actor/I/O execution after applying it.
+The strict external API consumer requests the `parrot-worker-startup` marker.
+The external consumer gate checks missing-patch rejection for this explicit
+request and real actor/I/O execution after applying the patch.
 `tests/parrot_worker_startup.rs` tests successful worker startup and rollback of
 tasks/TLS after a later thread-name callback panics. The pinned consumer also runs
 the original threaded runtime, runtime panic and shutdown-error suites. Real
@@ -137,31 +137,34 @@ warning-denying stable Linux documentation buildable without suppressing lints.
 
 The repository root `[patch.crates-io]` unifies direct and transitive Tokio users
 (including Actix) on this copy. **Cargo does not inherit a dependency's root
-patches into a consuming workspace.** External applications using Parrot as a
-path or git dependency must add this to their own workspace root, adjusting the
-path to their checked-out copy:
+patches into a consuming workspace.** For Linux GNU native
+unload progress, configure the following in the consuming workspace root.
+Adjust the path to a checkout of the matching Parrot version. This also
+applies to consumers installing the public crates from crates.io.
 
 ```toml
 [patch.crates-io]
 tokio = { path = "path/to/parrot/vendor/tokio" }
 ```
 
-`parrot-abi/loader` requires the empty `tokio/parrot-native-progress` capability
-feature defined by this copy. `parrot-app/dylib` and `parrot-node/dylib` inherit
-that requirement. Missing the root patch now produces a Cargo feature-resolution
-error instead of silently compiling with an unpatched runtime. The requirement
-applies on every platform when native support is enabled; the native runtime
-repair itself remains specific to Linux GNU. `parrot-remote` separately requires
-`tokio/parrot-deferred-mpsc` on every platform, including non-native app/node
-consumers that depend on the remote layer. Those consumers also need the root
-patch. The core `parrot` crate also requires `tokio/parrot-blocking-ownership`
-for failed blocking-dispatch cleanup, including applications without remote or
-native loading. The core crate uses `tokio/parrot-blocking-context` to identify
-current-thread and LocalSet callers before synchronous shared-pool shutdown.
-Such callers can await `ThreadScheduler::shutdown_async` while their executor
-continues to progress. The API crate requires `tokio/parrot-worker-startup` for fallible
-scheduler worker launch and `tokio/parrot-oneshot-retirement` for independently
-retiring a managed ASK receiver after observing its reply. Pure ABI without the loader requires neither marker nor Tokio.
+The public manifests use standard Tokio features. Without a patch a native
+application can compile successfully and still stall while a finalizer holds
+the glibc loader lock. Tokio 1.54.2 with parking_lot failed seven of sixteen
+Linux GNU finalizer probes. Actix RT enables this parker transitively even if
+an application avoids Tokio's full feature. A direct parking_lot dependency
+alone does not indicate whether Tokio uses that parker.
+
+To require the patch at resolution time, explicitly request the marker in the
+application manifest. Merge the feature into any existing Tokio dependency.
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["parrot-native-progress"] }
+```
+
+The strict consumer gate additionally requests markers for scheduler startup,
+reply retirement, deferred notification and blocking task ownership according
+to the selected package. The default pure ABI needs no Tokio dependency.
 
 If a consumer already locks a newer registry version, merely adding the patch
 may still fail resolution. Select the patched version explicitly and retain the
@@ -177,10 +180,8 @@ to this directory. If a dependency requires a newer incompatible version, resolv
 that requirement before claiming the patch is active. Recheck after dependency
 updates; build and test with `--locked`. Do not substitute only a direct Tokio
 path dependency: that can create two incompatible Tokio package identities.
-The marker prevents accidental omission, not deliberate substitution: an empty
-feature is not cryptographic evidence of the implementation. Continue verifying
-the selected source and running the runtime contracts. The integration gate
-below exercises real external consumers and rejects missing-patch native builds:
+The marker detects accidental omission. Verify the actual implementation
+with the external consumer gate.
 
 ```sh
 CARGO_BUILD_JOBS=2 python3 scripts/check_native_runtime_dependency.py \
@@ -194,18 +195,17 @@ runtime coverage; `--offline` uses an already populated Cargo cache. Three nativ
 consumer paths each execute sixteen real C-finalizer contracts: eight runtime
 parking/timer contracts and eight cold Parrot trace-entry contracts. Native test
 consumers explicitly depend on `parrot-api` for those trace probes; this is a dev
-dependency, and the pure ABI consumer still requires neither it nor Tokio. The pure ABI
-consumer compiles without the root patch; three non-native app/node configurations
-require the deferred-channel patch and compile with it. App host and node
-consumers additionally require the core blocking-ownership patch. A core-only
-consumer independently checks rejection without the patch
-and successful compilation/execution with it. Missing-patch cases must
-fail on a required capability, and patched consumers must resolve every required
-capability. A real registry 1.53.2 lock
-checks rejection and the explicit update recovery path.
+dependency, and the pure ABI consumer still requires neither it nor Tokio. The public consumer cases compile and run basic API probes. Only
+the strict native consumers run the sixteen finalizer contracts in that gate.
+The migration case tests a registry 1.53.2 lock and explicit update recovery.
 
-Publishing independent Parrot crates needs a separate packaging decision or an
-upstream release containing the fix; this patch is not automatically published.
+Run the unpatched Actor and native suites separately on Linux GNU with Python
+3.11+ and a C compiler. A failed finalizer contract fails this command.
+
+```sh
+python3 scripts/check_registry_runtime.py --native
+python3 scripts/check_registry_runtime.py --release --native
+```
 
 ## Notification fanout under waker panic
 
