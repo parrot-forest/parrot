@@ -448,6 +448,8 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
     }
 }
 
+mod capacity;
+
 /// Admission and wake state shared by all protocol views of a managed actor.
 /// Engines call `notify_capacity` after dequeuing, and `seal` before disposal.
 #[derive(Default)]
@@ -456,7 +458,7 @@ pub struct TypedChannelState {
     // True after business admission closes. Lifecycle stop is independent.
     admission: std::sync::Mutex<bool>,
     raw_gate: std::sync::OnceLock<flume::SendGate>,
-    available: IsolatedNotify,
+    available: capacity::Capacity,
     closed: IsolatedNotify,
 }
 impl TypedChannelState {
@@ -479,7 +481,7 @@ impl TypedChannelState {
             self.raw_gate.get().map(flume::SendGate::close_deferred)
         };
         Self::notify(|| drop(wakes));
-        self.notify_capacity();
+        self.available.notify_all();
     }
     pub fn is_sealed(&self) -> bool {
         // Lifecycle observation remains independent of the admission mutex.
@@ -494,15 +496,16 @@ impl TypedChannelState {
             wakes
         };
         Self::notify(|| drop(wakes));
-        self.notify_capacity();
+        self.available.notify_all();
         Self::notify(|| self.closed.notify_waiters());
     }
+    /// Signal one freed slot after each dequeue. A retry competes for
+    /// admission under the same gate as a newly arriving message.
     pub fn notify_capacity(&self) {
-        Self::notify(|| self.available.notify_waiters());
+        self.available.notify_one();
     }
     pub async fn closed(&self) {
-        // Both signals use notify_waiters exclusively. IsolatedNotify records the
-        // broadcast generation at construction, even before the first poll.
+        // Snapshot the broadcast generation before checking the sealed flag.
         let closed = self.closed.notified();
         if !self.is_sealed() {
             closed.await;
@@ -1483,30 +1486,38 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 0);
         state.notify_capacity();
         assert_eq!(wakes[0].0.load(Ordering::SeqCst), 1);
-        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
-            Poll::Ready(Ok(()))
-        ));
-        // Both waiters woke, but only one obtained the slot. The loser must
-        // subscribe again even though its previous notification is already ready.
+        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 0);
+        // An arriving producer takes the slot before the selected task runs.
+        // Its retry has to join the queue behind the still waiting sender.
+        futures::executor::block_on(state.enqueue(&tx, 3)).unwrap();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&wakers[0]))
+            .is_pending());
         assert!(second
             .as_mut()
             .poll(&mut Context::from_waker(&wakers[1]))
             .is_pending());
-        assert_eq!(rx.try_recv().unwrap(), 1);
-        wakes[1].0.store(0, Ordering::SeqCst);
+        assert_eq!(rx.try_recv().unwrap(), 3);
         state.notify_capacity();
-        assert_eq!(
-            wakes[1].0.load(Ordering::SeqCst),
-            1,
-            "losing producer was not rearmed"
-        );
+        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes[0].0.load(Ordering::SeqCst), 1);
         assert!(matches!(
             second.as_mut().poll(&mut Context::from_waker(&wakers[1])),
             Poll::Ready(Ok(()))
         ));
         assert_eq!(rx.try_recv().unwrap(), 2);
+        state.notify_capacity();
+        assert_eq!(
+            wakes[0].0.load(Ordering::SeqCst),
+            2,
+            "losing producer was not rearmed"
+        );
+        assert!(matches!(
+            first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rx.try_recv().unwrap(), 1);
         assert!(rx.try_recv().is_err());
     }
 

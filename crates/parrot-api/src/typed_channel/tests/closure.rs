@@ -351,17 +351,11 @@ fn capacity_registration_failure_rejects_the_uncommitted_message() {
                 next.as_mut().poll(&mut Context::from_waker(waker)),
                 Poll::Ready(Err(ActorError::Panic(s))) if s == reason
             ));
+            assert!(owner.channel.available.is_empty());
             assert!(matches!(inbox.try_recv().unwrap().msg, BenchMsg::Echo(1)));
             owner.channel.notify_capacity();
             assert!(inbox.try_recv().is_err());
-            assert!(owner
-                .channel
-                .available
-                .state
-                .lock()
-                .unwrap()
-                .first
-                .is_none());
+            assert!(owner.channel.available.is_empty());
         }
     });
 }

@@ -487,6 +487,16 @@ jobs:
               typed_channel::tests::closure::seal_without_a_reply_does_not_wait_for_disconnect \
               typed_channel::tests::closure::timer_retirement_preserves_business_error \
               typed_channel::tests::closure::timer_retirement_vetoes_success
+          capacity_cases=(
+            typed_channel::wake_contracts::one_dequeue_schedules_one_waiting_sender
+            typed_channel::wake_contracts::cancellation_after_selection_hands_the_only_slot_to_the_next_sender
+            typed_channel::wake_contracts::failed_callback_passes_capacity_and_seal_still_rejects_every_waiter
+            typed_channel::wake_contracts::successive_dequeues_wake_distinct_senders_before_they_can_repoll
+            typed_channel::wake_contracts::synchronous_cancellations_forward_capacity_without_nested_wakes
+            typed_channel::wake_contracts::capacity_during_waker_clone_or_replacement_is_not_lost
+          )
+          cargo +nightly miri test --locked -p parrot-api --lib -- --exact "${capacity_cases[@]}" --show-output |
+            python3 scripts/require_libtest_cases.py --exact "${capacity_cases[@]}"
           cargo +nightly miri test --locked -p parrot-api --lib -- deferred_mpsc::registration_contracts:: typed_channel::registration_contracts:: --show-output |
             python3 scripts/require_libtest_cases.py \
               deferred_mpsc::registration_contracts::cancelling_a_queue_retires_all_values_before_resuming_the_first_failure \
