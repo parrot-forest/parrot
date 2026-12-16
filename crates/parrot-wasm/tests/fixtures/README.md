@@ -1,5 +1,15 @@
 # Wasm runtime fixture
 
+`historical-b8483f58.wasm` is the unchanged 35,251-byte original
+`crates/parrot-wasm/tests/fixtures/fixture-component.wasm` from commit
+`b8483f58cbbc59a7a3c0a0eb3e5efb7b39ef0a58` (source in that revision's
+`crates/parrot-wasm/tests/fixture`). Its SHA-256 is
+`a726a21deeaeb88f532d244ce33cfb41769a74e16ae1845beb87ba4802d6cdfa`.
+Keep it unchanged when regenerating the current fixtures. Run
+`cargo test --locked -p parrot-wasm --features runtime --test historical_guest`
+for synchronous and asynchronous compatibility, fresh-instance rollback,
+and rejection of incompatible host imports and guest exports.
+
 `fixture-component.wasm` implements the frozen `wit/parrot-actor.wit` world.
 The source is in `../fixture/src/lib.rs`, with an independent, versioned
 `../fixture/Cargo.lock`. Operations include echo/up/self/config/clock/log/err/spin,

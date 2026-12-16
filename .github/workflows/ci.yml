@@ -980,7 +980,18 @@ jobs:
           cargo fmt --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml --all -- --check
           cargo clippy --locked --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml --all-targets -- -D warnings
       - name: Runtime resource, recovery and host boundaries
-        run: cargo test --locked -p parrot-wasm --no-fail-fast
+        run: cargo test --locked -p parrot-wasm --features runtime --no-fail-fast
+      - name: Historical Wasm binary and WIT compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' a726a21deeaeb88f532d244ce33cfb41769a74e16ae1845beb87ba4802d6cdfa \
+            crates/parrot-wasm/tests/fixtures/historical-b8483f58.wasm | sha256sum --check -
+          cargo test --locked -p parrot-wasm --features runtime --test historical_guest -- --show-output |
+            python3 scripts/require_libtest_cases.py --exact --unfiltered \
+              original_guest_upgrades_and_rolls_back_synchronously \
+              original_guest_upgrades_and_rolls_back_asynchronously \
+              incompatible_guest_interfaces_release_memory_and_leave_old_guest_usable
       - name: Wasm messaging fixture formatting
         run: cargo fmt --manifest-path crates/parrot-wasm/tests/messaging-fixture/Cargo.toml -- --check
       - name: Manifest Wasm/native hosts, TCP CLI, rollback and cancellation
