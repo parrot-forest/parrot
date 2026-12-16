@@ -6,7 +6,7 @@ use tokio::{task, time};
 async fn main() -> Result<(), Box<dyn Error>> {
     use rumqttc::MqttOptions;
 
-    pretty_env_logger::init();
+    env_logger::init();
 
     // port parameter is ignored when scheme is websocket
     let mut mqttoptions = MqttOptions::new(

@@ -127,8 +127,11 @@ class WorkspaceLockfiles(unittest.TestCase):
         self.assertEqual(lock.read_bytes(), before)
 
     def audit_fixture(self):
+        for lock in ['scripts/release/Cargo.lock', 'vendor/flume/Cargo.lock', 'vendor/rumqttc/Cargo.lock']:
+            path = self.root / lock
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((self.root / 'Cargo.lock').read_bytes())
         scripts = self.root / 'scripts'
-        scripts.mkdir()
         shutil.copy2(GATE, scripts / GATE.name)
         shutil.copy2(GATE.with_name('check_rust_dependencies.sh'), scripts / 'check_rust_dependencies.sh')
         binary = self.root / 'bin'
@@ -142,6 +145,8 @@ class WorkspaceLockfiles(unittest.TestCase):
             ' os.execv(' + repr(real_cargo) + ', [' + repr(real_cargo) + '] + sys.argv[1:])\n'
             'with open(os.environ["AUDIT_EVENTS"], "a") as output:\n'
             ' output.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            'if os.environ.get("INDEX_ERROR"):\n'
+            ' print("warning: couldn\'t open crates.io index: locked", file=sys.stderr)\n'
             'sys.exit(int(os.environ.get("AUDIT_EXIT", "0")))\n')
         cargo.chmod(0o755)
         self.env.update(PATH=str(binary) + os.pathsep + self.env['PATH'],
@@ -161,12 +166,29 @@ class WorkspaceLockfiles(unittest.TestCase):
         rows = [json.loads(line) for line in events.read_text().splitlines()]
         self.assertEqual(rows, [
             ['audit', '--file', lock, '--deny', 'unsound', '--deny', 'unmaintained', '--json']
-            for lock in ['Cargo.lock', 'new-tool/Cargo.lock']])
+            for lock in ['Cargo.lock', 'new-tool/Cargo.lock', 'scripts/release/Cargo.lock',
+                         'vendor/flume/Cargo.lock', 'vendor/rumqttc/Cargo.lock']])
         events.unlink()
         self.env['AUDIT_EXIT'] = '45'
         result = self.audit()
         self.assertEqual(result.returncode, 45, result.stderr)
         self.assertEqual(len(events.read_text().splitlines()), 1)
+
+    def test_registry_index_failure_cannot_report_success(self):
+        self.audit_fixture()
+        self.env['INDEX_ERROR'] = '1'
+        result = self.audit()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('incomplete registry audit: Cargo.lock', result.stderr)
+        self.assertEqual(len((self.root / 'audit-events.jsonl').read_text().splitlines()), 1)
+
+    def test_missing_fork_lock_prevents_every_audit(self):
+        self.audit_fixture()
+        (self.root / 'vendor/rumqttc/Cargo.lock').unlink()
+        result = self.audit()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing release or fork lockfile: vendor/rumqttc/Cargo.lock', result.stderr)
+        self.assertFalse((self.root / 'audit-events.jsonl').exists())
 
     def test_discovery_failure_prevents_every_audit(self):
         self.audit_fixture()

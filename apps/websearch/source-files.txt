@@ -175,6 +175,8 @@
 644 crates/parrot-api/src/context.rs
 644 crates/parrot-api/src/death_watch.rs
 644 crates/parrot-api/src/death_watch/registration_contracts.rs
+644 crates/parrot-api/src/deferred_mpsc.rs
+644 crates/parrot-api/src/deferred_mpsc/registration_contracts.rs
 644 crates/parrot-api/src/engine.rs
 644 crates/parrot-api/src/engine/async_catalog.rs
 644 crates/parrot-api/src/engine/async_runtime.rs
@@ -208,10 +210,13 @@
 644 crates/parrot-api/src/trace/recording.rs
 644 crates/parrot-api/src/typed.rs
 644 crates/parrot-api/src/typed_channel.rs
+644 crates/parrot-api/src/typed_channel/registration_contracts.rs
+644 crates/parrot-api/src/typed_channel/tests/closure.rs
 644 crates/parrot-api/src/typed_channel/tests/rendezvous.rs
 644 crates/parrot-api/src/typed_channel/wake_contracts.rs
 644 crates/parrot-api/src/typed_context.rs
 644 crates/parrot-api/src/types.rs
+644 crates/parrot-api/src/waker_probe.rs
 644 crates/parrot-api/src/watch_input.rs
 644 crates/parrot-app/Cargo.toml
 644 crates/parrot-app/examples/cloud-proxy.app.toml
@@ -241,6 +246,7 @@
 644 crates/parrot-app/src/cli/migrate_inbox_set.rs
 644 crates/parrot-app/src/cli/mirror_debug.rs
 644 crates/parrot-app/src/cli/mirror_upgrade.rs
+644 crates/parrot-app/src/cli/output.rs
 644 crates/parrot-app/src/cli/remote_deploy.rs
 644 crates/parrot-app/src/cli/remote_deploy/journal.rs
 644 crates/parrot-app/src/cli/remote_deploy/quorum.rs
@@ -320,6 +326,7 @@
 644 crates/parrot-config/src/tracing.rs
 644 crates/parrot-cpp-tls/Cargo.toml
 644 crates/parrot-cpp-tls/src/durable_ffi.rs
+644 crates/parrot-cpp-tls/src/ffi_contracts.rs
 644 crates/parrot-cpp-tls/src/inbox.rs
 644 crates/parrot-cpp-tls/src/lib.rs
 644 crates/parrot-cpp-tls/src/outbox.rs
@@ -510,6 +517,7 @@
 644 crates/parrot-remote/src/routed_wire.rs
 644 crates/parrot-remote/src/routed_wire/archive.rs
 644 crates/parrot-remote/src/security.rs
+644 crates/parrot-remote/src/sexpr.rs
 644 crates/parrot-remote/src/sharding.rs
 644 crates/parrot-remote/src/singleton.rs
 644 crates/parrot-remote/src/singleton/election.rs
@@ -582,6 +590,7 @@
 644 crates/parrot/examples/actix_basic_no_tokio.rs
 644 crates/parrot/examples/actix_child_factory.rs
 644 crates/parrot/examples/actix_root_factory.rs
+644 crates/parrot/examples/actix_workload_isolation.rs
 644 crates/parrot/examples/actor/simple.rs
 644 crates/parrot/examples/actor_ring.rs
 644 crates/parrot/examples/actor_stream.rs
@@ -725,6 +734,7 @@
 644 crates/parrot/src/owned_payload/permit_wake_contracts.rs
 644 crates/parrot/src/owned_payload/publication_contracts.rs
 644 crates/parrot/src/owned_payload/quota_contracts.rs
+644 crates/parrot/src/owned_payload/receipt.rs
 644 crates/parrot/src/owned_payload/saturation_contracts.rs
 644 crates/parrot/src/receive_timeout.rs
 644 crates/parrot/src/root_cohort.rs
@@ -882,6 +892,7 @@
 644 interop/erlang/parrot_gw.es
 644 interop/erlang/parrot_inbox.erl
 644 interop/erlang/parrot_outbox.erl
+644 interop/erlang/parrot_sexpr.erl
 644 interop/erlang/parrot_test_vectors.erl
 644 interop/erlang/parrot_tls_crl.erl
 644 interop/erlang/parrot_tls_runtime.erl
@@ -912,6 +923,7 @@
 644 interop/erlang/test_negotiated_limits.py
 644 interop/erlang/test_network_owner.erl
 644 interop/erlang/test_network_recovery.erl
+644 interop/erlang/test_sexpr.erl
 644 interop/erlang/test_startup_admission.erl
 644 interop/erlang/test_terminal_error.py
 644 interop/erlang/test_terminal_workers.erl
@@ -1012,6 +1024,10 @@
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/PayloadReader.scala
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/ReceptionistBridge.scala
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/RegisteredDelivery.scala
+644 interop/jvm/src/main/scala/parrot/protocol/jvm/SchemeComponentSpi.scala
+644 interop/jvm/src/main/scala/parrot/protocol/jvm/SchemeGatewayBridge.scala
+644 interop/jvm/src/main/scala/parrot/protocol/jvm/SchemeParrotPort.scala
+644 interop/jvm/src/main/scala/parrot/protocol/jvm/SchemePath.scala
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/SystemRetirement.scala
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/WireConnection.scala
 644 interop/jvm/src/main/scala/parrot/protocol/jvm/WireFrame.scala
@@ -1027,6 +1043,7 @@
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewayAskAdmissionSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewayAskBudgetSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewayEnvelopeSpec.scala
+644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewayOutboundAndExtraLibSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewayRouteIsolationSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GatewaySchedulerOwnershipSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/GracefulExitComponent.scala
@@ -1054,6 +1071,9 @@
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/RustInboxReceiver.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/RustLifecycleFixture.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/RustOutboxSender.scala
+644 interop/jvm/src/test/scala/parrot/protocol/jvm/SchemeInteropSpec.scala
+644 interop/jvm/src/test/scala/parrot/protocol/jvm/SchemePathSpec.scala
+644 interop/jvm/src/test/scala/parrot/protocol/jvm/SchemeWireSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/SharedWireVectors.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/SharedWireVectorsSpec.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/SystemRetirementSpec.scala
@@ -1063,6 +1083,7 @@
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/VersionOrderLedger.scala
 644 interop/jvm/src/test/scala/parrot/protocol/jvm/WireFrameSpec.scala
 644 interop/python/LICENSE
+644 interop/python/README.md
 644 interop/python/parrot_protocol/__init__.py
 644 interop/python/parrot_protocol/admin_v2.py
 644 interop/python/parrot_protocol/delivery.py
@@ -1086,6 +1107,7 @@
 644 interop/python/parrot_protocol/ray_snapshot_lease.py
 644 interop/python/parrot_protocol/ray_startup.py
 644 interop/python/parrot_protocol/ray_tasks.py
+644 interop/python/parrot_protocol/sexpr.py
 644 interop/python/parrot_protocol/trace.py
 644 interop/python/parrot_protocol/trace_export.py
 644 interop/python/parrot_protocol/trace_recording.py
@@ -1149,11 +1171,13 @@
 644 interop/python/tests/test_ray_gateway_security.py
 644 interop/python/tests/test_ray_job.py
 644 interop/python/tests/test_ray_job_guard.py
+644 interop/python/tests/test_ray_proto_batch_gate.py
 644 interop/python/tests/test_ray_short_tempdir.py
 644 interop/python/tests/test_ray_startup.py
 644 interop/python/tests/test_ray_test_ownership.py
 644 interop/python/tests/test_sdk_annotations.py
 644 interop/python/tests/test_setup_hook_inheritance.py
+644 interop/python/tests/test_sexpr.py
 644 interop/python/tests/test_snapshot_recovery.py
 644 interop/python/tests/test_task_worker_lifetime.py
 644 interop/python/tests/test_trace_backpressure.py
@@ -1285,6 +1309,7 @@
 644 vendor/flume/tests/zero.rs
 644 vendor/rumqttc/.cargo_vcs_info.json
 644 vendor/rumqttc/CHANGELOG.md
+644 vendor/rumqttc/Cargo.lock
 644 vendor/rumqttc/Cargo.toml
 644 vendor/rumqttc/Cargo.toml.orig
 644 vendor/rumqttc/LICENSE
@@ -1367,6 +1392,7 @@
 644 vendor/tokio/PARROT_PATCH.md
 644 vendor/tokio/README.md
 644 vendor/tokio/UPSTREAM.json
+644 vendor/tokio/docs/reactor-refactor.md
 644 vendor/tokio/src/blocking.rs
 644 vendor/tokio/src/doc/mod.rs
 644 vendor/tokio/src/doc/os.rs

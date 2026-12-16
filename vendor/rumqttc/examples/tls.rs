@@ -6,7 +6,7 @@ use tokio_rustls::rustls::ClientConfig;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    pretty_env_logger::init();
+    env_logger::init();
     color_backtrace::install();
 
     let mut mqttoptions = MqttOptions::new("test-1", "mqtt.example.server", 8883);
