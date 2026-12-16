@@ -60,11 +60,13 @@ cargo add parrot-actor
 ```
 
 The Cargo package is `parrot-actor`. Rust imports still use `parrot::`.
-Registry consumers use standard Tokio. The locked source workspace selects the
-[Tokio patch](vendor/tokio/PARROT_PATCH.md) for cleanup after worker startup
-failure and delivery to other observers when a waker panics. Cargo does not
-propagate a dependency's workspace patch. Use the locked workspace for those
-guarantees until the standard Tokio regressions are resolved.
+Registry consumers use standard Tokio. Parrot isolates retirement receipt
+observers and retains ownership of pending cleanup if worker dispatch fails.
+Run `python3 scripts/check_registry_runtime.py` with Python 3.11+ to test the
+Actor library against registry Tokio in a temporary source snapshot.
+Cargo does not propagate a dependency's workspace patch. For native loader
+progress and the other [Tokio patch](vendor/tokio/PARROT_PATCH.md) contracts,
+use the locked source workspace until those paths are verified independently.
 
 Or run the built-in quickstart directly from the repository root:
 

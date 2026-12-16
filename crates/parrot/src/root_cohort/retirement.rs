@@ -3,11 +3,12 @@ use super::*;
 use std::sync::mpsc;
 use tokio::{
     runtime::Runtime,
-    sync::{OwnedSemaphorePermit, oneshot, watch},
+    sync::{OwnedSemaphorePermit, oneshot},
 };
 
 const CAPACITY: usize = 65536;
 type Job = Box<dyn FnOnce() + Send>;
+use crate::owned_payload::receipt as watch;
 pub(super) type Completion = watch::Receiver<Option<Result<(), ActorReceipt>>>;
 
 fn publish_finished(

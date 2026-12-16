@@ -11,13 +11,14 @@ mod reentrant_cleanup_contracts;
 mod retirement;
 #[cfg(test)]
 mod worker_quota_contracts;
+use crate::owned_payload::receipt as watch;
 use crate::owned_payload::{join_error, panic_message};
 use parrot_api::types::BoxedFuture;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Publishing a oneshot commits the value before invoking the caller's waker.
 /// A notification panic must not unwind the owner responsible for retirement.

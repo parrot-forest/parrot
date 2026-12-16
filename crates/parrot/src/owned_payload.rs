@@ -5,7 +5,9 @@ use parrot_api::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+pub(crate) mod receipt;
+use receipt as watch;
 
 type Receipt = watch::Receiver<Option<Result<(), String>>>;
 
@@ -239,7 +241,7 @@ pub(crate) fn release_quota<T>(quota: T) {
     }
 }
 
-pub(crate) fn publish_watch_value<T>(sender: &watch::Sender<T>, value: T) {
+pub(crate) fn publish_watch_value<T>(sender: &tokio::sync::watch::Sender<T>, value: T) {
     let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sender.send_replace(value);
     }));
@@ -249,12 +251,12 @@ pub(crate) fn publish_watch_value<T>(sender: &watch::Sender<T>, value: T) {
     }
 }
 
-pub(crate) fn publish_watch<T>(sender: &watch::Sender<Option<T>>, value: T) {
+pub(crate) fn publish_watch<T>(sender: &tokio::sync::watch::Sender<Option<T>>, value: T) {
     publish_watch_value(sender, Some(value));
 }
 
 pub(crate) fn publish_watch_if_modified<T>(
-    sender: &watch::Sender<T>,
+    sender: &tokio::sync::watch::Sender<T>,
     update: impl FnOnce(&mut T) -> bool,
 ) {
     let notified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -496,8 +498,13 @@ impl<T: Send + 'static> Drop for OwnedPayload<T> {
             // Spawn can panic before returning a JoinHandle (OS exhaustion or
             // a worker-builder callback). Failed dispatch retires its captures;
             // retain that actual result instead of unwinding this cleanup task.
+            // Registry Tokio may leave a job queued after its thread builder
+            // panics. The dispatching task and that job race for one owner.
+            let pending = Arc::new(std::sync::Mutex::new(Some(disposal)));
+            let job = Arc::clone(&pending);
             let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 tokio::task::spawn_blocking(move || {
+                    let disposal = job.lock().unwrap_or_else(|e| e.into_inner()).take();
                     drop(disposal);
                 })
             }));
@@ -506,12 +513,11 @@ impl<T: Send + 'static> Drop for OwnedPayload<T> {
                 Err(payload) => Err(panic_message(payload)),
             };
             if let Err(error) = result {
-                // Disposal normally publishes the more specific payload result.
-                if finished.borrow().is_none() {
-                    publish_finished(&finished, Err(error));
-                } else {
-                    tracing::warn!(error = %error, "cleanup executor dispatch failed; actual disposal receipt retained");
-                }
+                // Only Disposal::drop may publish. A worker that already took
+                // the value may still be inside the user destructor.
+                let disposal = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(disposal);
+                cleanup_diagnostic(|| tracing::warn!(error = %error, "cleanup executor dispatch failed; actual disposal receipt retained"));
             }
         });
     }

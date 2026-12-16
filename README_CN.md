@@ -60,10 +60,11 @@ cargo add parrot-actor
 ```
 
 Cargo 包名为 `parrot-actor`，Rust 代码仍使用 `parrot::`。
-从 crates.io 安装时默认使用标准 Tokio。仓库锁定的工作区使用
-[Tokio 补丁](vendor/tokio/PARROT_PATCH.md)，以保障工作线程创建失败后的清理，
-以及某个唤醒器抛出异常时其他观察者仍能收到通知。Cargo 不会把依赖仓库的补丁
-传递给下游项目。依赖这些保障的项目应使用锁定的源码工作区，直到标准 Tokio 的回归问题解决。
+从 crates.io 安装时默认使用标准 Tokio。Parrot 会逐个隔离退休回执的观察者，
+并在工作线程派发失败时保留待清理对象的所有权。使用 Python 3.11 或更新版本执行
+`python3 scripts/check_registry_runtime.py`，可在临时源码副本上运行标准 Tokio 的 Actor 库测试。
+Cargo 不会把依赖仓库的补丁传递给下游项目。原生加载器阻塞时的运行时进展等
+[Tokio 补丁](vendor/tokio/PARROT_PATCH.md)保障仍需独立验证，依赖它们的项目请使用锁定的源码工作区。
 
 或在仓库根目录直接运行内置示例：
 

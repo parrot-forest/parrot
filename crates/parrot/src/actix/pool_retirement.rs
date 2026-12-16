@@ -1,4 +1,5 @@
 //! A prestarted owner joins workers independently of shutdown waiters.
+use crate::owned_payload::receipt as watch;
 use crate::thread::native_budget::NativeWorkerReservation;
 use parrot_api::{errors::ActorError, system::SystemError, types::ActorResult};
 use std::sync::{
@@ -6,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 type Exit = Result<(), String>;
 type Job = Box<dyn FnOnce() + Send>;

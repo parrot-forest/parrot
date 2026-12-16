@@ -26,6 +26,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Actor runtime with registry Tokio
+        run: python3 scripts/check_registry_runtime.py
+
       - name: Run core sanity tests
         run: |
           cargo test -p parrot-api --lib

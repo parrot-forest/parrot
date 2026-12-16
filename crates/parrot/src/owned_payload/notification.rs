@@ -31,24 +31,34 @@ pub(crate) fn all(notify: &Notify) {
     call(|| notify.notify_waiters());
 }
 
-struct Observer(PublicationInput<Waker>);
+struct Observer(PublicationInput<Waker>, bool);
 impl Wake for Observer {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        call(|| self.0.value().wake_by_ref());
+        if !attempt(|| self.0.value().wake_by_ref()) && self.1 {
+            super::cleanup_diagnostic(|| tracing::warn!("Retirement receipt waker panicked"));
+        }
     }
 }
 
 pub(crate) async fn observe<F: Future>(future: F) -> F::Output {
+    observe_with_diagnostics(future, false).await
+}
+
+pub(super) async fn observe_receipt<F: Future>(future: F) -> F::Output {
+    observe_with_diagnostics(future, true).await
+}
+
+async fn observe_with_diagnostics<F: Future>(future: F, report: bool) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut observer: Option<Arc<Observer>> = None;
     std::future::poll_fn(|cx| {
-        let observer = observer
-            .get_or_insert_with(|| Arc::new(Observer(PublicationInput::new(cx.waker().clone()))));
+        let new_observer = || Arc::new(Observer(PublicationInput::new(cx.waker().clone()), report));
+        let observer = observer.get_or_insert_with(new_observer);
         if !observer.0.value().will_wake(cx.waker()) {
-            *observer = Arc::new(Observer(PublicationInput::new(cx.waker().clone())));
+            *observer = new_observer();
         }
         let waker = Waker::from(observer.clone());
         future.as_mut().poll(&mut Context::from_waker(&waker))
