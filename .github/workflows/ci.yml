@@ -774,6 +774,25 @@ jobs:
       - name: Real Mosquitto TLS, ACL and reopen contract
         run: bash scripts/check_mqtt_bridge.sh --broker
 
+  historical-wire:
+    name: Wire v1 peer and receipt negotiation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify receipt negotiation and cache locked peer dependencies
+        run: cargo test --locked -p parrot-remote --test receipt_negotiation --test tell_completion --test durable_phase_timing
+      - name: Exchange real frames with historical codecs
+        run: python3 -B scripts/check_historical_wire.py
+
   native-linux:
     name: Native ABI and artifact scanning (Linux)
     runs-on: ubuntu-24.04

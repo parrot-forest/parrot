@@ -367,6 +367,23 @@ impl FrameSender {
     }
 
     fn check_member_features(&self, frame: &Frame) -> Result<(), RemoteError> {
+        use crate::handshake::caps;
+
+        // This check applies in both directions, including direct FrameSender
+        // users that bypass the higher-level actor reference and relay checks.
+        if frame.header.flags & crate::frame::flags::TELL_ACK != 0 {
+            let required = if frame.type_key == crate::durable::DURABLE_KEY {
+                caps::TELL_COMPLETION | caps::DURABLE_DELIVERY
+            } else {
+                caps::TELL_COMPLETION
+            };
+            if self.negotiated_capabilities & required != required {
+                return Err(FrameError::UnsupportedFlags {
+                    flags: frame.header.flags,
+                }
+                .into());
+            }
+        }
         if (frame.header.flags & crate::frame::flags::TELL_WINDOW != 0
             || frame.header.frame_type == frame_type::TELL_CREDIT)
             && self.tell_window.is_none()

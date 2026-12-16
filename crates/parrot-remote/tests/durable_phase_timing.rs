@@ -805,11 +805,14 @@ async fn write_outcome(fail: bool) {
     };
     let (inbound, _inbound_rx) = tokio::sync::mpsc::channel(1);
     let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let capabilities =
+        parrot_remote::handshake::caps::BIN | parrot_remote::handshake::caps::TELL_COMPLETION;
     let exchange = async {
         let mut peer = tokio_util::codec::Framed::new(peer, FrameCodec);
         let mut body = bytes::BytesMut::new();
         HandshakeBody {
             node_id: peer_id,
+            capabilities,
             ..Default::default()
         }
         .encode_tlv(&mut body)
@@ -830,6 +833,7 @@ async fn write_outcome(fail: bool) {
             scheme: "mem",
             local_handshake: HandshakeBody {
                 node_id: source_id.clone(),
+                capabilities,
                 ..Default::default()
             },
             inbound,
