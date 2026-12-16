@@ -4,16 +4,7 @@ use std::time::{Duration, Instant};
 
 #[path = "../../../tests/support/thread_budget.rs"]
 mod thread_budget;
-
-fn kernel_denials() -> u64 {
-    std::fs::read_to_string("/sys/fs/cgroup/pids.events")
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("max "))
-        .expect("missing cgroup v2 max event counter")
-        .parse()
-        .unwrap()
-}
+use thread_budget::kernel_denials;
 
 fn pids(file: &str) -> usize {
     std::fs::read_to_string(format!("/sys/fs/cgroup/pids.{file}"))

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Run mailbox or native join thread-failure contracts in a bounded Linux container."""
 import argparse
 import json
@@ -8,6 +9,57 @@ import subprocess
 import sys
 import uuid
 
+NATIVE_CASE = 'thread::native_budget::pid_exhaustion_contract::thread_exhaustion_retries_original_native_join'
+MAILBOX_CASES = {
+    f'thread_exhaustion_{action}_{kind}{suffix}'
+    for kind in ('mpsc', 'spsc', 'ring')
+    for action, suffix in (('closes', ''), ('preserves', '_failures'), ('rejects', ''))
+} | {'thread_exhaustion_cancels_failed_tokio_job'}
+
+
+def verify_receipts(output, native_join):
+    expected = {NATIVE_CASE} if native_join else MAILBOX_CASES
+    count = len(expected)
+    # --show-output prints captured diagnostics, then a second successes
+    # section naming only the tests that actually passed.
+    parts = output.split('\nsuccesses:\n')
+    if len(parts) != 3:
+        raise ValueError('missing or repeated libtest success sections')
+    starts, captured, final = parts
+    header = f'running {count} test' + ('' if native_join else 's')
+    rows = starts.strip().splitlines()
+    if (not rows or rows[0] != header or len(rows) != count + 1
+            or set(rows[1:]) != {f'test {name} ... ok' for name in expected}):
+        raise ValueError('missing, duplicate or unexpected exhaustion contracts')
+    rows = [s for s in final.splitlines() if s]
+    filtered = r'\d+' if native_join else '0'
+    if (len(rows) != count + 1 or set(rows[:-1]) != {'    ' + name for name in expected}
+            or not re.fullmatch(rf'test result: ok\. {count} passed; 0 failed; 0 ignored; '
+                                rf'0 measured; {filtered} filtered out; finished in \d+\.\d+s', rows[-1])):
+        raise ValueError('inconsistent exhaustion success list or summary')
+
+    sections = re.split(r'^---- (\S+) stdout ----\n', captured, flags=re.M)
+    if sections[0].strip() or len(sections) != 2 * count + 1 or set(sections[1::2]) != expected:
+        raise ValueError('expected one captured section per exhaustion contract')
+    previous = 0
+    for name, body in zip(sections[1::2], sections[2::2]):
+        if native_join:
+            match = re.fullmatch(
+                r'native join startup PID denials (\d+) -> (\d+); worker admission rolled back\n'
+                r'native join PID denials (\d+) -> (\d+); both original results and leases recovered',
+                body.strip())
+        else:
+            # Hostile value destructors can also print caught panics.
+            receipts = [line for line in body.splitlines() if 'PID denials' in line]
+            match = (len(receipts) == 1 and
+                     re.fullmatch(r'mailbox PID denials (\d+) -> (\d+)', receipts[0]))
+        if not match:
+            raise ValueError(f'missing or invalid PID denial receipt for {name}')
+        for value in map(int, match.groups()):
+            if value <= previous:
+                raise ValueError(f'PID denial count did not advance for {name}')
+            previous = value
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -16,12 +68,11 @@ def main():
     parser.add_argument('--release', action='store_true', help='build the optimized test executable')
     parser.add_argument('--native-join', action='store_true', help='run the library native join retry contract')
     args = parser.parse_args()
-    native_case = 'thread::native_budget::pid_exhaustion_contract::thread_exhaustion_retries_original_native_join'
     target = 'parrot' if args.native_join else 'test_mailbox_thread_exhaustion'
     binary = args.binary
     if binary is None:
         command = [
-            'cargo', 'test', '-p', 'parrot-actor', '--all-features',
+            'cargo', 'test', '--locked', '-p', 'parrot-actor', '--all-features',
             '--no-run', '--message-format=json',
         ]
         command.extend(['--lib'] if args.native_join else ['--test', target])
@@ -49,7 +100,8 @@ def main():
             '--ulimit', 'core=0:0', '--ulimit', 'nofile=65536:65536',
             '--network=none', '-v', str(binary.parent) + ':/tests:ro',
             '--entrypoint', '/tests/' + binary.name, args.image, '--ignored', '--test-threads=1',
-            *(['--exact', native_case, '--nocapture'] if args.native_join else []),
+            '--show-output', '--format=pretty', '--color=never',
+            *(['--exact', NATIVE_CASE] if args.native_join else []),
         ], capture_output=True, text=True, timeout=120)
     finally:
         subprocess.run(['docker', 'rm', '--force', container],
@@ -58,27 +110,7 @@ def main():
     sys.stderr.write(result.stderr)
     if result.returncode:
         return result.returncode
-    actual = re.findall(r'^test (\S+) \.\.\. ok$', result.stdout, re.MULTILINE)
-    if args.native_join:
-        if actual != [native_case] or not re.search(
-                r'^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;',
-                result.stdout, re.MULTILINE):
-            raise ValueError('the native join retry contract did not execute')
-        return 0
-    expected = {
-        'thread_exhaustion_closes_' + kind for kind in ('mpsc', 'spsc', 'ring')
-    } | {
-        'thread_exhaustion_preserves_' + kind + '_failures' for kind in ('mpsc', 'spsc', 'ring')
-    } | {
-        'thread_exhaustion_rejects_' + kind for kind in ('mpsc', 'spsc', 'ring')
-    } | {
-        'thread_exhaustion_cancels_failed_tokio_job'
-    }
-    if len(actual) != len(expected) or set(actual) != expected:
-        raise ValueError('missing, duplicate or unexpected mailbox exhaustion contracts')
-    if not re.search(r'^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; '
-                     r'0 filtered out;', result.stdout, re.MULTILINE):
-        raise ValueError('mailbox exhaustion suite did not execute all ten contracts')
+    verify_receipts(result.stdout, args.native_join)
     return 0
 
 

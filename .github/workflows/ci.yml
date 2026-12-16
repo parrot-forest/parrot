@@ -225,6 +225,10 @@ jobs:
         with:
           python-version: '3.11'
       - uses: Swatinem/rust-cache@v2
+      - name: Reject incomplete PID denial receipts
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_thread_exhaustion_gate.py -v
+          python3 -B -O -m unittest discover -s scripts/tests -p test_thread_exhaustion_gate.py -v
       - name: Build and execute all ten contracts in a bounded disposable container
         run: make check-mailbox-thread-exhaustion
       - name: Recover the original native join after a kernel PID denial
