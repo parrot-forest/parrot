@@ -1,0 +1,42 @@
+name: Release parrot-protocol-jvm to Maven Central
+
+on:
+  push:
+    tags:
+      - 'jvm-v*'
+  workflow_dispatch:
+    inputs:
+      auto_publish:
+        description: 'Auto-publish after Central Portal validation'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Build, verify, sign, and upload parrot-protocol-jvm
+        working-directory: interop/jvm
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mvn -B -Prelease deploy \
+            -Dgpg.passphrase="${MAVEN_GPG_PASSPHRASE}" \
+            -Dcentral.autoPublish=${{ inputs.auto_publish || 'false' }}
