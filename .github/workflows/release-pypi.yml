@@ -34,7 +34,7 @@ jobs:
 
       - name: Run Python unit tests
         working-directory: interop/python
-        run: pytest tests/test_sexpr.py tests/test_wire_framing.py
+        run: pytest tests/test_sexpr.py tests/test_wire_contracts.py tests/test_wire_boundaries.py
 
       - name: Build sdist and wheel
         working-directory: interop/python
