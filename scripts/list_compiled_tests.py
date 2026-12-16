@@ -12,7 +12,11 @@ def list_cases(binary, ignored=False):
     command = [binary, "--list"]
     if ignored:
         command.append("--ignored")
-    lines = subprocess.check_output(command, text=True, timeout=60).splitlines()
+    return parse_cases(binary, subprocess.check_output(command, text=True, timeout=60))
+
+
+def parse_cases(binary, output):
+    lines = output.splitlines()
     counts = re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", lines[-1]) if lines else None
     if not counts:
         raise ValueError(f"{binary}: missing libtest summary")

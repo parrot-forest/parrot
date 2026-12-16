@@ -34,6 +34,43 @@ def native_cases():
 
 
 class ConsumerGateContracts(unittest.TestCase):
+    def test_actor_gate_compares_named_receipts_with_the_compiled_inventory(self):
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from check_registry_runtime import PID_CASE, REQUIRED, verify_actor
+        # Keep one ordinary case in addition to the registry regression cases.
+        active = sorted(REQUIRED) + ['another_case']
+        self.assertEqual(len(REQUIRED), 19)
+
+        def listing(names):
+            return '\n'.join([*(name + ': test' for name in names), f'{len(names)} tests, 0 benchmarks'])
+
+        def output(names, skip=None):
+            ignored = int(bool(skip))
+            return '\n'.join([
+                f'running {len(names) + ignored} tests',
+                f'test {skip} ... ignored, dedicated runner' if skip else '',
+                'successes:', 'running 1 test', 'successes:', '    child',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s',
+                'successes:', *('    ' + name for name in reversed(names)),
+                f'test result: ok. {len(names)} passed; 0 failed; {ignored} ignored; '
+                '0 measured; 0 filtered out; finished in 2.04s'])
+
+        linux = listing(active + [PID_CASE])
+        self.assertEqual(verify_actor(linux, output(active, PID_CASE), 'Linux'), len(active))
+        self.assertEqual(verify_actor(listing(active), output(active), 'Darwin'), len(active))
+        for inventory, receipt in [
+            (listing([]), output([])),
+            (listing(active[1:] + [PID_CASE]), output(active[1:], PID_CASE)),
+            (linux, output(active[:-1] + ['replacement'], PID_CASE)),
+            (linux, output(active[:-1] + [active[0]], PID_CASE)),
+            (linux, output(active[:-1] + [PID_CASE], active[-1])),
+            (linux, output(active, PID_CASE).replace('0 filtered', '1 filtered')),
+            (linux, output(active, PID_CASE).rsplit('successes:', 1)[0]),
+            (linux, output(active, PID_CASE) + '\ntrailing output'),
+        ]:
+            with self.subTest(receipt=receipt[-150:]), self.assertRaises(RuntimeError):
+                verify_actor(inventory, receipt, 'Linux')
+
     def test_registry_native_gate_rejects_empty_duplicate_or_truncated_results(self):
         with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
             from check_registry_runtime import verify_native
