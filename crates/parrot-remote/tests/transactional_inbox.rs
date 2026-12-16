@@ -1,6 +1,8 @@
 #[cfg(unix)]
 #[path = "support/exact_child.rs"]
 mod exact_child;
+#[path = "transactional_inbox/fault_cycles.rs"]
+mod fault_cycles;
 
 use bytes::Bytes;
 use parrot_remote::{
