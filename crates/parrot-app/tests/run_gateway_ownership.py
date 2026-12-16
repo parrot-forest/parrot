@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Run actual host scenarios and independently verify descendant retirement.
 
 Requires built JVM/BEAM components and Ray (make test-app-polyglot). No skips;
@@ -28,11 +29,47 @@ except ModuleNotFoundError as error:
     from ray._private.services import psutil
 
 ROOT = Path(__file__).resolve().parents[3]
+SUITES = {
+    'app_run_scenarios': {
+        'scenario_parrot_only_assemble_and_smoke',
+        'scenario_erlang_gateway_real_subprocess',
+        'scenario_ray_gateway_real_subprocess',
+        'scenario_ray_cancelled_deploy_and_stop_keep_retirement_ownership',
+        'scenario_jvm_gateway_real_subprocess',
+        'scenario_failure_kills_gateway_procs',
+        'scenario_sharded_with_wiring',
+        'scenario_hooks_lifecycle',
+        'scenario_config_overlay_flows',
+    },
+    'mg_multiengine': {
+        'mg_multiengine_deploy_running_ask_status_full_chain',
+        'mg_erlang_gateway_smoke',
+        'mg_ray_gateway_smoke',
+    },
+}
 
 
 def require(value, detail):
     if not value:
         raise RuntimeError(detail)
+
+
+def verified_scenarios(log):
+    # A successful Cargo process can still have run a feature-disabled suite.
+    blocks = re.split(r'^running (\d+) tests?$', log, flags=re.M)
+    require(len(blocks) == 1 + 2 * len(SUITES), 'missing or repeated gateway test run')
+    verified = {}
+    for count, body in zip(blocks[1::2], blocks[2::2]):
+        passed = re.findall(r'^test (\S+) \.\.\. ok$', body, re.M)
+        summary = re.findall(r'^test result: (.*)$', body, re.M)
+        expected = f'ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+        require(len(summary) == 1 and summary[0].startswith(expected)
+                and len(passed) == len(set(passed)) == int(count), 'incomplete gateway test results')
+        matches = [suite for suite, required in SUITES.items() if required <= set(passed)]
+        require(len(matches) == 1 and matches[0] not in verified,
+                f'missing or repeated gateway scenarios: {passed}')
+        verified[matches[0]] = sorted(passed)
+    return verified
 
 
 def remember_identity(observed, pid, created, argv, group):
@@ -128,7 +165,8 @@ def run(output, cargo='cargo'):
     verify_port_probe(output)
     temporary = Path(tempfile.mkdtemp(prefix='ph-own-', dir='/tmp'))
     command = shlex.split(cargo) + ['test', '--locked', '-p', 'parrot-app', '--features', 'host',
-               '--test', 'app_run_scenarios', '--test', 'mg_multiengine', '--', '--include-ignored']
+               '--test', 'app_run_scenarios', '--test', 'mg_multiengine', '--', '--include-ignored',
+               '--format=pretty', '--color=never']
     environment = dict(os.environ, TMPDIR=str(temporary), CARGO_INCREMENTAL='0',
                        RAY_ADDRESS='127.0.0.1:1', PARROT_NODE_ID='ambient-must-not-win')
     observed = {}
@@ -236,6 +274,8 @@ def run(output, cargo='cargo'):
                   monitor_error=monitor_error, ray_listener_processes=len(ray_listener_evidence))
     (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     require(not timed_out and not monitor_error and code == 0, 'actual business scenarios failed; see ' + str(output))
+    scenarios = verified_scenarios((output / 'business.txt').read_text(errors='replace'))
+    (output / 'scenarios.json').write_text(json.dumps(scenarios, indent=2) + '\n')
     require(all(coverage.values()) and len(ports) >= 3 and len(ray_directories) >= 3,
             'missing actual runtime/port/private-cluster evidence')
     require(len({row['group'] for row in ray_listener_evidence}) >= len(ray_directories),
