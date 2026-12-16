@@ -553,6 +553,7 @@ struct Saved {
     revision: u64,
     state: Bytes,
     // Ordered serialization gives a canonical snapshot independent of hash seeds.
+    #[serde(deserialize_with = "snapshot::unique_streams")]
     streams: Watermarks,
     // Version 2 appends this map after the v1 fields. Ordinary business
     // transitions share the immutable archive when preparing their next state.
@@ -706,7 +707,6 @@ impl Store {
             limits,
             owner,
         };
-        store.validate_recovered()?;
         if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
@@ -728,6 +728,7 @@ impl Store {
                 .map_err(storage)?;
             sync_dir(&store.directory).map_err(InboxError::Storage)?;
         } else {
+            store.limits.validate_active(&store.saved)?;
             store.write(&store.saved, snapshot::Write::Commit)?;
         }
         // Publish the committed lock format only after the snapshot and its
@@ -738,27 +739,41 @@ impl Store {
         store.owner.file.sync_all().map_err(storage)?;
         Ok((store, pending))
     }
-    fn validate(&self, saved: &Saved) -> Result<(), InboxError> {
-        if saved.state.len() > self.limits.max_state_bytes {
+}
+
+impl InboxLimits {
+    fn validate_active(&self, saved: &Saved) -> Result<(), InboxError> {
+        if saved.state.len() > self.max_state_bytes {
             return Err(InboxError::Capacity);
         }
         self.validate_streams(&saved.streams)
     }
-    fn validate_recovered(&self) -> Result<(), InboxError> {
-        self.validate(&self.saved)?;
-        self.validate_streams(&self.saved.retired)?;
-        if self
-            .saved
+    fn validate_recovered(&self, saved: &Saved) -> Result<(), InboxError> {
+        self.validate_active(saved)?;
+        self.validate_streams(&saved.retired)?;
+        if saved
             .retired
             .keys()
-            .any(|key| self.saved.streams.contains_key(key))
+            .any(|key| saved.streams.contains_key(key))
         {
             return Err(InboxError::Storage("stream both retired and active".into()));
+        }
+        // Every stream starts at one and advances without gaps. Retirement
+        // moves the watermark, and neither migration nor admission commits it.
+        let revision = saved
+            .streams
+            .values()
+            .chain(saved.retired.values())
+            .try_fold(0u64, |sum, &seq| sum.checked_add(seq));
+        if revision != Some(saved.revision) {
+            return Err(InboxError::Storage(
+                "inbox revision does not match stream watermarks".into(),
+            ));
         }
         Ok(())
     }
     fn validate_streams(&self, streams: &Watermarks) -> Result<(), InboxError> {
-        if streams.len() > self.limits.max_streams {
+        if streams.len() > self.max_streams {
             return Err(InboxError::Capacity);
         }
         let mut size = 0usize;
@@ -770,11 +785,14 @@ impl Store {
                 .checked_add(source.len() + session.len())
                 .ok_or(InboxError::Capacity)?;
         }
-        if size > self.limits.max_stream_bytes {
+        if size > self.max_stream_bytes {
             return Err(InboxError::Capacity);
         }
         Ok(())
     }
+}
+
+impl Store {
     fn view(&self) -> InboxSnapshot {
         InboxSnapshot {
             state: self.saved.state.clone(),
@@ -803,7 +821,7 @@ impl Store {
             Arc::make_mut(&mut saved.retired).insert(key, stream.through);
         }
         if let Some(saved) = next {
-            self.validate_streams(&saved.retired)?;
+            self.limits.validate_streams(&saved.retired)?;
             self.write(&saved, snapshot::Write::Retire)?;
             self.saved = saved;
         }
@@ -837,7 +855,7 @@ impl Store {
         }
         let mut saved = self.saved.clone();
         saved.streams.insert(key, message.sequence);
-        self.validate(&saved)?;
+        self.limits.validate_active(&saved)?;
         saved.revision = saved
             .revision
             .checked_add(1)
@@ -901,7 +919,7 @@ impl Store {
                         return Err(InboxError::Business("transition panicked".into()));
                     }
                 };
-                self.validate(&saved)?;
+                self.limits.validate_active(&saved)?;
                 // Tight-copy user output to avoid retaining a huge sliced allocation.
                 saved.state = Bytes::copy_from_slice(&saved.state);
                 self.write(&saved, snapshot::Write::Commit)?;

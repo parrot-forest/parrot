@@ -60,7 +60,6 @@ impl TransactionalInbox {
                 pid: std::process::id(),
             },
         };
-        store.validate_recovered()?;
         let key = (source.to_owned(), session.to_owned());
         let retired = store.saved.retired.get(&key);
         let committed_through = retired
