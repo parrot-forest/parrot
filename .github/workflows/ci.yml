@@ -1426,6 +1426,11 @@ jobs:
         run: cargo test --locked -p parrot-api-derive-tests
       - name: Derive dispatch contracts
         run: cargo test --locked -p parrot-actor --test test_actor_macro --test test_derive_dispatch_paths
+      - name: Actor coexistence and compatibility gate controls
+        run: |
+          cargo test --locked -p parrot-actor --features actor-macros --test method_coexist
+          cargo test --locked -p parrot-actor --features actor-macros,parrot_envelope_legacy --test method_coexist
+          python3 -B scripts/check_actor_coexistence.py
       - name: Run every core actor example from Cargo's executable inventory
         run: python3 scripts/check_core_examples.py
       - name: Actual Wire recording and fresh actor replay example
