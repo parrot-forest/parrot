@@ -47,7 +47,16 @@ def package(dest):
     pinned = {}
     for name, p in sorted(local.items()):
         target = dest / "build" / name
-        run("cargo", "package", "--offline", "--no-verify", "--manifest-path", p["manifest_path"],
+        source = Path(p["manifest_path"])
+        if name == "num-bigint":
+            # This vendored fork is not a member of its parent's workspace.
+            subdir = source.parent.relative_to(VM)
+            archive = dest / "bigint.tar"
+            run("git", "archive", "--output", str(archive), versions["scheme"], str(subdir), cwd=VM)
+            with tarfile.open(archive) as upstream:
+                upstream.extractall(dest, filter="data")
+            source = dest / subdir / "Cargo.toml"
+        run("cargo", "package", "--offline", "--no-verify", "--manifest-path", str(source),
             "--target-dir", str(target), *patches, *(["--locked"] if name != "num-bigint" else []))
         key = name + "-" + p["version"]
         archive = target / "package" / (key + ".crate")
