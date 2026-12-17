@@ -39,6 +39,8 @@ struct State {
     admitted: AtomicUsize,
     active: AtomicUsize,
     fail: AtomicUsize,
+    stopping: AtomicUsize,
+    retired: AtomicUsize,
     release: tokio::sync::Semaphore,
 }
 impl Default for State {
@@ -49,6 +51,8 @@ impl Default for State {
             admitted: 0.into(),
             active: 0.into(),
             fail: 0.into(),
+            stopping: 0.into(),
+            retired: 0.into(),
             release: tokio::sync::Semaphore::new(0),
         }
     }
@@ -113,7 +117,14 @@ impl ActorRef for Target {
         })
     }
     fn stop<'a>(&'a self) -> BoxedFuture<'a, ActorResult<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.0.fail.load(Ordering::SeqCst) == 5 {
+                self.0.stopping.store(1, Ordering::SeqCst);
+                self.0.release.acquire().await.unwrap().forget();
+                self.0.retired.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
     }
     fn path(&self) -> String {
         "/target".into()
@@ -131,7 +142,8 @@ impl ActorRef for Target {
 #[async_trait::async_trait]
 impl LocalLookup for Target {
     async fn lookup(&self, path: &str) -> Option<BoxedActorRef> {
-        (path == "/target").then(|| self.clone_boxed())
+        (path == "/target" && self.0.stopping.load(Ordering::SeqCst) == 0)
+            .then(|| self.clone_boxed())
     }
 }
 fn completion(cid: u64) -> Frame {
@@ -279,6 +291,34 @@ async fn pair(
         .remote_ref(&format!("parrot://{target_id}/target"))
         .unwrap();
     (source, target, state, actor)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submitted_stop_and_live_link_never_certify_remote_retirement() {
+    use parrot_api::address::RetirementStatus;
+    for kind in ["tcp", "quic"] {
+        let (source, target, state, actor) = pair(kind).await;
+        let limit = Duration::from_secs(3);
+        state.fail.store(5, Ordering::SeqCst);
+        actor.send_with_timeout(Box::new(Work(0)), Some(limit)).await.unwrap();
+        tokio::time::timeout(limit, actor.stop()).await.unwrap().unwrap();
+        wait_count(&state.stopping, 1).await;
+        assert_eq!(state.retired.load(Ordering::SeqCst), 0);
+        assert!(actor.is_alive().await);
+        assert!(matches!(actor.retirement_status(), RetirementStatus::Unsupported));
+        state.release.add_permits(1);
+        wait_count(&state.retired, 1).await;
+        assert!(actor.is_alive().await);
+        assert!(matches!(actor.wait_retirement_until(tokio::time::Instant::now()+limit).await,
+            RetirementStatus::Unsupported));
+        assert!(actor.send_with_timeout(Box::new(Work(0)), Some(limit)).await.is_err());
+        assert!(actor.deliver_with_ack(Box::new(Work(1)),limit).await.is_err());
+        assert_eq!(state.started.load(Ordering::SeqCst),0);
+        assert_eq!(source.callbacks.len(),0);
+        assert!(actor.is_alive().await);
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
