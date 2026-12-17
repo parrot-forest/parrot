@@ -210,11 +210,19 @@ async fn legacy_receipt_cannot_attest_a_substitute_or_export_it() {
     substitute(&dst, 1).await;
     assert!(inspect(&dst).is_err());
     assert!(inbox_transfer::lock_staged(
-        &dst.0, &receipt, "receiver", "/state", schema(), InboxLimits::default()
-    ).is_err());
+        &dst.0,
+        &receipt,
+        "receiver",
+        "/state",
+        schema(),
+        InboxLimits::default()
+    )
+    .is_err());
     let next = Scratch::new();
     let ticket = inbox_transfer::prepare(&next.0).unwrap();
-    assert!(inbox_transfer::seal(&dst.0, ticket, "receiver", "/state", InboxLimits::default()).is_err());
+    assert!(
+        inbox_transfer::seal(&dst.0, ticket, "receiver", "/state", InboxLimits::default()).is_err()
+    );
 }
 
 #[tokio::test]

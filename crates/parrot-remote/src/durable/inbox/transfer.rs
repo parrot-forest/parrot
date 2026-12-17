@@ -528,7 +528,8 @@ pub fn receive(
         return install(&transfer, node, path, schema, limits);
     }
     let main = dir.join("inbox.state");
-    let installation = history::read_with_source(dir, Some(receipt), limits, Some(&transfer.bytes))?;
+    let installation =
+        history::read_with_source(dir, Some(receipt), limits, Some(&transfer.bytes))?;
     let revision = installation.revision;
     let (body, pending) = snapshot::read(
         open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,

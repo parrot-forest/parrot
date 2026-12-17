@@ -126,7 +126,8 @@ pub(super) fn read_with_source(
                 .map_err(|_| corrupt())?;
             if fingerprint(ticket, source) != id {
                 return Err(InboxError::Storage(
-                    "unverified legacy inbox history; retry receive with original sealed snapshot".into(),
+                    "unverified legacy inbox history; retry receive with original sealed snapshot"
+                        .into(),
                 ));
             }
             let proof = encode(source, id, revision, limits)?;
@@ -144,7 +145,11 @@ pub(super) fn read_with_source(
             "destination contains a different transfer".into(),
         ));
     }
-    Ok(Installation { revision: original.revision, original, upgrade })
+    Ok(Installation {
+        revision: original.revision,
+        original,
+        upgrade,
+    })
 }
 
 pub(in crate::durable::inbox) fn validate(
@@ -163,7 +168,12 @@ pub(in crate::durable::inbox) fn validate(
     Ok(())
 }
 
-fn encode(source: &[u8], id: &str, revision: u64, limits: InboxLimits) -> Result<Vec<u8>, InboxError> {
+fn encode(
+    source: &[u8],
+    id: &str,
+    revision: u64,
+    limits: InboxLimits,
+) -> Result<Vec<u8>, InboxError> {
     let (body, pending) = snapshot::read(source, limits)?;
     let mut saved = snapshot::decode_state(&body, limits)?;
     if pending.is_some() || saved.revision != revision {
@@ -203,7 +213,8 @@ pub(super) fn install(
             return Err(InboxError::Invalid("different pending transfer".into()));
         }
     } else {
-        if exists(&transfer.dir.join("inbox.state"))? || exists(&transfer.dir.join(LEGACY_HISTORY))? {
+        if exists(&transfer.dir.join("inbox.state"))? || exists(&transfer.dir.join(LEGACY_HISTORY))?
+        {
             return Err(InboxError::Invalid(
                 "destination already contains a snapshot or transfer history".into(),
             ));
