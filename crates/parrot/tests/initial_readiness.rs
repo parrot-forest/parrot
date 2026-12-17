@@ -22,12 +22,21 @@ struct Slow {
     proceed: Arc<Notify>,
     calls: Arc<AtomicUsize>,
     fail: bool,
+    panic_in_init: bool,
+    hooks: Arc<[AtomicUsize; 3]>,
+}
+impl Drop for Slow {
+    fn drop(&mut self) {
+        self.hooks[2].fetch_add(1, Ordering::SeqCst);
+    }
 }
 impl parrot::api::typed::TypedLifecycle for Slow {
     fn init(&mut self) -> BoxedFuture<'_, ActorResult<()>> {
         Box::pin(async move {
+            self.hooks[0].fetch_add(1, Ordering::SeqCst);
             self.entered.notify_one();
             self.proceed.notified().await;
+            assert!(!self.panic_in_init, "initialization panic");
             if self.fail {
                 return Err(parrot::api::errors::ActorError::InternalError(
                     "initialization".into(),
@@ -35,6 +44,10 @@ impl parrot::api::typed::TypedLifecycle for Slow {
             }
             Ok(())
         })
+    }
+    fn before_stop(&mut self) -> BoxedFuture<'_, ActorResult<()>> {
+        self.hooks[1].fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 }
 impl TypedReceive<Tick> for Slow {
@@ -46,12 +59,14 @@ impl TypedReceive<Tick> for Slow {
 
 macro_rules! verify {
     ($system:ident) => {{
-        let mut previous: Option<StartupReceipt> = None;
-        for expected in [
-            StartupState::Stopped,
-            StartupState::Ready,
-            StartupState::Failed,
+        let mut previous: Option<(StartupReceipt, StartupState)> = None;
+        for (expected, panic_in_init) in [
+            (StartupState::Stopped, false),
+            (StartupState::Ready, false),
+            (StartupState::Failed, false),
+            (StartupState::Failed, true),
         ] {
+            let hooks: Arc<[AtomicUsize; 3]> = Arc::default();
             let entered = Arc::new(Notify::new());
             let proceed = Arc::new(Notify::new());
             let calls = Arc::new(AtomicUsize::new(0));
@@ -60,6 +75,8 @@ macro_rules! verify {
                 proceed: proceed.clone(),
                 calls: calls.clone(),
                 fail: expected == StartupState::Failed,
+                panic_in_init,
+                hooks: hooks.clone(),
             };
             let addr = $system
                 .spawn_typed::<_, Tick>(actor, "/ready")
@@ -69,16 +86,9 @@ macro_rules! verify {
             let receipt = first_start(&addr).unwrap();
             assert_eq!(receipt.path(), addr.path());
             assert!(receipt.same_creation(&first_start(&addr.clone()).unwrap()));
-            if let Some(old) = previous.take() {
+            if let Some((old, outcome)) = previous.take() {
                 assert!(!receipt.same_creation(&old));
-                assert_eq!(
-                    old.state(),
-                    if expected == StartupState::Ready {
-                        StartupState::Stopped
-                    } else {
-                        StartupState::Ready
-                    }
-                );
+                assert_eq!(old.state(), outcome);
             }
             assert_eq!(receipt.state(), StartupState::Accepted);
             addr.tell(Tick).await.unwrap();
@@ -121,7 +131,10 @@ macro_rules! verify {
                 }
             }
             assert_eq!(receipt.state(), expected);
-            previous = Some(receipt);
+            assert_eq!(hooks[0].load(Ordering::SeqCst), 1);
+            assert_eq!(hooks[1].load(Ordering::SeqCst), usize::from(expected == StartupState::Ready));
+            assert_eq!(hooks[2].load(Ordering::SeqCst), 1);
+            previous = Some((receipt, expected));
         }
     }};
 }
