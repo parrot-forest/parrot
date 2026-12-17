@@ -323,13 +323,26 @@ mod tests {
 
     #[test]
     fn stage_deadlines_are_explicit_and_bounded() {
-        for flag in ["--batch-timeout-ms", "--tokenize-timeout-ms", "--index-timeout-ms"] {
+        for flag in [
+            "--batch-timeout-ms",
+            "--tokenize-timeout-ms",
+            "--index-timeout-ms",
+        ] {
             for value in ["0", "60001", "-1", "inf"] {
                 assert!(args(&[flag, value]).is_err());
             }
             assert!(args(&[flag, "1", flag, "2"]).is_err());
         }
-        let options = args(&["--batch-timeout-ms","1","--tokenize-timeout-ms","2","--index-timeout-ms","60000"]).unwrap().unwrap();
+        let options = args(&[
+            "--batch-timeout-ms",
+            "1",
+            "--tokenize-timeout-ms",
+            "2",
+            "--index-timeout-ms",
+            "60000",
+        ])
+        .unwrap()
+        .unwrap();
         assert_eq!(options.deadlines.batch.as_millis(), 1);
         assert_eq!(options.deadlines.tokenize.as_millis(), 2);
         assert_eq!(options.deadlines.index.as_millis(), 60000);
