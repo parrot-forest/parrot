@@ -116,7 +116,8 @@ directory = "../vendor"
     cargo("generate-lockfile", "--offline")
     metadata = json.loads(cargo("metadata", "--format-version", "1", "--frozen"))
     for pkg in metadata["packages"]:
-        if pkg["name"] != "scheme-user" and not Path(pkg["manifest_path"]).is_relative_to(dest / "vendor"):
+        manifest = Path(pkg["manifest_path"]).resolve(strict=True)
+        if manifest != user / "Cargo.toml" and not manifest.is_relative_to(dest / "vendor"):
             raise ValueError(pkg["manifest_path"])
     lock = user / "Cargo.lock"
     checks = {p["name"]: p["checksum"] for p in tomllib.loads(lock.read_text())["package"]
