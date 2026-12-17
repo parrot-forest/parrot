@@ -62,6 +62,7 @@ type Handler = dyn Fn(Context, Datum) -> Reply + Send + Sync;
 struct Operation {
     mode: Mode,
     handler: Arc<Handler>,
+    downstream: BTreeSet<String>,
 }
 
 /// Keys are namespaced and versioned, e.g. "units.to-f/v1".
@@ -92,7 +93,14 @@ impl Registry {
         if self.0.contains_key(key) {
             return Err(Error::Duplicate);
         }
-        self.0.insert(key.to_owned(), Operation { mode, handler });
+        self.0.insert(
+            key.to_owned(),
+            Operation {
+                mode,
+                handler,
+                downstream: BTreeSet::new(),
+            },
+        );
         Ok(())
     }
 
@@ -105,17 +113,48 @@ impl Registry {
         self.service(key, move |_, value| std::future::ready(f(value)))
     }
 
-    /// A service can re-enter Scheme using its restricted child context.
+    /// Register a leaf service. Its context has no outgoing capabilities.
     pub fn service<F, Fut>(&mut self, key: &str, f: F) -> Result<()>
     where
         F: Fn(Context, Datum) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Datum>> + Send + 'static,
     {
+        self.service_with(key, &[], f)
+    }
+
+    /// Dependencies must already exist. Each call receives the intersection
+    /// of these keys and its caller's grant. Registration is atomic on failure.
+    pub fn service_with<F, Fut>(&mut self, key: &str, grants: &[&str], f: F) -> Result<()>
+    where
+        F: Fn(Context, Datum) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Datum>> + Send + 'static,
+    {
+        if grants.iter().any(|k| !self.0.contains_key(*k)) {
+            return Err(Error::Denied);
+        }
+        let downstream = grants.iter().map(|name| name.to_string()).collect();
         self.bind(
             key,
             Mode::Call,
             Arc::new(move |ctx, value| Box::pin(f(ctx, value))),
-        )
+        )?;
+        self.0.get_mut(key).expect("just registered").downstream = downstream;
+        Ok(())
+    }
+
+    /// Register trusted Scheme source under a versioned key. Source is
+    /// immutable for this generation and never taken from message data.
+    pub fn scheme(&mut self, key: &str, grants: &[&str], source: &str) -> Result<()> {
+        if source.len() > 64 << 10 {
+            return Err(Error::Limit);
+        }
+        let name = Arc::<str>::from(key);
+        let source = Arc::<str>::from(source);
+        self.service_with(key, grants, move |ctx, input| {
+            let name = name.clone();
+            let source = source.clone();
+            async move { ctx.run(&name, &source, input).await }
+        })
     }
 
     pub fn ask<A, M>(
@@ -245,8 +284,24 @@ impl Context {
         Ok(ctx)
     }
 
+    /// Invoke a registered Rust or Scheme operation under the same deadline
+    /// and cancellation semantics used by the Scheme entry point.
+    pub async fn invoke(&self, key: &str, value: Datum) -> Result<Datum> {
+        let mut closed = self.closed.clone();
+        let budget = self.remaining()?;
+        tokio::select! {
+            biased;
+            _ = closed.changed() => Err(Error::OutcomeUnknown),
+            result = tokio::time::timeout(budget, self.dispatch(Mode::Call, key.to_owned(), value)) =>
+                result.map_err(|_| Error::OutcomeUnknown)?,
+        }
+    }
+
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
         self.remaining()?;
+        if self.path.contains(&key) {
+            return Err(Error::Cycle);
+        }
         if !self.allowed.contains(&key) {
             return Err(Error::Denied);
         }
@@ -255,16 +310,18 @@ impl Context {
             .get(&key)
             .filter(|op| op.mode == mode)
             .ok_or(Error::Denied)?;
-        if self.path.contains(&key) {
-            return Err(Error::Cycle);
-        }
         if self.path.len() >= 8 {
             return Err(Error::Limit);
         }
         value::check(&value)?;
         let mut child = self.clone();
+        child.allowed.retain(|key| op.downstream.contains(key));
         child.path.push(key);
+        self.remaining()?;
         let result = (op.handler)(child, value).await?;
+        if self.remaining().is_err() {
+            return Err(Error::OutcomeUnknown);
+        }
         value::check(&result)?;
         Ok(result)
     }

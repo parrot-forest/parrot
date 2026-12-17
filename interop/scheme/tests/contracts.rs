@@ -28,7 +28,7 @@ async fn ordinary_rust_and_nested_scheme() -> Result<()> {
         };
         Ok(num(s.chars().count() as i64))
     })?;
-    reg.service("text.double/v1", |ctx, value| async move {
+    reg.service_with("text.double/v1", &["text.len/v1"], |ctx, value| async move {
         ctx.restrict(&["text.len/v1"])?
             .run(
                 "inner",
