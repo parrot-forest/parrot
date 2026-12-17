@@ -138,21 +138,37 @@ async fn elapsed_relay_deadline_cannot_restart_on_a_direct_route() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let policy = WaitPolicy::Until(deadline);
     let request = tokio::spawn(async move { held.ask_with_policy(Echo(vec![1]), policy).await });
-    tokio::time::timeout_at(deadline, gate.entered.notified()).await.unwrap();
+    tokio::time::timeout_at(deadline, gate.entered.notified())
+        .await
+        .unwrap();
     assert_eq!(hub.ingress.relay_table.len(), 1);
-    assert!(matches!(request.await.unwrap(), Err(ActorError::Timeout | ActorError::TimeoutDetail(_))));
+    assert!(matches!(
+        request.await.unwrap(),
+        Err(ActorError::Timeout | ActorError::TimeoutDetail(_))
+    ));
     assert_eq!(client.callbacks.len(), 0);
-    client.connect(&NodeAddr::tcp("server.test", target.local_addr().unwrap())).await.unwrap();
+    client
+        .connect(&NodeAddr::tcp("server.test", target.local_addr().unwrap()))
+        .await
+        .unwrap();
     let direct = client.remote_ref("parrot://server.test/echo").unwrap();
-    assert!(matches!(direct.ask_with_policy(Echo(vec![2]), policy).await, Err(ActorError::Timeout)));
+    assert!(matches!(
+        direct.ask_with_policy(Echo(vec![2]), policy).await,
+        Err(ActorError::Timeout)
+    ));
     gate.resume.notify_one();
     let wait = Duration::from_secs(5);
     tokio::time::timeout(wait, async {
         while !hub.ingress.relay_table.is_empty() {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
-    let reply = direct.ask_with_policy(Echo(vec![3]), WaitPolicy::Within(wait)).await.unwrap();
+    })
+    .await
+    .unwrap();
+    let reply = direct
+        .ask_with_policy(Echo(vec![3]), WaitPolicy::Within(wait))
+        .await
+        .unwrap();
     assert_eq!(reply.0, vec![3]);
     assert_eq!(client.callbacks.len(), 0);
     for peer in [&client, &hub, &target] {
