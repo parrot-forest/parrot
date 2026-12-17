@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::{
+    fs::{File, OpenOptions},
     net::TcpListener,
     ops::RangeInclusive,
+    os::fd::AsRawFd,
     path::Path,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use tokio::process::Command;
 
@@ -44,29 +49,44 @@ pub(crate) fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
 }
 
 pub(crate) fn reserve_ports(count: usize) -> Vec<Option<TcpListener>> {
-    // Give each test process a distinct candidate window before probing the
-    // socket. This keeps concurrently running test binaries from repeatedly
-    // starting at 1024 and contending for the same explicit ports.
-    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static NEXT: AtomicU32 = AtomicU32::new(1024);
+    static PORT_LOCKS: OnceLock<Mutex<Vec<File>>> = OnceLock::new();
     let automatic = automatic_port_ranges();
-    let next = &NEXT;
-    if next.load(Ordering::Relaxed) == 0 {
-        let pid = std::process::id();
-        let start = 1024 + (pid.saturating_mul(32) % 60_000);
-        let _ = next.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
-    }
     (0..count)
         .map(|_| {
             loop {
-                let port = u16::try_from(next.fetch_add(1, Ordering::Relaxed))
+                let port = u16::try_from(NEXT.fetch_add(1, Ordering::Relaxed))
                     .expect("no available cluster ports outside the kernel automatic ranges");
                 if automatic.iter().any(|range| range.contains(&port)) {
+                    continue;
+                }
+                let lock_dir = std::env::temp_dir().join("parrot-cluster-port-locks-v1");
+                std::fs::create_dir_all(&lock_dir).expect("create cluster port lock directory");
+                let lock = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(lock_dir.join(port.to_string()))
+                    .expect("open cluster port lock");
+                // Keep the lock beyond listener release so another test process
+                // cannot reuse the port while this process still owns its cluster.
+                let result = unsafe {
+                    libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                };
+                if result != 0 {
                     continue;
                 }
                 // A released :0 reservation can immediately become another connection's
                 // source port. Use distinct explicit ports outside the actual OS ranges.
                 match TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port))) {
-                    Ok(listener) => break Some(listener),
+                    Ok(listener) => {
+                        PORT_LOCKS
+                            .get_or_init(|| Mutex::new(Vec::new()))
+                            .lock()
+                            .expect("cluster port lock registry is not poisoned")
+                            .push(lock);
+                        break Some(listener);
+                    }
                     Err(error)
                         if matches!(
                             error.kind(),
