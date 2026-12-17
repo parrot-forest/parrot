@@ -75,8 +75,11 @@ bird={package="parrot-actor",path="../source/crates/parrot",features=["actor-mac
             valid = result.returncode == 101 and f"test {WAIT} ... FAILED" in output and "Elapsed" in output
         elif mode in {"missing", "ignored"}:
             try:
-                verify(output, len(NAMES))
-            except ValueError:
+                verify(output, len(NAMES), NAMES)
+            except ValueError as failure:
+                if WAIT not in str(failure):
+                    raise
+                print("FLOW_REJECTION", mode, failure, flush=True)
                 valid = ok and "3 passed" in output and ("1 ignored" in output) == (mode == "ignored")
             else:
                 valid = False

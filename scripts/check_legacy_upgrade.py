@@ -106,7 +106,7 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, warm=
         (config / "config.toml").write_text(
             '[patch.crates-io]\ntokio = {path=' + json.dumps(str(ROOT/"vendor/tokio")) + '}\n')
     if registry:
-        home = folder.parent / "cargo"
+        home = folder.parent.parent / "cargo"
         home.mkdir(exist_ok=True)
         (home / "config.toml").write_text(
             '[source.crates-io]\nreplace-with = "candidate"\n'
@@ -169,6 +169,11 @@ def main():
         parser.error("use an external work directory")
     inputs = sources(args.contracts.resolve())
     baseline = {}
+    with tempfile.TemporaryDirectory(dir=work) as private:
+        matrix(args, inputs, baseline, Path(private))
+
+
+def matrix(args, inputs, baseline, work):
     for phase, profile in [("published", ""), ("upgrade", ""), ("macros", "parrot-actor/actor-macros"),
                            ("legacy", "parrot-actor/parrot_envelope_legacy"),
                            ("unified", "parrot-actor/parrot_envelope_legacy,parrot-actor/actor-macros"),
