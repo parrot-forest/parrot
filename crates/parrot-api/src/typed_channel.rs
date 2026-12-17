@@ -923,13 +923,20 @@ where
         policy: crate::address::WaitPolicy,
         cancel: impl std::future::Future<Output = ()> + Send + 'a,
     ) -> BoxedFuture<'a, Result<M::Result, crate::address::RequestFailure>> {
-        let bridge = TypedToDynRef { inner: self.clone() };
+        let bridge = TypedToDynRef {
+            inner: self.clone(),
+        };
         let start = tokio::time::Instant::now();
         let mut message = crate::owned_input::Input::new(msg);
         Box::pin(crate::trace::capture(async move {
             crate::address::diagnostic::diagnosed_from(
-                &bridge, message.take(), policy, cancel, start,
-            ).await
+                &bridge,
+                message.take(),
+                policy,
+                cancel,
+                start,
+            )
+            .await
         }))
     }
 

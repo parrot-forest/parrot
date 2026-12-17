@@ -193,13 +193,16 @@ async fn diagnosed_disconnect_is_unknown_and_does_not_leak_a_callback() {
     let (a, b, _) = pair("disconnected", true).await;
     let r = a.remote_ref("parrot://disconnected-b/user/probe").unwrap();
     let task = tokio::spawn(async move {
-        r.ask_diagnosed(Ping(1), WaitPolicy::Within(Duration::from_secs(5))).await
+        r.ask_diagnosed(Ping(1), WaitPolicy::Within(Duration::from_secs(5)))
+            .await
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         while a.callbacks.is_empty() {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     b.shutdown().await.unwrap();
     let error = task.await.unwrap().unwrap_err();
     assert_eq!(error.stage, RequestStage::Dispatch);
@@ -213,17 +216,29 @@ fn every_error_kind_maps_without_reading_text() {
     use parrot_api::address::{ExecutionOutcome, FailureKind as K, RequestFailure, RequestStage};
     use parrot_api::errors::WireReplyError;
     let errors = [
-        (ActorError::InitializationError(String::new()), K::Initialization),
+        (
+            ActorError::InitializationError(String::new()),
+            K::Initialization,
+        ),
         (ActorError::MessageHandlingError(String::new()), K::Message),
         (ActorError::Stopped, K::Stopped),
         (ActorError::Timeout, K::Timeout),
         (ActorError::TimeoutDetail(String::new()), K::Timeout),
         (ActorError::ActorNotFound(String::new()), K::Missing),
         (ActorError::InternalError("Timeout".into()), K::Internal),
-        (ActorError::ProcessMessageError(String::new()), K::Processing),
-        (ActorError::ReplyChannelError(String::new()), K::ReplyChannel),
+        (
+            ActorError::ProcessMessageError(String::new()),
+            K::Processing,
+        ),
+        (
+            ActorError::ReplyChannelError(String::new()),
+            K::ReplyChannel,
+        ),
         (ActorError::Panic(String::new()), K::Panic),
-        (ActorError::Other(std::io::Error::other("Timeout").into()), K::Other),
+        (
+            ActorError::Other(std::io::Error::other("Timeout").into()),
+            K::Other,
+        ),
     ];
     for (source, kind) in errors {
         let diagnostic = RequestFailure::from_source(RequestStage::Dispatch, source);
@@ -231,8 +246,12 @@ fn every_error_kind_maps_without_reading_text() {
         assert_eq!(diagnostic.outcome, ExecutionOutcome::Unknown);
     }
     for code in (0..=14).chain([u16::MAX]) {
-        let raw = WireReplyError {code, detail: "opaque".into()};
-        let diagnostic = RequestFailure::from_source(RequestStage::Dispatch, ActorError::Other(raw.into()));
+        let raw = WireReplyError {
+            code,
+            detail: "opaque".into(),
+        };
+        let diagnostic =
+            RequestFailure::from_source(RequestStage::Dispatch, ActorError::Other(raw.into()));
         assert_eq!(diagnostic.kind, K::Wire(code));
         assert_eq!(diagnostic.outcome, ExecutionOutcome::Unknown);
     }
@@ -243,10 +262,16 @@ async fn diagnosed_remote_errors_keep_the_wire_code_and_callbacks_retire() {
     use parrot_api::address::{ExecutionOutcome, FailureKind, RequestStage, WaitPolicy};
     let (a, b, seen) = pair("diagnostics", false).await;
     let r = a.remote_ref("parrot://diagnostics-b/user/probe").unwrap();
-    let err = r.ask_cancellable(Ping(0), WaitPolicy::Inherit, std::future::ready(())).await.unwrap_err();
+    let err = r
+        .ask_cancellable(Ping(0), WaitPolicy::Inherit, std::future::ready(()))
+        .await
+        .unwrap_err();
     assert_eq!(err.kind, FailureKind::Cancelled);
     assert_eq!(err.outcome, ExecutionOutcome::NotAdmitted);
-    let err = r.ask_diagnosed(Ping(1), WaitPolicy::Inherit).await.unwrap_err();
+    let err = r
+        .ask_diagnosed(Ping(1), WaitPolicy::Inherit)
+        .await
+        .unwrap_err();
     assert_eq!(err.stage, RequestStage::Decode);
     assert_eq!(err.outcome, ExecutionOutcome::Unknown);
     assert_eq!(*seen.lock().unwrap(), vec![1]);
@@ -255,14 +280,29 @@ async fn diagnosed_remote_errors_keep_the_wire_code_and_callbacks_retire() {
     b.shutdown().await.unwrap();
 
     let (a, _) = node("diagnosed-source", false).await;
-    let target = RemoteActorSystem::new(RemoteConfig::mem("diagnosed-target"), Arc::new(Lookup(Sink {
-        seen: Default::default(), pending: false, fail: true, delay_first_tell: false,
-    }))).unwrap();
+    let target = RemoteActorSystem::new(
+        RemoteConfig::mem("diagnosed-target"),
+        Arc::new(Lookup(Sink {
+            seen: Default::default(),
+            pending: false,
+            fail: true,
+            delay_first_tell: false,
+        })),
+    )
+    .unwrap();
     target.start().await.unwrap();
     a.connect_mem_pair(&target).await.unwrap();
-    let remote = a.remote_ref("parrot://diagnosed-target/user/probe").unwrap();
-    let err = remote.ask_diagnosed(Ping(2), WaitPolicy::Inherit).await.unwrap_err();
-    assert_eq!(err.kind, FailureKind::Wire(parrot_remote::ErrCode::ConnectionLost as u16));
+    let remote = a
+        .remote_ref("parrot://diagnosed-target/user/probe")
+        .unwrap();
+    let err = remote
+        .ask_diagnosed(Ping(2), WaitPolicy::Inherit)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        FailureKind::Wire(parrot_remote::ErrCode::ConnectionLost as u16)
+    );
     assert_eq!(err.outcome, ExecutionOutcome::Unknown);
     assert!(a.callbacks.is_empty());
     a.shutdown().await.unwrap();

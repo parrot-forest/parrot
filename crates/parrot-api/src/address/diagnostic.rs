@@ -73,7 +73,12 @@ impl RequestFailure {
             RequestStage::Prepare => ExecutionOutcome::NotAdmitted,
             RequestStage::Dispatch | RequestStage::Decode => ExecutionOutcome::Unknown,
         };
-        Self { stage, kind, outcome, source }
+        Self {
+            stage,
+            kind,
+            outcome,
+            source,
+        }
     }
 }
 
@@ -103,14 +108,16 @@ where
                     std::time::Duration::ZERO
                 };
                 let budget = policy.resolve(start, options.timeout, default)?;
-                budget.wait(async {
-                    options.timeout = budget.remaining()?;
-                    stage = RequestStage::Dispatch;
-                    let future = call(|| actor.send_diagnostic(Box::new(msg.take()), options))?;
-                    let reply = resolve(future).await?;
-                    stage = RequestStage::Decode;
-                    call(|| M::extract_result(reply))?
-                }).await
+                budget
+                    .wait(async {
+                        options.timeout = budget.remaining()?;
+                        stage = RequestStage::Dispatch;
+                        let future = call(|| actor.send_diagnostic(Box::new(msg.take()), options))?;
+                        let reply = resolve(future).await?;
+                        stage = RequestStage::Decode;
+                        call(|| M::extract_result(reply))?
+                    })
+                    .await
             };
             tokio::select! {
                 biased;

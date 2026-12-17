@@ -446,7 +446,13 @@ pub trait ActorRefExt: ActorRef {
         msg: M,
         policy: WaitPolicy,
     ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>> {
-        diagnostic::diagnosed_from(self, msg, policy, std::future::pending(), tokio::time::Instant::now())
+        diagnostic::diagnosed_from(
+            self,
+            msg,
+            policy,
+            std::future::pending(),
+            tokio::time::Instant::now(),
+        )
     }
 
     /// The cancellation signal takes precedence if both branches are ready.

@@ -767,7 +767,9 @@ impl ActorRef for RemoteActorRef {
         let actor = self.clone().for_forwarding();
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
-            actor.send_with_options(input.0.take().unwrap(), options).await
+            actor
+                .send_with_options(input.0.take().unwrap(), options)
+                .await
         }))
     }
 

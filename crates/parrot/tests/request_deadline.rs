@@ -122,11 +122,16 @@ async fn diagnosed_cancellation_cannot_complete_the_next_request() {
     use parrot_api::address::{ExecutionOutcome, FailureKind, RequestStage};
     let (tx, rx) = typed_channel::<Probe>(1);
     let actor = TypedActorRef::<Probe, Query>::new(tx, "/raw".into());
-    let err = actor.ask_cancellable(Query(None), WaitPolicy::Inherit, std::future::ready(())).await.unwrap_err();
+    let err = actor
+        .ask_cancellable(Query(None), WaitPolicy::Inherit, std::future::ready(()))
+        .await
+        .unwrap_err();
     assert_eq!(err.outcome, ExecutionOutcome::NotAdmitted);
     assert!(rx.is_empty());
     let (cancel, signal) = tokio::sync::oneshot::channel();
-    let mut request = actor.ask_cancellable(Query(None), WaitPolicy::Inherit, async move { signal.await.unwrap() });
+    let mut request = actor.ask_cancellable(Query(None), WaitPolicy::Inherit, async move {
+        signal.await.unwrap()
+    });
     assert!(futures::poll!(&mut request).is_pending());
     let late = rx.try_recv().unwrap().reply.unwrap();
     cancel.send(()).unwrap();

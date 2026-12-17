@@ -138,7 +138,8 @@ pub fn decode_wire_status(payload: &[u8]) -> Result<WireReplyError, String> {
     Ok(WireReplyError {
         code: u16::from_le_bytes([header[0], header[1]]),
         detail: std::str::from_utf8(body)
-            .map_err(|e| format!("invalid error detail UTF-8: {e}"))?.to_owned(),
+            .map_err(|e| format!("invalid error detail UTF-8: {e}"))?
+            .to_owned(),
     })
 }
 

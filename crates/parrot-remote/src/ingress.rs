@@ -4179,7 +4179,8 @@ impl Ingress {
                     }
                 }
                 let raw = if code == ErrCode::ProtocolViolation {
-                    crate::error::decode_wire_status(&frame.payload).ok()
+                    crate::error::decode_wire_status(&frame.payload)
+                        .ok()
                         .filter(|status| ErrCode::from_u16(status.code).is_none())
                 } else {
                     None
