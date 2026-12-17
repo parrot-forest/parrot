@@ -8,6 +8,8 @@ pub use drain::Usage;
 mod library;
 pub use library::{AdmittedModule, ReadyModule};
 mod runtime;
+mod entry;
+pub use entry::{Entry, Ownership};
 pub use contract::{Access, Binding, Contract, Schema};
 mod value;
 
@@ -42,6 +44,8 @@ pub enum Error {
     /// Work has already been dispatched. Do not automatically retry writes.
     OutcomeUnknown,
     Actor(parrot_api::errors::ActorError),
+    Request(parrot_api::address::RequestFailure),
+    Cleanup { primary: Option<Box<Error>>, cleanup: Box<Error> },
     Scheme(parrot_scheme_rust::Error),
     Component(String),
 }
@@ -68,13 +72,16 @@ pub enum Mode {
 }
 
 type Reply = Pin<Box<dyn Future<Output = Result<Datum>> + Send>>;
-type Handler = dyn Fn(Context, Datum) -> Reply + Send + Sync;
+enum Handler {
+    Async(Arc<dyn Fn(Context, Datum) -> Reply + Send + Sync>),
+    Blocking(Arc<dyn Fn(Datum) -> Result<Datum> + Send + Sync>),
+}
 
 struct Operation {
     contract: Contract,
-    permits: tokio::sync::Semaphore,
+    permits: Arc<tokio::sync::Semaphore>,
     mode: Mode,
-    handler: Arc<Handler>,
+    handler: Handler,
     downstream: BTreeSet<String>,
 }
 
@@ -87,7 +94,7 @@ impl Registry {
         Self::default()
     }
 
-    fn bind(&mut self, binding: Binding<'_>, mode: Mode, handler: Arc<Handler>) -> Result<()> {
+    fn bind(&mut self, binding: Binding<'_>, mode: Mode, handler: Handler) -> Result<()> {
         let Binding { key, contract } = binding;
         contract.validate()?;
         if mode == Mode::Tell
@@ -118,7 +125,7 @@ impl Registry {
             key.to_owned(),
             Operation {
                 mode,
-                permits: tokio::sync::Semaphore::new(contract.max_concurrent),
+                permits: Arc::new(tokio::sync::Semaphore::new(contract.max_concurrent)),
                 contract,
                 handler,
                 downstream: BTreeSet::new(),
@@ -134,6 +141,16 @@ impl Registry {
         f: impl Fn(Datum) -> Result<Datum> + Send + Sync + 'static,
     ) -> Result<()> {
         self.service(key, move |_, value| std::future::ready(f(value)))
+    }
+
+    /// Execute a synchronous callback on the Tokio blocking pool. Its quota
+    /// and host drain lease survive cancellation until the worker really exits.
+    pub fn blocking_function<'a>(
+        &mut self,
+        key: impl Into<Binding<'a>>,
+        f: impl Fn(Datum) -> Result<Datum> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.bind(key.into(), Mode::Call, Handler::Blocking(Arc::new(f)))
     }
 
     /// Register a leaf service. Its context has no outgoing capabilities.
@@ -170,7 +187,7 @@ impl Registry {
         self.bind(
             binding,
             Mode::Call,
-            Arc::new(move |ctx, value| Box::pin(f(ctx, value))),
+            Handler::Async(Arc::new(move |ctx, value| Box::pin(f(ctx, value)))),
         )?;
         self.0.get_mut(key).expect("just registered").downstream = downstream;
         Ok(())
@@ -211,18 +228,16 @@ impl Registry {
         self.bind(
             key.into(),
             Mode::Ask,
-            Arc::new(move |ctx, value| {
+            Handler::Async(Arc::new(move |ctx, value| {
                 let target = target.clone();
                 Box::pin(async move {
                     let msg = decode(value)?;
-                    let wait = ctx.remaining()?;
-                    let reply = target
-                        .ask_with_timeout(msg, wait)
-                        .await
-                        .map_err(Error::Actor)?;
+                    ctx.remaining()?;
+                    let policy = parrot_api::address::WaitPolicy::Until(ctx.deadline.into());
+                    let reply = target.ask_diagnosed(msg, policy).await.map_err(Error::Request)?;
                     encode(reply)
                 })
-            }),
+            })),
         )
     }
 
@@ -240,7 +255,7 @@ impl Registry {
         self.bind(
             key.into(),
             Mode::Tell,
-            Arc::new(move |ctx, value| {
+            Handler::Async(Arc::new(move |ctx, value| {
                 let target = target.clone();
                 Box::pin(async move {
                     let msg = decode(value)?;
@@ -248,7 +263,7 @@ impl Registry {
                     target.tell(msg).await.map_err(Error::Actor)?;
                     Ok(Datum::Boolean(true))
                 })
-            }),
+            })),
         )
     }
 
@@ -351,7 +366,7 @@ impl Context {
     }
 
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
-        let _call = self.enter(false)?;
+        let call = self.enter(false)?;
         let key = match self.allowed.get(&key) {
             Some(canonical) => canonical.clone(),
             None if self.path.contains(&key) => return Err(Error::Cycle),
@@ -369,7 +384,7 @@ impl Context {
             return Err(Error::Limit);
         }
         op.contract.check(&op.contract.input, &value)?;
-        let _permit = op.permits.try_acquire().map_err(|_| Error::Busy)?;
+        let permit = op.permits.clone().try_acquire_owned().map_err(|_| Error::Busy)?;
         let mut child = self.clone();
         child
             .allowed
@@ -378,7 +393,17 @@ impl Context {
         child.parent = Some(Arc::downgrade(&lifetime));
         child.path.push(key);
         self.remaining()?;
-        let result = (op.handler)(child, value).await?;
+        let result = match &op.handler {
+            Handler::Blocking(callback) => {
+                let callback = callback.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = (call, permit);
+                child.remaining()?;
+                callback(value)
+            }).await.map_err(|_| Error::OutcomeUnknown)??
+            }
+            Handler::Async(callback) => callback(child, value).await?,
+        };
         if self.remaining().is_err() {
             return Err(Error::OutcomeUnknown);
         }
