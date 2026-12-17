@@ -2,9 +2,9 @@
 //! Every invocation gets a fresh VM and a closed set of capabilities.
 mod authority;
 mod chain;
-use tokio_util::sync::CancellationToken;
-use parrot_api::trace::TraceContext;
 pub use authority::Grant;
+use parrot_api::trace::TraceContext;
+use tokio_util::sync::CancellationToken;
 mod contract;
 mod drain;
 pub use drain::Usage;
@@ -404,7 +404,8 @@ impl Context {
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
         self.traced("bridge.dispatch", |ctx| async move {
             ctx.dispatch_inner(mode, key, value).await
-        }).await
+        })
+        .await
     }
 
     async fn dispatch_inner(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {

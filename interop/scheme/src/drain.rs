@@ -32,7 +32,9 @@ impl Context {
         self.remaining()?;
         let mut granted = false;
         self.usage.send_if_modified(|state| {
-            if !state.draining || (self.trace.is_some() && self.in_call && state.calls + state.vms > 0) {
+            if !state.draining
+                || (self.trace.is_some() && self.in_call && state.calls + state.vms > 0)
+            {
                 if vm {
                     state.vms += 1;
                 } else {

@@ -67,10 +67,17 @@ impl Context {
     ) -> Result<Datum> {
         self.traced("bridge.evaluate", |ctx| async move {
             ctx.evaluate_inner(name, source, input, library).await
-        }).await
+        })
+        .await
     }
 
-    async fn evaluate_inner(&self, name: &str, source: &str, input: Datum, library: Option<&str>) -> Result<Datum> {
+    async fn evaluate_inner(
+        &self,
+        name: &str,
+        source: &str,
+        input: Datum,
+        library: Option<&str>,
+    ) -> Result<Datum> {
         self.remaining()?;
         value::check(&input)?;
         self.charge()?;
