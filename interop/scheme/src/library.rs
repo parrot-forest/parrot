@@ -36,6 +36,21 @@ impl AdmittedModule {
            || !matches!(&public[0], Datum::Symbol(s) if s=="export") {
             return Err(Error::InvalidModule);
         }
+        // Accept only plain imports for portable modules. The VM is also
+        // constructed without a filesystem and without network libraries.
+        let Some(Datum::List(imports,None)) = parts.get(3) else { return Err(Error::InvalidModule) };
+        if !matches!(imports.first(),Some(Datum::Symbol(tag)) if tag=="import") {
+            return Err(Error::InvalidModule);
+        }
+        for spec in &imports[1..] {
+            let Datum::List(path,None) = spec else {return Err(Error::Denied)};
+            match path.as_slice() {
+                [Datum::Symbol(lib)] if lib=="rnrs" => {},
+                [Datum::Symbol(ns), Datum::Symbol(lib)] if ns=="parrot" &&
+                    (lib=="actor" || lib=="component") => {},
+                _ => return Err(Error::Denied),
+            }
+        }
         let mut remaining = requested.clone();
         for export in &public[1..] {
             if !matches!(export, Datum::Symbol(key) if remaining.remove(key)) {
