@@ -92,9 +92,12 @@ pub(super) fn reject_mixed_source(dir: &Path, allow_seal_proof: bool) -> Result<
         if name.as_encoded_bytes().starts_with(b"inbox.sealed-")
             || (!allow_seal_proof && name == SEAL_PROOF)
         {
-            return Err(InboxError::Storage(
-                "inbox has both a live and sealed snapshot".into(),
-            ));
+            let reason = if exists(&dir.join("inbox.state"))? {
+                "inbox has both a live and sealed snapshot"
+            } else {
+                "missing committed snapshot; this inbox is sealed for transfer"
+            };
+            return Err(InboxError::Storage(reason.into()));
         }
     }
     Ok(())
