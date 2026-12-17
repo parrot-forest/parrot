@@ -21,8 +21,14 @@ impl Ownership {
     }
 
     async fn finish(mut self, result: Result<Datum>) -> Result<Datum> {
-        let Some((runtime, cleanup)) = self.0.take() else { return result };
-        match runtime.spawn(cleanup).await.unwrap_or(Err(Error::OutcomeUnknown)) {
+        let Some((runtime, cleanup)) = self.0.take() else {
+            return result;
+        };
+        match runtime
+            .spawn(cleanup)
+            .await
+            .unwrap_or(Err(Error::OutcomeUnknown))
+        {
             Ok(()) => result,
             Err(cleanup) => Err(Error::Cleanup {
                 primary: result.err().map(Box::new),
@@ -58,7 +64,10 @@ impl Entry {
         if <[u8; 32]>::from(Sha256::digest(source.as_bytes())) != expected {
             return Err(Error::Integrity);
         }
-        Ok(Self { name: name.into(), source: source.into() })
+        Ok(Self {
+            name: name.into(),
+            source: source.into(),
+        })
     }
 
     /// Assembly, authorization, VM execution and bridge drain share a deadline.
@@ -77,9 +86,14 @@ impl Entry {
                 return Err(Error::Deadline);
             }
             let host = tokio::time::timeout_at(deadline.into(), setup)
-                .await.map_err(|_| Error::Deadline)??.for_tenant(tenant)?;
+                .await
+                .map_err(|_| Error::Deadline)??
+                .for_tenant(tenant)?;
             let grant = host.issue(tenant, aliases, deadline)?;
-            let result = host.authorize(&grant)?.run(&self.name, &self.source, input).await;
+            let result = host
+                .authorize(&grant)?
+                .run(&self.name, &self.source, input)
+                .await;
             if let Err(cleanup) = host.cancel_and_wait(deadline).await {
                 return Err(Error::Cleanup {
                     primary: result.err().map(Box::new),
@@ -87,7 +101,8 @@ impl Entry {
                 });
             }
             result
-        }.await;
+        }
+        .await;
         ownership.finish(result).await
     }
 }

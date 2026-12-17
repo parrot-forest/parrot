@@ -669,6 +669,7 @@ dependencies = [
 name = "parrot-scheme"
 version = "0.1.0"
 dependencies = [
+ "actix",
  "parrot-actor",
  "parrot-api",
  "parrot-scheme-rust",

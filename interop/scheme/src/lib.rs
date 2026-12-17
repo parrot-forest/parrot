@@ -7,10 +7,10 @@ mod drain;
 pub use drain::Usage;
 mod library;
 pub use library::{AdmittedModule, ReadyModule};
-mod runtime;
 mod entry;
-pub use entry::{Entry, Ownership};
+mod runtime;
 pub use contract::{Access, Binding, Contract, Schema};
+pub use entry::{Entry, Ownership};
 mod value;
 
 use parrot_api::{
@@ -45,7 +45,10 @@ pub enum Error {
     OutcomeUnknown,
     Actor(parrot_api::errors::ActorError),
     Request(parrot_api::address::RequestFailure),
-    Cleanup { primary: Option<Box<Error>>, cleanup: Box<Error> },
+    Cleanup {
+        primary: Option<Box<Error>>,
+        cleanup: Box<Error>,
+    },
     Scheme(parrot_scheme_rust::Error),
     Component(String),
 }
@@ -234,7 +237,10 @@ impl Registry {
                     let msg = decode(value)?;
                     ctx.remaining()?;
                     let policy = parrot_api::address::WaitPolicy::Until(ctx.deadline.into());
-                    let reply = target.ask_diagnosed(msg, policy).await.map_err(Error::Request)?;
+                    let reply = target
+                        .ask_diagnosed(msg, policy)
+                        .await
+                        .map_err(Error::Request)?;
                     encode(reply)
                 })
             })),
@@ -408,7 +414,11 @@ impl Context {
             return Err(Error::Limit);
         }
         op.contract.check(&op.contract.input, &value)?;
-        let permit = op.permits.clone().try_acquire_owned().map_err(|_| Error::Busy)?;
+        let permit = op
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
         let mut child = self.clone();
         child
             .allowed
@@ -420,11 +430,13 @@ impl Context {
         let result = match &op.handler {
             Handler::Blocking(callback) => {
                 let callback = callback.clone();
-            tokio::task::spawn_blocking(move || {
-                let _guard = (call, permit);
-                child.remaining()?;
-                callback(value)
-            }).await.map_err(|_| Error::OutcomeUnknown)??
+                tokio::task::spawn_blocking(move || {
+                    let _guard = (call, permit);
+                    child.remaining()?;
+                    callback(value)
+                })
+                .await
+                .map_err(|_| Error::OutcomeUnknown)??
             }
             Handler::Async(callback) => callback(child, value).await?,
         };
