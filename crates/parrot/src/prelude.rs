@@ -13,7 +13,9 @@ pub use parrot_api::{
 };
 
 /// Start one native Thread system. Its creator must join shutdown.
-pub fn start_thread(config: ThreadActorSystemConfig) -> Result<Arc<ThreadActorSystem>, crate::thread::SystemError> {
+pub fn start_thread(
+    config: ThreadActorSystemConfig,
+) -> Result<Arc<ThreadActorSystem>, crate::thread::SystemError> {
     ThreadActorSystem::try_shared(config)
 }
 
@@ -23,12 +25,16 @@ pub async fn close_thread(system: &ThreadActorSystem) -> Result<(), crate::threa
 }
 
 /// Start a managed facade with its own default Thread engine.
-pub fn start_managed(config: ActorSystemConfig) -> BoxedFuture<'static, Result<ParrotActorSystem,SystemError>> {
+pub fn start_managed(
+    config: ActorSystemConfig,
+) -> BoxedFuture<'static, Result<ParrotActorSystem, SystemError>> {
     ParrotActorSystem::start(config)
 }
 
 /// Start with an empty registry. Register engines explicitly before use.
-pub fn empty_facade(config: ActorSystemConfig) -> BoxedFuture<'static, Result<ParrotActorSystem,SystemError>> {
+pub fn empty_facade(
+    config: ActorSystemConfig,
+) -> BoxedFuture<'static, Result<ParrotActorSystem, SystemError>> {
     ParrotActorSystem::new(config)
 }
 

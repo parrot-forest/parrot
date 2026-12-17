@@ -54,12 +54,12 @@ pub mod mirror;
 #[cfg(test)]
 mod operation_timeout_contracts;
 mod owned_payload;
+pub mod prelude;
 mod receive_timeout;
 pub mod root_cohort;
 mod stop_context;
 mod streams;
 mod supervision_policy;
-pub mod prelude;
 pub mod system;
 #[cfg(test)]
 pub(crate) mod test_support;
