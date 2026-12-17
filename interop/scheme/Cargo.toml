@@ -8,6 +8,7 @@ license = "AGPL-3.0-only"
 [workspace]
 
 [dependencies]
+sha2 = "0.10.9"
 parrot-api = { path = "../../crates/parrot-api" }
 parrot-scheme-rust = { path = "../../../parrot-scheme-rust/crates/scheme" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

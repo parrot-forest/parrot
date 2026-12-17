@@ -672,6 +672,7 @@ dependencies = [
  "parrot-actor",
  "parrot-api",
  "parrot-scheme-rust",
+ "sha2",
  "tokio",
 ]
 

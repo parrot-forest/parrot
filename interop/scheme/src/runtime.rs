@@ -55,6 +55,10 @@ impl Context {
     /// Run trusted source with an owned input. Requires a Tokio runtime with time enabled.
     /// Dropping this future closes the VM, but cannot roll back a dispatched write.
     pub async fn run(&self, name: &str, source: &str, input: Datum) -> Result<Datum> {
+        self.evaluate(name, source, input, None).await
+    }
+
+    pub(crate) async fn evaluate(&self, name: &str, source: &str, input: Datum, library: Option<&str>) -> Result<Datum> {
         self.remaining()?;
         value::check(&input)?;
         let mut session = Session {
@@ -98,6 +102,9 @@ impl Context {
             )]
             .into(),
         )?)?;
+        if let Some(library) = library {
+            vm.add_library_source_named(name, library)?;
+        }
         vm.start_named(name, source)?;
         let mut closed = self.closed.clone();
         let result = loop {

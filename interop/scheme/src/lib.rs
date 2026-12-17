@@ -3,6 +3,8 @@
 mod authority;
 pub use authority::Grant;
 mod contract;
+mod library;
+pub use library::{AdmittedModule, ReadyModule};
 mod runtime;
 pub use contract::{Access, Binding, Contract, Schema};
 mod value;
@@ -25,6 +27,8 @@ use tokio::sync::watch;
 #[non_exhaustive]
 pub enum Error {
     InvalidKey,
+    Integrity,
+    InvalidModule,
     Duplicate,
     Denied,
     InvalidValue,
