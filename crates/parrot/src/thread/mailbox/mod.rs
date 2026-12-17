@@ -412,6 +412,12 @@ pub trait Mailbox: Debug + Send + Sync + 'static {
     /// Maximum number of messages the mailbox can hold.
     fn capacity(&self) -> usize;
 
+    /// Number of actual DropOldest removals on this mailbox. None if the
+    /// backend cannot observe removals. Rejections never increment it.
+    fn eviction_count(&self) -> Option<u64> {
+        None
+    }
+
     /// Current number of buffered messages.
     async fn len(&self) -> usize;
 

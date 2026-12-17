@@ -37,6 +37,7 @@ pub struct SpscRingbufMailbox {
     capacity_notify: Notify,
     /// Flag indicating if this mailbox has been closed
     is_closed: AtomicBool,
+    evictions: std::sync::atomic::AtomicU64,
     business_sealed: Arc<AtomicBool>,
     /// Associated processor (interior mutability)
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
@@ -82,6 +83,7 @@ impl SpscRingbufMailbox {
             notify: Arc::new(Notify::new()),
             capacity_notify: Notify::new(),
             is_closed: AtomicBool::new(false),
+            evictions: std::sync::atomic::AtomicU64::new(0),
             business_sealed,
             processor: StdMutex::new(None),
             wake_hook: StdMutex::new(None),
@@ -170,6 +172,9 @@ impl SpscRingbufMailbox {
                                 .await
                                 .try_pop()
                                 .map(super::Input::unbound);
+            if evicted.is_some() {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
                         }
                         BackpressureStrategy::Block => {
                             drop(producer);
@@ -243,6 +248,10 @@ impl Mailbox for SpscRingbufMailbox {
 
     fn path(&self) -> &ActorPath {
         &self.path
+    }
+
+    fn eviction_count(&self) -> Option<u64> {
+        Some(self.evictions.load(Ordering::Relaxed))
     }
 
     fn capacity(&self) -> usize {

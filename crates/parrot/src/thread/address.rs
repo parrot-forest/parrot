@@ -485,6 +485,10 @@ where
     fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
         self.state_view.clone()
     }
+    fn mailbox_evictions(&self) -> Option<u64> {
+        self.mailbox().ok()?.eviction_count()
+    }
+
     fn request_default_timeout(&self) -> std::time::Duration {
         self.default_timeout()
     }

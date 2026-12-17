@@ -181,6 +181,12 @@ pub trait ActorRef: Send + Sync + Debug {
     /// - Allocates future on heap
     fn send<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>>;
 
+    /// DropOldest removals observed on the currently bound physical mailbox.
+    /// None means no counter is available, including after mailbox release.
+    fn mailbox_evictions(&self) -> Option<u64> {
+        None
+    }
+
     /// Fallback for new policy-based requests only. Wrappers forward this
     /// value from the original protocol view.
     fn request_default_timeout(&self) -> Duration {

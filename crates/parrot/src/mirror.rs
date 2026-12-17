@@ -218,6 +218,10 @@ impl MirrorRef {
 }
 #[async_trait::async_trait]
 impl ActorRef for MirrorRef {
+    fn mailbox_evictions(&self) -> Option<u64> {
+        self.inner.mailbox_evictions()
+    }
+
     fn request_default_timeout(&self) -> std::time::Duration {
         self.inner.request_default_timeout()
     }

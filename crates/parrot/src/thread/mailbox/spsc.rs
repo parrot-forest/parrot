@@ -34,6 +34,7 @@ pub struct SpscMailbox {
     notify: Arc<Notify>,
     /// Flag indicating if this mailbox has been closed
     is_closed: AtomicBool,
+    evictions: std::sync::atomic::AtomicU64,
     closed_notify: Notify,
     /// Associated processor
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
@@ -70,6 +71,7 @@ impl SpscMailbox {
             capacity,
             notify,
             is_closed: AtomicBool::new(false),
+            evictions: std::sync::atomic::AtomicU64::new(0),
             closed_notify: Notify::new(),
             processor,
             wake_hook,
@@ -179,6 +181,7 @@ impl Mailbox for SpscMailbox {
                             match receiver.try_recv() {
                                 Ok(value) => {
                                     evicted = Some(super::Input::unbound(value));
+                                    self.evictions.fetch_add(1, Ordering::Relaxed);
                                     self.sender.try_send(msg)
                                 }
                                 Err(_) => Err(TrySendError::Full(msg)),
@@ -244,6 +247,10 @@ impl Mailbox for SpscMailbox {
 
     fn path(&self) -> &ActorPath {
         &self.path
+    }
+
+    fn eviction_count(&self) -> Option<u64> {
+        Some(self.evictions.load(Ordering::Relaxed))
     }
 
     fn capacity(&self) -> usize {

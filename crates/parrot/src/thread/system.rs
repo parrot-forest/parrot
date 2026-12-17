@@ -2623,6 +2623,10 @@ impl ActorRef for ArcActorRef {
     fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
         self.0.published_state()
     }
+    fn mailbox_evictions(&self) -> Option<u64> {
+        self.0.mailbox_evictions()
+    }
+
     fn request_default_timeout(&self) -> std::time::Duration {
         self.0.request_default_timeout()
     }

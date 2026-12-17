@@ -53,6 +53,41 @@ async fn ringbuf_close_rejects_waiting_producer() {
     .await;
 }
 
+#[tokio::test]
+async fn capacity_one_counts_only_real_evictions_across_all_mailboxes() {
+    use BackpressureStrategy::*;
+    let boxes: [Arc<dyn Mailbox>; 3] = [
+        Arc::new(MpscMailbox::new(1, ActorPath::for_test("/evict-mpsc"))),
+        Arc::new(SpscMailbox::new(1, ActorPath::for_test("/evict-spsc"))),
+        Arc::new(SpscRingbufMailbox::new(1, ActorPath::for_test("/evict-ring"))),
+    ];
+    for mailbox in boxes {
+        drop(mailbox.push(Box::new(0u64), Block));
+        assert!(mailbox.is_empty().await);
+        mailbox.push(Box::new(1u64), Block).await.unwrap();
+        assert!(matches!(mailbox.push(Box::new(2u64), Error).await, Err(MailboxError::Full { capacity: 1 })));
+        assert!(matches!(mailbox.push(Box::new(3u64), DropNewest).await, Err(MailboxError::Dropped { capacity: 1 })));
+        let mut pending = mailbox.push(Box::new(4u64), Block);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(mailbox.eviction_count(), Some(0));
+        if mailbox.supports_high_priority() {
+            mailbox.push_with_priority(Box::new(5u64), DropOldest, true).await.unwrap();
+        } else {
+            mailbox.push(Box::new(5u64), DropOldest).await.unwrap();
+        }
+        assert_eq!(mailbox.eviction_count(), Some(1));
+        mailbox.push(Box::new(6u64), DropOldest).await.unwrap();
+        assert_eq!(mailbox.eviction_count(), Some(2));
+        assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 6);
+        assert!(mailbox.is_empty().await);
+        mailbox.push(Box::new(7u64), DropOldest).await.unwrap();
+        assert_eq!(mailbox.eviction_count(), Some(2));
+        mailbox.close().await;
+        assert_eq!(mailbox.eviction_count(), Some(2));
+    }
+}
+
 struct BlockingDrop {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<Mutex<mpsc::Receiver<()>>>,

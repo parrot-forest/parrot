@@ -37,6 +37,7 @@ pub struct MpscMailbox {
     notify: Arc<Notify>,
     /// Flag indicating if this mailbox has been closed
     is_closed: AtomicBool,
+    evictions: std::sync::atomic::AtomicU64,
     /// Associated processor (interior mutability so `&self` suffices)
     processor: Mutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -101,6 +102,7 @@ impl MpscMailbox {
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
             high_lane: std::sync::Mutex::new(std::collections::VecDeque::new()),
             normal_removed: AtomicU64::new(0),
+            evictions: std::sync::atomic::AtomicU64::new(0),
             enqueue_gate: Mutex::new(()),
             business_sealed,
             capacity_notify: Notify::new(),
@@ -236,6 +238,9 @@ impl MpscMailbox {
                 }
             };
             let evicted = evicted.map(super::Input::unbound);
+            if evicted.is_some() {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(result) = outcome {
                 if result.is_ok() {
                     self.signal_ready_and_wake();
@@ -373,6 +378,10 @@ impl Mailbox for MpscMailbox {
 
     fn path(&self) -> &ActorPath {
         &self.path
+    }
+
+    fn eviction_count(&self) -> Option<u64> {
+        Some(self.evictions.load(Ordering::Relaxed))
     }
 
     fn capacity(&self) -> usize {

@@ -152,6 +152,9 @@ impl Mailbox for AdmissionMailbox {
     fn path(&self) -> &ActorPath {
         self.inner.path()
     }
+    fn eviction_count(&self) -> Option<u64> {
+        self.inner.eviction_count()
+    }
     fn capacity(&self) -> usize {
         self.inner.capacity()
     }
