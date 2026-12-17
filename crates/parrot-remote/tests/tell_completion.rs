@@ -300,21 +300,40 @@ async fn submitted_stop_and_live_link_never_certify_remote_retirement() {
         let (source, target, state, actor) = pair(kind).await;
         let limit = Duration::from_secs(3);
         state.fail.store(5, Ordering::SeqCst);
-        actor.send_with_timeout(Box::new(Work(0)), Some(limit)).await.unwrap();
-        tokio::time::timeout(limit, actor.stop()).await.unwrap().unwrap();
+        actor
+            .send_with_timeout(Box::new(Work(0)), Some(limit))
+            .await
+            .unwrap();
+        tokio::time::timeout(limit, actor.stop())
+            .await
+            .unwrap()
+            .unwrap();
         wait_count(&state.stopping, 1).await;
         assert_eq!(state.retired.load(Ordering::SeqCst), 0);
         assert!(actor.is_alive().await);
-        assert!(matches!(actor.retirement_status(), RetirementStatus::Unsupported));
+        assert!(matches!(
+            actor.retirement_status(),
+            RetirementStatus::Unsupported
+        ));
         state.release.add_permits(1);
         wait_count(&state.retired, 1).await;
         assert!(actor.is_alive().await);
-        assert!(matches!(actor.wait_retirement_until(tokio::time::Instant::now()+limit).await,
-            RetirementStatus::Unsupported));
-        assert!(actor.send_with_timeout(Box::new(Work(0)), Some(limit)).await.is_err());
-        assert!(actor.deliver_with_ack(Box::new(Work(1)),limit).await.is_err());
-        assert_eq!(state.started.load(Ordering::SeqCst),0);
-        assert_eq!(source.callbacks.len(),0);
+        assert!(matches!(
+            actor
+                .wait_retirement_until(tokio::time::Instant::now() + limit)
+                .await,
+            RetirementStatus::Unsupported
+        ));
+        assert!(actor
+            .send_with_timeout(Box::new(Work(0)), Some(limit))
+            .await
+            .is_err());
+        assert!(actor
+            .deliver_with_ack(Box::new(Work(1)), limit)
+            .await
+            .is_err());
+        assert_eq!(state.started.load(Ordering::SeqCst), 0);
+        assert_eq!(source.callbacks.len(), 0);
         assert!(actor.is_alive().await);
         source.shutdown().await.unwrap();
         target.shutdown().await.unwrap();
