@@ -164,7 +164,8 @@ impl ActorControl {
         *self.initialization_deadline.lock().unwrap()
     }
     pub(crate) fn finish_initialization(&self) {
-        self.channel.publish_startup(parrot_api::typed_channel::StartupState::Ready);
+        self.channel
+            .publish_startup(parrot_api::typed_channel::StartupState::Ready);
         self.initialization_deadline.lock().unwrap().take();
         self.release_creation();
         if let Some(hook) = &self.initialization_hook {

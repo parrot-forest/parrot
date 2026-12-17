@@ -202,7 +202,8 @@ impl TypedControl {
         *self.initialization_deadline.lock().unwrap()
     }
     fn finish_initialization(&self) {
-        self.channel.publish_startup(parrot_api::typed_channel::StartupState::Ready);
+        self.channel
+            .publish_startup(parrot_api::typed_channel::StartupState::Ready);
         self.initialization_deadline.lock().unwrap().take();
         self.release_instance_admission();
         if let Some(started) = self.lifetime.host_startup.get() {

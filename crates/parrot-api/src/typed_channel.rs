@@ -452,7 +452,7 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
 use std::{sync, thread};
 mod capacity;
 mod startup;
-pub use startup::{StartupReceipt, StartupState, StartupTimeout, first_start};
+pub use startup::{first_start, StartupReceipt, StartupState, StartupTimeout};
 
 /// Admission and wake state shared by all protocol views of a managed actor.
 /// Engines call `notify_capacity` after dequeuing, and `seal` before disposal.

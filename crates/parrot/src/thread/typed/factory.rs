@@ -217,7 +217,10 @@ async fn construct<A: ParrotTypedDispatch>(
     runtime: &tokio::runtime::Handle,
 ) -> Result<bool, SystemError> {
     if let Some(group) = inputs.control.lifetime.recovery() {
-            inputs.control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);
+        inputs
+            .control
+            .channel
+            .publish_startup(parrot_api::typed_channel::StartupState::Replaced);
         return rebuild_group(inputs, group, runtime).await;
     }
     let deadline = inputs.control.begin_construction(deadline);
