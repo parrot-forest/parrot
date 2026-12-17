@@ -260,6 +260,8 @@ async fn typed_factory_initialization_failure_reconstructs_before_processing() {
         .await
         .unwrap();
     assert_eq!(actor.ask(Op::Add(9)).await.unwrap(), (1, 9));
+    let first = parrot::prelude::first_start(&actor).unwrap();
+    assert_eq!(first.state(), parrot::prelude::StartupState::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(stats.drops.load(Ordering::SeqCst), 1);
     actor.stop().await.unwrap();
