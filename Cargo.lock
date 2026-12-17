@@ -2069,6 +2069,7 @@ dependencies = [
  "quote",
  "serde",
  "syn 2.0.119",
+ "toml_edit",
 ]
 
 [[package]]

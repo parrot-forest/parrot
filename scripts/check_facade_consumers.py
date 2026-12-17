@@ -43,7 +43,10 @@ def manifest(deps):
 def probe(directory, label, deps, src, expected=None, text=None, doctest=False):
     folder = directory / label
     (folder / "src").mkdir(parents=True)
-    (folder / "Cargo.toml").write_text(manifest(deps))
+    config = manifest(deps)
+    if label == "alias-parrot-actor":
+        config = config.replace("parrot-actor = { ", 'parrot-actor = { package = "parrot-actor", ')
+    (folder / "Cargo.toml").write_text(config)
     (folder / "src/lib.rs").write_text(src)
     subprocess.run(["cargo", "generate-lockfile", "--offline", "--quiet"], cwd=folder, check=True)
     command = ["cargo", "test", "--doc"] if doctest else ["cargo", "check"]
@@ -80,6 +83,10 @@ def check(base, baseline):
     for label, deps in [("api", direct), ("both", {**alias, **direct})]:
         cases.append(probe(base, label, deps, CONSUMER.replace("API", "protocol")))
     if not baseline:
+        for key in ("parrot_actor", "parrot-actor"):
+            deps = {key: "parrot"}
+            cases.append(probe(base, "alias-" + key, deps,
+                               PROBE.replace("FACADE", "parrot_actor")))
         for label, deps, facade in [("typed", plain, "parrot"), ("typed-alias", alias, "birds")]:
             cases.append(probe(base, label, deps, CONSUMER.replace("API", facade + "::api")))
         code = CONSUMER.replace("API", "parrot::api")

@@ -5,6 +5,38 @@ mod message;
 mod remote;
 mod typed;
 
+// proc-macro-crate normalizes both the default package key and an explicit
+// parrot_actor rename to the same string. Only the former uses lib.name.
+fn explicit_actor_alias() -> bool {
+    let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        return false;
+    };
+    let path = std::path::Path::new(&dir).join("Cargo.toml");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let renamed = |table: &toml_edit::Item| {
+        ["dependencies", "dev-dependencies"].iter().any(|section| {
+            table.get(section).is_some_and(|deps| {
+                deps.get("parrot_actor").is_some()
+                    || deps
+                        .get("parrot-actor")
+                        .and_then(|d| d.get("package"))
+                        .and_then(|p| p.as_str())
+                        == Some("parrot-actor")
+            })
+        })
+    };
+    renamed(doc.as_item())
+        || doc
+            .get("target")
+            .and_then(|item| item.as_table())
+            .is_some_and(|targets| targets.iter().any(|(_, target)| renamed(target)))
+}
+
 /// Keep explicit protocol dependencies authoritative, including renamed crates.
 fn api_path() -> proc_macro2::TokenStream {
     use proc_macro_crate::{FoundCrate, crate_name};
@@ -19,7 +51,7 @@ fn api_path() -> proc_macro2::TokenStream {
     }
     match crate_name("parrot-actor") {
         // Cargo's package name is parrot-actor, but its library is parrot.
-        Ok(FoundCrate::Name(name)) if name != "parrot_actor" => {
+        Ok(FoundCrate::Name(name)) if name != "parrot_actor" || explicit_actor_alias() => {
             let facade = ident(&name);
             quote::quote!(::#facade::api)
         }
