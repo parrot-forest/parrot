@@ -374,7 +374,7 @@ async fn resume_interrupted_group(action: &str) {
         std::fs::read_link(root.join("live")).unwrap(),
         Path::new("group.lock")
     );
-    std::fs::write(installed, original).unwrap();
+    std::fs::write(&installed, &original).unwrap();
     let complete = success(request(&actions).await);
     if coordinated {
         let proof = complete.trim().strip_prefix("staged ").unwrap();
@@ -384,6 +384,16 @@ async fn resume_interrupted_group(action: &str) {
         );
     } else {
         assert_eq!(complete.trim(), r#"revisions {"ledger":1,"orders":1}"#);
+        // Even after publication, a different counter at the same revision
+        // must not receive confirmation for the original transfer.
+        std::fs::write(&installed, &other).unwrap();
+        let retry = request(&actions).await;
+        assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+        assert!(retry.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&retry.stderr).contains("ledger:"));
+        assert_eq!(std::fs::read(&installed).unwrap(), other);
+        std::fs::write(&installed, &original).unwrap();
+        assert_eq!(success(request(&actions).await), complete);
     }
     for (name, amount) in [("ledger", 17u64), ("orders", 31u64)] {
         let mut inbox = InboxHandler::named("parrot.counter.v1")

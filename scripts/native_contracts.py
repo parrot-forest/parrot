@@ -2,6 +2,8 @@
 """Shared exact case inventory for the two Linux native runtime gates."""
 import re
 
+from list_compiled_tests import verify_passes
+
 CASES = {
     'native_finalizer_keeps_cold_worker_timers_live',
     'native_finalizer_keeps_cold_block_on_caller_live',
@@ -22,13 +24,19 @@ CASES = {
 }
 
 
+def verify_loader(output):
+    marker = 'external loader verified both drains, replies, quarantines and finalizers'
+    lines = [s for s in output.splitlines() if s]
+    if (lines[:-1] != ['running 1 test', 'test external_loader_roundtrip ... ok', 'successes:',
+                       '---- external_loader_roundtrip stdout ----', marker,
+                       'successes:', '    external_loader_roundtrip']
+            or not re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                                r'0 filtered out; finished in \d+(?:\.\d+)?s', lines[-1])):
+        raise RuntimeError('missing or inconsistent external loader receipt')
+
+
 def verify_native(output):
-    lines = output.strip().splitlines()
-    passed = re.findall(r'^test (\S+) \.\.\. ok$', output, re.M)
-    count = len(CASES)
-    if (set(passed) != CASES or len(passed) != count or
-            [line for line in lines if line.startswith('running ')] != [f'running {count} tests'] or
-            [line for line in lines if line.startswith('test result:')] != lines[-1:] or
-            not lines[-1].startswith(f'test result: ok. {count} passed; 0 failed; 0 ignored; '
-                                     '0 measured; 0 filtered out;')):
-        raise RuntimeError('all named native contracts must execute exactly once and pass')
+    try:
+        verify_passes(output, CASES)
+    except ValueError as error:
+        raise RuntimeError('all named native contracts must execute exactly once and pass') from error

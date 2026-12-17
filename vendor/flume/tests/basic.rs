@@ -1,4 +1,3 @@
-extern crate parrot_flume as flume;
 use flume::*;
 use std::time::{Duration, Instant};
 

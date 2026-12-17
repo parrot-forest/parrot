@@ -14,6 +14,9 @@
 //! - PARROT_ACTORS: builtin names (default echo,counter,kv,slow); empty disables
 //!   all. Unknown names and empty interior entries are errors.
 //! - PARROT_READY_FILE: optional path for the complete actual endpoint record.
+//! - PARROT_DURABLE_COUNTER_DIR: storage for the transactional counter at
+//!   /user/durable-counter. A terminal inbox error shuts down the standard
+//!   process with a failure status. Restore storage before restarting it.
 //! - PARROT_WASM_EPOCH_TICKS: positive u32 host budget; requires wasm feature.
 //! - PARROT_WASM_MESSAGING_POLICY: explicit operator TOML file of exact guest
 //!   grants; requires wasm feature. Business config and Admin cannot select it.

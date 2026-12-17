@@ -16,7 +16,7 @@ fn create_conn() -> (AsyncClient, EventLoop) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    pretty_env_logger::init();
+    env_logger::init();
 
     // create mqtt connection with clean_session = false and manual_acks = true
     let (client, mut eventloop) = create_conn();

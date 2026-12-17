@@ -1,7 +1,6 @@
 //! Tests for iteration over receivers.
 
 extern crate crossbeam_utils;
-extern crate parrot_flume as flume;
 
 use crossbeam_utils::thread::scope;
 use flume::unbounded;

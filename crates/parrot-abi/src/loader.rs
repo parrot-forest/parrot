@@ -188,6 +188,14 @@ pub enum UnloadError {
         drain_codes: Vec<u32>,
         report: UnloadReport,
     },
+    /// The platform rejected the close. The consumed handle cannot be retried.
+    #[error("native library close failed: {detail} (drain codes {drain_codes:?}, destroy codes {destroy_codes:?}): {report:?}")]
+    CloseFailed {
+        detail: String,
+        drain_codes: Vec<u32>,
+        destroy_codes: Vec<u32>,
+        report: UnloadReport,
+    },
     #[error("invalid trace parent; legacy cleanup completed")]
     InvalidTraceParent,
     #[error("native recording callback panicked; cleanup result: {cleanup}")]
@@ -347,9 +355,27 @@ impl DylibHandle {
         // Release this handle after destroying its instances. Finalizers invoked
         // by this dlclose finish before it returns; the platform may retain the
         // image for other handles or runtime state. This is not proof of unmapping.
-        drop(self.lib.take());
+        // Library::drop discards platform errors. close consumes the handle
+        // even on failure and must not be retried on the same raw address.
+        let closed = self.lib.take().map_or(Ok(()), libloading::Library::close);
         drop(self.staged.take());
-        if !destroy_codes.is_empty() {
+        Self::cleanup_result(report, codes, destroy_codes, closed)
+    }
+
+    fn cleanup_result(
+        report: UnloadReport,
+        codes: Vec<u32>,
+        destroy_codes: Vec<u32>,
+        closed: Result<(), libloading::Error>,
+    ) -> Result<UnloadReport, UnloadError> {
+        if let Err(error) = closed {
+            Err(UnloadError::CloseFailed {
+                detail: error.to_string(),
+                drain_codes: codes,
+                destroy_codes,
+                report,
+            })
+        } else if !destroy_codes.is_empty() {
             Err(UnloadError::DestroyFailed {
                 codes: destroy_codes,
                 drain_codes: codes,
@@ -403,6 +429,8 @@ impl DylibLoader {
     ///
     /// `digest`：`sha256:<hex64>` 或裸 hex64；空 = 跳过（测试便利——
     /// 生产路径 manifest 强制非空）。
+    /// On Unix the component must define its own `PARROT_ABI_META`. Hook
+    /// implementations may still live in trusted dependencies.
     /// # Safety
     /// Loading runs native initializers before ABI validation. The caller must
     /// trust this artifact and its dependencies, keep the path unchanged during
@@ -443,6 +471,10 @@ impl DylibLoader {
         digest: &str,
         limits: NativeArtifactLimits,
     ) -> Result<DylibHandle, LoadError> {
+        // A bare filename would trigger dlopen's library search instead of
+        // loading the file read relative to the working directory.
+        let absolute = std::path::absolute(path).map_err(|e| LoadError::Open(e.to_string()))?;
+        let path = absolute.as_path();
         let bytes = read_artifact(path, limits)?;
         let violations = scan_bytes(&bytes, limits)?;
         if !violations.is_empty() {
@@ -472,6 +504,12 @@ impl DylibLoader {
                 .get(ABI_META_SYMBOL.as_bytes())
                 .map_err(|e| LoadError::Symbol(format!("lookup failed: {e}")))?;
             let meta = *meta;
+            #[cfg(unix)]
+            if !owns_metadata(path, meta) {
+                return Err(LoadError::Symbol(
+                    "metadata is not owned by the component".into(),
+                ));
+            }
             if (*meta).abi_version != PARROT_ABI_VERSION {
                 return Err(LoadError::AbiVersion {
                     dylib: (*meta).abi_version,
@@ -882,8 +920,10 @@ impl DylibLoader {
     ///
     /// The deadline covers the entire cleanup, starting at this call. A delayed
     /// poll preserves the outcome observed at native cleanup completion. Await
-    /// inside a Tokio runtime **with time enabled**. A handle dropped directly
-    /// instead runs the same cleanup synchronously, without a runtime.
+    /// inside a Tokio runtime **with time enabled**. Without a runtime this
+    /// returns [`UnloadError::NoRuntime`]. Tokio panics on disabled timers;
+    /// unwind builds translate that panic to the same error. A handle dropped
+    /// directly runs cleanup synchronously, without a runtime.
     ///
     /// Ownership prevents unloading while a native caller still borrows the handle:
     ///
@@ -919,8 +959,15 @@ impl DylibLoader {
             let _worker = worker.map_err(|e| UnloadError::WorkerStart(e.to_string()))?;
             let deadline = deadline.ok_or(UnloadError::InvalidTimeout)?;
             tokio::runtime::Handle::try_current().map_err(|_| UnloadError::NoRuntime)?;
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await
-            {
+            // A runtime handle does not guarantee a timer driver. Tokio has
+            // no fallible timeout constructor. Keep polling and native cleanup
+            // outside this boundary so their failures retain their meaning.
+            // The receiver is consumed, never reused after unwinding.
+            let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver)
+            }))
+            .map_err(|_| UnloadError::NoRuntime)?;
+            match wait.await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(UnloadError::WorkerLost),
                 Err(_) => Err(UnloadError::TimedOut),
@@ -958,6 +1005,26 @@ enum ViolationKind {
     Signal,
     Thread,
     Tls,
+}
+
+// dlsym may have resolved the required descriptor from a dependency. Compare
+// file identities before dereferencing it, allowing symlink and hardlink aliases.
+#[cfg(unix)]
+unsafe fn owns_metadata(path: &Path, meta: *const AbiMeta) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+    if libc::dladdr(meta.cast(), info.as_mut_ptr()) == 0 {
+        return false;
+    }
+    let name = info.assume_init().dli_fname;
+    if name.is_null() {
+        return false;
+    }
+    let owner = std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(name).to_bytes());
+    match (path.metadata(), std::fs::metadata(owner)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 // Unix dlsym also searches dependencies. Only the component that owns the ABI
@@ -1136,6 +1203,35 @@ mod artifact_read_tests {
 #[cfg(test)]
 mod inflight_tests {
     use super::*;
+
+    #[test]
+    fn failed_close_cannot_publish_success_or_hide_hook_errors() {
+        let report = UnloadReport {
+            drained: 2,
+            ..Default::default()
+        };
+        for drain in [vec![], vec![crate::ABI_ERR_STATE]] {
+            for destroy in [vec![], vec![crate::ABI_ERR_PANIC]] {
+                let failure = libloading::Error::DlCloseUnknown;
+                let detail = failure.to_string();
+                let error = DylibHandle::cleanup_result(
+                    report,
+                    drain.clone(),
+                    destroy.clone(),
+                    Err(failure),
+                );
+                assert_eq!(
+                    error,
+                    Err(UnloadError::CloseFailed {
+                        detail,
+                        drain_codes: drain.clone(),
+                        destroy_codes: destroy,
+                        report,
+                    })
+                );
+            }
+        }
+    }
 
     #[test]
     fn cleanup_owns_constructor_pointers_through_cached_and_implicit_drain() {

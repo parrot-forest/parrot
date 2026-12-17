@@ -19,6 +19,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "tell_completion/multihost.rs"]
+mod multihost;
+#[path = "ordered_sessions/pki.rs"]
+mod pki;
 #[path = "tell_completion/routed_process.rs"]
 mod routed_process;
 

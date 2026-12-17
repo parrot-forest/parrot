@@ -76,6 +76,15 @@ For native deployments obtain the `parrot-tokio-source` CI artifact or run
 `python3 scripts/tokio_patch.py --workspace . --output-dir target/tokio-r1`
 from the matching checkout. Verify the [release digest and application lock](TOKIO_PATCH.md).
 
+Unix components must define `PARROT_ABI_META` in the component image. Hooks may
+delegate to trusted dependencies. Static scanning covers the component itself.
+Review its dependencies before loading, since initializers can execute before
+metadata validation. From a checkout with history, run
+`python3 scripts/check_native_upgrade.py --release` to build the frozen ABI v1
+fixture at `614aec05`, upgrade to the current plugin and reload the old image.
+This checks a synchronous, drained rollback with fresh instances. It does not
+transfer application state or qualify other binaries or compiler versions.
+
 Or run the built-in quickstart directly from the repository root:
 
 ```sh

@@ -38,14 +38,54 @@ tokio = { version = "=1.53.3", features = ["parrot-native-progress"] }
 ```
 
 For an existing single Tokio lock, update and verify from the application root.
-Set `PARROT` to the matching checkout. Review any version constraint conflicts
+Set `PARROT` to the matching checkout and `HOST` to the Cargo package name of
+the application member that loads native plugins. Review any version constraint conflicts
 before upgrading. Commit the application lock and vendored source together.
 
 ```sh
 cargo update -p tokio --precise 1.53.3
-python3 "$PARROT/scripts/tokio_patch.py" --source vendor/tokio --workspace .
+python3 "$PARROT/scripts/tokio_patch.py" --source vendor/tokio --workspace . --native-package "$HOST"
 cargo test --locked
 ```
+
+Run the check for each native host. The strict check requires an unconditional
+normal dependency with the exact version and explicit feature above. It accepts
+workspace inheritance. A dev dependency or another member enabling the feature
+cannot protect a production host after a lock update. Without `--native-package`
+the command checks the shared Tokio source identity only. Keep the Linux runtime
+tests in the deployment pipeline as well.
+
+## Migration rehearsal
+
+On Linux GNU with a C compiler, run this from the Parrot checkout. Use
+fresh output paths. To exercise a release candidate, add `--verified-dir`
+with the output of the [release rehearsal](scripts/release/README.md).
+
+```sh
+python3 -B scripts/check_native_runtime_dependency.py \
+  --output-dir /tmp/parrot-native-receipts --target-dir /tmp/parrot-native-target
+```
+
+The external ABI example starts from a registry Tokio 1.53.2 lock. The
+check selects the reviewed patch, restores the original manifest and lock,
+then reapplies the selected pair. Each phase uses its own build directory.
+The pairs under `migration/` must match byte for byte after restoration.
+Each phase runs in Debug and Release. In each profile it loads a private C
+fixture twice through the public Parrot ABI.
+The test checks binary replies, quarantine, explicit and automatic drain,
+destruction and finalizer completion. Both patched phases additionally run
+all 16 progress tests per profile while an independent C finalizer holds the
+loader lock. The independent patched ABI, App and Node consumers must also
+pass those 16 probes in each profile.
+
+The registry rollback checks synchronous loading only. It cannot certify
+runtime progress during concurrent unload. Production rollback for a native
+host still needs the previously validated patched application and runtime.
+On macOS, add `--loader-only` for the three-phase synchronous ABI drill
+with a C compiler. Its report uses the `synchronous-loader` scope. It skips
+GNU finalizer progress and the separate consumer executables. Only the full
+Linux GNU run qualifies for release. The `--resolution-only` mode skips
+compilation, loading and rollback.
 
 ## Maintenance
 

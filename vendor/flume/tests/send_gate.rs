@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(feature = "async")]
-extern crate parrot_flume as flume;
 use flume::{bounded, SendError, SendGate, TryRecvError};
 use std::{
     future::Future,

@@ -1,10 +1,8 @@
-extern crate parrot_flume as flume;
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
-    async_std::prelude::FutureExt,
     flume::*,
     futures::task::{Context, Poll, Waker},
-    futures::{stream::FuturesUnordered, Future, StreamExt, TryFutureExt},
+    futures::{stream::FuturesUnordered, Future, StreamExt},
     std::{
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -24,7 +22,7 @@ fn r#async_recv() {
         tx.send(42u32).unwrap();
     });
 
-    async_std::task::block_on(async {
+    futures::executor::block_on(async {
         assert_eq!(rx.recv_async().await.unwrap(), 42);
     });
 
@@ -41,7 +39,7 @@ fn r#async_send() {
         assert_eq!(rx.recv(), Ok(42));
     });
 
-    async_std::task::block_on(async {
+    futures::executor::block_on(async {
         tx.send_async(42u32).await.unwrap();
     });
 
@@ -58,7 +56,7 @@ fn r#async_recv_disconnect() {
         drop(tx)
     });
 
-    async_std::task::block_on(async {
+    futures::executor::block_on(async {
         assert_eq!(rx.recv_async().await, Err(RecvError::Disconnected));
     });
 
@@ -75,7 +73,7 @@ fn r#async_send_disconnect() {
         drop(rx)
     });
 
-    async_std::task::block_on(async {
+    futures::executor::block_on(async {
         assert_eq!(tx.send_async(42u32).await, Err(SendError(42)));
     });
 
@@ -83,33 +81,24 @@ fn r#async_send_disconnect() {
 }
 
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
-#[test]
-fn r#async_recv_drop_recv() {
+#[tokio::test]
+async fn r#async_recv_drop_recv() {
     let (tx, rx) = bounded::<i32>(10);
-
-    let recv_fut = rx.recv_async();
-
-    async_std::task::block_on(async {
-        let res =
-            async_std::future::timeout(std::time::Duration::from_millis(500), rx.recv_async())
-                .await;
-        assert!(res.is_err());
-    });
-
-    let rx2 = rx.clone();
-    let t = std::thread::spawn(move || async_std::task::block_on(async { rx2.recv_async().await }));
-
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut first = rx.recv_async();
+    let mut second = rx.recv_async();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
 
     tx.send(42).unwrap();
-
-    drop(recv_fut);
-
-    assert_eq!(t.join().unwrap(), Ok(42))
+    drop(first);
+    let received = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .expect("cancelled receiver must pass on its notification");
+    assert_eq!(received, Ok(42));
 }
 
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
-#[async_std::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r#async_send_1_million_no_drop_or_reorder() {
     #[derive(Debug)]
     enum Message {
@@ -119,7 +108,7 @@ async fn r#async_send_1_million_no_drop_or_reorder() {
 
     let (tx, rx) = unbounded();
 
-    let t = async_std::task::spawn(async move {
+    let t = tokio::spawn(async move {
         let mut count = 0u64;
 
         while let Ok(Message::Increment { old }) = rx.recv_async().await {
@@ -136,44 +125,42 @@ async fn r#async_send_1_million_no_drop_or_reorder() {
 
     tx.send(Message::ReturnCount).unwrap();
 
-    let count = t.await;
+    let count = t.await.unwrap();
     assert_eq!(count, 1_000_000)
 }
 
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
-#[async_std::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_async_receivers() {
     let (tx, rx) = flume::unbounded();
-    let send_fut = async move {
-        let n_sends: usize = 100000;
-        for _ in 0..n_sends {
-            tx.send_async(()).await.unwrap();
+    let rx = &rx;
+    let sender = tokio::spawn(async move {
+        for id in 0..100_000 {
+            tx.send_async(id).await.unwrap();
         }
-    };
+    });
 
-    async_std::task::spawn(
-        send_fut
-            .timeout(Duration::from_secs(5))
-            .map_err(|_| panic!("Send timed out!")),
-    );
-
-    let mut futures_unordered = (0..250)
-        .map(|_| async {
-            while let Ok(()) = rx.recv_async().await
-            /* rx.recv() is OK */
-            {}
+    let mut receivers = (0..250)
+        .map(|_| async move {
+            let mut values = Vec::new();
+            while let Ok(id) = rx.recv_async().await {
+                values.push(id);
+            }
+            values
         })
         .collect::<FuturesUnordered<_>>();
 
-    let recv_fut = async { while futures_unordered.next().await.is_some() {} };
-
-    recv_fut
-        .timeout(Duration::from_secs(5))
-        .map_err(|_| panic!("Receive timed out!"))
-        .await
-        .unwrap();
-
-    println!("recv end");
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(values) = receivers.next().await {
+            received.extend(values);
+        }
+        sender.await.unwrap();
+    })
+    .await
+    .expect("sender and all receivers must complete");
+    received.sort_unstable();
+    assert_eq!(received, (0..100_000).collect::<Vec<_>>());
 }
 
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
@@ -252,10 +239,7 @@ fn change_waker() {
 fn spsc_single_threaded_value_ordering() {
     async fn test() {
         let (tx, rx) = flume::bounded(4);
-        tokio::select! {
-            _ = producer(tx) => {},
-            _ = consumer(rx) => {},
-        }
+        tokio::join!(producer(tx), consumer(rx));
     }
 
     async fn producer(tx: flume::Sender<usize>) {
@@ -270,6 +254,7 @@ fn spsc_single_threaded_value_ordering() {
             assert_eq!(value, expected);
             expected += 1;
         }
+        assert_eq!(expected, 100);
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()

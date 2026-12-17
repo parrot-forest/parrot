@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run cargo publish --dry-run / package checks only'
-        required: false
-        default: false
+        description: 'Verify the release archives without publishing'
+        required: true
+        default: true
         type: boolean
 
 permissions:
@@ -24,21 +24,19 @@ jobs:
         with:
           submodules: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.98.1'
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Verify patched native consumers before publishing public packages
-        env:
-          CARGO_PROFILE_DEV_DEBUG: 0
-          CARGO_PROFILE_TEST_DEBUG: 0
+      - name: Prepare the verified native runtime source
         run: |
           python3 scripts/tokio_patch.py --workspace . --output-dir "$RUNNER_TEMP/tokio-bundle"
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf "$RUNNER_TEMP"/tokio-bundle/*.tar.gz -C "$RUNNER_TEMP/unpacked"
-          python3 scripts/check_native_runtime_dependency.py --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -51,76 +49,45 @@ jobs:
 
       - name: Run core sanity tests
         run: |
-          cargo test -p parrot-api --lib
-          cargo test -p parrot-remote --test mpsc_deferred_contract
-          cargo run -p parrot-actor --example quickstart
+          cargo test --locked -p parrot-api --lib
+          cargo test --locked -p parrot-remote --test mpsc_deferred_contract
+          cargo run --locked -p parrot-actor --example quickstart
 
-      - name: Publish all Parrot crates in topological order (idempotent + 429 auto-retry)
+      - name: Test the release plan and rejection paths
+        run: python3 -B -m unittest discover -s scripts/tests -p test_release_archives.py -v
+
+      - name: Build archives and test optimized binaries from the offline registry
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: python3 scripts/check_release_archives.py --release-install --output-dir "$RUNNER_TEMP/parrot-release"
+
+      - name: Exercise external native consumers in Debug and Release against the release archives
+        id: native_contracts
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py -v
+          python3 scripts/check_native_runtime_dependency.py --verified-dir "$RUNNER_TEMP/parrot-release" --output-dir "$RUNNER_TEMP/native-consumer-contracts" --target-dir target --patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"
+          python3 -B scripts/release_native.py --verified-dir "$RUNNER_TEMP/parrot-release" --native-dir "$RUNNER_TEMP/native-consumer-contracts"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.native_contracts.outcome != 'skipped'
+        with:
+          name: release-native-consumer-contracts
+          path: ${{ runner.temp }}/native-consumer-contracts
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parrot-rust-archives
+          path: ${{ runner.temp }}/parrot-release
+          if-no-files-found: error
+
+      - name: Publish the verified Rust release
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')) || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false') }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          python3 - "${{ inputs.dry_run }}" <<'PY'
-          import email.utils, json, re, subprocess, sys, time, urllib.error, urllib.request
-
-          dry_run = sys.argv[1] == "true"
-          crates = [
-              ("parrot-flume", "0.1.0", "vendor/flume/Cargo.toml"),
-              ("parrot-rumqttc", "0.1.0", "vendor/rumqttc/Cargo.toml"),
-              ("parrot-api-derive", "0.1.0", "crates/parrot-api-derive/Cargo.toml"),
-              ("parrot-api", "0.1.0", "crates/parrot-api/Cargo.toml"),
-              ("parrot-config", "0.1.0", "crates/parrot-config/Cargo.toml"),
-              ("parrot-actor", "0.1.0", "crates/parrot/Cargo.toml"),
-              ("parrot-remote", "0.1.0", "crates/parrot-remote/Cargo.toml"),
-              ("parrot-wasm", "0.1.0", "crates/parrot-wasm/Cargo.toml"),
-              ("parrot-abi", "0.1.0", "crates/parrot-abi/Cargo.toml"),
-              ("parrot-cpp-tls", "0.1.0", "crates/parrot-cpp-tls/Cargo.toml"),
-              ("parrot-app", "0.1.0", "crates/parrot-app/Cargo.toml"),
-              ("parrot-node", "0.1.0", "crates/parrot-node/Cargo.toml"),
-          ]
-
-          def is_published(name, version):
-              req = urllib.request.Request(
-                  f"https://crates.io/api/v1/crates/{name}/{version}",
-                  headers={"User-Agent": "parrot-forest-release"},
-              )
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as r:
-                      return r.status == 200
-              except urllib.error.HTTPError:
-                  return False
-
-          for name, version, manifest in crates:
-              if dry_run:
-                  print(f"[DRY-RUN] packaging {name} ({manifest})", flush=True)
-                  subprocess.run(["cargo", "package", "--manifest-path", manifest, "--no-verify", "--list"], check=True)
-                  continue
-              if is_published(name, version):
-                  print(f"[SKIP] {name} v{version} is already live on crates.io", flush=True)
-                  continue
-              while True:
-                  print(f"[PUBLISH] {name} v{version} ({manifest})", flush=True)
-                  res = subprocess.run(
-                      ["cargo", "publish", "--manifest-path", manifest],
-                      capture_output=True,
-                      text=True,
-                  )
-                  sys.stdout.write(res.stdout)
-                  sys.stderr.write(res.stderr)
-                  sys.stdout.flush()
-                  sys.stderr.flush()
-                  combined = res.stdout + "\n" + res.stderr
-                  if res.returncode == 0 or "already exists on crates.io" in combined:
-                      print(f"[OK] {name} v{version} published!", flush=True)
-                      time.sleep(25)
-                      break
-                  if "429 Too Many Requests" in combined:
-                      m = re.search(r"try again after ([A-Za-z0-9, :]+GMT)", combined)
-                      wait_secs = 620
-                      if m:
-                          target = email.utils.parsedate_to_datetime(m.group(1)).timestamp()
-                          wait_secs = max(30, int(target - time.time()) + 15)
-                      print(f"[RATE-LIMIT 429] Waiting {wait_secs}s before retrying {name}...", flush=True)
-                      time.sleep(wait_secs)
-                      continue
-                  sys.exit(res.returncode)
-          PY
+        run: python3 scripts/publish_crates.py --verified-dir "$RUNNER_TEMP/parrot-release" --native-dir "$RUNNER_TEMP/native-consumer-contracts" --publish

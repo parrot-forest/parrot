@@ -21,6 +21,31 @@ def result(case):
 
 
 class CrossHostResults(unittest.TestCase):
+    def test_completion_requires_remote_release_and_exact_handler_outcomes(self):
+        verify = flow["verify_completion"]
+        for mode, peer in [("direct", "flow-target"), ("hub", "flow-hub")]:
+            def trial(i, **overrides):
+                row = dict(id=i, peer=peer, pending_before_release=True, success=i != 2)
+                row.update(overrides)
+                return "RECEIPT_TRIAL " + json.dumps(row)
+
+            def audit(**overrides):
+                row = dict(hub=mode == "hub", started=3, released=3, completed=2)
+                row.update(overrides)
+                return "RECEIPT_RECEIVED " + json.dumps(row)
+
+            sent = [trial(i) for i in (1, 2, 3)]
+            self.assertEqual(verify(sent, [audit()], mode)["handler_errors"], 1)
+            for tx in [sent[:2], sent[::-1], sent + sent, [trial(1, id=True), *sent[1:]],
+                       [trial(1, pending_before_release=False), *sent[1:]],
+                       [sent[0], trial(2, success=True), sent[2]], [trial(1, peer="wrong"), *sent[1:]]]:
+                with self.assertRaises(RuntimeError):
+                    verify(tx, [audit()], mode)
+            for rx in [[], [audit(), audit()], [audit(hub=mode != "hub")],
+                       [audit(completed=3)], [audit(released=2)], [audit(started=3.0)]]:
+                with self.assertRaises(RuntimeError):
+                    verify(sent, rx, mode)
+
     def test_each_inbox_sender_requires_its_own_final_success(self):
         check = inbox["verify_sender"]
         correct = result(inbox["CASE"]).encode()

@@ -36,6 +36,7 @@ impl TransactionalInbox {
         if !valid_stream(source, session, sequence) {
             return Err(InboxError::Invalid("invalid delivery identity".into()));
         }
+        transfer::reject_mixed_source(directory, false)?;
         let lock = open_regular(&directory.join(".parrot-inbox.lock"), OpenKind::Read)
             .map_err(InboxError::Storage)?;
         lock.try_lock_shared()
@@ -51,6 +52,7 @@ impl TransactionalInbox {
         file.sync_all().map_err(storage)?;
         sync_dir(directory).map_err(InboxError::Storage)?;
         let (saved, pending) = snapshot::read_bound(file, node, path, limits)?;
+        transfer::history::validate(directory, &saved, limits)?;
         let store = Store {
             directory: directory.into(),
             saved,
@@ -60,7 +62,6 @@ impl TransactionalInbox {
                 pid: std::process::id(),
             },
         };
-        store.validate_recovered()?;
         let key = (source.to_owned(), session.to_owned());
         let retired = store.saved.retired.get(&key);
         let committed_through = retired
@@ -74,11 +75,7 @@ impl TransactionalInbox {
         };
         if let Some(pending) = pending {
             let message = pending.message;
-            if store.prepare(&message)?.is_none() {
-                return Err(InboxError::Storage(
-                    "pending sequence already committed".into(),
-                ));
-            }
+            store.prepare_pending(&message)?;
             if message.source == source
                 && message.session == session
                 && message.sequence == sequence

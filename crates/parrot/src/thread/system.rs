@@ -1127,7 +1127,7 @@ impl ThreadActorSystem {
         replacing: Option<crate::thread::factory::Replacement<'_>>,
         lifetime: Arc<crate::children::ChildLifetime>,
         group: Option<Arc<crate::children::recovery::Recovery>>,
-    ) -> Result<ThreadActorRef<A>, SpawnError>
+    ) -> Result<Arc<ThreadActorRef<A>>, SpawnError>
     where
         A: Actor<Context = ThreadContext<A>> + Send + Sync + 'static,
     {
@@ -1156,11 +1156,8 @@ impl ThreadActorSystem {
 
             // Fast existence check; registration and scheduling are committed
             // together below, before a worker can observe an unregistered actor.
-            {
-                let registry = self.registry.read().unwrap();
-                if replacing.is_none() && registry.contains_key(path) {
-                    return Err(SpawnError::ActorPathAlreadyExists(path.to_string()));
-                }
+            if replacing.is_none() && self.registry.read().unwrap().contains_key(path) {
+                return Err(SpawnError::ActorPathAlreadyExists(path.to_string()));
             }
 
             // 1. Create mailbox + typed actor ref first (ref holds only weak mailbox).
@@ -1221,9 +1218,9 @@ impl ThreadActorSystem {
                 .unwrap_or(self.config.default_mailbox_capacity);
             let mode = thread_config
                 .scheduling_mode
-                .clone()
-                .unwrap_or_else(|| self.config.default_scheduling_mode.clone());
-            let mailbox: Arc<dyn Mailbox> = match &mode {
+                .as_ref()
+                .unwrap_or(&self.config.default_scheduling_mode);
+            let mailbox: Arc<dyn Mailbox> = match mode {
                 SchedulingMode::DedicatedThread => {
                     Arc::new(SpscRingbufMailbox::with_business_seal(
                         capacity,
@@ -1393,14 +1390,10 @@ impl ThreadActorSystem {
                         restart_cancel: transition.as_ref().and_then(|t| t.2.clone()),
                     })),
                 );
-                let mode = thread_config
-                    .scheduling_mode
-                    .clone()
-                    .unwrap_or_else(|| self.config.default_scheduling_mode.clone());
                 let scheduled = watches
                     .resume()
                     .map_err(|error| SpawnError::SchedulerError(error.to_string()))
-                    .and_then(|()| match &mode {
+                    .and_then(|()| match mode {
                         SchedulingMode::DedicatedThread => self
                             .scheduler_group
                             .dedicated_scheduler
@@ -1463,7 +1456,9 @@ impl ThreadActorSystem {
                 }
             }
 
-            Ok((*actor_ref).clone())
+            // Root instances already own the reference created at admission.
+            // Only callers returning a new owned reference need a deep clone.
+            Ok(actor_ref)
         })();
         // No scheduler owns a failed publication. Registry/address guards and
         // temporary mailboxes are gone before arbitrary user destructors run.
@@ -2515,7 +2510,7 @@ where
             )
             .map(|actor| {
                 lifetime.1.store(true, Ordering::Release);
-                Box::new(actor) as BoxedActorRef
+                actor.clone_boxed()
             })
             .map_err(|e| ActorError::InternalError(e.to_string()))
     }

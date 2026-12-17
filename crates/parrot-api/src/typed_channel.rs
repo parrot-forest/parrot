@@ -297,13 +297,15 @@ impl<T> Drop for ManagedReply<T> {
 
 #[derive(Default)]
 struct IsolatedNotifyState {
-    generation: u64,
     next_id: u64,
-    waiters: Vec<(u64, std::task::Waker)>,
+    // A single in-flight ASK needs no allocation for its close observer.
+    first: Option<std::task::Waker>,
+    others: std::collections::BTreeMap<u64, std::task::Waker>,
 }
 
 #[derive(Default)]
 struct IsolatedNotify {
+    generation: std::sync::atomic::AtomicU64,
     state: std::sync::Mutex<IsolatedNotifyState>,
 }
 
@@ -317,11 +319,7 @@ impl IsolatedNotify {
     fn notified(&self) -> IsolatedNotified<'_> {
         IsolatedNotified {
             notify: self,
-            generation: self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation,
+            generation: self.generation.load(Ordering::Acquire),
             waiter_id: None,
         }
     }
@@ -329,10 +327,18 @@ impl IsolatedNotify {
     fn notify_waiters(&self) {
         let waiters = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.generation = state.generation.wrapping_add(1);
-            std::mem::take(&mut state.waiters)
+            let old = std::mem::take(&mut *state);
+            // Writers are serialized by state. Publish the detached batch
+            // without a second atomic read-modify-write on every dequeue.
+            let next = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+            self.generation.store(next, Ordering::Release);
+            old
         };
-        for (_, waker) in waiters {
+        for waker in waiters
+            .first
+            .into_iter()
+            .chain(waiters.others.into_values())
+        {
             TypedChannelState::notify(move || waker.wake());
         }
     }
@@ -355,33 +361,49 @@ impl std::future::Future for IsolatedNotified<'_> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
-        {
+        if self.notify.generation.load(Ordering::Acquire) != self.generation {
+            return std::task::Poll::Ready(());
+        }
+        // The actor polls the same close observer across receive and dispatch.
+        // Only replace its registration when the executor changes the waker.
+        if let Some(id) = self.waiter_id {
             let state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation != self.generation {
+            if self.notify.generation.load(Ordering::Relaxed) != self.generation {
                 return std::task::Poll::Ready(());
+            }
+            let registered = if id == 0 {
+                state.first.as_ref()
+            } else {
+                state.others.get(&id)
+            };
+            if registered.is_some_and(|w| w.will_wake(cx.waker())) {
+                return std::task::Poll::Pending;
             }
         }
         // Cloning may itself notify the waiters. Recheck before installing it.
         let mut next = crate::owned_input::Input::new(cx.waker().clone());
         let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != self.generation {
+        if self.notify.generation.load(Ordering::Relaxed) != self.generation {
             return std::task::Poll::Ready(());
         }
-        let waker = next.take();
-        if let Some(id) = self.waiter_id {
-            if let Some(entry) = state.waiters.iter_mut().find(|(wid, _)| *wid == id) {
-                let prev = std::mem::replace(&mut entry.1, waker);
-                drop(state);
-                drop(prev);
-            } else {
-                state.waiters.push((id, waker));
+        let id = *self.waiter_id.get_or_insert_with(|| {
+            if state.first.is_none() {
+                return 0;
             }
+            loop {
+                state.next_id = state.next_id.wrapping_add(1);
+                if state.next_id != 0 && !state.others.contains_key(&state.next_id) {
+                    return state.next_id;
+                }
+            }
+        });
+        let previous = if id == 0 {
+            state.first.replace(next.take())
         } else {
-            let id = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            self.waiter_id = Some(id);
-            state.waiters.push((id, waker));
-        }
+            state.others.insert(id, next.take())
+        };
+        drop(state);
+        drop(previous);
         std::task::Poll::Pending
     }
 }
@@ -391,11 +413,16 @@ impl Drop for IsolatedNotified<'_> {
         if let Some(id) = self.waiter_id.take() {
             let removed = {
                 let mut state = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-                state
-                    .waiters
-                    .iter()
-                    .position(|(wid, _)| *wid == id)
-                    .map(|pos| state.waiters.swap_remove(pos))
+                // Broadcast detaches all registrations and permits immediate
+                // reuse of their IDs. A stale future owns no slot in this batch.
+                if self.notify.generation.load(Ordering::Relaxed) != self.generation {
+                    return;
+                }
+                if id == 0 {
+                    state.first.take()
+                } else {
+                    state.others.remove(&id)
+                }
             };
             drop(removed);
         }
@@ -421,6 +448,10 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
     }
 }
 
+// The standalone Loom harness imports the same queue with modelled primitives.
+use std::{sync, thread};
+mod capacity;
+
 /// Admission and wake state shared by all protocol views of a managed actor.
 /// Engines call `notify_capacity` after dequeuing, and `seal` before disposal.
 #[derive(Default)]
@@ -429,7 +460,7 @@ pub struct TypedChannelState {
     // True after business admission closes. Lifecycle stop is independent.
     admission: std::sync::Mutex<bool>,
     raw_gate: std::sync::OnceLock<flume::SendGate>,
-    available: IsolatedNotify,
+    available: capacity::Capacity,
     closed: IsolatedNotify,
 }
 impl TypedChannelState {
@@ -452,7 +483,7 @@ impl TypedChannelState {
             self.raw_gate.get().map(flume::SendGate::close_deferred)
         };
         Self::notify(|| drop(wakes));
-        self.notify_capacity();
+        self.available.notify_all();
     }
     pub fn is_sealed(&self) -> bool {
         // Lifecycle observation remains independent of the admission mutex.
@@ -467,15 +498,16 @@ impl TypedChannelState {
             wakes
         };
         Self::notify(|| drop(wakes));
-        self.notify_capacity();
+        self.available.notify_all();
         Self::notify(|| self.closed.notify_waiters());
     }
+    /// Signal one freed slot after each dequeue. A retry competes for
+    /// admission under the same gate as a newly arriving message.
     pub fn notify_capacity(&self) {
-        Self::notify(|| self.available.notify_waiters());
+        self.available.notify_one();
     }
     pub async fn closed(&self) {
-        // Both signals use notify_waiters exclusively. IsolatedNotify records the
-        // broadcast generation at construction, even before the first poll.
+        // Snapshot the broadcast generation before checking the sealed flag.
         let closed = self.closed.notified();
         if !self.is_sealed() {
             closed.await;
@@ -511,7 +543,20 @@ impl TypedChannelState {
                     }
                 }
             }
-            available.await;
+            // A full mailbox retains the caller's waker until cancellation or
+            // dequeue. Its callbacks can fail before we commit the message.
+            let mut waiting = crate::owned_input::Input::new(available);
+            let result = std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                match crate::owned_input::call(|| {
+                    std::future::Future::poll(Pin::new(waiting.value_mut()), cx)
+                }) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await;
+            waiting.finish(result)?;
         }
     }
 }
@@ -654,7 +699,9 @@ where
         )
     }
 
-    /// Bind this protocol view to its engine's registered lifecycle.
+    /// Set the default timeout and bind a raw protocol view to a lifecycle.
+    /// Managed views always retain the engine's original lifecycle. Only that
+    /// owner publishes capacity and closes admission for the managed inbox.
     /// On a raw channel, receivers can claim pending sends directly, including
     /// on a zero-capacity rendezvous. Closing business admission rejects this
     /// lifecycle's unclaimed offers. Other lifecycles on the same channel and
@@ -664,7 +711,9 @@ where
         lifecycle: std::sync::Arc<dyn TypedActorLifecycle>,
         default_timeout: Duration,
     ) -> Self {
-        self.lifecycle = Some(lifecycle);
+        if matches!(&*self.tx, TypedMailbox::Raw(_)) {
+            self.lifecycle = Some(lifecycle);
+        }
         self.default_timeout = default_timeout;
         self
     }
@@ -1439,30 +1488,38 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 0);
         state.notify_capacity();
         assert_eq!(wakes[0].0.load(Ordering::SeqCst), 1);
-        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
-            Poll::Ready(Ok(()))
-        ));
-        // Both waiters woke, but only one obtained the slot. The loser must
-        // subscribe again even though its previous notification is already ready.
+        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 0);
+        // An arriving producer takes the slot before the selected task runs.
+        // Its retry has to join the queue behind the still waiting sender.
+        futures::executor::block_on(state.enqueue(&tx, 3)).unwrap();
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&wakers[0]))
+            .is_pending());
         assert!(second
             .as_mut()
             .poll(&mut Context::from_waker(&wakers[1]))
             .is_pending());
-        assert_eq!(rx.try_recv().unwrap(), 1);
-        wakes[1].0.store(0, Ordering::SeqCst);
+        assert_eq!(rx.try_recv().unwrap(), 3);
         state.notify_capacity();
-        assert_eq!(
-            wakes[1].0.load(Ordering::SeqCst),
-            1,
-            "losing producer was not rearmed"
-        );
+        assert_eq!(wakes[1].0.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes[0].0.load(Ordering::SeqCst), 1);
         assert!(matches!(
             second.as_mut().poll(&mut Context::from_waker(&wakers[1])),
             Poll::Ready(Ok(()))
         ));
         assert_eq!(rx.try_recv().unwrap(), 2);
+        state.notify_capacity();
+        assert_eq!(
+            wakes[0].0.load(Ordering::SeqCst),
+            2,
+            "losing producer was not rearmed"
+        );
+        assert!(matches!(
+            first.as_mut().poll(&mut Context::from_waker(&wakers[0])),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rx.try_recv().unwrap(), 1);
         assert!(rx.try_recv().is_err());
     }
 

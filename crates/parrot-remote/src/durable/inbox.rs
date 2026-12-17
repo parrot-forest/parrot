@@ -242,6 +242,24 @@ impl InboxHandle {
     pub fn snapshot(&self) -> InboxSnapshot {
         self.status.borrow().clone()
     }
+
+    /// Observe the storage worker's terminal result without requesting shutdown.
+    /// Dropping the wait leaves the inbox running. Late observers see the same result.
+    pub async fn wait_closed(&self) -> Result<(), InboxError> {
+        if self.pid != std::process::id() {
+            return Err(InboxError::Closed);
+        }
+        let mut rx = self.status.clone();
+        loop {
+            {
+                let view = rx.borrow_and_update();
+                if view.closed {
+                    return view.terminal_error.clone().map_or(Ok(()), Err);
+                }
+            }
+            rx.changed().await.map_err(|_| InboxError::Panicked)?;
+        }
+    }
     /// Trusted local submission. Network callers must pass through ingress, which
     /// authenticates source/relay identities. Cancellation after processing starts
     /// does not cancel the atomic transaction; retry the same identity/sequence.
@@ -392,12 +410,9 @@ impl TransactionalInbox {
                         if let Some(schema) = migration {
                             store.migrate_state(schema, pending.is_some())?;
                         }
-                        if let Some(pending) = pending {
-                            let saved = store.prepare(&pending.message)?.ok_or_else(|| {
-                                InboxError::Storage("pending sequence already committed".into())
-                            })?;
+                        if let Some(Recovery { pending, prepared }) = pending {
                             parrot_api::trace::in_scope(pending.context, || {
-                                store.commit(saved, &pending.message, transition.value())
+                                store.commit(prepared, &pending.message, transition.value())
                             })?;
                         }
                         status_tx.send_replace(store.view());
@@ -476,7 +491,7 @@ impl TransactionalInbox {
                 join_failed: false,
             };
             if ready_rx.await.is_err() {
-                inbox.wait_closed().await;
+                let _ = inbox.handle.wait_closed().await;
                 inbox.join();
                 return Err(inbox.handle.snapshot().terminal_error.unwrap_or(
                     if inbox.join_failed {
@@ -497,23 +512,13 @@ impl TransactionalInbox {
             return Err(InboxError::Closed);
         }
         self.handle.stop.cancel();
-        self.wait_closed().await;
+        let terminal = self.handle.wait_closed().await;
         self.join();
-        let state = self.handle.snapshot();
-        if let Some(error) = state.terminal_error {
-            Err(error)
-        } else if self.join_failed || !state.closed {
+        terminal?;
+        if self.join_failed {
             Err(InboxError::Panicked)
         } else {
             Ok(())
-        }
-    }
-    async fn wait_closed(&self) {
-        let mut rx = self.handle.status.clone();
-        while !rx.borrow_and_update().closed {
-            if rx.changed().await.is_err() {
-                break;
-            }
         }
     }
     fn join(&mut self) {
@@ -545,12 +550,18 @@ struct Saved {
     revision: u64,
     state: Bytes,
     // Ordered serialization gives a canonical snapshot independent of hash seeds.
+    #[serde(deserialize_with = "snapshot::unique_streams")]
     streams: Watermarks,
     // Version 2 appends this map after the v1 fields. Ordinary business
     // transitions share the immutable archive when preparing their next state.
     #[serde(skip)]
     retired: Arc<Watermarks>,
 }
+struct Recovery {
+    pending: snapshot::Pending,
+    prepared: Saved,
+}
+
 struct Store {
     directory: PathBuf,
     saved: Saved,
@@ -570,6 +581,7 @@ fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
             match std::fs::symlink_metadata(main) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    transfer::require_no_transfer_history(directory)?;
                     temp.write_all(INITIALIZING).map_err(storage)?;
                     temp.rewind().map_err(storage)?;
                 }
@@ -594,25 +606,39 @@ fn inbox_owner(directory: &Path, main: &Path) -> Result<WalOwner, InboxError> {
     })
 }
 
-impl Store {
-    fn migrate_state(
-        &mut self,
-        schema: InboxStateMigration,
+impl InboxStateMigration {
+    fn upgrade(
+        self,
+        original: &Bytes,
         pending: bool,
-    ) -> Result<(), InboxError> {
-        if (schema.validate)(&self.saved.state).is_ok() {
-            return Ok(());
+        limits: InboxLimits,
+    ) -> Result<Option<Bytes>, InboxError> {
+        if (self.validate)(original).is_ok() {
+            return Ok(None);
         }
         if pending {
             return Err(InboxError::Invalid(
                 "recover the admitted message with its previous handler before migration".into(),
             ));
         }
-        let state = (schema.convert)(&self.saved.state).map_err(InboxError::Invalid)?;
-        if state.len() > self.limits.max_state_bytes {
+        let state = (self.convert)(original).map_err(InboxError::Invalid)?;
+        if state.len() > limits.max_state_bytes {
             return Err(InboxError::Capacity);
         }
-        (schema.validate)(&state).map_err(InboxError::Invalid)?;
+        (self.validate)(&state).map_err(InboxError::Invalid)?;
+        Ok(Some(state))
+    }
+}
+
+impl Store {
+    fn migrate_state(
+        &mut self,
+        schema: InboxStateMigration,
+        pending: bool,
+    ) -> Result<(), InboxError> {
+        let Some(state) = schema.upgrade(&self.saved.state, pending, self.limits)? else {
+            return Ok(());
+        };
         let mut saved = self.saved.clone();
         saved.state = Bytes::copy_from_slice(&state);
         self.write(&saved, snapshot::Write::Migrate)?;
@@ -626,7 +652,27 @@ impl Store {
         path: String,
         initial: Option<Bytes>,
         limits: InboxLimits,
-    ) -> Result<(Self, Option<snapshot::Pending>), InboxError> {
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
+        Self::open_inner(directory, node, path, initial, limits, false)
+    }
+
+    fn open_for_seal(
+        directory: PathBuf,
+        node: String,
+        path: String,
+        limits: InboxLimits,
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
+        Self::open_inner(directory, node, path, None, limits, true)
+    }
+
+    fn open_inner(
+        directory: PathBuf,
+        node: String,
+        path: String,
+        initial: Option<Bytes>,
+        limits: InboxLimits,
+        allow_seal_proof: bool,
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
         let main = directory.join("inbox.state");
         if initial.is_some() {
             let mut builder = std::fs::DirBuilder::new();
@@ -641,6 +687,7 @@ impl Store {
             // Do not create a lock/initialization marker for an absent inbox.
             std::fs::symlink_metadata(&main).map_err(storage)?;
         }
+        transfer::reject_mixed_source(&directory, allow_seal_proof)?;
         let owner = inbox_owner(&directory, &main)?;
         let mut marker = Vec::new();
         (&owner.file)
@@ -657,6 +704,7 @@ impl Store {
             Ok(_) => {
                 let file = open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?;
                 let (saved, pending) = snapshot::read_bound(file, &node, &path, limits)?;
+                transfer::history::validate(&directory, &saved, limits)?;
                 (saved, pending, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -667,6 +715,8 @@ impl Store {
                         "missing committed snapshot; restore inbox.state".into(),
                     ));
                 }
+                // Also cover a pre-existing or interrupted initialization.
+                transfer::require_no_transfer_history(&directory)?;
                 match std::fs::symlink_metadata(&next) {
                     Ok(_) => {
                         return Err(InboxError::Storage(
@@ -698,7 +748,15 @@ impl Store {
             limits,
             owner,
         };
-        store.validate_recovered()?;
+        // Check the admission against the committed watermarks before cleanup.
+        // A pending transaction cannot change schemas before it is replayed.
+        let pending = pending
+            .map(|pending| {
+                store
+                    .prepare_pending(&pending.message)
+                    .map(|prepared| Recovery { pending, prepared })
+            })
+            .transpose()?;
         if recovered {
             // Only a validated committed snapshot permits dropping an abandoned
             // pre-rename temporary. Never follow a substituted special file.
@@ -720,6 +778,7 @@ impl Store {
                 .map_err(storage)?;
             sync_dir(&store.directory).map_err(InboxError::Storage)?;
         } else {
+            store.limits.validate_active(&store.saved)?;
             store.write(&store.saved, snapshot::Write::Commit)?;
         }
         // Publish the committed lock format only after the snapshot and its
@@ -730,27 +789,41 @@ impl Store {
         store.owner.file.sync_all().map_err(storage)?;
         Ok((store, pending))
     }
-    fn validate(&self, saved: &Saved) -> Result<(), InboxError> {
-        if saved.state.len() > self.limits.max_state_bytes {
+}
+
+impl InboxLimits {
+    fn validate_active(&self, saved: &Saved) -> Result<(), InboxError> {
+        if saved.state.len() > self.max_state_bytes {
             return Err(InboxError::Capacity);
         }
         self.validate_streams(&saved.streams)
     }
-    fn validate_recovered(&self) -> Result<(), InboxError> {
-        self.validate(&self.saved)?;
-        self.validate_streams(&self.saved.retired)?;
-        if self
-            .saved
+    fn validate_recovered(&self, saved: &Saved) -> Result<(), InboxError> {
+        self.validate_active(saved)?;
+        self.validate_streams(&saved.retired)?;
+        if saved
             .retired
             .keys()
-            .any(|key| self.saved.streams.contains_key(key))
+            .any(|key| saved.streams.contains_key(key))
         {
             return Err(InboxError::Storage("stream both retired and active".into()));
+        }
+        // Every stream starts at one and advances without gaps. Retirement
+        // moves the watermark, and neither migration nor admission commits it.
+        let revision = saved
+            .streams
+            .values()
+            .chain(saved.retired.values())
+            .try_fold(0u64, |sum, &seq| sum.checked_add(seq));
+        if revision != Some(saved.revision) {
+            return Err(InboxError::Storage(
+                "inbox revision does not match stream watermarks".into(),
+            ));
         }
         Ok(())
     }
     fn validate_streams(&self, streams: &Watermarks) -> Result<(), InboxError> {
-        if streams.len() > self.limits.max_streams {
+        if streams.len() > self.max_streams {
             return Err(InboxError::Capacity);
         }
         let mut size = 0usize;
@@ -762,11 +835,14 @@ impl Store {
                 .checked_add(source.len() + session.len())
                 .ok_or(InboxError::Capacity)?;
         }
-        if size > self.limits.max_stream_bytes {
+        if size > self.max_stream_bytes {
             return Err(InboxError::Capacity);
         }
         Ok(())
     }
+}
+
+impl Store {
     fn view(&self) -> InboxSnapshot {
         InboxSnapshot {
             state: self.saved.state.clone(),
@@ -795,12 +871,17 @@ impl Store {
             Arc::make_mut(&mut saved.retired).insert(key, stream.through);
         }
         if let Some(saved) = next {
-            self.validate_streams(&saved.retired)?;
+            self.limits.validate_streams(&saved.retired)?;
             self.write(&saved, snapshot::Write::Retire)?;
             self.saved = saved;
         }
         Ok(())
     }
+    fn prepare_pending(&self, message: &DurableEnvelope) -> Result<Saved, InboxError> {
+        self.prepare(message)?
+            .ok_or_else(|| InboxError::Storage("pending sequence already committed".into()))
+    }
+
     fn prepare(&self, message: &DurableEnvelope) -> Result<Option<Saved>, InboxError> {
         if message.receiver != self.saved.node || message.path != self.saved.path {
             return Err(InboxError::Invalid("receiver binding mismatch".into()));
@@ -829,7 +910,7 @@ impl Store {
         }
         let mut saved = self.saved.clone();
         saved.streams.insert(key, message.sequence);
-        self.validate(&saved)?;
+        self.limits.validate_active(&saved)?;
         saved.revision = saved
             .revision
             .checked_add(1)
@@ -893,7 +974,7 @@ impl Store {
                         return Err(InboxError::Business("transition panicked".into()));
                     }
                 };
-                self.validate(&saved)?;
+                self.limits.validate_active(&saved)?;
                 // Tight-copy user output to avoid retaining a huge sliced allocation.
                 saved.state = Bytes::copy_from_slice(&saved.state);
                 self.write(&saved, snapshot::Write::Commit)?;

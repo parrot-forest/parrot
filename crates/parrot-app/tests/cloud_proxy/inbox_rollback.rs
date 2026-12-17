@@ -86,12 +86,59 @@ pub(super) fn success(output: std::process::Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn second_volume(
+    source: &Path,
+    volume: Option<&std::ffi::OsStr>,
+) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let volume = volume.filter(|path| !path.is_empty()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "set PARROT_TEST_INBOX_SECOND_VOLUME to a second filesystem",
+        )
+    })?;
+    let target = tempfile::tempdir_in(volume)?;
+    let from = std::fs::metadata(source)?.dev();
+    let to = std::fs::metadata(target.path())?.dev();
+    if from == to {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "PARROT_TEST_INBOX_SECOND_VOLUME shares the source filesystem",
+        ));
+    }
+    eprintln!("inbox handoff devices source={from} target={to}");
+    Ok(target)
+}
+
+#[test]
+fn cross_volume_rollback_requires_an_explicit_volume() {
+    let source = tempfile::tempdir().unwrap();
+    for missing in [None, Some(std::ffi::OsStr::new(""))] {
+        let error = second_volume(source.path(), missing).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn cross_volume_rollback_rejects_another_directory_on_the_same_device() {
+    let source = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in(source.path()).unwrap();
+    let error = second_volume(source.path(), Some(other.path().as_os_str())).unwrap_err();
+    assert!(error.to_string().contains("shares the source filesystem"));
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
-#[ignore = "requires versioned_inbox and the previous parrot-app binary"]
+#[ignore = "requires VERSIONED_INBOX_EXAMPLE, PARROT_TEST_LEGACY_COUNTER_RUNNER and PARROT_TEST_INBOX_SECOND_VOLUME"]
 async fn sealed_state_moves_to_new_storage_and_back_to_the_previous_binary() {
     let new_bin = PathBuf::from(std::env::var_os("VERSIONED_INBOX_EXAMPLE").unwrap());
     let old_bin = legacy_counter_runner().await;
     let dir = Scratch::new();
+    let target = second_volume(
+        &dir.0,
+        std::env::var_os("PARROT_TEST_INBOX_SECOND_VOLUME").as_deref(),
+    )
+    .unwrap();
     let wal = Scratch::new();
     let ca = pki::Pki::new();
     let node = "warehouse.test";
@@ -103,16 +150,6 @@ async fn sealed_state_moves_to_new_storage_and_back_to_the_previous_binary() {
         .as_table_mut()
         .unwrap()
         .insert("bind".into(), addr.to_string().into());
-    let volume = std::env::var_os("PARROT_TEST_INBOX_SECOND_VOLUME");
-    let target = tempfile::tempdir_in(volume.as_ref().map(Path::new).unwrap_or(&dir.0)).unwrap();
-    #[cfg(unix)]
-    if volume.is_some() {
-        use std::os::unix::fs::MetadataExt;
-        assert_ne!(
-            std::fs::metadata(target.path()).unwrap().dev(),
-            std::fs::metadata(&dir.0).unwrap().dev()
-        );
-    }
     let mut new = old.clone();
     new.version = "2.0.0".into();
     let config = new.components[0].config.as_mut().unwrap();

@@ -71,7 +71,11 @@ pub(crate) fn reserve_ports(count: usize) -> Vec<Option<TcpListener>> {
 }
 
 pub(crate) fn launch_command(config: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parrot-node"));
+    launch_binary(Path::new(env!("CARGO_BIN_EXE_parrot-node")), config)
+}
+
+pub(crate) fn launch_binary(binary: &Path, config: &Path) -> Command {
+    let mut cmd = Command::new(binary);
     for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("PARROT_"))
     {
         cmd.env_remove(key);

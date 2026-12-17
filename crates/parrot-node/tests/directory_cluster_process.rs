@@ -43,6 +43,8 @@ mod route_partition;
 mod singleton;
 #[path = "directory_cluster_process/singleton_host.rs"]
 mod singleton_host;
+#[path = "directory_cluster_process/upgrade.rs"]
+mod upgrade;
 
 #[path = "support/cluster.rs"]
 mod cluster;

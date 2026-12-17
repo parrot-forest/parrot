@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Run the ordered_sessions mTLS or remote-bench TCP fixture on two hosts."""
+"""Run ordered delivery, completion receipts or windowed TCP on two hosts."""
 
 import argparse
 from contextlib import ExitStack
@@ -55,6 +55,23 @@ def records(lines, marker):
     return [json.loads(line[len(marker) + 1:]) for line in lines if line.startswith(marker + " ")]
 
 
+def verify_completion(sender, receiver, mode):
+    require(mode in ("direct", "hub"), mode)
+    peer = "flow-hub" if mode == "hub" else "flow-target"
+    sent = records(sender, "RECEIPT_TRIAL")
+    received = records(receiver, "RECEIPT_RECEIVED")
+    require(len(sent) == 3 and len(received) == 1, "expected three trials and one final audit")
+    for i, row in enumerate(sent, 1):
+        require(isinstance(row, dict) and type(row.get("id")) is int and row["id"] == i
+                and row.get("peer") == peer and row.get("pending_before_release") is True
+                and row.get("success") is (i != 2), row)
+    audit = received[0]
+    require(isinstance(audit, dict) and audit.get("hub") is (mode == "hub")
+            and all(type(audit.get(k)) is int and audit[k] == value
+                    for k, value in (("started", 3), ("released", 3), ("completed", 2))), audit)
+    return {"started": 3, "completed": 2, "handler_errors": 1}
+
+
 def verify(sender, receiver, mode):
     require(mode in ("window", "direct", "hub"), mode)
     window = mode == "window"
@@ -106,6 +123,10 @@ def exercise(args):
     case = "multihost::direct_tcp" if window else "multihost::mtls_multihost"
     prefix = "PARROT_DIRECT_" if window else "PARROT_FLOW_"
     test_args = ["--ignored", "--exact", case, "--format=terse", "--nocapture", "--show-output"]
+    if args.completion:
+        require(not window, "completion needs direct or hub mTLS")
+        case = "multihost::mtls_completion_barrier"
+        test_args = ["--exact", case, "--format=terse", "--nocapture", "--show-output"]
     ssh = ["ssh", "-T", "-S", args.control, "-o", "BatchMode=yes", "-p", str(args.port)]
 
     def remote(*command):
@@ -161,7 +182,10 @@ def exercise(args):
                                     stderr=subprocess.STDOUT, timeout=150)
         tx = passed(sender_log, sender.returncode, case)
         rx = passed(receiver_log, proc.wait(timeout=20), case)
-        report["messages"] = verify(tx, rx, args.mode)
+        if args.completion:
+            report["receipts"] = verify_completion(tx, rx, args.mode)
+        else:
+            report["messages"] = verify(tx, rx, args.mode)
     report["passed"] = True
     return report
 
@@ -174,5 +198,7 @@ if __name__ == "__main__":
     parser.add_argument("--tls", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="new directory for both raw logs")
     parser.add_argument("--mode", choices=("direct", "hub", "window"), required=True)
+    parser.add_argument("--completion", action="store_true",
+                        help="use tell_completion binaries to verify handler receipts and failure recovery")
     parser.add_argument("--port", type=int, default=22)
     print(json.dumps(exercise(parser.parse_args()), indent=2))

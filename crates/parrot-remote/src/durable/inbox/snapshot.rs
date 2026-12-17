@@ -7,6 +7,9 @@ use bytes::Bytes;
 use parrot_api::trace::{TraceContext, TraceParent};
 use std::{fs::File, io::Read};
 
+#[cfg(test)]
+mod recovery_tests;
+
 const COMMITTED: &[u8; 8] = b"PINBOX1\0";
 const PENDING: &[u8; 8] = b"PINBOX2\0";
 // Envelope length followed by a trace ID and a parent span ID (all zero if absent).
@@ -70,6 +73,33 @@ pub(super) fn encode_state(saved: &Saved, limits: InboxLimits) -> Result<Vec<u8>
     }
 }
 
+// Ordinary map deserialization silently overwrites an earlier duplicate,
+// destroying the evidence needed to validate a recovered stream history.
+pub(super) fn unique_streams<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Watermarks, D::Error> {
+    struct Streams;
+    impl<'de> serde::de::Visitor<'de> for Streams {
+        type Value = Watermarks;
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("unique inbox stream identities")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut entries: M,
+        ) -> Result<Watermarks, M::Error> {
+            let mut streams = Watermarks::new();
+            while let Some((key, value)) = entries.next_entry()? {
+                if streams.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate inbox stream"));
+                }
+            }
+            Ok(streams)
+        }
+    }
+    decoder.deserialize_map(Streams)
+}
+
 pub(super) fn decode_state(bytes: &[u8], limits: InboxLimits) -> Result<Saved, InboxError> {
     use parrot_api::message::{serde_remote_deserialize_with_limits as decode, RemoteDecodeLimits};
     // Four visits per stream. V2 adds an outer tuple and the retirement map.
@@ -79,22 +109,29 @@ pub(super) fn decode_state(bytes: &[u8], limits: InboxLimits) -> Result<Saved, I
         max_values: map_budget + 7,
         ..Default::default()
     };
-    match bytes.first() {
-        Some(1) => decode(bytes, budget).map_err(InboxError::Storage),
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct Archive(#[serde(deserialize_with = "unique_streams")] Watermarks);
+    let saved = match bytes.first() {
+        Some(1) => decode(bytes, budget).map_err(InboxError::Storage)?,
         Some(2) => {
             budget.max_values += map_budget + 2;
-            let (mut saved, retired): (Saved, Watermarks) =
+            let (mut saved, Archive(retired)): (Saved, Archive) =
                 decode(bytes, budget).map_err(InboxError::Storage)?;
             if retired.is_empty() {
                 return Err(InboxError::Storage("empty retirement archive".into()));
             }
             saved.retired = retired.into();
-            Ok(saved)
+            saved
         }
-        _ => Err(InboxError::Storage(
-            "unsupported inbox snapshot version".into(),
-        )),
-    }
+        _ => {
+            return Err(InboxError::Storage(
+                "unsupported inbox snapshot version".into(),
+            ))
+        }
+    };
+    limits.validate_recovered(&saved)?;
+    Ok(saved)
 }
 
 pub(super) fn read(

@@ -47,6 +47,9 @@ jobs:
           python3 -B -O -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_cross_host_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_list_compiled_tests.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_guide_targets.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_guide_tests.py -v
+          python3 -B scripts/check_guide_targets.py --readmes-only
           python3 -B -m unittest discover -s scripts/tests -p test_jvm_test_gate.py -v
       - name: DEV task namespaces, stale bindings and missing requirements
         run: |
@@ -173,6 +176,21 @@ jobs:
           name: tokio-contracts-${{ matrix.os }}
           path: ${{ runner.temp }}/tokio-contracts
           if-no-files-found: error
+      - name: Exercise synchronous native loader migration in both profiles
+        if: runner.os == 'macOS'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+          CARGO_INCREMENTAL: 0
+        run: |
+          python3 -B scripts/check_native_runtime_dependency.py --loader-only \
+            --output-dir "$RUNNER_TEMP/native-loader" --target-dir "$RUNNER_TEMP/native-loader-build"
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'macOS'
+        with:
+          name: native-loader-macos
+          path: ${{ runner.temp }}/native-loader
+          if-no-files-found: error
 
   cpp-sanitizers:
     name: C++ ASan and UBSan contracts (${{ matrix.os }})
@@ -222,6 +240,10 @@ jobs:
         with:
           python-version: '3.11'
       - uses: Swatinem/rust-cache@v2
+      - name: Reject incomplete PID denial receipts
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_thread_exhaustion_gate.py -v
+          python3 -B -O -m unittest discover -s scripts/tests -p test_thread_exhaustion_gate.py -v
       - name: Build and execute all ten contracts in a bounded disposable container
         run: make check-mailbox-thread-exhaustion
       - name: Recover the original native join after a kernel PID denial
@@ -245,6 +267,10 @@ jobs:
           cargo test --locked --manifest-path vendor/flume/Cargo.toml --no-default-features --features async --lib --tests
           cargo test --locked --manifest-path vendor/flume/Cargo.toml --no-default-features --features select --lib --tests
           cargo test --locked --release --manifest-path vendor/flume/Cargo.toml --lib --tests
+      - name: Check MQTT examples and the legacy serialization fixture
+        run: |
+          cargo check --locked --manifest-path vendor/rumqttc/Cargo.toml --all-features --examples
+          cargo test --locked --manifest-path vendor/rumqttc/Cargo.toml --example serde
           cargo test --locked -p parrot-api --lib typed_channel::tests::
           cargo test --locked -p parrot-remote --test mqtt_notification_reentrancy
           cargo test --locked --release -p parrot-remote --test mqtt_notification_reentrancy
@@ -412,6 +438,13 @@ jobs:
               retiring_worker_observes_every_coalesced_publication \
               terminal_release_discards_only_the_old_turn \
               two_publishers_and_worker_drain_both_messages
+          cargo test --locked --release --manifest-path poc/scheduler-loom/Cargo.toml --test capacity -- --test-threads=1 --show-output |
+            python3 scripts/require_libtest_cases.py --exact --unfiltered \
+              a_second_thread_can_signal_while_the_first_is_in_wake \
+              close_and_dequeue_wake_each_registration_once \
+              concurrent_cancellation_transfers_to_exactly_one_survivor \
+              first_poll_observes_the_only_dequeue \
+              replacement_receives_or_observes_the_only_dequeue
 
   core-poc-memory-safety:
     name: Production and POC allocation Miri
@@ -447,6 +480,11 @@ jobs:
           cargo +nightly miri test --locked -p parrot-api --lib typed_channel::tests::closure:: -- --show-output |
             python3 scripts/require_libtest_cases.py \
               typed_channel::tests::closure::cancellation_contains_waiter_retirement \
+              typed_channel::tests::closure::cancelling_full_ask_contains_registration_failure \
+              typed_channel::tests::closure::cancelling_full_tell_contains_registration_failure \
+              typed_channel::tests::closure::capacity_registration_failure_rejects_the_uncommitted_message \
+              typed_channel::tests::closure::managed_view_cannot_reopen_business_admission \
+              typed_channel::tests::closure::managed_view_waits_on_the_receivers_capacity_signal \
               typed_channel::tests::closure::closure_wait_retirement_preserves_business_error \
               typed_channel::tests::closure::closure_wait_retirement_vetoes_success \
               typed_channel::tests::closure::managed_error_published_before_seal_in_same_poll \
@@ -456,6 +494,21 @@ jobs:
               typed_channel::tests::closure::seal_without_a_reply_does_not_wait_for_disconnect \
               typed_channel::tests::closure::timer_retirement_preserves_business_error \
               typed_channel::tests::closure::timer_retirement_vetoes_success
+          capacity_cases=(
+            typed_channel::wake_contracts::cancellation_inside_failed_wake_forwards_only_once
+            typed_channel::wake_contracts::cancellation_after_failed_wake_cannot_forward_again
+            typed_channel::wake_contracts::commit_inside_failed_wake_consumes_the_slot
+            typed_channel::wake_contracts::concurrent_dequeue_survives_cancellation_during_failed_wake
+            typed_channel::wake_contracts::concurrent_dequeue_progresses_before_an_unrelated_wake_returns
+            typed_channel::wake_contracts::one_dequeue_schedules_one_waiting_sender
+            typed_channel::wake_contracts::cancellation_after_selection_hands_the_only_slot_to_the_next_sender
+            typed_channel::wake_contracts::failed_callback_passes_capacity_and_seal_still_rejects_every_waiter
+            typed_channel::wake_contracts::successive_dequeues_wake_distinct_senders_before_they_can_repoll
+            typed_channel::wake_contracts::synchronous_cancellations_forward_capacity_without_nested_wakes
+            typed_channel::wake_contracts::capacity_during_waker_clone_or_replacement_is_not_lost
+          )
+          cargo +nightly miri test --locked -p parrot-api --lib -- --exact "${capacity_cases[@]}" --show-output |
+            python3 scripts/require_libtest_cases.py --exact "${capacity_cases[@]}"
           cargo +nightly miri test --locked -p parrot-api --lib -- deferred_mpsc::registration_contracts:: typed_channel::registration_contracts:: --show-output |
             python3 scripts/require_libtest_cases.py \
               deferred_mpsc::registration_contracts::cancelling_a_queue_retires_all_values_before_resuming_the_first_failure \
@@ -763,6 +816,25 @@ jobs:
       - name: Real Mosquitto TLS, ACL and reopen contract
         run: bash scripts/check_mqtt_bridge.sh --broker
 
+  historical-wire:
+    name: Wire v1 peer and receipt negotiation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify receipt negotiation and cache locked peer dependencies
+        run: cargo test --locked -p parrot-remote --test receipt_negotiation --test tell_completion --test durable_phase_timing
+      - name: Exchange real frames with historical codecs
+        run: python3 -B scripts/check_historical_wire.py
+
   native-linux:
     name: Native ABI and artifact scanning (Linux)
     runs-on: ubuntu-24.04
@@ -773,19 +845,25 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build the pinned native fixture from project history
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Native fixtures, scanner and ABI contracts
-        run: cargo test --locked -p parrot-abi --no-fail-fast
+        run: cargo test --locked -p parrot-abi --features loader --no-fail-fast
+      - name: Historical native plugin upgrade and rollback
+        run: |
+          python3 -B scripts/check_native_upgrade.py
+          python3 -B scripts/check_native_upgrade.py --release
       - name: ABI types without loader dependencies
         run: cargo check --locked -p parrot-abi --no-default-features
 
   native-external-consumers:
-    name: Native external consumers and runtime progress
+    name: Native external consumers and runtime progress (Debug and Release)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -800,8 +878,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Verify the pinned Tokio release and build the source bundle
         run: |
+          # The isolated Cargo workspaces in the pin tests resolve offline.
+          cargo fetch --locked
           python3 -B -m unittest discover -s scripts/tests -p test_tokio_patch.py
           python3 -B -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
+          python3 -B -O -m unittest discover -s scripts/tests -p test_native_runtime_dependency.py
           curl -fsSL --retry 3 https://static.crates.io/crates/tokio/tokio-1.53.3.crate -o "$RUNNER_TEMP/upstream.crate"
           python3 scripts/tokio_patch.py --workspace . --upstream "$RUNNER_TEMP/upstream.crate" --output-dir "$RUNNER_TEMP/tokio-bundle"
           mkdir "$RUNNER_TEMP/unpacked"
@@ -820,6 +901,37 @@ jobs:
         with:
           name: native-external-consumers
           path: ${{ runner.temp }}/native-consumer-contracts
+          if-no-files-found: error
+
+  directory-upgrade-compatibility:
+    name: Directory upgrade and rollback before resuming writes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a19225efbcfd6da5de031cbba232b54212c2002
+          path: .compat/fixed-directory
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise historical storage, interrupted migration and three-node mTLS recovery
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_directory_upgrade.py -v
+          python3 -B scripts/check_directory_upgrade.py --history .compat/fixed-directory --output "$RUNNER_TEMP/directory-debug.json"
+          python3 -B scripts/check_directory_upgrade.py --history .compat/fixed-directory --release --output "$RUNNER_TEMP/directory-release.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: directory-upgrade-receipts
+          path: ${{ runner.temp }}/directory-*.json
           if-no-files-found: error
 
   inbox-rollback-compatibility:
@@ -859,6 +971,8 @@ jobs:
           sha256sum "$PARROT_TEST_LEGACY_COUNTER_RUNNER" "$VERSIONED_INBOX_EXAMPLE" | tee "$RUNNER_TEMP/inbox-runners.sha256"
           cases=(
             application_inbox::rollback::current_application_cannot_stand_in_for_the_v1_counter
+            application_inbox::rollback::cross_volume_rollback_requires_an_explicit_volume
+            application_inbox::rollback::cross_volume_rollback_rejects_another_directory_on_the_same_device
             application_inbox::inbox_set::unpublished_members_must_still_match_the_staged_transfer
             application_inbox::inbox_set::interrupted_receive_rechecks_each_private_member_before_publication
             application_inbox::inbox_set::interrupted_stage_rechecks_each_private_member_before_issuing_proof
@@ -930,7 +1044,18 @@ jobs:
           cargo fmt --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml --all -- --check
           cargo clippy --locked --manifest-path crates/parrot-abi/tests/fixtures/Cargo.toml --all-targets -- -D warnings
       - name: Runtime resource, recovery and host boundaries
-        run: cargo test --locked -p parrot-wasm --no-fail-fast
+        run: cargo test --locked -p parrot-wasm --features runtime --no-fail-fast
+      - name: Historical Wasm binary and WIT compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' a726a21deeaeb88f532d244ce33cfb41769a74e16ae1845beb87ba4802d6cdfa \
+            crates/parrot-wasm/tests/fixtures/historical-b8483f58.wasm | sha256sum --check -
+          cargo test --locked -p parrot-wasm --features runtime --test historical_guest -- --show-output |
+            python3 scripts/require_libtest_cases.py --exact --unfiltered \
+              original_guest_upgrades_and_rolls_back_synchronously \
+              original_guest_upgrades_and_rolls_back_asynchronously \
+              incompatible_guest_interfaces_release_memory_and_leave_old_guest_usable
       - name: Wasm messaging fixture formatting
         run: cargo fmt --manifest-path crates/parrot-wasm/tests/messaging-fixture/Cargo.toml -- --check
       - name: Manifest Wasm/native hosts, TCP CLI, rollback and cancellation

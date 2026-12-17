@@ -368,6 +368,26 @@ async fn migration_checks_original_member_after_upload() {
 }
 
 #[tokio::test]
+async fn migration_rejects_forged_export_after_upload() {
+    let f = Fixture::new().await;
+    let tickets = f.claim().await;
+    f.fence(&tickets).await;
+    let exports = f.seal(&tickets).await;
+    for name in ["ledger", "orders"] {
+        fs::remove_file(exports[name]["snapshot"].as_str().unwrap()).unwrap();
+    }
+    let intact = fs::read(f.root().join("sealed-transfers.json")).unwrap();
+    let bad = f.remember(&wrong_digest(&exports)).await;
+    assert_eq!(
+        fs::read(f.root().join("sealed-transfers.json")).unwrap(),
+        intact
+    );
+    refuse(bad, "source already has different sealed receipts");
+    assert_eq!(parse(f.remember(&exports).await, "remembered "), exports);
+    assert_eq!(parse(f.recall().await, "transfers "), exports);
+}
+
+#[tokio::test]
 async fn migration_revalidates_cached_receipts_and_replays_after_upload() {
     let f = Fixture::new().await;
     let tickets = f.claim().await;

@@ -1,6 +1,5 @@
 //! Explicit disconnection preserves queued values and returns pending inputs.
 #![cfg(feature = "async")]
-extern crate parrot_flume as flume;
 use futures::{
     task::{noop_waker, waker_ref, ArcWake},
     Future,

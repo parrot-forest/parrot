@@ -1,4 +1,5 @@
-"""Real socket contracts: bounded waiting must never mask a live listener."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Real socket contracts and required gateway business receipts."""
 import errno
 import importlib.util
 from pathlib import Path
@@ -9,6 +10,29 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('ownership', Path(__file__).with_name('run_gateway_ownership.py'))
 ownership = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ownership)
+
+
+class ScenarioContracts(unittest.TestCase):
+    @staticmethod
+    def report(names):
+        cases = ''.join(f'test {name} ... ok\n' for name in names)
+        return (f'running {len(names)} tests\n{cases}\n'
+                f'test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n')
+
+    def test_both_targets_must_report_each_required_scenario(self):
+        app = self.report(sorted(ownership.SUITES['app_run_scenarios']))
+        multi = sorted(ownership.SUITES['mg_multiengine'])
+        other = self.report(multi)
+        complete = ownership.verified_scenarios(other + app)
+        self.assertEqual(len(complete['app_run_scenarios']), 9)
+        self.assertIn('mg_multiengine_deploy_running_ask_status_full_chain', complete['mg_multiengine'])
+        for bad in ['', self.report([]), app, other + other, self.report(multi[1:]),
+                    self.report([multi[1], multi[1], multi[2]]),
+                    self.report(['replacement', *multi[1:]]),
+                    other.replace('0 filtered', '1 filtered'), other.replace('0 ignored', '1 ignored'),
+                    other.split('test result:')[0]]:
+            with self.subTest(output=bad), self.assertRaises(RuntimeError):
+                ownership.verified_scenarios(app + bad)
 
 
 class PortProbeContracts(unittest.TestCase):

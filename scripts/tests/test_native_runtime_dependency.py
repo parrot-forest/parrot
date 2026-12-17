@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Consumer generation and Cargo migration contracts without a Rust build."""
 import importlib.util
 import itertools
@@ -34,6 +35,89 @@ def native_cases():
 
 
 class ConsumerGateContracts(unittest.TestCase):
+    def test_offline_flag_stays_with_cargo_when_forwarding_test_arguments(self):
+        gate = gate_module()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checker = gate.Check(SimpleNamespace(root=ROOT, output_dir=root / 'receipts',
+                                                target_dir=root / 'target', offline=True,
+                                                resolution_only=False))
+            (root / 'Cargo.toml').write_text('[package]\nname="example"\nversion="0.1.0"\n'
+                                             'edition="2021"\n[workspace]\n')
+            (root / 'src').mkdir()
+            (root / 'src/lib.rs').write_text('#[test] fn marker() { println!("forwarded"); }')
+            output, _ = checker.run('offline', root, ['test', '--lib', '--', '--show-output'])
+            self.assertIn('test marker ... ok', output)
+            self.assertIn('forwarded', output)
+
+    def test_release_consumer_rejects_checkout_or_registry_fallback(self):
+        gate = gate_module()
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td).resolve()
+            checker = gate.Check(SimpleNamespace(root=ROOT, output_dir=directory / 'reports',
+                                                 target_dir=directory / 'target'))
+            checker.archives = {name: directory / name for name in ('parrot-api', 'parrot-actor')}
+            checker.manifest(directory, 'parrot', [], True, True)
+            manifest = (directory / 'Cargo.toml').read_text()
+            self.assertNotIn(str(ROOT / 'crates'), manifest)
+            self.assertIn(str(directory / 'parrot-actor'), manifest)
+            self.assertIn(str(directory / 'parrot-api'), manifest)
+            api = dict(name='parrot-api', source=None,
+                       manifest_path=str(directory / 'parrot-api/Cargo.toml'))
+            self.assertEqual(checker.verify_archive_sources([api]), ['parrot-api'])
+            for bad in [[], [dict(api, source='registry+crates.io')],
+                        [dict(api, manifest_path=str(ROOT / 'crates/parrot-api/Cargo.toml'))],
+                        [api, dict(api, name='parrot-unknown')]]:
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    checker.verify_archive_sources(bad)
+
+    def test_release_gate_precedes_publication_and_uses_both_archives(self):
+        workflow = (ROOT / '.github/workflows/release-crates.yml').read_text()
+        before, after = workflow.split('python3 scripts/check_native_runtime_dependency.py ')
+        self.assertIn('python3 scripts/check_release_archives.py', before)
+        self.assertIn('--verified-dir "$RUNNER_TEMP/parrot-release"', after.splitlines()[0])
+        self.assertIn('--patch-dir "$RUNNER_TEMP/unpacked/vendor/tokio"', after.splitlines()[0])
+        for reduced in ['--loader-only', '--resolution-only']:
+            self.assertNotIn(reduced, after.splitlines()[0])
+        self.assertIn('python3 scripts/publish_crates.py', after)
+
+    def test_actor_gate_compares_named_receipts_with_the_compiled_inventory(self):
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from check_registry_runtime import PID_CASE, REQUIRED, verify_actor
+        # Keep one ordinary case in addition to the registry regression cases.
+        active = sorted(REQUIRED) + ['another_case']
+        self.assertEqual(len(REQUIRED), 19)
+
+        def listing(names):
+            return '\n'.join([*(name + ': test' for name in names), f'{len(names)} tests, 0 benchmarks'])
+
+        def output(names, skip=None):
+            ignored = int(bool(skip))
+            return '\n'.join([
+                f'running {len(names) + ignored} tests',
+                f'test {skip} ... ignored, dedicated runner' if skip else '',
+                'successes:', 'running 1 test', 'successes:', '    child',
+                'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s',
+                'successes:', *('    ' + name for name in reversed(names)),
+                f'test result: ok. {len(names)} passed; 0 failed; {ignored} ignored; '
+                '0 measured; 0 filtered out; finished in 2.04s'])
+
+        linux = listing(active + [PID_CASE])
+        self.assertEqual(verify_actor(linux, output(active, PID_CASE), 'Linux'), len(active))
+        self.assertEqual(verify_actor(listing(active), output(active), 'Darwin'), len(active))
+        for inventory, receipt in [
+            (listing([]), output([])),
+            (listing(active[1:] + [PID_CASE]), output(active[1:], PID_CASE)),
+            (linux, output(active[:-1] + ['replacement'], PID_CASE)),
+            (linux, output(active[:-1] + [active[0]], PID_CASE)),
+            (linux, output(active[:-1] + [PID_CASE], active[-1])),
+            (linux, output(active, PID_CASE).replace('0 filtered', '1 filtered')),
+            (linux, output(active, PID_CASE).rsplit('successes:', 1)[0]),
+            (linux, output(active, PID_CASE) + '\ntrailing output'),
+        ]:
+            with self.subTest(receipt=receipt[-150:]), self.assertRaises(RuntimeError):
+                verify_actor(inventory, receipt, 'Linux')
+
     def test_registry_native_gate_rejects_empty_duplicate_or_truncated_results(self):
         with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
             from check_registry_runtime import verify_native
@@ -43,6 +127,11 @@ class ConsumerGateContracts(unittest.TestCase):
         for report in [[], [summary], lines, [*lines[:-1], lines[1], summary],
                        [*lines[:-1], 'test native_finalizer_keeps_unrelated_live ... ok', summary],
                        [*lines, summary, summary],
+                       [*lines, 'test extra ... FAILED', summary],
+                       [*lines, 'test extra ... ignored', summary],
+                       [*lines, summary.replace('finished in 2s', 'truncated')],
+                       [*lines, summary + ' trailing text'],
+                       [*lines[:-1], lines[-1].replace(' ...', ' - should panic ...'), summary],
                        [*lines, summary.replace('0 ignored', '1 ignored')]]:
             with self.assertRaises(RuntimeError):
                 verify_native('\n'.join(report))
@@ -86,8 +175,9 @@ class ConsumerGateContracts(unittest.TestCase):
                     else:
                         self.assertIsNone(dependency, 'pure ABI must not acquire the trace dependency')
 
-    def runtime_receipt(self, passed, failed=0, ignored=0):
+    def runtime_receipt(self, passed, failed=0, ignored=0, fault=None, loader_only=False):
         gate = gate_module()
+        calls = []
         class Check(gate.Check):
             def metadata(self, name, consumer, native, patched, pure_abi=False, locked=False, remote=False,
                          blocking=False, startup=False):
@@ -95,26 +185,95 @@ class ConsumerGateContracts(unittest.TestCase):
                     self.resolutions.append(dict(name=name, tokio=[dict(version='1.53.3', source=None)]))
 
             def run(self, name, consumer, arguments, expected=0):
+                calls.append((name, arguments))
+                lock = consumer / 'Cargo.lock'
                 if name == 'newer-lock-seed':
-                    return json.dumps(dict(packages=[dict(name='tokio', version='1.53.2', source='registry+fixture')])), ''
+                    lock.write_bytes(b'original')
+                    return json.dumps(dict(packages=[dict(name='tokio', id='old', version='1.53.2',
+                                                          source='registry+fixture')])), ''
+                if name == 'newer-lock-select-patch':
+                    lock.write_bytes(b'selected')
+                if name == 'rollback-resolve':
+                    if lock.read_bytes() != b'original' or '=1.53.2' not in (consumer / 'Cargo.toml').read_text():
+                        raise AssertionError('original pair was not restored')
+                    identity = 'wrong' if fault == name else 'old'
+                    return json.dumps(dict(packages=[dict(name='tokio', id=identity)])), ''
                 if name == 'newer-lock-patched-not-selected':
                     return '', '--locked requires lock file update'
+                if name.endswith('-loader'):
+                    if not (consumer / 'tests/native_loader_roundtrip.rs').is_file():
+                        raise AssertionError('loader probe missing')
+                    marker = 'external loader verified both drains, replies, quarantines and finalizers'
+                    return '\n'.join(['running 1 test', 'test external_loader_roundtrip ... ok', 'successes:',
+                                      '---- external_loader_roundtrip stdout ----', '' if fault == name else marker,
+                                      'successes:', '    external_loader_roundtrip',
+                                      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                                      '0 filtered out; finished in 0.05s']), ''
                 if name.endswith('-progress'):
                     summary = (f'test result: ok. {passed} passed; {failed} failed; {ignored} ignored; '
                                '0 measured; 0 filtered out; finished in 2s')
-                    return '\n'.join([*native_cases(), summary]), ''
+                    cases = native_cases()
+                    if name == fault:
+                        cases.pop()
+                    return '\n'.join([*cases, summary]), ''
                 return '', ''
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             checker = Check(SimpleNamespace(root=ROOT, output_dir=directory / 'evidence',
                                             target_dir=directory / 'target', offline=True,
-                                            resolution_only=False))
+                                            resolution_only=False, loader_only=loader_only))
             with patch.object(gate.platform, 'system', return_value='Linux'), patch.object(gate.platform, 'libc_ver', return_value=('glibc', 'fixture')):
-                checker.execute()
+                try:
+                    checker.execute()
+                    report = json.loads((checker.output / 'results.json').read_bytes())
+                    scope = 'synchronous-loader' if loader_only else 'compiled-and-runtime'
+                    self.assertEqual((report['status'], report['scope']), ('passed', scope))
+                finally:
+                    consumer = checker.output / 'consumers/newer-registry-lock'
+                    self.assertEqual((consumer / 'Cargo.lock').read_bytes(), b'selected')
+                    self.assertIn('parrot-native-progress', (consumer / 'Cargo.toml').read_text())
+        return calls
 
     def test_runtime_gate_accepts_the_complete_extended_suite(self):
-        self.runtime_receipt(16)
+        calls = self.runtime_receipt(16)
+        stages = [(name, command) for name, command in calls if '--target-dir' in command]
+        expected = ['newer-lock-selected', 'rollback', 'reapplied']
+        self.assertEqual([name for name, _ in stages], [
+            phase + suffix + '-' + what for phase in expected for suffix in ['', '-release']
+            for what in ['run', 'loader', 'progress'] if (phase, what) != ('rollback', 'progress')])
+        self.assertTrue(all('--locked' in cmd for _, cmd in stages))
+        self.assertEqual(len({cmd[cmd.index('--target-dir')+1] for _, cmd in stages}), 3)
+        hosts = ['parrot-abi-loader-patched', 'parrot-app-dylib-patched', 'parrot-node-dylib-patched']
+        self.assertCountEqual([n for n, _ in calls if n.endswith('-progress')], [
+            host + suffix + '-progress' for host in ['newer-lock-selected', 'reapplied', *hosts]
+            for suffix in ['', '-release']])
+        for name, cmd in calls:
+            if cmd[0] in ['test', 'run']:
+                cargo_args = cmd[:cmd.index('--')] if '--' in cmd else cmd
+                self.assertEqual('--release' in cargo_args, '-release-' in name, name)
+                self.assertIn('--locked', cargo_args)
+
+    def test_loader_only_never_claims_finalizer_progress(self):
+        calls = self.runtime_receipt(16, loader_only=True)
+        tests = [(name, cmd) for name, cmd in calls if cmd[0] == 'test']
+        self.assertEqual(len(tests), 6)
+        self.assertTrue(all(name.endswith('-loader') and 'native_loader_roundtrip' in cmd
+                            for name, cmd in tests))
+        self.assertEqual(sum('--release' in cmd for _, cmd in tests), 3)
+
+    def test_migration_checks_both_native_suites_and_restored_runtime(self):
+        for fault in ('newer-lock-selected-loader', 'rollback-loader', 'reapplied-loader',
+                      'newer-lock-selected-release-loader', 'rollback-release-loader', 'reapplied-release-loader'):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, 'loader receipt'):
+                self.runtime_receipt(16, fault=fault)
+        for fault in ('newer-lock-selected-progress', 'rollback-resolve', 'reapplied-progress',
+                      'newer-lock-selected-release-progress', 'reapplied-release-progress',
+                      'parrot-abi-loader-patched-release-progress', 'parrot-app-dylib-patched-release-progress',
+                      'parrot-node-dylib-patched-release-progress'):
+            reason = 'different Tokio' if fault == 'rollback-resolve' else 'contracts must execute'
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, reason):
+                self.runtime_receipt(16, fault=fault)
 
     def test_runtime_gate_rejects_partial_failed_or_ignored_suites(self):
         for counts in [(8, 0, 0), (15, 0, 0), (16, 1, 0), (16, 0, 1)]:
@@ -151,9 +310,13 @@ class ConsumerGateContracts(unittest.TestCase):
     def test_patched_native_remote_consumer_requires_both_runtime_capabilities(self):
         gate = gate_module()
         def metadata(features):
-            return json.dumps(dict(packages=[dict(name='tokio', id='patched', version='1.53.3',
-                source=None, manifest_path=str(ROOT / 'vendor/tokio/Cargo.toml'))],
-                resolve=dict(nodes=[dict(id='patched', features=features)])))
+            direct = dict(name='tokio', req='=' + gate.VERSION, features=[gate.MARKER],
+                          kind=None, target=None, optional=False)
+            host = dict(id='host', name='native-consumer-contract', dependencies=[direct])
+            edge = dict(pkg='patched', dep_kinds=[dict(kind=None, target=None)])
+            return json.dumps(dict(packages=[host, dict(name='tokio', id='patched', version=gate.VERSION,
+                source=None, manifest_path=str(ROOT / 'vendor/tokio/Cargo.toml'))], workspace_members=['host'],
+                resolve=dict(nodes=[dict(id='patched', features=features), dict(id='host', deps=[edge])])))
 
         for features in [[gate.MARKER], [gate.REMOTE_MARKER], []]:
             with self.subTest(features=features), self.assertRaisesRegex(RuntimeError, 'capabilities missing'):

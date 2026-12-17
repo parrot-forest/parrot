@@ -23,6 +23,11 @@ verification, ALPN and native TLS behavior are unchanged. Batch 234 records
 original-file comparison and real mTLS/MQTT key-format contracts.
 `Cargo.toml.orig` is retained unchanged for provenance, not used for building.
 
+Example-only changes replace pretty_env_logger with env_logger without its
+humantime feature. The serde example uses cu-bincode's legacy configuration
+for the original fixed-width bytes and rejects truncated or trailing payloads.
+The independent Cargo.lock is audited along with the packaged lockfiles.
+
 The normalized manifest also selects `../flume` by path, without a registry
 fallback. MQTT v4 and v5 `EventLoop::clean` drain queued requests and accept a
 waiting async publication. Upstream Flume invokes that publisher's waker under

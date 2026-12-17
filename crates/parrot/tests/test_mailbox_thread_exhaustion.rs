@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! OS thread exhaustion must not abandon mailbox close ownership.
 #![cfg(target_os = "linux")]
 
@@ -15,7 +16,18 @@ use std::time::Duration;
 
 #[path = "support/thread_budget.rs"]
 mod thread_budget;
-use thread_budget::ThreadBudget;
+use thread_budget::{ThreadBudget, kernel_denials};
+
+fn under_exhaustion<T>(operation: impl FnOnce() -> T) -> T {
+    let _budget = ThreadBudget::exhaust();
+    // Exclude the failed thread creation used to fill the cgroup.
+    let before = kernel_denials();
+    let result = operation();
+    let after = kernel_denials();
+    assert!(after > before, "operation never hit the cgroup PID limit");
+    eprintln!("mailbox PID denials {before} -> {after}");
+    result
+}
 
 struct Value {
     drops: Arc<AtomicUsize>,
@@ -95,8 +107,7 @@ fn run(kind: &str, hostile: bool) {
         .enable_all()
         .build()
         .unwrap();
-    let _budget = ThreadBudget::exhaust();
-    runtime.block_on(check_close(make_mailbox(kind), hostile));
+    under_exhaustion(|| runtime.block_on(check_close(make_mailbox(kind), hostile)));
 }
 
 macro_rules! exhaustion_case {
@@ -257,9 +268,7 @@ fn run_admission(kind: &str) {
         .enable_all()
         .build()
         .unwrap();
-    let budget = ThreadBudget::exhaust();
-    let counts = runtime.block_on(admission_under_exhaustion(kind));
-    drop(budget);
+    let counts = under_exhaustion(|| runtime.block_on(admission_under_exhaustion(kind)));
     assert_eq!(runtime.block_on(runtime.spawn_blocking(|| 91)).unwrap(), 91);
     for count in counts {
         assert_eq!(
@@ -295,7 +304,6 @@ fn thread_exhaustion_cancels_failed_tokio_job() {
         .enable_all()
         .build()
         .unwrap();
-    let budget = ThreadBudget::exhaust();
     let drops = Arc::new(AtomicUsize::new(0));
     let runs = Arc::new(AtomicUsize::new(0));
     let value = Value {
@@ -303,23 +311,24 @@ fn thread_exhaustion_cancels_failed_tokio_job() {
         failure: None,
     };
     let ran = runs.clone();
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        runtime.spawn_blocking(move || {
-            ran.fetch_add(1, Ordering::SeqCst);
-            drop(value);
-        })
-    }));
-    assert!(
-        result.is_err(),
-        "Tokio must retain its public startup panic contract"
-    );
-    assert_eq!(
-        drops.load(Ordering::SeqCst),
-        1,
-        "failed spawn must immediately dispose its capture"
-    );
-    assert_eq!(runs.load(Ordering::SeqCst), 0);
-    drop(budget);
+    under_exhaustion(|| {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.spawn_blocking(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+                drop(value);
+            })
+        }));
+        assert!(
+            result.is_err(),
+            "Tokio must retain its public startup panic contract"
+        );
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "failed spawn must immediately dispose its capture"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    });
     assert_eq!(runtime.block_on(runtime.spawn_blocking(|| 91)).unwrap(), 91);
     assert_eq!(
         runs.load(Ordering::SeqCst),

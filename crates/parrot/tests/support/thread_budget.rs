@@ -1,4 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::{Arc, Condvar, Mutex};
+
+pub(crate) fn kernel_denials() -> u64 {
+    std::fs::read_to_string("/sys/fs/cgroup/pids.events")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("max "))
+        .expect("missing cgroup v2 max event counter")
+        .parse()
+        .unwrap()
+}
 
 pub(crate) struct ThreadBudget {
     released: Arc<(Mutex<bool>, Condvar)>,

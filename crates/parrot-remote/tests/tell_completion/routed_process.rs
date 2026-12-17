@@ -10,9 +10,6 @@ use tokio::{
     process::{Child, ChildStdout, Command},
 };
 
-#[path = "../ordered_sessions/pki.rs"]
-mod pki;
-
 const HUB: &str = "hub.test";
 const SOURCE: &str = "source.test";
 const DEST: &str = "destination.test";

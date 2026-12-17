@@ -22,7 +22,11 @@ fn parse(value: &str) -> Option<[u32; 3]> {
 
 pub(super) fn requested() -> Option<Slots> {
     let value = std::env::var_os("PARROT_M4_CPUS")?;
-    assert!(cfg!(target_os = "linux"), "PARROT_M4_CPUS requires Linux");
+    assert_eq!(
+        std::env::consts::OS,
+        "linux",
+        "PARROT_M4_CPUS requires Linux"
+    );
     let cpus = value
         .to_str()
         .and_then(parse)

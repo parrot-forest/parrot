@@ -6,8 +6,12 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use uuid::Uuid;
 
+pub(super) mod history;
+
 const LOCK: &str = ".parrot-inbox.lock";
 const RECEIVED: &str = "inbox.received";
+const SEAL_PROOF: &str = "inbox.sealed.receipt";
+const SEAL_HEADER: &[u8] = b"PINBOX-SEAL1\0";
 
 fn exists(path: &Path) -> Result<bool, InboxError> {
     match fs::symlink_metadata(path) {
@@ -56,20 +60,107 @@ fn marker(id: Uuid) -> String {
     format!("PINBOX-RECEIVE1:{id}")
 }
 
+// A partial restore can lose the owner marker while retaining proof of an
+// earlier handoff. Never create a second receiver from such a directory.
+pub(super) fn require_no_transfer_history(dir: &Path) -> Result<(), InboxError> {
+    if exists(&dir.join(RECEIVED))? {
+        return Err(InboxError::Storage(
+            "missing inbox state with a retained transfer receipt".into(),
+        ));
+    }
+    for entry in fs::read_dir(dir).map_err(storage)? {
+        let name = entry.map_err(storage)?.file_name();
+        if name.as_encoded_bytes().starts_with(b"inbox.sealed-") || name == SEAL_PROOF {
+            return Err(InboxError::Storage(
+                "cannot initialize a sealed inbox directory".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A live snapshot and an old sealed snapshot describe two possible owners.
+/// Refuse that ambiguous layout before any handler can publish a new write.
+pub(super) fn reject_mixed_source(dir: &Path, allow_seal_proof: bool) -> Result<(), InboxError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(storage(e)),
+    };
+    for entry in entries {
+        let name = entry.map_err(storage)?.file_name();
+        if name.as_encoded_bytes().starts_with(b"inbox.sealed-")
+            || (!allow_seal_proof && name == SEAL_PROOF)
+        {
+            return Err(InboxError::Storage(
+                "inbox has both a live and sealed snapshot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_seal_proof(bytes: &[u8]) -> Result<String, InboxError> {
+    let receipt = bytes
+        .strip_prefix(SEAL_HEADER)
+        .ok_or_else(|| InboxError::Storage("invalid inbox seal proof".into()))?;
+    let receipt = std::str::from_utf8(receipt)
+        .map_err(|_| InboxError::Storage("invalid inbox seal proof".into()))?;
+    let (ticket, digest) = receipt
+        .split_once(':')
+        .ok_or_else(|| InboxError::Storage("invalid inbox seal proof".into()))?;
+    if Uuid::parse_str(ticket).is_err()
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(InboxError::Storage("invalid inbox seal proof".into()));
+    }
+    Ok(receipt.to_owned())
+}
+
+fn read_seal_proof(dir: &Path, _limits: InboxLimits) -> Result<Option<String>, InboxError> {
+    if !exists(&dir.join(SEAL_PROOF))? {
+        return Ok(None);
+    }
+    Ok(Some(parse_seal_proof(&bounded(
+        &dir.join(SEAL_PROOF),
+        SEAL_HEADER.len() + 101,
+    )?)?))
+}
+
+fn seal_proof_bytes(receipt: &str) -> Vec<u8> {
+    [SEAL_HEADER, receipt.as_bytes()].concat()
+}
+
+fn verify_seal_proof(
+    dir: &Path,
+    ticket: Uuid,
+    source: &Path,
+    limits: InboxLimits,
+) -> Result<String, InboxError> {
+    let receipt = read_seal_proof(dir, limits)?
+        .ok_or_else(|| InboxError::Storage("missing inbox seal proof".into()))?;
+    let expected = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
+    if receipt != expected {
+        return Err(InboxError::Invalid("inbox seal proof mismatch".into()));
+    }
+    Ok(receipt)
+}
+
 /// Prepare an existing private, unused directory. The lock marker keeps old
 /// and new runtimes from initializing an empty business state during transfer.
 pub fn prepare(directory: &Path) -> Result<Uuid, InboxError> {
     let dir = directory.canonicalize().map_err(storage)?;
     let lock = dir.join(LOCK);
     if !exists(&lock)? {
-        if exists(&dir.join("inbox.state"))?
-            || exists(&dir.join("inbox.next"))?
-            || exists(&dir.join(RECEIVED))?
-        {
+        if exists(&dir.join("inbox.state"))? || exists(&dir.join("inbox.next"))? {
             return Err(InboxError::Invalid(
                 "destination already contains inbox state".into(),
             ));
         }
+        require_no_transfer_history(&dir)?;
         create(&lock, marker(Uuid::new_v4()).as_bytes())?;
     }
     let _owner = existing_owner(&dir)?;
@@ -94,13 +185,18 @@ fn fingerprint(ticket: Uuid, data: &[u8]) -> String {
     format!("{ticket}:{:x}", hash.finalize())
 }
 
-fn installed_revision(dir: &Path, receipt: &str) -> Result<u64, InboxError> {
-    let record = bounded(&dir.join(RECEIVED), 160)?;
-    std::str::from_utf8(&record)
-        .ok()
-        .and_then(|s| s.split_once(' '))
-        .and_then(|(r, v)| (r == receipt).then(|| v.parse::<u64>().ok()).flatten())
-        .ok_or_else(|| InboxError::Invalid("destination contains a different transfer".into()))
+fn sealed_owner(dir: &Path) -> Result<WalOwner, InboxError> {
+    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
+        return Err(InboxError::Invalid("invalid sealed inbox directory".into()));
+    }
+    let owner = existing_owner(dir)?;
+    if owner.file.metadata().map_err(storage)?.len() != 0
+        || exists(&dir.join("inbox.state"))?
+        || exists(&dir.join("inbox.next"))?
+    {
+        return Err(InboxError::Invalid("source inbox is not sealed".into()));
+    }
+    Ok(owner)
 }
 
 /// Inspect a previously installed group member after its next handoff.
@@ -116,30 +212,31 @@ pub fn retained_seal_receipt(
     limits: InboxLimits,
 ) -> Result<Option<String>, InboxError> {
     limits.validate()?;
-    if !fs::symlink_metadata(dir).map_err(storage)?.is_dir() {
-        return Err(InboxError::Invalid("invalid sealed inbox directory".into()));
+    let _owner = sealed_owner(dir)?;
+    let proof = read_seal_proof(dir, limits)?;
+    if proof.as_deref().is_some_and(|saved| {
+        saved
+            .split_once(':')
+            .is_none_or(|(saved_ticket, _)| saved_ticket != ticket.to_string())
+    }) {
+        return Err(InboxError::Invalid("different sealed transfer".into()));
     }
-    let owner = existing_owner(dir)?;
-    if owner.file.metadata().map_err(storage)?.len() != 0
-        || exists(&dir.join("inbox.state"))?
-        || exists(&dir.join("inbox.next"))?
-    {
-        return Err(InboxError::Invalid("source inbox is not sealed".into()));
-    }
-    let revision = installed_revision(dir, installed_receipt)?;
+    let installation = history::read(dir, Some(installed_receipt), limits)?;
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     if !exists(&sealed)? {
         return Ok(None);
     }
+    let _ = verify_seal_proof(dir, ticket, &sealed, limits)?;
     let data = bounded(&sealed, limits.max_snapshot_bytes)?;
     let (body, pending) = snapshot::read(data.as_slice(), limits)
         .map_err(|e| InboxError::Invalid(format!("invalid sealed snapshot: {e}")))?;
     let saved = snapshot::decode_state(&body, limits)?;
-    if pending.is_some() || saved.node != node || saved.path != path || saved.revision < revision {
+    if pending.is_some() || saved.node != node || saved.path != path {
         return Err(InboxError::Invalid(
             "sealed snapshot binding or phase mismatch".into(),
         ));
     }
+    installation.verify(&saved)?;
     Ok(Some(fingerprint(ticket, &data)))
 }
 
@@ -164,6 +261,8 @@ pub struct InboxSeal {
     sealed: PathBuf,
     needs_rename: bool,
     receipt: String,
+    proof: Option<String>,
+    limits: InboxLimits,
 }
 
 /// Reserve and validate a member without sealing it. Group coordinators can
@@ -180,7 +279,15 @@ pub fn lock_for_seal(
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     let needs_rename = exists(&main)?;
     let owner = if needs_rename {
-        let (store, pending) = Store::open(dir.into(), node.into(), path.into(), None, limits)?;
+        let proof = read_seal_proof(dir, limits)?;
+        if proof.as_ref().is_some_and(|saved| {
+            saved
+                .split_once(':')
+                .is_none_or(|(saved_ticket, _)| saved_ticket != ticket.to_string())
+        }) {
+            return Err(InboxError::Invalid("different interrupted seal".into()));
+        }
+        let (store, pending) = Store::open_for_seal(dir.into(), node.into(), path.into(), limits)?;
         if pending.is_some() {
             return Err(InboxError::Invalid(
                 "settle the admitted message before transfer".into(),
@@ -191,12 +298,14 @@ pub fn lock_for_seal(
                 "seal already exists for this ticket".into(),
             ));
         }
+        let _ = proof;
         store.owner
     } else {
-        let owner = existing_owner(dir)?;
-        if exists(&main)? || !exists(&sealed)? {
+        let owner = sealed_owner(dir)?;
+        if !exists(&sealed)? {
             return Err(InboxError::Invalid("no matching sealed source".into()));
         }
+        verify_seal_proof(dir, ticket, &sealed, limits)?;
         owner
     };
     let source = if needs_rename { &main } else { &sealed };
@@ -209,14 +318,21 @@ pub fn lock_for_seal(
                 "sealed receiver binding or phase mismatch".into(),
             ));
         }
+        history::validate(dir, &saved, limits)?;
     }
     let receipt = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
+    let proof = read_seal_proof(dir, limits)?;
+    if proof.as_deref().is_some_and(|saved| saved != receipt) {
+        return Err(InboxError::Invalid("inbox seal proof mismatch".into()));
+    }
     Ok(InboxSeal {
         _owner: owner,
         main,
         sealed,
         needs_rename,
         receipt,
+        proof,
+        limits,
     })
 }
 
@@ -224,7 +340,24 @@ impl InboxSeal {
     /// Make the source seal durable and return its snapshot and receipt.
     pub fn finish(self) -> Result<(PathBuf, String), InboxError> {
         if self.needs_rename {
+            if self.proof.is_none() {
+                create(
+                    &self
+                        .main
+                        .parent()
+                        .expect("snapshot in inbox directory")
+                        .join(SEAL_PROOF),
+                    &seal_proof_bytes(&self.receipt),
+                )?;
+            }
             fs::rename(&self.main, &self.sealed).map_err(storage)?;
+        } else {
+            verify_seal_proof(
+                self.sealed.parent().expect("snapshot in inbox directory"),
+                Uuid::parse_str(self.receipt.split_once(':').unwrap().0).unwrap(),
+                &self.sealed,
+                self.limits,
+            )?;
         }
         sync(self.sealed.parent().expect("snapshot in inbox directory"))?;
         Ok((self.sealed, self.receipt))
@@ -284,12 +417,13 @@ fn checked_member(
             "staged inbox binding or phase mismatch".into(),
         ));
     }
-    let expected = format!("{receipt} {}", saved.revision);
-    if bounded(&dir.join(RECEIVED), 160)? != expected.as_bytes() {
+    let installation = history::read(dir, Some(receipt), limits)?;
+    if installation.revision != saved.revision {
         return Err(InboxError::Invalid(
             "staged inbox receipt or revision mismatch".into(),
         ));
     }
+    installation.verify(&saved)?;
     validate_received(schema, &saved.state)?;
     Ok(StagedInbox {
         _owner: owner,
@@ -375,8 +509,9 @@ pub fn receive_staged(
 }
 
 /// Install a sealed snapshot into its prepared directory. A retry can observe
-/// later business commits on a published destination. For a private group
-/// member, use [`receive_staged`] instead.
+/// later commits, but every original watermark must still be accounted for.
+/// At the original revision the converted business state must also match.
+/// For a private group member, use [`receive_staged`] instead.
 pub fn receive(
     dir: &Path,
     input: &Path,
@@ -391,8 +526,9 @@ pub fn receive(
         return install(&transfer, node, path, schema, limits);
     }
     let main = dir.join("inbox.state");
-    let revision = installed_revision(dir, receipt)?;
-    let (body, _) = snapshot::read(
+    let installation = history::read(dir, Some(receipt), limits)?;
+    let revision = installation.revision;
+    let (body, pending) = snapshot::read(
         open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,
         limits,
     )?;
@@ -403,9 +539,78 @@ pub fn receive(
         ));
     }
     validate_received(schema, &saved.state)?;
-    transfer.owner.file.sync_all().map_err(storage)?;
+    verify_history(&transfer.bytes, revision, &saved, schema, limits)?;
+    installation.verify(&saved)?;
+    let store = Store {
+        directory: dir.into(),
+        saved,
+        limits,
+        owner: transfer.owner,
+    };
+    if let Some(pending) = pending {
+        store.prepare_pending(&pending.message)?;
+    }
+    store.owner.file.sync_all().map_err(storage)?;
     sync(dir)?;
     Ok(revision)
+}
+
+fn verify_history(
+    sealed: &[u8],
+    revision: u64,
+    current: &Saved,
+    schema: InboxStateMigration,
+    limits: InboxLimits,
+) -> Result<(), InboxError> {
+    let (body, pending) = snapshot::read(sealed, limits)?;
+    let original = snapshot::decode_state(&body, limits)?;
+    if pending.is_some()
+        || original.node != current.node
+        || original.path != current.path
+        || original.revision != revision
+    {
+        return Err(InboxError::Invalid(
+            "installed revision or binding differs from seal".into(),
+        ));
+    }
+    verify_watermarks(&original, current)?;
+    if current.revision == revision {
+        let converted = std::panic::catch_unwind(|| schema.upgrade(&original.state, false, limits))
+            .map_err(|payload| {
+                drop_catching(payload);
+                InboxError::Panicked
+            })??;
+        if converted.as_ref().unwrap_or(&original.state) != &current.state {
+            return Err(InboxError::Invalid(
+                "received business state differs from seal".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_watermarks(original: &Saved, current: &Saved) -> Result<(), InboxError> {
+    // New work can advance an active stream or retire it. A retired stream's
+    // final sequence can never advance, disappear or become active again.
+    for (key, through) in &original.streams {
+        let now = current
+            .streams
+            .get(key)
+            .or_else(|| current.retired.get(key));
+        if !now.is_some_and(|seq| seq >= through) {
+            return Err(InboxError::Invalid(
+                "received stream history regressed".into(),
+            ));
+        }
+    }
+    for (key, through) in original.retired.iter() {
+        if current.retired.get(key) != Some(through) {
+            return Err(InboxError::Invalid(
+                "received retirement history changed".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn install(
@@ -416,26 +621,12 @@ fn install(
     limits: InboxLimits,
 ) -> Result<u64, InboxError> {
     let dir = transfer.dir;
-    let receipt = transfer.receipt;
     let main = dir.join("inbox.state");
-    let received = dir.join(RECEIVED);
     let staging = tempfile::tempdir_in(dir).map_err(storage)?;
     let staged = staging.path().join("inbox.state");
     create(&staged, &transfer.bytes)?;
     let revision = schema.migrate_existing(staging.path(), node, path, limits)?;
-    let record = format!("{receipt} {revision}");
-    if transfer.installed || exists(&received)? {
-        if bounded(&received, 160)? != record.as_bytes() {
-            return Err(InboxError::Invalid("different pending transfer".into()));
-        }
-    } else {
-        if exists(&main)? {
-            return Err(InboxError::Invalid(
-                "destination already contains a snapshot".into(),
-            ));
-        }
-        create(&received, record.as_bytes())?;
-    }
+    history::install(transfer, revision, limits)?;
     if transfer.installed || exists(&main)? {
         if bounded(&main, limits.max_snapshot_bytes)?
             != bounded(&staged, limits.max_snapshot_bytes)?

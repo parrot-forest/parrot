@@ -1,10 +1,9 @@
-extern crate parrot_flume as flume;
 #[cfg(feature = "async")]
 use flume::*;
 
 #[cfg(feature = "async")]
-#[async_std::test]
-async fn sender() {
+#[test]
+fn sender() {
     let (sender, receiver) = bounded(1);
 
     let sender_fut = sender.send_async(());

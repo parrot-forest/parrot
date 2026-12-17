@@ -34,9 +34,11 @@ The notification loop gives that slot to an older queued offer before a
 fresh send can take it, including when a cancelled async receiver passes
 its notification on. This is iterative even with many blocking receivers.
 The mixed blocking/async tests in `src/async.rs` exercise these transitions.
-The standalone Cargo.lock updates the async-std test dependency chain
-to log 0.4.35 and value-bag 1.14.1. The previous value-bag alpha used
-TypeId constants in patterns that current nightly rejects. CI interprets
+The standalone library retains its original crate name `flume` under the
+package name `parrot-flume`. Tests use futures and Tokio in place of
+async-std. Cancellation tests register both receivers before sending.
+Concurrent receiver tests join the sender and check every message ID.
+The independent lockfile is included in the dependency audit. CI interprets
 the mixed handoffs and Parrot mailbox tests with strict-provenance Miri.
 The integration tests
 in `crates/parrot-api/tests/mailbox_capacity.rs` exercise these contracts.

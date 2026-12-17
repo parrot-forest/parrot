@@ -1,9 +1,9 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
-#[async_std::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let (tx, rx) = flume::bounded(1);
 
-    let t = async_std::task::spawn(async move {
+    let t = tokio::spawn(async move {
         while let Ok(msg) = rx.recv_async().await {
             println!("Received: {}", msg);
         }
@@ -14,7 +14,7 @@ async fn main() {
 
     drop(tx);
 
-    t.await;
+    t.await.unwrap();
 }
 
 #[cfg(any(not(feature = "async"), target_os = "unknown"))]

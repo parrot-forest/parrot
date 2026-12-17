@@ -6,7 +6,7 @@ use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    pretty_env_logger::init();
+    env_logger::init();
     // color_backtrace::install();
 
     let mut mqttoptions = MqttOptions::new("test-1", "localhost", 1883);
