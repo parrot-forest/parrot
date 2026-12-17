@@ -153,7 +153,7 @@ async fn bounded_values_and_expired_deadlines() -> Result<()> {
     Ok(())
 }
 
-struct Add(i64);
+pub struct Add(i64);
 impl Message for Add {
     type Result = i64;
 }
