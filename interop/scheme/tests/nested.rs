@@ -40,35 +40,35 @@ async fn both_hosts_cross_three_boundaries_and_record_one_trace() -> Result<()> 
             .await
             .unwrap()
     })?;
+    const ENTRY: &str = "entry.run/v1";
+    reg.scheme(ENTRY, &[ROUTE, STEP, CORE], ROOT)?;
     let host = reg.build();
-    let ctx = host.scope(&[CORE, STEP, ROUTE], end())?;
+    let ctx = host.scope(&[ENTRY, CORE, STEP, ROUTE], end())?;
     for scheme in [false, true] {
         let recorder = TraceRecorder::new(16).unwrap();
         let parent = recorder.root();
-        let calls = if scheme { 5 } else { 4 };
+        let calls = if scheme { 5 } else { 6 };
         let answer = parent
             .scope(async {
                 let ctx = ctx.with_budget(calls)?;
                 if scheme {
                     ctx.run("secret-user-source", ROOT, n(3)).await
                 } else {
-                    ctx.invoke(ROUTE, n(3)).await
+                    ctx.invoke(ENTRY, n(3)).await
                 }
             })
             .await?;
-        assert_eq!(answer, n(if scheme { 20 } else { 10 }));
+        assert_eq!(answer, n(20));
         let mut records = recorder.drain().records;
         records.sort_by_key(|row| row.sequence);
         assert_eq!(records.len(), calls);
         let mut previous = parent.span_id();
-        for record in records {
+        let stages = ["dispatch", "evaluate", "dispatch", "dispatch", "evaluate", "dispatch"];
+        for (record, stage) in records.into_iter().zip(&stages[6 - calls..]) {
             assert_eq!(record.trace_id, parent.trace_id());
             assert_eq!(record.parent_span_id, Some(previous));
             assert_eq!(record.status, SpanStatus::Ok);
-            assert!(matches!(
-                record.target.as_str(),
-                "bridge.dispatch" | "bridge.evaluate"
-            ));
+            assert_eq!(record.target, format!("bridge.{stage}"));
             previous = record.span_id;
         }
         assert!(TraceContext::current().is_none());
