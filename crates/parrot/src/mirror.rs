@@ -218,6 +218,13 @@ impl MirrorRef {
 }
 #[async_trait::async_trait]
 impl ActorRef for MirrorRef {
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        self.inner.wait_retirement_until(deadline)
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.inner.retirement_status()
     }

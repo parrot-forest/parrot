@@ -92,6 +92,16 @@ impl std::fmt::Debug for FactoryRef {
 }
 #[async_trait::async_trait]
 impl ActorRef for FactoryRef {
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        Box::pin(crate::children::observe_retirement(
+            Some(self.0.control.lifetime.retirement_receipt()),
+            deadline,
+        ))
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.0.control.lifetime.retirement_status()
     }

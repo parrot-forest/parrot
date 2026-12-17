@@ -595,6 +595,16 @@ impl ActorControl {
     }
 }
 impl TypedActorLifecycle for ActorControl {
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        Box::pin(crate::children::observe_retirement(
+            Some(self.lifetime.retirement_receipt()),
+            deadline,
+        ))
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.lifetime.retirement_status()
     }

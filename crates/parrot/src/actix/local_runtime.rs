@@ -133,6 +133,13 @@ impl ActorRef for LocalRef {
     fn death_watch(&self) -> Option<parrot_api::death_watch::DeathWatch> {
         self.0.clone().into_dyn().death_watch()
     }
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        self.0.wait_retirement_until(deadline)
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.0.clone().into_dyn().retirement_status()
     }

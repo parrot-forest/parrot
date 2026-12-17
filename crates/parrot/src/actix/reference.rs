@@ -423,6 +423,16 @@ where
             .map(|control| control.death_watch.clone())
     }
 
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        Box::pin(crate::children::observe_retirement(
+            self.control.as_ref().map(|control| control.lifetime.retirement_receipt()),
+            deadline,
+        ))
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         self.control.as_ref().map_or(
             parrot_api::address::RetirementStatus::Unsupported,

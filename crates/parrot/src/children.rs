@@ -346,6 +346,24 @@ struct LiveDecision {
 }
 pub(crate) type RetirementReceipt = watch::Receiver<Option<Result<(), ActorReceipt>>>;
 
+pub(crate) async fn observe_retirement(
+    receipt: Option<RetirementReceipt>,
+    deadline: tokio::time::Instant,
+) -> parrot_api::address::RetirementStatus {
+    use parrot_api::address::RetirementStatus;
+    let Some(mut receipt) = receipt else {
+        return RetirementStatus::Unsupported;
+    };
+    // The retained value wins even if the caller arrives after the deadline.
+    // Losing the publisher never proves successful cleanup.
+    let _ = tokio::time::timeout_at(deadline, receipt.wait_for(Option::is_some)).await;
+    let outcome = receipt.borrow().clone();
+    match outcome {
+        Some(result) => RetirementStatus::Retired(result.map_err(ActorReceipt::into_error)),
+        None => RetirementStatus::Pending,
+    }
+}
+
 struct ParentReceipts {
     notification: watch::Sender<Option<()>>,
     // A child may stop while its creation bridge still owns captures.

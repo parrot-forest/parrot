@@ -26,6 +26,7 @@ use std::time::Duration;
 
 mod business_drain;
 mod retirement;
+pub(crate) use retirement::wait_by_status;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
 
@@ -254,12 +255,8 @@ pub trait ActorRef: Send + Sync + Debug {
         }))
     }
 
-    /// Stops the actor
-    ///
-    /// ## Implementation Details
-    /// 1. Sends stop signal to actor
-    /// 2. Waits for confirmation
-    /// 3. Cleans up resources
+    /// Request stop. A remote reference can acknowledge only transmission.
+    /// To confirm owned cleanup, inspect the independent retirement receipt.
     fn stop<'a>(&'a self) -> BoxedFuture<'a, ActorResult<()>>;
 
     /// Observe this reference's actual owned retirement, independently of a
@@ -269,6 +266,16 @@ pub trait ActorRef: Send + Sync + Debug {
     /// Adapters must forward the capability of their original identity.
     fn retirement_status(&self) -> RetirementStatus {
         RetirementStatus::Unsupported
+    }
+
+    /// Observe this identity's final cleanup without requesting stop. A deadline
+    /// expires as Pending. Cancellation drops only this observer. Requires a
+    /// Tokio timer when waiting. Engines can override the status-only fallback.
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> BoxedFuture<'_, crate::address::RetirementStatus> {
+        crate::address::wait_by_status(deadline, move || self.retirement_status())
     }
 
     /// Optional deployment-owner capability for custom actors. Return a clone

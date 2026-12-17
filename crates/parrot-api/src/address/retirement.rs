@@ -19,6 +19,23 @@ pub enum RetirementStatus {
     Retired(ActorResult<()>),
 }
 
+// Preserve old third-party status implementations without requiring a new callback.
+pub(crate) fn wait_by_status<'a>(
+    deadline: tokio::time::Instant,
+    status: impl Fn() -> RetirementStatus + Send + 'a,
+) -> BoxedFuture<'a, RetirementStatus> {
+    Box::pin(async move {
+        loop {
+            let observed = status();
+            let now = tokio::time::Instant::now();
+            if !matches!(observed, RetirementStatus::Pending) || now >= deadline {
+                return observed;
+            }
+            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(10))).await;
+        }
+    })
+}
+
 /// Request stop and confirm cleanup using the original reference's receipt.
 ///
 /// Unlike `ActorRef::stop`, this explicit cleanup retry may confirm later actual

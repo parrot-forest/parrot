@@ -485,6 +485,16 @@ where
     fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
         self.state_view.clone()
     }
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
+        Box::pin(crate::children::observe_retirement(
+            self.retirement.clone(),
+            deadline,
+        ))
+    }
+
     fn retirement_status(&self) -> parrot_api::address::RetirementStatus {
         match &self.retirement {
             Some(receipt) => match receipt.borrow().clone() {

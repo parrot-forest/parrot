@@ -622,6 +622,15 @@ async fn enqueue<T: Send>(
 /// Engine-owned lifecycle of a managed typed channel. The callback must join
 /// owned cleanup; dropping a stop caller must not cancel the operation.
 pub trait TypedActorLifecycle: Send + Sync {
+    /// Observe this identity's final cleanup without requesting stop. A deadline
+    /// expires as Pending. Cancellation drops only this observer. Requires a
+    /// Tokio timer when waiting. Engines can override the status-only fallback.
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> BoxedFuture<'_, crate::address::RetirementStatus> {
+        crate::address::wait_by_status(deadline, move || self.retirement_status())
+    }
     fn retirement_status(&self) -> crate::address::RetirementStatus {
         crate::address::RetirementStatus::Unsupported
     }
@@ -764,6 +773,18 @@ where
             .map_or(crate::address::RetirementStatus::Unsupported, |lifecycle| {
                 lifecycle.retirement_status()
             })
+    }
+
+    /// Wait for owned cleanup without initiating stop. An expired observer
+    /// returns Pending unless the final receipt is already available.
+    pub fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> BoxedFuture<'_, crate::address::RetirementStatus> {
+        match &self.lifecycle {
+            Some(owner) => owner.wait_retirement_until(deadline),
+            None => Box::pin(async { crate::address::RetirementStatus::Unsupported }),
+        }
     }
 
     /// actor 路径。
@@ -1180,6 +1201,13 @@ where
 
     fn retirement_status(&self) -> crate::address::RetirementStatus {
         self.inner.retirement_status()
+    }
+
+    fn wait_retirement_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> BoxedFuture<'_, crate::address::RetirementStatus> {
+        self.inner.wait_retirement_until(deadline)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
