@@ -1,5 +1,7 @@
 //! Optional in-process Scheme host. Only register trusted code.
 //! Every invocation gets a fresh VM and a closed set of capabilities.
+mod authority;
+pub use authority::Grant;
 mod contract;
 mod runtime;
 pub use contract::{Access, Binding, Contract, Schema};
@@ -231,14 +233,23 @@ impl Registry {
 
     /// A host owns a generation. Shutdown invalidates all contexts issued by it.
     pub fn build(self) -> Host {
-        Host {
+        self.for_tenant("default").expect("valid default tenant")
+    }
+
+    pub fn for_tenant(self, tenant: &str) -> Result<Host> {
+        if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Host {
+            generation: Arc::new(authority::Generation { tenant: tenant.into() }),
             ops: Arc::new(self.0),
             closed: watch::channel(false).0,
-        }
+        })
     }
 }
 
 pub struct Host {
+    generation: Arc<authority::Generation>,
     ops: Arc<BTreeMap<String, Operation>>,
     closed: watch::Sender<bool>,
 }
@@ -250,18 +261,8 @@ impl Host {
     }
 
     pub fn scope(&self, keys: &[&str], deadline: Instant) -> Result<Context> {
-        let ctx = Context {
-            ops: self.ops.clone(),
-            closed: self.closed.subscribe(),
-            deadline,
-            allowed: keys.iter().map(|k| k.to_string()).collect(),
-            path: vec![],
-        };
-        ctx.remaining()?;
-        if keys.iter().any(|k| !self.ops.contains_key(*k)) {
-            return Err(Error::Denied);
-        }
-        Ok(ctx)
+        let aliases: Vec<_> = keys.iter().map(|&key| (key, key)).collect();
+        self.authorize(&self.issue(&self.generation.tenant, &aliases, deadline)?)
     }
 
     pub fn close(&self) {
@@ -279,7 +280,8 @@ impl Drop for Host {
 pub struct Context {
     ops: Arc<BTreeMap<String, Operation>>,
     closed: watch::Receiver<bool>,
-    allowed: BTreeSet<String>,
+    generation: Arc<authority::Generation>,
+    allowed: BTreeMap<String, String>,
     path: Vec<String>,
     deadline: Instant,
 }
@@ -299,10 +301,10 @@ impl Context {
     pub fn restrict(&self, keys: &[&str]) -> Result<Self> {
         self.remaining()?;
         let mut ctx = self.clone();
-        ctx.allowed = keys.iter().map(|k| k.to_string()).collect();
-        if !ctx.allowed.is_subset(&self.allowed) {
+        if keys.iter().any(|key| !self.allowed.contains_key(*key)) {
             return Err(Error::Denied);
         }
+        ctx.allowed.retain(|alias, _| keys.contains(&alias.as_str()));
         Ok(ctx)
     }
 
@@ -321,11 +323,13 @@ impl Context {
 
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
         self.remaining()?;
+        let key = match self.allowed.get(&key) {
+            Some(canonical) => canonical.clone(),
+            None if self.path.contains(&key) => return Err(Error::Cycle),
+            None => return Err(Error::Denied),
+        };
         if self.path.contains(&key) {
             return Err(Error::Cycle);
-        }
-        if !self.allowed.contains(&key) {
-            return Err(Error::Denied);
         }
         let op = self
             .ops
@@ -338,7 +342,7 @@ impl Context {
         op.contract.check(&op.contract.input, &value)?;
         let _permit = op.permits.try_acquire().map_err(|_| Error::Busy)?;
         let mut child = self.clone();
-        child.allowed.retain(|key| op.downstream.contains(key));
+        child.allowed.retain(|_, target| op.downstream.contains(target));
         child.path.push(key);
         self.remaining()?;
         let result = (op.handler)(child, value).await?;
