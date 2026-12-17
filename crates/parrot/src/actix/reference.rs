@@ -428,7 +428,9 @@ where
         deadline: tokio::time::Instant,
     ) -> parrot_api::types::BoxedFuture<'_, parrot_api::address::RetirementStatus> {
         Box::pin(crate::children::observe_retirement(
-            self.control.as_ref().map(|control| control.lifetime.retirement_receipt()),
+            self.control
+                .as_ref()
+                .map(|control| control.lifetime.retirement_receipt()),
             deadline,
         ))
     }

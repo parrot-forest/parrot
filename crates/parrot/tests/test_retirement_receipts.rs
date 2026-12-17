@@ -206,7 +206,9 @@ async fn contract(actor: BoxedActorRef, lookup: BoxedActorRef, gate: Arc<Gate>) 
     assert!(futures::poll!(&mut cancelled).is_pending());
     drop(cancelled);
     assert!(matches!(
-        lookup.wait_retirement_until(tokio::time::Instant::now()).await,
+        lookup
+            .wait_retirement_until(tokio::time::Instant::now())
+            .await,
         RetirementStatus::Pending
     ));
     let mut first = clone.wait_retirement_until(deadline);
@@ -215,13 +217,23 @@ async fn contract(actor: BoxedActorRef, lookup: BoxedActorRef, gate: Arc<Gate>) 
     assert!(futures::poll!(&mut second).is_pending());
     gate.release();
     let (one, two) = tokio::join!(first, second);
-    for observed in [one, two, actor.wait_retirement_until(tokio::time::Instant::now()).await] {
+    for observed in [
+        one,
+        two,
+        actor
+            .wait_retirement_until(tokio::time::Instant::now())
+            .await,
+    ] {
         let RetirementStatus::Retired(result) = observed else {
             panic!("observer lost the owner receipt");
         };
         assert_eq!(result.is_err(), gate.fail);
         if let Err(error) = result {
-            assert!(error.to_string().contains("late runtime actor disposal failure"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("late runtime actor disposal failure")
+            );
         }
     }
     // Only this contract and its RAII release guard may retain the probe now.
@@ -482,15 +494,27 @@ async fn concurrent_stop_and_path_reuse_have_independent_receipts() {
     let path = "/user/reuse-receipt";
     let gate = Gate::new(false);
     gate.release();
-    let old = system.spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path).await.unwrap();
+    let old = system
+        .spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path)
+        .await
+        .unwrap();
     let dynamic = old.clone().into_dyn();
     let (left, right) = tokio::join!(old.stop(), dynamic.stop());
     left.unwrap();
     right.unwrap();
-    let new = system.spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path).await.unwrap();
+    let new = system
+        .spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path)
+        .await
+        .unwrap();
     assert_eq!(gate.exited.load(Ordering::SeqCst), 1);
-    assert!(matches!(old.wait_retirement_until(Instant::now()).await, RetirementStatus::Retired(Ok(()))));
-    assert!(matches!(new.wait_retirement_until(Instant::now()).await, RetirementStatus::Pending));
+    assert!(matches!(
+        old.wait_retirement_until(Instant::now()).await,
+        RetirementStatus::Retired(Ok(()))
+    ));
+    assert!(matches!(
+        new.wait_retirement_until(Instant::now()).await,
+        RetirementStatus::Pending
+    ));
     new.stop().await.unwrap();
     assert_eq!(gate.exited.load(Ordering::SeqCst), 2);
     system.shutdown_internal().await.unwrap();

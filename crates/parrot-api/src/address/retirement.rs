@@ -31,7 +31,8 @@ pub(crate) fn wait_by_status<'a>(
             if !matches!(observed, RetirementStatus::Pending) || now >= deadline {
                 return observed;
             }
-            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(10))).await;
+            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(10)))
+                .await;
         }
     })
 }

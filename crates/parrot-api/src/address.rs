@@ -26,8 +26,8 @@ use std::time::Duration;
 
 mod business_drain;
 mod retirement;
-pub(crate) use retirement::wait_by_status;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
+pub(crate) use retirement::wait_by_status;
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
 
 /// # Actor Path

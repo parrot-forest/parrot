@@ -154,7 +154,9 @@ async fn stop_transmission_and_lost_link_never_prove_retirement() {
             assert!(reference.stop().await.is_err());
         }
         assert!(matches!(
-            reference.wait_retirement_until(tokio::time::Instant::now()).await,
+            reference
+                .wait_retirement_until(tokio::time::Instant::now())
+                .await,
             RetirementStatus::Unsupported
         ));
         assert_eq!(a.callbacks.len(), 0);
