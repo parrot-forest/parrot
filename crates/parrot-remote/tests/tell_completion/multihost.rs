@@ -277,8 +277,14 @@ async fn exercise() {
     for (quic, hub) in [(false, false), (false, true), (true, false), (true, true)] {
         let (tx, rx) = oneshot::channel();
         tokio::join!(
-            receiver(dir.path(), hub, "127.0.0.1:0".parse().unwrap(), Some(tx)),
-            async { sender(dir.path(), hub, rx.await.unwrap()).await }
+            receiver(
+                quic,
+                dir.path(),
+                hub,
+                "127.0.0.1:0".parse().unwrap(),
+                Some(tx)
+            ),
+            async { sender(quic, dir.path(), hub, rx.await.unwrap()).await }
         );
     }
 }
