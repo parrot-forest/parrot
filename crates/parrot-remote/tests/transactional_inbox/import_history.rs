@@ -192,6 +192,52 @@ async fn old_text_receipt_preserves_its_revision_floor_and_exact_retry() {
     reject_replay(&dst).await;
 }
 
+#[tokio::test]
+async fn legacy_receipt_cannot_admit_a_substitute_stream() {
+    for revision in [1, 2] {
+        let (_source, dst, file, receipt) = imported().await;
+        fs::write(dst.0.join("inbox.received"), format!("{receipt} 1")).unwrap();
+        substitute(&dst, revision).await;
+        assert!(receive(&dst, &file, &receipt).is_err());
+        reject_replay(&dst).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_receipt_cannot_attest_a_substitute_or_export_it() {
+    let (_source, dst, _file, receipt) = imported().await;
+    fs::write(dst.0.join("inbox.received"), format!("{receipt} 1")).unwrap();
+    substitute(&dst, 1).await;
+    assert!(inspect(&dst).is_err());
+    assert!(inbox_transfer::lock_staged(
+        &dst.0, &receipt, "receiver", "/state", schema(), InboxLimits::default()
+    ).is_err());
+    let next = Scratch::new();
+    let ticket = inbox_transfer::prepare(&next.0).unwrap();
+    assert!(inbox_transfer::seal(&dst.0, ticket, "receiver", "/state", InboxLimits::default()).is_err());
+}
+
+#[tokio::test]
+async fn legacy_advanced_snapshot_requires_its_original_seal() {
+    let (_source, dst, file, receipt) = imported().await;
+    let mut owner = inbox(&dst, "receiver").await;
+    owner.handle().apply(message(2)).await.unwrap();
+    owner.close().await.unwrap();
+    let record = dst.0.join("inbox.received");
+    let legacy = format!("{receipt} 1");
+    fs::write(&record, &legacy).unwrap();
+    assert!(inspect(&dst).is_err());
+    assert_eq!(receive(&dst, &file, &receipt).unwrap(), 1);
+    assert_eq!(inspect(&dst).unwrap().committed_through, 2);
+    assert_eq!(fs::read(&record).unwrap(), legacy.as_bytes());
+    let mut owner = inbox(&dst, "receiver").await;
+    owner.handle().apply(message(1)).await.unwrap();
+    assert_eq!(value(&owner.handle().snapshot().state), 14);
+    owner.close().await.unwrap();
+    substitute(&dst, 2).await;
+    reject_replay(&dst).await;
+}
+
 fn fence() -> StreamRetirement {
     StreamRetirement {
         source: "source".into(),
