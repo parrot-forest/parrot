@@ -188,6 +188,57 @@ async fn remote_policy_expiry_releases_callback_and_never_resets_budget() {
 }
 
 #[tokio::test]
+async fn diagnosed_disconnect_is_unknown_and_does_not_leak_a_callback() {
+    use parrot_api::address::{ExecutionOutcome, RequestStage, WaitPolicy};
+    let (a, b, _) = pair("disconnected", true).await;
+    let r = a.remote_ref("parrot://disconnected-b/user/probe").unwrap();
+    let task = tokio::spawn(async move {
+        r.ask_diagnosed(Ping(1), WaitPolicy::Within(Duration::from_secs(5))).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while a.callbacks.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    b.shutdown().await.unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.stage, RequestStage::Dispatch);
+    assert_eq!(error.outcome, ExecutionOutcome::Unknown);
+    assert!(a.callbacks.is_empty());
+    a.shutdown().await.unwrap();
+}
+
+#[test]
+fn every_error_kind_maps_without_reading_text() {
+    use parrot_api::address::{ExecutionOutcome, FailureKind as K, RequestFailure, RequestStage};
+    use parrot_api::errors::WireReplyError;
+    let errors = [
+        (ActorError::InitializationError(String::new()), K::Initialization),
+        (ActorError::MessageHandlingError(String::new()), K::Message),
+        (ActorError::Stopped, K::Stopped),
+        (ActorError::Timeout, K::Timeout),
+        (ActorError::TimeoutDetail(String::new()), K::Timeout),
+        (ActorError::ActorNotFound(String::new()), K::Missing),
+        (ActorError::InternalError("Timeout".into()), K::Internal),
+        (ActorError::ProcessMessageError(String::new()), K::Processing),
+        (ActorError::ReplyChannelError(String::new()), K::ReplyChannel),
+        (ActorError::Panic(String::new()), K::Panic),
+        (ActorError::Other(std::io::Error::other("Timeout").into()), K::Other),
+    ];
+    for (source, kind) in errors {
+        let diagnostic = RequestFailure::from_source(RequestStage::Dispatch, source);
+        assert_eq!(diagnostic.kind, kind);
+        assert_eq!(diagnostic.outcome, ExecutionOutcome::Unknown);
+    }
+    for code in (0..=14).chain([u16::MAX]) {
+        let raw = WireReplyError {code, detail: "opaque".into()};
+        let diagnostic = RequestFailure::from_source(RequestStage::Dispatch, ActorError::Other(raw.into()));
+        assert_eq!(diagnostic.kind, K::Wire(code));
+        assert_eq!(diagnostic.outcome, ExecutionOutcome::Unknown);
+    }
+}
+
+#[tokio::test]
 async fn diagnosed_remote_errors_keep_the_wire_code_and_callbacks_retire() {
     use parrot_api::address::{ExecutionOutcome, FailureKind, RequestStage, WaitPolicy};
     let (a, b, seen) = pair("diagnostics", false).await;
