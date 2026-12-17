@@ -1,7 +1,10 @@
 #![cfg(feature = "actor-macros")]
 
-use parrot::{actor, api::{typed_context::TypedContext, types::ActorResult}};
-use std::sync::{Arc,Mutex};
+use parrot::{
+    actor,
+    api::{typed_context::TypedContext, types::ActorResult},
+};
+use std::sync::{Arc, Mutex};
 
 enum Command {
     Add(u64),
@@ -9,60 +12,83 @@ enum Command {
     Describe { state: String, ctx: u64 },
     Divide(u64),
 }
-#[derive(Default,Clone)]
+#[derive(Default, Clone)]
 struct Counter(Arc<Mutex<Vec<String>>>);
 
 #[actor(message = Command, state = u64)]
 impl Counter {
-    async fn pre_start(&self, ctx:&TypedContext)->ActorResult<u64> {
+    async fn pre_start(&self, ctx: &TypedContext) -> ActorResult<u64> {
         self.0.lock().unwrap().push(ctx.path().into());
         Ok(0)
     }
     #[tell(Command::Add(amount))]
-    fn add(&self, amount: u64, state: &mut u64) { *state += amount; }
+    fn add(&self, amount: u64, state: &mut u64) {
+        *state += amount;
+    }
     #[ask(Command::Read)]
-    fn read(&self, state: &u64) -> u64 { *state }
+    fn read(&self, state: &u64) -> u64 {
+        *state
+    }
     #[ask(Command::Describe {state,ctx})]
-    async fn describe(&self, state: String, ctx: u64, #[state] total: &u64, #[context] current: &TypedContext) -> String {
+    async fn describe(
+        &self,
+        state: String,
+        ctx: u64,
+        #[state] total: &u64,
+        #[context] current: &TypedContext,
+    ) -> String {
         format!("{}:{state}:{ctx}:{total}", current.path())
     }
     #[ask(Command::Divide(divisor))]
     fn divide(&self, divisor: u64, state: &u64) -> Result<u64, &'static str> {
         state.checked_div(divisor).ok_or("zero")
     }
-    fn before_stop(&self, state:&mut u64)->ActorResult<()> {
+    fn before_stop(&self, state: &mut u64) -> ActorResult<()> {
         self.0.lock().unwrap().push(state.to_string());
         Ok(())
     }
 }
 
-async fn exercise(client:CounterRef, actor:Counter) {
+async fn exercise(client: CounterRef, actor: Counter) {
     let path = client.0.path().to_owned();
     client.add(2).await.unwrap();
-    assert_eq!(client.read().await.unwrap(),2);
+    assert_eq!(client.read().await.unwrap(), 2);
     client.add(3).await.unwrap();
-    assert_eq!(client.divide(0).await.unwrap(),Err("zero"));
-    assert_eq!(client.read().await.unwrap(),5);
-    assert_eq!(client.describe("ok".into(),7).await.unwrap(),format!("{path}:ok:7:5"));
+    assert_eq!(client.divide(0).await.unwrap(), Err("zero"));
+    assert_eq!(client.read().await.unwrap(), 5);
+    assert_eq!(
+        client.describe("ok".into(), 7).await.unwrap(),
+        format!("{path}:ok:7:5")
+    );
     client.0.stop().await.unwrap();
     assert!(client.read().await.is_err());
-    assert_eq!(*actor.0.lock().unwrap(),[path, "5".to_string()]);
+    assert_eq!(*actor.0.lock().unwrap(), [path, "5".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn methods_thread() {
     let system = parrot::thread::ThreadActorSystem::try_shared(Default::default()).unwrap();
     let actor = Counter::default();
-    let raw = system.spawn_typed::<_,CounterRequest>(CounterManaged::from(actor.clone()),"/counter").await.unwrap();
-    exercise(CounterRef(raw),actor).await;
+    let raw = system
+        .spawn_typed::<_, CounterRequest>(CounterManaged::from(actor.clone()), "/counter")
+        .await
+        .unwrap();
+    exercise(CounterRef(raw), actor).await;
     system.shutdown_internal().await.unwrap();
 }
 
 #[actix::test]
 async fn methods_actix() {
-    let system = Arc::new(parrot::actix::ActixActorSystem::with_arbiter_count(1).await.unwrap());
+    let system = Arc::new(
+        parrot::actix::ActixActorSystem::with_arbiter_count(1)
+            .await
+            .unwrap(),
+    );
     let actor = Counter::default();
-    let raw = system.spawn_typed::<_,CounterRequest>(CounterManaged::from(actor.clone()),"/counter").await.unwrap();
-    exercise(CounterRef(raw),actor).await;
+    let raw = system
+        .spawn_typed::<_, CounterRequest>(CounterManaged::from(actor.clone()), "/counter")
+        .await
+        .unwrap();
+    exercise(CounterRef(raw), actor).await;
     system.as_ref().clone().shutdown().await.unwrap();
 }

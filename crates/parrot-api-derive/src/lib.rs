@@ -51,7 +51,7 @@ fn explicit_actor_alias() -> bool {
 
 /// Keep explicit protocol dependencies authoritative, including renamed crates.
 fn api_path() -> proc_macro2::TokenStream {
-    use proc_macro_crate::{FoundCrate, crate_name};
+    use proc_macro_crate::{crate_name, FoundCrate};
     let ident = |name: &str| proc_macro2::Ident::new_raw(name, proc_macro2::Span::call_site());
     match crate_name("parrot-api") {
         Ok(FoundCrate::Name(name)) => {

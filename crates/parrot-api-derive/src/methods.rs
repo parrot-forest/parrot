@@ -2,8 +2,9 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 use syn::{
-    parse::{Parse, ParseStream}, Error, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl,
-    Pat, Path, Result, ReturnType, Token, Type, Visibility,
+    parse::{Parse, ParseStream},
+    Error, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, Pat, Path, Result, ReturnType, Token,
+    Type, Visibility,
 };
 
 struct Options {
@@ -24,9 +25,16 @@ impl Parse for Options {
                 "state" if state.is_none() => state = Some(input.parse()?),
                 "prefix" if prefix.is_none() => prefix = Some(input.parse()?),
                 "vis" if vis.is_none() && input.peek(Token![pub]) => vis = Some(input.parse()?),
-                _ => return Err(Error::new_spanned(name, "unknown or duplicate actor option")),
+                _ => {
+                    return Err(Error::new_spanned(
+                        name,
+                        "unknown or duplicate actor option",
+                    ))
+                }
             }
-            if !input.is_empty() { input.parse::<Token![,]>()?; }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
         }
         Ok(Self {
             message: message.ok_or_else(|| input.error("missing message = Enum"))?,
@@ -43,27 +51,38 @@ fn binding(pat: &Pat) -> Result<&Ident> {
             return Ok(&id.ident);
         }
     }
-    Err(Error::new_spanned(pat,"expected a plain binding name"))
+    Err(Error::new_spanned(pat, "expected a plain binding name"))
 }
 
 fn fields(pat: &Pat) -> Result<(&Path, BTreeSet<Ident>)> {
     let mut names = BTreeSet::new();
     let mut add = |p: &Pat| -> Result<()> {
         let id = binding(p)?;
-        if !names.insert(id.clone()) { return Err(Error::new_spanned(id,"duplicate binding")); }
+        if !names.insert(id.clone()) {
+            return Err(Error::new_spanned(id, "duplicate binding"));
+        }
         Ok(())
     };
     let path = match pat {
         Pat::Path(p) => &p.path,
         Pat::TupleStruct(p) => {
-            for field in &p.elems { add(field)?; }
+            for field in &p.elems {
+                add(field)?;
+            }
             &p.path
         }
         Pat::Struct(p) if p.rest.is_none() => {
-            for field in &p.fields { add(&field.pat)?; }
+            for field in &p.fields {
+                add(&field.pat)?;
+            }
             &p.path
         }
-        _ => return Err(Error::new_spanned(pat,"expected a complete enum variant pattern")),
+        _ => {
+            return Err(Error::new_spanned(
+                pat,
+                "expected a complete enum variant pattern",
+            ))
+        }
     };
     Ok((path, names))
 }
@@ -75,10 +94,19 @@ struct Method {
 
 fn method(f: &mut ImplItemFn, mut names: BTreeSet<Ident>, pre_start: bool) -> Result<Method> {
     let sig = &mut f.sig;
-    if !sig.receiver().is_some_and(|r| r.reference.is_some() && r.colon_token.is_none())
-        || !sig.generics.params.is_empty() || sig.unsafety.is_some() || sig.abi.is_some()
-        || sig.variadic.is_some() || sig.constness.is_some() {
-        return Err(Error::new_spanned(sig,"expected a non-generic method with &self or &mut self"));
+    if !sig
+        .receiver()
+        .is_some_and(|r| r.reference.is_some() && r.colon_token.is_none())
+        || !sig.generics.params.is_empty()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || sig.variadic.is_some()
+        || sig.constness.is_some()
+    {
+        return Err(Error::new_spanned(
+            sig,
+            "expected a non-generic method with &self or &mut self",
+        ));
     }
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -94,10 +122,17 @@ fn method(f: &mut ImplItemFn, mut names: BTreeSet<Ident>, pre_start: bool) -> Re
             args.push(quote!(#id));
             continue;
         }
-        let marker = arg.attrs.iter().position(|a| a.path().is_ident("context") || a.path().is_ident("state"))
+        let marker = arg
+            .attrs
+            .iter()
+            .position(|a| a.path().is_ident("context") || a.path().is_ident("state"))
             .map(|i| arg.attrs.remove(i));
-        let is_context = marker.as_ref().map_or(id == "ctx", |a| a.path().is_ident("context"));
-        let is_state = marker.as_ref().map_or(id == "state", |a| a.path().is_ident("state"));
+        let is_context = marker
+            .as_ref()
+            .map_or(id == "ctx", |a| a.path().is_ident("context"));
+        let is_state = marker
+            .as_ref()
+            .map_or(id == "state", |a| a.path().is_ident("state"));
         if is_context && !context {
             args.push(quote!(#ctx));
             context = true;
@@ -105,32 +140,52 @@ fn method(f: &mut ImplItemFn, mut names: BTreeSet<Ident>, pre_start: bool) -> Re
             args.push(quote!(#value));
             state = true;
         } else {
-            return Err(Error::new_spanned(id,"unbound argument or duplicate context/state injection"));
+            return Err(Error::new_spanned(
+                id,
+                "unbound argument or duplicate context/state injection",
+            ));
         }
     }
     if let Some(missing) = names.first() {
-        return Err(Error::new_spanned(missing, "message binding has no method parameter"));
+        return Err(Error::new_spanned(
+            missing,
+            "message binding has no method parameter",
+        ));
     }
     let name = &sig.ident;
     let wait = sig.asyncness.map(|_| quote!(.await));
-    Ok(Method {invoke:quote!(self.actor.#name(#(#args),*)#wait), params})
+    Ok(Method {
+        invoke: quote!(self.actor.#name(#(#args),*)#wait),
+        params,
+    })
 }
 
 pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
-    let Options {message, state, prefix, vis} = syn::parse2(args)?;
+    let Options {
+        message,
+        state,
+        prefix,
+        vis,
+    } = syn::parse2(args)?;
     let mut block: ItemImpl = syn::parse2(input)?;
     let Type::Path(actor_path) = &*block.self_ty else {
-        return Err(Error::new_spanned(&block.self_ty,"expected an actor type"));
+        return Err(Error::new_spanned(&block.self_ty, "expected an actor type"));
     };
     let actor = actor_path.path.require_ident()?;
-    if block.trait_.is_some() || !block.generics.params.is_empty() || block.generics.where_clause.is_some() {
-        return Err(Error::new_spanned(&block,"expected a non-generic inherent impl"));
+    if block.trait_.is_some()
+        || !block.generics.params.is_empty()
+        || block.generics.where_clause.is_some()
+    {
+        return Err(Error::new_spanned(
+            &block,
+            "expected a non-generic inherent impl",
+        ));
     }
     let prefix = prefix.as_ref().unwrap_or(actor);
-    let managed = format_ident!("{}Managed",prefix);
-    let request = format_ident!("{}Request",prefix);
-    let response = format_ident!("{}Response",prefix);
-    let client = format_ident!("{}Ref",prefix);
+    let managed = format_ident!("{}Managed", prefix);
+    let request = format_ident!("{}Request", prefix);
+    let response = format_ident!("{}Response", prefix);
+    let client = format_ident!("{}Ref", prefix);
     let api = crate::api_path();
     let ctx = Ident::new("__parrot_context", Span::mixed_site());
     let value = Ident::new("__parrot_state", Span::mixed_site());
@@ -141,35 +196,44 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
     let mut start = None;
     let mut stop = None;
     for item in &mut block.items {
-        let ImplItem::Fn(f) = item else {continue};
-        let marker = |a:&syn::Attribute| a.path().is_ident("ask") || a.path().is_ident("tell");
+        let ImplItem::Fn(f) = item else { continue };
+        let marker = |a: &syn::Attribute| a.path().is_ident("ask") || a.path().is_ident("tell");
         let Some(index) = f.attrs.iter().position(marker) else {
             if f.sig.ident == "pre_start" {
-                start = Some(method(f,BTreeSet::new(),true)?.invoke);
+                start = Some(method(f, BTreeSet::new(), true)?.invoke);
             } else if f.sig.ident == "before_stop" {
-                stop = Some(method(f,BTreeSet::new(),false)?.invoke);
+                stop = Some(method(f, BTreeSet::new(), false)?.invoke);
             }
             continue;
         };
         let attr = f.attrs.remove(index);
-        if let Some(other) = f.attrs.iter().find(|a|marker(a)) {
-            return Err(Error::new_spanned(other,"only one tell or ask per method"));
+        if let Some(other) = f.attrs.iter().find(|a| marker(a)) {
+            return Err(Error::new_spanned(other, "only one tell or ask per method"));
         }
         let ask = attr.path().is_ident("ask");
         let pattern = attr.parse_args_with(Pat::parse_single)?;
-        let (path,names) = fields(&pattern)?;
+        let (path, names) = fields(&pattern)?;
         let Some(variant) = path.segments.last().map(|segment| &segment.ident) else {
-            return Err(Error::new_spanned(&pattern,"expected an enum variant"));
+            return Err(Error::new_spanned(&pattern, "expected an enum variant"));
         };
         if !variants.insert(variant.clone()) {
-            return Err(Error::new_spanned(&pattern,"duplicate message handler"));
+            return Err(Error::new_spanned(&pattern, "duplicate message handler"));
         }
-        let Method {invoke,params} = method(f,names,false)?;
+        let Method { invoke, params } = method(f, names, false)?;
         let name = &f.sig.ident;
         let ty = match &f.sig.output {
             ReturnType::Default => quote!(()),
-            ReturnType::Type(_,ty) if ask || matches!(&**ty,Type::Tuple(t) if t.elems.is_empty()) => quote!(#ty),
-            _ => return Err(Error::new_spanned(&f.sig.output,"tell must return (), use ask for replies")),
+            ReturnType::Type(_, ty)
+                if ask || matches!(&**ty,Type::Tuple(t) if t.elems.is_empty()) =>
+            {
+                quote!(#ty)
+            }
+            _ => {
+                return Err(Error::new_spanned(
+                    &f.sig.output,
+                    "tell must return (), use ask for replies",
+                ))
+            }
         };
         replies.push(quote!(#variant(#ty)));
         arms.push(quote!(#pattern => #response::#variant(#invoke)));
@@ -188,11 +252,16 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
             pub async fn #name(&self, #(#params),*) -> #api::types::ActorResult<#ty> { #send }
         });
     }
-    let start = start.ok_or_else(|| Error::new_spanned(actor,"missing pre_start returning ActorResult<State>"))?;
+    let start = start.ok_or_else(|| {
+        Error::new_spanned(actor, "missing pre_start returning ActorResult<State>")
+    })?;
     if arms.is_empty() {
-        return Err(Error::new_spanned(actor,"at least one tell or ask method is required"));
+        return Err(Error::new_spanned(
+            actor,
+            "at least one tell or ask method is required",
+        ));
     }
-    let stop = stop.unwrap_or_else(||quote!(::core::result::Result::Ok(())));
+    let stop = stop.unwrap_or_else(|| quote!(::core::result::Result::Ok(())));
     Ok(quote! {
         #block
         #vis struct #request(pub #message);
