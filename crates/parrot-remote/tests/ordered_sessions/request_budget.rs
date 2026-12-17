@@ -120,6 +120,47 @@ impl LocalLookup for RelayTo {
 }
 
 #[tokio::test]
+async fn elapsed_relay_deadline_cannot_restart_on_a_direct_route() {
+    use parrot_api::address::{ActorRefExt, WaitPolicy};
+    let ca = pki::Pki::new();
+    let config =
+        |id| RemoteConfig::tcp(id, Some("127.0.0.1:0".parse().unwrap())).with_mtls(ca.node(id), []);
+    let hub = start(config("hub.test"), Arc::new(RelayTo("server.test"))).await;
+    let client = start(config("client.test"), Arc::new(Empty)).await;
+    let (gate, _received) = state();
+    let target = start(config("server.test"), Arc::new(Lookup(gate.clone()))).await;
+    for peer in [&client, &target] {
+        peer.connect(&NodeAddr::tcp("hub.test", hub.local_addr().unwrap()))
+            .await
+            .unwrap();
+    }
+    let held = client.remote_ref("parrot://hub.test/held").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let policy = WaitPolicy::Until(deadline);
+    let request = tokio::spawn(async move { held.ask_with_policy(Echo(vec![1]), policy).await });
+    tokio::time::timeout_at(deadline, gate.entered.notified()).await.unwrap();
+    assert_eq!(hub.ingress.relay_table.len(), 1);
+    assert!(matches!(request.await.unwrap(), Err(ActorError::Timeout | ActorError::TimeoutDetail(_))));
+    assert_eq!(client.callbacks.len(), 0);
+    client.connect(&NodeAddr::tcp("server.test", target.local_addr().unwrap())).await.unwrap();
+    let direct = client.remote_ref("parrot://server.test/echo").unwrap();
+    assert!(matches!(direct.ask_with_policy(Echo(vec![2]), policy).await, Err(ActorError::Timeout)));
+    gate.resume.notify_one();
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, async {
+        while !hub.ingress.relay_table.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let reply = direct.ask_with_policy(Echo(vec![3]), WaitPolicy::Within(wait)).await.unwrap();
+    assert_eq!(reply.0, vec![3]);
+    assert_eq!(client.callbacks.len(), 0);
+    for peer in [&client, &hub, &target] {
+        peer.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 #[ignore = "waits for the production relay expiry interval"]
 async fn relay_expiry_returns_source_quota_while_target_is_still_waiting() {
     let ca = pki::Pki::new();
