@@ -63,7 +63,9 @@ async fn both_hosts_cross_three_boundaries_and_record_one_trace() -> Result<()> 
         records.sort_by_key(|row| row.sequence);
         assert_eq!(records.len(), calls);
         let mut previous = parent.span_id();
-        let stages = ["dispatch", "evaluate", "dispatch", "dispatch", "evaluate", "dispatch"];
+        let stages = [
+            "dispatch", "evaluate", "dispatch", "dispatch", "evaluate", "dispatch",
+        ];
         for (record, stage) in records.into_iter().zip(&stages[6 - calls..]) {
             assert_eq!(record.trace_id, parent.trace_id());
             assert_eq!(record.parent_span_id, Some(previous));
