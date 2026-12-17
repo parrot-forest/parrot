@@ -86,7 +86,7 @@ def public_items(data):
             raise ValueError(f"unnamed {kind} under {parent}")
         path = (parent + "::" if parent else "") + name
         key = path + " " + kind
-        signature = digest(normalize(obj))
+        signature = normalize(obj)
         if key in found and found[key][0] != signature:
             raise ValueError("ambiguous path " + key)
         found[key] = (signature, hidden)
@@ -122,9 +122,9 @@ def layer(path):
         return "application"
     if path.startswith("parrot_remote") or "::RemoteMessage" in path:
         return "remote"
-    if (path.startswith("parrot_api::engine::") or path.startswith("parrot_api::runtime::")
-            or any(("::" + part) in path for part in ("EngineRuntime", "EngineCatalog",
-                    "EngineRegistration", "ErasedActor", "ActorRefErased", "RuntimeActor"))):
+    if (path.startswith(("parrot_api::engine", "parrot_api::runtime"))
+            or any(("::" + part) in path for part in ("Engine", "AsyncEngine", "ActixEngine",
+                    "ErasedActor", "ActorRefErased", "RuntimeActor", "BoxedActorRefErased"))):
         return "engine"
     return "actor"
 
@@ -167,13 +167,28 @@ def main():
     rows = {}
     for profile, items in profiles.items():
         for path, (signature, hidden) in items.items():
-            bucket = rows.setdefault(path, {"layer": layer(path), "profiles": {}})
-            key = ("hidden:" if hidden else "public:") + signature
+            category = layer(path)
+            owner = {"actor": "actor-api", "application": "app-runtime",
+                     "engine": "engine-spi", "remote": "remote-protocol"}[category]
+            bucket = rows.setdefault(path, {"layer": category, "owner": owner, "profiles": {}})
+            key = ("hidden:" if hidden else "public:") + digest(signature)
             bucket["profiles"].setdefault(key, []).append(profile)
+    for path, row in rows.items():
+        if all(key.startswith("hidden:") for key in row["profiles"]):
+            row["stability"] = "hidden-compat"
+        elif path in old:
+            row["stability"] = "published-compat"
+        else:
+            row["stability"] = "candidate"
+        if path.endswith(" proc_macro") or path.endswith("::* use"):
+            row["expansion"] = "parrot-api or parrot-actor::api"
+    changed = {key: {"old": old[key], "new": current[key]} for key in changes["changed"]}
+    published = {path: (digest(sig), hidden) for path, (sig, hidden) in old.items()}
     summary["counts"] = dict(Counter(row["layer"] for row in rows.values()))
     summary["profiles"] = {name: len(items) for name, items in profiles.items()}
     with args.output.open("x", encoding="utf8") as out:
-        json.dump({"summary": summary, "differences": changes, "published": old, "entries": rows},
+        json.dump({"summary": summary, "differences": changes, "details": changed,
+                   "published": published, "entries": rows},
                   out, ensure_ascii=False, sort_keys=True)
     print(json.dumps(summary, indent=2))
 
