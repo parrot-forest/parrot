@@ -44,12 +44,21 @@ pub(crate) fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
 }
 
 pub(crate) fn reserve_ports(count: usize) -> Vec<Option<TcpListener>> {
-    static NEXT: AtomicU32 = AtomicU32::new(1024);
+    // Give each test process a distinct candidate window before probing the
+    // socket. This keeps concurrently running test binaries from repeatedly
+    // starting at 1024 and contending for the same explicit ports.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let automatic = automatic_port_ranges();
+    let next = &NEXT;
+    if next.load(Ordering::Relaxed) == 0 {
+        let pid = std::process::id();
+        let start = 1024 + (pid.saturating_mul(32) % 60_000);
+        let _ = next.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+    }
     (0..count)
         .map(|_| {
             loop {
-                let port = u16::try_from(NEXT.fetch_add(1, Ordering::Relaxed))
+                let port = u16::try_from(next.fetch_add(1, Ordering::Relaxed))
                     .expect("no available cluster ports outside the kernel automatic ranges");
                 if automatic.iter().any(|range| range.contains(&port)) {
                     continue;
