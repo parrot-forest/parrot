@@ -123,6 +123,7 @@ async fn run_actor<A: ParrotTypedDispatch>(
                 ));
             }
             Step::Ready(result) => result.result.unwrap_or_else(|message| Err(ActorError::Panic(message))).inspect_err(|_| {
+                control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
                 control
                     .supervision_failed
                     .store(true, std::sync::atomic::Ordering::Release);

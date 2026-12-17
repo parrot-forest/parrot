@@ -202,6 +202,7 @@ impl TypedControl {
         *self.initialization_deadline.lock().unwrap()
     }
     fn finish_initialization(&self) {
+        self.channel.publish_startup(parrot_api::typed_channel::StartupState::Ready);
         self.initialization_deadline.lock().unwrap().take();
         self.release_instance_admission();
         if let Some(started) = self.lifetime.host_startup.get() {
@@ -528,7 +529,9 @@ async fn run_typed_actor<A: ParrotTypedDispatch>(
             Step::Stopped => return Ok(()),
             Step::Escalated(error) => { was_escalated=true;failure=Some(error.clone());return Err(escalation_error(&error)); },
             Step::Recovery(group) => { group.abort("non-repeatable parent cannot recover");return Err(SystemError::WorkerStateError("non-repeatable parent cannot recover".into())); },
-            Step::Ready(initialized) => initialized.result.map_err(|message| {failure=Some(crate::error_receipt::ActorReceipt::from_error(ActorError::Panic(message.clone())));SystemError::Panic(message)})?.map_err(|error| {let error=crate::error_receipt::ActorReceipt::from_error(error);let result=operation_error(&error,true);failure=Some(error);result})?,
+            Step::Ready(initialized) => {
+                if !matches!(&initialized.result, Ok(Ok(()))) { control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed); }
+                initialized.result.map_err(|message| {failure=Some(crate::error_receipt::ActorReceipt::from_error(ActorError::Panic(message.clone())));SystemError::Panic(message)})?.map_err(|error| {let error=crate::error_receipt::ActorReceipt::from_error(error);let result=operation_error(&error,true);failure=Some(error);result})?},
         }
         let mut reductions = 0;
         control.finish_initialization();

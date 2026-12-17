@@ -473,11 +473,12 @@ pub(super) async fn run<A: ParrotTypedDispatch>(
             let mut initialization_context = inputs.creation_context.take();
             let initialized=match control.wait_typed_stage(parrot_api::trace::scope(initialization_context.clone(), crate::typed_supervision::recorded_lifecycle_stage(parrot_api::trace::SpanKind::ActorInit, context.path(), || inputs.actor.as_mut().expect("constructed actor").init_with_context(&context), crate::typed_supervision::DispatchCleanup::new(&mut inputs.cleanup_error, &mut inputs.dispatch_cancel_failed).with_deadline(control.initialization_deadline()))), &runtime).await {
                 Step::Stopped=>return Ok(()),
-                Step::Recovery(group)=>{if rebuild_group(&mut inputs,group,&runtime).await? {continue 'generation;} return Ok(());},
-                Step::Escalated(error)=>{let deadline=control.deadline();match restart(&mut inputs,error.clone(),deadline,&runtime).await? { Restart::Ready=>continue 'generation, Restart::Stopped=>return Ok(()), Restart::Declined=>return Err(actor_error(&error)), }},
+                Step::Recovery(group)=>{control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);if rebuild_group(&mut inputs,group,&runtime).await? {continue 'generation;} return Ok(());},
+                Step::Escalated(error)=>{control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);let deadline=control.deadline();match restart(&mut inputs,error.clone(),deadline,&runtime).await? { Restart::Ready=>continue 'generation, Restart::Stopped=>return Ok(()), Restart::Declined=>return Err(actor_error(&error)), }},
                 Step::Ready(outcome)=>{initialization_context=outcome.context;outcome.result.unwrap_or_else(|message|Err(ActorError::Panic(message)))},
             };
             if let Err(error) = initialized {
+                control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
                 let error = crate::error_receipt::ActorReceipt::from_error(error);
                 let deadline = tokio::time::Instant::now() + control.timeout;
                 // Own the decider across explicit stop/cancellation, just as for

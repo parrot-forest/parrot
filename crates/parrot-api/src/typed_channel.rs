@@ -451,11 +451,14 @@ impl<A: ParrotTypedDispatch> TypedMailbox<A> {
 // The standalone Loom harness imports the same queue with modelled primitives.
 use std::{sync, thread};
 mod capacity;
+mod startup;
+pub use startup::{StartupReceipt, StartupState, StartupTimeout, first_start};
 
 /// Admission and wake state shared by all protocol views of a managed actor.
 /// Engines call `notify_capacity` after dequeuing, and `seal` before disposal.
 #[derive(Default)]
 pub struct TypedChannelState {
+    first: std::sync::Arc<startup::First>,
     sealed: AtomicBool,
     // True after business admission closes. Lifecycle stop is independent.
     admission: std::sync::Mutex<bool>,
@@ -497,6 +500,7 @@ impl TypedChannelState {
             self.sealed.store(true, Ordering::Release);
             wakes
         };
+        self.publish_startup(StartupState::Stopped);
         Self::notify(|| drop(wakes));
         self.available.notify_all();
         Self::notify(|| self.closed.notify_waiters());
