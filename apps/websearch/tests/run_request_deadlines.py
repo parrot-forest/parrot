@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -51,7 +52,7 @@ class Observe(CorruptFirstReply):
                 now = time.monotonic()
                 with self.lock:
                     if not incoming and ft == 0x10 and key == self.request:
-                        require(cid not in self.started, "duplicate request correlation")
+                        require(cid not in self.started, "duplicate request correlation on a live link")
                         self.started[cid] = now
                     if incoming and ft == 0x11 and key == self.key:
                         self.samples.append(round(1000 * (now - self.started[cid]), 3))
@@ -115,14 +116,29 @@ def exercise(work, binary):
                     expected = snapshot(suite, app, port, gateways)
                     require(all(o.samples for o in observers.values()), "missing normal replies")
                     retire(app)
-                    print("WEB_BASELINE", json.dumps({k: v.samples for k, v in observers.items()}), flush=True)
+                    for _ in range(19):
+                        for observer in observers.values():
+                            observer.started.clear()
+                        fresh, listener = suite.app(data, ports, *args)
+                        require(snapshot(suite, fresh, listener, gateways) == expected, "control changed")
+                        retire(fresh)
+                        fresh.stop()
+                    for stage, observer in observers.items():
+                        ordered = sorted(observer.samples)
+                        require(len(ordered) == 20, f"missing {stage} measurements")
+                        print("WEB_BASELINE", json.dumps(dict(stage=stage, p50_ms=ordered[9],
+                              p95_ms=ordered[18], p99_ms=ordered[19], raw_ms=observer.samples)), flush=True)
                     for gateway in gateways:
                         gateway.stop()
                     continue
                 proxy = observers[fault]
                 until(proxy.observed.is_set, [app, *gateways], seconds=90)
                 require(json.loads(text_at(port, "/stats"))["docs"] in (0, 1), "failed concurrent probe")
-                until(lambda: "timed out after" in app.text(), gateways, seconds=15)
+                receipt = until(lambda: re.search(r"deadline stage=(.*?) wait_ms=(\d+) limit_ms=(\d+) outcome=unknown",
+                                                  app.text()), gateways, seconds=15)
+                require(receipt[1] == STAGES[fault][3] and int(receipt[3]) == LIMIT_MS, app.text())
+                wait_ms = int(receipt[2])
+                require(LIMIT_MS <= wait_ms < LIMIT_MS + 200, f"wait exceeded budget: {wait_ms}")
                 elapsed = time.monotonic() - proxy.started[proxy.held]
                 app.child.wait(timeout=30)
                 require(app.child.returncode == 1, app.text())
@@ -131,7 +147,7 @@ def exercise(work, binary):
                 require("爬取收尾完成" not in app.text(), app.text())
                 require(proxy.beats > 0, "no heartbeat round trip while reply withheld")
                 require(len(proxy.started) == 1, "automatic retry after ambiguous delivery")
-                require(LIMIT_MS <= elapsed * 1000 < LIMIT_MS + 5000, f"late or early exit {elapsed}")
+                require(elapsed * 1000 < LIMIT_MS + 500, f"late observation {elapsed}")
                 require((data / "crawl.journal").stat().st_size > 0, "missing recovery journal")
             for gateway in gateways:
                 gateway.stop()
@@ -150,7 +166,7 @@ def exercise(work, binary):
             for gateway in gateways:
                 gateway.stop()
             print("WEB_RECOVERY", json.dumps(dict(stage=fault, heartbeats=proxy.beats,
-                  delay_ms=round(elapsed * 1000), actual_ms=proxy.samples, recovered=1,
+                  wait_ms=wait_ms, observed_ms=round(elapsed * 1000), actual_ms=proxy.samples, recovered=1,
                   pending=0, callbacks=0, **actual["stats"])), flush=True)
 
 

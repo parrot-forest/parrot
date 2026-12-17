@@ -1728,9 +1728,15 @@ async fn checked_reply_within<T: Send + 'static>(
 ) -> Result<T, String> {
     // Dropping the pending request releases local ownership. A dispatched
     // mutation may already have committed, so never retry it here.
+    let started = tokio::time::Instant::now();
     let result = tokio::time::timeout(limit, target.send(request))
         .await
         .map_err(|_| {
+            eprintln!(
+                "[ws] deadline stage={operation} wait_ms={} limit_ms={} outcome=unknown",
+                started.elapsed().as_millis(),
+                limit.as_millis()
+            );
             format!(
                 "{operation} timed out after {} ms, outcome unknown",
                 limit.as_millis()
