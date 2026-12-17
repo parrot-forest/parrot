@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg(feature = "async")]
-use flume::{bounded, SendError, SendGate, TryRecvError};
+use parrot_flume::{bounded, SendError, SendGate, TryRecvError};
 use std::{
     future::Future,
     sync::{
@@ -179,7 +179,7 @@ fn selector_claims_live_offer_behind_revoked_sender() {
     let (first, _) = retired.send_deferred(&tx, 1);
     let (second, _) = live.send_deferred(&tx, 2);
     let wakes = retired.close_deferred();
-    let item = flume::Selector::new()
+    let item = parrot_flume::Selector::new()
         .recv(&rx, |r| r.unwrap())
         .wait_timeout(std::time::Duration::from_secs(1));
     assert_eq!(item.unwrap(), 2);

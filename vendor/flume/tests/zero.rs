@@ -10,9 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_utils::thread::scope;
-use flume::{bounded, Receiver};
-use flume::{RecvTimeoutError, TryRecvError};
-use flume::{SendError, SendTimeoutError, TrySendError};
+use parrot_flume::{bounded, Receiver};
+use parrot_flume::{RecvTimeoutError, TryRecvError};
+use parrot_flume::{SendError, SendTimeoutError, TrySendError};
 use rand::{thread_rng, Rng};
 
 fn ms(ms: u64) -> Duration {

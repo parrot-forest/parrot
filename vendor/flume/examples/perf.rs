@@ -2,10 +2,10 @@ fn main() {
     let thread_num = 32;
     let msg_num = 16;
 
-    let (mut main_tx, main_rx) = flume::bounded::<()>(1);
+    let (mut main_tx, main_rx) = parrot_flume::bounded::<()>(1);
 
     for _ in 0..thread_num {
-        let (mut tx, rx) = flume::bounded(1);
+        let (mut tx, rx) = parrot_flume::bounded(1);
         std::mem::swap(&mut tx, &mut main_tx);
 
         std::thread::spawn(move || {

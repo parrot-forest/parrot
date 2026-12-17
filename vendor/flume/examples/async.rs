@@ -1,7 +1,7 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
 
     let t = tokio::spawn(async move {
         while let Ok(msg) = rx.recv_async().await {

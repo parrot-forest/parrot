@@ -3,7 +3,7 @@
 extern crate crossbeam_utils;
 
 use crossbeam_utils::thread::scope;
-use flume::unbounded;
+use parrot_flume::unbounded;
 
 #[test]
 fn nested_recv_iter() {

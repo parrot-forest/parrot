@@ -1,6 +1,6 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
-    flume::*,
+    parrot_flume::*,
     futures::{stream, stream::FuturesUnordered, Stream, StreamExt},
     std::time::Duration,
 };
@@ -118,7 +118,7 @@ async fn stream_send_1_million_no_drop_or_reorder() {
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_streams_and_async_recv() {
-    let (tx, rx) = flume::unbounded();
+    let (tx, rx) = parrot_flume::unbounded();
     let rx = &rx;
     let sender = tokio::spawn(async move {
         for id in 0..100_000 {
@@ -218,7 +218,7 @@ async fn stream_forward_issue_55() {
 
     let (send_task, recv_task) = {
         use futures::SinkExt;
-        let (tx, rx) = flume::bounded(100);
+        let (tx, rx) = parrot_flume::bounded(100);
 
         let send_task = dummy_stream().map(Ok).forward(
             tx.into_sink()

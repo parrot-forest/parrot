@@ -21,33 +21,33 @@ trait Receiver: Send + Sized + 'static {
     fn iter(&self) -> Box<dyn Iterator<Item = Self::Item> + '_>;
 }
 
-impl<T: Send + Debug + Default + 'static> Sender for flume::Sender<T> {
+impl<T: Send + Debug + Default + 'static> Sender for parrot_flume::Sender<T> {
     type Item = T;
     type BoundedSender = Self;
-    type Receiver = flume::Receiver<T>;
+    type Receiver = parrot_flume::Receiver<T>;
 
     fn unbounded() -> (Self, Self::Receiver) {
-        flume::unbounded()
+        parrot_flume::unbounded()
     }
 
     fn bounded(n: usize) -> (Self::BoundedSender, Self::Receiver) {
-        flume::bounded(n)
+        parrot_flume::bounded(n)
     }
 
     fn send(&self, msg: T) {
-        flume::Sender::send(self, msg).unwrap();
+        parrot_flume::Sender::send(self, msg).unwrap();
     }
 }
 
-impl<T: Send + Default + 'static> Receiver for flume::Receiver<T> {
+impl<T: Send + Default + 'static> Receiver for parrot_flume::Receiver<T> {
     type Item = T;
 
     fn recv(&self) -> Self::Item {
-        flume::Receiver::recv(self).unwrap()
+        parrot_flume::Receiver::recv(self).unwrap()
     }
 
     fn iter(&self) -> Box<dyn Iterator<Item = T> + '_> {
-        Box::new(std::iter::from_fn(move || flume::Receiver::recv(self).ok()))
+        Box::new(std::iter::from_fn(move || parrot_flume::Receiver::recv(self).ok()))
     }
 }
 
@@ -332,7 +332,7 @@ fn test_mpsc_bounded<S: Sender>(b: &mut Bencher, bound: usize, thread_num: usize
 }
 
 fn create(b: &mut Criterion) {
-    b.bench_function("create-flume", test_create::<flume::Sender<u32>>);
+    b.bench_function("create-flume", test_create::<parrot_flume::Sender<u32>>);
     b.bench_function("create-crossbeam", |b| {
         test_create::<crossbeam_channel::Sender<u32>>(b)
     });
@@ -340,7 +340,7 @@ fn create(b: &mut Criterion) {
 }
 
 fn oneshot(b: &mut Criterion) {
-    b.bench_function("oneshot-flume", test_oneshot::<flume::Sender<u32>>);
+    b.bench_function("oneshot-flume", test_oneshot::<parrot_flume::Sender<u32>>);
     b.bench_function("oneshot-crossbeam", |b| {
         test_oneshot::<crossbeam_channel::Sender<u32>>(b)
     });
@@ -348,7 +348,7 @@ fn oneshot(b: &mut Criterion) {
 }
 
 fn inout(b: &mut Criterion) {
-    b.bench_function("inout-flume", test_inout::<flume::Sender<u32>>);
+    b.bench_function("inout-flume", test_inout::<parrot_flume::Sender<u32>>);
     b.bench_function("inout-crossbeam", |b| {
         test_inout::<crossbeam_channel::Sender<u32>>(b)
     });
@@ -357,7 +357,7 @@ fn inout(b: &mut Criterion) {
 
 fn hydra_32t_1m(b: &mut Criterion) {
     b.bench_function("hydra-32t-1m-flume", |b| {
-        test_hydra::<flume::Sender<u32>>(b, 32, 1)
+        test_hydra::<parrot_flume::Sender<u32>>(b, 32, 1)
     });
     b.bench_function("hydra-32t-1m-crossbeam", |b| {
         test_hydra::<crossbeam_channel::Sender<u32>>(b, 32, 1)
@@ -369,7 +369,7 @@ fn hydra_32t_1m(b: &mut Criterion) {
 
 fn hydra_32t_1000m(b: &mut Criterion) {
     b.bench_function("hydra-32t-1000m-flume", |b| {
-        test_hydra::<flume::Sender<u32>>(b, 32, 1000)
+        test_hydra::<parrot_flume::Sender<u32>>(b, 32, 1000)
     });
     b.bench_function("hydra-32t-1000m-crossbeam", |b| {
         test_hydra::<crossbeam_channel::Sender<u32>>(b, 32, 1000)
@@ -381,7 +381,7 @@ fn hydra_32t_1000m(b: &mut Criterion) {
 
 fn hydra_256t_1m(b: &mut Criterion) {
     b.bench_function("hydra-256t-1m-flume", |b| {
-        test_hydra::<flume::Sender<u32>>(b, 256, 1)
+        test_hydra::<parrot_flume::Sender<u32>>(b, 256, 1)
     });
     b.bench_function("hydra-256t-1m-crossbeam", |b| {
         test_hydra::<crossbeam_channel::Sender<u32>>(b, 256, 1)
@@ -393,7 +393,7 @@ fn hydra_256t_1m(b: &mut Criterion) {
 
 fn hydra_1t_1000m(b: &mut Criterion) {
     b.bench_function("hydra-1t-1000m-flume", |b| {
-        test_hydra::<flume::Sender<u32>>(b, 1, 1000)
+        test_hydra::<parrot_flume::Sender<u32>>(b, 1, 1000)
     });
     b.bench_function("hydra-1t-1000m-crossbeam", |b| {
         test_hydra::<crossbeam_channel::Sender<u32>>(b, 1, 1000)
@@ -405,7 +405,7 @@ fn hydra_1t_1000m(b: &mut Criterion) {
 
 fn hydra_4t_10000m(b: &mut Criterion) {
     b.bench_function("hydra-4t-10000m-flume", |b| {
-        test_hydra::<flume::Sender<u32>>(b, 4, 10000)
+        test_hydra::<parrot_flume::Sender<u32>>(b, 4, 10000)
     });
     b.bench_function("hydra-4t-10000m-crossbeam", |b| {
         test_hydra::<crossbeam_channel::Sender<u32>>(b, 4, 10000)
@@ -417,7 +417,7 @@ fn hydra_4t_10000m(b: &mut Criterion) {
 
 fn kitsune_32t_1m(b: &mut Criterion) {
     b.bench_function("kitsune-32t-1m-flume", |b| {
-        test_kitsune::<flume::Sender<u32>>(b, 32, 1)
+        test_kitsune::<parrot_flume::Sender<u32>>(b, 32, 1)
     });
     b.bench_function("kitsune-32t-1m-crossbeam", |b| {
         test_kitsune::<crossbeam_channel::Sender<u32>>(b, 32, 1)
@@ -427,7 +427,7 @@ fn kitsune_32t_1m(b: &mut Criterion) {
 
 fn kitsune_32t_1000m(b: &mut Criterion) {
     b.bench_function("kitsune-32t-1000m-flume", |b| {
-        test_kitsune::<flume::Sender<u32>>(b, 32, 1000)
+        test_kitsune::<parrot_flume::Sender<u32>>(b, 32, 1000)
     });
     b.bench_function("kitsune-32t-1000m-crossbeam", |b| {
         test_kitsune::<crossbeam_channel::Sender<u32>>(b, 32, 1000)
@@ -437,7 +437,7 @@ fn kitsune_32t_1000m(b: &mut Criterion) {
 
 fn kitsune_256t_1m(b: &mut Criterion) {
     b.bench_function("kitsune-256t-1m-flume", |b| {
-        test_kitsune::<flume::Sender<u32>>(b, 256, 1)
+        test_kitsune::<parrot_flume::Sender<u32>>(b, 256, 1)
     });
     b.bench_function("kitsune-256t-1m-crossbeam", |b| {
         test_kitsune::<crossbeam_channel::Sender<u32>>(b, 256, 1)
@@ -447,7 +447,7 @@ fn kitsune_256t_1m(b: &mut Criterion) {
 
 fn kitsune_1t_1000m(b: &mut Criterion) {
     b.bench_function("kitsune-1t-1000m-flume", |b| {
-        test_kitsune::<flume::Sender<u32>>(b, 1, 1000)
+        test_kitsune::<parrot_flume::Sender<u32>>(b, 1, 1000)
     });
     b.bench_function("kitsune-1t-1000m-crossbeam", |b| {
         test_kitsune::<crossbeam_channel::Sender<u32>>(b, 1, 1000)
@@ -457,7 +457,7 @@ fn kitsune_1t_1000m(b: &mut Criterion) {
 
 fn kitsune_4t_10000m(b: &mut Criterion) {
     b.bench_function("kitsune-4t-10000m-flume", |b| {
-        test_kitsune::<flume::Sender<u32>>(b, 4, 10000)
+        test_kitsune::<parrot_flume::Sender<u32>>(b, 4, 10000)
     });
     b.bench_function("kitsune-4t-10000m-crossbeam", |b| {
         test_kitsune::<crossbeam_channel::Sender<u32>>(b, 4, 10000)
@@ -467,7 +467,7 @@ fn kitsune_4t_10000m(b: &mut Criterion) {
 
 fn robin_u_32t_1m(b: &mut Criterion) {
     b.bench_function("robin-u-32t-1m-flume", |b| {
-        test_robin_u::<flume::Sender<u32>>(b, 32, 1)
+        test_robin_u::<parrot_flume::Sender<u32>>(b, 32, 1)
     });
     b.bench_function("robin-u-32t-1m-crossbeam", |b| {
         test_robin_u::<crossbeam_channel::Sender<u32>>(b, 32, 1)
@@ -479,7 +479,7 @@ fn robin_u_32t_1m(b: &mut Criterion) {
 
 fn robin_u_4t_1000m(b: &mut Criterion) {
     b.bench_function("robin-u-4t-1000m-flume", |b| {
-        test_robin_u::<flume::Sender<u32>>(b, 4, 1000)
+        test_robin_u::<parrot_flume::Sender<u32>>(b, 4, 1000)
     });
     b.bench_function("robin-u-4t-1000m-crossbeam", |b| {
         test_robin_u::<crossbeam_channel::Sender<u32>>(b, 4, 1000)
@@ -491,7 +491,7 @@ fn robin_u_4t_1000m(b: &mut Criterion) {
 
 fn robin_b_32t_16m(b: &mut Criterion) {
     b.bench_function("robin-b-32t-16m-flume", |b| {
-        test_robin_b::<flume::Sender<u32>>(b, 32, 16)
+        test_robin_b::<parrot_flume::Sender<u32>>(b, 32, 16)
     });
     b.bench_function("robin-b-32t-16m-crossbeam", |b| {
         test_robin_b::<crossbeam_channel::Sender<u32>>(b, 32, 16)
@@ -503,7 +503,7 @@ fn robin_b_32t_16m(b: &mut Criterion) {
 
 fn robin_b_4t_1000m(b: &mut Criterion) {
     b.bench_function("robin-b-4t-1000m-flume", |b| {
-        test_robin_b::<flume::Sender<u32>>(b, 4, 1000)
+        test_robin_b::<parrot_flume::Sender<u32>>(b, 4, 1000)
     });
     b.bench_function("robin-b-4t-1000m-crossbeam", |b| {
         test_robin_b::<crossbeam_channel::Sender<u32>>(b, 4, 1000)
@@ -515,7 +515,7 @@ fn robin_b_4t_1000m(b: &mut Criterion) {
 
 fn mpsc_bounded_no_wait_4t(b: &mut Criterion) {
     b.bench_function("mpsc-bounded-no-wait-4t-flume", |b| {
-        test_mpsc_bounded_no_wait::<flume::Sender<u32>>(b, 4)
+        test_mpsc_bounded_no_wait::<parrot_flume::Sender<u32>>(b, 4)
     });
     b.bench_function("mpsc-bounded-no-wait-4t-crossbeam", |b| {
         test_mpsc_bounded_no_wait::<crossbeam_channel::Sender<u32>>(b, 4)
@@ -531,7 +531,7 @@ fn mpsc_bounded_4t(b: &mut Criterion) {
         let bound = *bound;
 
         b.bench_function(&format!("{}{}", text, "flume"), |b| {
-            test_mpsc_bounded::<flume::Sender<u32>>(b, bound, 4)
+            test_mpsc_bounded::<parrot_flume::Sender<u32>>(b, bound, 4)
         });
         b.bench_function(&format!("{}{}", text, "crossbeam"), |b| {
             test_mpsc_bounded::<crossbeam_channel::Sender<u32>>(b, bound, 4)

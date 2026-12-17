@@ -46,9 +46,6 @@ rustdoc-args = [
     "docsrs",
 ]
 
-[lib]
-name = "flume"
-
 [[bench]]
 name = "basic"
 harness = false

@@ -19,7 +19,7 @@
 //! ## Example
 //!
 //! ```
-//! let (tx, rx) = flume::unbounded();
+//! let (tx, rx) = parrot_flume::unbounded();
 //!
 //! tx.send(42).unwrap();
 //! assert_eq!(rx.recv().unwrap(), 42);
@@ -1230,7 +1230,7 @@ impl<T> Iterator for IntoIter<T> {
 ///
 /// # Examples
 /// ```
-/// let (tx, rx) = flume::unbounded();
+/// let (tx, rx) = parrot_flume::unbounded();
 ///
 /// tx.send(42).unwrap();
 /// assert_eq!(rx.recv().unwrap(), 42);
@@ -1263,7 +1263,7 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 ///
 /// # Examples
 /// ```
-/// let (tx, rx) = flume::bounded(32);
+/// let (tx, rx) = parrot_flume::bounded(32);
 ///
 /// for i in 1..33 {
 ///     tx.send(i).unwrap();

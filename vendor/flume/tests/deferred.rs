@@ -19,7 +19,7 @@ impl ArcWake for Count {
 
 #[test]
 fn cancelled_waiters_leave_live_receivers_for_delivery_and_disconnect() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let counts: Vec<_> = (0..6)
         .map(|_| Arc::new(Count(AtomicUsize::new(0))))
         .collect();
@@ -68,14 +68,14 @@ fn cancelled_waiters_leave_live_receivers_for_delivery_and_disconnect() {
         let waker = futures::task::waker_ref(&count);
         assert_eq!(
             receive.as_mut().poll(&mut Context::from_waker(&waker)),
-            Poll::Ready(Err(flume::RecvError::Disconnected))
+            Poll::Ready(Err(parrot_flume::RecvError::Disconnected))
         );
     }
 }
 
 #[test]
 fn cancelled_selected_receiver_hands_notification_to_next_waiter() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let first_calls = Arc::new(Count(AtomicUsize::new(0)));
     let second_calls = Arc::new(Count(AtomicUsize::new(0)));
     let first_waker = futures::task::waker_ref(&first_calls);
@@ -108,7 +108,7 @@ fn cancelled_selected_receiver_hands_notification_to_next_waiter() {
 
 #[test]
 fn spurious_repoll_does_not_duplicate_receiver_registration() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let waker = futures::task::noop_waker();
     let mut receive = Box::pin(rx.recv_async());
     let mut cx = Context::from_waker(&waker);
@@ -123,7 +123,7 @@ fn spurious_repoll_does_not_duplicate_receiver_registration() {
     tx.try_send(2).unwrap();
     assert_eq!(
         tx.try_send(3),
-        Err(flume::TrySendError::Full(3)),
+        Err(parrot_flume::TrySendError::Full(3)),
         "one task must not leave duplicate reservations after spurious polls"
     );
     assert_eq!(receive.as_mut().poll(&mut cx), Poll::Ready(Ok(2)));
@@ -132,7 +132,7 @@ fn spurious_repoll_does_not_duplicate_receiver_registration() {
 
 #[test]
 fn message_committed_during_waker_replacement_is_received() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let old_waker = futures::task::noop_waker();
     let mut receive = Box::pin(rx.recv_async());
     assert!(receive
@@ -218,7 +218,7 @@ fn isolation_rejects_zero_case_execution() {
 }
 
 struct Reenter {
-    receiver: flume::Receiver<u64>,
+    receiver: parrot_flume::Receiver<u64>,
     calls: AtomicUsize,
     consume: bool,
 }
@@ -238,7 +238,7 @@ fn ordinary_send_callback_can_consume_committed_message() {
     isolated(
         "ordinary_send_callback_can_consume_committed_message",
         || {
-            let (tx, rx) = flume::bounded(1);
+            let (tx, rx) = parrot_flume::bounded(1);
             let observer = Arc::new(Reenter {
                 receiver: rx.clone(),
                 calls: AtomicUsize::new(0),
@@ -262,7 +262,7 @@ fn cancellation_handoff_callback_can_consume_committed_message() {
     isolated(
         "cancellation_handoff_callback_can_consume_committed_message",
         || {
-            let (tx, rx) = flume::bounded(1);
+            let (tx, rx) = parrot_flume::bounded(1);
             let observer = Arc::new(Reenter {
                 receiver: rx.clone(),
                 calls: AtomicUsize::new(0),
@@ -292,7 +292,7 @@ fn cancellation_handoff_callback_can_consume_committed_message() {
 #[test]
 fn pending_sender_callback_can_query_channel() {
     isolated("pending_sender_callback_can_query_channel", || {
-        let (tx, rx) = flume::bounded(0);
+        let (tx, rx) = parrot_flume::bounded(0);
         let observer = Arc::new(Reenter {
             receiver: rx.clone(),
             calls: AtomicUsize::new(0),
@@ -316,7 +316,7 @@ fn pending_sender_callback_can_query_channel() {
 #[test]
 fn disconnect_callback_can_query_channel() {
     isolated("disconnect_callback_can_query_channel", || {
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = parrot_flume::bounded(1);
         let observer = Arc::new(Reenter {
             receiver: rx.clone(),
             calls: AtomicUsize::new(0),
@@ -332,14 +332,14 @@ fn disconnect_callback_can_query_channel() {
         assert_eq!(observer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             receive.as_mut().poll(&mut Context::from_waker(&waker)),
-            Poll::Ready(Err(flume::RecvError::Disconnected))
+            Poll::Ready(Err(parrot_flume::RecvError::Disconnected))
         );
     });
 }
 
 #[test]
 fn notification_guard_defers_callback_until_after_commit() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let calls = Arc::new(Count(AtomicUsize::new(0)));
     let waker = futures::task::waker_ref(&calls);
     let mut receive = Box::pin(rx.recv_async());
@@ -358,7 +358,7 @@ fn notification_guard_defers_callback_until_after_commit() {
 
 #[test]
 fn stream_waiters_are_all_notified_without_duplicate_delivery() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let calls = Arc::new(Count(AtomicUsize::new(0)));
     let waker = futures::task::waker_ref(&calls);
     let mut a = rx.stream();
@@ -390,21 +390,21 @@ fn stream_waiters_are_all_notified_without_duplicate_delivery() {
 
 #[test]
 fn full_and_disconnected_return_the_original_payload() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     tx.try_send(1).unwrap();
     let (result, wakes) = tx.try_send_deferred(2);
-    assert_eq!(result, Err(flume::TrySendError::Full(2)));
+    assert_eq!(result, Err(parrot_flume::TrySendError::Full(2)));
     drop(wakes);
     assert_eq!(rx.try_recv().unwrap(), 1);
     drop(rx);
     let (result, wakes) = tx.try_send_deferred(3);
-    assert_eq!(result, Err(flume::TrySendError::Disconnected(3)));
+    assert_eq!(result, Err(parrot_flume::TrySendError::Disconnected(3)));
     drop(wakes);
 }
 
 #[test]
 fn notification_can_consume_the_committed_message_reentrantly() {
-    struct Receiver(flume::Receiver<u64>, AtomicUsize);
+    struct Receiver(parrot_flume::Receiver<u64>, AtomicUsize);
     impl ArcWake for Receiver {
         fn wake_by_ref(this: &Arc<Self>) {
             if let Ok(value) = this.0.try_recv() {
@@ -412,7 +412,7 @@ fn notification_can_consume_the_committed_message_reentrantly() {
             }
         }
     }
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let observer = Arc::new(Receiver(rx.clone(), AtomicUsize::new(0)));
     let waker = futures::task::waker_ref(&observer);
     let mut receive = Box::pin(rx.recv_async());
@@ -436,7 +436,7 @@ fn panicking_waiter_does_not_suppress_other_waiters() {
             panic!("requested wake failure");
         }
     }
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let panics = Arc::new(Panic);
     let counts = Arc::new(Count(AtomicUsize::new(0)));
     let bad = futures::task::waker_ref(&panics);
@@ -475,7 +475,7 @@ fn panicking_waker_destructor_does_not_suppress_other_waiters() {
             panic!("requested waker destructor failure");
         }
     }
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     let bad = futures::task::waker(Arc::new(DropPanic));
     let counts = Arc::new(Count(AtomicUsize::new(0)));
     let good = futures::task::waker_ref(&counts);

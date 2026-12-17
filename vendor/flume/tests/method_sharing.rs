@@ -1,5 +1,5 @@
 #[cfg(feature = "async")]
-use flume::*;
+use parrot_flume::*;
 
 #[cfg(feature = "async")]
 #[test]

@@ -21,7 +21,7 @@ impl ArcWake for Count {
 
 #[test]
 fn disconnect_defers_callbacks_and_returns_pending_send_without_refilling() {
-    let (sender, receiver) = flume::bounded(1);
+    let (sender, receiver) = parrot_flume::bounded(1);
     sender.try_send(11).unwrap();
     let calls = Arc::new(Count(AtomicUsize::new(0)));
     let waker = waker_ref(&calls);
@@ -43,13 +43,13 @@ fn disconnect_defers_callbacks_and_returns_pending_send_without_refilling() {
     assert_eq!(calls.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
-        Poll::Ready(Err(flume::SendError(22)))
+        Poll::Ready(Err(parrot_flume::SendError(22)))
     );
 }
 
 #[test]
 fn disconnect_notifies_receivers_and_leaves_committed_values_readable() {
-    let (sender, receiver) = flume::bounded(1);
+    let (sender, receiver) = parrot_flume::bounded(1);
     let calls = Arc::new(Count(AtomicUsize::new(0)));
     let waker = waker_ref(&calls);
     let mut pending = Box::pin(receiver.recv_async());
@@ -63,23 +63,23 @@ fn disconnect_notifies_receivers_and_leaves_committed_values_readable() {
     assert_eq!(calls.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
-        Poll::Ready(Err(flume::RecvError::Disconnected))
+        Poll::Ready(Err(parrot_flume::RecvError::Disconnected))
     );
     assert_eq!(
         sender.try_send(33),
-        Err(flume::TrySendError::Disconnected(33))
+        Err(parrot_flume::TrySendError::Disconnected(33))
     );
 
-    let (sender, receiver) = flume::bounded(1);
+    let (sender, receiver) = parrot_flume::bounded(1);
     sender.try_send(44).unwrap();
     drop(receiver.disconnect_deferred());
     assert_eq!(receiver.try_recv(), Ok(44));
-    assert_eq!(receiver.try_recv(), Err(flume::TryRecvError::Disconnected));
+    assert_eq!(receiver.try_recv(), Err(parrot_flume::TryRecvError::Disconnected));
 }
 
 #[test]
 fn dropping_last_receiver_does_not_commit_a_pending_send() {
-    let (sender, receiver) = flume::bounded(1);
+    let (sender, receiver) = parrot_flume::bounded(1);
     sender.try_send(55).unwrap();
     let mut pending = Box::pin(sender.send_async(66));
     let waker = noop_waker();
@@ -92,6 +92,6 @@ fn dropping_last_receiver_does_not_commit_a_pending_send() {
     assert_eq!(sender.len(), 0);
     assert_eq!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
-        Poll::Ready(Err(flume::SendError(66)))
+        Poll::Ready(Err(parrot_flume::SendError(66)))
     );
 }

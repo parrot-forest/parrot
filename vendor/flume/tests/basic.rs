@@ -1,4 +1,4 @@
-use flume::*;
+use parrot_flume::*;
 use std::time::{Duration, Instant};
 
 #[test]

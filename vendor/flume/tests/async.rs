@@ -1,6 +1,6 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
-    flume::*,
+    parrot_flume::*,
     futures::task::{Context, Poll, Waker},
     futures::{stream::FuturesUnordered, Future, StreamExt},
     std::{
@@ -132,7 +132,7 @@ async fn r#async_send_1_million_no_drop_or_reorder() {
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_async_receivers() {
-    let (tx, rx) = flume::unbounded();
+    let (tx, rx) = parrot_flume::unbounded();
     let rx = &rx;
     let sender = tokio::spawn(async move {
         for id in 0..100_000 {
@@ -166,7 +166,7 @@ async fn parallel_async_receivers() {
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 #[test]
 fn change_waker() {
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = parrot_flume::bounded(1);
     tx.send(()).unwrap();
 
     struct DebugWaker(Arc<AtomicUsize>, Waker);
@@ -238,17 +238,17 @@ fn change_waker() {
 #[test]
 fn spsc_single_threaded_value_ordering() {
     async fn test() {
-        let (tx, rx) = flume::bounded(4);
+        let (tx, rx) = parrot_flume::bounded(4);
         tokio::join!(producer(tx), consumer(rx));
     }
 
-    async fn producer(tx: flume::Sender<usize>) {
+    async fn producer(tx: parrot_flume::Sender<usize>) {
         for i in 0..100 {
             tx.send_async(i).await.unwrap();
         }
     }
 
-    async fn consumer(rx: flume::Receiver<usize>) {
+    async fn consumer(rx: parrot_flume::Receiver<usize>) {
         let mut expected = 0;
         while let Ok(value) = rx.recv_async().await {
             assert_eq!(value, expected);
