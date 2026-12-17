@@ -91,3 +91,55 @@ impl TypedChannelState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt(channel: &TypedChannelState) -> StartupReceipt {
+        StartupReceipt {
+            path: "/same".into(),
+            first: channel.first.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_first_outcome_is_permanent_after_retirement() {
+        use StartupState::*;
+        for first in [Ready, Failed, Stopped, Replaced] {
+            let state = TypedChannelState::default();
+            let observer = receipt(&state);
+            state.publish_startup(Accepted);
+            assert_eq!(observer.state(), Accepted);
+            state.publish_startup(first);
+            for later in [Ready, Failed, Stopped, Replaced] {
+                state.publish_startup(later);
+            }
+            state.seal();
+            drop(state);
+            assert_eq!(observer.wait_until(Instant::now()).await, Ok(first));
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_stop_and_ready_agree_for_every_observer() {
+        use StartupState::*;
+        for _ in 0..64 {
+            let state = TypedChannelState::default();
+            let observer = receipt(&state);
+            let other = observer.clone();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    state.publish_startup(Ready);
+                });
+                start.wait();
+                state.seal();
+            });
+            let result = observer.state();
+            assert!(matches!(result, Ready | Stopped));
+            assert_eq!(other.wait_until(Instant::now()).await, Ok(result));
+        }
+    }
+}
