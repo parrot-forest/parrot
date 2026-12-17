@@ -1,7 +1,7 @@
 //! Tests for the array channel flavor.
 
-extern crate parrot_flume as flume;
 extern crate crossbeam_utils;
+extern crate parrot_flume as flume;
 extern crate rand;
 
 use std::any::Any;

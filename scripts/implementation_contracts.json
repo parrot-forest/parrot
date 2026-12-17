@@ -1,7 +1,7 @@
 {
   "schema": "parrot-implementation-contracts-v1",
   "documents": {
-    "DEV_00": {"path": "protocol/contracts/DEV_00_总体测试与验收计划.md", "sha256": "2e27e200ce2fedd7dc6ed37df39065f41daa04a4f9abbf54f770b2caee9dde54", "supplemental": ["TOPOLOGY", "FAULTS", "REGRESSION", "PROCESS", "METRICS"]},
+    "DEV_00": {"path": "protocol/contracts/DEV_00_总体测试与验收计划.md", "sha256": "c44d881df07aef4f5ab2d493682ae897d63a36e1d89b871f124d56294d6ca75e", "supplemental": ["TOPOLOGY", "FAULTS", "REGRESSION", "PROCESS", "METRICS"]},
     "DEV_01": {"path": "protocol/contracts/DEV_01_P1_远程实现开发文档.md", "sha256": "7e6a5337a663b6d3d79e567199d48ae2bed37aaad5bb6e5de3406785a9fbfbfa", "supplemental": ["EXIT"]},
     "DEV_02": {"path": "protocol/contracts/DEV_02_P2_集群核心开发文档.md", "sha256": "a3f20d85c1b4108ff7d0daadb1d6bfed24efb63ddfdc9cdffb4106f9edeed72d", "supplemental": ["EXIT"]},
     "DEV_03": {"path": "protocol/contracts/DEV_03_P3_边缘与桥开发文档.md", "sha256": "9b29436886646fcf71de918c0741014963237cf03320bbc43a0eb8fbd1dfcdcf", "supplemental": ["EXIT"]},
