@@ -28,6 +28,8 @@ mod business_drain;
 pub(crate) mod diagnostic;
 pub use diagnostic::{ExecutionOutcome, FailureKind, RequestFailure, RequestStage};
 mod retirement;
+mod replay;
+pub use replay::{ReplaySafety, RetryPlan};
 pub(crate) mod wait_policy;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub(crate) use retirement::wait_by_status;
@@ -499,6 +501,15 @@ pub trait ActorRefExt: ActorRef {
             .await;
             msg.finish(result)
         }))
+    }
+
+    /// Retry under a single absolute deadline with explicit replay safety.
+    fn ask_with_retry<'a, M: Message + Clone + Sync>(
+        &'a self,
+        msg: M,
+        plan: RetryPlan<M>,
+    ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>> {
+        replay::execute(self, msg, plan)
     }
 
     /// Ask with explicit replay consent. `MessageOptions::retry_policy` sets the
