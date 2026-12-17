@@ -153,7 +153,10 @@ macro_rules! decline {
         let client = WorkerRef(raw);
         assert!(client.read().await.is_err());
         assert!(matches!(
-            client.0.wait_retirement_until(Instant::now()+Duration::from_secs(3)).await,
+            client
+                .0
+                .wait_retirement_until(Instant::now() + Duration::from_secs(3))
+                .await,
             RetirementStatus::Retired(Ok(()))
         ));
         assert_eq!(declined.hooks.load(Ordering::SeqCst), 0);
@@ -187,7 +190,11 @@ async fn method_actix_generation() {
     .await
     .unwrap();
     system.as_ref().clone().shutdown().await.unwrap();
-    let rejected = Arc::new(parrot::actix::ActixActorSystem::with_arbiter_count(1).await.unwrap());
+    let rejected = Arc::new(
+        parrot::actix::ActixActorSystem::with_arbiter_count(1)
+            .await
+            .unwrap(),
+    );
     decline!(rejected);
     assert!(matches!(rejected.as_ref().clone().shutdown().await,
         Err(SystemError::ActorError(ActorError::InitializationError(detail))) if detail=="declined"));
