@@ -22,6 +22,24 @@ impl Count {
     async fn read(&self, state:&u32) -> u32 { *state }
 }
 """
+RUNTIME = """
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn counter() {
+    let system = bird::thread::ThreadActorSystem::try_shared(Default::default()).unwrap();
+    let result = async {
+        let raw = system.spawn_typed::<_,CountRequest>(CountManaged::from(Count),"/test").await?;
+        let client = CountRef(raw);
+        client.add(2).await?;
+        let first = client.read().await?;
+        client.add(3).await?;
+        let second = client.read().await?;
+        client.0.stop().await?;
+        Ok::<_,bird::api::errors::ActorError>((first,second))
+    }.await;
+    system.shutdown_internal().await.unwrap();
+    assert_eq!(result.unwrap(),(2,5));
+}
+"""
 SHARED = """
 mod next {
     use super::{actor,ActorResult};
@@ -73,7 +91,8 @@ edition = "2024"
     (directory / "Cargo.toml").write_text(manifest)
     (directory / "src/lib.rs").write_text(source)
     subprocess.run(["cargo", "generate-lockfile", "--quiet", "--offline"], cwd=directory, check=True)
-    command = ["cargo", "test", "--lib"] if name == "wire" else ["cargo", "check"]
+    execute = name in {"wire", "counter"}
+    command = ["cargo", "test", "--lib"] if execute else ["cargo", "check"]
     result = subprocess.run([*command, "--offline", "--locked", "--message-format=json"],
                             cwd=directory, capture_output=True, text=True)
     errors = []
@@ -85,7 +104,7 @@ edition = "2024"
     spans = [span["line_start"] for e in errors if expected in e["rendered"]
              for span in e["spans"] if span["file_name"] == "src/lib.rs" and span["is_primary"]]
     if (result.returncode != (101 if expected else 0) or (expected and not spans)
-            or (name == "wire" and "1 passed" not in result.stdout)):
+            or (execute and "1 passed" not in result.stdout)):
         raise SystemExit(name + "\n" + result.stderr[-800:] + "\n" +
                          "\n".join(e["rendered"] for e in errors)[:1800])
     return {"name": name, "expected": expected, "primary_lines": spans, "exit_code": result.returncode,
@@ -94,6 +113,8 @@ edition = "2024"
 
 
 def run(base):
+    yield probe(base, "counter", CODE + RUNTIME, plain=True,
+                extra='tokio = {version="1",features=["macros","rt-multi-thread"]}')
     yield probe(base, "plain", CODE, plain=True)
     yield probe(base, "alias", CODE)
     yield probe(base, "private-shared", CODE + SHARED)
