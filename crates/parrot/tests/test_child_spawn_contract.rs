@@ -821,6 +821,9 @@ async fn child_capacity_rejects_overflow_and_is_reusable_after_retirement() {
     assert_eq!(sys.status().active_actors, 0);
     sys.shutdown().await.unwrap();
 }
+#[path = "support/shard_fixture.rs"]
+mod shard_fixture;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_ownership_works_with_all_thread_parent_schedulers() {
     use parrot::thread::config::{SchedulingMode, ThreadActorConfig};
@@ -833,6 +836,7 @@ async fn child_ownership_works_with_all_thread_parent_schedulers() {
             affinity_key: "tree".into(),
         },
     ] {
+        let _fixture = shard_fixture::acquire(matches!(mode, SchedulingMode::Sharded { .. })).await;
         let sys = parrot::thread::ThreadActorSystem::shared(Default::default());
         let (spec, mut events) = spec();
         let child_spec = spec.child("child");
@@ -1106,6 +1110,7 @@ mod native_descendant_sources {
         fail: bool,
         system_stop: bool,
     ) {
+        let _fixture = super::shard_fixture::acquire(engine == 2).await;
         let state = Arc::new(State {
             factory,
             fail,

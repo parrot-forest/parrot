@@ -227,6 +227,9 @@ impl ActixEngineExt for ActixNode {
         Some(Ok(Box::new(self.value)))
     }
 }
+#[path = "support/shard_fixture.rs"]
+mod shard_fixture;
+
 enum Engine {
     Thread(Arc<parrot::thread::ThreadActorSystem>),
     Actix(Box<parrot::actix::ActixActorSystem>),
@@ -552,6 +555,7 @@ async fn pending_dynamic_initializer_and_admitted_request_survive_resume() {
     }
 }
 async fn pending_handler(actix: bool, mode: usize, factory: bool) {
+    let _fixture = crate::shard_fixture::acquire(mode == 2).await;
     let e = Engine::with_settings(actix, mode, Duration::from_secs(3)).await;
     let root = e.root().await;
     let stats = Arc::new(Stats::default());
@@ -1073,6 +1077,7 @@ async fn dynamic_escalation_resume_does_not_consume_later_factory_restart_budget
 async fn direct_dynamic_roots_apply_resume_without_a_fabricated_parent() {
     for actix in [false, true] {
         for mode in if actix { vec![0] } else { vec![0, 1, 2] } {
+            let _fixture = crate::shard_fixture::acquire(mode == 2).await;
             let e = Engine::with_settings(actix, mode, Duration::from_secs(3)).await;
             let stats = Arc::new(Stats::default());
             let parent: BoxedActorRef = match &e {
@@ -1177,6 +1182,7 @@ struct BatchHold(Arc<Hold>);
 #[actix::test]
 async fn real_multi_message_batch_survives_escalation_in_every_thread_scheduler() {
     for mode in [0, 1, 2] {
+        let _fixture = crate::shard_fixture::acquire(mode == 2).await;
         let e = Engine::with_settings(false, mode, Duration::from_secs(3)).await;
         let stats = Arc::new(Stats::default());
         let init = Arc::new(Hold::default());
@@ -1290,6 +1296,7 @@ mod native_sources {
     }
     async fn run(mode: usize, factory: bool, fail: bool, hostile: bool, tell: bool) {
         logging();
+        let _fixture = crate::shard_fixture::acquire(mode == 2).await;
         let e = Engine::with_settings(mode == 3, mode, Duration::from_secs(3)).await;
         let root = e.root().await;
         let source = Arc::new(Source {
@@ -1538,6 +1545,7 @@ mod initialization_sources {
     }
     async fn run(mode: usize, factory: bool, fail: bool, hostile: bool) {
         native_sources::logging();
+        let _fixture = crate::shard_fixture::acquire(mode == 2).await;
         let e = Engine::with_settings(mode == 3, mode, Duration::from_secs(3)).await;
         let root = e.root().await;
         let stats = Arc::new(Stats::default());
@@ -1761,6 +1769,7 @@ mod batch_sources {
     }
     async fn run(mode: usize, eligible: bool, fail: bool, hostile: bool) {
         native_sources::logging();
+        let _fixture = crate::shard_fixture::acquire(mode == 2).await;
         let e = Engine::with_settings(false, mode, Duration::from_secs(3)).await;
         let init = Arc::new(Hold::default());
         let counts = Arc::new(Counts {
@@ -1965,6 +1974,7 @@ mod native_recovery_sources {
     }
     async fn run(mode: usize, factory: bool, fail: bool, hostile: bool) {
         native_sources::logging();
+        let _fixture = crate::shard_fixture::acquire(mode == 2).await;
         let e = Engine::with_settings(mode == 3, mode, Duration::from_secs(3)).await;
         let root = e.root().await;
         let parent_stats = Arc::new(Stats::default());

@@ -33,6 +33,16 @@ mod application_inbox;
 #[path = "cloud_proxy/inbox_inspection.rs"]
 mod inbox_inspection;
 
+// Each real proxy can start one runtime per CPU in this test process.
+// Acquire before setup so wire, storage and shutdown deadlines are unchanged.
+async fn proxy_fixture() -> tokio::sync::SemaphorePermit<'static> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    tokio::time::timeout(Duration::from_secs(600), SLOTS.acquire())
+        .await
+        .expect("cloud proxy fixture stalled")
+        .unwrap()
+}
+
 fn unique() -> String {
     diagnostic::optional_init();
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -238,6 +248,7 @@ impl LocalLookup for HeldLookup {
 
 #[tokio::test]
 async fn ack_watchdog_rejects_active_retries_without_progress_then_observes_exact_delivery() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let target_id = unique();
     let (engine, remote) = source(&unique()).await;
@@ -419,6 +430,7 @@ fn manifest_rejects_bad_proxy_config_and_ambiguous_stream_ownership() {
 
 #[tokio::test]
 async fn proxy_transport_mismatch_fails_assembly_before_storage_and_allows_corrected_retry() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let mut c = config(&s, "tcp://peer@127.0.0.1:12345".into());
@@ -457,6 +469,7 @@ async fn proxy_transport_mismatch_fails_assembly_before_storage_and_allows_corre
 
 #[tokio::test]
 async fn manifest_proxy_persists_offline_and_reassembles_into_transactional_delivery() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let id = unique();
     let target_id = unique();
@@ -536,6 +549,7 @@ async fn manifest_proxy_persists_offline_and_reassembles_into_transactional_deli
 
 #[tokio::test]
 async fn failed_drain_closes_admission_and_stop_preserves_pending_work() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let c = config(&s, format!("mem://{}", unique()));
     let (engine, remote) = source(&unique()).await;
@@ -558,6 +572,7 @@ async fn failed_drain_closes_admission_and_stop_preserves_pending_work() {
 
 #[tokio::test]
 async fn factory_requires_remote_and_rolls_back_started_proxy_on_later_failure() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let c = config(&s, format!("mem://{}", unique()));
     let mut m = manifest(&c);
@@ -759,6 +774,7 @@ parrot_api::message::inventory::submit! {
 
 #[tokio::test]
 async fn proxy_rejections_preserve_order_and_registered_business_messages_use_original_codec() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let target_id = unique();
     let mut c = config(&s, format!("mem://{target_id}"));
@@ -833,6 +849,7 @@ async fn proxy_rejections_preserve_order_and_registered_business_messages_use_or
 #[tokio::test]
 #[ignore = "five-minute real TCP disconnect with continuous durable production; run explicitly with --ignored --nocapture"]
 async fn cloud_proxy_offline_five_minutes_reconnects_without_loss_or_duplicate_state() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let target_id = unique();
     let inbox_dir = s.0.join("inbox");
@@ -923,6 +940,7 @@ async fn cloud_proxy_offline_five_minutes_reconnects_without_loss_or_duplicate_s
 
 #[tokio::test]
 async fn wire_batch_reports_each_outcome_and_replays_only_accepted_items_in_order() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let target_id = unique();
     let mut c = config(&s, format!("mem://{target_id}"));
@@ -1033,6 +1051,7 @@ async fn wire_batch_reports_each_outcome_and_replays_only_accepted_items_in_orde
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_local_and_wire_requests_automatically_share_syncs_and_recover_exact_history() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let (client_engine, client) = source(&unique()).await;
@@ -1146,6 +1165,7 @@ async fn ordinary_local_and_wire_requests_automatically_share_syncs_and_recover_
 
 #[tokio::test]
 async fn queued_drain_is_a_batch_barrier_and_cannot_acknowledge_later_business() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let mut c = config(&s, format!("mem://{}", unique()));
     c.group_commit_interval_ms = 100;
@@ -1211,6 +1231,7 @@ async fn queued_drain_is_a_batch_barrier_and_cannot_acknowledge_later_business()
 
 #[tokio::test]
 async fn oversized_proxy_delivery_is_rejected_before_mailbox_acceptance() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let c = config(&s, format!("mem://{}", unique()));
@@ -1238,6 +1259,7 @@ async fn oversized_proxy_delivery_is_rejected_before_mailbox_acceptance() {
 
 #[tokio::test]
 async fn aggregate_admission_bounds_a_real_proxy_backlog_and_drain_rejects_queued_business() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let mut c = config(&s, format!("mem://{}", unique()));
@@ -1329,6 +1351,7 @@ async fn aggregate_admission_bounds_a_real_proxy_backlog_and_drain_rejects_queue
 
 #[tokio::test]
 async fn wire_request_and_batch_limits_reject_before_wal_and_release_charge_for_next_requests() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let (client_engine, client) = source(&unique()).await;
@@ -1426,6 +1449,7 @@ fn keyed(id: &str, value: u64) -> CloudProxySubmitIdempotent {
 #[tokio::test]
 async fn keyed_manifest_wire_retries_survive_lost_reply_ack_gc_and_reassembly_without_duplicate_history(
 ) {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let target_id = unique();
     let mut c = config(&s, format!("mem://{target_id}"));
@@ -1567,6 +1591,7 @@ async fn keyed_manifest_wire_retries_survive_lost_reply_ack_gc_and_reassembly_wi
 
 #[tokio::test]
 async fn keyed_request_ids_participate_in_admission_and_disabled_mode_fails_before_queueing() {
+    let _fixture = proxy_fixture().await;
     let s = Scratch::new();
     let (engine, remote) = source(&unique()).await;
     let mut c = config(&s, format!("mem://{}", unique()));

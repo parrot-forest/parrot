@@ -31,20 +31,9 @@ const CREATION_WAIT: Duration = Duration::from_millis(800);
 mod dynamic_stream;
 mod reconstruction;
 
-// A sharded system starts one Tokio reactor per available CPU. Bound simultaneous
-// fixtures before their clocks start, leaving the real shard count and deadlines intact.
-pub(crate) async fn shard_fixture(sharded: bool) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    if !sharded {
-        return None;
-    }
-    Some(
-        tokio::time::timeout(Duration::from_secs(120), SLOTS.acquire())
-            .await
-            .expect("sharded fixture stalled")
-            .unwrap(),
-    )
-}
+#[path = "../tests/support/shard_fixture.rs"]
+mod shard_fixture;
+pub(crate) use shard_fixture::acquire as shard_fixture;
 
 #[derive(Default)]
 struct Plan {
