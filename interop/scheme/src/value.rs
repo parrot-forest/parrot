@@ -2,6 +2,10 @@ use crate::{Datum, Error, Result};
 
 /// The first protocol supports only exact i64, booleans, text, bytes and proper lists.
 pub(crate) fn check(input: &Datum) -> Result<()> {
+    bounded(input, 4096, 65536)
+}
+
+pub(crate) fn bounded(input: &Datum, mut nodes: usize, mut bytes: usize) -> Result<()> {
     fn visit(value: &Datum, depth: usize, remaining: &mut usize, bytes: &mut usize) -> Result<()> {
         if depth > 32 || *remaining == 0 {
             return Err(Error::Limit);
@@ -30,5 +34,5 @@ pub(crate) fn check(input: &Datum) -> Result<()> {
         *bytes = bytes.checked_sub(len).ok_or(Error::Limit)?;
         Ok(())
     }
-    visit(input, 0, &mut 4096, &mut 65536)
+    visit(input, 0, &mut nodes, &mut bytes)
 }

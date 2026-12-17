@@ -1,6 +1,8 @@
 //! Optional in-process Scheme host. Only register trusted code.
 //! Every invocation gets a fresh VM and a closed set of capabilities.
+mod contract;
 mod runtime;
+pub use contract::{Access, Binding, Contract, Schema};
 mod value;
 
 use parrot_api::{
@@ -26,6 +28,7 @@ pub enum Error {
     InvalidValue,
     Limit,
     Cycle,
+    Busy,
     Revoked,
     Deadline,
     /// Work has already been dispatched. Do not automatically retry writes.
@@ -50,7 +53,7 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Call,
     Ask,
     Tell,
@@ -60,6 +63,8 @@ type Reply = Pin<Box<dyn Future<Output = Result<Datum>> + Send>>;
 type Handler = dyn Fn(Context, Datum) -> Reply + Send + Sync;
 
 struct Operation {
+    contract: Contract,
+    permits: tokio::sync::Semaphore,
     mode: Mode,
     handler: Arc<Handler>,
     downstream: BTreeSet<String>,
@@ -74,7 +79,13 @@ impl Registry {
         Self::default()
     }
 
-    fn bind(&mut self, key: &str, mode: Mode, handler: Arc<Handler>) -> Result<()> {
+    fn bind(&mut self, binding: Binding<'_>, mode: Mode, handler: Arc<Handler>) -> Result<()> {
+        let Binding { key, contract } = binding;
+        contract.validate()?;
+        if mode == Mode::Tell && (contract.access == Access::Read ||
+            !matches!(contract.output, Schema::Portable | Schema::Bool)) {
+            return Err(Error::InvalidValue);
+        }
         let (name, version) = key.split_once("/v").ok_or(Error::InvalidKey)?;
         if key.len() > 128
             || !name.contains('.')
@@ -97,6 +108,8 @@ impl Registry {
             key.to_owned(),
             Operation {
                 mode,
+                permits: tokio::sync::Semaphore::new(contract.max_concurrent),
+                contract,
                 handler,
                 downstream: BTreeSet::new(),
             },
@@ -105,16 +118,16 @@ impl Registry {
     }
 
     /// Short nonblocking functions only. Use an isolated pool for blocking code.
-    pub fn function(
+    pub fn function<'a>(
         &mut self,
-        key: &str,
+        key: impl Into<Binding<'a>>,
         f: impl Fn(Datum) -> Result<Datum> + Send + Sync + 'static,
     ) -> Result<()> {
         self.service(key, move |_, value| std::future::ready(f(value)))
     }
 
     /// Register a leaf service. Its context has no outgoing capabilities.
-    pub fn service<F, Fut>(&mut self, key: &str, f: F) -> Result<()>
+    pub fn service<'a, F, Fut>(&mut self, key: impl Into<Binding<'a>>, f: F) -> Result<()>
     where
         F: Fn(Context, Datum) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Datum>> + Send + 'static,
@@ -124,17 +137,20 @@ impl Registry {
 
     /// Dependencies must already exist. Each call receives the intersection
     /// of these keys and its caller's grant. Registration is atomic on failure.
-    pub fn service_with<F, Fut>(&mut self, key: &str, grants: &[&str], f: F) -> Result<()>
+    pub fn service_with<'a, F, Fut>(&mut self, key: impl Into<Binding<'a>>, grants: &[&str], f: F) -> Result<()>
     where
         F: Fn(Context, Datum) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Datum>> + Send + 'static,
     {
-        if grants.iter().any(|k| !self.0.contains_key(*k)) {
+        let binding = key.into();
+        let key = binding.key;
+        if grants.iter().any(|k| self.0.get(*k).is_none_or(|op|
+            binding.contract.access == Access::Read && op.contract.access == Access::Write)) {
             return Err(Error::Denied);
         }
         let downstream = grants.iter().map(|name| name.to_string()).collect();
         self.bind(
-            key,
+            binding,
             Mode::Call,
             Arc::new(move |ctx, value| Box::pin(f(ctx, value))),
         )?;
@@ -144,11 +160,12 @@ impl Registry {
 
     /// Register trusted Scheme source under a versioned key. Source is
     /// immutable for this generation and never taken from message data.
-    pub fn scheme(&mut self, key: &str, grants: &[&str], source: &str) -> Result<()> {
+    pub fn scheme<'a>(&mut self, key: impl Into<Binding<'a>>, grants: &[&str], source: &str) -> Result<()> {
         if source.len() > 64 << 10 {
             return Err(Error::Limit);
         }
-        let name = Arc::<str>::from(key);
+        let key = key.into();
+        let name = Arc::<str>::from(key.key);
         let source = Arc::<str>::from(source);
         self.service_with(key, grants, move |ctx, input| {
             let name = name.clone();
@@ -157,9 +174,9 @@ impl Registry {
         })
     }
 
-    pub fn ask<A, M>(
+    pub fn ask<'a, A, M>(
         &mut self,
-        key: &str,
+        key: impl Into<Binding<'a>>,
         target: TypedActorRef<A, M>,
         decode: fn(Datum) -> Result<M>,
         encode: fn(M::Result) -> Result<Datum>,
@@ -169,7 +186,7 @@ impl Registry {
         M: ParrotMsgVariant<A>,
     {
         self.bind(
-            key,
+            key.into(),
             Mode::Ask,
             Arc::new(move |ctx, value| {
                 let target = target.clone();
@@ -187,9 +204,9 @@ impl Registry {
     }
 
     /// Returns Scheme #t on admission, not on completion.
-    pub fn tell<A, M>(
+    pub fn tell<'a, A, M>(
         &mut self,
-        key: &str,
+        key: impl Into<Binding<'a>>,
         target: TypedActorRef<A, M>,
         decode: fn(Datum) -> Result<M>,
     ) -> Result<()>
@@ -198,7 +215,7 @@ impl Registry {
         M: ParrotMsgVariant<A>,
     {
         self.bind(
-            key,
+            key.into(),
             Mode::Tell,
             Arc::new(move |ctx, value| {
                 let target = target.clone();
@@ -227,6 +244,11 @@ pub struct Host {
 }
 
 impl Host {
+    /// Only the trusted host can inspect all bindings.
+    pub fn describe(&self, key: &str) -> Option<(Mode, &Contract)> {
+        self.ops.get(key).map(|op| (op.mode, &op.contract))
+    }
+
     pub fn scope(&self, keys: &[&str], deadline: Instant) -> Result<Context> {
         let ctx = Context {
             ops: self.ops.clone(),
@@ -313,7 +335,8 @@ impl Context {
         if self.path.len() >= 8 {
             return Err(Error::Limit);
         }
-        value::check(&value)?;
+        op.contract.check(&op.contract.input, &value)?;
+        let _permit = op.permits.try_acquire().map_err(|_| Error::Busy)?;
         let mut child = self.clone();
         child.allowed.retain(|key| op.downstream.contains(key));
         child.path.push(key);
@@ -322,7 +345,7 @@ impl Context {
         if self.remaining().is_err() {
             return Err(Error::OutcomeUnknown);
         }
-        value::check(&result)?;
+        op.contract.check(&op.contract.output, &result)?;
         Ok(result)
     }
 }
