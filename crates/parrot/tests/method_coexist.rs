@@ -84,6 +84,18 @@ macro_rules! dynamic {
 dynamic!(threads,thread,"thread");
 dynamic!(actix_peer,actix,"actix");
 
+impl actix_peer::Dynamic {
+    fn handle_message_engine(&mut self,_:BoxedMessage,_:&mut <Self as Actor>::Context,
+        _:parrot_api::actor::EngineContextHandle) -> Option<ActorResult<BoxedMessage>> {
+        panic!("unexpected sync dispatch")
+    }
+}
+
+macro_rules! shared {
+    (threads,$target:ident) => { Arc::new($target) };
+    (actix_peer,$target:ident) => { $target.into() };
+}
+
 async fn exercise(client:ModernRef, others:[Arc<dyn ActorRef>;3], routes:Routes, starts:Arc<AtomicUsize>) {
     let all:[Arc<dyn ActorRef>;4] = [client.0.clone().into_dyn().into(),others[0].clone(),others[1].clone(),others[2].clone()];
     for pass in 1..=2 {
@@ -123,7 +135,7 @@ macro_rules! run {
         let derived=$sys.spawn_typed::<_,Hop>(Derived(Peer(1,routes.clone())),"/derived").await.unwrap();
         let manual=$sys.spawn_typed::<_,Hop>(Manual(Peer(2,routes.clone())),"/manual").await.unwrap();
         let dynamic=$sys.$spawn($module::Dynamic(Peer(3,routes.clone())),EmptyConfig).await.unwrap();
-        let work=exercise(ModernRef(modern),[derived.into_dyn().into(),manual.into_dyn().into(),dynamic.into()],routes,starts);
+        let work=exercise(ModernRef(modern),[derived.into_dyn().into(),manual.into_dyn().into(),shared!($module,dynamic)],routes,starts);
         tokio::time::timeout(Duration::from_secs(15),work).await.unwrap();
     }}
 }
