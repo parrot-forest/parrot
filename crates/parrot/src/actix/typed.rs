@@ -576,7 +576,11 @@ impl ActixActorSystem {
                 Some(lifetime),
                 self.policy_slots.clone(),
             );
-            ActorControl::configure_timeouts(&mut control, &self.operation_timeouts, self.settings.ask_timeout);
+            ActorControl::configure_timeouts(
+                &mut control,
+                &self.operation_timeouts,
+                self.settings.ask_timeout,
+            );
             control.reserve_creation(creation.permit.clone());
             control.bound_initialization(Some(creation.deadline));
             if factory.is_some() {

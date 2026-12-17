@@ -42,11 +42,13 @@ pub(crate) struct Budget(Option<Instant>);
 
 impl Budget {
     pub(crate) fn remaining(self) -> ActorResult<Option<Duration>> {
-        self.0.map(|at| {
-            at.checked_duration_since(Instant::now())
-                .filter(|time| !time.is_zero())
-                .ok_or(ActorError::Timeout)
-        }).transpose()
+        self.0
+            .map(|at| {
+                at.checked_duration_since(Instant::now())
+                    .filter(|time| !time.is_zero())
+                    .ok_or(ActorError::Timeout)
+            })
+            .transpose()
     }
 
     pub(crate) async fn wait<T>(

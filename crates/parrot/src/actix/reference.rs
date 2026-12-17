@@ -424,9 +424,11 @@ where
     }
 
     fn request_default_timeout(&self) -> std::time::Duration {
-        self.control.as_ref().map_or(
-            parrot_api::typed_channel::DEFAULT_ASK_TIMEOUT, |control| control.ask_timeout,
-        )
+        self.control
+            .as_ref()
+            .map_or(parrot_api::typed_channel::DEFAULT_ASK_TIMEOUT, |control| {
+                control.ask_timeout
+            })
     }
 
     fn wait_retirement_until(

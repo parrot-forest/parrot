@@ -969,7 +969,11 @@ impl ActixActorSystem {
                 lifetime,
                 self.policy_slots.clone(),
             );
-            ActorControl::configure_timeouts(&mut control, &self.operation_timeouts, self.settings.ask_timeout);
+            ActorControl::configure_timeouts(
+                &mut control,
+                &self.operation_timeouts,
+                self.settings.ask_timeout,
+            );
             control.reserve_creation(creation.permit.clone());
             control.bound_initialization(Some(creation.deadline));
             // Owner-thread dispatch spends the same deadline as construction.

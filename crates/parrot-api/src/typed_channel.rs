@@ -923,10 +923,11 @@ where
                 options.validate_single_attempt()?;
                 options.validate_fifo()?;
                 let budget = policy.resolve(start, options.timeout, self.default_timeout)?;
-                budget.wait(async {
-                    self.ask_inner(msg.take(), budget.remaining()?).await
-                }).await
-            }.await;
+                budget
+                    .wait(async { self.ask_inner(msg.take(), budget.remaining()?).await })
+                    .await
+            }
+            .await;
             msg.finish(result)
         })
     }

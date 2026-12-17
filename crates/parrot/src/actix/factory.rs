@@ -215,7 +215,11 @@ where
         Some(logical.control.lifetime.clone()),
         system.policy_slots.clone(),
     );
-    ActorControl::configure_timeouts(&mut control, &system.operation_timeouts, system.settings.ask_timeout);
+    ActorControl::configure_timeouts(
+        &mut control,
+        &system.operation_timeouts,
+        system.settings.ask_timeout,
+    );
     control.bound_initialization(creation_deadline);
     Arc::get_mut(&mut control)
         .expect("unpublished control")
@@ -756,7 +760,11 @@ impl ActixActorSystem {
             Some(lifetime),
             self.policy_slots.clone(),
         );
-        ActorControl::configure_timeouts(&mut control, &self.operation_timeouts, self.settings.ask_timeout);
+        ActorControl::configure_timeouts(
+            &mut control,
+            &self.operation_timeouts,
+            self.settings.ask_timeout,
+        );
         control.bound_initialization(Some(creation.deadline));
         control.reserve_creation(creation.permit);
         let source = Arc::downgrade(&factory);

@@ -27,10 +27,10 @@ use std::time::Duration;
 mod business_drain;
 mod retirement;
 pub(crate) mod wait_policy;
-pub use wait_policy::WaitPolicy;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub(crate) use retirement::wait_by_status;
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
+pub use wait_policy::WaitPolicy;
 
 /// # Actor Path
 ///
@@ -442,13 +442,17 @@ pub trait ActorRefExt: ActorRef {
                     Duration::ZERO
                 };
                 let budget = policy.resolve(start, options.timeout, default)?;
-                budget.wait(async {
-                    options.timeout = budget.remaining()?;
-                    let delegate = call(|| self.send_with_options(Box::new(msg.take()), options))?;
-                    let reply = resolve(delegate).await?;
-                    call(|| M::extract_result(reply))?
-                }).await
-            }.await;
+                budget
+                    .wait(async {
+                        options.timeout = budget.remaining()?;
+                        let delegate =
+                            call(|| self.send_with_options(Box::new(msg.take()), options))?;
+                        let reply = resolve(delegate).await?;
+                        call(|| M::extract_result(reply))?
+                    })
+                    .await
+            }
+            .await;
             msg.finish(result)
         }))
     }

@@ -2,8 +2,8 @@ use parrot_api::{
     address::{ActorRefExt, WaitPolicy},
     errors::ActorError,
     message::{Message, MessageOptions},
-    typed::{ParrotTypedDispatch, ParrotMsgVariant},
-    typed_channel::{typed_channel, TypedActorRef},
+    typed::{ParrotMsgVariant, ParrotTypedDispatch},
+    typed_channel::{TypedActorRef, typed_channel},
     types::{ActorResult, BoxedFuture},
 };
 use std::time::Duration;
@@ -13,7 +13,10 @@ struct Query(Option<Duration>);
 impl Message for Query {
     type Result = u64;
     fn message_options(&self) -> Option<MessageOptions> {
-        Some(MessageOptions { timeout: self.0, ..Default::default() })
+        Some(MessageOptions {
+            timeout: self.0,
+            ..Default::default()
+        })
     }
 }
 struct Probe;
@@ -28,11 +31,18 @@ impl ParrotTypedDispatch for Probe {
     }
 }
 impl ParrotMsgVariant<Probe> for Query {
-    fn inject(message: Query) -> Query { message }
-    fn extract(reply: u64) -> ActorResult<u64> { Ok(reply) }
+    fn inject(message: Query) -> Query {
+        message
+    }
+    fn extract(reply: u64) -> ActorResult<u64> {
+        Ok(reply)
+    }
 }
 fn expired<T>(result: ActorResult<T>) {
-    assert!(matches!(result, Err(ActorError::Timeout | ActorError::TimeoutDetail(_))));
+    assert!(matches!(
+        result,
+        Err(ActorError::Timeout | ActorError::TimeoutDetail(_))
+    ));
 }
 const DEFAULT: Duration = Duration::from_millis(80);
 async fn views(actor: TypedActorRef<Probe, Query>) {
@@ -40,22 +50,49 @@ async fn views(actor: TypedActorRef<Probe, Query>) {
     assert_eq!(dynamic.request_default_timeout(), DEFAULT);
     expired(actor.ask(Query(None)).await);
     assert_eq!(dynamic.ask(Query(None)).await.unwrap(), 42);
-    let response = dynamic.send_with_timeout(Box::new(Query(None)), None).await.unwrap();
+    let response = dynamic
+        .send_with_timeout(Box::new(Query(None)), None)
+        .await
+        .unwrap();
     assert_eq!(*response.downcast::<u64>().unwrap(), 42);
-    expired(actor.ask_with_policy(Query(None), WaitPolicy::Inherit).await);
-    expired(dynamic.ask_with_policy(Query(None), WaitPolicy::Inherit).await);
-    assert_eq!(actor.ask_with_policy(Query(Some(Duration::from_secs(2))), WaitPolicy::Inherit).await.unwrap(), 42);
-    assert_eq!(dynamic.ask_with_policy(Query(Some(DEFAULT)), WaitPolicy::Unbounded).await.unwrap(), 42);
+    expired(
+        actor
+            .ask_with_policy(Query(None), WaitPolicy::Inherit)
+            .await,
+    );
+    expired(
+        dynamic
+            .ask_with_policy(Query(None), WaitPolicy::Inherit)
+            .await,
+    );
+    assert_eq!(
+        actor
+            .ask_with_policy(Query(Some(Duration::from_secs(2))), WaitPolicy::Inherit)
+            .await
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        dynamic
+            .ask_with_policy(Query(Some(DEFAULT)), WaitPolicy::Unbounded)
+            .await
+            .unwrap(),
+        42
+    );
     actor.stop().await.unwrap();
 }
 
-#[tokio::test(flavor="multi_thread", worker_threads=2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn thread_preserves_old_80_240_difference_and_unifies_new_views() {
-    let system = parrot::thread::ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
-        default_ask_timeout: DEFAULT,
-        ..Default::default()
-    });
-    let actor = system.spawn_typed::<Probe, Query>(Probe, "/user/thread-deadline").await.unwrap();
+    let system =
+        parrot::thread::ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
+            default_ask_timeout: DEFAULT,
+            ..Default::default()
+        });
+    let actor = system
+        .spawn_typed::<Probe, Query>(Probe, "/user/thread-deadline")
+        .await
+        .unwrap();
     views(actor).await;
     system.shutdown_internal().await.unwrap();
 }
@@ -63,11 +100,17 @@ async fn thread_preserves_old_80_240_difference_and_unifies_new_views() {
 #[test]
 fn actix_preserves_old_80_240_difference_and_unifies_new_views() {
     actix::System::new().block_on(async {
-        let system = parrot::actix::ActixActorSystem::with_settings(parrot::actix::ActixSystemSettings {
-            ask_timeout: DEFAULT,
-            ..Default::default()
-        }).await.unwrap();
-        let actor = system.spawn_typed::<Probe, Query>(Probe, "/user/actix-deadline").await.unwrap();
+        let system =
+            parrot::actix::ActixActorSystem::with_settings(parrot::actix::ActixSystemSettings {
+                ask_timeout: DEFAULT,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let actor = system
+            .spawn_typed::<Probe, Query>(Probe, "/user/actix-deadline")
+            .await
+            .unwrap();
         views(actor).await;
         system.shutdown().await.unwrap();
     });
@@ -81,9 +124,17 @@ async fn stale_and_overflowing_requests_never_enter_an_empty_mailbox() {
     let deferred = actor.ask_with_policy(Query(None), WaitPolicy::Within(DEFAULT));
     advance(DEFAULT).await;
     expired(deferred.await);
-    expired(dynamic.ask_with_policy(Query(None), WaitPolicy::Within(Duration::ZERO)).await);
-    assert!(matches!(actor.ask_with_policy(Query(None), WaitPolicy::Within(Duration::MAX)).await,
-        Err(ActorError::MessageHandlingError(_))));
+    expired(
+        dynamic
+            .ask_with_policy(Query(None), WaitPolicy::Within(Duration::ZERO))
+            .await,
+    );
+    assert!(matches!(
+        actor
+            .ask_with_policy(Query(None), WaitPolicy::Within(Duration::MAX))
+            .await,
+        Err(ActorError::MessageHandlingError(_))
+    ));
     assert!(rx.is_empty());
 }
 
@@ -109,7 +160,10 @@ async fn explicit_override_beats_declaration_and_deadline_wins_reply_tie() {
     let (tx, rx) = typed_channel::<Probe>(1);
     let actor = TypedActorRef::<Probe, Query>::new(tx, "/raw".into());
     let dynamic = actor.clone().into_dyn();
-    let mut first = dynamic.ask_with_policy(Query(Some(Duration::from_millis(1))), WaitPolicy::Within(DEFAULT));
+    let mut first = dynamic.ask_with_policy(
+        Query(Some(Duration::from_millis(1))),
+        WaitPolicy::Within(DEFAULT),
+    );
     assert!(futures::poll!(&mut first).is_pending());
     let reply = rx.try_recv().unwrap().reply.unwrap();
     advance(DEFAULT / 2).await;
