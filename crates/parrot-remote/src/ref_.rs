@@ -135,6 +135,7 @@ pub struct RemoteActorRef {
     node_id: String,
     inner: Arc<RemoteInner>,
     preserve_reply_errors: bool,
+    required_peer_caps: u32,
     pub(crate) component: Option<Arc<crate::component_instance::ComponentAddress>>,
     pub(crate) source_drain: Option<crate::component_instance::WireDrain>,
     pub(crate) component_system: std::sync::Weak<crate::RemoteActorSystem>,
@@ -172,6 +173,7 @@ impl RemoteActorRef {
             node_id: node_id.into(),
             inner,
             preserve_reply_errors: false,
+            required_peer_caps: 0,
             component: None,
             source_drain: None,
             component_system: Default::default(),
@@ -191,6 +193,34 @@ impl RemoteActorRef {
     pub fn for_forwarding(mut self) -> Self {
         self.preserve_reply_errors = true;
         self
+    }
+
+    /// Require capability names from handshake::caps::NAMED for outbound ASK,
+    /// TELL and completion requests. Repeated calls add requirements.
+    /// Checked on the negotiated next hop, never a claim about a relayed target.
+    /// Missing or unknown capabilities return a WireReplyError before emission.
+    pub fn require_peer_capabilities(mut self, names: &[&str]) -> ActorResult<Self> {
+        for name in names {
+            let (_, bit) = crate::handshake::caps::NAMED.iter()
+                .find(|(known,_)| known == name)
+                .ok_or_else(|| Self::capability_error("unknown required peer capability"))?;
+            self.required_peer_caps |= *bit;
+        }
+        Ok(self)
+    }
+
+    fn capability_error(detail: &str) -> ActorError {
+        ActorError::Other(crate::error::WireReplyError {
+            code: ErrCode::ProtocolViolation as u16,
+            detail: detail.into(),
+        }.into())
+    }
+
+    fn check_peer(&self, sender: &FrameSender) -> ActorResult<()> {
+        if self.required_peer_caps != 0 && sender.peer_capabilities() & self.required_peer_caps != self.required_peer_caps {
+            return Err(Self::capability_error("required peer capability not negotiated"));
+        }
+        Ok(())
     }
 
     fn reply_error(&self, code: ErrCode, detail: String) -> ActorError {
@@ -340,6 +370,7 @@ impl RemoteActorRef {
                                     self.node_id
                                 ))
                             })?;
+                    self.check_peer(&sender)?;
                     let mut frame = self
                         .inner
                         .outgoing(Frame::tell_with_seq(&self.path, &key, payload, 0));
@@ -632,6 +663,7 @@ impl RemoteActorRef {
             let sender = sender.ok_or_else(|| {
                 ErrCode::ConnectionLost.to_actor_error("completion link unavailable".into())
             })?;
+            self.check_peer(&sender)?;
             if sender.peer_capabilities() & receipt.required != receipt.required {
                 return Err(self.reply_error(
                     ErrCode::ProtocolViolation,
@@ -819,6 +851,7 @@ impl ActorRef for RemoteActorRef {
                             self.node_id
                         ))
                     })?;
+                self.check_peer(&sender)?;
                 let cid = self.inner.callbacks.next_cid();
                 let (rx, pending) = self.inner
                     .callbacks
@@ -994,6 +1027,30 @@ mod tests {
             let reference = RemoteActorRef::new("/target", "b", inner.clone());
             // Occupy the actual outbound queue; invalid work must not await it.
             let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
+            let check_code = |err:ActorError| {
+                let ActorError::Other(cause)=err else {panic!("missing wire diagnostic")};
+                assert_eq!(cause.downcast_ref::<crate::error::WireReplyError>().unwrap().code, ErrCode::ProtocolViolation as u16);
+            };
+            for name in ["", "bin", "FUTURE_REQUIRED"] {
+                check_code(reference.clone().require_peer_capabilities(&[name]).unwrap_err());
+            }
+            let strict = reference.clone().require_peer_capabilities(&["PB"]).unwrap()
+                .require_peer_capabilities(&["BIN"]).unwrap();
+            for operation in 0..3 {
+                let message=Box::new(CompletionPayload(5)) as BoxedMessage;
+                let result=tokio::time::timeout(Duration::from_millis(100),async {
+                    match operation {
+                        0=>strict.deliver(message).await,
+                        1=>strict.send(message).await.map(drop),
+                        _=>strict.deliver_with_ack(message,Duration::from_secs(1)).await
+                    }
+                }).await.expect("peer preflight waited on queue");
+                check_code(result.unwrap_err());
+                assert_eq!(inner.callbacks.len(),0);
+                assert_eq!(inner.seq_counters.lock().unwrap().len(),0);
+                assert!(rx_b.try_recv().is_err());
+            }
+            let reference=reference.require_peer_capabilities(&["BIN","TELL_COMPLETION"]).unwrap();
             for operation in 0..3 {
                 let message = Box::new(SizedPayload(vec![0; 256])) as BoxedMessage;
                 let result = tokio::time::timeout(Duration::from_millis(100), async {

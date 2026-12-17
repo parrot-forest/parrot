@@ -168,6 +168,42 @@ pub mod caps {
     pub const ORDERED_SENDER: u32 = 1 << 30;
     /// Accept batched ordered data and admissions with intact member envelopes and CIDs.
     pub const ORDERED_BATCH: u32 = 1 << 31;
+
+    /// Exact names for validating a caller's required Wire v1 next-hop capabilities.
+    pub const NAMED: &[(&str,u32)] = &[
+        ("BIN", BIN),
+        ("PB", PB),
+        ("ZSTD", ZSTD),
+        ("QUIC", QUIC),
+        ("WS", WS),
+        ("ARTIFACTS", ARTIFACTS),
+        ("WASM", WASM),
+        ("DYLIB", DYLIB),
+        ("TELL_COMPLETION", TELL_COMPLETION),
+        ("DURABLE_DELIVERY", DURABLE_DELIVERY),
+        ("MEASURED_METRICS", MEASURED_METRICS),
+        ("MEMBERSHIP_GOSSIP", MEMBERSHIP_GOSSIP),
+        ("MEMBERSHIP_PROBES", MEMBERSHIP_PROBES),
+        ("TRACE_CONTEXT", TRACE_CONTEXT),
+        ("MIRROR_CONTROL", MIRROR_CONTROL),
+        ("MIRROR_ALLOCATION", MIRROR_ALLOCATION),
+        ("MIRROR_SHADOW", MIRROR_SHADOW),
+        ("RECEPTIONIST_SYNC", RECEPTIONIST_SYNC),
+        ("RECEPTIONIST_NATIVE_PATHS", RECEPTIONIST_NATIVE_PATHS),
+        ("RECEPTIONIST_SEGMENTS", RECEPTIONIST_SEGMENTS),
+        ("ADMIN_TRACE_CONTEXT", ADMIN_TRACE_CONTEXT),
+        ("RECEPTIONIST_ROUTES", RECEPTIONIST_ROUTES),
+        ("BATCH_FRAMES", BATCH_FRAMES),
+        ("ORDERED_TELL_V1", ORDERED_TELL_V1),
+        ("ORDERED_TELL", ORDERED_TELL),
+        ("ORDERED_RECOVERY", ORDERED_RECOVERY),
+        ("ORDERED_ADMISSION", ORDERED_ADMISSION),
+        ("ORDERED_ENDPOINT", ORDERED_ENDPOINT),
+        ("ORDERED_ROUTE", ORDERED_ROUTE),
+        ("ORDERED_ACTOR", ORDERED_ACTOR),
+        ("ORDERED_SENDER", ORDERED_SENDER),
+        ("ORDERED_BATCH", ORDERED_BATCH),
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
