@@ -432,14 +432,18 @@ where
             {
                 Step::Stopped => return Ok(()),
                 Step::Recovery(group) => {
-                    control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);
+                    control
+                        .channel
+                        .publish_startup(parrot_api::typed_channel::StartupState::Replaced);
                     if rebuild_group(&mut inputs, factory, group, &runtime).await? {
                         continue 'generation;
                     }
                     return Ok(());
                 }
                 Step::Escalated(error) => {
-                    control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
+                    control
+                        .channel
+                        .publish_startup(parrot_api::typed_channel::StartupState::Failed);
                     let deadline = control
                         .cleanup_deadline()
                         .unwrap_or_else(|| tokio::time::Instant::now() + control.timeout);
@@ -461,7 +465,9 @@ where
                 }
             };
             if let Err(error) = initialized {
-                control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
+                control
+                    .channel
+                    .publish_startup(parrot_api::typed_channel::StartupState::Failed);
                 let error = crate::error_receipt::ActorReceipt::from_error(error);
                 let deadline = tokio::time::Instant::now() + control.timeout;
                 let resume = parrot_api::trace::scope(
@@ -509,14 +515,18 @@ where
                 {
                     Step::Stopped => return Ok(()),
                     Step::Recovery(group) => {
-                        control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);
+                        control
+                            .channel
+                            .publish_startup(parrot_api::typed_channel::StartupState::Replaced);
                         if rebuild_group(&mut inputs, factory, group, &runtime).await? {
                             continue 'generation;
                         }
                         return Ok(());
                     }
                     Step::Escalated(error) => {
-                        control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
+                        control
+                            .channel
+                            .publish_startup(parrot_api::typed_channel::StartupState::Failed);
                         let deadline = control
                             .cleanup_deadline()
                             .unwrap_or_else(|| tokio::time::Instant::now() + control.timeout);
@@ -541,7 +551,9 @@ where
                 }
             };
             if let Err(error) = streams_initialized {
-                control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed);
+                control
+                    .channel
+                    .publish_startup(parrot_api::typed_channel::StartupState::Failed);
                 let error = crate::error_receipt::ActorReceipt::from_error(error);
                 let deadline = tokio::time::Instant::now() + control.timeout;
                 let resume = parrot_api::trace::scope(
