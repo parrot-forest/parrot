@@ -267,6 +267,30 @@ impl Registry {
         )
     }
 
+    /// Bind a dynamic mailbox while keeping its configured admission policy.
+    /// The reference and its physical eviction counter remain host-side.
+    pub fn dynamic_tell<'a, M: parrot_api::Message>(
+        &mut self,
+        key: impl Into<Binding<'a>>,
+        target: Arc<dyn parrot_api::address::ActorRef>,
+        decode: fn(Datum) -> Result<M>,
+    ) -> Result<()> {
+        use parrot_api::address::ActorRefExt;
+        self.bind(
+            key.into(),
+            Mode::Tell,
+            Handler::Async(Arc::new(move |ctx, value| {
+                let target = target.clone();
+                Box::pin(async move {
+                    let msg = decode(value)?;
+                    ctx.remaining()?;
+                    target.tell(msg).await.map_err(Error::Actor)?;
+                    Ok(Datum::Boolean(true))
+                })
+            })),
+        )
+    }
+
     /// A host owns a generation. Shutdown invalidates all contexts issued by it.
     pub fn build(self) -> Host {
         self.for_tenant("default").expect("valid default tenant")
