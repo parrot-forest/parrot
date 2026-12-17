@@ -204,11 +204,6 @@ async fn sender(quic: bool, dir: &Path, hub: bool, addr: SocketAddr) {
     let peer = if hub { HUB } else { TARGET };
     source.connect(&address(quic, peer, addr)).await.unwrap();
     let actor = source.remote_ref("parrot://flow-target/target").unwrap();
-    let rejected = actor
-        .clone()
-        .require_peer_capabilities(&["UNSUPPORTED_NEXT_HOP"])
-        .unwrap_err();
-    assert!(matches!(rejected, parrot_api::errors::ActorError::Other(_)));
     actor.deliver(Box::new(Work(0))).await.unwrap();
     for id in 1..=3 {
         let mut call = Box::pin(actor.deliver_with_ack(Box::new(Work(id as u64)), LIMIT));

@@ -294,6 +294,23 @@ async fn pair(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_capability_never_issues_a_request() {
+    for kind in ["tcp", "quic"] {
+        let (source, target, state, actor) = pair(kind).await;
+        let rejected = actor
+            .clone()
+            .require_peer_capabilities(&["UNSUPPORTED_NEXT_HOP"])
+            .unwrap_err();
+        assert!(matches!(rejected, parrot_api::errors::ActorError::Other(_)));
+        assert_eq!(source.callbacks.len(), 0);
+        assert_eq!(state.started.load(Ordering::SeqCst), 0);
+        assert_eq!(state.admitted.load(Ordering::SeqCst), 0);
+        source.shutdown().await.unwrap();
+        target.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submitted_stop_and_live_link_never_certify_remote_retirement() {
     use parrot_api::address::RetirementStatus;
     for kind in ["tcp", "quic"] {
