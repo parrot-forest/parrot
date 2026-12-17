@@ -72,7 +72,13 @@ async fn nonportable_values_do_not_enter_the_handler() -> Result<()> {
         let source = format!(r#"(import (rnrs) (rnrs mutable-pairs) (parrot component))
                     (component-call "app.echo/v1" {expression})"#);
         let result = ctx.run("bad", &source, Datum::Boolean(true)).await;
-        assert!(matches!(result, Err(Error::InvalidValue | Error::Scheme(_))), "{expression} {result:?}");
+        match expression {
+            s if s.contains("set-cdr!") => assert!(matches!(&result, Err(Error::Scheme(e))
+                if e.message.contains("Cyclic value")), "{result:?}"),
+            s if s.contains("lambda") => assert!(matches!(&result, Err(Error::Scheme(e))
+                if e.message.contains("Procedure")), "{result:?}"),
+            _ => assert!(matches!(result, Err(Error::InvalidValue)), "{expression} {result:?}"),
+        }
     }
     let mut nested = number(1);
     for _ in 0..33 { nested = list(vec![nested]); }
