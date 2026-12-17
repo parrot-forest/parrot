@@ -53,6 +53,18 @@
 
 ### 1. 运行首个 Rust Actor 示例
 
+在本分支编写新 Actor，推荐从[方法式计数器](docs/FIRST-COUNTER.md)开始。使用候选版
+`parrot-actor` 并开启 `actor-macros`，用 `#[tell]` 表示只等待接纳，用 `#[ask]` 表示等待回复。
+[派生、手写和动态入口](docs/COUNTER-OPTIONS.md)可以在同一系统中继续使用，无需迁移。
+公开发布的 0.1.0 尚未包含这组宏。
+
+**可选 Scheme 适配**支持[从 Scheme 启动和调用组件](docs/SCHEME-ENTRY.md)，也支持
+[从 Rust 调用 Scheme 过程](docs/SCHEME-MODULES.md)。适配包使用独立的 Cargo 工作区。
+接入时参见[双仓检出](docs/SCHEME-CI.md)和[离线安装与回退](docs/SCHEME-RELEASE.md)。
+纯 Rust 应用无须安装 VM。
+
+#### 已发布的 Rust 包
+
 在你的 Cargo 项目中直接引入 `parrot-actor`：
 
 ```sh

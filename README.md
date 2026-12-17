@@ -53,6 +53,20 @@
 
 ### 1. Run Your First Rust Actors
 
+For a new actor on this branch, start with the [method-based counter](docs/FIRST-COUNTER.en.md).
+Enable `actor-macros` on the candidate `parrot-actor` package. Use `#[tell]` for
+admission and `#[ask]` for a reply. Existing [derived, manual and dynamic
+actors](docs/COUNTER-OPTIONS.md) can share the same system without migration.
+The public 0.1.0 release predates these macros.
+
+**Optional Scheme integration.** [Run Scheme as the host](docs/SCHEME-ENTRY.md)
+or [call a Scheme procedure from Rust](docs/SCHEME-MODULES.md). The adapter
+lives in a separate Cargo workspace. See the [two-repository setup](docs/SCHEME-CI.md)
+and [offline installation and rollback](docs/SCHEME-RELEASE.md).
+Rust-only applications need no VM.
+
+#### Published Rust package
+
 Add `parrot-actor` to your Cargo project:
 
 ```sh
