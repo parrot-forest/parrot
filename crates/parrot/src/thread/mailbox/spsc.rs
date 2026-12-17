@@ -16,6 +16,30 @@ use crate::thread::mailbox::Mailbox;
 use crate::thread::processor::ProcessorInterface;
 use std::sync::Mutex as StdMutex;
 
+// Patched Tokio has an inherent try_recv_deferred. On upstream Tokio the
+// extension below keeps the public Sender type and uses the portable receive API.
+#[allow(dead_code)]
+trait PortableReceive<T> {
+    fn try_recv_deferred(&mut self) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released);
+}
+
+#[allow(dead_code)]
+struct Released;
+
+impl<T> PortableReceive<T> for Receiver<T> {
+    fn try_recv_deferred(&mut self) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released) {
+        (self.try_recv(), Released)
+    }
+}
+
+#[allow(dead_code)]
+impl Released {
+    // No slot is reserved by an upstream receive. Return ownership for try_send.
+    fn replace_deferred<T>(self, value: T) -> (Result<(), tokio::sync::mpsc::error::SendError<T>>, ()) {
+        (Err(tokio::sync::mpsc::error::SendError(value)), ())
+    }
+}
+
 /// A single-producer, single-consumer mailbox implementation using tokio channels.
 ///
 /// This mailbox is optimized for the single-producer case, which is the common case
@@ -106,9 +130,9 @@ impl Drop for SpscMailbox {
         if let Some(mut receiver) = receiver {
             notification::call(|| receiver.close());
             loop {
-                let Ok(message) = receiver.try_recv() else {
-                    break;
-                };
+                let (result, wakes) = receiver.try_recv_deferred();
+                super::retire_on_drop(wakes, "capacity notification");
+                let Ok(message) = result else { break };
                 drained.push(message);
             }
             super::retire_on_drop(receiver, "receiver");
@@ -141,6 +165,7 @@ impl Mailbox for SpscMailbox {
         use tokio::sync::mpsc::error::TrySendError;
         let mut msg = Some(super::Input::unbound(msg));
         let mut evicted = None;
+        let mut replacement_wakes = None;
         let result = async {
             let closed = self.closed_notify.notified();
             tokio::pin!(closed);
@@ -178,11 +203,14 @@ impl Mailbox for SpscMailbox {
                         if matches!(strategy, BackpressureStrategy::DropOldest) =>
                     {
                         if let Some(receiver) = receiver.as_mut() {
-                            match receiver.try_recv() {
+                            let (value, slot) = receiver.try_recv_deferred();
+                            match value {
                                 Ok(value) => {
                                     evicted = Some(super::Input::unbound(value));
                                     self.evictions.fetch_add(1, Ordering::Relaxed);
-                                    self.sender.try_send(msg)
+                                    let (sent, wakes) = slot.replace_deferred(msg);
+                                    replacement_wakes = Some(wakes);
+                                    sent.or_else(|returned| self.sender.try_send(returned.0))
                                 }
                                 Err(_) => Err(TrySendError::Full(msg)),
                             }
@@ -220,6 +248,7 @@ impl Mailbox for SpscMailbox {
             Ok(())
         }
         .await;
+        super::retire_on_drop(replacement_wakes, "replacement notification");
         if result.is_ok() {
             notification::one(&self.notify);
             self.fire_wake_hook();
@@ -228,9 +257,12 @@ impl Mailbox for SpscMailbox {
     }
 
     async fn pop(&self) -> Option<BoxedMessage> {
-        // Get exclusive access to the receiver
-        let mut receiver = notification::lock(&self.receiver).await;
-        receiver.as_mut()?.try_recv().ok()
+        let (result, wakes) = {
+            let mut receiver = notification::lock(&self.receiver).await;
+            receiver.as_mut()?.try_recv_deferred()
+        };
+        super::retire_on_drop(wakes, "capacity notification");
+        result.ok()
     }
 
     async fn is_empty(&self) -> bool {
@@ -307,9 +339,9 @@ impl Mailbox for SpscMailbox {
                 if let Some(mut receiver) = receiver {
                     notification::call(|| receiver.close());
                     loop {
-                        let Ok(message) = receiver.try_recv() else {
-                            break;
-                        };
+                        let (result, wakes) = receiver.try_recv_deferred();
+                        super::retire_on_drop(wakes, "capacity notification");
+                        let Ok(message) = result else { break };
                         values.push(message);
                     }
                     super::retire_on_drop(receiver, "receiver");

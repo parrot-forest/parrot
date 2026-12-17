@@ -107,6 +107,25 @@ async fn raw_capacity_notification_runs_after_unlock_and_preserves_the_popped_va
     mailbox.close().await;
 }
 #[tokio::test]
+async fn oldest_reuses_capacity_before_a_waiting_sender_can_take_it() {
+    let mailbox = Arc::new(SpscMailbox::new(1, ActorPath::placeholder("/replace")));
+    let sender = mailbox.sender();
+    sender.try_send(Box::new(1_u64)).unwrap();
+    let reserving = sender.reserve();
+    tokio::pin!(reserving);
+    let (owner, waker) = observer(&mailbox, false);
+    assert!(reserving.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    mailbox.push(Box::new(2_u64), BackpressureStrategy::DropOldest).await.unwrap();
+    assert_eq!(mailbox.eviction_count(), Some(1));
+    assert_eq!(owner.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);
+    assert_eq!(owner.wakes.load(Ordering::SeqCst), 1);
+    assert!(owner.unlocked.load(Ordering::SeqCst));
+    drop(reserving.await.unwrap());
+    mailbox.close().await;
+}
+
+#[tokio::test]
 async fn raw_capacity_and_closed_observers_both_finish_outside_mailbox_locks() {
     let mailbox = Arc::new(SpscMailbox::new(1, ActorPath::placeholder("/raw-close")));
     let sender = mailbox.sender();
