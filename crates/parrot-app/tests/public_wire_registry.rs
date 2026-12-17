@@ -242,7 +242,11 @@ fn dylib_host_vectors() {
         },
         &[1, 121, 1, 1],
     );
-    round_trip("bin:parrot.dylib.Reply#v1", DylibReply(vec![255]), &[1, 255]);
+    round_trip(
+        "bin:parrot.dylib.Reply#v1",
+        DylibReply(vec![255]),
+        &[1, 255],
+    );
 }
 
 #[cfg(feature = "wasm")]

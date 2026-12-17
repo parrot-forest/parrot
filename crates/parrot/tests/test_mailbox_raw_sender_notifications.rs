@@ -114,8 +114,16 @@ async fn oldest_reuses_capacity_before_a_waiting_sender_can_take_it() {
     let reserving = sender.reserve();
     tokio::pin!(reserving);
     let (owner, waker) = observer(&mailbox, false);
-    assert!(reserving.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-    mailbox.push(Box::new(2_u64), BackpressureStrategy::DropOldest).await.unwrap();
+    assert!(
+        reserving
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    mailbox
+        .push(Box::new(2_u64), BackpressureStrategy::DropOldest)
+        .await
+        .unwrap();
     assert_eq!(mailbox.eviction_count(), Some(1));
     assert_eq!(owner.wakes.load(Ordering::SeqCst), 0);
     assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);

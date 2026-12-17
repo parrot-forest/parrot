@@ -20,14 +20,18 @@ use std::sync::Mutex as StdMutex;
 // extension below keeps the public Sender type and uses the portable receive API.
 #[allow(dead_code)]
 trait PortableReceive<T> {
-    fn try_recv_deferred(&mut self) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released);
+    fn try_recv_deferred(
+        &mut self,
+    ) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released);
 }
 
 #[allow(dead_code)]
 struct Released;
 
 impl<T> PortableReceive<T> for Receiver<T> {
-    fn try_recv_deferred(&mut self) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released) {
+    fn try_recv_deferred(
+        &mut self,
+    ) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released) {
         (self.try_recv(), Released)
     }
 }
@@ -35,7 +39,10 @@ impl<T> PortableReceive<T> for Receiver<T> {
 #[allow(dead_code)]
 impl Released {
     // No slot is reserved by an upstream receive. Return ownership for try_send.
-    fn replace_deferred<T>(self, value: T) -> (Result<(), tokio::sync::mpsc::error::SendError<T>>, ()) {
+    fn replace_deferred<T>(
+        self,
+        value: T,
+    ) -> (Result<(), tokio::sync::mpsc::error::SendError<T>>, ()) {
         (Err(tokio::sync::mpsc::error::SendError(value)), ())
     }
 }
