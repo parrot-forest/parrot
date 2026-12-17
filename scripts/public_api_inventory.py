@@ -139,13 +139,16 @@ def public_items(data):
 
 
 def layer(path):
+    if " as parrot_api::engine::" in path or "::__parrot_engine_binding" in path:
+        return "engine"
     if path.startswith("parrot_app"):
         return "application"
     if path.startswith("parrot_remote") or "::RemoteMessage" in path:
         return "remote"
     if (path.startswith(("parrot_api::engine", "parrot_api::runtime"))
             or any(("::" + part) in path for part in ("Engine", "AsyncEngine", "ActixEngine",
-                    "ErasedActor", "ActorRefErased", "RuntimeActor", "BoxedActorRefErased"))):
+                    "ErasedActor", "ActorRefErased", "RuntimeActor", "BoxedActorRefErased",
+                    "TokioActorRuntime", "SpawnOptions", "BoxedResult"))):
         return "engine"
     return "actor"
 
@@ -173,12 +176,19 @@ def collect(manifest, packages, features=(), offline=True):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--published", type=Path, required=True)
-    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--published", type=Path)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--classify", type=Path,
+                        help="re-classify an existing snapshot without regenerating rustdoc")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--extended", action="store_true")
     parser.add_argument("--fetch", action="store_true")
     args = parser.parse_args()
+    if args.classify:
+        save(json.loads(args.classify.read_bytes()), args.output)
+        return
+    if args.published is None or args.candidate is None:
+        parser.error("provide published and candidate manifests or --classify")
     common = list(PACKAGES)[:3]
     old = collect(args.published, common)
     current = collect(args.candidate, common)
@@ -210,13 +220,27 @@ def main():
     rows = {}
     for profile, items in profiles.items():
         for path, (signature, hidden) in items.items():
-            category = layer(path)
-            owner = {"actor": "actor-api", "application": "app-runtime",
-                     "engine": "engine-spi", "remote": "remote-protocol"}[category]
-            bucket = rows.setdefault(path, {"layer": category, "owner": owner, "profiles": {}})
+            bucket = rows.setdefault(path, {"profiles": {}})
             key = ("hidden:" if hidden else "public:") + digest(signature)
             bucket["profiles"].setdefault(key, []).append(profile)
+    changed = {key: {"old": old[key], "new": current[key]} for key in changes["changed"]}
+    published = {path: (digest(sig), hidden) for path, (sig, hidden) in old.items()}
+    summary["profiles"] = {name: len(items) for name, items in profiles.items()}
+    save({"summary": summary, "differences": changes, "details": changed,
+          "published": published, "entries": rows}, args.output)
+
+
+def save(data, output):
+    rows, old, summary = data["entries"], data["published"], data["summary"]
+    profiles = Counter()
     for path, row in rows.items():
+        row["layer"] = layer(path)
+        row["owner"] = {"actor": "actor-api", "application": "app-runtime",
+                        "engine": "engine-spi", "remote": "remote-protocol"}[row["layer"]]
+        labels = [label for names in row["profiles"].values() for label in names]
+        if not labels or len(set(labels)) != len(labels) or path.endswith("::* use"):
+            raise ValueError(f"ambiguous export or profile: {path}")
+        profiles.update(labels)
         if all(key.startswith("hidden:") for key in row["profiles"]):
             row["stability"] = "hidden-compat"
         elif path in old:
@@ -227,14 +251,13 @@ def main():
                 any(path.endswith("::" + name + " use") for name in
                     ("actor", "Message", "MessageDerive", "ParrotActor", "ParrotTypedActor", "RemoteMessage"))):
             row["expansion"] = "parrot-api or parrot-actor::api"
-    changed = {key: {"old": old[key], "new": current[key]} for key in changes["changed"]}
-    published = {path: (digest(sig), hidden) for path, (sig, hidden) in old.items()}
+        if path.endswith(" macro"):
+            row["expansion"] = "$crate::logging" if path.startswith("parrot::") else "$crate::message, $crate::types"
+    if dict(profiles) != summary["profiles"] or len(old) != summary["published"]:
+        raise ValueError("missing inventory rows")
     summary["counts"] = dict(Counter(row["layer"] for row in rows.values()))
-    summary["profiles"] = {name: len(items) for name, items in profiles.items()}
-    with args.output.open("x", encoding="utf8") as out:
-        json.dump({"summary": summary, "differences": changes, "details": changed,
-                   "published": published, "entries": rows},
-                  out, ensure_ascii=False, sort_keys=True)
+    with output.open("x", encoding="utf8") as out:
+        json.dump(data, out, ensure_ascii=False, sort_keys=True)
     print(json.dumps(summary, indent=2))
 
 
