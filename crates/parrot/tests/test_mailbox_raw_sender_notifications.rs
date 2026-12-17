@@ -144,6 +144,22 @@ async fn capacity_panic_preserves_raw_fifo_and_the_remaining_length() {
 }
 
 #[tokio::test]
+async fn oldest_reuses_capacity_before_a_blocked_mailbox_push() {
+    let mailbox = SpscMailbox::new(1, ActorPath::placeholder("/replace-blocked"));
+    mailbox.push(Box::new(1_u64), BackpressureStrategy::Block).await.unwrap();
+    let pending = mailbox.push(Box::new(3_u64), BackpressureStrategy::Block);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    mailbox.push(Box::new(2_u64), BackpressureStrategy::DropOldest).await.unwrap();
+    assert_eq!(mailbox.eviction_count(), Some(1));
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);
+    tokio::time::timeout(std::time::Duration::from_secs(2), pending).await.unwrap().unwrap();
+    assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 3);
+    mailbox.close().await;
+}
+
+#[tokio::test]
 async fn oldest_reuses_capacity_before_a_waiting_sender_can_take_it() {
     let mailbox = Arc::new(SpscMailbox::new(1, ActorPath::placeholder("/replace")));
     let sender = mailbox.sender();
