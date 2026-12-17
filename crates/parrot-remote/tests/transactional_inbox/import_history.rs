@@ -246,6 +246,48 @@ async fn legacy_advanced_snapshot_requires_its_original_seal() {
     reject_replay(&dst).await;
 }
 
+#[tokio::test]
+async fn legacy_exact_digest_is_read_only_until_exclusive_open() {
+    let (_source, dst, _file, receipt) = imported().await;
+    let record = dst.0.join("inbox.received");
+    let history = dst.0.join("inbox.received.history");
+    let text = format!("{receipt} 1");
+    fs::write(&record, &text).unwrap();
+    assert_eq!(inspect(&dst).unwrap().outcome, DeliveryOutcome::Committed);
+    assert!(!history.exists());
+    let mut owner = inbox(&dst, "receiver").await;
+    assert!(history.is_file());
+    owner.handle().apply(message(2)).await.unwrap();
+    owner.close().await.unwrap();
+    assert_eq!(fs::read(&record).unwrap(), text.as_bytes());
+    assert_eq!(inspect(&dst).unwrap().committed_through, 2);
+    fs::remove_file(&history).unwrap();
+    assert!(inspect(&dst).is_err());
+    reject_replay(&dst).await;
+}
+
+#[tokio::test]
+async fn legacy_proof_is_bound_to_its_receipt_and_cannot_be_ignored() {
+    let (_source, dst, file, receipt) = imported().await;
+    let record = dst.0.join("inbox.received");
+    let history = dst.0.join("inbox.received.history");
+    fs::write(&record, format!("{receipt} 1")).unwrap();
+    receive(&dst, &file, &receipt).unwrap();
+    let proof = fs::read(&history).unwrap();
+    let (_other, _other_dst, _other_file, other_id) = imported().await;
+    fs::write(&record, format!("{other_id} 1")).unwrap();
+    assert!(inspect(&dst).is_err());
+    fs::write(&record, format!("{receipt} 1")).unwrap();
+    fs::write(&history, &proof[..proof.len() - 1]).unwrap();
+    assert!(inspect(&dst).is_err());
+    assert!(receive(&dst, &file, &receipt).is_err());
+    reject_replay(&dst).await;
+    fs::write(&history, proof).unwrap();
+    fs::remove_file(&record).unwrap();
+    assert!(inspect(&dst).is_err());
+    reject_replay(&dst).await;
+}
+
 fn fence() -> StreamRetirement {
     StreamRetirement {
         source: "source".into(),
