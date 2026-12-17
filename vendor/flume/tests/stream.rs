@@ -1,7 +1,7 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
-    parrot_flume::*,
     futures::{stream, stream::FuturesUnordered, Stream, StreamExt},
+    parrot_flume::*,
     std::time::Duration,
 };
 

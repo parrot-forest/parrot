@@ -74,7 +74,10 @@ fn disconnect_notifies_receivers_and_leaves_committed_values_readable() {
     sender.try_send(44).unwrap();
     drop(receiver.disconnect_deferred());
     assert_eq!(receiver.try_recv(), Ok(44));
-    assert_eq!(receiver.try_recv(), Err(parrot_flume::TryRecvError::Disconnected));
+    assert_eq!(
+        receiver.try_recv(),
+        Err(parrot_flume::TryRecvError::Disconnected)
+    );
 }
 
 #[test]

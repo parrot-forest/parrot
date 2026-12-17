@@ -1,8 +1,8 @@
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
-    parrot_flume::*,
     futures::task::{Context, Poll, Waker},
     futures::{stream::FuturesUnordered, Future, StreamExt},
+    parrot_flume::*,
     std::{
         sync::{
             atomic::{AtomicUsize, Ordering},

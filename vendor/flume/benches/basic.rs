@@ -47,7 +47,9 @@ impl<T: Send + Default + 'static> Receiver for parrot_flume::Receiver<T> {
     }
 
     fn iter(&self) -> Box<dyn Iterator<Item = T> + '_> {
-        Box::new(std::iter::from_fn(move || parrot_flume::Receiver::recv(self).ok()))
+        Box::new(std::iter::from_fn(move || {
+            parrot_flume::Receiver::recv(self).ok()
+        }))
     }
 }
 
