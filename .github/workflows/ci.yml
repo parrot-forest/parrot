@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
         python: ['3.9', '3.11']
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +98,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -116,7 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -148,7 +148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -181,7 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -274,7 +274,7 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [macos-14]
+            runner: [macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -703,7 +703,7 @@ jobs:
           - platform: Linux
             runner: [ubuntu-24.04]
           - platform: macOS
-            runner: [macos-14]
+            runner: [macos-15]
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -1203,7 +1203,7 @@ jobs:
 
   test:
     name: Test (debug)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -1262,7 +1262,7 @@ jobs:
     # Hardware thresholds are only meaningful on the named reference host.
     # Set the repository variable PARROT_REFERENCE_RUNNER=true to enrol it.
     if: github.event_name == 'workflow_dispatch' && vars.PARROT_REFERENCE_RUNNER == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -1283,7 +1283,7 @@ jobs:
 
   macro-hygiene:
     name: Derive source checks and executable quickstart
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
