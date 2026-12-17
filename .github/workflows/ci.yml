@@ -9,6 +9,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
+  PARROT_SCHEME_REVISION: 3a51e9f6868adaa798cf1025701a9d749f0b71b5
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
 # the queue. Default-branch runs are never cancelled once started.
@@ -664,18 +665,76 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: cargo +nightly fuzz run --dev --fuzz-dir poc/envelope-safety --features fuzzing envelope_operations -- -max_len=65 -runs=15000
 
+  scheme-contracts:
+    name: Scheme adapter (${{ matrix.os }}, ${{ matrix.profile }}, ${{ matrix.features }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        profile: [debug, release]
+        features: [default, legacy]
+    defaults:
+      run:
+        working-directory: parrot
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: parrot
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: parrot-forest/parrot-scheme-rust
+          ref: ${{ env.PARROT_SCHEME_REVISION }}
+          path: parrot-scheme-rust
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: parrot/interop/scheme -> target
+      - name: Require the exact adapter case list and record executable digests
+        run: >-
+          python3 -B scripts/check_scheme_matrix.py
+          --profile "${{ matrix.profile }}" --features "${{ matrix.features }}"
+          --output "$RUNNER_TEMP/scheme.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scheme-${{ matrix.os }}-${{ matrix.profile }}-${{ matrix.features }}
+          path: ${{ runner.temp }}/scheme.json
+          if-no-files-found: error
+
   rust-dependency-security:
     name: Locked Rust dependency security
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+    defaults:
+      run:
+        working-directory: parrot
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: parrot
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: parrot-forest/parrot-scheme-rust
+          ref: ${{ env.PARROT_SCHEME_REVISION }}
+          path: parrot-scheme-rust
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: parrot -> target
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Source workspace lockfile discovery and clean-checkout contracts
         run: python3 -m unittest discover -s scripts/tests -p test_workspace_lockfiles.py -v
