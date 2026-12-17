@@ -154,7 +154,7 @@ macro_rules! decline {
         assert!(client.read().await.is_err());
         assert!(matches!(
             client.0.wait_retirement_until(Instant::now()+Duration::from_secs(3)).await,
-            RetirementStatus::Retired(Err(_))
+            RetirementStatus::Retired(Ok(()))
         ));
         assert_eq!(declined.hooks.load(Ordering::SeqCst), 0);
         assert_eq!(declined.writes.load(Ordering::SeqCst), 0);
