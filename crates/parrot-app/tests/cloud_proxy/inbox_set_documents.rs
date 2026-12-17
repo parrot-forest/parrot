@@ -172,6 +172,14 @@ impl Fixture {
         parse(output, "transfers ")
     }
 
+    async fn seal_without_cache(&self, tickets: &Value) -> Value {
+        let exports = self.seal(tickets).await;
+        let cache = self.root().join("sealed-transfers.json");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&cache).unwrap()).unwrap(), exports);
+        fs::remove_file(cache).unwrap();
+        exports
+    }
+
     async fn remember(&self, exports: &Value) -> Output {
         self.run(
             &["--remember-transfers", "--epoch", "7"],
@@ -308,7 +316,7 @@ async fn migration_checks_receipts_against_retained_snapshot() {
     let f = Fixture::new().await;
     let tickets = f.claim().await;
     f.fence(&tickets).await;
-    let exports = f.seal(&tickets).await;
+    let exports = f.seal_without_cache(&tickets).await;
     let path = Path::new(exports["orders"]["snapshot"].as_str().unwrap());
     let original = fs::read(path).unwrap();
     refuse(f.remember(&wrong_digest(&exports)).await, "sealed snapshot");
@@ -328,7 +336,7 @@ async fn migration_rejects_foreign_member_even_with_matching_digest() {
     let f = Fixture::new().await;
     let tickets = f.claim().await;
     f.fence(&tickets).await;
-    let exports = f.seal(&tickets).await;
+    let exports = f.seal_without_cache(&tickets).await;
     let ledger = fs::read(exports["ledger"]["snapshot"].as_str().unwrap()).unwrap();
     let orders = Path::new(exports["orders"]["snapshot"].as_str().unwrap());
     let original = fs::read(orders).unwrap();
@@ -341,8 +349,14 @@ async fn migration_rejects_foreign_member_even_with_matching_digest() {
         .finalize();
     let mut wrong = exports.clone();
     wrong["orders"]["receipt"] = json!(format!("{id}:{digest:x}"));
+    refuse(f.remember(&wrong).await, "seal proof mismatch");
+    let proof = orders.parent().unwrap().join("inbox.sealed.receipt");
+    let saved = fs::read(&proof).unwrap();
+    let forged = [b"PINBOX-SEAL1\0".as_slice(), wrong["orders"]["receipt"].as_str().unwrap().as_bytes()].concat();
+    fs::write(&proof, forged).unwrap();
     refuse(f.remember(&wrong).await, "sealed snapshot binding");
     assert!(!f.root().join("sealed-transfers.json").exists());
+    fs::write(&proof, saved).unwrap();
     fs::write(orders, original).unwrap();
     assert_eq!(parse(f.remember(&exports).await, "remembered "), exports);
 }
@@ -352,7 +366,7 @@ async fn migration_checks_original_member_after_upload() {
     let f = Fixture::new().await;
     let tickets = f.claim().await;
     f.fence(&tickets).await;
-    let exports = f.seal(&tickets).await;
+    let exports = f.seal_without_cache(&tickets).await;
     for name in ["ledger", "orders"] {
         fs::remove_file(exports[name]["snapshot"].as_str().unwrap()).unwrap();
     }
@@ -365,6 +379,20 @@ async fn migration_checks_original_member_after_upload() {
     fs::write(orders, original).unwrap();
     assert_eq!(parse(f.remember(&exports).await, "remembered "), exports);
     assert_eq!(parse(f.recall().await, "transfers "), exports);
+}
+
+#[tokio::test]
+async fn migration_uses_retained_proof_when_upload_and_cache_are_gone() {
+    let f = Fixture::new().await;
+    let tickets = f.claim().await;
+    f.fence(&tickets).await;
+    let exports = f.seal_without_cache(&tickets).await;
+    for name in ["ledger", "orders"] {
+        fs::remove_file(exports[name]["snapshot"].as_str().unwrap()).unwrap();
+    }
+    refuse(f.remember(&wrong_digest(&exports)).await, "sealed snapshot");
+    assert!(!f.root().join("sealed-transfers.json").exists());
+    assert_eq!(parse(f.remember(&exports).await, "remembered "), exports);
 }
 
 #[tokio::test]
