@@ -299,7 +299,10 @@ impl Registry {
                     let msg = decode(value)?;
                     ctx.remaining()?;
                     let policy = WaitPolicy::Until(ctx.deadline.into());
-                    let reply = target.ask_diagnosed(msg, policy).await.map_err(Error::Request)?;
+                    let reply = target
+                        .ask_diagnosed(msg, policy)
+                        .await
+                        .map_err(Error::Request)?;
                     encode(reply)
                 })
             })),
