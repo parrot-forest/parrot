@@ -3,6 +3,8 @@
 mod authority;
 pub use authority::Grant;
 mod contract;
+mod drain;
+pub use drain::Usage;
 mod library;
 pub use library::{AdmittedModule, ReadyModule};
 mod runtime;
@@ -265,11 +267,13 @@ impl Registry {
             }),
             ops: Arc::new(self.0),
             closed: watch::channel(false).0,
+            usage: watch::channel(Usage::default()).0,
         })
     }
 }
 
 pub struct Host {
+    usage: watch::Sender<Usage>,
     generation: Arc<authority::Generation>,
     ops: Arc<BTreeMap<String, Operation>>,
     closed: watch::Sender<bool>,
@@ -287,6 +291,7 @@ impl Host {
     }
 
     pub fn close(&self) {
+        self.seal();
         self.closed.send_replace(true);
     }
 }
@@ -299,6 +304,8 @@ impl Drop for Host {
 
 #[derive(Clone)]
 pub struct Context {
+    usage: watch::Sender<Usage>,
+    parent: Option<std::sync::Weak<()>>,
     ops: Arc<BTreeMap<String, Operation>>,
     closed: watch::Receiver<bool>,
     generation: Arc<authority::Generation>,
@@ -309,7 +316,7 @@ pub struct Context {
 
 impl Context {
     pub fn remaining(&self) -> Result<Duration> {
-        if *self.closed.borrow() {
+        if *self.closed.borrow() || self.parent.as_ref().is_some_and(|p| p.upgrade().is_none()) {
             return Err(Error::Revoked);
         }
         self.deadline
@@ -344,7 +351,7 @@ impl Context {
     }
 
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
-        self.remaining()?;
+        let _call = self.enter(false)?;
         let key = match self.allowed.get(&key) {
             Some(canonical) => canonical.clone(),
             None if self.path.contains(&key) => return Err(Error::Cycle),
@@ -367,6 +374,8 @@ impl Context {
         child
             .allowed
             .retain(|_, target| op.downstream.contains(target));
+        let lifetime = Arc::new(());
+        child.parent = Some(Arc::downgrade(&lifetime));
         child.path.push(key);
         self.remaining()?;
         let result = (op.handler)(child, value).await?;
