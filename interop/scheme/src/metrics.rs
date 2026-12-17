@@ -1,5 +1,8 @@
 use crate::{Error, Host, Result};
-use std::{sync::{Arc, Mutex, MutexGuard},time::{Duration, Instant}};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
 
 /// One generation's counters. No source, tenant, request, or key labels.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,12 +30,14 @@ pub struct Metrics {
 pub(super) struct Counters(Arc<Mutex<Metrics>>);
 
 impl Host {
-    pub fn metrics(&self) -> Metrics { *self.generation.counters.lock() }
+    pub fn metrics(&self) -> Metrics {
+        *self.generation.counters.lock()
+    }
 }
 
 impl Counters {
     pub fn lock(&self) -> MutexGuard<'_, Metrics> {
-        self.0.lock().unwrap_or_else(|e|e.into_inner())
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn begin(&self, evaluation: bool) -> Timer {
@@ -44,7 +49,12 @@ impl Counters {
         m.started += 1;
         m.pending += 1;
         m.queued += 1;
-        Slot { metrics: self.clone(), start: Instant::now(), queued: true, delivered: false }
+        Slot {
+            metrics: self.clone(),
+            start: Instant::now(),
+            queued: true,
+            delivered: false,
+        }
     }
 
     pub fn rejected(&self, e: &Error) {
@@ -59,13 +69,16 @@ impl Counters {
     }
 }
 
-pub(super) struct Timer(Counters,Instant,bool);
+pub(super) struct Timer(Counters, Instant, bool);
 
 impl Drop for Timer {
     fn drop(&mut self) {
         let mut m = self.0.lock();
-        if self.2 { m.evaluation_time += self.1.elapsed(); }
-        else { m.downstream_time += self.1.elapsed(); }
+        if self.2 {
+            m.evaluation_time += self.1.elapsed();
+        } else {
+            m.downstream_time += self.1.elapsed();
+        }
     }
 }
 
@@ -88,7 +101,9 @@ impl Slot {
 
     pub fn deliver(mut self, accepted: bool) -> Result<()> {
         self.delivered = accepted;
-        if accepted { Ok(()) } else {
+        if accepted {
+            Ok(())
+        } else {
             self.metrics.lock().late += 1;
             Err(Error::OutcomeUnknown)
         }
@@ -101,6 +116,10 @@ impl Drop for Slot {
         let mut m = self.metrics.lock();
         m.pending -= 1;
         m.wait_time += self.start.elapsed();
-        if self.delivered {m.delivered+=1;} else {m.abandoned+=1;}
+        if self.delivered {
+            m.delivered += 1;
+        } else {
+            m.abandoned += 1;
+        }
     }
 }

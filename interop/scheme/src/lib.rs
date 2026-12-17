@@ -3,8 +3,8 @@
 mod authority;
 mod chain;
 mod metrics;
-pub use metrics::Metrics;
 pub use authority::Grant;
+pub use metrics::Metrics;
 use parrot_api::trace::TraceContext;
 use tokio_util::sync::CancellationToken;
 mod contract;
@@ -413,30 +413,31 @@ impl Context {
 
     async fn dispatch_inner(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
         let counters = &self.generation.counters;
-        let (call,key,op,permit) = (|| {
-        let call = self.enter(false)?;
-        let key = match self.allowed.get(&key) {
-            Some(canonical) => canonical.clone(),
-            None if self.path.contains(&key) => return Err(Error::Cycle),
-            None => return Err(Error::Denied),
-        };
-        self.check_cycle(&key)?;
-        let op = self
-            .ops
-            .get(&key)
-            .filter(|op| op.mode == mode)
-            .ok_or(Error::Denied)?;
+        let (call, key, op, permit) = (|| {
+            let call = self.enter(false)?;
+            let key = match self.allowed.get(&key) {
+                Some(canonical) => canonical.clone(),
+                None if self.path.contains(&key) => return Err(Error::Cycle),
+                None => return Err(Error::Denied),
+            };
+            self.check_cycle(&key)?;
+            let op = self
+                .ops
+                .get(&key)
+                .filter(|op| op.mode == mode)
+                .ok_or(Error::Denied)?;
 
-        op.contract.check(&op.contract.input, &value)?;
-        let permit = op
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Busy)?;
-        self.remaining()?;
-        self.charge()?;
-        Ok((call,key,op,permit))
-        })().inspect_err(|e| counters.rejected(e))?;
+            op.contract.check(&op.contract.input, &value)?;
+            let permit = op
+                .permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Busy)?;
+            self.remaining()?;
+            self.charge()?;
+            Ok((call, key, op, permit))
+        })()
+        .inspect_err(|e| counters.rejected(e))?;
         counters.lock().admitted += 1;
         let _timer = counters.begin(false);
         let mut child = self.clone();

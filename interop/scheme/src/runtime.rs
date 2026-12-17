@@ -152,7 +152,9 @@ impl Context {
                             active.dispatch(pending.mode, pending.key, pending.body)) =>
                             result.map_err(|_| Error::OutcomeUnknown)??,
                     };
-                    pending.slot.deliver(self.remaining().is_ok() && pending.token.succeed(vec![reply])?)?;
+                    pending
+                        .slot
+                        .deliver(self.remaining().is_ok() && pending.token.succeed(vec![reply])?)?;
                 }
                 RunState::Complete(result) => {
                     self.remaining()?;
