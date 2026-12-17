@@ -55,6 +55,19 @@ fn snapshot(sys: &ThreadActorSystem, owners: &Arc<()>, callbacks: &Arc<()>) -> [
 
 #[tokio::test]
 async fn native_request_resource_recovery() {
+    // The retirement runtime is process-wide. Other tests can both add tasks and
+    // finish them between snapshots, so sample it in a dedicated test process.
+    const CHILD: &str = "PARROT_NATIVE_RESOURCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::exact_child::run(
+            "thread::native_resource_contracts::native_request_resource_recovery",
+            CHILD,
+            "1".as_ref(),
+            Duration::from_secs(310),
+        )
+        .await;
+        return;
+    }
     tokio::time::timeout(Duration::from_secs(300), async {
         let sys = ThreadActorSystem::try_shared(ThreadActorSystemConfig {
             default_mailbox_capacity: 1,
@@ -68,6 +81,7 @@ async fn native_request_resource_recovery() {
         let quiet = Duration::from_millis(250);
         tokio::time::sleep(quiet).await;
         let baseline = get();
+        assert_eq!(baseline, [0, 3, 0, 2, 2, 2, 1024, 1024, 0, 0]);
         println!("FLOW_QUIET baseline {baseline:?}");
         for generation in 0..10_000_u64 {
             let actor = sys

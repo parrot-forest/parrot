@@ -407,6 +407,7 @@ async fn spawn(system: &System, kind: Kind, plan: &Arc<Plan>, path: &str) -> Ref
     }
 }
 async fn check(kind: Kind, group: bool, case: Case) {
+    let _fixture = super::shard_fixture(matches!(kind, Kind::Sharded)).await;
     let system = system(kind, group, case).await;
     let plan = Plan::new(case, false);
     let _release = Release(plan.gate.clone());

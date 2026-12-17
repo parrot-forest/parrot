@@ -394,6 +394,11 @@ fn queued_callback(mode: SchedulingMode, publication: bool) {
         .build()
         .unwrap()
         .block_on(async {
+            let _fixture = crate::operation_timeout_contracts::shard_fixture(matches!(
+                mode,
+                SchedulingMode::Sharded { .. }
+            ))
+            .await;
             let (system, parent, scope) = setup_with_owner(
                 mode,
                 Duration::from_millis(300),
@@ -480,7 +485,13 @@ queued_contracts! {
 macro_rules! contracts {
     ($($name:ident, $mode:expr, $check:ident $(, $stage:expr)?;)*) => {$ (
         #[tokio::test]
-        async fn $name() { $check($mode $(, $stage)?).await; }
+        async fn $name() {
+            let mode = $mode;
+            let _fixture = crate::operation_timeout_contracts::shard_fixture(
+                matches!(mode, SchedulingMode::Sharded { .. })
+            ).await;
+            $check(mode $(, $stage)?).await;
+        }
     )*};
 }
 contracts! {

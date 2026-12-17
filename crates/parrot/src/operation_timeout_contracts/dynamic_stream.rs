@@ -193,6 +193,7 @@ async fn exercise_after_init(
     factory: bool,
     init_delay: Duration,
 ) {
+    let _fixture = super::shard_fixture(mode == 3).await;
     // Allow setup to finish independently of the short callback deadline.
     let limits = SystemTimeouts {
         actor_creation: WAIT,
