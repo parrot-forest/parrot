@@ -13,28 +13,41 @@ struct Pending {
     token: PendingToken,
 }
 
-fn outbound(mode: Mode, tx: mpsc::Sender<Pending>, deadline: Instant)
-    -> parrot_scheme_rust::Result<NativeFunction>
-{
+fn outbound(
+    mode: Mode,
+    tx: mpsc::Sender<Pending>,
+    deadline: Instant,
+) -> parrot_scheme_rust::Result<NativeFunction> {
     NativeFunction::asynchronous(2, 2, move |ctx, args| {
         let Datum::String(key) = ctx.export(&args[0])? else {
             return Err(VmError::new(ErrorKind::Type, "expected an operation key"));
         };
         let body = ctx.export(&args[1])?;
-        let left = deadline.checked_duration_since(Instant::now())
+        let left = deadline
+            .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| VmError::new(ErrorKind::HostTimeout, "deadline"))?;
         let token = ctx.pending(left, || Ok(()), || Ok(()))?;
-        tx.try_send(Pending { key, body, mode, token: token.clone() })
-            .map_err(|_| VmError::new(ErrorKind::Host, "bridge queue full or closed"))?;
+        tx.try_send(Pending {
+            key,
+            body,
+            mode,
+            token: token.clone(),
+        })
+        .map_err(|_| VmError::new(ErrorKind::Host, "bridge queue full or closed"))?;
         Ok(HostOutcome::Pending(token))
     })
 }
 
-struct Session { vm: Vm, closed: bool }
+struct Session {
+    vm: Vm,
+    closed: bool,
+}
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.closed { let _ = self.vm.close_interaction(); }
+        if !self.closed {
+            let _ = self.vm.close_interaction();
+        }
     }
 }
 
@@ -46,8 +59,12 @@ impl Context {
         value::check(&input)?;
         let mut session = Session {
             vm: Vm::new(Limits {
-                instructions: 500_000, heap_bytes: 32 << 20, heap_objects: 90_000,
-                source_bytes: 64 << 10, output_bytes: 4096, number_bits: 256,
+                instructions: 500_000,
+                heap_bytes: 32 << 20,
+                heap_objects: 90_000,
+                source_bytes: 64 << 10,
+                output_bytes: 4096,
+                number_bits: 256,
                 ..Default::default()
             })?,
             closed: false,
@@ -56,14 +73,31 @@ impl Context {
         vm.set_filesystem(None)?;
         let (tx, mut rx) = mpsc::channel(1);
         let request = NativeFunction::new(0, 0, move |ctx, _| Ok(vec![ctx.import(&input)?]))?;
-        vm.add_native_library(NativeLibrary::new("parrot actor", vec![1], [
-            ("request".into(), request),
-            ("actor-ask".into(), outbound(Mode::Ask, tx.clone(), self.deadline)?),
-            ("actor-tell".into(), outbound(Mode::Tell, tx.clone(), self.deadline)?),
-        ].into())?)?;
-        vm.add_native_library(NativeLibrary::new("parrot component", vec![1], [
-            ("component-call".into(), outbound(Mode::Call, tx, self.deadline)?),
-        ].into())?)?;
+        vm.add_native_library(NativeLibrary::new(
+            "parrot actor",
+            vec![1],
+            [
+                ("request".into(), request),
+                (
+                    "actor-ask".into(),
+                    outbound(Mode::Ask, tx.clone(), self.deadline)?,
+                ),
+                (
+                    "actor-tell".into(),
+                    outbound(Mode::Tell, tx.clone(), self.deadline)?,
+                ),
+            ]
+            .into(),
+        )?)?;
+        vm.add_native_library(NativeLibrary::new(
+            "parrot component",
+            vec![1],
+            [(
+                "component-call".into(),
+                outbound(Mode::Call, tx, self.deadline)?,
+            )]
+            .into(),
+        )?)?;
         vm.start_named(name, source)?;
         let mut closed = self.closed.clone();
         let result = loop {

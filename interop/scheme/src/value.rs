@@ -3,7 +3,9 @@ use crate::{Datum, Error, Result};
 /// The first protocol supports only exact i64, booleans, text, bytes and proper lists.
 pub(crate) fn check(input: &Datum) -> Result<()> {
     fn visit(value: &Datum, depth: usize, remaining: &mut usize, bytes: &mut usize) -> Result<()> {
-        if depth > 32 || *remaining == 0 { return Err(Error::Limit); }
+        if depth > 32 || *remaining == 0 {
+            return Err(Error::Limit);
+        }
         *remaining -= 1;
         let len = match value {
             Datum::String(s) => s.len(),
@@ -15,8 +17,12 @@ pub(crate) fn check(input: &Datum) -> Result<()> {
                 8
             }
             Datum::List(items, None) => {
-                if items.len() > *remaining { return Err(Error::Limit); }
-                for item in items { visit(item, depth + 1, remaining, bytes)?; }
+                if items.len() > *remaining {
+                    return Err(Error::Limit);
+                }
+                for item in items {
+                    visit(item, depth + 1, remaining, bytes)?;
+                }
                 0
             }
             _ => return Err(Error::InvalidValue),
