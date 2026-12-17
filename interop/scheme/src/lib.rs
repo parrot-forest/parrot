@@ -280,6 +280,32 @@ impl Registry {
         )
     }
 
+    /// Bind an existing dynamic view without granting access to the actor reference.
+    /// The caller's absolute deadline covers admission, execution and reply.
+    pub fn dynamic_ask<'a, M: parrot_api::Message>(
+        &mut self,
+        key: impl Into<Binding<'a>>,
+        target: Arc<dyn parrot_api::address::ActorRef>,
+        decode: fn(Datum) -> Result<M>,
+        encode: fn(M::Result) -> Result<Datum>,
+    ) -> Result<()> {
+        use parrot_api::address::{ActorRefExt, WaitPolicy};
+        self.bind(
+            key.into(),
+            Mode::Ask,
+            Handler::Async(Arc::new(move |ctx, value| {
+                let target = target.clone();
+                Box::pin(async move {
+                    let msg = decode(value)?;
+                    ctx.remaining()?;
+                    let policy = WaitPolicy::Until(ctx.deadline.into());
+                    let reply = target.ask_diagnosed(msg, policy).await.map_err(Error::Request)?;
+                    encode(reply)
+                })
+            })),
+        )
+    }
+
     /// Bind a dynamic mailbox while keeping its configured admission policy.
     /// The reference and its physical eviction counter remain host-side.
     pub fn dynamic_tell<'a, M: parrot_api::Message>(
