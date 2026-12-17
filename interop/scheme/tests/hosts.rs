@@ -179,20 +179,59 @@ fn same_grants_and_results_on_actix() {
 #[tokio::test]
 async fn owner_retires_on_cancellation_and_preserves_both_failures() -> Result<()> {
     let root = admit(MAIN)?;
-    assert!(matches!(Entry::admit("bad", MAIN, [0;32]), Err(Error::Integrity)));
+    assert!(matches!(
+        Entry::admit("bad", MAIN, [0; 32]),
+        Err(Error::Integrity)
+    ));
     let (done, rx) = tokio::sync::oneshot::channel();
     let owned = Ownership::owned(async move {
         done.send(()).unwrap();
         Ok(())
     });
-    drop(root.launch(owned, std::future::pending(), "tenant", GRANTS, number(250), end()));
-    tokio::time::timeout(Duration::from_secs(2),rx).await.unwrap().unwrap();
-    let err = root.launch(Ownership::owned(async {Err(Error::Busy)}), async {Err(Error::InvalidKey)}, "tenant", GRANTS, number(250),end()).await.unwrap_err();
-    let Error::Cleanup { primary: Some(primary), cleanup } = err else {panic!("missing cleanup failure")};
-    assert!(matches!(*primary,Error::InvalidKey));
-    assert!(matches!(*cleanup,Error::Busy));
-    let err = root.launch(Ownership::borrowed(), async { panic!("expired setup ran") }, "tenant", GRANTS, number(250),Instant::now()).await.unwrap_err();
-    assert!(matches!(err,Error::Deadline));
+    drop(root.launch(
+        owned,
+        std::future::pending(),
+        "tenant",
+        GRANTS,
+        number(250),
+        end(),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let err = root
+        .launch(
+            Ownership::owned(async { Err(Error::Busy) }),
+            async { Err(Error::InvalidKey) },
+            "tenant",
+            GRANTS,
+            number(250),
+            end(),
+        )
+        .await
+        .unwrap_err();
+    let Error::Cleanup {
+        primary: Some(primary),
+        cleanup,
+    } = err
+    else {
+        panic!("missing cleanup failure")
+    };
+    assert!(matches!(*primary, Error::InvalidKey));
+    assert!(matches!(*cleanup, Error::Busy));
+    let err = root
+        .launch(
+            Ownership::borrowed(),
+            async { panic!("expired setup ran") },
+            "tenant",
+            GRANTS,
+            number(250),
+            Instant::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Deadline));
     Ok(())
 }
 
@@ -203,24 +242,33 @@ async fn async_service_progress_and_blocking_panic_are_isolated() -> Result<()> 
     let mut reg = Registry::new();
     let signal = entered.clone();
     let release = resume.clone();
-    reg.service("units.async/v1",move |_,value| {
+    reg.service("units.async/v1", move |_, value| {
         let release = release.clone();
         signal.notify_one();
-        async move { release.notified().await; convert(value) }
+        async move {
+            release.notified().await;
+            convert(value)
+        }
     })?;
     reg.blocking_function("units.fail/v1", |_| panic!("native worker failed"))?;
-    reg.function("units.fast/v1",convert)?;
+    reg.function("units.fast/v1", convert)?;
     let host = reg.build();
-    let ctx = host.scope(&["units.async/v1","units.fail/v1","units.fast/v1"],end())?;
-    let (slow,()) = tokio::join!(ctx.invoke("units.async/v1",number(250)),async {
+    let ctx = host.scope(&["units.async/v1", "units.fail/v1", "units.fast/v1"], end())?;
+    let (slow, ()) = tokio::join!(ctx.invoke("units.async/v1", number(250)), async {
         entered.notified().await;
-        assert!(matches!(ctx.invoke("units.fail/v1",number(250)).await,Err(Error::OutcomeUnknown)));
-        assert_eq!(ctx.invoke("units.fast/v1",number(250)).await.unwrap(),number(770));
+        assert!(matches!(
+            ctx.invoke("units.fail/v1", number(250)).await,
+            Err(Error::OutcomeUnknown)
+        ));
+        assert_eq!(
+            ctx.invoke("units.fast/v1", number(250)).await.unwrap(),
+            number(770)
+        );
         resume.notify_one();
     });
-    assert_eq!(slow?,number(770));
+    assert_eq!(slow?, number(770));
     host.drain(end()).await?;
-    assert_eq!(host.usage().calls,0);
+    assert_eq!(host.usage().calls, 0);
     Ok(())
 }
 
@@ -230,34 +278,58 @@ async fn acknowledged_refusal_and_timed_out_write_remain_distinct() -> Result<()
     impl parrot_api::typed::ParrotTypedDispatch for Decision {
         type Msg = Add;
         type Reply = i64;
-        fn dispatch(&mut self, Add(value): Add) -> BoxedFuture<'_,ActorResult<i64>> {
+        fn dispatch(&mut self, Add(value): Add) -> BoxedFuture<'_, ActorResult<i64>> {
             Box::pin(async move {
-                if value < 0 {return Ok(-1);}
-                self.0.fetch_add(1,Ordering::SeqCst);
+                if value < 0 {
+                    return Ok(-1);
+                }
+                self.0.fetch_add(1, Ordering::SeqCst);
                 std::future::pending().await
             })
         }
     }
     impl parrot_api::typed::ParrotMsgVariant<Decision> for Add {
-        fn inject(message: Add) -> Add {message}
-        fn extract(reply:i64) -> ActorResult<i64> { Ok(reply) }
+        fn inject(message: Add) -> Add {
+            message
+        }
+        fn extract(reply: i64) -> ActorResult<i64> {
+            Ok(reply)
+        }
     }
-    let system=ThreadActorSystem::try_shared(Default::default()).unwrap();
-    let writes=Arc::new(AtomicUsize::new(0));
-    let actor=system.spawn_typed::<_,Add>(Decision(writes.clone()),"/decision").await.unwrap();
-    let mut registry=Registry::new();
-    registry.ask("decision.apply/v1",actor.clone(),|d|integer(d).map(Add),|n|Ok(Datum::Boolean(n>=0)))?;
-    let host=registry.build();
-    let source=r#"(import (rnrs) (parrot actor)) (actor-ask "decision.apply/v1" (request))"#;
-    let ctx=host.scope(&["decision.apply/v1"],end())?;
-    assert_eq!(ctx.run("refusal",source,number(-1)).await?,Datum::Boolean(false));
-    assert_eq!(writes.load(Ordering::SeqCst),0);
-    let short=ctx.until(Instant::now()+Duration::from_millis(600))?;
-    let result=short.run("write",source,number(1)).await;
-    assert!(matches!(result,Err(Error::OutcomeUnknown) | Err(Error::Request(parrot_api::address::RequestFailure { outcome: parrot_api::address::ExecutionOutcome::Unknown, .. }))));
-    assert_eq!(writes.load(Ordering::SeqCst),1);
+    let system = ThreadActorSystem::try_shared(Default::default()).unwrap();
+    let writes = Arc::new(AtomicUsize::new(0));
+    let actor = system
+        .spawn_typed::<_, Add>(Decision(writes.clone()), "/decision")
+        .await
+        .unwrap();
+    let mut registry = Registry::new();
+    registry.ask(
+        "decision.apply/v1",
+        actor.clone(),
+        |d| integer(d).map(Add),
+        |n| Ok(Datum::Boolean(n >= 0)),
+    )?;
+    let host = registry.build();
+    let source = r#"(import (rnrs) (parrot actor)) (actor-ask "decision.apply/v1" (request))"#;
+    let ctx = host.scope(&["decision.apply/v1"], end())?;
+    assert_eq!(
+        ctx.run("refusal", source, number(-1)).await?,
+        Datum::Boolean(false)
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let short = ctx.until(Instant::now() + Duration::from_millis(600))?;
+    let result = short.run("write", source, number(1)).await;
+    assert!(matches!(
+        result,
+        Err(Error::OutcomeUnknown)
+            | Err(Error::Request(parrot_api::address::RequestFailure {
+                outcome: parrot_api::address::ExecutionOutcome::Unknown,
+                ..
+            }))
+    ));
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
     host.drain(end()).await?;
-    assert_eq!((host.usage().calls,host.usage().vms),(0,0));
+    assert_eq!((host.usage().calls, host.usage().vms), (0, 0));
     actor.stop().await.unwrap();
     system.shutdown_internal().await.unwrap();
     Ok(())
