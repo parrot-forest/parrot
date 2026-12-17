@@ -131,18 +131,28 @@ async fn staged_upgrade_and_rollback_require_fresh_grants() -> Result<()> {
     assert_eq!(compatibility.invoke(KEY, num(250)).await?, num(770));
     assert_eq!(new_client.invoke("convert", num(250)).await?, num(771));
     old.drain(end()).await?;
-    assert!(matches!(client.invoke("convert", num(250)).await, Err(Error::Revoked)));
+    assert!(matches!(
+        client.invoke("convert", num(250)).await,
+        Err(Error::Revoked)
+    ));
     let restored = AdmittedModule::admit("thermal", 1, &["convert"], SOURCE, old_digest)?
-        .initialize(end()).await?;
+        .initialize(end())
+        .await?;
     let mut rollback = Registry::new();
     rollback.procedure(KEY, &restored, "convert", &[])?;
     let back = rollback.build();
     assert!(back.authorize(&grant).is_err());
     assert!(back.authorize(&v2).is_err());
     assert!(back.scope(&[NEXT], end()).is_err());
-    assert_eq!(back.scope(&[KEY], end())?.invoke(KEY, num(250)).await?, num(770));
+    assert_eq!(
+        back.scope(&[KEY], end())?.invoke(KEY, num(250)).await?,
+        num(770)
+    );
     upgraded.drain(end()).await?;
-    assert!(matches!(new_client.invoke("convert", num(250)).await, Err(Error::Revoked)));
+    assert!(matches!(
+        new_client.invoke("convert", num(250)).await,
+        Err(Error::Revoked)
+    ));
     back.drain(end()).await?;
     for host in [old, upgraded, back] {
         assert_eq!((host.usage().calls, host.usage().vms), (0, 0));
