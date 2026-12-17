@@ -172,9 +172,9 @@ impl SpscRingbufMailbox {
                                 .await
                                 .try_pop()
                                 .map(super::Input::unbound);
-            if evicted.is_some() {
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+                            if evicted.is_some() {
+                                self.evictions.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         BackpressureStrategy::Block => {
                             drop(producer);
