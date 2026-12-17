@@ -147,6 +147,8 @@ pub struct SpscMailbox {
     is_closed: AtomicBool,
     evictions: std::sync::atomic::AtomicU64,
     closed_notify: Notify,
+    capacity_available: Notify,
+    raw_exposed: AtomicBool,
     /// Associated processor
     processor: StdMutex<Option<Arc<dyn ProcessorInterface>>>,
     /// Wake hook fired after a successful push (re-enqueue scheduling).
@@ -184,6 +186,8 @@ impl SpscMailbox {
             is_closed: AtomicBool::new(false),
             evictions: std::sync::atomic::AtomicU64::new(0),
             closed_notify: Notify::new(),
+            capacity_available: Notify::new(),
+            raw_exposed: AtomicBool::new(false),
             processor,
             wake_hook,
             schedule_state: crate::thread::mailbox::ScheduleState::default(),
@@ -195,6 +199,9 @@ impl SpscMailbox {
     /// Actor delivery should use the `Mailbox` methods. Close also closes this
     /// channel; callers using raw reserved permits inherit Tokio's semantics.
     pub fn sender(&self) -> Sender<BoxedMessage> {
+        if !self.raw_exposed.swap(true, Ordering::AcqRel) {
+            notification::all(&self.capacity_available);
+        }
         self.sender.clone()
     }
 
@@ -261,25 +268,42 @@ impl Mailbox for SpscMailbox {
                 return Err(MailboxError::Closed);
             }
             if matches!(strategy, BackpressureStrategy::Block) {
-                let permit = match self.sender.try_reserve() {
-                    Ok(permit) => permit,
-                    Err(TrySendError::Closed(())) => return Err(MailboxError::Closed),
-                    Err(TrySendError::Full(())) => notification::observe(async {
-                        tokio::select! {
-                            biased;
-                            _ = closed => Err(MailboxError::Closed),
-                            permit = self.sender.reserve() => permit.map_err(|_| MailboxError::Closed),
+                loop {
+                    // Register before inspecting capacity. A mailbox waiter must
+                    // not reserve the slot transiently released by DropOldest.
+                    let available = self.capacity_available.notified();
+                    let receiver = self.receiver.lock().await;
+                    if self.closed() {
+                        return Err(MailboxError::Closed);
+                    }
+                    match self.sender.try_reserve() {
+                        Ok(permit) => {
+                            permit.send(msg.take().unwrap().take());
+                            break;
                         }
-                    }).await?,
-                };
-                // Commit under the same receiver lock as close/drain. A pending
-                // reservation must not publish after close has already returned.
-                let receiver = self.receiver.lock().await;
-                if self.closed() {
-                    return Err(MailboxError::Closed);
+                        Err(TrySendError::Closed(())) => return Err(MailboxError::Closed),
+                        Err(TrySendError::Full(())) => {}
+                    }
+                    drop(receiver);
+                    // A raw permit can be returned without a mailbox pop.
+                    // In that case only Tokio can observe the release.
+                    if self.raw_exposed.load(Ordering::Acquire) {
+                        let permit = notification::observe(async {
+                            tokio::select! {
+                                biased;
+                                _ = closed => Err(MailboxError::Closed),
+                                permit = self.sender.reserve() => permit.map_err(|_| MailboxError::Closed),
+                            }
+                        }).await?;
+                        let _receiver = self.receiver.lock().await;
+                        if self.closed() {
+                            return Err(MailboxError::Closed);
+                        }
+                        permit.send(msg.take().unwrap().take());
+                        break;
+                    }
+                    notification::observe(available).await;
                 }
-                permit.send(msg.take().unwrap().take());
-                drop(receiver);
             } else {
                 let mut receiver = self.receiver.lock().await;
                 if self.closed() {
@@ -351,6 +375,9 @@ impl Mailbox for SpscMailbox {
             receiver.channel.as_mut()?.try_recv_deferred()
         };
         super::retire_on_drop(wakes, "capacity notification");
+        if result.is_ok() {
+            notification::all(&self.capacity_available);
+        }
         result.ok()
     }
 
@@ -382,6 +409,7 @@ impl Mailbox for SpscMailbox {
     fn seal(&self) {
         self.is_closed.store(true, Ordering::SeqCst);
         notification::all(&self.closed_notify);
+        notification::all(&self.capacity_available);
         notification::all(&self.notify);
     }
 

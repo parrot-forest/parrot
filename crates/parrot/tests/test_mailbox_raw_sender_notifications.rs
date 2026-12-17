@@ -144,6 +144,22 @@ async fn capacity_panic_preserves_raw_fifo_and_the_remaining_length() {
 }
 
 #[tokio::test]
+async fn cancelling_first_producer_does_not_strand_capacity_released_by_raw_permit() {
+    let mailbox = SpscMailbox::new(1, ActorPath::placeholder("/permit-return"));
+    let permit = mailbox.sender().try_reserve_owned().unwrap();
+    let mut first = Box::pin(mailbox.push(Box::new(1_u64), BackpressureStrategy::Block));
+    let mut next = Box::pin(mailbox.push(Box::new(2_u64), BackpressureStrategy::Block));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(permit);
+    drop(first);
+    tokio::time::timeout(std::time::Duration::from_secs(2), next).await.unwrap().unwrap();
+    assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);
+    assert!(mailbox.is_empty().await);
+    mailbox.close().await;
+}
+
+#[tokio::test]
 async fn oldest_reuses_capacity_before_a_blocked_mailbox_push() {
     let mailbox = SpscMailbox::new(1, ActorPath::placeholder("/replace-blocked"));
     mailbox.push(Box::new(1_u64), BackpressureStrategy::Block).await.unwrap();
