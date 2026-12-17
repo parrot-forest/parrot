@@ -65,9 +65,18 @@ impl Context {
         input: Datum,
         library: Option<&str>,
     ) -> Result<Datum> {
+        self.traced("bridge.evaluate", |ctx| async move {
+            ctx.evaluate_inner(name, source, input, library).await
+        }).await
+    }
+
+    async fn evaluate_inner(&self, name: &str, source: &str, input: Datum, library: Option<&str>) -> Result<Datum> {
         self.remaining()?;
         value::check(&input)?;
+        self.charge()?;
         let _vm = self.enter(true)?;
+        let mut active = self.clone();
+        active.in_call = true;
         let mut session = Session {
             vm: Vm::new(Limits {
                 instructions: 500_000,
@@ -113,7 +122,7 @@ impl Context {
             vm.add_library_source_named(name, library)?;
         }
         vm.start_named(name, source)?;
-        let mut closed = self.closed.clone();
+
         let result = loop {
             self.remaining()?;
             match vm.run_slice(512)? {
@@ -123,9 +132,9 @@ impl Context {
                     let budget = remaining.min(self.remaining()?);
                     let reply = tokio::select! {
                         biased;
-                        _ = closed.changed() => return Err(Error::OutcomeUnknown),
+                        _ = self.closed.cancelled() => return Err(Error::OutcomeUnknown),
                         result = tokio::time::timeout(budget,
-                            self.dispatch(pending.mode, pending.key, pending.body)) =>
+                            active.dispatch(pending.mode, pending.key, pending.body)) =>
                             result.map_err(|_| Error::OutcomeUnknown)??,
                     };
                     if self.remaining().is_err() || !pending.token.succeed(vec![reply])? {

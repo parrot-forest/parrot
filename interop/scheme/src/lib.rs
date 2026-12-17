@@ -1,6 +1,9 @@
 //! Optional in-process Scheme host. Only register trusted code.
 //! Every invocation gets a fresh VM and a closed set of capabilities.
 mod authority;
+mod chain;
+use tokio_util::sync::CancellationToken;
+use parrot_api::trace::TraceContext;
 pub use authority::Grant;
 mod contract;
 mod drain;
@@ -82,6 +85,7 @@ enum Handler {
 
 struct Operation {
     contract: Contract,
+    instance: Arc<()>,
     permits: Arc<tokio::sync::Semaphore>,
     mode: Mode,
     handler: Handler,
@@ -128,6 +132,7 @@ impl Registry {
             key.to_owned(),
             Operation {
                 mode,
+                instance: Arc::new(()),
                 permits: Arc::new(tokio::sync::Semaphore::new(contract.max_concurrent)),
                 contract,
                 handler,
@@ -311,7 +316,7 @@ impl Registry {
                 tenant: tenant.into(),
             }),
             ops: Arc::new(self.0),
-            closed: watch::channel(false).0,
+            closed: CancellationToken::new(),
             usage: watch::channel(Usage::default()).0,
         })
     }
@@ -321,7 +326,7 @@ pub struct Host {
     usage: watch::Sender<Usage>,
     generation: Arc<authority::Generation>,
     ops: Arc<BTreeMap<String, Operation>>,
-    closed: watch::Sender<bool>,
+    closed: CancellationToken,
 }
 
 impl Host {
@@ -337,7 +342,7 @@ impl Host {
 
     pub fn close(&self) {
         self.seal();
-        self.closed.send_replace(true);
+        self.closed.cancel();
     }
 }
 
@@ -350,9 +355,11 @@ impl Drop for Host {
 #[derive(Clone)]
 pub struct Context {
     usage: watch::Sender<Usage>,
-    parent: Option<std::sync::Weak<()>>,
+    trace: Option<TraceContext>,
+    in_call: bool,
+    quota: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ops: Arc<BTreeMap<String, Operation>>,
-    closed: watch::Receiver<bool>,
+    closed: CancellationToken,
     generation: Arc<authority::Generation>,
     allowed: BTreeMap<String, String>,
     path: Vec<String>,
@@ -361,7 +368,7 @@ pub struct Context {
 
 impl Context {
     pub fn remaining(&self) -> Result<Duration> {
-        if *self.closed.borrow() || self.parent.as_ref().is_some_and(|p| p.upgrade().is_none()) {
+        if self.closed.is_cancelled() {
             return Err(Error::Revoked);
         }
         self.deadline
@@ -385,34 +392,35 @@ impl Context {
     /// Invoke a registered Rust or Scheme operation under the same deadline
     /// and cancellation semantics used by the Scheme entry point.
     pub async fn invoke(&self, key: &str, value: Datum) -> Result<Datum> {
-        let mut closed = self.closed.clone();
         let budget = self.remaining()?;
         tokio::select! {
             biased;
-            _ = closed.changed() => Err(Error::OutcomeUnknown),
+            _ = self.closed.cancelled() => Err(Error::OutcomeUnknown),
             result = tokio::time::timeout(budget, self.dispatch(Mode::Call, key.to_owned(), value)) =>
                 result.map_err(|_| Error::OutcomeUnknown)?,
         }
     }
 
     async fn dispatch(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
+        self.traced("bridge.dispatch", |ctx| async move {
+            ctx.dispatch_inner(mode, key, value).await
+        }).await
+    }
+
+    async fn dispatch_inner(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
         let call = self.enter(false)?;
         let key = match self.allowed.get(&key) {
             Some(canonical) => canonical.clone(),
             None if self.path.contains(&key) => return Err(Error::Cycle),
             None => return Err(Error::Denied),
         };
-        if self.path.contains(&key) {
-            return Err(Error::Cycle);
-        }
+        self.check_cycle(&key)?;
         let op = self
             .ops
             .get(&key)
             .filter(|op| op.mode == mode)
             .ok_or(Error::Denied)?;
-        if self.path.len() >= 8 {
-            return Err(Error::Limit);
-        }
+
         op.contract.check(&op.contract.input, &value)?;
         let permit = op
             .permits
@@ -423,17 +431,20 @@ impl Context {
         child
             .allowed
             .retain(|_, target| op.downstream.contains(target));
-        let lifetime = Arc::new(());
-        child.parent = Some(Arc::downgrade(&lifetime));
+        child.in_call = true;
+        child.closed = self.closed.child_token();
+        let _lifetime = child.closed.clone().drop_guard();
         child.path.push(key);
         self.remaining()?;
+        self.charge()?;
         let result = match &op.handler {
             Handler::Blocking(callback) => {
                 let callback = callback.clone();
+                let trace = TraceContext::current();
                 tokio::task::spawn_blocking(move || {
                     let _guard = (call, permit);
                     child.remaining()?;
-                    callback(value)
+                    parrot_api::trace::in_scope(trace, || callback(value))
                 })
                 .await
                 .map_err(|_| Error::OutcomeUnknown)??

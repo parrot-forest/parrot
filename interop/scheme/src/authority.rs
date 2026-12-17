@@ -20,7 +20,7 @@ impl Host {
         aliases: &[(&str, &str)],
         deadline: Instant,
     ) -> Result<Grant> {
-        if *self.closed.borrow() || self.usage().draining {
+        if self.closed.is_cancelled() || self.usage().draining {
             return Err(Error::Revoked);
         }
         if tenant != self.generation.tenant {
@@ -67,9 +67,11 @@ impl Host {
         }
         let ctx = Context {
             usage: self.usage.clone(),
-            parent: None,
+            trace: None,
+            in_call: false,
+            quota: None,
             ops: self.ops.clone(),
-            closed: self.closed.subscribe(),
+            closed: self.closed.child_token(),
             deadline: grant.deadline,
             allowed: grant.aliases.clone(),
             generation: self.generation.clone(),

@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 sha2 = "0.10.9"
+tokio-util = { version = "0.7", features = ["rt"] }
 parrot-api = { path = "../../crates/parrot-api" }
 parrot-scheme-rust = { path = "../../../parrot-scheme-rust/crates/scheme" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
