@@ -110,7 +110,7 @@ fn classpath() -> Result<std::ffi::OsString> {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../interop/jvm/target/parrot-protocol-jvm-0.1.0.jar")
+                .join("../../interop/jvm/target/parrot-protocol-jvm-0.1.1.jar")
         });
     if !jar.is_file() {
         return Err(format!(

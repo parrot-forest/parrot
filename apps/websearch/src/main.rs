@@ -883,7 +883,7 @@ async fn run(
         if !linked {
             eprintln!(
                 "[ws] ✗ 30s 内未连上 jvm 网关 {jvm_addr}——请先起网关：\n  \
-                 (cd interop/jvm/target && env WS_DATA=$PWD/apps/websearch/data java -cp \"parrot-protocol-jvm-0.1.0.jar:$(cat cp.txt)\" parrot.protocol.jvm.ParrotGatewayMain 19872 node=jvm-search-1 7200)"
+                 (cd interop/jvm/target && env WS_DATA=$PWD/apps/websearch/data java -cp \"parrot-protocol-jvm-0.1.1.jar:$(cat cp.txt)\" parrot.protocol.jvm.ParrotGatewayMain 19872 node=jvm-search-1 7200)"
             );
             return Err(shutdown::StartupError("JVM connection deadline exceeded".into()).into());
         }

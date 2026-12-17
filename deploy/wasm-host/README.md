@@ -27,7 +27,7 @@ version = "1.0.0"
 [[components]]
 name = "counter"
 engine = "parrot"
-artifact = { Wasm = { digest = "6d3140b431d842807cb9e3e0ffe34d2e1e1138af946164f3cb350202ac00788e", uri = "file:///application/counter.wasm" } }
+artifact = { Wasm = { digest = "cbdacdf75885b287ff9bef22bd4e4ec7257dbf0defbe242fe0831ebcc7d652da", uri = "file:///application/counter.wasm" } }
 TOML
 chmod 644 "$PARROT_WASM_BUNDLE/application.toml"
 ```

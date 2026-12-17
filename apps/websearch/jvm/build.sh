@@ -16,7 +16,7 @@ SCALA_CMP="$M2/org/scala-lang/scala-compiler/$V_SCALA/scala-compiler-$V_SCALA.ja
 SCALA_REF="$M2/org/scala-lang/scala-reflect/$V_SCALA/scala-reflect-$V_SCALA.jar"
 AKKA_TYPED="$M2/com/typesafe/akka/akka-actor-typed_2.13/$V_AKKA/akka-actor-typed_2.13-$V_AKKA.jar"
 AKKA_CLASSIC="$M2/com/typesafe/akka/akka-actor_2.13/$V_AKKA/akka-actor_2.13-$V_AKKA.jar"
-GW_JAR="../../../interop/jvm/target/parrot-protocol-jvm-0.1.0.jar"
+GW_JAR="../../../interop/jvm/target/parrot-protocol-jvm-0.1.1.jar"
 
 for j in "$SCALA_CMP" "$SCALA_LIB" "$SCALA_REF" "$AKKA_TYPED" "$AKKA_CLASSIC" "$GW_JAR"; do
   [ -f "$j" ] || { echo "缺依赖：$j（gw jar 先 make build-jvm）"; exit 1; }

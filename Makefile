@@ -327,7 +327,7 @@ test-ts-jvm: build-jvm build-ts ## TS bin 编码栈与真实 JVM 网关互通（
 
 .PHONY: test-jvm-ts-delivery
 test-jvm-ts-delivery: build-jvm build-ts ## JVM delivery through a Rust relay to an asynchronous TypeScript handler
-	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.1.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
 	$(call run_lite_case,jvm_to_typescript_callback)
 
 test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖缺失即失败）
@@ -346,7 +346,7 @@ test-jvm-gateway: build-jvm ## Rust/JVM 网关真实 TCP 管理链路（依赖�
 .PHONY: test-jvm-delivery
 .PHONY: test-jvm-durable
 test-jvm-durable: build-jvm ## JVM transactional WAL and mTLS recovery after both peers exit
-	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.0.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
+	PARROT_JVM_CP="$(abspath $(JVM_DIR)/target/test-classes):$(abspath $(JVM_DIR)/target/parrot-protocol-jvm-0.1.1.jar):$$(cat $(JVM_DIR)/target/cp.txt)" \
 	bash scripts/run_durable_interop.sh jvm $(CARGO)
 
 test-jvm-delivery: build-jvm ## JVM outbound mTLS completion, cancellation and timeout against a Rust actor

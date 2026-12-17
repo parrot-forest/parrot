@@ -159,7 +159,7 @@ fn manifest_validation_is_effect_free_and_invalid_manifests_fail_before_startup(
         "runtime/tools/parrot-obs/ray_gateway.py",
         "runtime/interop/python/parrot_protocol/__init__.py",
         "runtime/interop/python/parrot_protocol/ray_gw.py",
-        "runtime/interop/jvm/target/parrot-protocol-jvm-0.1.0.jar",
+        "runtime/interop/jvm/target/parrot-protocol-jvm-0.1.1.jar",
         "runtime/interop/jvm/target/dependency.jar",
         "runtime/interop/erlang/parrot_gw.erl",
         "runtime/interop/erlang/parrot_component_runtime.erl",

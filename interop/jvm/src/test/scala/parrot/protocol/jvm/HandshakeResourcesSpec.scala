@@ -29,7 +29,8 @@ class HandshakeResourcesSpec extends AnyFunSuite {
     // Warm class initialization outside accounting; no fixture construction or
     // ScalaTest assertions are included in the allocation delta.
     for (_ <- 0 until 4) decode(body, ack)
-    val thread = Thread.currentThread().threadId()
+    @annotation.nowarn("cat=deprecation")
+        val thread = Thread.currentThread().getId()
     val before = meter.getThreadAllocatedBytes(thread)
     val result = decode(body, ack)
     val allocated = meter.getThreadAllocatedBytes(thread) - before

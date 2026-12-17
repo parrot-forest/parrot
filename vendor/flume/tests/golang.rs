@@ -1443,3 +1443,4 @@
 // mod chan1 {
 //     // TODO
 // }
+extern crate parrot_flume as flume;

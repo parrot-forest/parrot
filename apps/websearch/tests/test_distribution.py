@@ -37,7 +37,7 @@ def checkout(root):
     put('apps/websearch/build.sh', '#!/bin/sh\nexit "${WS_TEST_BUILD_EXIT:-0}"\n', True)
     for name in ['jvm/target/websearch-jvm-1.0.0.jar','erlang/frontier.erl','python/tokenizer.py']:
         put('apps/websearch/'+name)
-    gateway = put('interop/jvm/target/parrot-protocol-jvm-0.1.0.jar')
+    gateway = put('interop/jvm/target/parrot-protocol-jvm-0.1.1.jar')
     shutil.copyfile(ROOT/'interop/jvm/runtime_dependencies.py', root/'interop/jvm/runtime_dependencies.py')
     # Same basename must not collapse distinct dependencies, including last line
     # without a newline (Maven commonly produces this format).

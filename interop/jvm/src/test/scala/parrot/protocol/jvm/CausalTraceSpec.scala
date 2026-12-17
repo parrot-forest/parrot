@@ -561,7 +561,8 @@ class CausalTraceSpec extends AnyFunSuite {
       val input = Unpooled.directBuffer(size).writeBytes(first.encode).writeZero(size - 25)
       val frame = new WireFrame.Frame(1, TELL, WireFrame.FLAG_TRACE_CONTEXT, 1, 0, 8, "", "", null, input)
       try {
-        val thread = Thread.currentThread().threadId()
+        @annotation.nowarn("cat=deprecation")
+        val thread = Thread.currentThread().getId()
         val before = meter.getThreadAllocatedBytes(thread)
         channel.writeOutbound(frame)
         val allocated = meter.getThreadAllocatedBytes(thread) - before

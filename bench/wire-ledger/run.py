@@ -142,7 +142,7 @@ def jvm_command():
         classpath_file = target / "cp.txt"
         dependencies = (classpath_file.read_text().strip() if classpath_file.exists()
                         else str(target / "dependencies/*"))
-        cp = os.pathsep.join([str(target / "test-classes"), str(target / "parrot-protocol-jvm-0.1.0.jar"),
+        cp = os.pathsep.join([str(target / "test-classes"), str(target / "parrot-protocol-jvm-0.1.1.jar"),
                               dependencies])
     return ["java", "-XX:ActiveProcessorCount=2", "-Xms64m", "-Xmx512m",
            "-cp", cp, "parrot.protocol.jvm.ParrotGatewayMain", "0", "120"]

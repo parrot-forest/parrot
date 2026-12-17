@@ -48,7 +48,7 @@
             <artifactId>parrot-protocol-jvm</artifactId>
             <version>0.1.0</version>
             <scope>system</scope>
-            <systemPath>${basedir}/../../../interop/jvm/target/parrot-protocol-jvm-0.1.0.jar</systemPath>
+            <systemPath>${basedir}/../../../interop/jvm/target/parrot-protocol-jvm-0.1.1.jar</systemPath>
         </dependency>
     </dependencies>
 

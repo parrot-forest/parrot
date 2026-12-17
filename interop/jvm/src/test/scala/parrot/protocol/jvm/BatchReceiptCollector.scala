@@ -51,6 +51,9 @@ final class BatchReceiptCollector extends SpanExporter {
   def closeResources(): Unit = {
     retire.succeed()
     server.stop(0)
-    client.shutdownNow()
+    client match {
+      case c: AutoCloseable => c.close()
+      case _ => ()
+    }
   }
 }

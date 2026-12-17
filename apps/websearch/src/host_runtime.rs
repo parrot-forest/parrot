@@ -52,7 +52,7 @@ impl Runtime {
             .map_err(|e| format!("host runtime {}: {e}", root.display()))?;
         regular(&root.join("tools/parrot-obs/gateway_worker.py"))?;
         let target = root.join("interop/jvm/target");
-        let gateway = target.join("parrot-protocol-jvm-0.1.0.jar");
+        let gateway = target.join("parrot-protocol-jvm-0.1.1.jar");
         regular(&gateway)?;
         let file = std::fs::File::open(target.join("cp.txt"))
             .map_err(|e| format!("host JVM classpath: {e}"))?;
@@ -159,7 +159,7 @@ mod tests {
         let root = Directory::new();
         root.put("tools/parrot-obs/gateway_worker.py", "");
         let target = "interop/jvm/target/";
-        for name in ["parrot-protocol-jvm-0.1.0.jar", "libs/b.jar", "libs/a.jar"] {
+        for name in ["parrot-protocol-jvm-0.1.1.jar", "libs/b.jar", "libs/a.jar"] {
             root.put(&format!("{target}{name}"), "");
         }
         root.put(&format!("{target}cp.txt"), "libs/b.jar:libs/a.jar\n");
@@ -170,7 +170,7 @@ mod tests {
                 .iter()
                 .map(|p| p.file_name().unwrap().to_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["parrot-protocol-jvm-0.1.0.jar", "b.jar", "a.jar"]
+            ["parrot-protocol-jvm-0.1.1.jar", "b.jar", "a.jar"]
         );
         assert!(paths.iter().all(|p| p.starts_with(&runtime.root)));
         assert!(Runtime::load(&root.0, true).is_err());

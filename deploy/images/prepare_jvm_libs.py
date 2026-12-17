@@ -66,7 +66,7 @@ def prepare(root):
             os.fsync(raw.fileno())
         if cp.read_bytes() != original or any(digest(path) != value for path, value in fingerprints.items()):
             raise ValueError("classpath or dependency changed while preparing archive; retry after the build finishes")
-        gateway = cp.parent / "parrot-protocol-jvm-0.1.0.jar"
+        gateway = cp.parent / "parrot-protocol-jvm-0.1.1.jar"
         verify(gateway, [(name, fingerprints[path]) for name, path in dependencies.items()])
         os.replace(temporary, output)
     finally:

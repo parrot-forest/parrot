@@ -12,7 +12,7 @@
 #      - ./jvm/target/app.jar:/app/app.jar:ro   # app 业务 jar
 #      - ws-jvm-data:/app/data                  # 索引落盘（WS_DATA）
 #  运行（由 app compose command 指定 main 类/jar/node 名）：
-#    java -cp "/gw/parrot-protocol-jvm-0.1.0.jar:/gw/libs/*:/app/app.jar" \
+#    java -cp "/gw/parrot-protocol-jvm-0.1.1.jar:/gw/libs/*:/app/app.jar" \
 #      parrot.protocol.jvm.ParrotGatewayMain <port> parrot=<注册目标> node=<id> <ttl>
 #
 #  注意：宿主 jar 需先构建（mvn -f interop/jvm）；镜像构建时若缺失会失败——
@@ -24,7 +24,7 @@ ARG REGISTRY_PREFIX=""
 FROM ${REGISTRY_PREFIX}python:3.11-slim AS dependencies
 WORKDIR /verify
 COPY interop/jvm/runtime_dependencies.py .
-COPY interop/jvm/target/parrot-protocol-jvm-0.1.0.jar gateway.jar
+COPY interop/jvm/target/parrot-protocol-jvm-0.1.1.jar gateway.jar
 ARG LIBS_TAR=gw-jvm-libs.tar
 COPY ${LIBS_TAR} runtime.tar.gz
 RUN python3 runtime_dependencies.py gateway.jar runtime.tar.gz libs
@@ -34,11 +34,11 @@ LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY LICENSE /usr/share/doc/parrot/LICENSE
 
 WORKDIR /gw
-COPY --from=dependencies /verify/gateway.jar parrot-protocol-jvm-0.1.0.jar
+COPY --from=dependencies /verify/gateway.jar parrot-protocol-jvm-0.1.1.jar
 COPY --from=dependencies /verify/libs/ libs/
 
 # app jar 只读挂载点（deploy uri: file:///app/app.jar）
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]
 
-CMD ["java", "-cp", "/gw/parrot-protocol-jvm-0.1.0.jar:/gw/libs/*", "parrot.protocol.jvm.ParrotGatewayMain", "19872"]
+CMD ["java", "-cp", "/gw/parrot-protocol-jvm-0.1.1.jar:/gw/libs/*", "parrot.protocol.jvm.ParrotGatewayMain", "19872"]

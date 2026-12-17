@@ -6,7 +6,7 @@
 
     <groupId>io.github.parrot-forest</groupId>
     <artifactId>parrot-protocol-jvm</artifactId>
-    <version>0.1.0</version>
+    <version>0.1.1</version>
     <packaging>jar</packaging>
 
     <name>Parrot Protocol JVM</name>
@@ -36,8 +36,9 @@
     </scm>
 
     <properties>
-        <maven.compiler.source>21</maven.compiler.source>
-        <maven.compiler.target>21</maven.compiler.target>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
+        <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.build.outputTimestamp>2000-01-01T00:00:00Z</project.build.outputTimestamp>
         <scala.major>2.13</scala.major>
@@ -175,6 +176,11 @@
                 <groupId>net.alchim31.maven</groupId>
                 <artifactId>scala-maven-plugin</artifactId>
                 <version>4.9.2</version>
+                <configuration>
+                    <args>
+                        <arg>-release:17</arg>
+                    </args>
+                </configuration>
                 <executions>
                     <execution>
                         <goals>

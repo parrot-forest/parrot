@@ -87,14 +87,14 @@ root = Path(sys.argv[1])
 entries = (root/'cp.txt').read_text().strip().split(':')
 if not entries or any(not name or Path(name).is_absolute() or '..' in Path(name).parts or not (root/name).is_file() for name in entries):
     raise SystemExit('invalid or incomplete portable JVM classpath; redistribute a complete release')
-if not (root/'parrot-protocol-jvm-0.1.0.jar').is_file():
+if not (root/'parrot-protocol-jvm-0.1.1.jar').is_file():
     raise SystemExit('missing JVM gateway jar')
 PY_CP
     mkdir -p "$DATA_DIR/index"
     echo "==> jvm search 网关（WS_DATA=$DATA_DIR）→ 注册 $APP_TARGET"
     cd "$NODE_ROOT/gw"
     exec env WS_DATA="$DATA_DIR" \
-      java -cp "parrot-protocol-jvm-0.1.0.jar:$(cat cp.txt)" \
+      java -cp "parrot-protocol-jvm-0.1.1.jar:$(cat cp.txt)" \
         parrot.protocol.jvm.ParrotGatewayMain 0 "parrot=$APP_TARGET" "node=jvm-search-1" 7200
     ;;
   *) echo "未知角色 $ROLE（erl|ray|jvm）"; exit 1 ;;

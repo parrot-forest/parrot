@@ -31,7 +31,7 @@ def runtime_commands(host,runtime):
     commands=[row['command'] for row in host.identities.values()]
     expected=str(runtime)
     require(any(expected+'/tools/parrot-obs/gateway_worker.py' in command for command in commands), 'guardian did not use installed runtime')
-    require(any(any(expected+'/interop/jvm/target/parrot-protocol-jvm-0.1.0.jar' in arg for arg in command) for command in commands), 'JVM did not use installed classpath')
+    require(any(any(expected+'/interop/jvm/target/parrot-protocol-jvm-0.1.1.jar' in arg for arg in command) for command in commands), 'JVM did not use installed classpath')
     if any(any('raylet' in arg for arg in command) for command in commands):
         # The guardian execs the Ray entrypoint in-process. The worker runtime
         # environment must still import protocol modules from this release.

@@ -1092,7 +1092,7 @@ jobs:
       - name: Build and test real JVM gateway
         run: make check-jvm test-jvm-gateway test-jvm-causal test-jvm-durable test-ts-jvm
       - name: Rebuild the distributed JVM gateway from its embedded source
-        run: python3 scripts/verify_jvm_source.py interop/jvm/target/parrot-protocol-jvm-0.1.0.jar
+        run: python3 scripts/verify_jvm_source.py interop/jvm/target/parrot-protocol-jvm-0.1.1.jar
       - name: Application host and CLI business contracts
         run: make test-app-host
       - uses: actions/setup-python@v5
@@ -1262,7 +1262,7 @@ jobs:
     # Hardware thresholds are only meaningful on the named reference host.
     # Set the repository variable PARROT_REFERENCE_RUNNER=true to enrol it.
     if: github.event_name == 'workflow_dispatch' && vars.PARROT_REFERENCE_RUNNER == 'true'
-    runs-on: [self-hosted, macOS, parrot-reference]
+    runs-on: macos-14
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

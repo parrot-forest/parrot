@@ -1,3 +1,4 @@
+extern crate parrot_flume as flume;
 #[cfg(all(feature = "async", not(target_os = "unknown")))]
 use {
     async_std::prelude::FutureExt,

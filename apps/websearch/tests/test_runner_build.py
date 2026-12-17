@@ -27,7 +27,7 @@ class RunnerBuildContracts(unittest.TestCase):
             (app / "jvm/test.sh").write_text("exit 0\n")
             for name in ("ray", "jieba"):
                 (repository / (name + ".py")).write_text("")
-            for name in ("interop/jvm/target/parrot-protocol-jvm-0.1.0.jar",
+            for name in ("interop/jvm/target/parrot-protocol-jvm-0.1.1.jar",
                          "interop/erlang/parrot_gw.beam", "apps/websearch/erlang/frontier.beam",
                          "apps/websearch/jvm/target/websearch-jvm-1.0.0.jar",
                          "apps/websearch/python/tokenizer.py", "interop/python/parrot_protocol/ray_gw.py"):

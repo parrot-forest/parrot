@@ -1091,7 +1091,7 @@ impl ProcessGatewayFactory {
                                     "JVM classpath: {e}; build the gateway first"
                                 ))
                             })?;
-                        let paths = std::iter::once(target.join("parrot-protocol-jvm-0.1.0.jar"))
+                        let paths = std::iter::once(target.join("parrot-protocol-jvm-0.1.1.jar"))
                             .chain(std::env::split_paths(dependencies.trim()));
                         std::env::join_paths(paths)
                             .map_err(|e| DeployError::Artifact(e.to_string()))?

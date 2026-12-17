@@ -1,3 +1,4 @@
+extern crate parrot_flume as flume;
 #[test]
 fn same_sender() {
     let (tx1, _rx) = flume::unbounded::<()>();

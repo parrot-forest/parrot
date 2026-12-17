@@ -75,7 +75,7 @@ CARGO_BUILD_JOBS=2 apps/websearch/build.sh
 主要产物：
 
 - `target/release/websearch`：Rust 抓取、编排与 Web 服务。
-- `interop/jvm/target/parrot-protocol-jvm-0.1.0.jar`：通用 JVM 网关。
+- `interop/jvm/target/parrot-protocol-jvm-0.1.1.jar`：通用 JVM 网关。
 - `apps/websearch/jvm/target/websearch-jvm-1.0.0.jar`：搜索业务及其打包依赖。
 - `apps/websearch/erlang/frontier.beam`：Erlang 业务模块。
 - `apps/websearch/python/tokenizer.py`：Python 业务源文件，由宿主加载。

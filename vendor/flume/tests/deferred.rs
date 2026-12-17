@@ -1,6 +1,7 @@
 //! Deferred notifications must preserve ordinary channel semantics while
 //! allowing callbacks to reenter the committed queue.
 #![cfg(feature = "async")]
+extern crate parrot_flume as flume;
 use futures::{task::ArcWake, Future, Stream, StreamExt};
 use std::{
     sync::{

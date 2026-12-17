@@ -34,7 +34,7 @@ def bundle(repository, destination):
     for name in ['start-remote.sh']:
         add(app/'deploy'/name, name)
     add(app/'deploy/ray_gateway.py', 'remote-ray.py')
-    add(repository/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar', 'gw/parrot-protocol-jvm-0.1.0.jar')
+    add(repository/'interop/jvm/target/parrot-protocol-jvm-0.1.1.jar', 'gw/parrot-protocol-jvm-0.1.1.jar')
     for name in ['parrot_gw', 'parrot_trace', 'parrot_component_runtime', 'parrot_tls_crl', 'parrot_tls_runtime', 'parrot_beam_snapshot', 'parrot_beam_guest', 'parrot_beam_host']:
         add(repository/'interop/erlang'/(name+'.erl'), 'gw_erl/'+name+'.erl')
     package = repository/'interop/python/parrot_protocol'
@@ -62,7 +62,7 @@ def bundle(repository, destination):
         cp = Path(tmp)/'cp.txt'; cp.write_text(':'.join(relative_classpath)+'\n')
         add(cp, 'gw/cp.txt')
         manifest = {name:hashlib.sha256(source.read_bytes()).hexdigest() for name,source in sorted(files.items())}
-        verify(files['gw/parrot-protocol-jvm-0.1.0.jar'],
+        verify(files['gw/parrot-protocol-jvm-0.1.1.jar'],
                [(files['gw/'+name].name, manifest['gw/'+name]) for name in relative_classpath])
         with tempfile.TemporaryDirectory(prefix='.ws-distribute-', dir=destination.parent) as staging:
             archive = Path(staging)/'bundle.tar.gz'

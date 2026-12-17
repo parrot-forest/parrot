@@ -1,3 +1,4 @@
+extern crate parrot_flume as flume;
 #[cfg(feature = "async")]
 use flume::*;
 

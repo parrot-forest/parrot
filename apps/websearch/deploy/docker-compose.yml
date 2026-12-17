@@ -116,7 +116,7 @@ services:
     environment:
       WS_DATA: /app-root/data
     command: >-
-      java -cp "/gw/parrot-protocol-jvm-0.1.0.jar:/gw/libs/*:/app-root/jvm/target/websearch-jvm-1.0.0.jar"
+      java -cp "/gw/parrot-protocol-jvm-0.1.1.jar:/gw/libs/*:/app-root/jvm/target/websearch-jvm-1.0.0.jar"
       parrot.protocol.jvm.ParrotGatewayMain 0 "parrot=app:19870" "node=jvm-search-1" 7200
 
 networks:

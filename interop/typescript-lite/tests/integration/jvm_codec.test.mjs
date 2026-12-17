@@ -15,7 +15,7 @@ async function gateway() {
   const target = new URL('../../../jvm/target/', import.meta.url);
   const cp = process.env.PARROT_JVM_CP ?? [
     fileURLToPath(new URL('test-classes/', target)),
-    fileURLToPath(new URL('parrot-protocol-jvm-0.1.0.jar', target)),
+    fileURLToPath(new URL('parrot-protocol-jvm-0.1.1.jar', target)),
     readFileSync(new URL('cp.txt', target), 'utf8').trim(),
   ].join(delimiter);
   const child = spawn('java', ['-cp', cp, 'parrot.protocol.jvm.ParrotGatewayMain', '0', '60']);

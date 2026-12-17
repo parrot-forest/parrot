@@ -8,5 +8,5 @@ interop/jvm/*
 !interop/jvm/runtime_dependencies.py
 !interop/jvm/target
 interop/jvm/target/*
-!interop/jvm/target/parrot-protocol-jvm-0.1.0.jar
+!interop/jvm/target/parrot-protocol-jvm-0.1.1.jar
 !gw-jvm-libs.tar

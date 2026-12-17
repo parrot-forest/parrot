@@ -250,7 +250,7 @@ class Suite:
             env[key] = self.runtime_proxy.base
         env["RAY_USAGE_STATS_ENABLED"] = "0"
         cp = REPO / "interop/jvm/target"
-        java_args = ["java", "-cp", str(cp / "parrot-protocol-jvm-0.1.0.jar") + os.pathsep + (cp / "cp.txt").read_text().strip(), "parrot.protocol.jvm.ParrotGatewayMain", str(jvm_port), "node=jvm-search-1", "7200"]
+        java_args = ["java", "-cp", str(cp / "parrot-protocol-jvm-0.1.1.jar") + os.pathsep + (cp / "cp.txt").read_text().strip(), "parrot.protocol.jvm.ParrotGatewayMain", str(jvm_port), "node=jvm-search-1", "7200"]
         if target:
             java_args.append("parrot=" + target)
         jvm = self.process("jvm", java_args, env)
@@ -712,7 +712,7 @@ def main():
                   if args.no_build else build(root))
         require(binary.is_file() and os.access(binary, os.X_OK), f"missing executable: {binary}")
         report["binary"] = str(binary)
-        inputs = [str(binary), "interop/jvm/target/parrot-protocol-jvm-0.1.0.jar", "interop/erlang/parrot_gw.beam", "apps/websearch/erlang/frontier.beam", "apps/websearch/jvm/target/websearch-jvm-1.0.0.jar", "apps/websearch/python/tokenizer.py", "interop/python/parrot_protocol/ray_gw.py"]
+        inputs = [str(binary), "interop/jvm/target/parrot-protocol-jvm-0.1.1.jar", "interop/erlang/parrot_gw.beam", "apps/websearch/erlang/frontier.beam", "apps/websearch/jvm/target/websearch-jvm-1.0.0.jar", "apps/websearch/python/tokenizer.py", "interop/python/parrot_protocol/ray_gw.py"]
         report["artifact_sha256"] = {}
         for relative in inputs:
             digest = hashlib.sha256()

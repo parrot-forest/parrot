@@ -40,7 +40,7 @@ class JvmImageArtifacts(unittest.TestCase):
         return path
 
     def classpath(self, paths, newline=False):
-        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", paths)
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.1.jar", paths)
         self.cp.write_text(os.pathsep.join(map(str, paths)) + ("\n" if newline else ""))
 
     def run_packer(self):
@@ -128,7 +128,7 @@ class JvmImageArtifacts(unittest.TestCase):
                                  ({"published_notice": b"wrong notice"}, "notice digest mismatch"),
                                  ({"include_nested": False}, "notice coverage")]:
             with self.subTest(options=options):
-                write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [lib], **options)
+                write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.1.jar", [lib], **options)
                 result = self.run_packer()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
@@ -144,7 +144,7 @@ class JvmImageArtifacts(unittest.TestCase):
         self.classpath([library])
         self.success()
         previous = self.output.read_bytes()
-        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.0.jar", [library],
+        write_gateway(self.cp.parent / "parrot-protocol-jvm-0.1.1.jar", [library],
                       include_source=False)
         result = self.run_packer()
         self.assertNotEqual(result.returncode, 0)

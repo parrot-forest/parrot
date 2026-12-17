@@ -1,5 +1,6 @@
 //! Tests for the zero channel flavor.
 
+extern crate parrot_flume as flume;
 extern crate crossbeam_utils;
 extern crate rand;
 

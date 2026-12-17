@@ -121,7 +121,7 @@ class Acceptance:
         require(arch is not None, 'unsupported host architecture')
         self.platform = 'linux/' + arch[0]
         self.binary = ROOT/f'target/{arch[1]}-unknown-linux-musl/release/websearch'
-        artifacts = [self.binary, ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar',
+        artifacts = [self.binary, ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.1.jar',
                      ROOT/'apps/websearch/jvm/target/websearch-jvm-1.0.0.jar', ROOT/'gw-jvm-libs.tar']
         self.report['artifact_sha256'] = {str(p.relative_to(ROOT)): digest(p) for p in artifacts}
         self.protocol = {str(p.relative_to(ROOT/'interop/python/parrot_protocol')): digest(p)
@@ -202,8 +202,8 @@ class Acceptance:
         for filename, expected in self.erlang.items():
             actual = self.docker('exec', containers['erl'], 'sha256sum', '/gw/'+filename).stdout.split()[0]
             require(actual == expected, 'Erlang image source mismatch: '+filename)
-        actual = self.docker('exec', containers['jvm'], 'sha256sum', '/gw/parrot-protocol-jvm-0.1.0.jar').stdout.split()[0]
-        require(actual == self.report['artifact_sha256']['interop/jvm/target/parrot-protocol-jvm-0.1.0.jar'], 'JVM image gateway artifact mismatch')
+        actual = self.docker('exec', containers['jvm'], 'sha256sum', '/gw/parrot-protocol-jvm-0.1.1.jar').stdout.split()[0]
+        require(actual == self.report['artifact_sha256']['interop/jvm/target/parrot-protocol-jvm-0.1.1.jar'], 'JVM image gateway artifact mismatch')
 
         self.verify_jvm_libraries(containers['jvm'])
 
@@ -216,7 +216,7 @@ class Acceptance:
             if record:
                 checksum, name = record.split('  ./', 1)
                 entries.append((name, checksum))
-        verify_runtime_dependencies(ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.0.jar', entries)
+        verify_runtime_dependencies(ROOT/'interop/jvm/target/parrot-protocol-jvm-0.1.1.jar', entries)
 
     def stopped_states(self, project, roles):
         states = {}

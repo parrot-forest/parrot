@@ -32,7 +32,7 @@ def rebuild(gateway):
         project = root / 'interop/jvm'
         subprocess.run(['mvn', '-q', '-s', 'settings-central.xml', 'package'],
                        cwd=project, check=True)
-        rebuilt = project / 'target/parrot-protocol-jvm-0.1.0.jar'
+        rebuilt = project / 'target/parrot-protocol-jvm-0.1.1.jar'
         digest = hashlib.sha256(rebuilt.read_bytes()).hexdigest()
         if digest != hashlib.sha256(gateway.read_bytes()).hexdigest():
             raise ValueError('rebuilt gateway differs from the distributed JAR')

@@ -509,7 +509,7 @@ async fn scenario_ray_cancelled_deploy_and_stop_keep_retirement_ownership() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scenario_jvm_gateway_real_subprocess() {
     let _gw_guard = gw_lock().await;
-    let jar = repo_root().join("interop/jvm/target/parrot-protocol-jvm-0.1.0.jar");
+    let jar = repo_root().join("interop/jvm/target/parrot-protocol-jvm-0.1.1.jar");
     assert!(
         jar.exists(),
         "JVM jar 未构建：先 make build-jvm（mvn package）"
