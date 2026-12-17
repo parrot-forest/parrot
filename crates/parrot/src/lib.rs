@@ -95,6 +95,20 @@ mod typed_supervision;
 
 // Re-export commonly used types
 pub use actix::*;
+/// Protocol traits, messages and result types used by Parrot derives.
+///
+/// A consumer of `parrot-actor` can use these without depending on `parrot-api`.
+///
+/// ```
+/// use parrot::api::{Message, MessageDerive};
+///
+/// #[derive(MessageDerive)]
+/// #[message(result = "u32")]
+/// pub struct Read;
+/// fn assert_message<M: Message<Result = u32>>() {}
+/// assert_message::<Read>();
+/// ```
+pub use parrot_api as api;
 pub use parrot_api_derive::*;
 pub use system::*; // Re-export all macros from parrot-api-derive
 

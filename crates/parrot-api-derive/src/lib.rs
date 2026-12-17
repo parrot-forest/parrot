@@ -5,15 +5,26 @@ mod message;
 mod remote;
 mod typed;
 
-/// Use Cargo's dependency name at the expansion site. Keep the conventional
-/// extern name available to doctests and callers supplying their own alias.
+/// Keep explicit protocol dependencies authoritative, including renamed crates.
 fn api_path() -> proc_macro2::TokenStream {
-    if let Ok(proc_macro_crate::FoundCrate::Name(name)) = proc_macro_crate::crate_name("parrot-api")
-    {
-        let name = proc_macro2::Ident::new_raw(&name, proc_macro2::Span::call_site());
-        quote::quote!(::#name)
-    } else {
-        quote::quote!(::parrot_api)
+    use proc_macro_crate::{FoundCrate, crate_name};
+    let ident = |name: &str| proc_macro2::Ident::new_raw(name, proc_macro2::Span::call_site());
+    match crate_name("parrot-api") {
+        Ok(FoundCrate::Name(name)) => {
+            let api = ident(&name);
+            return quote::quote!(::#api);
+        }
+        Ok(FoundCrate::Itself) => return quote::quote!(::parrot_api),
+        Err(_) => {}
+    }
+    match crate_name("parrot-actor") {
+        // Cargo's package name is parrot-actor, but its library is parrot.
+        Ok(FoundCrate::Name(name)) if name != "parrot_actor" => {
+            let facade = ident(&name);
+            quote::quote!(::#facade::api)
+        }
+        Ok(_) => quote::quote!(::parrot::api),
+        Err(_) => quote::quote!(::parrot_api),
     }
 }
 
