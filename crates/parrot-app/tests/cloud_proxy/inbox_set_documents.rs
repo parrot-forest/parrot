@@ -175,7 +175,10 @@ impl Fixture {
     async fn seal_without_cache(&self, tickets: &Value) -> Value {
         let exports = self.seal(tickets).await;
         let cache = self.root().join("sealed-transfers.json");
-        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&cache).unwrap()).unwrap(), exports);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&cache).unwrap()).unwrap(),
+            exports
+        );
         fs::remove_file(cache).unwrap();
         exports
     }
@@ -352,7 +355,11 @@ async fn migration_rejects_foreign_member_even_with_matching_digest() {
     refuse(f.remember(&wrong).await, "seal proof mismatch");
     let proof = orders.parent().unwrap().join("inbox.sealed.receipt");
     let saved = fs::read(&proof).unwrap();
-    let forged = [b"PINBOX-SEAL1\0".as_slice(), wrong["orders"]["receipt"].as_str().unwrap().as_bytes()].concat();
+    let forged = [
+        b"PINBOX-SEAL1\0".as_slice(),
+        wrong["orders"]["receipt"].as_str().unwrap().as_bytes(),
+    ]
+    .concat();
     fs::write(&proof, forged).unwrap();
     refuse(f.remember(&wrong).await, "sealed snapshot binding");
     assert!(!f.root().join("sealed-transfers.json").exists());
