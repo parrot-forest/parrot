@@ -16,7 +16,9 @@ def baseline(folder):
     for repo, ref in [(ROOT, "217c5e3a"), (VM, "06e54c87")]:
         clone = folder / repo.name
         revision = run("git", "rev-parse", ref + "^{commit}", cwd=repo)
-        run("git", "clone", "--no-checkout", "--no-hardlinks", str(repo), str(clone))
+        bundle = folder / (repo.name + ".bundle")
+        run("git", "bundle", "create", str(bundle), "HEAD", cwd=repo)
+        run("git", "clone", "--no-checkout", str(bundle), str(clone))
         run("git", "switch", "--detach", revision, cwd=clone)
     # Load the packaging helper against the old checkout's release and fixture inputs.
     with (ROOT / "scripts/check_scheme_bundle.py").open("rb") as script:
