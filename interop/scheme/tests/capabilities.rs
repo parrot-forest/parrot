@@ -85,9 +85,10 @@ async fn registration_failure_cannot_replace_or_poison_a_binding() -> Result<()>
 async fn leaf_service_has_no_ambient_grants() -> Result<()> {
     let mut registry = Registry::new();
     registry.function(SUB, |_| panic!("privilege escalation"))?;
-    registry.service(TOP, |ctx, input| async move {
-        ctx.invoke(SUB, input).await
-    })?;
+    registry.service(
+        TOP,
+        |ctx, input| async move { ctx.invoke(SUB, input).await },
+    )?;
     let host = registry.build();
     let ctx = host.scope(&[TOP, SUB], deadline())?;
     assert!(matches!(

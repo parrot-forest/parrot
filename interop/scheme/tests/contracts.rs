@@ -28,16 +28,20 @@ async fn ordinary_rust_and_nested_scheme() -> Result<()> {
         };
         Ok(num(s.chars().count() as i64))
     })?;
-    reg.service_with("text.double/v1", &["text.len/v1"], |ctx, value| async move {
-        ctx.restrict(&["text.len/v1"])?
-            .run(
-                "inner",
-                r#"(import (rnrs) (parrot actor) (parrot component))
+    reg.service_with(
+        "text.double/v1",
+        &["text.len/v1"],
+        |ctx, value| async move {
+            ctx.restrict(&["text.len/v1"])?
+                .run(
+                    "inner",
+                    r#"(import (rnrs) (parrot actor) (parrot component))
                (* 2 (component-call "text.len/v1" (request)))"#,
-                value,
-            )
-            .await
-    })?;
+                    value,
+                )
+                .await
+        },
+    )?;
     let host = reg.build();
     let scope = host.scope(&["text.double/v1", "text.len/v1"], end())?;
     let value = scope
