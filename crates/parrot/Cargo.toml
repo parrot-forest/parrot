@@ -58,6 +58,11 @@ parrot-cpp-tls = { path = "../parrot-cpp-tls" }
 libc = "0.2"
 
 
+[[bench]]
+name = "native_cost"
+harness = false
+test = false
+
 [[example]]
 name = "simple"
 path = "examples/actor/simple.rs" 
