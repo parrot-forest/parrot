@@ -188,6 +188,37 @@ async fn remote_policy_expiry_releases_callback_and_never_resets_budget() {
 }
 
 #[tokio::test]
+async fn diagnosed_remote_errors_keep_the_wire_code_and_callbacks_retire() {
+    use parrot_api::address::{ExecutionOutcome, FailureKind, RequestStage, WaitPolicy};
+    let (a, b, seen) = pair("diagnostics", false).await;
+    let r = a.remote_ref("parrot://diagnostics-b/user/probe").unwrap();
+    let err = r.ask_cancellable(Ping(0), WaitPolicy::Inherit, std::future::ready(())).await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Cancelled);
+    assert_eq!(err.outcome, ExecutionOutcome::NotAdmitted);
+    let err = r.ask_diagnosed(Ping(1), WaitPolicy::Inherit).await.unwrap_err();
+    assert_eq!(err.stage, RequestStage::Decode);
+    assert_eq!(err.outcome, ExecutionOutcome::Unknown);
+    assert_eq!(*seen.lock().unwrap(), vec![1]);
+    assert!(a.callbacks.is_empty());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+
+    let (a, _) = node("diagnosed-source", false).await;
+    let target = RemoteActorSystem::new(RemoteConfig::mem("diagnosed-target"), Arc::new(Lookup(Sink {
+        seen: Default::default(), pending: false, fail: true, delay_first_tell: false,
+    }))).unwrap();
+    target.start().await.unwrap();
+    a.connect_mem_pair(&target).await.unwrap();
+    let remote = a.remote_ref("parrot://diagnosed-target/user/probe").unwrap();
+    let err = remote.ask_diagnosed(Ping(2), WaitPolicy::Inherit).await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Wire(parrot_remote::ErrCode::ConnectionLost as u16));
+    assert_eq!(err.outcome, ExecutionOutcome::Unknown);
+    assert!(a.callbacks.is_empty());
+    a.shutdown().await.unwrap();
+    target.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn externally_cancelled_ask_releases_callback() {
     let (a, b, _) = pair("cancel", true).await;
     let r = a.remote_ref("parrot://cancel-b/user/probe").unwrap();

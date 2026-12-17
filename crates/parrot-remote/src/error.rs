@@ -128,6 +128,20 @@ pub fn encode_err_payload(code: ErrCode, detail: &str) -> Vec<u8> {
     v
 }
 
+/// Preserve unknown status numbers only for diagnostics. Reserved fields and
+/// invalid UTF-8 still fail validation. This never grants protocol support.
+pub fn decode_wire_status(payload: &[u8]) -> Result<WireReplyError, String> {
+    let (header, body) = payload.split_at_checked(4).ok_or("err payload too short")?;
+    if header[2..] != [0, 0] {
+        return Err("nonzero error payload reserved field".into());
+    }
+    Ok(WireReplyError {
+        code: u16::from_le_bytes([header[0], header[1]]),
+        detail: std::str::from_utf8(body)
+            .map_err(|e| format!("invalid error detail UTF-8: {e}"))?.to_owned(),
+    })
+}
+
 /// REPLY_ERR payload 解码。
 pub fn decode_err_payload(payload: &[u8]) -> Result<(ErrCode, String), String> {
     if payload.len() < 4 {

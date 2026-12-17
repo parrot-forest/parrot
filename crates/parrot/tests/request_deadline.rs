@@ -118,6 +118,39 @@ fn actix_preserves_old_80_240_difference_and_unifies_new_views() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn diagnosed_cancellation_cannot_complete_the_next_request() {
+    use parrot_api::address::{ExecutionOutcome, FailureKind, RequestStage};
+    let (tx, rx) = typed_channel::<Probe>(1);
+    let actor = TypedActorRef::<Probe, Query>::new(tx, "/raw".into());
+    let err = actor.ask_cancellable(Query(None), WaitPolicy::Inherit, std::future::ready(())).await.unwrap_err();
+    assert_eq!(err.outcome, ExecutionOutcome::NotAdmitted);
+    assert!(rx.is_empty());
+    let (cancel, signal) = tokio::sync::oneshot::channel();
+    let mut request = actor.ask_cancellable(Query(None), WaitPolicy::Inherit, async move { signal.await.unwrap() });
+    assert!(futures::poll!(&mut request).is_pending());
+    let late = rx.try_recv().unwrap().reply.unwrap();
+    cancel.send(()).unwrap();
+    let err = request.await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Cancelled);
+    assert_eq!(err.outcome, ExecutionOutcome::Unknown);
+    assert_eq!(err.stage, RequestStage::Dispatch);
+    let mut timeout = actor.ask_diagnosed(Query(None), WaitPolicy::Within(DEFAULT));
+    assert!(futures::poll!(&mut timeout).is_pending());
+    let delayed = rx.try_recv().unwrap().reply.unwrap();
+    advance(DEFAULT).await;
+    let err = timeout.await.unwrap_err();
+    assert_eq!(err.outcome, ExecutionOutcome::Unknown);
+    assert_eq!(err.kind, FailureKind::Timeout);
+    let mut next = actor.ask_diagnosed(Query(None), WaitPolicy::Inherit);
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(late.send(Ok(1)).is_err());
+    assert!(delayed.send(Ok(2)).is_err());
+    rx.try_recv().unwrap().reply.unwrap().send(Ok(3)).unwrap();
+    assert_eq!(next.await.unwrap(), 3);
+    assert!(rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_and_overflowing_requests_never_enter_an_empty_mailbox() {
     let (tx, rx) = typed_channel::<Probe>(1);
     let actor = TypedActorRef::<Probe, Query>::new(tx, "/raw".into());

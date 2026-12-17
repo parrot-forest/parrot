@@ -4178,10 +4178,17 @@ impl Ingress {
                         return;
                     }
                 }
-                if !self.callbacks.complete_from(
+                let raw = if code == ErrCode::ProtocolViolation {
+                    crate::error::decode_wire_status(&frame.payload).ok()
+                        .filter(|status| ErrCode::from_u16(status.code).is_none())
+                } else {
+                    None
+                };
+                if !self.callbacks.complete_with_status(
                     cid,
                     ReplyPayload::Err(code, detail.clone()),
                     source,
+                    raw,
                 ) {
                     tracing::debug!(
                         cid, code = code.name(), %detail,

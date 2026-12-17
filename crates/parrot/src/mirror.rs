@@ -272,6 +272,21 @@ impl ActorRef for MirrorRef {
             self.inner.send_with_options(msg, options).await
         }))
     }
+    fn send_diagnostic<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(parrot_api::trace::capture(async move {
+            options.validate_single_attempt()?;
+            let started = tokio::time::Instant::now();
+            let mut options = options;
+            self.handle
+                .offer(&msg, self.lookup.clone(), self.inner.path());
+            options.timeout = remaining_budget(started, options.timeout)?;
+            self.inner.send_diagnostic(msg, options).await
+        }))
+    }
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
         Box::pin(parrot_api::trace::capture(async move {
             self.handle

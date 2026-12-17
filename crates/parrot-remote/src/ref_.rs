@@ -823,6 +823,7 @@ impl ActorRef for RemoteActorRef {
                     .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
                     .map_err(|e| e.to_actor_error())?;
                 let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
+                let raw = self.preserve_reply_errors.then(|| pending.capture_status());
                 let (key, payload) = pending.track_instance(self, &sender, &key, payload)
                     .map_err(|e| e.to_actor_error())?;
                 let mut frame = self.inner.outgoing(Frame::ask(
@@ -843,6 +844,9 @@ impl ActorRef for RemoteActorRef {
                     reply = rx => reply.map_err(|_| ErrCode::ConnectionLost.to_actor_error("connection lost".into()))?,
                     _ = sender.closed() => return Err(ErrCode::ConnectionLost.to_actor_error("connection lost".into())),
                 };
+                if let Some(status) = raw.as_ref().and_then(|value| value.get()) {
+                    return Err(ActorError::Other(status.clone().into()));
+                }
                 self.reply_to_result(reply)
             };
             match timeout {

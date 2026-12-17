@@ -31,7 +31,10 @@ pub struct CallbackRegistry {
     capacity: usize,
 }
 
+type RawStatus = Arc<std::sync::OnceLock<crate::error::WireReplyError>>;
+
 struct CallbackSlot {
+    raw_status: Option<RawStatus>,
     wire: Option<Arc<WireCall>>,
     tx: tokio::sync::oneshot::Sender<ReplyPayload>,
     node: String,
@@ -42,6 +45,7 @@ struct CallbackSlot {
 impl CallbackSlot {
     fn notify(self, payload: Option<ReplyPayload>) {
         let Self {
+            raw_status: _,
             wire,
             tx,
             node,
@@ -83,6 +87,16 @@ pub(crate) struct PendingCallback<'a> {
     identity: Arc<()>,
 }
 impl PendingCallback<'_> {
+    pub(crate) fn capture_status(&self) -> RawStatus {
+        let raw = RawStatus::default();
+        if let Some(slot) = self.registry.slots.lock().unwrap().get_mut(&self.cid) {
+            if Arc::ptr_eq(&slot.identity, &self.identity) {
+                slot.raw_status = Some(raw.clone());
+            }
+        }
+        raw
+    }
+
     pub(crate) fn track_instance<'a>(
         &self,
         actor: &crate::RemoteActorRef,
@@ -215,6 +229,7 @@ impl CallbackRegistry {
         slots.insert(
             cid,
             CallbackSlot {
+                raw_status: None,
                 wire,
                 tx: tx.take(),
                 node,
@@ -295,6 +310,16 @@ impl CallbackRegistry {
 
     /// Validate and consume atomically. A forged reply cannot steal a real slot.
     pub fn complete_from(&self, cid: u64, payload: ReplyPayload, from: &FrameSender) -> bool {
+        self.complete_with_status(cid, payload, from, None)
+    }
+
+    pub(crate) fn complete_with_status(
+        &self,
+        cid: u64,
+        payload: ReplyPayload,
+        from: &FrameSender,
+        status: Option<crate::error::WireReplyError>,
+    ) -> bool {
         let mut slots = self.slots.lock().unwrap();
         let Some(slot) = slots.get(&cid) else {
             LATE_REPLY_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -310,6 +335,9 @@ impl CallbackRegistry {
         }
         let slot = slots.remove(&cid).expect("slot checked under lock");
         drop(slots);
+        if let (Some(raw), Some(status)) = (&slot.raw_status, status) {
+            let _ = raw.set(status);
+        }
         if let Some(call) = &slot.wire {
             call.observe_reply(&payload);
         }
@@ -492,6 +520,26 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         (FrameSender::new(tx, name), rx)
     }
+    #[test]
+    fn unknown_status_is_bound_to_the_original_callback_and_connection() {
+        let r = CallbackRegistry::new(1);
+        let (source, _a) = connection("peer");
+        let (other, _b) = connection("peer");
+        let (_rx, pending) = r.register_on(1, "target", &source).unwrap();
+        let capture = pending.capture_status();
+        let raw = || crate::error::decode_wire_status(&[0xff, 0xfe, 0, 0, b'x']).unwrap();
+        let reply = || ReplyPayload::Err(crate::ErrCode::ProtocolViolation, String::new());
+        assert!(!r.complete_with_status(1, reply(), &other, Some(raw())));
+        assert!(capture.get().is_none());
+        assert!(r.complete_with_status(1, reply(), &source, Some(raw())));
+        assert_eq!(capture.get().unwrap().code, 0xfeff);
+        assert_eq!(capture.get().unwrap().detail, "x");
+        assert!(r.is_empty());
+        assert!(crate::error::decode_wire_status(&[14, 0, 1, 0]).is_err());
+        assert!(crate::error::decode_wire_status(&[14, 0, 0, 0, 0xff]).is_err());
+        assert!(crate::error::decode_err_payload(&[14, 0, 0, 0]).is_err());
+    }
+
     #[test]
     fn bound_slots_use_physical_writer_for_completion_and_failure() {
         let r = CallbackRegistry::new(8);
