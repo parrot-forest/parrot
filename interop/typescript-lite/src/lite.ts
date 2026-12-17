@@ -277,7 +277,7 @@ export class ParrotLite {
     const receiptRequested = f.ft === FT.TELL && (f.flags & TELL_ACK) !== 0;
     if (![FT.ASK,FT.TELL,FT.REPLY,FT.REPLY_ERR].some(type => type === f.ft) ||
         (f.flags & ~(receiptRequested ? 10 | TELL_ACK : 10)) || f.typeKey === DURABLE_KEY)
-      throw new Error("unsupported execution envelope");
+      throw new Error(`unsupported execution envelope (type=${f.ft}, flags=${f.flags})`);
     if (f.ft === FT.REPLY || f.ft === FT.REPLY_ERR) {
       const error = f.ft === FT.REPLY_ERR ? decodeErrPayload(f.payload) : undefined;
       const p = this.pending.get(f.cid);
