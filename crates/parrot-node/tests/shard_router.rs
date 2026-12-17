@@ -899,8 +899,7 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
     let first = actor
         .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
         .await
-        .err()
-        .expect("activation succeeded without its Directory");
+        .expect_err("activation succeeded without its Directory");
     assert!(
         matches!(first, ActorError::MessageHandlingError(ref text)
         if text.contains(&format!("shard pre-claim observation for {resource}"))

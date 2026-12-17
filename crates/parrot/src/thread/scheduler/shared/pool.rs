@@ -961,10 +961,8 @@ impl ThreadScheduler for SharedThreadPool {
         {
             return Ok(result.map_err(SystemError::ShutdownError)?);
         }
-        let allows_block_in_place = match Handle::try_current() {
-            Ok(handle) => handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread,
-            Err(_) => true,
-        };
+        let allows_block_in_place =
+            std::panic::catch_unwind(|| tokio::task::block_in_place(|| ())).is_ok();
         if !allows_block_in_place {
             return Err(Box::new(SystemError::WorkerStateError(
                 "shared scheduler shutdown needs executor progress; await shutdown_async() in this context".into(),
