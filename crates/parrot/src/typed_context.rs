@@ -42,6 +42,7 @@ pub(crate) enum Backend {
     Actix(Box<crate::actix::system::WeakSystem>),
 }
 pub(crate) struct ManagedContext {
+    pub(crate) generation: std::sync::OnceLock<uuid::Uuid>,
     pub system: Backend,
     pub scope: Arc<ChildScope>,
     identity: Identity,
@@ -236,6 +237,7 @@ impl TypedTree {
         scope.bind_escalator(hooks.escalate.clone());
         Self {
             current: Mutex::new(Arc::new(ManagedContext {
+                generation: Default::default(),
                 system,
                 scope,
                 identity,
@@ -310,6 +312,7 @@ impl TypedTree {
         scope.inherit_admission(&current.scope);
         scope.bind_escalator(current.hooks.escalate.clone());
         *current = Arc::new(ManagedContext {
+            generation: Default::default(),
             system: current.system.clone(),
             scope,
             identity: current.identity.clone(),

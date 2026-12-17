@@ -123,6 +123,12 @@ where
             else {
                 return Err(failure);
             };
+            if let Some(trace) = crate::trace::TraceContext::current() {
+                tracing::debug!(target: "parrot::request",
+                    trace = %uuid::Uuid::from_bytes(trace.trace_id()),
+                    request = u64::from_be_bytes(trace.span_id()),
+                    stage = "retry", outcome = "scheduled", attempt, kind = ?failure.kind);
+            }
             prior = Some(failure);
             if delay.is_zero() {
                 tokio::task::yield_now().await;
