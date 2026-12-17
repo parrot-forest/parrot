@@ -653,6 +653,26 @@ impl Store {
         initial: Option<Bytes>,
         limits: InboxLimits,
     ) -> Result<(Self, Option<Recovery>), InboxError> {
+        Self::open_inner(directory, node, path, initial, limits, false)
+    }
+
+    fn open_for_seal(
+        directory: PathBuf,
+        node: String,
+        path: String,
+        limits: InboxLimits,
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
+        Self::open_inner(directory, node, path, None, limits, true)
+    }
+
+    fn open_inner(
+        directory: PathBuf,
+        node: String,
+        path: String,
+        initial: Option<Bytes>,
+        limits: InboxLimits,
+        allow_seal_proof: bool,
+    ) -> Result<(Self, Option<Recovery>), InboxError> {
         let main = directory.join("inbox.state");
         if initial.is_some() {
             let mut builder = std::fs::DirBuilder::new();
@@ -667,6 +687,7 @@ impl Store {
             // Do not create a lock/initialization marker for an absent inbox.
             std::fs::symlink_metadata(&main).map_err(storage)?;
         }
+        transfer::reject_mixed_source(&directory, allow_seal_proof)?;
         let owner = inbox_owner(&directory, &main)?;
         let mut marker = Vec::new();
         (&owner.file)

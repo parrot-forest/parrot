@@ -2,6 +2,9 @@
 use super::*;
 use std::fs;
 
+#[path = "outgoing.rs"]
+mod outgoing;
+
 const LOCK: &str = ".parrot-inbox.lock";
 
 fn schema() -> InboxStateMigration {

@@ -36,6 +36,7 @@ impl TransactionalInbox {
         if !valid_stream(source, session, sequence) {
             return Err(InboxError::Invalid("invalid delivery identity".into()));
         }
+        transfer::reject_mixed_source(directory, false)?;
         let lock = open_regular(&directory.join(".parrot-inbox.lock"), OpenKind::Read)
             .map_err(InboxError::Storage)?;
         lock.try_lock_shared()

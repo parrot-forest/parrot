@@ -234,8 +234,19 @@ fn seal_group(
     let mut transfers = BTreeMap::new();
     for (name, guard) in guards {
         let (snapshot, receipt) = guard.finish().map_err(|e| format!("{name}: {e}"))?;
-        transfers.insert(name, Transfer { snapshot, receipt });
+        transfers.insert(name.clone(), Transfer { snapshot, receipt });
         eprintln!("sealed {name}");
+    }
+    let record = root.join(SEALED_TRANSFERS);
+    match fs::symlink_metadata(&record) {
+        Ok(_) if read_json::<Members<Transfer>>(&record)?.0 != transfers => {
+            return Err("source already has different sealed receipts".into())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            save_document(root, SEALED_TRANSFERS, &transfers)?
+        }
+        Err(e) => return Err(e.into()),
     }
     println!("transfers {}", serde_json::to_string(&transfers)?);
     Ok(())

@@ -10,6 +10,8 @@ pub(super) mod history;
 
 const LOCK: &str = ".parrot-inbox.lock";
 const RECEIVED: &str = "inbox.received";
+const SEAL_PROOF: &str = "inbox.sealed.receipt";
+const SEAL_HEADER: &[u8] = b"PINBOX-SEAL1\0";
 
 fn exists(path: &Path) -> Result<bool, InboxError> {
     match fs::symlink_metadata(path) {
@@ -68,13 +70,83 @@ pub(super) fn require_no_transfer_history(dir: &Path) -> Result<(), InboxError> 
     }
     for entry in fs::read_dir(dir).map_err(storage)? {
         let name = entry.map_err(storage)?.file_name();
-        if name.as_encoded_bytes().starts_with(b"inbox.sealed-") {
+        if name.as_encoded_bytes().starts_with(b"inbox.sealed-") || name == SEAL_PROOF {
             return Err(InboxError::Storage(
                 "cannot initialize a sealed inbox directory".into(),
             ));
         }
     }
     Ok(())
+}
+
+/// A live snapshot and an old sealed snapshot describe two possible owners.
+/// Refuse that ambiguous layout before any handler can publish a new write.
+pub(super) fn reject_mixed_source(dir: &Path, allow_seal_proof: bool) -> Result<(), InboxError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(storage(e)),
+    };
+    for entry in entries {
+        let name = entry.map_err(storage)?.file_name();
+        if name.as_encoded_bytes().starts_with(b"inbox.sealed-")
+            || (!allow_seal_proof && name == SEAL_PROOF)
+        {
+            return Err(InboxError::Storage(
+                "inbox has both a live and sealed snapshot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_seal_proof(bytes: &[u8]) -> Result<String, InboxError> {
+    let receipt = bytes
+        .strip_prefix(SEAL_HEADER)
+        .ok_or_else(|| InboxError::Storage("invalid inbox seal proof".into()))?;
+    let receipt = std::str::from_utf8(receipt)
+        .map_err(|_| InboxError::Storage("invalid inbox seal proof".into()))?;
+    let (ticket, digest) = receipt
+        .split_once(':')
+        .ok_or_else(|| InboxError::Storage("invalid inbox seal proof".into()))?;
+    if Uuid::parse_str(ticket).is_err()
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(InboxError::Storage("invalid inbox seal proof".into()));
+    }
+    Ok(receipt.to_owned())
+}
+
+fn read_seal_proof(dir: &Path, _limits: InboxLimits) -> Result<Option<String>, InboxError> {
+    if !exists(&dir.join(SEAL_PROOF))? {
+        return Ok(None);
+    }
+    Ok(Some(parse_seal_proof(&bounded(
+        &dir.join(SEAL_PROOF),
+        SEAL_HEADER.len() + 101,
+    )?)?))
+}
+
+fn seal_proof_bytes(receipt: &str) -> Vec<u8> {
+    [SEAL_HEADER, receipt.as_bytes()].concat()
+}
+
+fn verify_seal_proof(
+    dir: &Path,
+    ticket: Uuid,
+    source: &Path,
+    limits: InboxLimits,
+) -> Result<String, InboxError> {
+    let receipt = read_seal_proof(dir, limits)?
+        .ok_or_else(|| InboxError::Storage("missing inbox seal proof".into()))?;
+    let expected = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
+    if receipt != expected {
+        return Err(InboxError::Invalid("inbox seal proof mismatch".into()));
+    }
+    Ok(receipt)
 }
 
 /// Prepare an existing private, unused directory. The lock marker keeps old
@@ -141,11 +213,20 @@ pub fn retained_seal_receipt(
 ) -> Result<Option<String>, InboxError> {
     limits.validate()?;
     let _owner = sealed_owner(dir)?;
+    let proof = read_seal_proof(dir, limits)?;
+    if proof.as_deref().is_some_and(|saved| {
+        saved
+            .split_once(':')
+            .is_none_or(|(saved_ticket, _)| saved_ticket != ticket.to_string())
+    }) {
+        return Err(InboxError::Invalid("different sealed transfer".into()));
+    }
     let installation = history::read(dir, Some(installed_receipt), limits)?;
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     if !exists(&sealed)? {
         return Ok(None);
     }
+    let _ = verify_seal_proof(dir, ticket, &sealed, limits)?;
     let data = bounded(&sealed, limits.max_snapshot_bytes)?;
     let (body, pending) = snapshot::read(data.as_slice(), limits)
         .map_err(|e| InboxError::Invalid(format!("invalid sealed snapshot: {e}")))?;
@@ -180,6 +261,8 @@ pub struct InboxSeal {
     sealed: PathBuf,
     needs_rename: bool,
     receipt: String,
+    proof: Option<String>,
+    limits: InboxLimits,
 }
 
 /// Reserve and validate a member without sealing it. Group coordinators can
@@ -196,7 +279,15 @@ pub fn lock_for_seal(
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     let needs_rename = exists(&main)?;
     let owner = if needs_rename {
-        let (store, pending) = Store::open(dir.into(), node.into(), path.into(), None, limits)?;
+        let proof = read_seal_proof(dir, limits)?;
+        if proof.as_ref().is_some_and(|saved| {
+            saved
+                .split_once(':')
+                .is_none_or(|(saved_ticket, _)| saved_ticket != ticket.to_string())
+        }) {
+            return Err(InboxError::Invalid("different interrupted seal".into()));
+        }
+        let (store, pending) = Store::open_for_seal(dir.into(), node.into(), path.into(), limits)?;
         if pending.is_some() {
             return Err(InboxError::Invalid(
                 "settle the admitted message before transfer".into(),
@@ -207,12 +298,14 @@ pub fn lock_for_seal(
                 "seal already exists for this ticket".into(),
             ));
         }
+        let _ = proof;
         store.owner
     } else {
         let owner = sealed_owner(dir)?;
         if !exists(&sealed)? {
             return Err(InboxError::Invalid("no matching sealed source".into()));
         }
+        verify_seal_proof(dir, ticket, &sealed, limits)?;
         owner
     };
     let source = if needs_rename { &main } else { &sealed };
@@ -228,12 +321,18 @@ pub fn lock_for_seal(
         history::validate(dir, &saved, limits)?;
     }
     let receipt = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
+    let proof = read_seal_proof(dir, limits)?;
+    if proof.as_deref().is_some_and(|saved| saved != receipt) {
+        return Err(InboxError::Invalid("inbox seal proof mismatch".into()));
+    }
     Ok(InboxSeal {
         _owner: owner,
         main,
         sealed,
         needs_rename,
         receipt,
+        proof,
+        limits,
     })
 }
 
@@ -241,7 +340,24 @@ impl InboxSeal {
     /// Make the source seal durable and return its snapshot and receipt.
     pub fn finish(self) -> Result<(PathBuf, String), InboxError> {
         if self.needs_rename {
+            if self.proof.is_none() {
+                create(
+                    &self
+                        .main
+                        .parent()
+                        .expect("snapshot in inbox directory")
+                        .join(SEAL_PROOF),
+                    &seal_proof_bytes(&self.receipt),
+                )?;
+            }
             fs::rename(&self.main, &self.sealed).map_err(storage)?;
+        } else {
+            verify_seal_proof(
+                self.sealed.parent().expect("snapshot in inbox directory"),
+                Uuid::parse_str(self.receipt.split_once(':').unwrap().0).unwrap(),
+                &self.sealed,
+                self.limits,
+            )?;
         }
         sync(self.sealed.parent().expect("snapshot in inbox directory"))?;
         Ok((self.sealed, self.receipt))
