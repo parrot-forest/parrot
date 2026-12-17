@@ -521,8 +521,7 @@ mod tests {
                         .await
                 })
                 .await
-                .err()
-                .expect("explicit drain must report the callback panic");
+                .expect_err("explicit drain must report the callback panic");
             assert!(
                 error
                     .to_string()

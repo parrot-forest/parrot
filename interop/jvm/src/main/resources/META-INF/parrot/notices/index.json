@@ -161,5 +161,35 @@
       "META-INF/NOTICE": "e6aef1c0f4cf5b0f802c16b31fce309b3c3737450b93c40d6291bf6540aae3d1",
       "META-INF/Schubfach-LICENSE": "12d39a6615219d73202300715e365bec2b958f858d1e837c8f2dace57f905969"
     }
+  },
+  "parrot-scheme-jvm": {
+    "components": [
+      "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm@0.3.0",
+      "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm-akka-api@0.3.0",
+      "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm-akka-runtime@0.3.0"
+    ],
+    "source": "https://github.com/parrot-forest/parrot-scheme-jvm/tree/v0.3.0/",
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    }
+  },
+  "commons-numbers-complex": {
+    "components": [
+      "pkg:maven/org.apache.commons/commons-numbers-complex@1.2"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/org/apache/commons/commons-numbers-complex/1.2/commons-numbers-complex-1.2.jar!/",
+    "files": {
+      "META-INF/LICENSE": "a892b564d1b131fb820633f1dd31522937f59d478a90e41967e16f3ab2513ac7",
+      "META-INF/NOTICE": "65ee574d361c82cd3c1b336858ff61d45fe0170ac9ea51f00e88e556b2345733"
+    }
+  },
+  "icu4j": {
+    "components": [
+      "pkg:maven/com.ibm.icu/icu4j@74.2"
+    ],
+    "source": "https://repo.maven.apache.org/maven2/com/ibm/icu/icu4j/74.2/icu4j-74.2.jar!/",
+    "files": {
+      "LICENSE": "17510cf7a58b4879b887ec05a45d72cf1b73544dd9ec7e72f20110ed104229ee"
+    }
   }
 }

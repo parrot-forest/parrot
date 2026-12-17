@@ -5,9 +5,9 @@
   "metadata": {
     "component": {
       "type": "library",
-      "group": "parrot.protocol",
+      "group": "io.github.parrot-forest",
       "name": "parrot-protocol-jvm",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Maven runtime classpath distributed with the standalone JVM gateway",
       "licenses": [
         {
@@ -19,11 +19,11 @@
       "externalReferences": [
         {
           "type": "license",
-          "url": "pkg:maven/parrot.protocol/parrot-protocol-jvm@0.1.0#META-INF/parrot/notices/index.json",
+          "url": "pkg:maven/io.github.parrot-forest/parrot-protocol-jvm@0.1.1#META-INF/parrot/notices/index.json",
           "hashes": [
             {
               "alg": "SHA-256",
-              "content": "aa9a088052481fa962192848a5f6fc32d32d47a1cdfc1bba56f9671f97e8072e"
+              "content": "1a201211f4a4ca5217e5e968bea09102e842aca05a5cf0cca3bc2c59e4150726"
             }
           ]
         }
@@ -934,6 +934,206 @@
             {
               "alg": "SHA-256",
               "content": "470b0c061f786de32a48391a716656e14f73a7439466ca4ad17c1f4607982761"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.github.parrot-forest",
+      "name": "parrot-scheme-jvm",
+      "version": "0.3.0",
+      "purl": "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm@0.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a58ba7a4befdb905cd9abccf2ae73e5a7fe07ade89d86d12224b499fab03bd1e"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "parrot-scheme-jvm-0.3.0.jar"
+          }
+        ]
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/github/parrot-forest/parrot-scheme-jvm/0.3.0/parrot-scheme-jvm-0.3.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "ad260262288b2ebf454ccb168181e5ad839905b932247c63647337ab70e6b0e6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.github.parrot-forest",
+      "name": "parrot-scheme-jvm-akka-api",
+      "version": "0.3.0",
+      "purl": "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm-akka-api@0.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1c704c2451b66d2c6a0da557dfa906fa1c38347e87e9b9ff3f8fb20f59b68173"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "parrot-scheme-jvm-akka-api-0.3.0.jar"
+          }
+        ]
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/github/parrot-forest/parrot-scheme-jvm-akka-api/0.3.0/parrot-scheme-jvm-akka-api-0.3.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "30d6f834431e06b4de43b76cbebd7f46efd4c857b72fef797779b38f02bfd4c1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "io.github.parrot-forest",
+      "name": "parrot-scheme-jvm-akka-runtime",
+      "version": "0.3.0",
+      "purl": "pkg:maven/io.github.parrot-forest/parrot-scheme-jvm-akka-runtime@0.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "328a237fa1e41ebbc0dc21c9138079647567bab37a87193b99345e7f73d2f675"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "parrot-scheme-jvm-akka-runtime-0.3.0.jar"
+          }
+        ]
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/io/github/parrot-forest/parrot-scheme-jvm-akka-runtime/0.3.0/parrot-scheme-jvm-akka-runtime-0.3.0-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "cb95fb6dbf9e36b0cf0b24b8700d21147a58c2ec5f0e423a8aeb206712964dd6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "org.apache.commons",
+      "name": "commons-numbers-complex",
+      "version": "1.2",
+      "purl": "pkg:maven/org.apache.commons/commons-numbers-complex@1.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4935b29a7fc604b0dd6fc1785a54907b726c72f403fa30d153db381fcfc66102"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "commons-numbers-complex-1.2.jar"
+          }
+        ]
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/org/apache/commons/commons-numbers-complex/1.2/commons-numbers-complex-1.2-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "2f24555c39df74a7ce722f0307cddb790fae120e31d7cbee3560bad3da6c508e"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "group": "com.ibm.icu",
+      "name": "icu4j",
+      "version": "74.2",
+      "purl": "pkg:maven/com.ibm.icu/icu4j@74.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Unicode-DFS-2016"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "95c055080e14c093ebeeba5b733e1a1be7a4af5854668c774cedf070d4240e43"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "icu4j-74.2.jar"
+          }
+        ]
+      },
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://repo.maven.apache.org/maven2/com/ibm/icu/icu4j/74.2/icu4j-74.2-sources.jar",
+          "comment": "Upstream Maven sources JAR",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "80aee5c42a88e6f9b881d419ba142d2135da24ff9e2eb03d9324a1f121f955ff"
             }
           ]
         }

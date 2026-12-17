@@ -89,20 +89,17 @@
             <groupId>io.github.parrot-forest</groupId>
             <artifactId>parrot-scheme-jvm-akka-runtime</artifactId>
             <version>${parrot.scheme.version}</version>
-            <scope>provided</scope>
         </dependency>
         <!-- akka-api and core complete the Scheme runtime's published API. -->
         <dependency>
             <groupId>io.github.parrot-forest</groupId>
             <artifactId>parrot-scheme-jvm</artifactId>
             <version>${parrot.scheme.version}</version>
-            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>io.github.parrot-forest</groupId>
             <artifactId>parrot-scheme-jvm-akka-api</artifactId>
             <version>${parrot.scheme.version}</version>
-            <scope>provided</scope>
         </dependency>
         <!-- Hosts supply their SDK when opting into Parrot sampling or batch receipts. -->
         <dependency>
