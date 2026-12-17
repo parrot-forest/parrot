@@ -1,5 +1,5 @@
 //! Complete-document replacement. Acceptance and durable Flush are distinct.
-use super::{checked_reply, confirm_count, enc_doc_meta, enc_texts, put_str, put_u32};
+use super::{checked_reply_within, confirm_count, enc_doc_meta, enc_texts, put_str, put_u32};
 use super::{WsDocumentsAck, WsIndexDocuments, WsTerms, WsTokenize};
 use parrot_api::address::ActorRef;
 use std::collections::{HashMap, HashSet};
@@ -111,6 +111,7 @@ pub(crate) async fn submit(
     tokenizer: &dyn ActorRef,
     searcher: &dyn ActorRef,
     documents: &[Document],
+    deadlines: crate::cli::Deadlines,
 ) -> Result<(), String> {
     let unique = unique_documents(documents)?;
     for group in token_groups(&unique, MAX_PAYLOAD)? {
@@ -118,18 +119,20 @@ pub(crate) async fn submit(
             .iter()
             .map(|doc| (doc.id, doc.text.as_str()))
             .collect();
-        let WsTerms(entries) = checked_reply(
+        let WsTerms(entries) = checked_reply_within(
             tokenizer,
             "tokenize documents",
             Box::new(WsTokenize(enc_texts(&texts))),
+            deadlines.tokenize,
         )
         .await?;
         // Validate every returned term before sending any document from this group.
         for (expected, bytes) in encode_documents(&group, entries, MAX_PAYLOAD)? {
-            let WsDocumentsAck(actual) = checked_reply(
+            let WsDocumentsAck(actual) = checked_reply_within(
                 searcher,
                 "write complete documents",
                 Box::new(WsIndexDocuments(bytes)),
+                deadlines.index,
             )
             .await?;
             confirm_count("write complete documents", actual, expected..=expected)?;
@@ -228,7 +231,7 @@ mod tests {
                 |_client, target| async move {
                     // The peer provides just one tokenization response. It records no
                     // index mutation; validation must fail without a second request.
-                    let result = submit(&target, &target, &[doc(1, "body")]).await;
+                    let result = submit(&target, &target, &[doc(1, "body")], Default::default()).await;
                     assert!(result
                         .unwrap_err()
                         .contains("tokenizer reply failed validation"));

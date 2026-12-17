@@ -119,6 +119,7 @@ impl Settings {
             cli::parse(args)?.ok_or("manifest settings unexpectedly requested help")?;
         // Host policy is not supplied by component settings or manifests.
         options.gateway_process_limit = flags.gateway_process_limit;
+        options.deadlines = flags.deadlines;
         Ok(options)
     }
 }

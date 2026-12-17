@@ -186,6 +186,7 @@ impl Workload {
             mut legacy_urls,
         } = self;
         let cli::Options {
+            deadlines,
             seeds,
             pages,
             sites_target,
@@ -341,7 +342,7 @@ impl Workload {
         // 周期段落盘（60s 一次）：崩溃/中断后 serve-only 可回放已爬部分——
         // JVM 侧 flushSegs 全量快照式写段（非增量），周期做不丢数据只多段文件
         if last_flush.elapsed() >= Duration::from_secs(60) {
-            indexing::submit(tokenizer.as_ref(),searcher.as_ref(),&pages_buf).await?;
+            indexing::submit(tokenizer.as_ref(),searcher.as_ref(),&pages_buf,deadlines).await?;
             pages_buf.clear();submitted_tasks.append(&mut buffered_tasks);
             let checkpoint = commit_tasks(searcher.as_ref(),journal,&mut submitted_tasks).await?;
             println!("[ws] 周期段落盘：generation={}",checkpoint.generation);
@@ -395,8 +396,8 @@ impl Workload {
                 .saturating_add(pending.len() as u64)
                 < pages
         {
-            match frontier
-                .send(Box::new(WsNext({
+            match checked_reply_within::<WsBatch>(
+                frontier.as_ref(), "frontier next", Box::new(WsNext({
                     let mut b = vec![];
                     put_u32(
                         &mut b,
@@ -407,10 +408,8 @@ impl Workload {
                             .min(16) as u32,
                     );
                     b
-                })))
+                })), deadlines.batch)
                 .await
-                .map_err(|e| e.to_string())
-                .and_then(expect_reply::<WsBatch>)
             {
                 Ok(WsBatch(batch)) => {
                     frontier_drained_just_now = batch.is_empty();
@@ -538,7 +537,7 @@ impl Workload {
                     id: doc_id, url, title: ex.title, text: ex.text,
                 });
                 if pages_buf.len() >= 8 {
-                    indexing::submit(tokenizer.as_ref(), searcher.as_ref(), &pages_buf).await?;
+                    indexing::submit(tokenizer.as_ref(), searcher.as_ref(), &pages_buf, deadlines).await?;
                     pages_buf.clear();
                     submitted_tasks.append(&mut buffered_tasks);
                 }
@@ -546,7 +545,7 @@ impl Workload {
         }
     }
     // Accept the tail batch, including documents with no searchable terms.
-    indexing::submit(tokenizer.as_ref(), searcher.as_ref(), &pages_buf).await?;
+    indexing::submit(tokenizer.as_ref(), searcher.as_ref(), &pages_buf, deadlines).await?;
     // Confirm persistence and reconciliation before reporting completion.
     submitted_tasks.append(&mut buffered_tasks);
     let checkpoint = commit_tasks(searcher.as_ref(),journal,&mut submitted_tasks).await?;

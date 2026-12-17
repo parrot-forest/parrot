@@ -16,6 +16,9 @@ pub(super) const HELP: &str =
   --serve-only     Serve the existing index, without crawling
   --bind IP:PORT   Wait for gateways to register (port 0 supported)
   --wait N         Registration deadline in seconds (default 60; 1..86400)
+  --batch-timeout-ms N     Frontier batch reply deadline (default 5000)
+  --tokenize-timeout-ms N  Tokenizer reply deadline (default 15000)
+  --index-timeout-ms N     Complete document reply deadline (default 15000)
   --node-root DIR  Absolute artifact directory on the gateways
   --crawl-origin URL  Allow this exact scheme/host/port; repeat for multiple origins;
                       explicitly named IP origins may use private addresses
@@ -28,8 +31,27 @@ With no seeds, or after exhausting them before the target, built-in seeds are us
 With --crawl-origin, listed roots are default seeds and built-in refill is disabled.
 Start gateways separately or use apps/websearch/run.sh.";
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Deadlines {
+    pub batch: std::time::Duration,
+    pub tokenize: std::time::Duration,
+    pub index: std::time::Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        use std::time::Duration;
+        Self {
+            batch: Duration::from_secs(5),
+            tokenize: Duration::from_secs(15),
+            index: Duration::from_secs(15),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Options {
+    pub deadlines: Deadlines,
     pub manifest: Option<PathBuf>,
     pub runtime_root: Option<PathBuf>,
     pub gateway_process_limit: usize,
@@ -55,6 +77,7 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            deadlines: Deadlines::default(),
             manifest: None,
             runtime_root: None,
             gateway_process_limit: parrot_app::host::GatewayProcessBudget::DEFAULT_MAX_GROUPS,
@@ -116,6 +139,9 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
                 | "--data"
                 | "--bind"
                 | "--wait"
+                | "--batch-timeout-ms"
+                | "--tokenize-timeout-ms"
+                | "--index-timeout-ms"
                 | "--node-root"
                 | "--crawl-origin"
                 | "--index-data"
@@ -153,6 +179,18 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Opt
                         "--maxdepth" => options.max_depth = value.parse().map_err(|_| invalid())?,
                         "--port" => options.web_port = value.parse().map_err(|_| invalid())?,
                         "--wait" => options.wait_secs = value.parse().map_err(|_| invalid())?,
+                        "--batch-timeout-ms" | "--tokenize-timeout-ms" | "--index-timeout-ms" => {
+                            let millis: u64 = value.parse().map_err(|_| invalid())?;
+                            if !(1..=60_000).contains(&millis) {
+                                return Err(format!("{arg} requires 1..60000 milliseconds"));
+                            }
+                            let duration = std::time::Duration::from_millis(millis);
+                            match arg.as_str() {
+                                "--batch-timeout-ms" => options.deadlines.batch = duration,
+                                "--tokenize-timeout-ms" => options.deadlines.tokenize = duration,
+                                _ => options.deadlines.index = duration,
+                            }
+                        }
                         "--manifest" => options.manifest = Some(PathBuf::from(value)),
                         "--gateway-process-limit" => {
                             let limit = value.parse().map_err(|_| invalid())?;

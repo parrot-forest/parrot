@@ -1015,6 +1015,8 @@ async fn run(
     stop.request();
     let components_result = components.retire(&client).await;
     let retired = client.shutdown().await;
+    let pending_callbacks = client.callbacks.len();
+    eprintln!("[ws] retired components={} callbacks={pending_callbacks}", components_result.is_ok() && retired.is_ok());
     // Preserve the primary error (including StartupError's public exit code),
     // while reporting every cleanup error even when another error takes priority.
     for error in [
@@ -1029,6 +1031,9 @@ async fn run(
     outcome?;
     components_result?;
     retired?;
+    if pending_callbacks != 0 {
+        return Err("websearch shutdown left pending callbacks".into());
+    }
     println!("[ws] shutdown complete");
     Ok(())
 }
@@ -1709,9 +1714,21 @@ async fn checked_reply<T: Send + 'static>(
     operation: &str,
     request: BoxedMessage,
 ) -> Result<T, String> {
-    match target
-        .send(request)
+    checked_reply_within(target, operation, request, Duration::from_secs(30)).await
+}
+
+async fn checked_reply_within<T: Send + 'static>(
+    target: &dyn ActorRef,
+    operation: &str,
+    request: BoxedMessage,
+    limit: Duration,
+) -> Result<T, String> {
+    // Dropping the pending request releases local ownership. A dispatched
+    // mutation may already have committed, so never retry it here.
+    let result = tokio::time::timeout(limit, target.send(request))
         .await
+        .map_err(|_| format!("{operation} timed out after {} ms, outcome unknown", limit.as_millis()))?;
+    match result
         .map_err(|error| error.to_string())
         .and_then(expect_reply::<T>)
     {
