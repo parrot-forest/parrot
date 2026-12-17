@@ -52,7 +52,22 @@ def sample(folder, pair, case, turn, mode, entry, cpu):
                 throughput=row["runs"] * 1e9 / row["elapsed_ns"])
 
 
-def measure(folder, cpu):
+def measure(folder, cpu, replay):
+    if replay:
+        original = json.loads((replay / "native.json").read_text())
+        if original["cpu"] != cpu or original["host"] != platform.platform():
+            raise ValueError("different CPU or host")
+        for mode in ("off", "on"):
+            shutil.copy2(replay / mode, folder / mode)
+            if digest(folder / mode) != original["binaries"][mode]["sha256"]:
+                raise ValueError("binary changed")
+        metadata = {k: v for k, v in original.items() if k not in {"records", "summary", "passed"}}
+        metadata["parent"] = digest(replay / "native.json")
+        return run_pairs(folder, cpu, dict(**metadata, records=[], summary=[]))
+    return run_pairs(folder, cpu, prepare(folder, cpu))
+
+
+def prepare(folder, cpu):
     commit = output("git", "rev-parse", "HEAD")
     if output("git", "status", "--porcelain", "--", "Cargo.toml", "Cargo.lock", "crates", "vendor",
               "scripts/check_native_cost.py"):
@@ -63,6 +78,10 @@ def measure(folder, cpu):
                   binaries={mode: build(folder, mode) for mode in ("off", "on")}, records=[], summary=[])
     if output("git", "rev-parse", "HEAD") != commit:
         raise ValueError("source changed during build")
+    return report
+
+
+def run_pairs(folder, cpu, report):
     print("FLOW_HOST", json.dumps(report), flush=True)
     for old, new in PAIRS:
         pair = old + "-" + new
@@ -95,9 +114,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("--cpu", type=int, required=True)
+    parser.add_argument("--replay", type=Path, help="reuse a prior report's exact binary pair")
     args = parser.parse_args()
     folder = args.folder.resolve()
     if folder.is_relative_to(ROOT) or args.cpu not in os.sched_getaffinity(0):
         parser.error("choose an external folder and an available CPU")
     folder.mkdir()
-    measure(folder, args.cpu)
+    measure(folder, args.cpu, args.replay)
