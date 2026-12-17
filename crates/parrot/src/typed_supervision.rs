@@ -349,9 +349,14 @@ pub(crate) async fn dispatch<A: ParrotTypedDispatch>(
     cleanup: DispatchCleanup<'_>,
 ) -> Result<(), crate::error_receipt::ActorReceipt> {
     let mut cleanup = cleanup;
-    if envelope.trace_context.is_some() && tracing::enabled!(target: "parrot::request", tracing::Level::DEBUG) {
+    if envelope.trace_context.is_some()
+        && tracing::enabled!(target: "parrot::request", tracing::Level::DEBUG)
+    {
         cleanup.generation = context
-            .and_then(|ctx| ctx.services().downcast_ref::<crate::typed_context::ManagedContext>())
+            .and_then(|ctx| {
+                ctx.services()
+                    .downcast_ref::<crate::typed_context::ManagedContext>()
+            })
             .map(|ctx| *ctx.generation.get_or_init(uuid::Uuid::new_v4));
     }
     let ManagedEnvelope {
@@ -392,7 +397,11 @@ pub(crate) async fn dispatch_stage<T, F: Future<Output = ActorResult<T>> + Unpin
     let result = recorded_stage(construct, cleanup.reborrow(), Some(recording))
         .await
         .unwrap_or_else(|message| Err(ActorError::Panic(message)));
-    observe(cleanup.generation, "execution", if result.is_ok() { "ok" } else { "error" });
+    observe(
+        cleanup.generation,
+        "execution",
+        if result.is_ok() { "ok" } else { "error" },
+    );
     let (reply_value, failure) = match result {
         Ok(value) => (Ok(value), None),
         Err(error) => {
@@ -420,18 +429,30 @@ pub(crate) async fn dispatch_stage<T, F: Future<Output = ActorResult<T>> + Unpin
         // that error separately from the handler result and from a cancelled
         // caller's undelivered value.
         let sent = cleanup_call(&mut cleanup, || reply.send(reply_value));
-        observe(cleanup.generation, "reply", match &sent {
-            Ok(Ok(())) => "sent",
-            Ok(Err(_)) => "abandoned",
-            Err(_) => "failed",
-        });
+        observe(
+            cleanup.generation,
+            "reply",
+            match &sent {
+                Ok(Ok(())) => "sent",
+                Ok(Err(_)) => "abandoned",
+                Err(_) => "failed",
+            },
+        );
         sent.and_then(|sent| dispose(sent, &mut cleanup))
     } else {
         // TELL still constructs the handler's result. The runtime owns that
         // discarded value, including its physical cleanup failure.
         dispose(reply_value, &mut cleanup)
     };
-    observe(cleanup.generation, "cleanup", if disposed.is_ok() && !cleanup.failed() { "ok" } else { "failed" });
+    observe(
+        cleanup.generation,
+        "cleanup",
+        if disposed.is_ok() && !cleanup.failed() {
+            "ok"
+        } else {
+            "failed"
+        },
+    );
     // Preserve an original handler failure; physical cleanup separately vetoes
     // generation reconstruction through the retained first cleanup receipt.
     failure.map_or_else(

@@ -4,7 +4,7 @@ use super::{
 use crate::{
     errors::ActorError,
     message::{BackoffStrategy, Message, RetryPolicy},
-    owned_input::{call, Input},
+    owned_input::{Input, call},
     types::BoxedFuture,
 };
 use std::{num::NonZeroU32, time::Duration};
@@ -98,7 +98,7 @@ where
                 Ok(reply) => {
                     return message
                         .finish(Ok(reply))
-                        .map_err(|e| RequestFailure::from_source(RequestStage::Decode, e))
+                        .map_err(|e| RequestFailure::from_source(RequestStage::Decode, e));
                 }
                 Err(failure) => failure,
             };
