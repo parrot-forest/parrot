@@ -217,6 +217,7 @@ async fn construct<A: ParrotTypedDispatch>(
     runtime: &tokio::runtime::Handle,
 ) -> Result<bool, SystemError> {
     if let Some(group) = inputs.control.lifetime.recovery() {
+            inputs.control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);
         return rebuild_group(inputs, group, runtime).await;
     }
     let deadline = inputs.control.begin_construction(deadline);
@@ -230,6 +231,7 @@ async fn construct<A: ParrotTypedDispatch>(
         biased;
         _ = inputs.control.channel.closed() => return Ok(false),
         group = inputs.control.group_recovery() => {
+            inputs.control.channel.publish_startup(parrot_api::typed_channel::StartupState::Replaced);
             cancel.0.cancel();
             // A cancelled old constructor may still own a blocking poll or an
             // unpublished output. Retired means that work actually finished.
@@ -240,7 +242,7 @@ async fn construct<A: ParrotTypedDispatch>(
             }
             return rebuild_group(inputs,group,runtime).await;
         },
-        _ = tokio::time::sleep_until(deadline) => { inputs.control.request_stop(deadline); return Err(SystemError::Timeout("typed construction exceeded configured deadline".into())); },
+        _ = tokio::time::sleep_until(deadline) => { inputs.control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed); inputs.control.request_stop(deadline); return Err(SystemError::Timeout("typed construction exceeded configured deadline".into())); },
         prepared = &mut work => prepared.map_err(|error| SystemError::ShutdownError(error.to_string()))?.map_err(construction_error)?,
     };
     inputs.actor = Some(prepared.adopt());
@@ -464,7 +466,7 @@ pub(super) async fn run<A: ParrotTypedDispatch>(
     let mut hook_started = false;
     let mut execution = std::panic::AssertUnwindSafe(async {
         if control.channel.is_sealed() { return Ok(()); }
-        if !parrot_api::trace::scope(inputs.creation_context.clone(), construct(&mut inputs, tokio::time::Instant::now() + control.creation_timeout, &runtime)).await? { return Ok(()); }
+        if !parrot_api::trace::scope(inputs.creation_context.clone(), construct(&mut inputs, tokio::time::Instant::now() + control.creation_timeout, &runtime)).await.inspect_err(|_| { control.channel.publish_startup(parrot_api::typed_channel::StartupState::Failed); })? { return Ok(()); }
         let mut reductions = 0;
         'generation: loop {
             let context=control.tree.context();

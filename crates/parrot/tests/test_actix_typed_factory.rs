@@ -579,6 +579,7 @@ async fn typed_factory_constructor_panic_retires_capture_and_reports_diagnostic(
         .await
         .unwrap();
     absent(&s, "/ctor-panic").await;
+    assert_eq!(parrot::prelude::first_start(&actor).unwrap().state(), parrot::prelude::StartupState::Failed);
     assert!(
         actor
             .stop()
