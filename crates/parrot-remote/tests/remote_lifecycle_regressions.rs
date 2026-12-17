@@ -164,6 +164,25 @@ async fn stop_transmission_and_lost_link_never_prove_retirement() {
 }
 
 #[tokio::test]
+async fn remote_policy_expiry_releases_callback_and_never_resets_budget() {
+    use parrot_api::address::WaitPolicy;
+    let (a, b, _) = pair("absolute", true).await;
+    let r = a.remote_ref("parrot://absolute-b/user/probe").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    for _ in 0..3 {
+        assert!(matches!(
+            r.ask_with_policy(Ping(8), WaitPolicy::Until(deadline)).await,
+            Err(ActorError::Timeout | ActorError::TimeoutDetail(_))
+        ));
+        assert_eq!(a.callbacks.len(), 0);
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(40), r.ask(Ping(9))).await.is_err());
+    assert_eq!(a.callbacks.len(), 0);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn externally_cancelled_ask_releases_callback() {
     let (a, b, _) = pair("cancel", true).await;
     let r = a.remote_ref("parrot://cancel-b/user/probe").unwrap();
