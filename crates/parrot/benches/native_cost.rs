@@ -78,6 +78,7 @@ impl Modern {
 
 enum Client {
     Typed(TypedActorRef<Original, Work>),
+    Compat(TypedActorRef<Original, Work>),
     Bridge(Box<dyn ActorRef>),
     #[cfg(feature = "actor-macros")]
     Method(ModernRef),
@@ -86,6 +87,7 @@ impl Client {
     async fn ask(&self, work: Work) -> Vec<u8> {
         match self {
             Self::Typed(r) => r.ask(work).await,
+            Self::Compat(r) => parrot_api::typed::TypedAskRef::ask(r, work).await,
             Self::Bridge(r) => r.ask(work).await,
             #[cfg(feature = "actor-macros")]
             Self::Method(r) => r.run(work).await,
@@ -94,7 +96,7 @@ impl Client {
     }
     async fn stop(self) {
         match self {
-            Self::Typed(r) => r.stop().await,
+            Self::Typed(r) | Self::Compat(r) => r.stop().await,
             Self::Bridge(r) => r.stop().await,
             #[cfg(feature = "actor-macros")]
             Self::Method(r) => r.0.stop().await,
@@ -151,13 +153,15 @@ async fn measure(path: &Path, entry: &str, name: &str) {
     .unwrap();
     let state = Arc::new(Stats::default());
     let client = match entry {
-        "typed" | "bridge" => {
+        "typed" | "bridge" | "compat" => {
             let r = sys
                 .spawn_typed::<_, Work>(Original(state.clone()), "/echo")
                 .await
                 .unwrap();
             if entry == "typed" {
                 Client::Typed(r)
+            } else if entry == "compat" {
+                Client::Compat(r)
             } else {
                 Client::Bridge(r.into_dyn())
             }
@@ -211,7 +215,8 @@ async fn measure(path: &Path, entry: &str, name: &str) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<_> = std::env::args().collect();
-    if args.iter().any(|s| s == "--test") {
+    if args.len() == 1 || args.iter().any(|s| s == "--test" || s == "--bench") {
+        println!("Use scripts/check_native_cost.py for paired measurements.");
         return;
     }
     assert_eq!(args.len(), 4, "expected output path, entry and workload");
