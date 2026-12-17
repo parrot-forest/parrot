@@ -24,6 +24,9 @@ def rustdoc(manifest, package, features=(), offline=True):
     args = ["cargo", "rustdoc", "--lib", "--locked", "--manifest-path", str(manifest), "-p", package]
     if offline:
         args.append("--offline")
+    if "no-default" in features:
+        args.append("--no-default-features")
+        features = tuple(f for f in features if f != "no-default")
     if features:
         args += ["--features", ",".join(features)]
     args += ["--", "-Z", "unstable-options", "--document-hidden-items", "--output-format", "json"]
@@ -110,6 +113,24 @@ def public_items(data):
             if impl["trait"] is None:
                 for child in impl["items"]:
                     walk(child, path, chain, hidden=hidden)
+                continue
+            # Record the public trait surface, including auto/blanket and negative impls.
+            # Rustdoc gives synthetic items different numeric IDs per build.
+            trait = impl["trait"]
+            display = "::".join(paths.get(str(trait["id"]), {}).get("path", [trait["path"]]))
+            normalized = normalize(impl)
+            identity = digest([normalized["trait"], normalized["for"], normalized["blanket_impl"]])
+            label = "auto" if impl["is_synthetic"] else "blanket" if impl["blanket_impl"] else "explicit"
+            if impl["is_negative"]:
+                label = "negative-" + label
+            tag = f"{path} as {display}#{identity[:16]} {label}_impl"
+            normalized["members"] = {
+                child["name"]: normalize(child["inner"]) for child in
+                (index[str(i)] for i in impl["items"]) if child["name"]
+            }
+            if tag in found and found[tag][0] != normalized:
+                raise ValueError("ambiguous trait implementation " + tag)
+            found[tag] = (normalized, hidden)
 
     walk(data["root"], "", frozenset(), inherited=True)
     if len(found) < 2:
@@ -133,6 +154,20 @@ def collect(manifest, packages, features=(), offline=True):
     records = {}
     for package in packages:
         records.update(public_items(rustdoc(manifest, package, features, offline)))
+    wildcard = "parrot::parrot_api_derive::* use"
+    if wildcard in records:
+        _, hidden = records.pop(wildcard)
+        macros = [k.split("::")[1].split()[0] for k in records if k.startswith("parrot_api_derive::")
+                  and k.endswith(" proc_macro")]
+        if not macros:
+            raise ValueError("unresolved macro exports")
+        for name in macros:
+            records[f"parrot::{name} use"] = ({"source": "parrot_api_derive::" + name}, hidden)
+    for key, (item, hidden) in list(records.items()):
+        if key.endswith("::* use"):
+            raise ValueError(f"unresolved glob: {key}")
+        if key.endswith(" use") and item["source"].startswith("parrot_api_derive::"):
+            records[key] = ({"source": item["source"]}, hidden)
     return records
 
 
@@ -161,6 +196,14 @@ def main():
             ("parrot-remote", ()), ("parrot-remote", ("mem",)),
             ("parrot-api", ("remote",)), ("parrot-api", ("remote-protobuf",)),
             ("parrot-actor", ("parrot_envelope_legacy",)),
+            ("parrot-actor", ("actor-macros",)),
+            ("parrot-actor", ("actor-macros", "parrot_envelope_legacy")),
+            ("parrot-api-derive", ("actor-macros",)),
+            ("parrot-remote", ("no-default", "mem")),
+            ("parrot-remote", ("no-default",)),
+            ("parrot-app", ("host", "postgres", "wasm")),
+            ("parrot-app", ("host", "postgres", "dylib")),
+            ("parrot-app", ("host", "wasm", "dylib")),
         ]:
             label = package + "/" + ("+".join(flags) or "default")
             profiles[label] = collect(ROOT / "Cargo.toml", [package], flags, not args.fetch)
@@ -180,7 +223,9 @@ def main():
             row["stability"] = "published-compat"
         else:
             row["stability"] = "candidate"
-        if path.endswith(" proc_macro") or path.endswith("::* use"):
+        if path.endswith(" proc_macro") or (path.endswith(" use") and
+                any(path.endswith("::" + name + " use") for name in
+                    ("actor", "Message", "MessageDerive", "ParrotActor", "ParrotTypedActor", "RemoteMessage"))):
             row["expansion"] = "parrot-api or parrot-actor::api"
     changed = {key: {"old": old[key], "new": current[key]} for key in changes["changed"]}
     published = {path: (digest(sig), hidden) for path, (sig, hidden) in old.items()}
