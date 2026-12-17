@@ -131,6 +131,10 @@ macro_rules! exercise {
         assert_eq!(client.read().await.unwrap(), 0);
         client.0.stop().await.unwrap();
         assert_eq!(events.hooks.load(Ordering::SeqCst), 1);
+    }};
+}
+macro_rules! decline {
+    ($system:ident) => {{
         let declined = Arc::new(Events::default());
         let raw = $system
             .spawn_typed::<_, WorkerRequest>(
@@ -146,7 +150,12 @@ macro_rules! exercise {
                 .await,
             Ok(StartupState::Failed)
         );
-        assert!(WorkerRef(raw).read().await.is_err());
+        let client = WorkerRef(raw);
+        assert!(client.read().await.is_err());
+        assert!(matches!(
+            client.0.wait_retirement_until(Instant::now()+Duration::from_secs(3)).await,
+            RetirementStatus::Retired(Err(_))
+        ));
         assert_eq!(declined.hooks.load(Ordering::SeqCst), 0);
         assert_eq!(declined.writes.load(Ordering::SeqCst), 0);
     }};
@@ -160,6 +169,10 @@ async fn method_thread_generation() {
     .await
     .unwrap();
     close_thread(&system).await.unwrap();
+    let rejected = start_thread(Default::default()).unwrap();
+    decline!(rejected);
+    assert!(matches!(close_thread(&rejected).await,
+        Err(parrot::thread::SystemError::ActorCreationError(detail)) if detail.contains("declined")));
 }
 #[actix::test]
 async fn method_actix_generation() {
@@ -174,4 +187,8 @@ async fn method_actix_generation() {
     .await
     .unwrap();
     system.as_ref().clone().shutdown().await.unwrap();
+    let rejected = Arc::new(parrot::actix::ActixActorSystem::with_arbiter_count(1).await.unwrap());
+    decline!(rejected);
+    assert!(matches!(rejected.as_ref().clone().shutdown().await,
+        Err(SystemError::ActorError(ActorError::InitializationError(detail))) if detail=="declined"));
 }
