@@ -312,5 +312,12 @@ pub fn derive_parrot_actor(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(ParrotTypedActor, attributes(ParrotTypedActor))]
 pub fn derive_parrot_typed_actor(input: TokenStream) -> TokenStream {
-    typed::derive_typed_actor_impl(input)
+    typed::derive_typed_actor_impl(input, false)
+}
+
+/// Like ParrotTypedActor, with required lifecycle wiring. Keep the existing
+/// #[ParrotTypedActor(msgs(...), lifecycle)] options and lifecycle trait.
+#[proc_macro_derive(ManagedTypedActor, attributes(ParrotTypedActor))]
+pub fn derive_managed_typed_actor(input: TokenStream) -> TokenStream {
+    typed::derive_typed_actor_impl(input, true)
 }

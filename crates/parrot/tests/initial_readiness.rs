@@ -15,7 +15,7 @@ use tokio::{
 #[message(result = "()")]
 pub struct Tick;
 
-#[derive(ParrotTypedActor)]
+#[derive(ManagedTypedActor)]
 #[ParrotTypedActor(msgs(Tick), lifecycle)]
 struct Slow {
     entered: Arc<Notify>,

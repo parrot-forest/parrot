@@ -105,7 +105,7 @@ fn parse_options(attrs: &[syn::Attribute]) -> Result<(Vec<Ident>, bool, bool), s
     Ok((msgs, lifecycle, local))
 }
 
-pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
+pub(crate) fn derive_typed_actor_impl(input: TokenStream, require_lifecycle: bool) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let actor = &input.ident;
     let api = crate::api_path();
@@ -114,6 +114,15 @@ pub(crate) fn derive_typed_actor_impl(input: TokenStream) -> TokenStream {
         Ok(m) => m,
         Err(e) => return e.to_compile_error().into(),
     };
+
+    if require_lifecycle && !lifecycle {
+        return syn::Error::new_spanned(
+            actor,
+            "ManagedTypedActor requires lifecycle in #[ParrotTypedActor(msgs(...), lifecycle)]",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 

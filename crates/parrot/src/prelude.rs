@@ -2,6 +2,8 @@
 //! callers can mix existing entry points and these names without method shadowing.
 use std::sync::Arc;
 
+pub use parrot_api_derive::ManagedTypedActor;
+
 pub use crate::ParrotActorSystem;
 #[cfg(feature = "actor-macros")]
 pub use crate::actor;
