@@ -76,8 +76,12 @@ impl ActorRef for Service {
     }
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
         Box::pin(async move {
-            assert_eq!(msg.downcast_ref::<Work>().unwrap().0,0,"completion degraded to admission");
-            self.0.admitted.fetch_add(1,Ordering::SeqCst);
+            assert_eq!(
+                msg.downcast_ref::<Work>().unwrap().0,
+                0,
+                "completion degraded to admission"
+            );
+            self.0.admitted.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -98,18 +102,26 @@ impl ActorRef for Service {
     }
 }
 
-fn address(quic:bool, name:&str, address:SocketAddr)->NodeAddr {
-    if quic {NodeAddr::quic(name,address)} else {NodeAddr::tcp(name,address)}
+fn address(quic: bool, name: &str, address: SocketAddr) -> NodeAddr {
+    if quic {
+        NodeAddr::quic(name, address)
+    } else {
+        NodeAddr::tcp(name, address)
+    }
 }
 
-fn config(quic:bool,dir: &Path, name: &str, bind: Option<SocketAddr>) -> RemoteConfig {
+fn config(quic: bool, dir: &Path, name: &str, bind: Option<SocketAddr>) -> RemoteConfig {
     let tls = TlsConfig::from_file_paths(
         &dir.join(format!("{name}.pem")),
         &dir.join(format!("{name}.key")),
         &dir.join("ca.pem"),
     )
     .unwrap();
-    let cfg=if quic {RemoteConfig::quic(name,bind)} else {RemoteConfig::tcp(name,bind)};
+    let cfg = if quic {
+        RemoteConfig::quic(name, bind)
+    } else {
+        RemoteConfig::tcp(name, bind)
+    };
     cfg.with_mtls(tls, [])
 }
 
@@ -127,21 +139,21 @@ async fn start(config: RemoteConfig) -> (Arc<RemoteActorSystem>, Arc<Business>) 
 }
 
 async fn receiver(
-    quic:bool,
+    quic: bool,
     dir: &Path,
     hub: bool,
     bind: SocketAddr,
     ready: Option<oneshot::Sender<SocketAddr>>,
 ) {
     let router = if hub {
-        Some(start(config(quic,dir, HUB, Some(bind)).with_role(TopologyRole::Hub)).await)
+        Some(start(config(quic, dir, HUB, Some(bind)).with_role(TopologyRole::Hub)).await)
     } else {
         None
     };
-    let (target, state) = start(config(quic,dir, TARGET, (!hub).then_some(bind))).await;
+    let (target, state) = start(config(quic, dir, TARGET, (!hub).then_some(bind))).await;
     let entry = if let Some((router, _)) = &router {
         target
-            .connect(&address(quic,HUB, router.local_addr().unwrap()))
+            .connect(&address(quic, HUB, router.local_addr().unwrap()))
             .await
             .unwrap();
         router
@@ -165,14 +177,14 @@ async fn receiver(
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    wait_count(&state.admitted,1).await;
-    assert_eq!(state.admitted.load(Ordering::SeqCst),1);
+    wait_count(&state.admitted, 1).await;
+    assert_eq!(state.admitted.load(Ordering::SeqCst), 1);
     target.shutdown().await.unwrap();
     if let Some((router, local)) = router {
         assert!(router.ingress.relay_table.is_empty());
         router.shutdown().await.unwrap();
         assert_eq!(local.started.load(Ordering::SeqCst), 0);
-        assert_eq!(local.admitted.load(Ordering::SeqCst),0);
+        assert_eq!(local.admitted.load(Ordering::SeqCst), 0);
     }
     assert_eq!(state.started.load(Ordering::SeqCst), 3);
     assert_eq!(state.released.load(Ordering::SeqCst), 3);
@@ -183,17 +195,20 @@ async fn receiver(
     );
 }
 
-async fn sender(quic:bool,dir: &Path, hub: bool, addr: SocketAddr) {
-    let mut cfg = config(quic,dir, SOURCE, None);
+async fn sender(quic: bool, dir: &Path, hub: bool, addr: SocketAddr) {
+    let mut cfg = config(quic, dir, SOURCE, None);
     if hub {
         cfg.topology.mode = TopologyMode::Hub;
     }
     let (source, local) = start(cfg).await;
     let peer = if hub { HUB } else { TARGET };
-    source.connect(&address(quic,peer, addr)).await.unwrap();
+    source.connect(&address(quic, peer, addr)).await.unwrap();
     let actor = source.remote_ref("parrot://flow-target/target").unwrap();
-    let rejected=actor.clone().require_peer_capabilities(&["UNSUPPORTED_NEXT_HOP"]).unwrap_err();
-    assert!(matches!(rejected,parrot_api::errors::ActorError::Other(_)));
+    let rejected = actor
+        .clone()
+        .require_peer_capabilities(&["UNSUPPORTED_NEXT_HOP"])
+        .unwrap_err();
+    assert!(matches!(rejected, parrot_api::errors::ActorError::Other(_)));
     actor.deliver(Box::new(Work(0))).await.unwrap();
     for id in 1..=3 {
         let mut call = Box::pin(actor.deliver_with_ack(Box::new(Work(id as u64)), LIMIT));
@@ -239,13 +254,14 @@ async fn exercise() {
             "direct" => false,
             _ => panic!("unknown topology"),
         };
-        let quic=match env::var("PARROT_FLOW_TRANSPORT").as_deref() {
-            Ok("quic")=>true, Ok("tcp") | Err(env::VarError::NotPresent)=>false,
-            _=>panic!("invalid flow transport")
+        let quic = match env::var("PARROT_FLOW_TRANSPORT").as_deref() {
+            Ok("quic") => true,
+            Ok("tcp") | Err(env::VarError::NotPresent) => false,
+            _ => panic!("invalid flow transport"),
         };
         match role.as_str() {
-            "sender" => sender(quic,&dir, hub, addr).await,
-            "receiver" => receiver(quic,&dir, hub, addr, None).await,
+            "sender" => sender(quic, &dir, hub, addr).await,
+            "receiver" => receiver(quic, &dir, hub, addr, None).await,
             _ => panic!("unknown role"),
         }
         return;
@@ -258,7 +274,7 @@ async fn exercise() {
         std::fs::write(dir.path().join(format!("{id}.key")), node.key_pem).unwrap();
         std::fs::write(dir.path().join("ca.pem"), node.ca_pem).unwrap();
     }
-    for (quic,hub) in [(false,false),(false,true),(true,false),(true,true)] {
+    for (quic, hub) in [(false, false), (false, true), (true, false), (true, true)] {
         let (tx, rx) = oneshot::channel();
         tokio::join!(
             receiver(dir.path(), hub, "127.0.0.1:0".parse().unwrap(), Some(tx)),
