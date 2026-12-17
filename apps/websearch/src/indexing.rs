@@ -231,7 +231,8 @@ mod tests {
                 |_client, target| async move {
                     // The peer provides just one tokenization response. It records no
                     // index mutation; validation must fail without a second request.
-                    let result = submit(&target, &target, &[doc(1, "body")], Default::default()).await;
+                    let result =
+                        submit(&target, &target, &[doc(1, "body")], Default::default()).await;
                     assert!(result
                         .unwrap_err()
                         .contains("tokenizer reply failed validation"));
