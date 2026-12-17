@@ -108,11 +108,11 @@ macro_rules! exercise {
 async fn method_thread_generation() {
     let system=start_thread(Default::default()).unwrap();
     tokio::time::timeout(Duration::from_secs(12),async {exercise!(system);}).await.unwrap();
-    let _ = close_thread(&system).await;
+    close_thread(&system).await.unwrap();
 }
 #[actix::test]
 async fn method_actix_generation() {
     let system=Arc::new(parrot::actix::ActixActorSystem::with_arbiter_count(1).await.unwrap());
     tokio::time::timeout(Duration::from_secs(12),async {exercise!(system);}).await.unwrap();
-    let _ = system.as_ref().clone().shutdown().await;
+    system.as_ref().clone().shutdown().await.unwrap();
 }
