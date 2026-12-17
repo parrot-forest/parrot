@@ -109,7 +109,9 @@ pub use actix::*;
 /// assert_message::<Read>();
 /// ```
 pub use parrot_api as api;
-pub use parrot_api_derive::*;
+#[cfg(feature = "actor-macros")]
+pub use parrot_api_derive::actor;
+pub use parrot_api_derive::{Message, ParrotActor, ParrotTypedActor, RemoteMessage};
 pub use system::*; // Re-export all macros from parrot-api-derive
 
 pub mod typed_context;

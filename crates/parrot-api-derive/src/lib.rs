@@ -2,8 +2,20 @@ use proc_macro::TokenStream;
 
 mod actor;
 mod message;
+#[cfg(feature = "actor-macros")]
+mod methods;
 mod remote;
 mod typed;
+
+/// Generate a managed typed actor and a separate client for a local enum.
+/// Handler methods use `#[tell(Command::Add(n))]` or `#[ask(Command::Read)]`.
+#[cfg(feature = "actor-macros")]
+#[proc_macro_attribute]
+pub fn actor(args: TokenStream, input: TokenStream) -> TokenStream {
+    methods::expand(args.into(), input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 // proc-macro-crate normalizes both the default package key and an explicit
 // parrot_actor rename to the same string. Only the former uses lib.name.

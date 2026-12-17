@@ -13,6 +13,9 @@ categories = ["asynchronous", "concurrency"]
 [lib]
 proc-macro = true
 
+[features]
+actor-macros = []
+
 [dependencies]
 syn = { version = "2.0", features = ["full", "extra-traits"] }
 quote = "1.0"

@@ -15,6 +15,7 @@ name = "parrot"
 path = "src/lib.rs"
 
 [features]
+actor-macros = ["parrot-api-derive/actor-macros"]
 # M5 工程审慎逃生阀：ask 路径回退历史双装箱（payload Box + envelope Box）。
 # 首个稳定版移除（计划 M5 节"工程审慎"）。
 parrot_envelope_legacy = []
