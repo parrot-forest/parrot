@@ -58,7 +58,13 @@ impl Context {
         self.evaluate(name, source, input, None).await
     }
 
-    pub(crate) async fn evaluate(&self, name: &str, source: &str, input: Datum, library: Option<&str>) -> Result<Datum> {
+    pub(crate) async fn evaluate(
+        &self,
+        name: &str,
+        source: &str,
+        input: Datum,
+        library: Option<&str>,
+    ) -> Result<Datum> {
         self.remaining()?;
         value::check(&input)?;
         let _vm = self.enter(true)?;

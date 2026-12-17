@@ -62,7 +62,9 @@ impl Host {
         if !Arc::ptr_eq(&self.generation, &grant.generation) {
             return Err(Error::Denied);
         }
-        if self.usage().draining {return Err(Error::Revoked);}
+        if self.usage().draining {
+            return Err(Error::Revoked);
+        }
         let ctx = Context {
             usage: self.usage.clone(),
             parent: None,
