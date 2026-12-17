@@ -63,7 +63,7 @@ fn marker(id: Uuid) -> String {
 // A partial restore can lose the owner marker while retaining proof of an
 // earlier handoff. Never create a second receiver from such a directory.
 pub(super) fn require_no_transfer_history(dir: &Path) -> Result<(), InboxError> {
-    if exists(&dir.join(RECEIVED))? {
+    if exists(&dir.join(RECEIVED))? || exists(&dir.join(history::LEGACY_HISTORY))? {
         return Err(InboxError::Storage(
             "missing inbox state with a retained transfer receipt".into(),
         ));
@@ -318,7 +318,7 @@ pub fn lock_for_seal(
                 "sealed receiver binding or phase mismatch".into(),
             ));
         }
-        history::validate(dir, &saved, limits)?;
+        history::validate(dir, &saved, limits, false)?;
     }
     let receipt = fingerprint(ticket, &bounded(source, limits.max_snapshot_bytes)?);
     let proof = read_seal_proof(dir, limits)?;
@@ -405,6 +405,7 @@ fn checked_member(
     schema: InboxStateMigration,
     limits: InboxLimits,
 ) -> Result<StagedInbox, InboxError> {
+    reject_mixed_source(dir, false)?;
     if owner.file.metadata().map_err(storage)?.len() != 0 {
         return Err(InboxError::Invalid("unfinished inbox transfer".into()));
     }
@@ -465,6 +466,7 @@ fn incoming<'a>(
         return Err(InboxError::Invalid("transfer digest mismatch".into()));
     }
     let owner = existing_owner(dir)?;
+    reject_mixed_source(dir, false)?;
     let lock = bounded(&dir.join(LOCK), 64)?;
     let installed = lock.is_empty();
     if installed {
@@ -526,7 +528,7 @@ pub fn receive(
         return install(&transfer, node, path, schema, limits);
     }
     let main = dir.join("inbox.state");
-    let installation = history::read(dir, Some(receipt), limits)?;
+    let installation = history::read_with_source(dir, Some(receipt), limits, Some(&transfer.bytes))?;
     let revision = installation.revision;
     let (body, pending) = snapshot::read(
         open_regular(&main, OpenKind::Read).map_err(InboxError::Storage)?,
@@ -550,6 +552,7 @@ pub fn receive(
     if let Some(pending) = pending {
         store.prepare_pending(&pending.message)?;
     }
+    installation.persist(dir)?;
     store.owner.file.sync_all().map_err(storage)?;
     sync(dir)?;
     Ok(revision)

@@ -52,7 +52,7 @@ impl TransactionalInbox {
         file.sync_all().map_err(storage)?;
         sync_dir(directory).map_err(InboxError::Storage)?;
         let (saved, pending) = snapshot::read_bound(file, node, path, limits)?;
-        transfer::history::validate(directory, &saved, limits)?;
+        transfer::history::validate(directory, &saved, limits, false)?;
         let store = Store {
             directory: directory.into(),
             saved,
