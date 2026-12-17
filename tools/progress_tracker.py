@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 import uuid
 
 STATES = ("未开始", "进行中", "已实现待验证", "已验证", "受外部条件阻塞", "延期", "不支持")
+STEP_STATES = ("待执行", "进行中", "已验证", "等待外部", "已移除")
 HEADER = re.compile(r"^### (T\d{2}-\d{2}) (.+)$", re.M)
 MAX_BYTES = 4 * 1024 * 1024
 DATA_MARKER = '<script id="tracker-data" type="application/json">null</script>'
@@ -141,7 +142,30 @@ def parse_tasks(text):
         evidence = [] if fields["证据"] == "无" else [v.strip() for v in fields["证据"].split(",")]
         if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", v) for v in evidence) or len(set(evidence)) != len(evidence):
             raise ValueError(identity + " 证据编号不合法或重复")
-        tasks.append(dict(id=identity, title=title, status=fields["状态"], remaining_person_days=[low, high],
+        current = re.findall(r"^当前：([^\n]*)$", body, re.M)
+        if len(current) > 1:
+            raise ValueError(identity + " 重复字段：当前")
+        steps = []
+        seen_steps = set()
+        for row in body.splitlines():
+            row = row.strip()
+            if row.startswith("- 小步") and not row.startswith("- 小步 "):
+                raise ValueError(identity + " 小步格式错误")
+            if not row.startswith("- 小步 "):
+                continue
+            parts = [v.strip() for v in row[len("- 小步 "):].split(" | ")]
+            if len(parts) != 5 or not all(parts):
+                raise ValueError(identity + " 小步缺少编号、状态、名称、验收或证据")
+            key, status, name, acceptance, receipt = parts
+            if not re.fullmatch(re.escape(identity) + r"\.(?:\d{2}|[1-9]\d{2,})", key) or key in seen_steps:
+                raise ValueError(identity + " 小步编号错误或重复")
+            if status not in STEP_STATES:
+                raise ValueError(key + " 小步状态无效")
+            seen_steps.add(key)
+            steps.append(dict(id=key, status=status, title=name, acceptance=acceptance,
+                              evidence_id=None if receipt == "无" else receipt))
+        tasks.append(dict(id=identity, title=title, status=fields["状态"], remaining_person_days=[low, high], steps=steps,
+                          current_detail=current[0].strip() if current else "",
                           dependencies=deps, implemented=fields["已做"], remaining=fields["待做"],
                           acceptance=fields["验收"], evidence_ids=evidence, evidence=fields["证据"]))
     if not tasks or len({t["id"] for t in tasks}) != len(tasks):
@@ -323,9 +347,22 @@ def load_state(root):
                 raise ValueError(task["id"] + " 引用了不存在的证据编号")
             if task["id"] not in batches[identity].get("task_ids", []):
                 raise ValueError(task["id"] + " 不在证据批次的任务范围内：" + identity)
+        for step in task["steps"]:
+            key = step["evidence_id"]
+            if key is not None and key not in batches:
+                raise ValueError(step["id"] + " 引用了未知证据")
+            if key and task["id"] not in batches[key].get("task_ids", []):
+                raise ValueError(step["id"] + " 证据未覆盖所属主任务")
+            if step["status"] == "已验证" and (not key or not batches[key]["passed"] or not batches[key].get("sha256")):
+                raise ValueError(step["id"] + " 缺少成功且摘要固定的证据")
         if task["status"] == "已验证" and not any(batches[e]["passed"] and batches[e].get("sha256")
                 and task["id"] in batches[e].get("verified_task_ids", []) for e in task["evidence_ids"]):
             raise ValueError(task["id"] + " 缺少成功、摘要固定且覆盖完整退出条件的证据裁定")
+        if task["status"] == "已验证" and any(s["status"] not in ("已验证", "已移除") for s in task["steps"]):
+            raise ValueError(task["id"] + " 仍有未验收的小步")
+    counts = Counter(s["status"] for task in tasks for s in task["steps"])
+    summary = dict(active=sum(counts.values()) - counts["已移除"],
+                   states={status: counts[status] for status in STEP_STATES})
     receipts = re.findall(r"^- \[x\] (C\d+) ", text, re.M)
     optional = re.findall(r"^- \[ \] (O\d+) ", text, re.M)
     if len(set(receipts)) != len(receipts) or len(set(optional)) != len(optional):
@@ -335,7 +372,7 @@ def load_state(root):
     return dict(schema_version=1, project_name=config["project_name"],
                 source_path=config.get("source_path", str(root)), phases=config["phases"],
                 all_states=list(STATES), total=len(tasks), states=dict(Counter(t["status"] for t in tasks)),
-                tasks=tasks, remaining_person_days=[sum(t["remaining_person_days"][i] for t in tasks) for i in (0, 1)],
+                tasks=tasks, step_summary=summary, remaining_person_days=[sum(t["remaining_person_days"][i] for t in tasks) for i in (0, 1)],
                 effort_is_uncalibrated=True, completed_scope_receipts=len(receipts), optional_enhancements=len(optional),
                 scope_revision=scope["revision"], removed_tasks=removed, generated_at=now, notes=notes,
                 source_updated_at=datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(),

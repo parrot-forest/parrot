@@ -105,6 +105,34 @@ class TaskDetails(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'T00-01.*receipt'):
                 tracker.load_state(root)
 
+            step = '- 小步 T00-01.01 | 已验证 | 复现 | 命中旧版本退出码 | receipt\n'
+            def set_steps(body, steps):
+                (docs / 'TASKS.md').write_text(body + steps, encoding='utf-8')
+                (docs / 'EXECUTION-PLAN.md').write_text(body, encoding='utf-8')
+
+            save(report, {'passed': True, 'verified_task_ids': [task_id]})
+            batch['sha256'] = tracker.digest(report)
+            save(progress / 'current.json', notes)
+            set_steps(active, step)
+            state = tracker.load_state(root)
+            self.assertEqual(state['step_summary']['states']['已验证'], 1)
+            self.assertEqual(state['tasks'][0]['status'], '进行中')
+            for bad in [step + step, step.replace('01.01', '02.01'), step.replace('receipt', '无'),
+                        step.replace('receipt', 'unknown'), step.replace('已验证', '完成')]:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    set_steps(active, bad)
+                    tracker.load_state(root)
+            batch['task_ids'] = []
+            save(progress / 'current.json', notes)
+            set_steps(active.replace('证据：receipt', '证据：无'), step)
+            with self.assertRaisesRegex(ValueError, '未覆盖所属主任务'):
+                tracker.load_state(root)
+            batch['task_ids'] = batch['verified_task_ids'] = [task_id]
+            save(progress / 'current.json', notes)
+            set_steps(task, step.replace('已验证', '进行中'))
+            with self.assertRaisesRegex(ValueError, '未验收的小步'):
+                tracker.load_state(root)
+
     def test_multi_command_stage_requires_each_observed_result(self):
         for codes in ([], [0], [0, 0, 0], [0, False], [0, 1], '00', None):
             with self.subTest(codes=codes):
