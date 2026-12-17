@@ -26,6 +26,8 @@ use std::time::Duration;
 
 mod business_drain;
 mod retirement;
+pub(crate) mod wait_policy;
+pub use wait_policy::WaitPolicy;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
 pub(crate) use retirement::wait_by_status;
 pub use retirement::{stop_for_cleanup, stop_for_owned_cleanup, RetirementStatus};
@@ -178,6 +180,12 @@ pub trait ActorRef: Send + Sync + Debug {
     /// - Uses dynamic dispatch
     /// - Allocates future on heap
     fn send<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>>;
+
+    /// Fallback for new policy-based requests only. Wrappers forward this
+    /// value from the original protocol view.
+    fn request_default_timeout(&self) -> Duration {
+        crate::typed_channel::DEFAULT_ASK_TIMEOUT
+    }
 
     /// Sends a type-erased message and awaits response, with an optional
     /// timeout.
@@ -410,6 +418,37 @@ pub trait ActorRefExt: ActorRef {
                 }
                 Err(error) => Err(error),
             };
+            msg.finish(result)
+        }))
+    }
+
+    /// One typed request, including admission, response and decoding in one
+    /// caller budget. Expiration never proves that a write was rolled back.
+    fn ask_with_policy<'a, M: Message>(
+        &'a self,
+        msg: M,
+        policy: WaitPolicy,
+    ) -> BoxedFuture<'a, ActorResult<M::Result>> {
+        use crate::owned_input::{call, resolve, Input};
+        let start = tokio::time::Instant::now();
+        let mut msg = Input::new(msg);
+        Box::pin(crate::trace::capture(async move {
+            let result = async {
+                let mut options = call(|| MessageOptions::for_message(msg.value()))?;
+                options.validate_single_attempt()?;
+                let default = if policy == WaitPolicy::Inherit && options.timeout.is_none() {
+                    call(|| self.request_default_timeout())?
+                } else {
+                    Duration::ZERO
+                };
+                let budget = policy.resolve(start, options.timeout, default)?;
+                budget.wait(async {
+                    options.timeout = budget.remaining()?;
+                    let delegate = call(|| self.send_with_options(Box::new(msg.take()), options))?;
+                    let reply = resolve(delegate).await?;
+                    call(|| M::extract_result(reply))?
+                }).await
+            }.await;
             msg.finish(result)
         }))
     }

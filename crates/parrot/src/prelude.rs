@@ -10,7 +10,7 @@ pub use crate::actor;
 pub use crate::thread::{ThreadActorSystem, ThreadActorSystemConfig};
 pub use parrot_api::{
     ActorSystemConfig, Message, MessageDerive, ParrotTypedActor, SystemError, TypedReceive,
-    address::RetirementStatus,
+    address::{RetirementStatus, WaitPolicy},
     typed_channel::{StartupReceipt, StartupState, StartupTimeout, first_start},
     typed_context::TypedContext,
     types::{ActorResult, BoxedFuture},

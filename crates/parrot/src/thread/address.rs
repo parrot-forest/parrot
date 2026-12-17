@@ -485,6 +485,10 @@ where
     fn published_state(&self) -> Option<parrot_api::published_state::StateView> {
         self.state_view.clone()
     }
+    fn request_default_timeout(&self) -> std::time::Duration {
+        self.default_timeout()
+    }
+
     fn wait_retirement_until(
         &self,
         deadline: tokio::time::Instant,

@@ -907,6 +907,30 @@ where
         self.ask_checked(msg, AskTimeout::Declared)
     }
 
+    /// One absolute waiting budget, shared with the dynamic protocol view.
+    pub fn ask_with_policy(
+        &self,
+        msg: M,
+        policy: crate::address::WaitPolicy,
+    ) -> impl std::future::Future<Output = ActorResult<M::Result>> + Send + '_ {
+        let start = tokio::time::Instant::now();
+        let mut msg = crate::owned_input::Input::new(msg);
+        crate::trace::capture(async move {
+            let result = async {
+                let options = crate::owned_input::call(|| {
+                    crate::message::MessageOptions::for_message(msg.value())
+                })?;
+                options.validate_single_attempt()?;
+                options.validate_fifo()?;
+                let budget = policy.resolve(start, options.timeout, self.default_timeout)?;
+                budget.wait(async {
+                    self.ask_inner(msg.take(), budget.remaining()?).await
+                }).await
+            }.await;
+            msg.finish(result)
+        })
+    }
+
     /// Unbounded static ask. Metadata still validates admission policy.
     pub fn ask_unbounded(
         &self,
@@ -1201,6 +1225,10 @@ where
 
     fn retirement_status(&self) -> crate::address::RetirementStatus {
         self.inner.retirement_status()
+    }
+
+    fn request_default_timeout(&self) -> Duration {
+        self.inner.default_timeout
     }
 
     fn wait_retirement_until(

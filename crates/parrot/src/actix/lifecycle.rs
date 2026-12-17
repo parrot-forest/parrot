@@ -117,6 +117,7 @@ pub(crate) struct ActorControl {
     pub completion: Completion,
     pub timeout: Duration,
     pub(crate) creation_timeout: Duration,
+    pub(crate) ask_timeout: Duration,
     pub(crate) message_timeout: Duration,
     creation_limit: Duration,
     initialization_deadline: Mutex<Option<Instant>>,
@@ -148,6 +149,7 @@ impl ActorControl {
     pub(crate) fn configure_timeouts(
         control: &mut Arc<Self>,
         timeouts: &parrot_api::system::SystemTimeouts,
+        ask_timeout: Duration,
     ) {
         let control = Arc::get_mut(control).expect("unpublished control");
         control.creation_timeout = if timeouts.actor_creation.is_zero() {
@@ -155,6 +157,7 @@ impl ActorControl {
         } else {
             timeouts.actor_creation
         };
+        control.ask_timeout = ask_timeout;
         control.message_timeout = timeouts.message_handling;
         control.creation_limit = timeouts.actor_creation;
         *control.initialization_deadline.get_mut().unwrap() =
@@ -264,6 +267,7 @@ impl ActorControl {
                 completion,
                 timeout,
                 creation_timeout: timeout,
+                ask_timeout: parrot_api::typed_channel::DEFAULT_ASK_TIMEOUT,
                 message_timeout: Duration::ZERO,
                 creation_limit: Duration::ZERO,
                 initialization_deadline: Mutex::new(None),

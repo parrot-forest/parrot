@@ -218,6 +218,10 @@ impl MirrorRef {
 }
 #[async_trait::async_trait]
 impl ActorRef for MirrorRef {
+    fn request_default_timeout(&self) -> std::time::Duration {
+        self.inner.request_default_timeout()
+    }
+
     fn wait_retirement_until(
         &self,
         deadline: tokio::time::Instant,
