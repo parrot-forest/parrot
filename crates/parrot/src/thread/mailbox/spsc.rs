@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 use crate::owned_payload::notification;
 use crate::thread::config::BackpressureStrategy;
@@ -32,7 +32,19 @@ impl<T> PortableReceive<T> for Receiver<T> {
     fn try_recv_deferred(
         &mut self,
     ) -> (Result<T, tokio::sync::mpsc::error::TryRecvError>, Released) {
-        (self.try_recv(), Released)
+        use futures::FutureExt;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        if self.is_empty() {
+            return (Err(TryRecvError::Empty), Released);
+        }
+        // Tokio 1.54 appends to the caller's buffer before waking a sender.
+        // A panicking wake cannot take that buffer down with the receive.
+        let mut values = Vec::with_capacity(1);
+        notification::call(|| {
+            let _ = tokio::task::unconstrained(self.recv_many(&mut values, 1)).now_or_never();
+        });
+        (values.pop().ok_or(TryRecvError::Empty), Released)
     }
 }
 
@@ -47,6 +59,75 @@ impl Released {
     }
 }
 
+type Channel = Receiver<BoxedMessage>;
+
+// Keep the channel in an exclusive lease while calling Tokio. A synchronous
+// capacity wake may inspect the mailbox, so no state lock may span a receive.
+// A closed channel (Some(None)) is distinct from an outstanding lease (None).
+struct ChannelCell {
+    state: StdMutex<ChannelState>,
+    returned: Notify,
+}
+
+struct ChannelState {
+    available: Option<Option<Channel>>,
+    visible_len: usize,
+}
+
+struct ChannelLease<'a> {
+    cell: &'a ChannelCell,
+    channel: Option<Channel>,
+}
+
+impl ChannelCell {
+    fn new(channel: Channel) -> Self {
+        Self {
+            state: StdMutex::new(ChannelState {
+                available: Some(Some(channel)),
+                visible_len: 0,
+            }),
+            returned: Notify::new(),
+        }
+    }
+
+    async fn lock(&self) -> ChannelLease<'_> {
+        loop {
+            let returned = self.returned.notified();
+            {
+                let mut state = self.state.lock().unwrap();
+            if let Some(channel) = state.available.take() {
+                state.visible_len = channel.as_ref().map_or(0, Channel::len);
+                drop(state);
+                return ChannelLease { cell: self, channel };
+            }
+            }
+            notification::observe(returned).await;
+        }
+    }
+
+    fn len(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        match &state.available {
+            Some(channel) => channel.as_ref().map_or(0, Channel::len),
+            None => state.visible_len,
+        }
+    }
+}
+
+impl ChannelLease<'_> {
+    fn publish_removal(&self) {
+        let len = self.channel.as_ref().map_or(0, Channel::len);
+        self.cell.state.lock().unwrap().visible_len = len.saturating_sub(1);
+    }
+}
+
+impl Drop for ChannelLease<'_> {
+    fn drop(&mut self) {
+        self.cell.state.lock().unwrap().available = Some(self.channel.take());
+        notification::all(&self.cell.returned);
+    }
+}
+
 /// A single-producer, single-consumer mailbox implementation using tokio channels.
 ///
 /// This mailbox is optimized for the single-producer case, which is the common case
@@ -55,8 +136,7 @@ impl Released {
 pub struct SpscMailbox {
     /// The sending half of the channel
     sender: Sender<BoxedMessage>,
-    /// The receiving half of the channel, wrapped in a Mutex for interior mutability
-    receiver: Mutex<Option<Receiver<BoxedMessage>>>,
+    receiver: ChannelCell,
     /// Path of the actor this mailbox belongs to
     path: ActorPath,
     /// Capacity of the mailbox
@@ -97,7 +177,7 @@ impl SpscMailbox {
 
         Self {
             sender,
-            receiver: Mutex::new(Some(receiver)),
+            receiver: ChannelCell::new(receiver),
             path,
             capacity,
             notify,
@@ -132,7 +212,7 @@ impl SpscMailbox {
 impl Drop for SpscMailbox {
     fn drop(&mut self) {
         self.is_closed.store(true, Ordering::SeqCst);
-        let receiver = self.receiver.get_mut().take();
+        let receiver = self.receiver.state.get_mut().unwrap().available.take().flatten();
         let mut drained = Vec::new();
         if let Some(mut receiver) = receiver {
             notification::call(|| receiver.close());
@@ -194,14 +274,14 @@ impl Mailbox for SpscMailbox {
                 };
                 // Commit under the same receiver lock as close/drain. A pending
                 // reservation must not publish after close has already returned.
-                let receiver = notification::lock(&self.receiver).await;
+                let receiver = self.receiver.lock().await;
                 if self.closed() {
                     return Err(MailboxError::Closed);
                 }
                 permit.send(msg.take().unwrap().take());
                 drop(receiver);
             } else {
-                let mut receiver = notification::lock(&self.receiver).await;
+                let mut receiver = self.receiver.lock().await;
                 if self.closed() {
                     return Err(MailboxError::Closed);
                 }
@@ -209,7 +289,8 @@ impl Mailbox for SpscMailbox {
                     Err(TrySendError::Full(msg))
                         if matches!(strategy, BackpressureStrategy::DropOldest) =>
                     {
-                        if let Some(receiver) = receiver.as_mut() {
+                        receiver.publish_removal();
+                        if let Some(receiver) = receiver.channel.as_mut() {
                             let (value, slot) = receiver.try_recv_deferred();
                             match value {
                                 Ok(value) => {
@@ -265,18 +346,16 @@ impl Mailbox for SpscMailbox {
 
     async fn pop(&self) -> Option<BoxedMessage> {
         let (result, wakes) = {
-            let mut receiver = notification::lock(&self.receiver).await;
-            receiver.as_mut()?.try_recv_deferred()
+            let mut receiver = self.receiver.lock().await;
+            receiver.publish_removal();
+            receiver.channel.as_mut()?.try_recv_deferred()
         };
         super::retire_on_drop(wakes, "capacity notification");
         result.ok()
     }
 
     async fn is_empty(&self) -> bool {
-        notification::lock(&self.receiver)
-            .await
-            .as_ref()
-            .is_none_or(Receiver::is_empty)
+        self.receiver.len() == 0
     }
 
     async fn signal_ready(&self) {
@@ -297,10 +376,7 @@ impl Mailbox for SpscMailbox {
     }
 
     async fn len(&self) -> usize {
-        notification::lock(&self.receiver)
-            .await
-            .as_ref()
-            .map_or(0, Receiver::len)
+        self.receiver.len()
     }
 
     fn seal(&self) {
@@ -316,15 +392,15 @@ impl Mailbox for SpscMailbox {
             let mut reservation = None;
             let drained = loop {
                 let attempt = {
-                    let mut receiver = notification::lock(&self.receiver).await;
+                    let mut receiver = self.receiver.lock().await;
                     match close_state.claim(
-                        receiver
+                        receiver.channel
                             .as_ref()
                             .is_some_and(|receiver| !receiver.is_empty()),
                         reservation.is_some(),
                     ) {
                         super::CloseAttempt::Owned(()) => {
-                            super::CloseAttempt::Owned(receiver.take())
+                            super::CloseAttempt::Owned(receiver.channel.take())
                         }
                         super::CloseAttempt::Reservation => super::CloseAttempt::Reservation,
                         super::CloseAttempt::Observing => super::CloseAttempt::Observing,

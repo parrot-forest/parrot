@@ -103,9 +103,46 @@ async fn raw_capacity_notification_runs_after_unlock_and_preserves_the_popped_va
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drop(value);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    drop(reserving.await.unwrap());
+    let permit = reserving.await.unwrap();
+    permit.send(Box::new(23_u64));
+    assert_eq!(mailbox.len().await, 1);
+    assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 23);
+    assert!(mailbox.is_empty().await);
     mailbox.close().await;
 }
+
+#[tokio::test]
+async fn capacity_panic_preserves_raw_fifo_and_the_remaining_length() {
+    let mailbox = Arc::new(SpscMailbox::new(2, ActorPath::placeholder("/raw-fifo")));
+    let sender = mailbox.sender();
+    sender.try_send(Box::new(11_u64)).unwrap();
+    sender.try_send(Box::new(12_u64)).unwrap();
+    let reserving = sender.reserve();
+    tokio::pin!(reserving);
+    let weak = Arc::downgrade(&mailbox);
+    let owner = Arc::new(Observer {
+        wakes: AtomicUsize::new(0),
+        unlocked: AtomicBool::new(false),
+        probe: Box::new(move || weak.upgrade().unwrap().len().now_or_never() == Some(1)),
+        fail: true,
+    });
+    let waker = Waker::from(owner.clone());
+    assert!(reserving.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    let first = check_no_unwind(
+        AssertUnwindSafe(mailbox.pop()).catch_unwind().await,
+        "raw FIFO lost the first value to a capacity observer",
+    ).unwrap();
+    assert_eq!(*first.downcast::<u64>().unwrap(), 11);
+    assert!(owner.unlocked.load(Ordering::SeqCst));
+    assert_eq!(owner.wakes.load(Ordering::SeqCst), 1);
+    reserving.await.unwrap().send(Box::new(13_u64));
+    for expected in [12, 13] {
+        assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), expected);
+    }
+    assert!(mailbox.is_empty().await);
+    mailbox.close().await;
+}
+
 #[tokio::test]
 async fn oldest_reuses_capacity_before_a_waiting_sender_can_take_it() {
     let mailbox = Arc::new(SpscMailbox::new(1, ActorPath::placeholder("/replace")));
