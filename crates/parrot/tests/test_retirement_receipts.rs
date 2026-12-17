@@ -178,6 +178,8 @@ async fn contract(actor: BoxedActorRef, lookup: BoxedActorRef, gate: Arc<Gate>) 
     let clone = actor.clone_boxed();
     let reply = actor.send(Box::new(Ready)).await.unwrap();
     assert_eq!(*reply.downcast::<u64>().unwrap(), 37);
+    drop(actor.stop());
+    assert!(actor.is_alive().await);
     let stopped = tokio::time::timeout(Duration::from_secs(5), actor.stop())
         .await
         .unwrap();
@@ -199,8 +201,29 @@ async fn contract(actor: BoxedActorRef, lookup: BoxedActorRef, gate: Arc<Gate>) 
     ));
     assert!(stop_for_cleanup(&*actor).await.is_err());
     assert_eq!(gate.exited.load(Ordering::SeqCst), 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut cancelled = actor.wait_retirement_until(deadline);
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(matches!(
+        lookup.wait_retirement_until(tokio::time::Instant::now()).await,
+        RetirementStatus::Pending
+    ));
+    let mut first = clone.wait_retirement_until(deadline);
+    let mut second = lookup.wait_retirement_until(deadline);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
     gate.release();
-    wait_until(|| matches!(clone.retirement_status(), RetirementStatus::Retired(_))).await;
+    let (one, two) = tokio::join!(first, second);
+    for observed in [one, two, actor.wait_retirement_until(tokio::time::Instant::now()).await] {
+        let RetirementStatus::Retired(result) = observed else {
+            panic!("observer lost the owner receipt");
+        };
+        assert_eq!(result.is_err(), gate.fail);
+        if let Err(error) = result {
+            assert!(error.to_string().contains("late runtime actor disposal failure"));
+        }
+    }
     // Only this contract and its RAII release guard may retain the probe now.
     wait_until(|| Arc::strong_count(&gate) == 2).await;
     assert_eq!(gate.exited.load(Ordering::SeqCst), 1);
@@ -449,6 +472,27 @@ async fn thread_factory_pending_lookup_keeps_original_receipt_after_publication(
     }
     wait_until(|| Arc::strong_count(&construction) == 2).await;
     assert_eq!(actor_gate.exited.load(Ordering::SeqCst), 1);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_stop_and_path_reuse_have_independent_receipts() {
+    use tokio::time::Instant;
+    let system = parrot::thread::ThreadActorSystem::shared(Default::default());
+    let path = "/user/reuse-receipt";
+    let gate = Gate::new(false);
+    gate.release();
+    let old = system.spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path).await.unwrap();
+    let dynamic = old.clone().into_dyn();
+    let (left, right) = tokio::join!(old.stop(), dynamic.stop());
+    left.unwrap();
+    right.unwrap();
+    let new = system.spawn_typed::<TypedProbe, Ready>(TypedProbe(gate.clone()), path).await.unwrap();
+    assert_eq!(gate.exited.load(Ordering::SeqCst), 1);
+    assert!(matches!(old.wait_retirement_until(Instant::now()).await, RetirementStatus::Retired(Ok(()))));
+    assert!(matches!(new.wait_retirement_until(Instant::now()).await, RetirementStatus::Pending));
+    new.stop().await.unwrap();
+    assert_eq!(gate.exited.load(Ordering::SeqCst), 2);
     system.shutdown_internal().await.unwrap();
 }
 

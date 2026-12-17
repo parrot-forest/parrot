@@ -141,6 +141,27 @@ async fn multiple_refs_deliver_every_sequence_in_order() {
     b.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn stop_transmission_and_lost_link_never_prove_retirement() {
+    use parrot_api::address::RetirementStatus;
+    let (a, b, _) = pair("transmit-stop", false).await;
+    let reference = a.remote_ref("parrot://transmit-stop-b/user/probe").unwrap();
+    reference.stop().await.unwrap();
+    for disconnected in [false, true] {
+        if disconnected {
+            b.shutdown().await.unwrap();
+            a.shutdown().await.unwrap();
+            assert!(!reference.is_alive().await);
+            assert!(reference.stop().await.is_err());
+        }
+        assert!(matches!(
+            reference.wait_retirement_until(tokio::time::Instant::now()).await,
+            RetirementStatus::Unsupported
+        ));
+        assert_eq!(a.callbacks.len(), 0);
+    }
+}
+
+#[tokio::test]
 async fn externally_cancelled_ask_releases_callback() {
     let (a, b, _) = pair("cancel", true).await;
     let r = a.remote_ref("parrot://cancel-b/user/probe").unwrap();
