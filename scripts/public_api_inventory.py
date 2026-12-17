@@ -103,6 +103,8 @@ def public_items(data):
                 members = form.get("tuple", form.get("plain", form.get("struct", {})).get("fields", []))
             for child in members:
                 walk(child, path, chain, inherited=kind == "variant", hidden=hidden)
+        if not isinstance(obj, dict):
+            return
         for impl_id in obj.get("impls", []):
             impl = index[str(impl_id)]["inner"]["impl"]
             if impl["trait"] is None:
