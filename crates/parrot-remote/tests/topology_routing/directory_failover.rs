@@ -163,22 +163,17 @@ async fn failover(names: &[&str]) {
     let started = std::time::Instant::now();
     if names.len() == 5 {
         let mut other = hosts[(first + 1) % 5].take().unwrap();
-        let close_started = std::time::Instant::now();
         let (a, b) = tokio::join!(old_host.close(), other.close());
-        eprintln!("failover close_ms={} old={:?} other={:?}", close_started.elapsed().as_millis(), a.as_ref().err(), b.as_ref().err());
         a.unwrap();
         b.unwrap();
     } else {
         old_host.close().await.unwrap();
     }
-    let closed_started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(2), prior.closed())
         .await
         .unwrap();
-    eprintln!("failover prior_closed_ms={}", closed_started.elapsed().as_millis());
     let second = leader(&hosts).await;
     let election_ms = started.elapsed().as_millis();
-    eprintln!("failover leader_wait_ms={} first={} second={}", started.elapsed().as_millis(), first, second);
     assert!(
         election_ms < 3000,
         "election took {election_ms}ms with 500ms election base"
