@@ -737,7 +737,9 @@ jobs:
           workspaces: parrot -> target
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Source workspace lockfile discovery and clean-checkout contracts
-        run: python3 -m unittest discover -s scripts/tests -p test_workspace_lockfiles.py -v
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_workspace_lockfiles.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_scheme_matrix.py -v
       - name: Reject vulnerable, unsound and unmaintained dependencies without advisory exemptions
         run: bash scripts/check_rust_dependencies.sh
 
