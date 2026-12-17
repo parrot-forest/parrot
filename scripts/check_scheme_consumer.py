@@ -3,6 +3,7 @@
 """Assemble and run a standalone downstream user outside the repository."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ def snapshot():
     return {str(p.relative_to(BRIDGE)): digest(p) for p in paths}
 
 
-def run(work):
+def run(work, mode, output):
     before = snapshot()
     with tempfile.TemporaryDirectory(dir=work, prefix="scheme-user-") as tmp:
         project = Path(tmp)
@@ -37,6 +38,21 @@ num-bigint = {path=BIGINT}
             "BIGINT",json.dumps(str(ROOT.parent/"parrot-scheme-rust/third_party/num-bigint-0.4.8")))
         (project/"Cargo.toml").write_text(manifest)
         subprocess.run(["cargo","generate-lockfile","--offline"],cwd=project,check=True)
+        if mode:
+            subprocess.run(["cargo","build","--release","--offline","--locked"],cwd=project,check=True)
+            if not output or output.resolve().is_relative_to(ROOT):
+                raise ValueError("choose a fresh external output directory")
+            output.mkdir()
+            shutil.copyfile(project/"Cargo.lock",output/"Cargo.lock")
+            target = Path(os.environ.get("CARGO_TARGET_DIR", project/"target"))
+            program = output.resolve()/"scheme-user"
+            shutil.copy2(target/"release/scheme-user",program)
+            print("FLOW_BENCH "+json.dumps(dict(mode=mode, lock=digest(output/"Cargo.lock"),
+                binary=digest(program), bridge=before)),flush=True)
+            subprocess.run(["taskset","-c","2,4,6,8",str(program),mode],cwd=output,check=True)
+            if before != snapshot():
+                raise ValueError("bridge source drift")
+            return
         for profile in ([],["--release"]):
             args = ["cargo","test","--locked","--offline","--lib",*profile,"--","--nocapture"]
             text = subprocess.check_output(args,cwd=project,text=True)
@@ -52,7 +68,9 @@ num-bigint = {path=BIGINT}
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("work",type=Path)
+    parser.add_argument("--mode",choices=["smoke","churn","performance"])
+    parser.add_argument("--output",type=Path)
     args=parser.parse_args()
     if args.work.resolve().is_relative_to(ROOT):
         parser.error("work directory must be outside the repository")
-    run(args.work.resolve())
+    run(args.work.resolve(), args.mode, args.output)
