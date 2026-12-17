@@ -907,6 +907,32 @@ where
         self.ask_checked(msg, AskTimeout::Declared)
     }
 
+    /// Use the same diagnostics as the dynamic view, including its decoder.
+    pub fn ask_diagnosed(
+        &self,
+        msg: M,
+        policy: crate::address::WaitPolicy,
+    ) -> BoxedFuture<'_, Result<M::Result, crate::address::RequestFailure>> {
+        self.ask_cancellable(msg, policy, std::future::pending())
+    }
+
+    /// Cancellation stops waiting. Accepted work can still take effect.
+    pub fn ask_cancellable<'a>(
+        &'a self,
+        msg: M,
+        policy: crate::address::WaitPolicy,
+        cancel: impl std::future::Future<Output = ()> + Send + 'a,
+    ) -> BoxedFuture<'a, Result<M::Result, crate::address::RequestFailure>> {
+        let bridge = TypedToDynRef { inner: self.clone() };
+        let start = tokio::time::Instant::now();
+        let mut message = crate::owned_input::Input::new(msg);
+        Box::pin(crate::trace::capture(async move {
+            crate::address::diagnostic::diagnosed_from(
+                &bridge, message.take(), policy, cancel, start,
+            ).await
+        }))
+    }
+
     /// One absolute waiting budget, shared with the dynamic protocol view.
     pub fn ask_with_policy(
         &self,

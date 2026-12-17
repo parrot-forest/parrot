@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod business_drain;
+pub(crate) mod diagnostic;
+pub use diagnostic::{ExecutionOutcome, FailureKind, RequestFailure, RequestStage};
 mod retirement;
 pub(crate) mod wait_policy;
 pub use business_drain::{BusinessDrain, BusinessReceipt};
@@ -180,6 +182,16 @@ pub trait ActorRef: Send + Sync + Debug {
     /// - Uses dynamic dispatch
     /// - Allocates future on heap
     fn send<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>>;
+
+    /// Preserve machine-readable response details for diagnosed requests.
+    /// Adapters should delegate to the underlying diagnostic path.
+    fn send_diagnostic<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        self.send_with_options(msg, options)
+    }
 
     /// DropOldest removals observed on the currently bound physical mailbox.
     /// None means no counter is available, including after mailbox release.
@@ -426,6 +438,26 @@ pub trait ActorRefExt: ActorRef {
             };
             msg.finish(result)
         }))
+    }
+
+    /// Request with stable stage, execution certainty and original source.
+    fn ask_diagnosed<'a, M: Message>(
+        &'a self,
+        msg: M,
+        policy: WaitPolicy,
+    ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>> {
+        diagnostic::diagnosed_from(self, msg, policy, std::future::pending(), tokio::time::Instant::now())
+    }
+
+    /// The cancellation signal takes precedence if both branches are ready.
+    /// After dispatch, cancelling observation leaves execution unknown.
+    fn ask_cancellable<'a, M: Message>(
+        &'a self,
+        msg: M,
+        policy: WaitPolicy,
+        cancel: impl std::future::Future<Output = ()> + Send + 'a,
+    ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>> {
+        diagnostic::diagnosed_from(self, msg, policy, cancel, tokio::time::Instant::now())
     }
 
     /// One typed request, including admission, response and decoding in one

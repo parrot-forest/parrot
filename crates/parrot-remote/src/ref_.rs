@@ -759,6 +759,18 @@ impl RemoteActorRef {
 
 #[async_trait]
 impl ActorRef for RemoteActorRef {
+    fn send_diagnostic<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        let actor = self.clone().for_forwarding();
+        let mut input = OutboundInput(Some(msg));
+        Box::pin(parrot_api::trace::capture(async move {
+            actor.send_with_options(input.0.take().unwrap(), options).await
+        }))
+    }
+
     fn send<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         self.send_with_timeout(msg, None)
     }
