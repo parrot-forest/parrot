@@ -8,7 +8,8 @@ import {once} from 'node:events';
 
 const [build, dir, port, phase] = process.argv.slice(2);
 const {SqliteInbox, ParrotLite, FT, FrameDecoder, buildFrame, handshakeAckBody, durableEnvelope,
-  decodeErrPayload, DURABLE_KEY, TELL_ACK} = await import(pathToFileURL(path.join(build,'index.js')));
+  decodeErrPayload, DURABLE_KEY, TELL_ACK, TELL_COMPLETION, DURABLE_DELIVERY,
+  parseTlv} = await import(pathToFileURL(path.join(build,'index.js')));
 const tls = JSON.parse(await readFile(path.join(dir,'tls.json'),'utf8'));
 const inbox = await SqliteInbox.open({
   filename:path.join(dir,'counter.db'), receiver:'ts.test', path:'/counter', initialState:Uint8Array.of(0),
@@ -29,18 +30,21 @@ if (phase === 'verify') {
       decoder.feed(bytes);
       for (let f = decoder.nextFrame(); f; f = decoder.nextFrame()) {
         if (f.ft === FT.HANDSHAKE) {
-          socket.write(buildFrame(FT.HANDSHAKE_ACK, f.cid, '', '', handshakeAckBody('ts.test')));
+          const caps = TELL_COMPLETION | DURABLE_DELIVERY;
+          assert.equal(Buffer.from(new Map(parseTlv(f.payload)).get(4)).readUInt32LE() & caps, caps);
+          socket.write(buildFrame(FT.HANDSHAKE_ACK, f.cid, '', '', handshakeAckBody('ts.test','pb',caps)));
           const id = {receiver:'ts.test', session:'denied', sequence:1n};
           for (const [cid, source, outer, hops] of [
             [1n,'other.test','/counter',0], [2n,'ts.test','/other',0], [3n,'ts.test','/counter',1],
+            [4n,'ts.test','/missing',0],
           ]) {
-            const body = durableEnvelope(source,id,'/counter','counter:add',Uint8Array.of(5),4096);
+            const body = durableEnvelope(source,id,cid===4n ? outer : '/counter','counter:add',Uint8Array.of(5),4096);
             socket.write(buildFrame(FT.TELL,cid,'parrot://ts.test'+outer,DURABLE_KEY,body,TELL_ACK,hops));
           }
         } else {
           assert.equal(f.ft, FT.REPLY_ERR);
           received.set(f.cid,decodeErrPayload(f.payload).code);
-          if (received.size === 3) peer.emit('allRejected');
+          if (received.size === 4) peer.emit('allRejected');
         }
       }
     });
@@ -52,7 +56,7 @@ if (phase === 'verify') {
     nodeId:'ts.test', tls:{...tls,serverName:'ts.test'}, durableInboxes:[inbox]});
   try {
     await replies;
-    assert.deepEqual([...received],[[1n,13],[2n,12],[3n,13]]);
+    assert.deepEqual([...received],[[1n,13],[2n,12],[3n,13],[4n,1]]);
     assert.equal(inbox.snapshot()[0],10);
     console.log('SQLITE-INBOX BINDINGS PASS source, destination, relay denied');
   } finally {

@@ -357,8 +357,8 @@ export function handshakeBody(nodeId: string, codec: WireCodec = "pb", capabilit
   return out;
 }
 
-export function handshakeAckBody(nodeId: string, codec: WireCodec = "pb"): Uint8Array {
-  const base = handshakeBody(nodeId, codec);
+export function handshakeAckBody(nodeId: string, codec: WireCodec = "pb", capabilities = 0): Uint8Array {
+  const base = handshakeBody(nodeId, codec, capabilities);
   const cc = tlv(TlvTag.CHOSEN_CODEC, enc.encode(codec));
   const out = new Uint8Array(base.length + cc.length);
   out.set(base);

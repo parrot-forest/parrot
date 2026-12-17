@@ -115,7 +115,9 @@ export class ParrotLite {
           !inbox.path.startsWith("/") || this.inboxes.has(inbox.path)) throw new Error("invalid durable inbox binding");
       this.inboxes.set(inbox.path, inbox);
     }
-    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION | (this.inboxes.size ? DURABLE_DELIVERY : 0));
+    // Both ends must negotiate the envelope even on a sender-only link.
+    // Receiving a commit still requires a bound inbox for the exact path.
+    this.hello = handshakeBody(opts.nodeId, this.codec, TELL_COMPLETION | (opts.tls ? DURABLE_DELIVERY : 0));
     this.connectTimeoutMs = positive(opts.connectTimeoutMs, 5000, "connect timeout");
     this.reconnectDelayMs = positive(opts.reconnectDelayMs, 1000, "reconnect delay");
     if (this.reconnectDelayMs > 30000) throw new Error("reconnect delay exceeds 30 seconds");
@@ -269,7 +271,9 @@ export class ParrotLite {
       return;
     }
     if (f.ft === 0x24 || f.ft === FT.SYSTEM_EVENT) return;
-    if (f.typeKey === DURABLE_KEY && this.inboxes.size) {
+    if (f.typeKey === DURABLE_KEY && this.opts.tls) {
+      const required = TELL_COMPLETION | DURABLE_DELIVERY;
+      if ((c.peerCapabilities & required) !== required) throw new Error("unnegotiated durable delivery");
       if (f.ft !== FT.TELL || (f.flags & ~2) !== TELL_ACK) throw new Error("invalid durable TELL frame");
       this.onDurable(c, f);
       return;
