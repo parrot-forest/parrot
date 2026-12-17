@@ -1,4 +1,6 @@
-use super::{ActorRef, ActorRefExt, ExecutionOutcome, FailureKind, RequestFailure, RequestStage, WaitPolicy};
+use super::{
+    ActorRef, ActorRefExt, ExecutionOutcome, FailureKind, RequestFailure, RequestStage, WaitPolicy,
+};
 use crate::{
     errors::ActorError,
     message::{BackoffStrategy, Message, RetryPolicy},
@@ -37,7 +39,9 @@ fn prepare(source: ActorError) -> RequestFailure {
 }
 
 pub(super) fn execute<'a, R, M>(
-    actor: &'a R, message: M, plan: RetryPlan<M>,
+    actor: &'a R,
+    message: M,
+    plan: RetryPlan<M>,
 ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>>
 where
     R: ActorRef + ?Sized,
@@ -71,35 +75,52 @@ where
             if now >= plan.deadline {
                 return Err(prior.unwrap_or_else(|| prepare(ActorError::Timeout)));
             }
-            let until = now.checked_add(plan.per_attempt).unwrap_or(plan.deadline).min(plan.deadline);
-            let payload = call(|| message.value().clone()).map_err(|e| {
-                prior.take().unwrap_or_else(|| prepare(e))
-            })?;
+            let until = now
+                .checked_add(plan.per_attempt)
+                .unwrap_or(plan.deadline)
+                .min(plan.deadline);
+            let payload = call(|| message.value().clone())
+                .map_err(|e| prior.take().unwrap_or_else(|| prepare(e)))?;
             let mut payload = Input::new(payload);
             if let Some((key, id)) = &expected {
-                let same = call(|| key(payload.value()) == id).map_err(|e| {
-                    prior.take().unwrap_or_else(|| prepare(e))
-                })?;
+                let same = call(|| key(payload.value()) == id)
+                    .map_err(|e| prior.take().unwrap_or_else(|| prepare(e)))?;
                 if !same {
-                    return Err(prior.unwrap_or_else(|| prepare(invalid("idempotency key changed"))));
+                    return Err(
+                        prior.unwrap_or_else(|| prepare(invalid("idempotency key changed")))
+                    );
                 }
             }
-            let failure = match actor.ask_diagnosed(payload.take(), WaitPolicy::Until(until)).await {
-                Ok(reply) => return message.finish(Ok(reply)).map_err(|e| RequestFailure::from_source(RequestStage::Decode, e)),
+            let failure = match actor
+                .ask_diagnosed(payload.take(), WaitPolicy::Until(until))
+                .await
+            {
+                Ok(reply) => {
+                    return message
+                        .finish(Ok(reply))
+                        .map_err(|e| RequestFailure::from_source(RequestStage::Decode, e))
+                }
                 Err(failure) => failure,
             };
             // A later preflight rejection cannot prove the first attempt never ran.
             if failure.outcome == ExecutionOutcome::NotAdmitted {
                 return Err(prior.unwrap_or(failure));
             }
-            if attempt == limit || matches!(plan.safety, ReplaySafety::Never)
+            if attempt == limit
+                || matches!(plan.safety, ReplaySafety::Never)
                 || failure.stage != RequestStage::Dispatch
-                || !matches!(failure.kind, FailureKind::Timeout | FailureKind::Wire(2 | 7 | 8 | 9 | 10))
+                || !matches!(
+                    failure.kind,
+                    FailureKind::Timeout | FailureKind::Wire(2 | 7 | 8 | 9 | 10)
+                )
             {
                 return Err(failure);
             }
             let delay = backoff.delay(attempt).map_err(prepare)?;
-            let Some(next) = Instant::now().checked_add(delay).filter(|at| *at < plan.deadline) else {
+            let Some(next) = Instant::now()
+                .checked_add(delay)
+                .filter(|at| *at < plan.deadline)
+            else {
                 return Err(failure);
             };
             prior = Some(failure);
