@@ -132,7 +132,10 @@ macro_rules! verify {
             }
             assert_eq!(receipt.state(), expected);
             assert_eq!(hooks[0].load(Ordering::SeqCst), 1);
-            assert_eq!(hooks[1].load(Ordering::SeqCst), usize::from(expected == StartupState::Ready));
+            assert_eq!(
+                hooks[1].load(Ordering::SeqCst),
+                usize::from(expected == StartupState::Ready)
+            );
             assert_eq!(hooks[2].load(Ordering::SeqCst), 1);
             previous = Some((receipt, expected));
         }
