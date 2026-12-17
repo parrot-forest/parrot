@@ -211,6 +211,31 @@ pub fn retained_seal_receipt(
     path: &str,
     limits: InboxLimits,
 ) -> Result<Option<String>, InboxError> {
+    retained_receipt(dir, ticket, installed_receipt, node, path, limits, false)
+}
+
+/// Verify an export against the retained snapshot or its durable seal proof.
+/// Only a legacy directory lacking both requires an external journal.
+pub fn retained_export_receipt(
+    dir: &Path,
+    ticket: Uuid,
+    installed_receipt: &str,
+    node: &str,
+    path: &str,
+    limits: InboxLimits,
+) -> Result<Option<String>, InboxError> {
+    retained_receipt(dir, ticket, installed_receipt, node, path, limits, true)
+}
+
+fn retained_receipt(
+    dir: &Path,
+    ticket: Uuid,
+    installed_receipt: &str,
+    node: &str,
+    path: &str,
+    limits: InboxLimits,
+    include_uploaded: bool,
+) -> Result<Option<String>, InboxError> {
     limits.validate()?;
     let _owner = sealed_owner(dir)?;
     let proof = read_seal_proof(dir, limits)?;
@@ -224,7 +249,7 @@ pub fn retained_seal_receipt(
     let installation = history::read(dir, Some(installed_receipt), limits)?;
     let sealed = dir.join(format!("inbox.sealed-{ticket}"));
     if !exists(&sealed)? {
-        return Ok(None);
+        return Ok(if include_uploaded { proof } else { None });
     }
     let _ = verify_seal_proof(dir, ticket, &sealed, limits)?;
     let data = bounded(&sealed, limits.max_snapshot_bytes)?;

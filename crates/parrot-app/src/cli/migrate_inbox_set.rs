@@ -297,7 +297,7 @@ impl Group {
             }
             // A legacy Raft record may outlive the uploaded file. If the
             // snapshot is still here, the controller must match its bytes.
-            if let Some(actual) = inbox_transfer::retained_seal_receipt(
+            if let Some(actual) = inbox_transfer::retained_export_receipt(
                 &member,
                 ticket,
                 &received[name],
@@ -308,7 +308,7 @@ impl Group {
             .map_err(|e| format!("{name}: {e}"))?
             {
                 if actual != transfer.receipt {
-                    return Err(format!("{name}: sealed snapshot digest mismatch").into());
+                    return Err(format!("{name}: sealed snapshot digest mismatch, source already has different sealed receipts").into());
                 }
             }
         }

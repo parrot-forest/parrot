@@ -324,7 +324,7 @@ async fn migration_checks_receipts_against_retained_snapshot() {
     assert!(!f.root().join("sealed-transfers.json").exists());
     assert_eq!(parse(f.remember(&exports).await, "remembered "), exports);
     fs::write(path, b"damaged after export").unwrap();
-    refuse(f.recall().await, "sealed snapshot");
+    refuse(f.recall().await, "seal proof mismatch");
     fs::write(path, original).unwrap();
     assert_eq!(parse(f.recall().await, "transfers "), exports);
 }
