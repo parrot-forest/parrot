@@ -2,6 +2,8 @@
 //! Every invocation gets a fresh VM and a closed set of capabilities.
 mod authority;
 mod chain;
+mod metrics;
+pub use metrics::Metrics;
 pub use authority::Grant;
 use parrot_api::trace::TraceContext;
 use tokio_util::sync::CancellationToken;
@@ -314,6 +316,7 @@ impl Registry {
         Ok(Host {
             generation: Arc::new(authority::Generation {
                 tenant: tenant.into(),
+                counters: Default::default(),
             }),
             ops: Arc::new(self.0),
             closed: CancellationToken::new(),
@@ -409,6 +412,8 @@ impl Context {
     }
 
     async fn dispatch_inner(&self, mode: Mode, key: String, value: Datum) -> Result<Datum> {
+        let counters = &self.generation.counters;
+        let (call,key,op,permit) = (|| {
         let call = self.enter(false)?;
         let key = match self.allowed.get(&key) {
             Some(canonical) => canonical.clone(),
@@ -428,6 +433,12 @@ impl Context {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
+        self.remaining()?;
+        self.charge()?;
+        Ok((call,key,op,permit))
+        })().inspect_err(|e| counters.rejected(e))?;
+        counters.lock().admitted += 1;
+        let _timer = counters.begin(false);
         let mut child = self.clone();
         child
             .allowed
@@ -436,8 +447,6 @@ impl Context {
         child.closed = self.closed.child_token();
         let _lifetime = child.closed.clone().drop_guard();
         child.path.push(key);
-        self.remaining()?;
-        self.charge()?;
         let result = match &op.handler {
             Handler::Blocking(callback) => {
                 let callback = callback.clone();

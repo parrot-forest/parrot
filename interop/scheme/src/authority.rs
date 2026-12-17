@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 pub(super) struct Generation {
     pub tenant: String,
+    pub counters: crate::metrics::Counters,
 }
 
 /// Only Host::issue constructs this token. It contains no registry or VM.

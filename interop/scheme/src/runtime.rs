@@ -11,12 +11,14 @@ struct Pending {
     body: Datum,
     mode: Mode,
     token: PendingToken,
+    slot: crate::metrics::Slot,
 }
 
 fn outbound(
     mode: Mode,
     tx: mpsc::Sender<Pending>,
     deadline: Instant,
+    counters: crate::metrics::Counters,
 ) -> parrot_scheme_rust::Result<NativeFunction> {
     NativeFunction::asynchronous(2, 2, move |ctx, args| {
         let Datum::String(key) = ctx.export(&args[0])? else {
@@ -33,6 +35,7 @@ fn outbound(
             body,
             mode,
             token: token.clone(),
+            slot: counters.slot(),
         })
         .map_err(|_| VmError::new(ErrorKind::Host, "bridge queue full or closed"))?;
         Ok(HostOutcome::Pending(token))
@@ -41,12 +44,13 @@ fn outbound(
 
 struct Session {
     vm: Vm,
+    counters: crate::metrics::Counters,
     closed: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.closed {
-            let _ = self.vm.close_interaction();
+        if !self.closed && self.vm.close_interaction().is_err() {
+            self.counters.lock().cleanup_failures += 1;
         }
     }
 }
@@ -84,7 +88,10 @@ impl Context {
         let _vm = self.enter(true)?;
         let mut active = self.clone();
         active.in_call = true;
+        let counters = &self.generation.counters;
+        let _timer = counters.begin(true);
         let mut session = Session {
+            counters: counters.clone(),
             vm: Vm::new(Limits {
                 instructions: 500_000,
                 heap_bytes: 32 << 20,
@@ -107,11 +114,11 @@ impl Context {
                 ("request".into(), request),
                 (
                     "actor-ask".into(),
-                    outbound(Mode::Ask, tx.clone(), self.deadline)?,
+                    outbound(Mode::Ask, tx.clone(), self.deadline, counters.clone())?,
                 ),
                 (
                     "actor-tell".into(),
-                    outbound(Mode::Tell, tx.clone(), self.deadline)?,
+                    outbound(Mode::Tell, tx.clone(), self.deadline, counters.clone())?,
                 ),
             ]
             .into(),
@@ -121,7 +128,7 @@ impl Context {
             vec![1],
             [(
                 "component-call".into(),
-                outbound(Mode::Call, tx, self.deadline)?,
+                outbound(Mode::Call, tx, self.deadline, counters.clone())?,
             )]
             .into(),
         )?)?;
@@ -135,7 +142,8 @@ impl Context {
             match vm.run_slice(512)? {
                 RunState::Yielded => tokio::task::yield_now().await,
                 RunState::Waiting { remaining } => {
-                    let pending = rx.try_recv().map_err(|_| Error::InvalidValue)?;
+                    let mut pending = rx.try_recv().map_err(|_| Error::InvalidValue)?;
+                    pending.slot.dequeue();
                     let budget = remaining.min(self.remaining()?);
                     let reply = tokio::select! {
                         biased;
@@ -144,9 +152,7 @@ impl Context {
                             active.dispatch(pending.mode, pending.key, pending.body)) =>
                             result.map_err(|_| Error::OutcomeUnknown)??,
                     };
-                    if self.remaining().is_err() || !pending.token.succeed(vec![reply])? {
-                        return Err(Error::OutcomeUnknown);
-                    }
+                    pending.slot.deliver(self.remaining().is_ok() && pending.token.succeed(vec![reply])?)?;
                 }
                 RunState::Complete(result) => {
                     self.remaining()?;
@@ -159,8 +165,9 @@ impl Context {
                 }
             }
         };
-        vm.close_interaction()?;
+        let closed = vm.close_interaction();
         session.closed = true;
+        closed.inspect_err(|_| counters.lock().cleanup_failures += 1)?;
         Ok(result)
     }
 }
