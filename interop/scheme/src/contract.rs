@@ -18,17 +18,21 @@ pub enum Schema {
 
 impl Schema {
     fn validate(&self, depth: usize) -> Result<()> {
-        if depth > 32 { return Err(Error::Limit); }
+        if depth > 32 {
+            return Err(Error::Limit);
+        }
         match self {
-            Self::List(inner) => inner.validate(depth+1)?,
+            Self::List(inner) => inner.validate(depth + 1)?,
             Self::Record(fields) => {
                 let mut seen = BTreeSet::new();
-                if fields.len() > 1365 { return Err(Error::Limit); }
+                if fields.len() > 1365 {
+                    return Err(Error::Limit);
+                }
                 for (name, field) in fields {
                     if name.is_empty() || name.len() > 128 || !seen.insert(name) {
                         return Err(Error::InvalidValue);
                     }
-                    field.validate(depth+2)?;
+                    field.validate(depth + 2)?;
                 }
             }
             _ => {}
@@ -72,15 +76,23 @@ pub struct Contract {
 
 impl Default for Contract {
     fn default() -> Self {
-        Self { input: Schema::Portable, output: Schema::Portable, access: Access::Write,
-               max_bytes: 65536, max_nodes: 4096, max_concurrent: 256 }
+        Self {
+            input: Schema::Portable,
+            output: Schema::Portable,
+            access: Access::Write,
+            max_bytes: 65536,
+            max_nodes: 4096,
+            max_concurrent: 256,
+        }
     }
 }
 
 impl Contract {
     pub(crate) fn validate(&self) -> Result<()> {
-        if !(1..=65536).contains(&self.max_bytes) || !(1..=4096).contains(&self.max_nodes)
-            || !(1..=65536).contains(&self.max_concurrent) {
+        if !(1..=65536).contains(&self.max_bytes)
+            || !(1..=4096).contains(&self.max_nodes)
+            || !(1..=65536).contains(&self.max_concurrent)
+        {
             return Err(Error::Limit);
         }
         self.input.validate(0)?;
@@ -89,7 +101,11 @@ impl Contract {
 
     pub(crate) fn check(&self, schema: &Schema, value: &Datum) -> Result<()> {
         crate::value::bounded(value, self.max_nodes, self.max_bytes)?;
-        if schema.accepts(value) { Ok(()) } else { Err(Error::InvalidValue) }
+        if schema.accepts(value) {
+            Ok(())
+        } else {
+            Err(Error::InvalidValue)
+        }
     }
 }
 

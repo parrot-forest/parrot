@@ -84,8 +84,10 @@ impl Registry {
     fn bind(&mut self, binding: Binding<'_>, mode: Mode, handler: Arc<Handler>) -> Result<()> {
         let Binding { key, contract } = binding;
         contract.validate()?;
-        if mode == Mode::Tell && (contract.access == Access::Read ||
-            !matches!(contract.output, Schema::Portable | Schema::Bool)) {
+        if mode == Mode::Tell
+            && (contract.access == Access::Read
+                || !matches!(contract.output, Schema::Portable | Schema::Bool))
+        {
             return Err(Error::InvalidValue);
         }
         let (name, version) = key.split_once("/v").ok_or(Error::InvalidKey)?;
@@ -139,15 +141,23 @@ impl Registry {
 
     /// Dependencies must already exist. Each call receives the intersection
     /// of these keys and its caller's grant. Registration is atomic on failure.
-    pub fn service_with<'a, F, Fut>(&mut self, key: impl Into<Binding<'a>>, grants: &[&str], f: F) -> Result<()>
+    pub fn service_with<'a, F, Fut>(
+        &mut self,
+        key: impl Into<Binding<'a>>,
+        grants: &[&str],
+        f: F,
+    ) -> Result<()>
     where
         F: Fn(Context, Datum) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Datum>> + Send + 'static,
     {
         let binding = key.into();
         let key = binding.key;
-        if grants.iter().any(|k| self.0.get(*k).is_none_or(|op|
-            binding.contract.access == Access::Read && op.contract.access == Access::Write)) {
+        if grants.iter().any(|k| {
+            self.0.get(*k).is_none_or(|op| {
+                binding.contract.access == Access::Read && op.contract.access == Access::Write
+            })
+        }) {
             return Err(Error::Denied);
         }
         let downstream = grants.iter().map(|name| name.to_string()).collect();
@@ -162,7 +172,12 @@ impl Registry {
 
     /// Register trusted Scheme source under a versioned key. Source is
     /// immutable for this generation and never taken from message data.
-    pub fn scheme<'a>(&mut self, key: impl Into<Binding<'a>>, grants: &[&str], source: &str) -> Result<()> {
+    pub fn scheme<'a>(
+        &mut self,
+        key: impl Into<Binding<'a>>,
+        grants: &[&str],
+        source: &str,
+    ) -> Result<()> {
         if source.len() > 64 << 10 {
             return Err(Error::Limit);
         }
@@ -241,7 +256,9 @@ impl Registry {
             return Err(Error::InvalidKey);
         }
         Ok(Host {
-            generation: Arc::new(authority::Generation { tenant: tenant.into() }),
+            generation: Arc::new(authority::Generation {
+                tenant: tenant.into(),
+            }),
             ops: Arc::new(self.0),
             closed: watch::channel(false).0,
         })
@@ -304,7 +321,8 @@ impl Context {
         if keys.iter().any(|key| !self.allowed.contains_key(*key)) {
             return Err(Error::Denied);
         }
-        ctx.allowed.retain(|alias, _| keys.contains(&alias.as_str()));
+        ctx.allowed
+            .retain(|alias, _| keys.contains(&alias.as_str()));
         Ok(ctx)
     }
 
@@ -342,7 +360,9 @@ impl Context {
         op.contract.check(&op.contract.input, &value)?;
         let _permit = op.permits.try_acquire().map_err(|_| Error::Busy)?;
         let mut child = self.clone();
-        child.allowed.retain(|_, target| op.downstream.contains(target));
+        child
+            .allowed
+            .retain(|_, target| op.downstream.contains(target));
         child.path.push(key);
         self.remaining()?;
         let result = (op.handler)(child, value).await?;
