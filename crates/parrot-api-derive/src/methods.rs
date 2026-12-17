@@ -186,6 +186,8 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
     let request = format_ident!("{}Request", prefix);
     let response = format_ident!("{}Response", prefix);
     let client = format_ident!("{}Ref", prefix);
+    let requests = format_ident!("{}Requests", prefix);
+    let mut diagnosed = Vec::new();
     let api = crate::api_path();
     let ctx = Ident::new("__parrot_context", Span::mixed_site());
     let value = Ident::new("__parrot_state", Span::mixed_site());
@@ -238,6 +240,23 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
         replies.push(quote!(#variant(#ty)));
         arms.push(quote!(#pattern => #response::#variant(#invoke)));
         let send = if ask {
+            diagnosed.push(quote! {
+                pub fn #name(&self, #(#params),*) ->
+                    #api::types::BoxedFuture<'_, ::core::result::Result<#ty, #api::address::RequestFailure>>
+                {
+                    let pending = self.0.0.ask_diagnosed(#request(#pattern), self.1);
+                    ::std::boxed::Box::pin(async move {
+                        #[allow(unreachable_patterns)]
+                        match pending.await? {
+                            #response::#variant(reply) => ::core::result::Result::Ok(reply),
+                            _ => ::core::result::Result::Err(#api::address::RequestFailure::from_source(
+                                #api::address::RequestStage::Decode,
+                                #api::typed::variant_mismatch_internal(),
+                            )),
+                        }
+                    })
+                }
+            });
             quote! {
                 #[allow(unreachable_patterns)]
                 match self.0.ask(#request(#pattern)).await? {
@@ -323,5 +342,10 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
         #[derive(Clone)]
         #vis struct #client(pub #api::typed_channel::TypedActorRef<#managed,#request>);
         impl #client { #(#methods)* }
+
+        /// Explicit wait policy for diagnosed requests on the original reference.
+        #[derive(Clone)]
+        #vis struct #requests(pub #client, pub #api::address::WaitPolicy);
+        impl #requests { #(#diagnosed)* }
     })
 }
