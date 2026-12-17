@@ -159,6 +159,8 @@ macro_rules! decline {
                 .await,
             RetirementStatus::Retired(Ok(()))
         ));
+        let stopped = client.0.stop().await.unwrap_err();
+        assert!(stopped.to_string().contains("declined"), "{stopped:?}");
         assert_eq!(declined.hooks.load(Ordering::SeqCst), 0);
         assert_eq!(declined.writes.load(Ordering::SeqCst), 0);
     }};
@@ -174,8 +176,7 @@ async fn method_thread_generation() {
     close_thread(&system).await.unwrap();
     let rejected = start_thread(Default::default()).unwrap();
     decline!(rejected);
-    assert!(matches!(close_thread(&rejected).await,
-        Err(parrot::thread::SystemError::ActorCreationError(detail)) if detail.contains("declined")));
+    close_thread(&rejected).await.unwrap();
 }
 #[actix::test]
 async fn method_actix_generation() {
@@ -196,6 +197,5 @@ async fn method_actix_generation() {
             .unwrap(),
     );
     decline!(rejected);
-    assert!(matches!(rejected.as_ref().clone().shutdown().await,
-        Err(SystemError::ActorError(ActorError::InitializationError(detail))) if detail=="declined"));
+    rejected.as_ref().clone().shutdown().await.unwrap();
 }
