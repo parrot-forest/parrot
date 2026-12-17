@@ -30,7 +30,7 @@ pub enum Error {
     Deadline,
     /// Work has already been dispatched. Do not automatically retry writes.
     OutcomeUnknown,
-    Actor(parrot_api::types::ActorError),
+    Actor(parrot_api::errors::ActorError),
     Scheme(parrot_scheme_rust::Error),
     Component(String),
 }
