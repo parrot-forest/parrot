@@ -25,7 +25,7 @@ impl Count {
 RUNTIME = """
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counter() {
-    let system = bird::thread::ThreadActorSystem::try_shared(Default::default()).unwrap();
+    let system = bird::prelude::start_thread(Default::default()).unwrap();
     let result = async {
         let raw = system.spawn_typed::<_,CountRequest>(CountManaged::from(Count),"/test").await?;
         let client = CountRef(raw);
@@ -36,7 +36,7 @@ async fn counter() {
         client.0.stop().await?;
         Ok::<_,bird::api::errors::ActorError>((first,second))
     }.await;
-    system.shutdown_internal().await.unwrap();
+    bird::prelude::close_thread(&system).await.unwrap();
     assert_eq!(result.unwrap(),(2,5));
 }
 """

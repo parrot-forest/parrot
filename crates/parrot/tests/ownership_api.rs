@@ -39,8 +39,31 @@ async fn explicit_facade_is_empty_and_replacement_preserves_identity() {
 async fn managed_facade_has_a_default_and_one_shutdown() {
     let facade = start_managed(Default::default()).await.unwrap();
     let engine = facade.get_thread_system("default").unwrap();
+    let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let addr = engine.spawn_typed::<_,Probe>(Owner(stops.clone()),"/owned").await.unwrap();
+    addr.ask(Probe).await.unwrap();
     let (a,b) = tokio::join!(close_facade(&facade),close_facade(&facade));
     a.unwrap();
     b.unwrap();
     close_thread(&engine).await.unwrap();
+    assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst),1);
+}
+
+#[derive(MessageDerive)]
+#[message(result = "()")]
+pub struct Probe;
+
+#[derive(ParrotTypedActor)]
+#[ParrotTypedActor(msgs(Probe), lifecycle)]
+struct Owner(Arc<std::sync::atomic::AtomicUsize>);
+impl TypedReceive<Probe> for Owner {
+    fn receive_typed(&mut self,_:Probe) -> BoxedFuture<'_,ActorResult<()>> {
+        Box::pin(async {Ok(())})
+    }
+}
+impl parrot::api::typed::TypedLifecycle for Owner {
+    fn before_stop(&mut self) -> BoxedFuture<'_,ActorResult<()>> {
+        self.0.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {Ok(())})
+    }
 }
