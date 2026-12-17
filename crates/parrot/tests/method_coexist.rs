@@ -64,7 +64,7 @@ impl parrot_api::ParrotMsgVariant<Manual> for Hop {
 }
 
 macro_rules! dynamic {
-    ($module:ident,$engine:ident,$label:literal) => {
+    ($module:ident,$engine:ident,$label:tt) => {
         mod $module {
             use super::*;
             use parrot::$engine as __parrot_engine;
@@ -85,7 +85,7 @@ dynamic!(threads,thread,"thread");
 dynamic!(actix_peer,actix,"actix");
 
 async fn exercise(client:ModernRef, others:[Arc<dyn ActorRef>;3], routes:Routes, starts:Arc<AtomicUsize>) {
-    let all = [client.0.clone().into_dyn(),others[0].clone(),others[1].clone(),others[2].clone()];
+    let all:[Arc<dyn ActorRef>;4] = [client.0.clone().into_dyn().into(),others[0].clone(),others[1].clone(),others[2].clone()];
     for pass in 1..=2 {
         if pass==2 {assert!(client.crash().await.is_err());}
         for (from,sender) in all.iter().enumerate() {
@@ -123,7 +123,7 @@ macro_rules! run {
         let derived=$sys.spawn_typed::<_,Hop>(Derived(Peer(1,routes.clone())),"/derived").await.unwrap();
         let manual=$sys.spawn_typed::<_,Hop>(Manual(Peer(2,routes.clone())),"/manual").await.unwrap();
         let dynamic=$sys.$spawn($module::Dynamic(Peer(3,routes.clone())),EmptyConfig).await.unwrap();
-        let work=exercise(ModernRef(modern),[derived.into_dyn(),manual.into_dyn(),dynamic],routes,starts);
+        let work=exercise(ModernRef(modern),[derived.into_dyn().into(),manual.into_dyn().into(),dynamic.into()],routes,starts);
         tokio::time::timeout(Duration::from_secs(15),work).await.unwrap();
     }}
 }
