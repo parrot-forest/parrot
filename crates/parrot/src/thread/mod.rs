@@ -16,6 +16,8 @@ pub mod mailbox;
 pub mod message;
 pub mod message_pool;
 pub(crate) mod native_budget;
+#[cfg(test)]
+mod native_resource_contracts;
 pub mod processor;
 pub mod reply;
 pub mod scheduler;
