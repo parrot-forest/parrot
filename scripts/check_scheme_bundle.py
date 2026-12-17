@@ -47,7 +47,7 @@ def package(dest):
         if name in {"parrot-actor", "parrot-api", "parrot-scheme-rust"}:
             patches.extend(["--config", f"patch.crates-io.{name}.path=" + json.dumps(str(path))])
     source = dest / "source"
-    versions["release"] = prepare_source(source, dict(os.environ))
+    release = prepare_source(source, dict(os.environ))
     core = dest / "build" / "core"
     run("cargo", "package", "--workspace", "--offline", "--locked", "--no-verify",
         "--target-dir", str(core), cwd=source)
@@ -80,9 +80,11 @@ def package(dest):
         checksum = digest(archive)
         (folder / ".cargo-checksum.json").write_text(json.dumps(dict(files=files, package=checksum)))
         pinned[name] = dict(version=p["version"], sha256=checksum)
-    if versions != {"parrot": head(ROOT), "scheme": head(VM)}:
+    if (versions != {"parrot": head(ROOT), "scheme": head(VM)}
+            or release["commit"] != versions["parrot"]
+            or release["release_lock"] != digest(ROOT / "scripts/release/Cargo.lock")):
         raise ValueError("source changed during packaging")
-    versions.update(lock=digest(BRIDGE / "Cargo.lock"), vm_lock=digest(VM / "Cargo.lock"),
+    versions.update(release=release, lock=digest(BRIDGE / "Cargo.lock"), vm_lock=digest(VM / "Cargo.lock"),
                     archives=pinned)
     return versions
 
