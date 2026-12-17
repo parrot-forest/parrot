@@ -97,8 +97,8 @@ def run(base):
     yield probe(base, "plain", CODE, plain=True)
     yield probe(base, "alias", CODE)
     yield probe(base, "private-shared", CODE + SHARED)
-    yield probe(base, "off", "use bird::actor;", "E0432", features=False)
-    yield probe(base, "unified-derive", "use bird::actor;", "E0432", features=False,
+    yield probe(base, "off", "#[bird::actor] struct Disabled;", "E0433", features=False)
+    yield probe(base, "unified-derive", "#[bird::actor] struct Disabled;", "E0433", features=False,
                 extra=f'parrot-api-derive = {{path="{ROOT}/crates/parrot-api-derive",features=["actor-macros"]}}')
     yield probe(base, "missing", CODE.replace("Read }", "Read, Reset }"), "E0004")
     yield probe(base, "duplicate", CODE.replace("#[ask(Cmd::Read)]", "#[ask(Cmd::Add(n))]"),
