@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Rustdoc JSON 60 inventory. Compare separately compiled, locked consumers."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = {"parrot-actor": "parrot", "parrot-api": "parrot_api",
+            "parrot-api-derive": "parrot_api_derive", "parrot-app": "parrot_app",
+            "parrot-remote": "parrot_remote"}
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def rustdoc(manifest, package, features=(), offline=True):
+    # Only the rustdoc JSON step requires unstable options on the validation compiler.
+    args = ["cargo", "rustdoc", "--lib", "--locked", "--manifest-path", str(manifest), "-p", package]
+    if offline:
+        args.append("--offline")
+    if features:
+        args += ["--features", ",".join(features)]
+    args += ["--", "-Z", "unstable-options", "--document-hidden-items", "--output-format", "json"]
+    subprocess.run(args, cwd=ROOT, env=dict(os.environ, RUSTC_BOOTSTRAP="1"), check=True)
+    path = Path(os.environ["CARGO_TARGET_DIR"]) / "doc" / (PACKAGES[package] + ".json")
+    data = json.loads(path.read_bytes())
+    if data["format_version"] != 60 or data["index"][str(data["root"])]["name"] != PACKAGES[package]:
+        raise ValueError(f"unexpected rustdoc schema or root for {package}")
+    return data
+
+
+def public_items(data):
+    index, paths = data["index"], data["paths"]
+    found = {}
+
+    def normalize(node):
+        # Local numeric IDs are assigned by traversal order. Names and type
+        # paths survive independent rustdoc invocations.
+        if isinstance(node, list):
+            return [normalize(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        result = {}
+        for key, value in node.items():
+            if key in {"items", "impls", "implementations", "variants", "has_body"}:
+                continue
+            if key in {"tuple", "fields"} and isinstance(value, list):
+                result[key] = [index.get(str(i), {}).get("name") for i in value]
+            elif key == "id":
+                result[key] = paths.get(str(value), {}).get("path", node.get("path"))
+            else:
+                result[key] = normalize(value)
+        return result
+
+    def walk(identity, parent, chain, rename=None, inherited=False, hidden=False):
+        if identity is None or identity in chain:
+            return
+        item = index.get(str(identity))
+        if not item or item["crate_id"] != 0:
+            return
+        kind, obj = next(iter(item["inner"].items()))
+        if not inherited and item["visibility"] != "public" and kind != "variant":
+            return
+        name = rename or item["name"]
+        hidden |= any("hidden" in str(a) for a in item["attrs"])
+        chain = chain | {identity}
+        if kind == "use":
+            name = obj["name"]
+            target = index.get(str(obj["id"]))
+            if obj["is_glob"]:
+                if target and target["crate_id"] == 0 and "module" in target["inner"]:
+                    for child in target["inner"]["module"]["items"]:
+                        walk(child, parent, chain, hidden=hidden)
+                    return
+                name = obj["source"] + "::*"
+            elif target and target["crate_id"] == 0:
+                walk(obj["id"], parent, chain, name, True, hidden)
+                return
+        if name is None:
+            raise ValueError(f"unnamed {kind} under {parent}")
+        path = (parent + "::" if parent else "") + name
+        key = path + " " + kind
+        signature = digest(normalize(obj))
+        if key in found and found[key][0] != signature:
+            raise ValueError("ambiguous path " + key)
+        found[key] = (signature, hidden)
+        if kind in {"trait", "module"}:
+            for child in obj["items"]:
+                walk(child, path, chain, inherited=kind == "trait", hidden=hidden)
+        if kind == "enum":
+            for child in obj["variants"]:
+                walk(child, path, chain, inherited=True, hidden=hidden)
+        if kind in {"struct", "union", "variant"}:
+            form = obj.get("kind", {})
+            members = obj.get("fields", [])
+            if isinstance(form, dict):
+                members = form.get("tuple", form.get("plain", form.get("struct", {})).get("fields", []))
+            for child in members:
+                walk(child, path, chain, inherited=kind == "variant", hidden=hidden)
+        for impl_id in obj.get("impls", []):
+            impl = index[str(impl_id)]["inner"]["impl"]
+            if impl["trait"] is None:
+                for child in impl["items"]:
+                    walk(child, path, chain, hidden=hidden)
+
+    walk(data["root"], "", frozenset(), inherited=True)
+    if len(found) < 2:
+        raise ValueError("empty public inventory")
+    return found
+
+
+def layer(path):
+    if path.startswith("parrot_app"):
+        return "application"
+    if path.startswith("parrot_remote") or "::RemoteMessage" in path:
+        return "remote"
+    if (path.startswith("parrot_api::engine::") or path.startswith("parrot_api::runtime::")
+            or any(("::" + part) in path for part in ("EngineRuntime", "EngineCatalog",
+                    "EngineRegistration", "ErasedActor", "ActorRefErased", "RuntimeActor"))):
+        return "engine"
+    return "actor"
+
+
+def collect(manifest, packages, features=(), offline=True):
+    records = {}
+    for package in packages:
+        records.update(public_items(rustdoc(manifest, package, features, offline)))
+    return records
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--published", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--extended", action="store_true")
+    parser.add_argument("--fetch", action="store_true")
+    args = parser.parse_args()
+    common = list(PACKAGES)[:3]
+    old = collect(args.published, common)
+    current = collect(args.candidate, common)
+    changes = {"added": sorted(current.keys() - old.keys()), "removed": sorted(old.keys() - current.keys()),
+               "changed": sorted(k for k in current.keys() & old.keys() if old[k] != current[k])}
+    summary = {"changes": {k: len(v) for k, v in changes.items()}, "published": len(old),
+               "candidate": len(current), "published_digest": digest(old),
+               "candidate_digest": digest(current)}
+    profiles = {"consumer": current}
+    if args.extended:
+        for package, flags in [
+            ("parrot-app", ()), ("parrot-app", ("host",)), ("parrot-app", ("postgres",)),
+            ("parrot-app", ("wasm",)), ("parrot-app", ("dylib",)),
+            ("parrot-app", ("host", "postgres", "wasm", "dylib")),
+            ("parrot-remote", ()), ("parrot-remote", ("mem",)),
+            ("parrot-api", ("remote",)), ("parrot-api", ("remote-protobuf",)),
+            ("parrot-actor", ("parrot_envelope_legacy",)),
+        ]:
+            label = package + "/" + ("+".join(flags) or "default")
+            profiles[label] = collect(ROOT / "Cargo.toml", [package], flags, not args.fetch)
+    rows = {}
+    for profile, items in profiles.items():
+        for path, (signature, hidden) in items.items():
+            bucket = rows.setdefault(path, {"layer": layer(path), "profiles": {}})
+            key = ("hidden:" if hidden else "public:") + signature
+            bucket["profiles"].setdefault(key, []).append(profile)
+    summary["counts"] = dict(Counter(row["layer"] for row in rows.values()))
+    summary["profiles"] = {name: len(items) for name, items in profiles.items()}
+    with args.output.open("x", encoding="utf8") as out:
+        json.dump({"summary": summary, "differences": changes, "published": old, "entries": rows},
+                  out, ensure_ascii=False, sort_keys=True)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
