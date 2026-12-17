@@ -46,15 +46,23 @@ def run(args, root):
     records = [json.loads(line.removeprefix("FLOW_CONSUMER "))
                for line in output.stdout.splitlines() if line.startswith("FLOW_CONSUMER ")]
     combos = {(row["phase"], row["feature"]) for row in records}
-    required = {(phase, feature) for phase in ["published", "upgrade", "rollback"]
+    phases = ("published", "upgrade", "disable", "rollback")
+    required = {(phase, feature) for phase in phases
                 for feature in ["", "remote", "remote-protobuf"]}
     required.update({("macros", "parrot-actor/actor-macros"),
                      ("legacy", "parrot-actor/parrot_envelope_legacy"),
                      ("unified", "parrot-actor/parrot_envelope_legacy,parrot-actor/actor-macros")})
     # Local actors and the API without Wire both use the empty feature set.
-    if combos != required or len(records) != 15 or sum(len(r["tests"]) for r in records) != 126:
+    if combos != required or len(records) != 19 or sum(len(r["tests"]) for r in records) != 150:
         raise ValueError(f"consumer matrix incomplete: {required ^ combos}")
-    for phase in ("published", "upgrade", "rollback"):
+    by_phase = {phase: [(r["lock"], r["archives"]) for r in records if r["phase"] == phase]
+                for phase in phases}
+    if by_phase["published"] != by_phase["rollback"] or by_phase["upgrade"] != by_phase["disable"]:
+        raise ValueError("restoration did not reproduce the original locks and archives")
+    for old, new in zip(by_phase["published"], by_phase["upgrade"], strict=True):
+        if old[1] == new[1]:
+            raise ValueError("upgrade did not switch archives")
+    for phase in phases:
         blank = [len(r["tests"]) for r in records if r["phase"] == phase and not r["feature"]]
         if sorted(blank) != [1,18]:
             raise ValueError(f"missing default actor or no-Wire API in {phase}")

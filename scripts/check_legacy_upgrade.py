@@ -94,7 +94,7 @@ def verify(stdout, expected, required=None):
     return found
 
 
-def exercise(folder, inputs, wire, registry, profile, *, runtime, release, warm=False):
+def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks, warm=False):
     tests = folder / "tests"
     tests.mkdir(parents=True)
     manifest = folder / "Cargo.toml"
@@ -120,12 +120,17 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, warm=
         command.append("--release")
     if profile:
         command.extend(["--features", profile])
-    if warm and registry is None:
+    lock = folder / "Cargo.lock"
+    key = (registry, wire)
+    if key in locks:
+        lock.write_bytes(locks[key])
+    elif warm and registry is None:
         env.pop("CARGO_NET_OFFLINE", None)
         subprocess.run(["cargo", "fetch"], cwd=folder, env=env, check=True)
     else:
         subprocess.run(["cargo", "generate-lockfile", "--offline", "--quiet"], cwd=folder, env=env, check=True)
-    lock = folder / "Cargo.lock"
+    if locks.setdefault(key, lock.read_bytes()) != lock.read_bytes():
+        raise ValueError("consumer lock changed across features")
     checksums = {}
     packages = tomllib.loads(lock.read_text())["package"]
     tokio, = [dep for dep in packages if dep["name"] == "tokio"]
@@ -174,19 +179,20 @@ def main():
 
 
 def matrix(args, inputs, baseline, work):
+    locks = {}
     for phase, profile in [("published", ""), ("upgrade", ""), ("macros", "parrot-actor/actor-macros"),
                            ("legacy", "parrot-actor/parrot_envelope_legacy"),
                            ("unified", "parrot-actor/parrot_envelope_legacy,parrot-actor/actor-macros"),
-                           ("rollback", "")]:
+                           ("disable", ""), ("rollback", "")]:
         with tempfile.TemporaryDirectory(prefix="legacy-",dir=work) as tmp:
             variants = [(False, profile)]
             if not profile:
                 variants.extend((True, feature) for feature in CASES)
             for wire, feature in variants:
-                registry = None if phase == "published" else args.registry.resolve()
+                registry = None if phase in {"published", "rollback"} else args.registry.resolve()
                 folder = Path(tmp) / ("wire-" + feature if wire else "actor")
                 data = exercise(folder, inputs, wire, registry, feature, runtime=args.runtime,
-                                release=args.release, warm=args.fetch_published)
+                                release=args.release, locks=locks, warm=args.fetch_published)
                 stable = {key:data[key] for key in ("manifest", "sources", "tests")}
                 if baseline.setdefault((wire, feature if wire else None), stable) != stable:
                     raise ValueError("consumer drift: " + phase + " " + feature)
