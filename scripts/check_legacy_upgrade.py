@@ -13,6 +13,32 @@ import tomllib
 
 from check_first_counter import ROOT, digest
 from check_published_channels import SOURCE
+from check_api_consumer_features import CASES
+
+EXHAUSTIVE = b"""
+use parrot_api::{actor::ActorState, address::RetirementStatus};
+
+#[test]
+fn stable_states_remain_exhaustive() {
+    fn actor(state: ActorState) -> u8 {
+        match state {
+            ActorState::Starting => 0,
+            ActorState::Running => 1,
+            ActorState::Stopping => 2,
+            ActorState::Stopped => 3,
+        }
+    }
+    fn retirement(status: RetirementStatus) -> u8 {
+        match status {
+            RetirementStatus::Unsupported => 0,
+            RetirementStatus::Pending => 1,
+            RetirementStatus::Retired(_) => 2,
+        }
+    }
+    assert_eq!(actor(ActorState::Stopped), 3);
+    assert_eq!(retirement(RetirementStatus::Pending), 1);
+}
+"""
 
 INPUTS = {
     "typed": ("crates/parrot/tests/test_m4_typed.rs", "403d22d5d2477d6458485b6f72bb7e88037beb928d3c9ec06f8c962a43d266ae"),
@@ -20,7 +46,7 @@ INPUTS = {
     "consumer": ("crates/parrot-api-consumer-tests/tests/consumer.rs", "32c79cc54c4666866cd43f01aee8cd82c3b31013d4beada7fa63ac579c391401"),
 }
 CONTRACT = "58804f087525d09035268b15af3729b5607a5be99d46958f576e337b3c1bb30f"
-COUNTS = {"typed": 6, "local": 6, "consumer": 3, "contracts": 4, "channels": 1}
+COUNTS = {"typed": 6, "local": 6, "consumer": 3, "contracts": 4, "channels": 1, "states": 1}
 BASE = """[workspace]
 [package]
 name = "legacy-consumer"
@@ -47,7 +73,7 @@ remote-protobuf = ["remote", "actor-api/remote-protobuf", "dep:prost"]
 
 
 def sources(contracts):
-    result = {"channels": SOURCE.encode()}
+    result = {"channels": SOURCE.encode(), "states": EXHAUSTIVE}
     for key, (name, checksum) in {**INPUTS, "contracts": (contracts, CONTRACT)}.items():
         raw = (ROOT / name).read_bytes()
         if hashlib.sha256(raw).hexdigest() != checksum:
@@ -56,8 +82,10 @@ def sources(contracts):
     return result
 
 
-def verify(stdout, expected):
+def verify(stdout, expected, required=None):
     found = sorted(re.findall(r"^test (\S+) \.\.\. ok$", stdout, re.M))
+    if required is not None and set(found) != set(required):
+        raise ValueError(f"missing={sorted(set(required)-set(found))} unexpected={sorted(set(found)-set(required))}")
     if len(found) != len(set(found)) or len(found) != expected:
         raise ValueError(f"incorrect selection: {expected=} {found=}")
     for line in stdout.splitlines():
@@ -66,12 +94,17 @@ def verify(stdout, expected):
     return found
 
 
-def exercise(folder, inputs, wire, registry, profile):
+def exercise(folder, inputs, wire, registry, profile, *, runtime, release, warm=False):
     tests = folder / "tests"
     tests.mkdir(parents=True)
     manifest = folder / "Cargo.toml"
     manifest.write_text(BASE + (WIRE if wire else LOCAL))
     env = dict(os.environ, CARGO_NET_OFFLINE="true")
+    if runtime == "project":
+        config = folder / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_text(
+            '[patch.crates-io]\ntokio = {path=' + json.dumps(str(ROOT/"vendor/tokio")) + '}\n')
     if registry:
         home = folder.parent / "cargo"
         home.mkdir(exist_ok=True)
@@ -83,14 +116,22 @@ def exercise(folder, inputs, wire, registry, profile):
     for name in keys:
         (tests / (name + ".rs")).write_bytes(inputs[name])
     command = ["cargo", "test", "--offline", "--locked", "--tests"]
-    if wire:
-        command.extend(["--features", "remote-protobuf"])
-    elif profile:
+    if release:
+        command.append("--release")
+    if profile:
         command.extend(["--features", profile])
-    subprocess.run(["cargo", "generate-lockfile", "--offline", "--quiet"], cwd=folder, env=env, check=True)
+    if warm and registry is None:
+        env.pop("CARGO_NET_OFFLINE", None)
+        subprocess.run(["cargo", "fetch"], cwd=folder, env=env, check=True)
+    else:
+        subprocess.run(["cargo", "generate-lockfile", "--offline", "--quiet"], cwd=folder, env=env, check=True)
     lock = folder / "Cargo.lock"
     checksums = {}
-    for dep in tomllib.loads(lock.read_text())["package"]:
+    packages = tomllib.loads(lock.read_text())["package"]
+    tokio, = [dep for dep in packages if dep["name"] == "tokio"]
+    if ("source" not in tokio) != (runtime == "project"):
+        raise ValueError(f"wrong Tokio source for {runtime}: {tokio}")
+    for dep in packages:
         name = dep["name"]
         if "scheme" in name:
             raise ValueError("unexpected VM in old graph")
@@ -104,9 +145,14 @@ def exercise(folder, inputs, wire, registry, profile):
         raise ValueError("missing package")
     output = subprocess.check_output(command, cwd=folder, env=env, text=True, timeout=600)
     print(output, flush=True)
-    names = verify(output, sum(COUNTS[key] for key in keys))
+    if wire:
+        required = list(CASES.values())[:list(CASES).index(profile) + 1]
+        names = verify(output, len(required), required)
+    else:
+        names = verify(output, sum(COUNTS[key] for key in keys))
     return dict(manifest=digest(manifest), sources={k:digest(tests/(k+".rs")) for k in keys},
-                lock=digest(lock), tests=names, archives=checksums, command=command)
+                lock=digest(lock), tests=names, archives=checksums, command=command,
+                tokio=tokio["version"], runtime=runtime, release=release)
 
 
 def main():
@@ -114,6 +160,9 @@ def main():
     parser.add_argument("registry", type=Path)
     parser.add_argument("contracts", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--runtime", choices=("standard", "project"), default="standard")
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--fetch-published", action="store_true")
     args = parser.parse_args()
     work = args.work.resolve()
     if work.is_relative_to(ROOT):
@@ -125,13 +174,18 @@ def main():
                            ("unified", "parrot-actor/parrot_envelope_legacy,parrot-actor/actor-macros"),
                            ("rollback", "")]:
         with tempfile.TemporaryDirectory(prefix="legacy-",dir=work) as tmp:
-            for wire in ([False] if profile else [False, True]):
+            variants = [(False, profile)]
+            if not profile:
+                variants.extend((True, feature) for feature in CASES)
+            for wire, feature in variants:
                 registry = None if phase == "published" else args.registry.resolve()
-                data = exercise(Path(tmp)/("wire" if wire else "actor"), inputs, wire, registry, profile)
+                folder = Path(tmp) / ("wire-" + feature if wire else "actor")
+                data = exercise(folder, inputs, wire, registry, feature, runtime=args.runtime,
+                                release=args.release, warm=args.fetch_published)
                 stable = {key:data[key] for key in ("manifest", "sources", "tests")}
-                if baseline.setdefault(wire, stable) != stable:
-                    raise ValueError("consumer drift")
-                print("FLOW_CONSUMER " + json.dumps(dict(phase=phase, **data)), flush=True)
+                if baseline.setdefault((wire, feature if wire else None), stable) != stable:
+                    raise ValueError("consumer drift: " + phase + " " + feature)
+                print("FLOW_CONSUMER " + json.dumps(dict(phase=phase, feature=feature, **data)), flush=True)
 
 
 if __name__ == "__main__":
