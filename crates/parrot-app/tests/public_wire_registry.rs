@@ -198,6 +198,18 @@ fn complete_inventory_and_capability_positions_are_unique() {
             "bin:parrot.app.cloud-proxy.submit#v1",
             "bin:parrot.app.cloud-proxy.submit-batch#v1",
             "bin:parrot.app.cloud-proxy.submit-idempotent#v1",
+            #[cfg(feature = "dylib")]
+            "bin:parrot.dylib.Ask#v1",
+            #[cfg(feature = "dylib")]
+            "bin:parrot.dylib.Reply#v1",
+            #[cfg(feature = "dylib")]
+            "bin:parrot.dylib.Tell#v1",
+            #[cfg(feature = "wasm")]
+            "bin:parrot.wasm.Ask#v1",
+            #[cfg(feature = "wasm")]
+            "bin:parrot.wasm.Reply#v1",
+            #[cfg(feature = "wasm")]
+            "bin:parrot.wasm.Tell#v1",
             "pb:parrot.protocol.v1.AkkaEnvelope"
         ]
     );
@@ -207,6 +219,54 @@ fn complete_inventory_and_capability_positions_are_unique() {
         assert_eq!(*flag, 1u32 << i);
         assert!(labels.insert(name));
     }
+}
+
+#[cfg(feature = "dylib")]
+#[test]
+fn dylib_host_vectors() {
+    use parrot_app::host::dylib::{DylibAsk, DylibReply, DylibTell};
+
+    round_trip(
+        "bin:parrot.dylib.Ask#v1",
+        DylibAsk {
+            type_key: "x".into(),
+            payload: vec![0, 255],
+        },
+        &[1, 120, 2, 0, 255],
+    );
+    round_trip(
+        "bin:parrot.dylib.Tell#v1",
+        DylibTell {
+            type_key: "y".into(),
+            payload: vec![1],
+        },
+        &[1, 121, 1, 1],
+    );
+    round_trip("bin:parrot.dylib.Reply#v1", DylibReply(vec![255]), &[1, 255]);
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn wasm_host_vectors() {
+    use parrot_app::host::wasm::{WasmAsk, WasmReply, WasmTell};
+
+    round_trip(
+        "bin:parrot.wasm.Ask#v1",
+        WasmAsk {
+            type_key: "x".into(),
+            payload: vec![0, 255],
+        },
+        &[1, 120, 2, 0, 255],
+    );
+    round_trip(
+        "bin:parrot.wasm.Tell#v1",
+        WasmTell {
+            type_key: "y".into(),
+            payload: vec![1],
+        },
+        &[1, 121, 1, 1],
+    );
+    round_trip("bin:parrot.wasm.Reply#v1", WasmReply(vec![255]), &[1, 255]);
 }
 
 #[test]
