@@ -107,12 +107,13 @@ fn actix_preserves_old_80_240_difference_and_unifies_new_views() {
             })
             .await
             .unwrap();
+        let system = std::sync::Arc::new(system);
         let actor = system
             .spawn_typed::<Probe, Query>(Probe, "/user/actix-deadline")
             .await
             .unwrap();
         views(actor).await;
-        system.shutdown().await.unwrap();
+        system.as_ref().clone().shutdown().await.unwrap();
     });
 }
 
