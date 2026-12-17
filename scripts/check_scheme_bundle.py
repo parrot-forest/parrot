@@ -11,6 +11,7 @@ import tarfile
 import tomllib
 
 from check_scheme_consumer import ROOT, BRIDGE, FIXTURE
+from check_release_archives import prepare_source
 from release_registry import digest
 
 VM = ROOT.parent / "parrot-scheme-rust"
@@ -43,7 +44,13 @@ def package(dest):
         path = Path(p["manifest_path"]).parent
         if not any(path.is_relative_to(base) for base in (ROOT, VM)):
             raise ValueError(path)
-        patches.extend(["--config", f"patch.crates-io.{name}.path=" + json.dumps(str(path))])
+        if name in {"parrot-actor", "parrot-api", "parrot-scheme-rust"}:
+            patches.extend(["--config", f"patch.crates-io.{name}.path=" + json.dumps(str(path))])
+    source = dest / "source"
+    versions["release"] = prepare_source(source, dict(os.environ))
+    core = dest / "build" / "core"
+    run("cargo", "package", "--workspace", "--offline", "--locked", "--no-verify",
+        "--target-dir", str(core), cwd=source)
     pinned = {}
     for name, p in sorted(local.items()):
         target = dest / "build" / name
@@ -56,9 +63,11 @@ def package(dest):
             archive.parent.mkdir(parents=True)
             run("git", "archive", "--format=tar.gz", "--prefix", key + "/", "--output", str(archive),
                 versions["scheme"] + ":" + str(subdir), cwd=VM)
-        else:
+        elif name in {"parrot-scheme", "parrot-scheme-rust"}:
             run("cargo", "package", "--offline", "--no-verify", "--locked", "--manifest-path",
-                str(source), "--target-dir", str(target), *patches)
+                str(source), "--target-dir", str(target), *(patches if name == "parrot-scheme" else []))
+        else:
+            archive = core / "package" / (key + ".crate")
         if (vendor / key).exists():
             raise ValueError(f"duplicate source for {key}")
         with tarfile.open(archive) as crate:
