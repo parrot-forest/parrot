@@ -3,6 +3,8 @@ name = "parrot-scheme"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "Optional capability-scoped Scheme integration for Parrot actors and native services"
+repository = "https://github.com/parrot-forest/parrot"
 license = "AGPL-3.0-only"
 
 [workspace]
@@ -10,13 +12,13 @@ license = "AGPL-3.0-only"
 [dependencies]
 sha2 = "0.10.9"
 tokio-util = { version = "0.7", features = ["rt"] }
-parrot-api = { path = "../../crates/parrot-api" }
-parrot-scheme-rust = { path = "../../../parrot-scheme-rust/crates/scheme" }
+parrot-api = { version = "=0.1.0", path = "../../crates/parrot-api" }
+parrot-scheme-rust = { version = "=0.3.0", path = "../../../parrot-scheme-rust/crates/scheme" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 actix = "0.13"
-parrot-actor = { path = "../../crates/parrot", features = ["actor-macros"] }
+parrot-actor = { version = "=0.1.0", path = "../../crates/parrot", features = ["actor-macros"] }
 
 [patch.crates-io]
 num-bigint = { path = "../../../parrot-scheme-rust/third_party/num-bigint-0.4.8" }
