@@ -35,7 +35,8 @@ def manifest(deps):
     for key, crate in deps.items():
         package = "parrot-actor" if crate == "parrot" else crate
         path = json.dumps(str(ROOT / "crates" / crate))
-        lines.append(f'{key} = {{ package = "{package}", path = {path} }}')
+        alias = f'package = "{package}", ' if key != package else ""
+        lines.append(f'{key} = {{ {alias}path = {path} }}')
     return "\n".join(lines) + "\n"
 
 
