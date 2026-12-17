@@ -6,8 +6,8 @@ use parrot_api::types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage, W
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::owned_payload::notification;
 use crate::thread::config::BackpressureStrategy;
@@ -95,11 +95,14 @@ impl ChannelCell {
             let returned = self.returned.notified();
             {
                 let mut state = self.state.lock().unwrap();
-            if let Some(channel) = state.available.take() {
-                state.visible_len = channel.as_ref().map_or(0, Channel::len);
-                drop(state);
-                return ChannelLease { cell: self, channel };
-            }
+                if let Some(channel) = state.available.take() {
+                    state.visible_len = channel.as_ref().map_or(0, Channel::len);
+                    drop(state);
+                    return ChannelLease {
+                        cell: self,
+                        channel,
+                    };
+                }
             }
             notification::observe(returned).await;
         }
@@ -219,7 +222,14 @@ impl SpscMailbox {
 impl Drop for SpscMailbox {
     fn drop(&mut self) {
         self.is_closed.store(true, Ordering::SeqCst);
-        let receiver = self.receiver.state.get_mut().unwrap().available.take().flatten();
+        let receiver = self
+            .receiver
+            .state
+            .get_mut()
+            .unwrap()
+            .available
+            .take()
+            .flatten();
         let mut drained = Vec::new();
         if let Some(mut receiver) = receiver {
             notification::call(|| receiver.close());
@@ -422,7 +432,8 @@ impl Mailbox for SpscMailbox {
                 let attempt = {
                     let mut receiver = self.receiver.lock().await;
                     match close_state.claim(
-                        receiver.channel
+                        receiver
+                            .channel
                             .as_ref()
                             .is_some_and(|receiver| !receiver.is_empty()),
                         reservation.is_some(),

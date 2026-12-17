@@ -127,17 +127,26 @@ async fn capacity_panic_preserves_raw_fifo_and_the_remaining_length() {
         fail: true,
     });
     let waker = Waker::from(owner.clone());
-    assert!(reserving.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    assert!(
+        reserving
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     let first = check_no_unwind(
         AssertUnwindSafe(mailbox.pop()).catch_unwind().await,
         "raw FIFO lost the first value to a capacity observer",
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(*first.downcast::<u64>().unwrap(), 11);
     assert!(owner.unlocked.load(Ordering::SeqCst));
     assert_eq!(owner.wakes.load(Ordering::SeqCst), 1);
     reserving.await.unwrap().send(Box::new(13_u64));
     for expected in [12, 13] {
-        assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), expected);
+        assert_eq!(
+            *mailbox.pop().await.unwrap().downcast::<u64>().unwrap(),
+            expected
+        );
     }
     assert!(mailbox.is_empty().await);
     mailbox.close().await;
@@ -153,7 +162,10 @@ async fn cancelling_first_producer_does_not_strand_capacity_released_by_raw_perm
     assert!(futures::poll!(&mut next).is_pending());
     drop(permit);
     drop(first);
-    tokio::time::timeout(std::time::Duration::from_secs(2), next).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);
     assert!(mailbox.is_empty().await);
     mailbox.close().await;
@@ -162,15 +174,24 @@ async fn cancelling_first_producer_does_not_strand_capacity_released_by_raw_perm
 #[tokio::test]
 async fn oldest_reuses_capacity_before_a_blocked_mailbox_push() {
     let mailbox = SpscMailbox::new(1, ActorPath::placeholder("/replace-blocked"));
-    mailbox.push(Box::new(1_u64), BackpressureStrategy::Block).await.unwrap();
+    mailbox
+        .push(Box::new(1_u64), BackpressureStrategy::Block)
+        .await
+        .unwrap();
     let pending = mailbox.push(Box::new(3_u64), BackpressureStrategy::Block);
     tokio::pin!(pending);
     assert!(futures::poll!(&mut pending).is_pending());
-    mailbox.push(Box::new(2_u64), BackpressureStrategy::DropOldest).await.unwrap();
+    mailbox
+        .push(Box::new(2_u64), BackpressureStrategy::DropOldest)
+        .await
+        .unwrap();
     assert_eq!(mailbox.eviction_count(), Some(1));
     assert!(futures::poll!(&mut pending).is_pending());
     assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 2);
-    tokio::time::timeout(std::time::Duration::from_secs(2), pending).await.unwrap().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(*mailbox.pop().await.unwrap().downcast::<u64>().unwrap(), 3);
     mailbox.close().await;
 }
