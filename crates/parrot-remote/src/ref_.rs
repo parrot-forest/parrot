@@ -201,8 +201,9 @@ impl RemoteActorRef {
     /// Missing or unknown capabilities return a WireReplyError before emission.
     pub fn require_peer_capabilities(mut self, names: &[&str]) -> ActorResult<Self> {
         for name in names {
-            let (_, bit) = crate::handshake::caps::NAMED.iter()
-                .find(|(known,_)| known == name)
+            let (_, bit) = crate::handshake::caps::NAMED
+                .iter()
+                .find(|(known, _)| known == name)
                 .ok_or_else(|| Self::capability_error("unknown required peer capability"))?;
             self.required_peer_caps |= *bit;
         }
@@ -210,15 +211,22 @@ impl RemoteActorRef {
     }
 
     fn capability_error(detail: &str) -> ActorError {
-        ActorError::Other(crate::error::WireReplyError {
-            code: ErrCode::ProtocolViolation as u16,
-            detail: detail.into(),
-        }.into())
+        ActorError::Other(
+            crate::error::WireReplyError {
+                code: ErrCode::ProtocolViolation as u16,
+                detail: detail.into(),
+            }
+            .into(),
+        )
     }
 
     fn check_peer(&self, sender: &FrameSender) -> ActorResult<()> {
-        if self.required_peer_caps != 0 && sender.peer_capabilities() & self.required_peer_caps != self.required_peer_caps {
-            return Err(Self::capability_error("required peer capability not negotiated"));
+        if self.required_peer_caps != 0
+            && sender.peer_capabilities() & self.required_peer_caps != self.required_peer_caps
+        {
+            return Err(Self::capability_error(
+                "required peer capability not negotiated",
+            ));
         }
         Ok(())
     }
@@ -1027,30 +1035,55 @@ mod tests {
             let reference = RemoteActorRef::new("/target", "b", inner.clone());
             // Occupy the actual outbound queue; invalid work must not await it.
             let reservations = a.sender.reserve(&Frame::heartbeat()).await.unwrap();
-            let check_code = |err:ActorError| {
-                let ActorError::Other(cause)=err else {panic!("missing wire diagnostic")};
-                assert_eq!(cause.downcast_ref::<crate::error::WireReplyError>().unwrap().code, ErrCode::ProtocolViolation as u16);
+            let check_code = |err: ActorError| {
+                let ActorError::Other(cause) = err else {
+                    panic!("missing wire diagnostic")
+                };
+                assert_eq!(
+                    cause
+                        .downcast_ref::<crate::error::WireReplyError>()
+                        .unwrap()
+                        .code,
+                    ErrCode::ProtocolViolation as u16
+                );
             };
             for name in ["", "bin", "FUTURE_REQUIRED"] {
-                check_code(reference.clone().require_peer_capabilities(&[name]).unwrap_err());
+                check_code(
+                    reference
+                        .clone()
+                        .require_peer_capabilities(&[name])
+                        .unwrap_err(),
+                );
             }
-            let strict = reference.clone().require_peer_capabilities(&["PB"]).unwrap()
-                .require_peer_capabilities(&["BIN"]).unwrap();
+            let strict = reference
+                .clone()
+                .require_peer_capabilities(&["PB"])
+                .unwrap()
+                .require_peer_capabilities(&["BIN"])
+                .unwrap();
             for operation in 0..3 {
-                let message=Box::new(CompletionPayload(5)) as BoxedMessage;
-                let result=tokio::time::timeout(Duration::from_millis(100),async {
+                let message = Box::new(CompletionPayload(5)) as BoxedMessage;
+                let result = tokio::time::timeout(Duration::from_millis(100), async {
                     match operation {
-                        0=>strict.deliver(message).await,
-                        1=>strict.send(message).await.map(drop),
-                        _=>strict.deliver_with_ack(message,Duration::from_secs(1)).await
+                        0 => strict.deliver(message).await,
+                        1 => strict.send(message).await.map(drop),
+                        _ => {
+                            strict
+                                .deliver_with_ack(message, Duration::from_secs(1))
+                                .await
+                        }
                     }
-                }).await.expect("peer preflight waited on queue");
+                })
+                .await
+                .expect("peer preflight waited on queue");
                 check_code(result.unwrap_err());
-                assert_eq!(inner.callbacks.len(),0);
-                assert_eq!(inner.seq_counters.lock().unwrap().len(),0);
+                assert_eq!(inner.callbacks.len(), 0);
+                assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
                 assert!(rx_b.try_recv().is_err());
             }
-            let reference=reference.require_peer_capabilities(&["BIN","TELL_COMPLETION"]).unwrap();
+            let reference = reference
+                .require_peer_capabilities(&["BIN", "TELL_COMPLETION"])
+                .unwrap();
             for operation in 0..3 {
                 let message = Box::new(SizedPayload(vec![0; 256])) as BoxedMessage;
                 let result = tokio::time::timeout(Duration::from_millis(100), async {

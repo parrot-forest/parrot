@@ -170,7 +170,7 @@ pub mod caps {
     pub const ORDERED_BATCH: u32 = 1 << 31;
 
     /// Exact names for validating a caller's required Wire v1 next-hop capabilities.
-    pub const NAMED: &[(&str,u32)] = &[
+    pub const NAMED: &[(&str, u32)] = &[
         ("BIN", BIN),
         ("PB", PB),
         ("ZSTD", ZSTD),
