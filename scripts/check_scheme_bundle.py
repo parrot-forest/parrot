@@ -48,18 +48,17 @@ def package(dest):
     for name, p in sorted(local.items()):
         target = dest / "build" / name
         source = Path(p["manifest_path"])
-        if name == "num-bigint":
-            # This vendored fork is not a member of its parent's workspace.
-            subdir = source.parent.relative_to(VM)
-            archive = dest / "bigint.tar"
-            run("git", "archive", "--output", str(archive), versions["scheme"], str(subdir), cwd=VM)
-            with tarfile.open(archive) as upstream:
-                upstream.extractall(dest, filter="data")
-            source = dest / subdir / "Cargo.toml"
-        run("cargo", "package", "--offline", "--no-verify", "--manifest-path", str(source),
-            "--target-dir", str(target), *patches, *(["--locked"] if name != "num-bigint" else []))
         key = name + "-" + p["version"]
         archive = target / "package" / (key + ".crate")
+        if name == "num-bigint":
+            # Already normalized by Cargo. Preserve the entire vendored fork.
+            subdir = source.parent.relative_to(VM)
+            archive.parent.mkdir(parents=True)
+            run("git", "archive", "--format=tar.gz", "--prefix", key + "/", "--output", str(archive),
+                versions["scheme"] + ":" + str(subdir), cwd=VM)
+        else:
+            run("cargo", "package", "--offline", "--no-verify", "--locked", "--manifest-path",
+                str(source), "--target-dir", str(target), *patches)
         if (vendor / key).exists():
             raise ValueError(f"duplicate source for {key}")
         with tarfile.open(archive) as crate:
