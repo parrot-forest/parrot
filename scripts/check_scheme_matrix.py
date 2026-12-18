@@ -11,50 +11,9 @@ import subprocess
 
 from check_scheme_consumer import ROOT, BRIDGE
 from release_registry import digest
+from scheme_inventory import REQUIRED, check_names
 
 VM = ROOT.parent / "parrot-scheme-rust"
-REQUIRED = """acknowledged_refusal_and_timed_out_write_remain_distinct
-actix_hosts_and_views
-actor_and_service_reuse_a_procedure_without_owning_the_host
-alias_does_not_expose_real_key_or_other_targets
-allowlist_mode_and_version_checks_precede_dispatch
-async_service_progress_and_blocking_panic_are_isolated
-borrowed_thread_and_owned_failure_paths
-both_hosts_cross_three_boundaries_and_record_one_trace
-bounded_values_and_expired_deadlines
-cancelled_waiter_releases_the_only_permit
-committed_write_with_lost_reply_can_be_queried_without_replay
-cycles_are_bounded
-detached_blocking_worker_keeps_its_quota_and_drain_lease
-detached_grandchild_is_woken_when_ancestor_returns
-direct_indirect_and_aliased_wait_cycles_are_refused_before_dispatch
-draining_or_cancelling_a_waiting_vm_retires_only_its_generation
-eight_frames_are_allowed_nine_are_refused
-first_reply_wins_and_retired_tokens_cannot_resume_replacement_vm
-full_rejected_evicted_and_stopped_are_distinct
-grant_cannot_cross_tenant_generation_or_deadline
-integrity_version_exports_and_initialization_are_separate
-leaf_service_has_no_ambient_grants
-neither_grant_alone_is_enough
-no_ambient_file_network_or_component_authority
-no_partial_or_ambiguous_contracts
-nonportable_values_do_not_enter_the_handler
-only_registered_procedures_are_callable_and_exceptions_are_isolated
-ordinary_rust_and_nested_scheme
-owner_retires_on_cancellation_and_preserves_both_failures
-records_validate_order_limits_and_return_types_across_vm
-registered_modules_are_scoped_to_one_host_generation
-registration_failure_cannot_replace_or_poison_a_binding
-revoked_inflight_work_and_stale_context
-runaway_and_exception_do_not_poison_later_vm
-same_grants_and_results_on_actix
-self_ask_refused_then_separate_turn_accepts_one_current_continuation
-siblings_compete_for_one_remaining_unit
-staged_upgrade_and_rollback_require_fresh_grants
-stale_child_context_has_no_authority_after_parent_returns
-tell_then_ask_real_actor
-tenant_grants_and_injected_source_stay_local
-thread_hosts_and_views""".splitlines()
 
 
 def run(cwd, *args):
@@ -72,12 +31,6 @@ def snapshot():
     data["bridge_lock"] = digest(BRIDGE / "Cargo.lock")
     data["vm_lock"] = digest(VM / "Cargo.lock")
     return data
-
-
-def check_names(actual):
-    if sorted(actual) != REQUIRED or len(set(actual)) != len(REQUIRED):
-        raise ValueError(f"incorrect test selection: missing={set(REQUIRED) - set(actual)} "
-                         f"unexpected={set(actual) - set(REQUIRED)} count={len(actual)}")
 
 
 def main():

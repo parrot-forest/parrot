@@ -1,249 +1,321 @@
 #!/usr/bin/env python3
-"""Fail-closed R5 release gate evaluation for Parrot.
-
-The checker consumes the existing progress contract and evidence batches.  It
-does not change task state and never infers a platform result from another
-platform.
-"""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Audit the tracked R5 release decision without changing task or evidence files."""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from datetime import datetime
 import hashlib
 import json
-import re
-import sys
 from pathlib import Path
-from typing import Any
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+from tools.progress_tracker import load_state, within
+from scheme_inventory import check_names
+
+R5_TASKS = {
+    f"T{phase}-{number:02d}" for phase, count in enumerate((4, 4, 4, 3, 4, 4, 6), 29)
+    for number in range(1, count + 1)
+}
+R5_STEPS = {f"{task}.{i:02d}" for task in R5_TASKS for i in range(1, 4)}
+RELEASE_DEPS = {"T25-02", "T26-03", "T27-03"}
+PLATFORMS = {"Linux", "Darwin"}
+PROFILES = {"debug", "release"}
+SWITCHES = {"macros": "parrot-actor/actor-macros",
+            "legacy": "parrot-actor/parrot_envelope_legacy",
+            "unified": "parrot-actor/parrot_envelope_legacy,parrot-actor/actor-macros"}
+PHASES = ("published", "upgrade", "disable", "rollback")
+ROLLBACK = {
+    "old_read", "current_read", "old_lock_new_package_rejected",
+    "new_lock_old_package_rejected", "macro_and_derive_coexist",
+    "module_upgrade", "module_rollback", "old_consumer_unchanged",
+    "without_vm", "restored_business", "retired_grants_rejected", "resources_released",
+}
 
 
-GATES = (
-    ("T29-04.03", "首次使用者独立计时"),
-    ("T33-02.01", "macOS 四格消费者矩阵"),
-    ("T35-06.03", "macOS 双仓升级回退"),
-    ("T33-04.03", "同版候选逐条发布签核"),
-)
-R5_TASKS = tuple(f"T{phase:02d}-{part:02d}" for phase, parts in (
-    (29, 4), (30, 4), (31, 4), (32, 3), (33, 4), (34, 4), (35, 6)
-) for part in range(1, parts + 1))
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
 
-def _fail(reason: str, **extra: Any) -> dict[str, Any]:
-    result = {"passed": False, "reason": reason}
-    result.update(extra)
-    return result
+def unique_keys(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "JSON 含有重复字段")
+    return obj
 
 
-def _pass(detail: str, **extra: Any) -> dict[str, Any]:
-    result = {"passed": True, "detail": detail}
-    result.update(extra)
-    return result
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-def validate_first_use(report: dict[str, Any]) -> dict[str, Any]:
-    """Validate the exact anonymous participant contract from FIRST-USE.md."""
-    if report.get("passed") is not True:
-        return _fail("首次使用报告未声明 passed=true")
-    participants = report.get("participants")
-    if type(participants) is not list or len(participants) < 5:
-        return _fail("participants 必须至少包含五条匿名记录", count=len(participants) if isinstance(participants, list) else 0)
-    required = {
-        "id", "first_use", "language", "started_at", "ended_at",
-        "net_seconds", "completed", "exit_code", "log_sha256", "blocking_reason",
-    }
-    invalid = []
-    fast = 0
-    for participant in participants:
-        if not isinstance(participant, dict) or not required <= participant.keys():
-            invalid.append(participant.get("id", "unknown") if isinstance(participant, dict) else "unknown")
+def valid_hash(value, length=64):
+    return isinstance(value, str) and re.fullmatch(f"[a-f0-9]{{{length}}}", value)
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def success(entry):
+    require(entry["passed"] is True, "存在未通过的记录")
+    for field in ("exit_code", "failed", "missing", "ignored", "filtered"):
+        number = entry[field] if field == "exit_code" else entry.get(field, 0)
+        require(type(number) is int and number == 0, f"{field} 缺失或异常")
+    require(nonempty(entry["command"]) and valid_hash(entry["log_sha256"]), "缺少命令或日志摘要")
+
+
+def validate_first_use(report):
+    people = report["participants"]
+    require(isinstance(people, list) and len(people) >= 5, "缺少五位首次使用者的独立记录")
+    ids, logs, fast = set(), set(), 0
+    for p in people:
+        require(nonempty(p["id"]) and p["id"].strip() not in ids, "参与者编号重复或为空")
+        ids.add(p["id"].strip())
+        require(valid_hash(p["log_sha256"]) and p["log_sha256"] not in logs, "日志缺失或重复")
+        logs.add(p["log_sha256"])
+        require(p["first_use"] is True and p["completed"] is True and p["independent"] is True
+                and p["language"] in ("zh", "en") and nonempty(p["blocking_reason"]),
+                "首次使用、独立完成、语言或阻塞记录不符合要求")
+        require(type(p["exit_code"]) is int and p["exit_code"] == 0 and p["output"] == "2\n5\n",
+                "计数器结果或退出码不符")
+        start, end = (datetime.fromisoformat(p[key].replace("Z", "+00:00"))
+                      for key in ("started_at", "ended_at"))
+        require(start.utcoffset() is not None and end.utcoffset() is not None, "计时缺少时区")
+        times = [p[key] for key in ("download_seconds", "compile_seconds", "net_seconds")]
+        require(all(type(t) is int and t >= 0 for t in times) and times[-1] > 0
+                and sum(times) == (end - start).total_seconds(), "耗时与扣除记录不一致")
+        fast += times[-1] <= 600
+    require(fast >= 4, "十分钟内完成人数不足四人")
+
+
+def validate_api_cell(cell, candidate):
+    require(cell["commit"] == candidate["parrot"] and cell["release_lock"] == candidate["release_lock"],
+            "包外消费者的候选或发行锁不符")
+    artifacts = cell["archives"]
+    require(artifacts == candidate["archives"], "消费的归档与冻结包不符")
+    expected = Counter((phase, feature, count) for phase in PHASES
+                       for feature, count in [("", 18), ("", 1), ("remote", 2), ("remote-protobuf", 3)])
+    expected.update((phase, feature, 18) for phase, feature in SWITCHES.items())
+    actual, inputs, installed = Counter(), {}, {}
+    for row in cell["records"]:
+        names = row["tests"]
+        require(isinstance(names, list) and len(names) == len(set(names)) and all(map(nonempty, names)),
+                "独立消费者测试名缺失或重复")
+        phase, feature = row["phase"], row["feature"]
+        actual[phase, feature, len(names)] += 1
+        require(row["runtime"] == cell["runtime"] and row["release"] is (cell["profile"] == "release"),
+                "Tokio 或构建模式不符")
+        key = "actor" if len(names) == 18 else "api-" + feature
+        spec = row["manifest"], row["sources"], sorted(names)
+        require(valid_hash(row["manifest"]) and row["sources"] and all(map(valid_hash, row["sources"].values()))
+                and inputs.setdefault(key, spec) == spec, "升级改变了消费者源码、清单或用例")
+        require(valid_hash(row["lock"]) and row["archives"] and all(map(valid_hash, row["archives"].values()))
+                and all("scheme" not in name for name in row["archives"]), "旧消费者锁或依赖异常")
+        installed[phase, key] = row["lock"], row["archives"]
+        if phase not in ("published", "rollback"):
+            require(set(row["archives"].values()) <= set(artifacts.values()), "使用了候选之外的归档")
+    require(actual == expected, "独立消费者缺少完整的 19 组、150 个用例")
+    for key in inputs:
+        old, new, disabled, restored = (installed[phase, key] for phase in PHASES)
+        require(old == restored and new == disabled and new[1] != old[1], "旧包恢复或关闭新特性失败")
+    return inputs
+
+
+def validate_matrix(report):
+    candidate = report["candidate"]
+    inputs = {}
+    for kind, variants in (("api", {"standard", "project"}), ("scheme", {"default", "legacy"})):
+        required = {(os, profile, variant) for os in PLATFORMS for profile in PROFILES for variant in variants}
+        for cell in report[kind]:
+            success(cell)
+            variant = cell["runtime" if kind == "api" else "features"]
+            key = cell["platform"], cell["profile"], variant
+            require(key in required, f"{kind} 组合重复或平台错误 {key}")
+            required.remove(key)
+            if kind == "api":
+                observed = validate_api_cell(cell, candidate)
+                require(inputs.setdefault(kind, observed) == observed, "跨平台消费者不一致")
+            else:
+                require(cell["source"] == candidate["parrot"] and cell["vm"] == candidate["scheme"]
+                        and all(cell[key] == candidate[key] for key in ("bridge_lock", "vm_lock")),
+                        "Scheme 源码或锁不符")
+                require("actor-macros" in cell["actor"]
+                        and ("parrot_envelope_legacy" in cell["actor"]) == (variant == "legacy"),
+                        "适配器编译特性错误")
+                binaries = cell["results"]
+                require(len(binaries) == len({b["binary"] for b in binaries}) == 16 and
+                        all(valid_hash(b["sha256"]) and nonempty(b["binary"]) for b in binaries),
+                        "适配器二进制缺少摘要、重复或数量错误")
+                check_names([name for b in binaries for name in b["tests"]])
+        require(not required, f"{kind} 缺少组合 {sorted(required)}")
+
+
+def validate_rollback(report):
+    pending = PLATFORMS.copy()
+    for row in report["platforms"]:
+        require(row["platform"] in pending, "回退平台重复或不支持")
+        pending.remove(row["platform"])
+        require(row["candidate"] == report["candidate"], "回退使用其他候选")
+        require(row["old_lock"] == row["restored_lock"] != row["current_lock"]
+                and valid_hash(row["old_lock"]) and valid_hash(row["current_lock"])
+                and row["consumer_before"] == row["consumer_after"]
+                and valid_hash(row["consumer_before"]), "回退锁或旧消费者源码不符")
+        require(row["results"] == [770, 771, 770], "升级回退业务值错误")
+        require(set(row["checks"]) == ROLLBACK, "双仓回退场景不全")
+        for check in row["checks"].values():
+            success(check)
+    require(not pending, f"缺少回退平台 {sorted(pending)}")
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", *args], cwd=root)
+
+
+def verify_candidate(root, candidate):
+    vm = root.parent / "parrot-scheme-rust"
+    for field in ("parrot", "scheme", "docs"):
+        require(valid_hash(candidate[field], 40), "需要完整的双仓与文档提交")
+    src = candidate["parrot"]
+    require(git(root, "rev-parse", src + ":docs").decode().strip() == candidate["docs"],
+            "文档不是源码提交固定的子模块")
+    for repo, revision in [(root, src), (vm, candidate["scheme"]), (root / "docs", candidate["docs"])]:
+        git(repo, "merge-base", "--is-ancestor", revision, "HEAD")
+        require(not git(repo, "status", "--porcelain", "--ignore-submodules=all"), "候选工作树有修改")
+    require(not git(root, "diff", "--name-only", src, "HEAD", "--", ".", ":(exclude)docs"),
+            "候选冻结后有代码变动")
+    require(git(vm, "rev-parse", "HEAD").decode().strip() == candidate["scheme"], "VM 版本不同")
+    require(not git(root / "docs", "diff", "--name-only", candidate["docs"], "HEAD", "--", ".",
+                    ":(exclude)progress", ":(exclude)TASKS.md", ":(exclude)EXECUTION-PLAN.md"),
+            "冻结后修改了发布文档")
+    for key, path in (("workspace_lock", root / "Cargo.lock"),
+                      ("bridge_lock", root / "interop/scheme/Cargo.lock"),
+                      ("vm_lock", vm / "Cargo.lock"),
+                      ("release_lock", root / "scripts/release/Cargo.lock")):
+        require(sha(path.read_bytes()) == candidate[key], f"锁文件不符 {key}")
+    require(len(candidate["archives"]) == 12 and all(
+        name.endswith(".crate") and valid_hash(value) for name, value in candidate["archives"].items()
+    ), "发行包清单不符")
+
+
+def validate_freeze(report):
+    require(report["critical_defects"] == [] and nonempty(report["reviewer"]),
+            "关键缺陷仍未处置或缺少复核")
+    success(report["protocol_vectors"])
+    require(valid_hash(report["protocol_vectors"]["vectors_sha256"]), "缺少协议向量摘要")
+    require(report["supported_platforms"] == ["Darwin", "Linux"], "支持矩阵不全")
+
+
+def validate_signoff(report):
+    require(nonempty(report["reviewer"]) and nonempty(report["owner"])
+            and report["reviewer"].strip() != report["owner"].strip(), "缺少独立复核")
+    require(set(report["decisions"]) == R5_STEPS and all(
+        item["approved"] is True and nonempty(item["basis"]) and nonempty(item["reproduce"])
+        for item in report["decisions"].values()), "缺少逐步裁定、依据或复现命令")
+
+
+GATES = {
+    "T33-04.01": validate_freeze,
+    "T29-04.03": validate_first_use,
+    "T33-02.01": validate_matrix,
+    "T35-06.03": validate_rollback,
+    "T33-04.03": validate_signoff,
+}
+
+
+def pending_tasks(tasks):
+    pending, seen = set(), set()
+    queue = list(R5_TASKS | RELEASE_DEPS)
+    while queue:
+        key = queue.pop()
+        if key in seen:
             continue
-        if participant["first_use"] is not True or participant["completed"] is not True or participant["exit_code"] != 0:
-            invalid.append(str(participant["id"]))
-            continue
-        seconds = participant["net_seconds"]
-        if type(seconds) not in (int, float) or seconds < 0:
-            invalid.append(str(participant["id"]))
-        elif seconds <= 600:
-            fast += 1
-        if not re.fullmatch(r"[0-9a-f]{64}", str(participant["log_sha256"])):
-            invalid.append(str(participant["id"]))
-    if invalid:
-        return _fail("存在缺字段、非首次使用者、失败退出或非法日志摘要", invalid=sorted(set(invalid)))
-    if fast < 4:
-        return _fail("十分钟内完成的参与者少于四人", fast=fast, total=len(participants))
-    return _pass("五名首次使用者均完成，至少四名净操作时间不超过十分钟", fast=fast, total=len(participants))
+        seen.add(key)
+        if key not in tasks or tasks[key]["status"] != "已验证":
+            pending.add(key)
+        if key in tasks:
+            queue.extend(tasks[key]["dependencies"])
+    return sorted(pending)
 
 
-def validate_macos_matrix(report: dict[str, Any]) -> dict[str, Any]:
-    if report.get("passed") is not True:
-        return _fail("macOS 矩阵报告未声明 passed=true")
-    platform = str(report.get("platform", ""))
-    if "Darwin" not in platform and "macOS" not in platform:
-        return _fail("矩阵平台不是 macOS", platform=platform)
-    stages = report.get("stages")
-    names = {stage.get("name") for stage in stages} if isinstance(stages, list) else set()
-    expected = {"debug-default", "debug-legacy", "release-default", "release-legacy"}
-    if names != expected:
-        return _fail("macOS 矩阵必须恰好包含四个组合", stages=sorted(str(name) for name in names))
-    invalid = []
-    for stage in stages:
-        if stage.get("exit_code") != 0 or stage.get("tests") != 42 or stage.get("binary_count") != 16:
-            invalid.append(stage.get("name", "unknown"))
-        if stage.get("ignored") != 0 or stage.get("filtered") != 0 or stage.get("missing") != 0:
-            invalid.append(stage.get("name", "unknown"))
-    if invalid:
-        return _fail("macOS 矩阵存在失败、数量不符、ignored、filtered 或缺项", invalid=sorted(set(invalid)))
-    return _pass("macOS Debug/Release 与 default/legacy 四格均通过", cells=4, tests=168)
+def read_report(root, step, batches):
+    identity = step["evidence_id"]
+    require(identity in batches, "小步尚无专属证据")
+    batch = batches[identity]
+    require(batch["repository"] == "main" and batch["passed"] is True, "证据范围或阶段错误")
+    raw = within(root, batch["report"]).read_bytes()
+    require(sha(raw) == batch["sha256"], "证据摘要不符")
+    report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+    require(report["id"] == identity and report["passed"] is True and step["id"] in report["verified_steps"],
+            "缺少对应小步的成功裁定")
+    return report
 
 
-def validate_macos_rollback(report: dict[str, Any]) -> dict[str, Any]:
-    if report.get("passed") is not True:
-        return _fail("macOS 双仓回退报告未声明 passed=true")
-    platform = str(report.get("platform", ""))
-    if "Darwin" not in platform and "macOS" not in platform:
-        return _fail("回退平台不是 macOS", platform=platform)
-    required = {
-        "old_read", "current_read", "old_lock_new_package_rejected",
-        "new_lock_old_package_rejected", "mixed_macro_rejected", "old_derived_rejected",
-        "upgrade", "rollback", "old_consumer_unchanged",
-    }
-    checks = report.get("checks")
-    if not isinstance(checks, dict) or set(checks) != required or any(value is not True for value in checks.values()):
-        return _fail("双仓回退必须逐项记录九个场景且全部通过", checks=checks if isinstance(checks, dict) else {})
-    return _pass("macOS 双仓升级、混用拒绝、回退和旧消费者均通过", checks=len(required))
+def audit(root, state):
+    tasks = {task["id"]: task for task in state["tasks"]}
+    steps = {step["id"]: step for key, task in tasks.items() if key in R5_TASKS for step in task["steps"]}
+    batches = {entry["id"]: entry for entry in state["notes"]["batches"]}
+    pending = pending_tasks(tasks)
+    incomplete = sorted(k for k in R5_STEPS if steps.get(k, {}).get("status") != "已验证")
+    gates, candidate = [], None
+    for key, validate in GATES.items():
+        step = steps.get(key, {})
+        errors = []
+        if step.get("status") != "已验证":
+            errors.append("尚未验收")
+        try:
+            report = read_report(root, step, batches)
+            validate(report)
+            if key == "T33-04.01":
+                verify_candidate(root, report["candidate"])
+                candidate = report["candidate"]
+            else:
+                require(candidate is not None and report["candidate"] == candidate, "未绑定同一冻结候选")
+            if key == "T33-04.03":
+                for sid in R5_STEPS - {key}:
+                    batch = batches[steps[sid]["evidence_id"]]
+                    require(report["decisions"][sid]["sha256"] == batch["sha256"],
+                            f"签核与小步证据不符 {sid}")
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, subprocess.CalledProcessError) as exc:
+            errors.append(str(exc))
+        if key == "T33-04.03" and (pending or incomplete or state["warnings"] or set(steps) != R5_STEPS):
+            errors.append("前置依赖、87 步或跟踪器检查未通过")
+        gates.append(dict(id=key, step_status=step.get("status"), evidence=step.get("evidence_id"),
+                          passed=not errors, reasons=errors))
+    return dict(schema_version=2, generated_at=state["generated_at"], gates=gates,
+                passed=all(row["passed"] for row in gates), candidate=candidate,
+                pending_tasks=pending, incomplete_steps=incomplete, warnings=state["warnings"])
 
 
-def _load_report(root: Path, batch: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    relative = batch.get("report")
-    if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
-        return None, "证据报告路径不是仓库相对路径"
-    path = (root / relative).resolve()
-    if root.resolve() not in path.parents or not path.is_file():
-        return None, "证据报告不存在或越出仓库"
-    raw = path.read_bytes()
-    expected = batch.get("sha256")
-    actual = hashlib.sha256(raw).hexdigest()
-    if not isinstance(expected, str) or actual != expected:
-        return None, "证据报告 SHA256 与 tracker 记录不一致"
-    try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, "证据报告不是 UTF-8 JSON"
-    if not isinstance(value, dict):
-        return None, "证据报告顶层不是对象"
-    return value, None
-
-
-def _step(state: dict[str, Any], step_id: str) -> dict[str, Any] | None:
-    for task in state["tasks"]:
-        for step in task.get("steps", []):
-            if step.get("id") == step_id:
-                return step
-    return None
-
-
-def _task(state: dict[str, Any], task_id: str) -> dict[str, Any] | None:
-    return next((item for item in state["tasks"] if item.get("id") == task_id), None)
-
-
-def _batch(state: dict[str, Any], evidence_id: str) -> dict[str, Any] | None:
-    return next((item for item in state["notes"].get("batches", []) if item.get("id") == evidence_id), None)
-
-
-def _evidence_batch_for_step(state: dict[str, Any], step_id: str) -> dict[str, Any] | None:
-    step = _step(state, step_id)
-    if not step:
-        return None
-    evidence_id = step.get("evidence_id")
-    if evidence_id:
-        return _batch(state, evidence_id)
-    task_id = step_id.rsplit(".", 1)[0]
-    task = _task(state, task_id)
-    if not task:
-        return None
-    # Some external gates intentionally have no step evidence until the human
-    # record exists.  Resolve the task's preparatory report for diagnostics,
-    # while still requiring the step itself to become verified.
-    candidates = task.get("evidence_ids", [])
-    preferred = next((item for item in candidates if "first" in item or "matrix" in item or "rollback" in item), None)
-    return _batch(state, preferred or (candidates[0] if candidates else ""))
-
-
-def _task_status(state: dict[str, Any], task_id: str) -> str | None:
-    task = next((item for item in state["tasks"] if item.get("id") == task_id), None)
-    return task.get("status") if task else None
-
-
-def evaluate(root: Path) -> dict[str, Any]:
-    root = root.resolve()
-    sys.path.insert(0, str(root))
-    try:
-        from tools.progress_tracker import load_state
-        state = load_state(root)
-    except Exception as error:  # pragma: no cover - contract errors are integration-only
-        return {"schema_version": 1, "passed": False, "error": f"进度合同检查失败：{error}"}
-
-    gates: list[dict[str, Any]] = []
-    first_step = _step(state, "T29-04.03")
-    first_batch = _evidence_batch_for_step(state, "T29-04.03")
-    first_report, first_error = _load_report(root, first_batch) if first_batch else (None, "缺少首次使用证据")
-    first_result = validate_first_use(first_report) if first_report else _fail(first_error or "缺少首次使用证据")
-    first_result.update({"id": "T29-04.03", "title": "首次使用者独立计时", "step_status": first_step.get("status") if first_step else None})
-    if first_result["passed"] and first_result["step_status"] != "已验证":
-        first_result = _fail("首次使用报告通过但 tracker 小步尚未标记已验证", **{k: v for k, v in first_result.items() if k not in {"passed", "reason"}})
-    gates.append(first_result)
-
-    matrix_step = _step(state, "T33-02.01")
-    matrix_batch = _evidence_batch_for_step(state, "T33-02.01")
-    matrix_report, matrix_error = _load_report(root, matrix_batch) if matrix_batch else (None, "缺少 macOS 矩阵证据")
-    matrix_result = validate_macos_matrix(matrix_report) if matrix_report else _fail(matrix_error or "缺少 macOS 矩阵证据")
-    matrix_result.update({"id": "T33-02.01", "title": "macOS 四格消费者矩阵", "step_status": matrix_step.get("status") if matrix_step else None})
-    if matrix_result["passed"] and matrix_result["step_status"] != "已验证":
-        matrix_result = _fail("macOS 矩阵通过但 tracker 小步尚未标记已验证", **{k: v for k, v in matrix_result.items() if k not in {"passed", "reason"}})
-    gates.append(matrix_result)
-
-    rollback_step = _step(state, "T35-06.03")
-    rollback_batch = _evidence_batch_for_step(state, "T35-06.03")
-    rollback_report, rollback_error = _load_report(root, rollback_batch) if rollback_batch else (None, "缺少 macOS 双仓回退证据")
-    rollback_result = validate_macos_rollback(rollback_report) if rollback_report else _fail(rollback_error or "缺少 macOS 双仓回退证据")
-    rollback_result.update({"id": "T35-06.03", "title": "macOS 双仓升级回退", "step_status": rollback_step.get("status") if rollback_step else None})
-    if rollback_result["passed"] and rollback_result["step_status"] != "已验证":
-        rollback_result = _fail("macOS 回退通过但 tracker 小步尚未标记已验证", **{k: v for k, v in rollback_result.items() if k not in {"passed", "reason"}})
-    gates.append(rollback_result)
-
-    pending = [task_id for task_id in R5_TASKS if _task_status(state, task_id) != "已验证"]
-    signoff_step = _step(state, "T33-04.03")
-    signoff = _pass("T29 至 T35 所有主任务均已验证") if not pending and signoff_step and signoff_step.get("status") == "已验证" else _fail(
-        "最终签核依赖仍未全部退出", pending_tasks=pending, step_status=signoff_step.get("status") if signoff_step else None)
-    signoff.update({"id": "T33-04.03", "title": "同版候选逐条发布签核"})
-    gates.append(signoff)
-
-    passed = all(gate.get("passed") is True for gate in gates)
-    return {
-        "schema_version": 1,
-        "passed": passed,
-        "project": state.get("project_name"),
-        "generated_at": state.get("generated_at"),
-        "task_summary": state.get("states"),
-        "step_summary": state.get("step_summary"),
-        "gates": gates,
-        "limits": "只有四个门禁和全部依赖均通过时才返回 passed=true。该检查不会修改 TASKS 或证据。",
-    }
-
-
-def main(argv: list[str] | None = None) -> int:
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("."))
+    parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args(argv)
-    result = evaluate(args.root)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    try:
+        result = audit(root, load_state(root))
+    except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+        result = {"schema_version": 2, "passed": False, "error": str(exc)}
     payload = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(payload, encoding="utf-8")
+        dest = args.output.resolve()
+        if dest.is_relative_to(root) or dest.is_relative_to((root.parent / "parrot-scheme-rust").resolve()):
+            parser.error("use a new file outside both repositories")
+        try:
+            with dest.open("x", encoding="utf-8") as out:
+                out.write(payload)
+        except OSError as exc:
+            parser.error(str(exc))
     else:
         sys.stdout.write(payload)
-    return 0 if result.get("passed") is True else 2
+    return 0 if result["passed"] else 2
 
 
 if __name__ == "__main__":

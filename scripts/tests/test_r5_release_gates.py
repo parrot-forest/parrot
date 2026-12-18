@@ -1,61 +1,157 @@
-import importlib.util
-import unittest
+# SPDX-License-Identifier: AGPL-3.0-only
+from copy import deepcopy
+import json
 from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_r5_release_gates as gate
+from scheme_inventory import REQUIRED
 
 
-SPEC = importlib.util.spec_from_file_location("r5_gate_checker", Path(__file__).parent.parent / "check_r5_release_gates.py")
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+def digest(text):
+    return gate.sha(text.encode())
 
 
-class R5GateCheckerTests(unittest.TestCase):
-    def participant(self, ident, seconds=300):
-        return {
-            "id": ident,
-            "first_use": True,
-            "language": "rust",
-            "started_at": "2026-12-18T00:00:00Z",
-            "ended_at": "2026-12-18T00:05:00Z",
-            "net_seconds": seconds,
-            "completed": True,
-            "exit_code": 0,
-            "log_sha256": "a" * 64,
-            "blocking_reason": "none",
-        }
+def record(**extra):
+    return dict(command="test", log_sha256=digest("log"), exit_code=0, passed=True, **extra)
 
-    def test_first_use_requires_five_and_four_fast(self):
-        report = {"passed": True, "participants": [self.participant(str(i), 300) for i in range(5)]}
-        result = MODULE.validate_first_use(report)
-        self.assertTrue(result["passed"])
-        report["participants"] = report["participants"][:4]
-        self.assertFalse(MODULE.validate_first_use(report)["passed"])
 
-    def test_first_use_rejects_missing_log_digest(self):
-        participant = self.participant("u1")
-        participant["log_sha256"] = "missing"
-        report = {"passed": True, "participants": [participant] * 5}
-        self.assertFalse(MODULE.validate_first_use(report)["passed"])
+def participants():
+    return [dict(id=str(i), first_use=True, independent=True, language="zh",
+                 started_at="2026-12-18T00:00:00Z", ended_at="2026-12-18T00:11:00Z",
+                 compile_seconds=50, download_seconds=10, net_seconds=600,
+                 completed=True, exit_code=0, output="2\n5\n", blocking_reason="none",
+                 log_sha256=digest(str(i))) for i in range(5)]
 
-    def matrix(self, platform="macOS 15 arm64", ignored=0):
-        stages = []
-        for name in ("debug-default", "debug-legacy", "release-default", "release-legacy"):
-            stages.append({"name": name, "exit_code": 0, "tests": 42, "binary_count": 16, "ignored": ignored, "filtered": 0, "missing": 0})
-        return {"passed": True, "platform": platform, "stages": stages}
 
-    def test_matrix_rejects_linux_and_ignored(self):
-        self.assertFalse(MODULE.validate_macos_matrix(self.matrix("Linux x86_64"))["passed"])
-        self.assertFalse(MODULE.validate_macos_matrix(self.matrix(ignored=1))["passed"])
-        self.assertTrue(MODULE.validate_macos_matrix(self.matrix())["passed"])
+def matrix():
+    archives = {f"pkg{i}.crate": digest(str(i)) for i in range(12)}
+    candidate = dict(parrot="a"*40, scheme="b"*40, archives=archives,
+                     release_lock=digest("release"), vm_lock=digest("vm"), bridge_lock=digest("bridge"))
+    result = dict(api=[], scheme=[], candidate=candidate)
+    for platform in gate.PLATFORMS:
+        for profile in gate.PROFILES:
+            for runtime in ("project", "standard"):
+                rows = []
+                for phase in (*gate.PHASES, *gate.SWITCHES):
+                    old = phase in ("published", "rollback")
+                    cases = [("", 1), ("", 18), ("remote", 2), ("remote-protobuf", 3)]
+                    if phase in gate.SWITCHES:
+                        cases = [(gate.SWITCHES[phase], 18)]
+                    for feature, size in cases:
+                        rows.append(dict(phase=phase, feature=feature, tests=[str(i) for i in range(size)],
+                                         runtime=runtime, release=profile == "release", manifest=digest("manifest"),
+                                         sources={"user": digest("src")}, lock=digest(str(old)),
+                                         archives={"pkg0": digest("old" if old else "0")}))
+                result["api"].append(record(platform=platform, profile=profile, runtime=runtime, records=rows,
+                                            commit=candidate["parrot"], archives=archives,
+                                            release_lock=candidate["release_lock"]))
+            for variant in ("legacy", "default"):
+                actor = ["actor-macros"]
+                if variant == "legacy":
+                    actor.append("parrot_envelope_legacy")
+                binaries = [dict(binary=f"exe{i}", sha256=digest(str(i)), tests=REQUIRED[i::16])
+                            for i in range(16)]
+                result["scheme"].append(record(source=candidate["parrot"], vm=candidate["scheme"],
+                                               bridge_lock=candidate["bridge_lock"], vm_lock=candidate["vm_lock"],
+                                               profile=profile, features=variant, actor=actor, platform=platform,
+                                               results=binaries))
+    return result
 
-    def test_rollback_requires_every_scenario(self):
-        checks = {name: True for name in (
-            "old_read", "current_read", "old_lock_new_package_rejected",
-            "new_lock_old_package_rejected", "mixed_macro_rejected", "old_derived_rejected",
-            "upgrade", "rollback", "old_consumer_unchanged",
-        )}
-        self.assertTrue(MODULE.validate_macos_rollback({"passed": True, "platform": "Darwin 24", "checks": checks})["passed"])
-        del checks["rollback"]
-        self.assertFalse(MODULE.validate_macos_rollback({"passed": True, "platform": "Darwin 24", "checks": checks})["passed"])
+
+class GateTests(unittest.TestCase):
+    def test_all_complete_four_fast(self):
+        users = participants()
+        users[-1].update(net_seconds=610, compile_seconds=40)
+        gate.validate_first_use(dict(participants=users))
+        users[0].update(net_seconds=610, compile_seconds=40)
+        with self.assertRaises(ValueError):
+            gate.validate_first_use(dict(participants=users))
+
+    def test_missing_or_invalid_sessions(self):
+        with self.assertRaises(ValueError):
+            gate.validate_first_use(dict(participants=participants()[:-1]))
+        for change in (dict(id="1"), dict(log_sha256=digest("2")), dict(first_use=False),
+                       dict(independent=False), dict(exit_code=False), dict(net_seconds=1),
+                       dict(compile_seconds=-1), dict(net_seconds=float("nan")), dict(output="5\n")):
+            users = participants()
+            users[0].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                gate.validate_first_use(dict(participants=users))
+
+    def test_dual_platform_inventory(self):
+        gate.validate_matrix(matrix())
+
+    def test_missing_or_repeated_cells(self):
+        for name in ("api", "scheme"):
+            report = matrix()
+            report[name][-1] = report[name][0]
+            with self.assertRaises(ValueError):
+                gate.validate_matrix(report)
+            report[name] = []
+            with self.assertRaises(ValueError):
+                gate.validate_matrix(report)
+
+    def test_wrong_platform_commit_or_features(self):
+        for field, value in (("platform", "Linux macOS"), ("ignored", 1), ("exit_code", False),
+                             ("source", "b"*40), ("actor", []), ("bridge_lock", digest("other"))):
+            report = matrix()
+            report["scheme"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.validate_matrix(report)
+
+    def test_preserving_totals_is_insufficient(self):
+        report = matrix()
+        report["scheme"][0]["results"][0]["tests"][0] = REQUIRED[1]
+        with self.assertRaises(ValueError):
+            gate.validate_matrix(report)
+        report = matrix()
+        rows = report["api"][0]["records"]
+        rows[0] = deepcopy(rows[4])
+        with self.assertRaises(ValueError):
+            gate.validate_matrix(report)
+
+    def test_wrong_archive_or_source(self):
+        for change in (dict(archives={"pkg": digest("untrusted")}), dict(sources={"user": digest("drift")})):
+            report = matrix()
+            report["api"][0]["records"][4].update(change)
+            with self.assertRaises(ValueError):
+                gate.validate_matrix(report)
+
+    def test_rollback_requires_successful_coexistence(self):
+        rows = [dict(platform=name, candidate={}, old_lock=digest("old"), current_lock=digest("new"),
+                     restored_lock=digest("old"), consumer_before=digest("src"), consumer_after=digest("src"),
+                     results=[770, 771, 770], checks={k:record() for k in gate.ROLLBACK})
+                for name in gate.PLATFORMS]
+        report = dict(candidate={}, platforms=rows)
+        gate.validate_rollback(report)
+        checks = rows[0]["checks"]
+        checks["mixed_macro_rejected"] = checks.pop("macro_and_derive_coexist")
+        with self.assertRaises(ValueError):
+            gate.validate_rollback(report)
+
+    def test_transitive_dependencies(self):
+        tasks = {k: dict(status="已验证", dependencies=[]) for k in gate.R5_TASKS | gate.RELEASE_DEPS}
+        tasks["T26-03"]["dependencies"] = ["T26-02"]
+        self.assertEqual(gate.pending_tasks(tasks), ["T26-02"])
+        self.assertEqual(len(gate.R5_STEPS), 87)
+
+    def test_no_task_level_fallback_or_digest_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = json.dumps(dict(id="proof", passed=True, verified_steps=["T33-04.01"]))
+            path = Path(tmp) / "proof.json"
+            path.write_text(data)
+            batches = {"proof":dict(repository="main", report=path.name, sha256=digest(data), passed=True)}
+            step = dict(id="T33-04.01", evidence_id="proof")
+            gate.read_report(Path(tmp), step, batches)
+            path.write_text(data + " ")
+            with self.assertRaises(ValueError):
+                gate.read_report(Path(tmp), step, batches)
+            with self.assertRaises(ValueError):
+                gate.read_report(Path(tmp), dict(step, evidence_id=None), batches)
 
 
 if __name__ == "__main__":
