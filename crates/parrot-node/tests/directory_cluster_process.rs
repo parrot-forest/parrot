@@ -49,7 +49,7 @@ mod upgrade;
 #[path = "support/cluster.rs"]
 mod cluster;
 use cluster::{automatic_port_ranges, launch_command};
-fn cluster_ports() -> Vec<Option<TcpListener>> {
+fn cluster_ports() -> Vec<Option<cluster::PortReservation>> {
     cluster::reserve_ports(3)
 }
 

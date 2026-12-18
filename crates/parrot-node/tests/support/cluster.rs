@@ -48,7 +48,44 @@ pub(crate) fn automatic_port_ranges() -> Vec<RangeInclusive<u16>> {
         .collect()
 }
 
-pub(crate) fn reserve_ports(count: usize) -> Vec<Option<TcpListener>> {
+pub(crate) struct PortReservation(TcpListener);
+
+impl PortReservation {
+    pub(crate) fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PortReservation {
+    fn drop(&mut self) {
+        // A concurrent fork can hold a copy until exec, even with CLOEXEC.
+        // On Linux shutdown unbinds the listener across all those copies.
+        // SAFETY: self owns this socket until after Drop returns.
+        let rc = unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+        if rc != 0 && !std::thread::panicking() {
+            panic!("release cluster port: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_releases_port_while_a_child_still_holds_the_listener() {
+    let reservation = reserve_ports(1).pop().unwrap().unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let inherited = reservation.0.try_clone().unwrap();
+    assert_eq!(
+        TcpListener::bind(addr).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    drop(reservation);
+    let rebound = TcpListener::bind(addr).expect("child copy must not block the real node");
+    drop(inherited);
+    drop(rebound);
+}
+
+pub(crate) fn reserve_ports(count: usize) -> Vec<Option<PortReservation>> {
     static NEXT: AtomicU32 = AtomicU32::new(1024);
     static PORT_LOCKS: OnceLock<Mutex<Vec<File>>> = OnceLock::new();
     let automatic = automatic_port_ranges();
@@ -85,7 +122,7 @@ pub(crate) fn reserve_ports(count: usize) -> Vec<Option<TcpListener>> {
                             .lock()
                             .expect("cluster port lock registry is not poisoned")
                             .push(lock);
-                        break Some(listener);
+                        break Some(PortReservation(listener));
                     }
                     Err(error)
                         if matches!(
