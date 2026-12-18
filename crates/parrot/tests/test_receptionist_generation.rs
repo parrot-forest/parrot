@@ -305,25 +305,42 @@ async fn lifecycle(engine: usize, failure: Option<bool>, restart: bool) {
 #[actix::test]
 async fn retired_actix_root_failure_remains_in_facade_shutdown() {
     for (panic, expected) in [
-        (true, "engine \"engine\": Panic: deliberate generation retirement panic"),
-        (false, "engine \"engine\": Message handling failed: deliberate generation retirement error"),
+        (
+            true,
+            "engine \"engine\": Panic: deliberate generation retirement panic",
+        ),
+        (
+            false,
+            "engine \"engine\": Message handling failed: deliberate generation retirement error",
+        ),
     ] {
         let facade = ParrotActorSystem::new(Default::default()).await.unwrap();
-        facade.register_receptionist_gateway(gateway()).await.unwrap();
+        facade
+            .register_receptionist_gateway(gateway())
+            .await
+            .unwrap();
         let counts = Arc::new(Counts::default());
         let actor = spawn(&facade, counts.clone(), 3, 0).await;
         assert_eq!(ask::<usize>(&actor, Command::Ready).await, 0);
-        assert!(tokio::time::timeout(LIMIT, actor.send(Box::new(Command::Fail(panic))))
-            .await.unwrap().is_err());
+        assert!(
+            tokio::time::timeout(LIMIT, actor.send(Box::new(Command::Fail(panic))))
+                .await
+                .unwrap()
+                .is_err()
+        );
         // Force the ordering that a concurrent shutdown only occasionally sees.
         assert!(matches!(
-            actor.wait_retirement_until(tokio::time::Instant::now() + LIMIT).await,
+            actor
+                .wait_retirement_until(tokio::time::Instant::now() + LIMIT)
+                .await,
             parrot_api::address::RetirementStatus::Retired(Ok(()))
         ));
         assert_eq!(counts.dropped.load(Ordering::SeqCst), 1);
         drop(actor);
         for _ in 0..2 {
-            let result = tokio::time::timeout(LIMIT, facade.shutdown_runtime()).await.unwrap();
+            let result = tokio::time::timeout(LIMIT, facade.shutdown_runtime())
+                .await
+                .unwrap();
             assert_eq!(result.unwrap_err().to_string(), expected);
         }
     }
