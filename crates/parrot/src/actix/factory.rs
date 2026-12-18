@@ -529,6 +529,15 @@ impl Drop for Ticket {
         }
     }
 }
+// Native roots registered with a facade must retain their terminal error
+// across removal. Neutral factories and children already report through
+// their supervision and stop receipts, even when the registry is shared.
+#[derive(Clone, Copy)]
+enum TerminalReceipt {
+    NativeRoot,
+    Supervised,
+}
+
 impl ActixActorSystem {
     /// Create a root logical actor using the OneForOne policy of three restarts per 60 seconds.
     /// Construction is bounded and cancellation-safe; initialization is asynchronous.
@@ -573,7 +582,13 @@ impl ActixActorSystem {
             + 'static,
         F: Fn() -> A + Send + Sync + 'static,
     {
-        self.spawn_root_factory_in_scope(factory, Some(strategy), None, None)
+        self.spawn_root_factory_in_scope(
+            factory,
+            Some(strategy),
+            None,
+            None,
+            TerminalReceipt::NativeRoot,
+        )
     }
 
     /// Admit a root factory at an exact path in an explicit supervision group.
@@ -590,7 +605,13 @@ impl ActixActorSystem {
             + 'static,
         F: Fn() -> A + Send + Sync + 'static,
     {
-        self.spawn_root_factory_in_scope(factory, None, Some(path), Some(cohort))
+        self.spawn_root_factory_in_scope(
+            factory,
+            None,
+            Some(path),
+            Some(cohort),
+            TerminalReceipt::NativeRoot,
+        )
     }
 
     fn spawn_root_factory_in_scope<'a, A, F>(
@@ -599,6 +620,7 @@ impl ActixActorSystem {
         strategy: Option<parrot_api::supervisor::OneForOneStrategy>,
         path: Option<&'a str>,
         cohort: Option<&'a crate::root_cohort::RootCohort>,
+        receipt: TerminalReceipt,
     ) -> impl std::future::Future<Output = ActorResult<BoxedActorRef>> + Send + 'a
     where
         A: Actor<Context = ActixContext<ActixActor<A>>>
@@ -666,6 +688,7 @@ impl ActixActorSystem {
                                 let pending = self.start_factory(
                                     factory.clone(),
                                     None,
+                                    receipt,
                                     member.clone(),
                                     path.map(str::to_owned),
                                     Creation {
@@ -693,6 +716,7 @@ impl ActixActorSystem {
                     self.start_factory(
                         factory.clone(),
                         None,
+                        receipt,
                         lifetime.clone(),
                         path.map(str::to_owned),
                         Creation {
@@ -736,6 +760,7 @@ impl ActixActorSystem {
         &self,
         factory: Arc<Factory<A>>,
         parent: Option<BoxedActorRef>,
+        receipt: TerminalReceipt,
         lifetime: Arc<ChildLifetime>,
         path: Option<String>,
         creation: Creation,
@@ -775,7 +800,6 @@ impl ActixActorSystem {
                 source.release_creation();
             }
         }));
-        let is_root = parent.value().is_none();
         let logical = Arc::new(Logical {
             path: path.unwrap_or_else(|| {
                 parent.value().as_ref().map_or_else(
@@ -1057,7 +1081,7 @@ impl ActixActorSystem {
                 let registry_for_finish = registry.clone();
                 let path_for_finish = owner.path.clone();
                 let control_for_finish = owner.control.clone();
-                let terminal = (is_root && !first).then(|| status.clone());
+                let terminal = (matches!(receipt, TerminalReceipt::NativeRoot) && !first).then(|| status.clone());
                 let notification = owner.control.lifetime.finish_with(retirement, move || {
                     finish_registration(&registry_for_finish, &path_for_finish, &control_for_finish, terminal.as_ref());
                 });
@@ -1158,6 +1182,7 @@ where
                     let pending = system.start_factory(
                         factory.clone(),
                         Some(parent.take().expect("one parent admission").take()),
+                        TerminalReceipt::Supervised,
                         lifetime.clone(),
                         Some(path),
                         Creation {
@@ -1260,6 +1285,7 @@ impl parrot_api::engine::AsyncFactoryRuntime for ActixActorSystem {
                 ),
                 options.spawn.path.as_deref(),
                 None,
+                TerminalReceipt::Supervised,
             )
             .await
             .map_err(SystemError::ActorError)
