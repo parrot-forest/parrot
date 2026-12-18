@@ -47,6 +47,24 @@ INPUTS = {
 }
 CONTRACT = "58804f087525d09035268b15af3729b5607a5be99d46958f576e337b3c1bb30f"
 COUNTS = {"typed": 6, "local": 6, "consumer": 3, "contracts": 4, "channels": 1, "states": 1}
+ACTOR_TESTS = """derived_local_does_not_implicitly_enable_lifecycle
+derived_local_handler_error_skips_normal_stop_and_retires_on_owner
+derived_local_init_error_prevents_handlers_and_normal_stop_hook
+derived_local_multi_protocol_cross_thread_and_dynamic_views_share_owner
+derived_local_stop_error_survives_actual_actor_destruction
+derived_local_termination_alias_is_delivered_through_non_event_entry_view
+lifecycle_trait_without_macro_flag_is_inactive
+m4_derive_envelope_dispatches_all_variants
+m4_dual_track_bridge_into_dyn
+m4_dual_track_coexist
+m4_single_protocol_spawn
+m4_static_track_ask_tell_zero_any
+m4_static_vs_dynamic_throughput
+public_channels_and_cancellation
+published_before_init_and_tell_before_completion
+same_actor_default_wait_changes_on_dynamic_bridge
+same_path_does_not_retarget_retired_local_reference
+stable_states_remain_exhaustive""".splitlines()
 BASE = """[workspace]
 [package]
 name = "legacy-consumer"
@@ -94,6 +112,15 @@ def verify(stdout, expected, required=None):
     return found
 
 
+def test_command(profile, release):
+    command = ["cargo", "test", "--offline", "--locked", "--tests"]
+    if release:
+        command.append("--release")
+    if profile:
+        command.extend(["--features", profile])
+    return command
+
+
 def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks, warm=False):
     tests = folder / "tests"
     tests.mkdir(parents=True)
@@ -115,11 +142,7 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
     keys = [name for name in inputs if (name == "consumer") == wire]
     for name in keys:
         (tests / (name + ".rs")).write_bytes(inputs[name])
-    command = ["cargo", "test", "--offline", "--locked", "--tests"]
-    if release:
-        command.append("--release")
-    if profile:
-        command.extend(["--features", profile])
+    command = test_command(profile, release)
     lock = folder / "Cargo.lock"
     key = (registry, wire)
     if key in locks:
@@ -154,7 +177,7 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
         required = list(CASES.values())[:list(CASES).index(profile) + 1]
         names = verify(output, len(required), required)
     else:
-        names = verify(output, sum(COUNTS[key] for key in keys))
+        names = verify(output, sum(COUNTS[key] for key in keys), ACTOR_TESTS)
     return dict(manifest=digest(manifest), sources={k:digest(tests/(k+".rs")) for k in keys},
                 lock=digest(lock), tests=names, archives=checksums, command=command,
                 tokio=tokio["version"], runtime=runtime, release=release)

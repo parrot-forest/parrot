@@ -28,7 +28,8 @@ def participants():
 
 
 def matrix():
-    archives = {f"pkg{i}.crate": digest(str(i)) for i in range(12)}
+    archives = {f"{name}-{version}.crate": digest(name) for name, version in gate.release_plan().items()}
+    fixtures = gate.consumer_inputs()
     candidate = dict(parrot="a"*40, scheme="b"*40, archives=archives,
                      release_lock=digest("release"), vm_lock=digest("vm"), bridge_lock=digest("bridge"))
     result = dict(api=[], scheme=[], candidate=candidate)
@@ -42,10 +43,17 @@ def matrix():
                     if phase in gate.SWITCHES:
                         cases = [(gate.SWITCHES[phase], 18)]
                     for feature, size in cases:
-                        rows.append(dict(phase=phase, feature=feature, tests=[str(i) for i in range(size)],
-                                         runtime=runtime, release=profile == "release", manifest=digest("manifest"),
-                                         sources={"user": digest("src")}, lock=digest(str(old)),
-                                         archives={"pkg0": digest("old" if old else "0")}))
+                        wire = size != 18
+                        manifest, sources = fixtures[wire]
+                        names = list(gate.legacy.CASES.values())[:size] if wire else gate.legacy.ACTOR_TESTS.copy()
+                        deps = ["parrot-api", "parrot-flume", "parrot-api-derive"]
+                        if not wire:
+                            deps.extend(["parrot-actor", "parrot-config"])
+                        rows.append(dict(phase=phase, feature=feature, tests=names, tokio="1.54.2",
+                                         runtime=runtime, release=profile == "release", manifest=manifest,
+                                         sources=sources.copy(), lock=digest(str(old)),
+                                         command=gate.legacy.test_command(feature, profile == "release"),
+                                         archives={k: digest(("old" if old else "") + k) for k in deps}))
                 result["api"].append(record(platform=platform, profile=profile, runtime=runtime, records=rows,
                                             commit=candidate["parrot"], archives=archives,
                                             release_lock=candidate["release_lock"]))
@@ -137,6 +145,37 @@ class GateTests(unittest.TestCase):
         checks["mixed_macro_rejected"] = checks.pop("macro_and_derive_coexist")
         with self.assertRaises(ValueError):
             gate.validate_rollback(report)
+
+    def test_hashes_must_match_package_names_and_features(self):
+        report = matrix()
+        cell = report["api"][0]
+        candidate = report["candidate"]
+        for i in (4, 8, 9, 10):
+            row = cell["records"][i]
+            deps = row["archives"]
+            deps["parrot-actor"], deps["parrot-api"] = deps["parrot-api"], deps["parrot-actor"]
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "包名"):
+                gate.validate_api_cell(cell, candidate)
+            deps["parrot-actor"], deps["parrot-api"] = deps["parrot-api"], deps["parrot-actor"]
+        for index, field, value in ((8, "lock", digest("other")), (10, "command", ["cargo", "test"]),
+                                    (7, "tokio", "1.0.0"), (1, "sources", {"other": digest("other")})):
+            changed = deepcopy(cell)
+            changed["records"][index][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.validate_api_cell(changed, candidate)
+
+    def test_consistent_but_wrong_inventory(self):
+        report = matrix()
+        cell = report["api"][0]
+        for row in cell["records"]:
+            if len(row["tests"]) == 18:
+                row["tests"][0] = "substitute"
+        with self.assertRaisesRegex(ValueError, "测试名"):
+            gate.validate_api_cell(cell, report["candidate"])
+        archives = report["candidate"]["archives"]
+        archives["other-0.1.0.crate"] = archives.pop("parrot-config-0.1.0.crate")
+        with self.assertRaisesRegex(ValueError, "发行包"):
+            gate.archive_inventory(archives)
 
     def test_transitive_dependencies(self):
         tasks = {k: dict(status="已验证", dependencies=[]) for k in gate.R5_TASKS | gate.RELEASE_DEPS}

@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 from tools.progress_tracker import load_state, within
+import check_legacy_upgrade as legacy
+from check_release_archives import release_plan
 from scheme_inventory import check_names
 
 R5_TASKS = {
@@ -97,11 +99,29 @@ def validate_first_use(report):
     require(fast >= 4, "十分钟内完成人数不足四人")
 
 
+def archive_inventory(artifacts):
+    versions = release_plan()
+    expected = {name: f"{name}-{version}.crate" for name, version in versions.items()}
+    require(isinstance(artifacts, dict) and len(expected) == 12
+            and set(artifacts) == set(expected.values()) and all(map(valid_hash, artifacts.values()))
+            and len(set(artifacts.values())) == 12, "发行包名称、版本或摘要不符")
+    return {name: artifacts[filename] for name, filename in expected.items()}
+
+
+def consumer_inputs():
+    files = legacy.sources(Path("scripts/fixtures/actor-compat/contracts.rs"))
+    return {wire: (sha((legacy.BASE + (legacy.WIRE if wire else legacy.LOCAL)).encode()),
+                   {key: sha(data) for key, data in files.items() if (key == "consumer") == wire})
+            for wire in (False, True)}
+
+
 def validate_api_cell(cell, candidate):
     require(cell["commit"] == candidate["parrot"] and cell["release_lock"] == candidate["release_lock"],
             "包外消费者的候选或发行锁不符")
     artifacts = cell["archives"]
     require(artifacts == candidate["archives"], "消费的归档与冻结包不符")
+    packages = archive_inventory(artifacts)
+    fixtures = consumer_inputs()
     expected = Counter((phase, feature, count) for phase in PHASES
                        for feature, count in [("", 18), ("", 1), ("remote", 2), ("remote-protobuf", 3)])
     expected.update((phase, feature, 18) for phase, feature in SWITCHES.items())
@@ -114,19 +134,34 @@ def validate_api_cell(cell, candidate):
         actual[phase, feature, len(names)] += 1
         require(row["runtime"] == cell["runtime"] and row["release"] is (cell["profile"] == "release"),
                 "Tokio 或构建模式不符")
-        key = "actor" if len(names) == 18 else "api-" + feature
+        wire = len(names) != 18
+        key = "api-" + feature if wire else "actor"
+        require(not wire or feature in legacy.CASES, "未知 Wire 特性")
+        cases = (list(legacy.CASES.values())[:list(legacy.CASES).index(feature) + 1]
+                 if wire else legacy.ACTOR_TESTS)
+        require(sorted(names) == sorted(cases) and row["command"] == legacy.test_command(feature, row["release"]),
+                "旧消费者测试名或实际编译参数不符")
         spec = row["manifest"], row["sources"], sorted(names)
-        require(valid_hash(row["manifest"]) and row["sources"] and all(map(valid_hash, row["sources"].values()))
+        require(spec[:2] == fixtures[wire]
                 and inputs.setdefault(key, spec) == spec, "升级改变了消费者源码、清单或用例")
-        require(valid_hash(row["lock"]) and row["archives"] and all(map(valid_hash, row["archives"].values()))
-                and all("scheme" not in name for name in row["archives"]), "旧消费者锁或依赖异常")
-        installed[phase, key] = row["lock"], row["archives"]
+        deps = {"parrot-api", "parrot-api-derive", "parrot-flume"}
+        if not wire:
+            deps.update({"parrot-actor", "parrot-config"})
+        require(valid_hash(row["lock"]) and set(row["archives"]) == deps
+                and all(map(valid_hash, row["archives"].values())) and nonempty(row["tokio"]),
+                "旧消费者锁或依赖异常")
+        installed[phase, key] = row["lock"], row["archives"], row["tokio"]
         if phase not in ("published", "rollback"):
-            require(set(row["archives"].values()) <= set(artifacts.values()), "使用了候选之外的归档")
+            require(row["archives"] == {name: packages[name] for name in deps}, "包名与冻结摘要不匹配")
     require(actual == expected, "独立消费者缺少完整的 19 组、150 个用例")
     for key in inputs:
         old, new, disabled, restored = (installed[phase, key] for phase in PHASES)
-        require(old == restored and new == disabled and new[1] != old[1], "旧包恢复或关闭新特性失败")
+        require(old == restored and new == disabled and new[1] != old[1] and new[0] != old[0],
+                "旧包恢复或关闭新特性失败")
+    require(all(installed[phase, "actor"] == installed["upgrade", "actor"] for phase in SWITCHES),
+            "宏或旧派生开关改变了依赖")
+    require(all(installed[phase, "api-"] == installed[phase, "api-" + feature]
+                for phase in PHASES for feature in legacy.CASES), "Wire 开关改变了依赖")
     return inputs
 
 
@@ -201,9 +236,7 @@ def verify_candidate(root, candidate):
                       ("vm_lock", vm / "Cargo.lock"),
                       ("release_lock", root / "scripts/release/Cargo.lock")):
         require(sha(path.read_bytes()) == candidate[key], f"锁文件不符 {key}")
-    require(len(candidate["archives"]) == 12 and all(
-        name.endswith(".crate") and valid_hash(value) for name, value in candidate["archives"].items()
-    ), "发行包清单不符")
+    archive_inventory(candidate["archives"])
 
 
 def validate_freeze(report):
