@@ -101,6 +101,7 @@ pub(crate) fn reserve_ports(count: usize) -> Vec<Option<PortReservation>> {
                 std::fs::create_dir_all(&lock_dir).expect("create cluster port lock directory");
                 let lock = OpenOptions::new()
                     .create(true)
+                    .truncate(false)
                     .read(true)
                     .write(true)
                     .open(lock_dir.join(port.to_string()))
