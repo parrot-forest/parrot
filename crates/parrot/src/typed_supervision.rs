@@ -27,13 +27,13 @@ impl Restart {
 }
 
 fn observe(generation: Option<uuid::Uuid>, stage: &'static str, outcome: &'static str) {
-    if let Some(generation) = generation {
-        if let Some(trace) = parrot_api::trace::TraceContext::current() {
-            tracing::debug!(target: "parrot::request",
-                trace = %uuid::Uuid::from_bytes(trace.trace_id()),
-                request = u64::from_be_bytes(trace.parent_span_id().unwrap_or(trace.span_id())),
-                dispatch = u64::from_be_bytes(trace.span_id()), %generation, stage, outcome);
-        }
+    if let Some(generation) = generation
+        && let Some(trace) = parrot_api::trace::TraceContext::current()
+    {
+        tracing::debug!(target: "parrot::request",
+            trace = %uuid::Uuid::from_bytes(trace.trace_id()),
+            request = u64::from_be_bytes(trace.parent_span_id().unwrap_or(trace.span_id())),
+            dispatch = u64::from_be_bytes(trace.span_id()), %generation, stage, outcome);
     }
 }
 
