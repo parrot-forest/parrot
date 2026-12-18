@@ -293,7 +293,9 @@ pub struct ActixActorSystem {
 
 impl Clone for ActixActorSystem {
     fn clone(&self) -> Self {
-        self.downgrade().upgrade().expect("live Actix system lease")
+        let mut system = self.downgrade().upgrade().expect("live Actix system lease");
+        system.facade_failure.clone_from(&self.facade_failure);
+        system
     }
 }
 
