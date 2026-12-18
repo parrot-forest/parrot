@@ -9,11 +9,11 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import tomllib
 
-from check_first_counter import ROOT, digest
 from check_published_channels import SOURCE
 from check_api_consumer_features import CASES
+
+ROOT = Path(__file__).resolve().parents[1]
 
 EXHAUSTIVE = b"""
 use parrot_api::{actor::ActorState, address::RetirementStatus};
@@ -122,6 +122,9 @@ def test_command(profile, release):
 
 
 def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks, warm=False):
+    import tomllib
+    from check_first_counter import digest
+
     tests = folder / "tests"
     tests.mkdir(parents=True)
     manifest = folder / "Cargo.toml"

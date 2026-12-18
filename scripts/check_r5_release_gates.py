@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 from tools.progress_tracker import load_state, within
 import check_legacy_upgrade as legacy
-from check_release_archives import release_plan
 from scheme_inventory import check_names
 
 R5_TASKS = {
@@ -99,8 +98,15 @@ def validate_first_use(report):
     require(fast >= 4, "十分钟内完成人数不足四人")
 
 
+# Keep the evidence reader usable on Python 3.10 without the packaging toolchain.
+R5_PACKAGES = {f"parrot-{name}": "0.1.0" for name in (
+    "abi", "actor", "api", "api-derive", "app", "config", "cpp-tls", "flume",
+    "node", "remote", "rumqttc", "wasm",
+)}
+
+
 def archive_inventory(artifacts):
-    versions = release_plan()
+    versions = R5_PACKAGES
     expected = {name: f"{name}-{version}.crate" for name, version in versions.items()}
     require(isinstance(artifacts, dict) and len(expected) == 12
             and set(artifacts) == set(expected.values()) and all(map(valid_hash, artifacts.values()))

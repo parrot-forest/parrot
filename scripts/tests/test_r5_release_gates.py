@@ -28,7 +28,7 @@ def participants():
 
 
 def matrix():
-    archives = {f"{name}-{version}.crate": digest(name) for name, version in gate.release_plan().items()}
+    archives = {f"{name}-{version}.crate": digest(name) for name, version in gate.R5_PACKAGES.items()}
     fixtures = gate.consumer_inputs()
     candidate = dict(parrot="a"*40, scheme="b"*40, archives=archives,
                      release_lock=digest("release"), vm_lock=digest("vm"), bridge_lock=digest("bridge"))
@@ -150,17 +150,22 @@ class GateTests(unittest.TestCase):
         report = matrix()
         cell = report["api"][0]
         candidate = report["candidate"]
-        for i in (4, 8, 9, 10):
-            row = cell["records"][i]
+        actors = {row["phase"]: row for row in cell["records"] if "parrot-actor" in row["archives"]}
+        for phase in ("upgrade", *gate.SWITCHES):
+            row = actors[phase]
             deps = row["archives"]
             deps["parrot-actor"], deps["parrot-api"] = deps["parrot-api"], deps["parrot-actor"]
-            with self.subTest(i=i), self.assertRaisesRegex(ValueError, "包名"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "包名"):
                 gate.validate_api_cell(cell, candidate)
             deps["parrot-actor"], deps["parrot-api"] = deps["parrot-api"], deps["parrot-actor"]
-        for index, field, value in ((8, "lock", digest("other")), (10, "command", ["cargo", "test"]),
-                                    (7, "tokio", "1.0.0"), (1, "sources", {"other": digest("other")})):
+        for phase, feature, field, value in (
+                ("macros", gate.SWITCHES["macros"], "lock", digest("other")),
+                ("unified", gate.SWITCHES["unified"], "command", ["cargo", "test"]),
+                ("upgrade", "remote", "tokio", "1.0.0"),
+                ("published", "remote-protobuf", "sources", {"other": digest("other")})):
             changed = deepcopy(cell)
-            changed["records"][index][field] = value
+            row, = [r for r in changed["records"] if r["phase"] == phase and r["feature"] == feature]
+            row[field] = value
             with self.subTest(field=field), self.assertRaises(ValueError):
                 gate.validate_api_cell(changed, candidate)
 
