@@ -178,7 +178,7 @@ async fn retire_engine(
                     .await
                     .map_err(crate::error_receipt::public_system_error)
             }),
-            ActorSystemImpl::Actix(runtime) => Box::pin(runtime.clone().shutdown()),
+            ActorSystemImpl::Actix(runtime) => Box::pin(runtime.shutdown_for_facade()),
         }
     })) {
         Ok(future) => ShutdownFuture::new(future).await,

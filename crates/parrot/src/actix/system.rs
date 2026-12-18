@@ -250,6 +250,7 @@ impl Drop for Registration {
 #[derive(Default)]
 pub(crate) struct Registry {
     pub actors: HashMap<String, Registration>,
+    facade_failure: Weak<std::sync::OnceLock<Outcome>>,
     pub shutting_down: bool,
     stopped: bool,
     shutdown: Option<Completion>,
@@ -266,6 +267,9 @@ type RemoteSlot =
 /// the last handle starts the same owned drain as explicit shutdown. Two shared
 /// process-lifetime threads perform owned-worker cancellation joins.
 pub struct ActixActorSystem {
+    // Only the registered facade handle owns this receipt. Native handles
+    // retain the original shutdown contract for the live actor snapshot.
+    facade_failure: Option<Arc<std::sync::OnceLock<Outcome>>>,
     pub(crate) io: Option<Arc<crate::io_runtime::IoRuntime>>,
     leases: Arc<AtomicUsize>,
     cancellation: Arc<super::cancellation_executor::Reservation>,
@@ -355,6 +359,7 @@ impl WeakSystem {
             })
             .map_err(|_| ActorError::Stopped)?;
         Ok(ActixActorSystem {
+            facade_failure: None,
             io,
             leases,
             cancellation,
@@ -382,6 +387,15 @@ pub(super) fn remove_registration(
     path: &str,
     control: &Arc<ActorControl>,
 ) {
+    finish_registration(registry, path, control, None);
+}
+
+pub(super) fn finish_registration(
+    registry: &Weak<RwLock<Registry>>,
+    path: &str,
+    control: &Arc<ActorControl>,
+    root_status: Option<&Outcome>,
+) {
     if let Some(registry) = registry.upgrade() {
         let mut registry = registry.write().unwrap();
         if registry
@@ -389,7 +403,19 @@ pub(super) fn remove_registration(
             .get(path)
             .is_some_and(|entry| Arc::ptr_eq(&entry.control, control))
         {
-            registry.actors.remove(path);
+            // Linearize failure reporting with the shutdown snapshot. A root
+            // still in that snapshot already reports through actor.stop().
+            let receipt = registry.facade_failure.upgrade();
+            if !registry.shutting_down
+                && let Some(status @ Outcome::Failed(_)) = root_status
+                && let Some(slot) = &receipt
+            {
+                slot.get_or_init(|| status.clone());
+            }
+            let removed = registry.actors.remove(path);
+            drop(registry);
+            drop(removed);
+            drop(receipt);
         }
     }
 }
@@ -705,6 +731,7 @@ impl ActixActorSystem {
             settings.load_balancing.clone(),
         )?;
         Ok(Self {
+            facade_failure: None,
             io: None,
             leases: Arc::new(AtomicUsize::new(1)),
             cancellation,
@@ -1420,6 +1447,21 @@ impl ActixActorSystem {
                 .await
         })
     }
+    pub(crate) fn attach_facade(&mut self) {
+        let mut registry = self.registry.write().unwrap();
+        let receipt = registry.facade_failure.upgrade().unwrap_or_default();
+        registry.facade_failure = Arc::downgrade(&receipt);
+        self.facade_failure = Some(receipt);
+    }
+
+    pub(crate) async fn shutdown_for_facade(&self) -> Result<(), SystemError> {
+        self.clone().shutdown().await?;
+        if let Some(status) = self.facade_failure.as_ref().and_then(|slot| slot.get()) {
+            status.clone().result().map_err(SystemError::from)?;
+        }
+        Ok(())
+    }
+
     /// Close admission, stop all actors, and join only this system's workers.
     /// Concurrent callers share one owned operation; cancelling a caller does not cancel cleanup.
     pub async fn shutdown(self) -> Result<(), SystemError> {

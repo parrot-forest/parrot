@@ -8,7 +8,7 @@ use super::{
     context::ActixContext,
     lifecycle::{ActorControl, ActorExit, Outcome},
     reference::ActixActorRef,
-    system::{ActixActorSystem, Creation, Registration, creation_reply, remove_registration},
+    system::{ActixActorSystem, Creation, Registration, creation_reply, finish_registration},
 };
 use crate::{
     children::ChildLifetime,
@@ -775,6 +775,7 @@ impl ActixActorSystem {
                 source.release_creation();
             }
         }));
+        let is_root = parent.value().is_none();
         let logical = Arc::new(Logical {
             path: path.unwrap_or_else(|| {
                 parent.value().as_ref().map_or_else(
@@ -1056,8 +1057,9 @@ impl ActixActorSystem {
                 let registry_for_finish = registry.clone();
                 let path_for_finish = owner.path.clone();
                 let control_for_finish = owner.control.clone();
+                let terminal = (is_root && !first).then(|| status.clone());
                 let notification = owner.control.lifetime.finish_with(retirement, move || {
-                    remove_registration(&registry_for_finish, &path_for_finish, &control_for_finish);
+                    finish_registration(&registry_for_finish, &path_for_finish, &control_for_finish, terminal.as_ref());
                 });
                 (status, notification, reason)
             };

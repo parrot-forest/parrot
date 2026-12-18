@@ -231,6 +231,9 @@ impl ParrotActorSystem {
                     .and_then(|gateway| actix.swap_remote_gateway(gateway)),
                 ActorSystemImpl::Runtime(_) => None,
             };
+            if let ActorSystemImpl::Actix(actix) = system.value_mut() {
+                actix.attach_facade();
+            }
             *old.value_mut() = systems.insert(name.clone(), system.take());
             if set_as_default || self.default_system.read().unwrap().is_none() {
                 *self.default_system.write().unwrap() = Some(name.clone());
