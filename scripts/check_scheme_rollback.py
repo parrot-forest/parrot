@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 from check_scheme_bundle import ROOT, VM, digest, run
 
@@ -26,6 +28,41 @@ def baseline(folder):
                        stdin=script, cwd=folder / ROOT.name / "scripts", check=True)
 
 
+def check_isolated_refusal(folder, locked, replacement, name, stage):
+    """Keep every other dependency fixed, including the patched num-bigint."""
+    if name not in ("parrot-scheme", "parrot-scheme-rust"):
+        raise ValueError(name)
+    lock = locked / "user/Cargo.lock"
+    dep, = [p for p in tomllib.loads(lock.read_text())["package"] if p["name"] == name]
+    package = f"{name}-{dep['version']}"
+    original = locked / "vendor" / package
+    other = replacement / "vendor" / package
+    for dist, path in ((locked, original), (replacement, other)):
+        record = json.loads((dist / "bundle.json").read_text())["archives"][name]
+        checksum = json.loads((path / ".cargo-checksum.json").read_text())["package"]
+        if (record != dict(version=dep["version"], sha256=checksum)
+                or (dep["checksum"] == checksum) != (dist == locked)):
+            raise ValueError(f"incorrect source or unchanged checksum for {package}")
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        root = Path(tmp)
+        user = root / "user"
+        shutil.copytree(locked / "user", user)
+        vendor = root / "vendor"
+        vendor.mkdir()
+        for path in (locked / "vendor").iterdir():
+            source = other if path.name == package else path
+            (vendor / path.name).symlink_to(source.resolve(), target_is_directory=True)
+        env = dict(os.environ, CARGO_HOME=str(root / "empty"), CARGO_TARGET_DIR=str(root / "target"),
+                   CARGO_NET_OFFLINE="true", CARGO_TERM_COLOR="never")
+        result = subprocess.run(["cargo", "metadata", "--format-version", "1", "--frozen"],
+                                cwd=user, env=env, text=True, capture_output=True, timeout=120)
+        reason = f"error: checksum for `{name} v{dep['version']}` changed between lock files"
+        if (result.returncode != 101 or reason not in result.stderr.splitlines()
+                or digest(user / "Cargo.lock") != digest(lock)):
+            raise ValueError(f"{stage} did not reject {package}: {result.stderr}")
+        print("FLOW_ISOLATED_REFUSAL", stage, result.returncode, reason, flush=True)
+
+
 def restore(folder, current):
     old = folder / "old"
     versions = [json.loads((d / "bundle.json").read_text()) for d in (old, current)]
@@ -39,6 +76,9 @@ def restore(folder, current):
             or any(versions[0]["archives"][k] == versions[1]["archives"][k]
                    for k in ("parrot-scheme", "parrot-scheme-rust"))):
         raise ValueError("expected unchanged user and different package versions")
+    for stage, locked, replacement in (("upgrade", old, current), ("rollback", current, old)):
+        for name in ("parrot-scheme", "parrot-scheme-rust"):
+            check_isolated_refusal(folder, locked, replacement, name, stage)
     user = folder / "install/user"
     shutil.copytree(old / "user", user)
     env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_HOME=str(folder / "empty"))
