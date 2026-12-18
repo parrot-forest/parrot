@@ -83,7 +83,12 @@ class GateTests(unittest.TestCase):
                 gate.validate_first_use(dict(participants=users))
 
     def test_dual_platform_inventory(self):
-        gate.validate_matrix(matrix())
+        report = matrix()
+        report["scheme"][0]["command"] = ["cargo", "test"]
+        gate.validate_matrix(report)
+        report["scheme"][0]["command"] = []
+        with self.assertRaises(ValueError):
+            gate.validate_matrix(report)
 
     def test_missing_or_repeated_cells(self):
         for name in ("api", "scheme"):

@@ -68,7 +68,9 @@ def success(entry):
     for field in ("exit_code", "failed", "missing", "ignored", "filtered"):
         number = entry[field] if field == "exit_code" else entry.get(field, 0)
         require(type(number) is int and number == 0, f"{field} 缺失或异常")
-    require(nonempty(entry["command"]) and valid_hash(entry["log_sha256"]), "缺少命令或日志摘要")
+    cmd = entry["command"]
+    require((nonempty(cmd) or isinstance(cmd, list) and cmd and all(map(nonempty, cmd)))
+            and valid_hash(entry["log_sha256"]), "缺少命令或日志摘要")
 
 
 def validate_first_use(report):
@@ -252,7 +254,9 @@ def read_report(root, step, batches):
     raw = within(root, batch["report"]).read_bytes()
     require(sha(raw) == batch["sha256"], "证据摘要不符")
     report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
-    require(report["id"] == identity and report["passed"] is True and step["id"] in report["verified_steps"],
+    steps = report.get("verified_steps")
+    require(report.get("id") == identity and report.get("passed") is True
+            and isinstance(steps, list) and step["id"] in steps,
             "缺少对应小步的成功裁定")
     return report
 
@@ -301,7 +305,7 @@ def main():
     root = args.root.resolve()
     try:
         result = audit(root, load_state(root))
-    except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, IndexError) as exc:
         result = {"schema_version": 2, "passed": False, "error": str(exc)}
     payload = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.output:
