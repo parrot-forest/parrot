@@ -1,4 +1,5 @@
 """Test infrastructure must not borrow or shut down a caller's Ray cluster."""
+from contextlib import contextmanager
 from pathlib import Path
 import os
 import stat
@@ -14,6 +15,30 @@ import test_ray_adapter
 import test_admin_v2
 from parrot_protocol.ray_job import send, receive
 import ray_test_cluster
+
+
+def test_worker_seen_only_during_request_is_checked_at_retirement(monkeypatch, tmp_path):
+    baseline = (71, 100.0)
+    worker = (71, 101.5)
+    samples = iter([{baseline}, set(), {worker}, set()])
+    checked = []
+    monkeypatch.setattr(ray, 'is_initialized', lambda: False)
+    monkeypatch.setattr(ray, 'shutdown', lambda: None)
+    monkeypatch.setattr(ray_test_cluster, 'initialize', lambda *args: None)
+    monkeypatch.setattr(ray_test_cluster, 'descendants', lambda: next(samples))
+    monkeypatch.setattr(ray_test_cluster, 'live', lambda identities: checked.append(set(identities)))
+
+    @contextmanager
+    def during_request(sample):
+        assert sample() == {worker}
+        yield
+
+    root = tmp_path / 'owned'
+    with ray_test_cluster.owned_ray_cluster(ray, evidence=root, monitor=during_request):
+        pass
+    receipt = json.loads((root / 'cluster-retirement.json').read_bytes())
+    assert receipt['observed'] == [list(worker)]
+    assert receipt['ok'] and checked == [{worker}]
 
 
 @pytest.mark.parametrize('module', [test_ray_adapter, test_admin_v2])

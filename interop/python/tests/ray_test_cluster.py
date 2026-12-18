@@ -1,5 +1,5 @@
 """Owned local Ray clusters for integration tests, with retained diagnostic logs."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -48,7 +48,7 @@ def live(identities):
 
 
 @contextmanager
-def owned_ray_cluster(ray, *, evidence=None, label='cluster'):
+def owned_ray_cluster(ray, *, evidence=None, label='cluster', monitor=None):
     """Never attach to an ambient cluster or retire a previously initialized one.
 
     The synchronous test owner is exclusive within this Python process. It only
@@ -85,8 +85,15 @@ def owned_ray_cluster(ray, *, evidence=None, label='cluster'):
         initialize(ray, dict(address='local', num_cpus=2, include_dashboard=False,
             log_to_driver=False, object_store_memory=80 * 1024 * 1024,
             _temp_dir=str(alias)))
-        observed.update(descendants() - baseline)
-        yield ray
+        def sample():
+            current = descendants() - baseline
+            observed.update(current)
+            return current
+
+        sample()
+        # Some handlers start after init and retire before the final sample.
+        with monitor(sample) if monitor is not None else nullcontext():
+            yield ray
     finally:
         try:
             if starting:

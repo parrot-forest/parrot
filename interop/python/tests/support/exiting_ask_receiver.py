@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Exercise the listening gateway's socket and handler retirement in a child process."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 from parrot_protocol.ray_gw import ParrotDispatcher, RayAdminState, _ComponentRuntime, _GatewayResources, _serve_network, serve
@@ -33,7 +36,7 @@ def main():
         if phase in ('reply', 'kill-after'):
             journal('committed 7')
         if phase != 'reply':
-            (root / 'barrier').touch()
+            (root / ('entered' if phase == 'ray-graceful' else 'barrier')).touch()
             deadline = time.monotonic() + 15
             while not (root / 'release').exists():
                 if time.monotonic() >= deadline:
@@ -48,7 +51,29 @@ def main():
         import ray
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from ray_test_cluster import live, owned_ray_cluster
-        with graceful_sigterm(), owned_ray_cluster(ray, evidence=root / 'cluster'):
+        @contextmanager
+        def monitor(sample):
+            stop = threading.Event()
+
+            def witness():
+                while not (root / 'entered').exists():
+                    if stop.wait(0.01):
+                        return
+                identity = tuple(json.loads((root / 'worker.json').read_bytes()))
+                # Hold the business barrier until the driver sees this generation.
+                if identity not in sample() or not live([identity]):
+                    raise RuntimeError(f'handler is not a live cluster descendant: {identity}')
+                (root / 'barrier').touch()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                observation = executor.submit(witness)
+                try:
+                    yield
+                finally:
+                    stop.set()
+                    observation.result()
+
+        with graceful_sigterm(), owned_ray_cluster(ray, evidence=root / 'cluster', monitor=monitor):
             try:
                 serve(0, dispatcher, trace_config=config)
             except KeyboardInterrupt:
