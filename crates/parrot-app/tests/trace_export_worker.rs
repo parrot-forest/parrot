@@ -790,7 +790,16 @@ mod native_recording {
             let expected = if explicit_drain { 16 } else { 15 };
             let mut received = Vec::new();
             while received.len() < expected {
-                let request = server.next().await;
+                let request = tokio::time::timeout(Duration::from_secs(5), server.requests.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "drain={explicit_drain}, expected {expected} spans, received {}, exporter {:?}",
+                            received.len(),
+                            exporter.status()
+                        )
+                    })
+                    .expect("collector request");
                 received.extend(spans(&request.body));
                 request.reply.send(Reply::ok()).ok().unwrap();
             }
@@ -814,6 +823,28 @@ mod native_recording {
                     .unwrap()
                     .to_owned()
             };
+            let lifecycle = |kind: &str| {
+                let mut matches = received.iter().filter(|span| {
+                    span["name"] == "/user/guest-http"
+                        && attribute(span, "parrot.span.kind") == kind
+                });
+                let span = matches.next().unwrap_or_else(|| panic!("missing {kind}"));
+                assert!(matches.next().is_none(), "duplicate {kind}");
+                assert_eq!(span["status"]["code"], 1);
+                span
+            };
+            let init = lifecycle("actor_init");
+            let before_stop = lifecycle("actor_before_stop");
+            assert_eq!(init["parentSpanId"], hex(&creation.span_id()));
+            assert_eq!(before_stop["parentSpanId"], hex(&stop_root.span_id()));
+            assert_eq!(
+                named("native/construct:/user/guest-http")["parentSpanId"],
+                init["spanId"]
+            );
+            assert_eq!(
+                named("native/retire:/user/guest-http")["parentSpanId"],
+                before_stop["spanId"]
+            );
             for (phase, host_phase, trace) in [
                 ("construct", "construct", creation.trace_id()),
                 (

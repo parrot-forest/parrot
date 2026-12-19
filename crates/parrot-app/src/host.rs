@@ -73,6 +73,9 @@ parrot_api::message::inventory::collect!(ThreadPropsFactory);
 /// its waiter. Work runs on the engine's configured runtime, independently of
 /// the caller's executor. Keep that runtime alive until cleanup can finish;
 /// this does not provide an asynchronous drain of a destroyed runtime.
+///
+/// Native and Wasm artifacts also wait for engine activation before handoff.
+/// Standalone Props factories retain their own startup contract.
 #[derive(Clone)]
 pub struct ThreadPropsSpawner {
     engine: Arc<ThreadActorSystem>,
@@ -383,10 +386,19 @@ impl ParrotSpawner for ThreadPropsSpawner {
             .map_err(|error| DeployError::Config(error.to_string()))?;
         self.validate_artifact(artifact)?;
         let mut cleanup = self.cleanup.reserve(paths)?;
-        if let Some(admission) = &self.application_admission {
+        // Guest constructors acknowledge inside Actor::init. An immediate stop
+        // must not race the subsequent transition to Running and skip before_stop.
+        let gate = match (&self.application_admission, artifact) {
+            (Some(admission), _) => Some(admission.flag().clone()),
+            (None, ArtifactRef::Dylib { .. } | ArtifactRef::Wasm { .. }) => {
+                Some(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+            }
+            _ => None,
+        };
+        if let Some(gate) = gate {
             cleanup.ingress = Some(
                 self.engine
-                    .reserve_inbound_roots(paths, admission.flag().clone())
+                    .reserve_inbound_roots(paths, gate)
                     .map_err(|reason| DeployError::Engine(reason.into()))?,
             );
         }
