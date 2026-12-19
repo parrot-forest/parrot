@@ -228,8 +228,6 @@ class LiveDocumentsTest(unittest.TestCase):
                 'schema_version': 1, 'updated': '2026-11-21', 'scope_change': 'HTTP test',
                 'headline': '当前任务标题', 'current_task_id': 'T00-01', 'current_detail': '当前任务详情',
                 'boundary': 'HTTP only', 'queue': ['T00-01'], 'delivery_groups': [], 'batches': [], 'limits': [],
-                'code_layout': {'verified_at': '2026-11-21T00:00:00Z',
-                                'entries': [{'name': 'main', 'path': 'parrot/', 'role': 'source'}]},
             }), encoding='utf-8')
             (root / 'docs/late.md').write_text('first document', encoding='utf-8')
             (root / 'docs/replacement.md').write_text('replacement document', encoding='utf-8')
@@ -243,8 +241,6 @@ class LiveDocumentsTest(unittest.TestCase):
                         status = json.load(response)
                     self.assertEqual((status['current_title'], status['current_text']),
                                      ('当前任务标题', '当前任务详情'))
-                    self.assertEqual(len(status['code_layout']['entries']), 1)
-                    self.assertEqual(status['code_layout']['entries'][0]['path'], 'parrot/')
                     (root / 'docs/TASKS.md').write_text('## 当前：手工标题\n手工详情\n## 任务\n' + task,
                                                       encoding='utf-8')
                     with urlopen(status_url, timeout=5) as response:

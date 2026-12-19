@@ -288,13 +288,6 @@ def load_state(root):
         done = sum(by_id[t]["status"] == "已验证" for t in group_ids)
         delivery.append(dict(name=group["name"], value=str(done) + " / " + str(len(group_ids))))
     notes.update(scope=config["scope"], current_status=by_id[notes["current_task_id"]]["status"], delivery=delivery)
-    code_layout = notes.get("code_layout")
-    if code_layout is not None:
-        if not isinstance(code_layout, dict):
-            raise ValueError("代码目录清单必须为对象")
-        entries = code_layout.get("entries")
-        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
-            raise ValueError("代码目录清单 entries 必须为对象数组")
     batches, warnings = {}, []
     if not isinstance(notes.get("batches"), list):
         raise ValueError("验收批次须为数组")
@@ -384,8 +377,7 @@ def load_state(root):
                 scope_revision=scope["revision"], removed_tasks=removed, generated_at=now, notes=notes,
                 source_updated_at=datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(),
                 current_title=current[1].strip() if current else notes["headline"],
-                current_text=current[2].strip() if current else notes["current_detail"],
-                code_layout=code_layout, warnings=warnings,
+                current_text=current[2].strip() if current else notes["current_detail"], warnings=warnings,
                 documents=[dict(id=key, name=config["documents"][key]["name"], available=path.is_file()) for key, path in documents.items()])
 
 
