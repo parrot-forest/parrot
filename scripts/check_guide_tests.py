@@ -33,7 +33,7 @@ def parse(source, command):
     cargo = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
     cargo.add_argument('-p', '--package', required=True)
     for flag in ('locked', 'offline', 'release', 'no-default-features', 'all-features',
-                 'lib', 'tests', 'all-targets'):
+                 'lib', 'tests', 'all-targets', 'quiet', 'no-fail-fast'):
         cargo.add_argument('--' + flag, action='store_true')
     cargo.add_argument('--features', action='append', default=[])
     for kind in ('test', 'example', 'bin'):
