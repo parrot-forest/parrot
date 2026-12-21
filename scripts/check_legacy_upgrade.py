@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 
+from check_first_counter import digest
 from check_published_channels import SOURCE
 from check_api_consumer_features import CASES
 
