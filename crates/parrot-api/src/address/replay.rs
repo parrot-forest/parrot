@@ -4,7 +4,7 @@ use super::{
 use crate::{
     errors::ActorError,
     message::{BackoffStrategy, Message, RetryPolicy},
-    owned_input::{Input, call},
+    owned_input::{call, Input},
     types::BoxedFuture,
 };
 use std::{num::NonZeroU32, time::Duration};

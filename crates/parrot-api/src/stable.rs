@@ -17,7 +17,7 @@ pub use crate::typed::{
     TypedReceive,
 };
 pub use crate::typed_channel::{
-    StartupReceipt, StartupState, StartupTimeout, TypedActorLifecycle, TypedActorRef, first_start,
+    first_start, StartupReceipt, StartupState, StartupTimeout, TypedActorLifecycle, TypedActorRef,
 };
 pub use crate::typed_context::TypedContext;
 pub use crate::types::{ActorResult, BoxedFuture};
@@ -75,12 +75,12 @@ impl From<RequestDeadline> for WaitPolicy {
 /// The stable names intended for `use parrot_api::stable::prelude::*`.
 pub mod prelude {
     pub use super::{
-        ActorError, ActorPath, ActorRef, ActorRefExt, ActorResult, BoxedFuture, ExecutionOutcome,
-        FailureKind, Message, MessageEnvelope, MessageOptions, MessagePriority, ParrotMsgVariant,
-        ParrotTypedDispatch, ReplaySafety, RequestDeadline, RequestFailure, RequestStage,
-        RetirementStatus, RetryPlan, StartupReceipt, StartupState, StartupTimeout,
+        first_start, ActorError, ActorPath, ActorRef, ActorRefExt, ActorResult, BoxedFuture,
+        ExecutionOutcome, FailureKind, Message, MessageEnvelope, MessageOptions, MessagePriority,
+        ParrotMsgVariant, ParrotTypedDispatch, ReplaySafety, RequestDeadline, RequestFailure,
+        RequestStage, RetirementStatus, RetryPlan, StartupReceipt, StartupState, StartupTimeout,
         TerminationProtocol, TypedActorLifecycle, TypedActorRef, TypedAskRef, TypedContext,
-        TypedLifecycle, TypedReceive, WaitPolicy, WireReplyError, first_start,
+        TypedLifecycle, TypedReceive, WaitPolicy, WireReplyError,
     };
 }
 

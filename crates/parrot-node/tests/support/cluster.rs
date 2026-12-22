@@ -108,9 +108,8 @@ pub(crate) fn reserve_ports(count: usize) -> Vec<Option<PortReservation>> {
                     .expect("open cluster port lock");
                 // Keep the lock beyond listener release so another test process
                 // cannot reuse the port while this process still owns its cluster.
-                let result = unsafe {
-                    libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-                };
+                let result =
+                    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
                 if result != 0 {
                     continue;
                 }
