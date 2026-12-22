@@ -515,7 +515,11 @@ async fn conflict_is_rejected_before_a_trapping_component_initializer_runs() {
         let values = observed.values.lock().unwrap().clone();
         engine.shutdown_internal().await.unwrap();
         assert!(error.contains("already exists"), "{error}");
-        assert!(matches!(unoccupied, Err(parrot_app::DeployError::Artifact(_))));
+        let unoccupied_error = unoccupied.expect_err("trapping component was accepted");
+        assert!(
+            matches!(unoccupied_error.primary_error(), parrot_app::DeployError::Artifact(_)),
+            "{unoccupied_error}"
+        );
         assert!(trap_retired);
         assert_eq!(values, [13]);
     }).await.expect("initializer rejection and retirement deadline");
