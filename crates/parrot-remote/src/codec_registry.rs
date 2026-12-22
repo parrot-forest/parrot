@@ -112,8 +112,8 @@ impl CodecRegistry {
         if let Some(envelope) = msg.downcast_ref::<DatumEnvelope>() {
             let key = CodecStack::with_datum_suffix(&envelope.type_key);
             CodecStack::of_type_key(&key)?.assert_available()?;
-            let payload =
-                CodecStack::encode_datum_payload(&envelope.value).map_err(|_| ErrCode::CodecError)?;
+            let payload = CodecStack::encode_datum_payload(&envelope.value)
+                .map_err(|_| ErrCode::CodecError)?;
             return Ok((key, payload));
         }
         let key = self.key_of((*msg).type_id()).ok_or(ErrCode::NotRemotable)?;
@@ -133,8 +133,8 @@ impl CodecRegistry {
         }
         if CodecStack::is_datum_type_key(type_key) {
             CodecStack::of_type_key(type_key)?.assert_available()?;
-            let value =
-                CodecStack::decode_datum_payload(type_key, payload).map_err(|_| ErrCode::CodecError)?;
+            let value = CodecStack::decode_datum_payload(type_key, payload)
+                .map_err(|_| ErrCode::CodecError)?;
             return Ok(Box::new(DatumEnvelope {
                 type_key: type_key.to_string(),
                 value,
@@ -274,7 +274,10 @@ mod tests {
                     Box::new(SExpr::Sym("event".into())),
                     Box::new(SExpr::Str("PAY".into())),
                 ),
-                SExpr::Pair(Box::new(SExpr::Sym("amount".into())), Box::new(SExpr::Int(199))),
+                SExpr::Pair(
+                    Box::new(SExpr::Sym("amount".into())),
+                    Box::new(SExpr::Int(199)),
+                ),
             ]),
         };
         let boxed: BoxedMessage = Box::new(env.clone());
