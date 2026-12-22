@@ -137,7 +137,11 @@ async fn parallel_runner_fans_out_and_joins_in_stable_node_order() {
         .with_executor("left", Arc::new(Increment))
         .with_executor("right", Arc::new(Increment));
     let result = runner
-        .run_parallel("parallel-run", AgentValue::Integer(0), &CancellationFlag::new())
+        .run_parallel(
+            "parallel-run",
+            AgentValue::Integer(0),
+            &CancellationFlag::new(),
+        )
         .await
         .unwrap();
     assert_eq!(

@@ -85,7 +85,8 @@ async fn file_store_roundtrips_checkpoint_and_events() {
 
 #[tokio::test]
 async fn file_store_persists_idempotency_claims_and_results() {
-    let root = std::env::temp_dir().join(format!("parrot-agent-idempotency-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("parrot-agent-idempotency-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let store = FileStore::open(&root).unwrap();
     assert_eq!(

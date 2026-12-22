@@ -6,9 +6,9 @@ use parrot_agent_provider_api::{
 use parrot_agent_providers::{
     text_request, MockProvider, ProviderRegistry, ProviderRouter, RoutePolicy,
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use std::collections::BTreeSet;
 
 struct SlowProvider {
     id: String,

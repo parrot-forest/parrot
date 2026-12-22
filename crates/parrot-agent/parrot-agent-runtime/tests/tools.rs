@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use parrot_agent_core::{
-    AgentSchema, AgentValue, CapabilityPolicy, CanonicalSchema, EffectClass, ToolCall,
+    AgentSchema, AgentValue, CanonicalSchema, CapabilityPolicy, EffectClass, ToolCall,
     ToolCapabilities, ToolDefinition,
 };
 use parrot_agent_runtime::{EventBus, ToolExecutor, ToolPolicy, ToolRegistry, ToolRunner};
@@ -152,9 +152,12 @@ async fn tool_runner_enforces_capabilities_and_write_idempotency() {
     network_definition.capabilities.network = true;
     let registry = ToolRegistry::default();
     registry
-        .register(network_definition.clone(), Arc::new(EchoTool {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }))
+        .register(
+            network_definition.clone(),
+            Arc::new(EchoTool {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
         .unwrap();
     let runner = ToolRunner::new(registry).with_policy(ToolPolicy {
         capabilities: CapabilityPolicy::default(),
@@ -178,9 +181,12 @@ async fn tool_runner_enforces_capabilities_and_write_idempotency() {
     write_definition.effect_class = EffectClass::NonIdempotentWrite;
     let registry = ToolRegistry::default();
     registry
-        .register(write_definition.clone(), Arc::new(EchoTool {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }))
+        .register(
+            write_definition.clone(),
+            Arc::new(EchoTool {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
         .unwrap();
     let runner = ToolRunner::new(registry);
     let call = ToolCall {

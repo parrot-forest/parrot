@@ -2029,6 +2029,7 @@ dependencies = [
 name = "parrot-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "parrot-agent-core",
  "parrot-agent-durable",
  "parrot-agent-mcp",
@@ -2036,6 +2037,7 @@ dependencies = [
  "parrot-agent-providers",
  "parrot-agent-runtime",
  "parrot-agent-wire",
+ "tokio",
 ]
 
 [[package]]
@@ -2064,6 +2066,7 @@ dependencies = [
  "async-trait",
  "parrot-agent-core",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2109,12 +2112,14 @@ name = "parrot-agent-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parrot-actor",
  "parrot-agent-core",
  "parrot-agent-provider-api",
  "parrot-agent-providers",
  "parrot-api",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
