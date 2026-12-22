@@ -1003,11 +1003,7 @@ where
         crate::owned_input::call(|| M::extract(reply))?
     }
 
-    async fn ask_inner_reply(
-        &self,
-        msg: M,
-        timeout: Option<Duration>,
-    ) -> ActorResult<A::Reply> {
+    async fn ask_inner_reply(&self, msg: M, timeout: Option<Duration>) -> ActorResult<A::Reply> {
         let msg = crate::owned_input::call(|| M::inject(msg))?;
         let trace_context = crate::trace::TraceContext::current();
         let state = self.lifecycle.as_ref().map(|owner| owner.channel());
