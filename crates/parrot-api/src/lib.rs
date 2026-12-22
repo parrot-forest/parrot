@@ -100,6 +100,9 @@ mod receptionist_scope;
 mod remote_decode;
 pub mod runtime;
 pub mod sender;
+/// Curated API intended for new applications. Historical root exports remain
+/// available for compatibility.
+pub mod stable;
 pub mod stream;
 mod stream_dispatch;
 pub mod supervisor;

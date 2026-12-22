@@ -8,11 +8,14 @@ pub use crate::ParrotActorSystem;
 #[cfg(feature = "actor-macros")]
 pub use crate::actor;
 pub use crate::thread::{ThreadActorSystem, ThreadActorSystemConfig};
+pub use crate::typed_context::TypedContextExt;
 pub use parrot_api::{
     ActorSystemConfig, Message, MessageDerive, ParrotTypedActor, SystemError, TypedReceive,
     address::{
         ExecutionOutcome, FailureKind, RequestFailure, RequestStage, RetirementStatus, WaitPolicy,
     },
+    stable::RequestDeadline,
+    typed::TypedLifecycle,
     typed_channel::{StartupReceipt, StartupState, StartupTimeout, first_start},
     typed_context::TypedContext,
     types::{ActorResult, BoxedFuture},

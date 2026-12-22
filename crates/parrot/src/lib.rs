@@ -57,6 +57,9 @@ mod owned_payload;
 pub mod prelude;
 mod receive_timeout;
 pub mod root_cohort;
+/// Curated application-facing facade. Engine implementation modules remain
+/// available through their historical paths for compatibility.
+pub mod stable;
 mod stop_context;
 mod streams;
 mod supervision_policy;

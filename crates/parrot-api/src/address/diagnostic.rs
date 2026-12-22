@@ -80,6 +80,27 @@ impl RequestFailure {
             source,
         }
     }
+
+    /// The phase in which this request stopped.
+    pub fn stage(&self) -> RequestStage {
+        self.stage
+    }
+
+    /// Machine-readable failure category. Callers should branch on this value
+    /// instead of parsing the display string.
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    /// Whether the request was definitely rejected before admission.
+    pub fn outcome(&self) -> ExecutionOutcome {
+        self.outcome
+    }
+
+    /// The original actor error, retained for logging and source inspection.
+    pub fn source_error(&self) -> &ActorError {
+        &self.source
+    }
 }
 
 pub(crate) fn diagnosed_from<'a, R, M>(
