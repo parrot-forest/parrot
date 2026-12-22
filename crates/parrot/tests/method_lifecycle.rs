@@ -74,10 +74,12 @@ fn policy() -> OneForOneStrategy {
 async fn check(reference: WorkerRef, events: &Events) {
     let initial = first_start(&reference.0).unwrap();
     assert_eq!(initial.state(), StartupState::Accepted);
-    let requests = WorkerRequests(
+    let requests = WorkerRequests::new(
         reference.clone(),
         WaitPolicy::Within(Duration::from_millis(200)),
     );
+    assert_eq!(requests.client().path(), reference.path());
+    assert_eq!(requests.policy(), WaitPolicy::Within(Duration::from_millis(200)));
     let mut credit = requests.credit(3);
     assert!(futures::poll!(&mut credit).is_pending());
     assert_eq!(events.writes.load(Ordering::SeqCst), 0);
@@ -96,7 +98,7 @@ async fn check(reference: WorkerRef, events: &Events) {
     let stale = events.contexts.lock().unwrap()[0].clone();
     stale.stop();
     assert_eq!(reference.read().await.unwrap(), 0);
-    reference.0.stop().await.unwrap();
+    reference.stop().await.unwrap();
     assert!(matches!(
         reference.0.wait_retirement_until(Instant::now()).await,
         RetirementStatus::Retired(Ok(()))

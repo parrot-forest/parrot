@@ -343,9 +343,37 @@ pub(crate) fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStrea
         #vis struct #client(pub #api::typed_channel::TypedActorRef<#managed,#request>);
         impl #client { #(#methods)* }
 
+        impl ::core::ops::Deref for #client {
+            type Target = #api::typed_channel::TypedActorRef<#managed, #request>;
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+        impl ::core::convert::From<#api::typed_channel::TypedActorRef<#managed, #request>> for #client {
+            fn from(raw: #api::typed_channel::TypedActorRef<#managed, #request>) -> Self {
+                Self(raw)
+            }
+        }
+        impl ::core::convert::AsRef<#api::typed_channel::TypedActorRef<#managed, #request>> for #client {
+            fn as_ref(&self) -> &#api::typed_channel::TypedActorRef<#managed, #request> {
+                &self.0
+            }
+        }
+
         /// Explicit wait policy for diagnosed requests on the original reference.
         #[derive(Clone)]
         #vis struct #requests(pub #client, pub #api::address::WaitPolicy);
-        impl #requests { #(#diagnosed)* }
+        impl #requests {
+            /// Build a diagnosed request view without relying on tuple syntax.
+            pub fn new(client: #client, policy: #api::address::WaitPolicy) -> Self {
+                Self(client, policy)
+            }
+
+            /// Borrow the underlying method client.
+            pub fn client(&self) -> &#client { &self.0 }
+
+            /// Return the configured wait policy.
+            pub fn policy(&self) -> #api::address::WaitPolicy { self.1 }
+
+            #(#diagnosed)*
+        }
     })
 }

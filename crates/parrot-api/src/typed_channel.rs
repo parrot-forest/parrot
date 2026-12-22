@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::address::ActorRef;
+use crate::address::{ActorRef, FailureKind, RequestFailure, RequestStage, WaitPolicy};
 use crate::errors::ActorError;
 use crate::message::Message;
 use crate::typed::{ParrotMsgVariant, ParrotTypedDispatch};
@@ -911,8 +911,8 @@ where
     pub fn ask_diagnosed(
         &self,
         msg: M,
-        policy: crate::address::WaitPolicy,
-    ) -> BoxedFuture<'_, Result<M::Result, crate::address::RequestFailure>> {
+        policy: WaitPolicy,
+    ) -> BoxedFuture<'_, Result<M::Result, RequestFailure>> {
         self.ask_cancellable(msg, policy, std::future::pending())
     }
 
@@ -920,24 +920,11 @@ where
     pub fn ask_cancellable<'a>(
         &'a self,
         msg: M,
-        policy: crate::address::WaitPolicy,
+        policy: WaitPolicy,
         cancel: impl std::future::Future<Output = ()> + Send + 'a,
-    ) -> BoxedFuture<'a, Result<M::Result, crate::address::RequestFailure>> {
-        let bridge = TypedToDynRef {
-            inner: self.clone(),
-        };
+    ) -> BoxedFuture<'a, Result<M::Result, RequestFailure>> {
         let start = tokio::time::Instant::now();
-        let mut message = crate::owned_input::Input::new(msg);
-        Box::pin(crate::trace::capture(async move {
-            crate::address::diagnostic::diagnosed_from(
-                &bridge,
-                message.take(),
-                policy,
-                cancel,
-                start,
-            )
-            .await
-        }))
+        diagnosed_typed_from(self, msg, policy, cancel, start)
     }
 
     /// One absolute waiting budget, shared with the dynamic protocol view.
@@ -1012,6 +999,15 @@ where
         msg: M,
         timeout: Option<Duration>,
     ) -> ActorResult<M::Result> {
+        let reply = self.ask_inner_reply(msg, timeout).await?;
+        crate::owned_input::call(|| M::extract(reply))?
+    }
+
+    async fn ask_inner_reply(
+        &self,
+        msg: M,
+        timeout: Option<Duration>,
+    ) -> ActorResult<A::Reply> {
         let msg = crate::owned_input::call(|| M::inject(msg))?;
         let trace_context = crate::trace::TraceContext::current();
         let state = self.lifecycle.as_ref().map(|owner| owner.channel());
@@ -1045,7 +1041,7 @@ where
                 recv.finish(result)
             }
         }?;
-        crate::owned_input::call(|| M::extract(reply))?
+        Ok(reply)
     }
 
     async fn exchange<E>(
@@ -1141,6 +1137,65 @@ where
             )
             .await
     }
+}
+
+/// Run the diagnostic contract directly on a typed channel.
+///
+/// The dynamic `ActorRef` bridge remains available for callers that explicitly
+/// request `into_dyn()`. The typed diagnostic APIs stay on the static channel
+/// so their admission, reply and decode stages do not require a boxed message
+/// or a dynamic downcast.
+fn diagnosed_typed_from<'a, A, M>(
+    actor: &'a TypedActorRef<A, M>,
+    message: M,
+    policy: WaitPolicy,
+    cancel: impl std::future::Future<Output = ()> + Send + 'a,
+    start: tokio::time::Instant,
+) -> BoxedFuture<'a, Result<M::Result, RequestFailure>>
+where
+    A: ParrotTypedDispatch,
+    M: ParrotMsgVariant<A> + Message,
+{
+    let mut msg = crate::owned_input::Input::new(message);
+    let mut cancel = crate::owned_input::Input::new(Box::pin(cancel));
+    Box::pin(crate::trace::capture(async move {
+        let mut stage = RequestStage::Prepare;
+        let mut cancelled = false;
+        let result = {
+            let request = async {
+                let options = crate::owned_input::call(|| {
+                    crate::message::MessageOptions::for_message(msg.value())
+                })?;
+                options.validate_single_attempt()?;
+                options.validate_fifo()?;
+                let budget = policy.resolve(start, options.timeout, actor.default_timeout)?;
+                budget
+                    .wait(async {
+                        let timeout = budget.remaining()?;
+                        stage = RequestStage::Dispatch;
+                        let reply = actor.ask_inner_reply(msg.take(), timeout).await?;
+                        stage = RequestStage::Decode;
+                        crate::owned_input::call(|| M::extract(reply))?
+                    })
+                    .await
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.value_mut().as_mut() => {
+                    cancelled = true;
+                    Err(ActorError::InternalError("caller cancelled request".into()))
+                }
+                result = request => result,
+            }
+        };
+        cancel.finish(msg.finish(result)).map_err(|source| {
+            let mut error = RequestFailure::from_source(stage, source);
+            if cancelled {
+                error.kind = FailureKind::Cancelled;
+            }
+            error
+        })
+    }))
 }
 
 /// 静态轨默认 ask 超时（量级对齐动态轨系统配置默认值）。

@@ -56,7 +56,8 @@ impl Counter {
 }
 
 async fn exercise(client: CounterRef, actor: Counter) {
-    let path = client.0.path().to_owned();
+    let path = client.path().to_owned();
+    assert!(client.is_alive());
     client.add(2).await.unwrap();
     assert_eq!(client.read().await.unwrap(), 2);
     client.add(3).await.unwrap();
@@ -66,7 +67,7 @@ async fn exercise(client: CounterRef, actor: Counter) {
         client.describe("ok".into(), 7).await.unwrap(),
         format!("{path}:ok:7:5")
     );
-    client.0.stop().await.unwrap();
+    client.stop().await.unwrap();
     assert!(client.read().await.is_err());
     assert_eq!(*actor.0.lock().unwrap(), [path, "5".to_string()]);
 }
@@ -76,9 +77,9 @@ async fn verify_replacement(old: CounterRef, fresh: CounterRef) {
     assert_eq!(fresh.credit(7).await.unwrap(), 7);
     assert!(old.add(10).await.is_err());
     assert!(old.credit(30).await.is_err());
-    old.0.stop().await.unwrap();
+    old.stop().await.unwrap();
     assert_eq!(fresh.read().await.unwrap(), 7);
-    fresh.0.stop().await.unwrap();
+    fresh.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -89,13 +90,13 @@ async fn methods_thread() {
         .spawn_typed::<_, CounterRequest>(CounterManaged::from(actor.clone()), "/counter")
         .await
         .unwrap();
-    let old = CounterRef(raw);
+    let old = CounterRef::from(raw);
     exercise(old.clone(), actor).await;
     let fresh = system
         .spawn_typed::<_, CounterRequest>(CounterManaged::from(Counter::default()), "/counter")
         .await
         .unwrap();
-    verify_replacement(old, CounterRef(fresh)).await;
+    verify_replacement(old, CounterRef::from(fresh)).await;
     system.shutdown_internal().await.unwrap();
 }
 
@@ -111,12 +112,12 @@ async fn methods_actix() {
         .spawn_typed::<_, CounterRequest>(CounterManaged::from(actor.clone()), "/counter")
         .await
         .unwrap();
-    let old = CounterRef(raw);
+    let old = CounterRef::from(raw);
     exercise(old.clone(), actor).await;
     let fresh = system
         .spawn_typed::<_, CounterRequest>(CounterManaged::from(Counter::default()), "/counter")
         .await
         .unwrap();
-    verify_replacement(old, CounterRef(fresh)).await;
+    verify_replacement(old, CounterRef::from(fresh)).await;
     system.as_ref().clone().shutdown().await.unwrap();
 }
