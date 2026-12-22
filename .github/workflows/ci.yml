@@ -2,14 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, scheme-rust-check]
   pull_request:
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  PARROT_SCHEME_REVISION: 3a51e9f6868adaa798cf1025701a9d749f0b71b5
+  PARROT_SCHEME_REVISION: ef48c20274cf44d6ce41808362fdf1dd059ce6ad
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
 # the queue. Default-branch runs are never cancelled once started.

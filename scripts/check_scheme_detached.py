@@ -34,8 +34,8 @@ name="existing-user"
 version="0.0.0"
 edition="2024"
 [dependencies]
-parrot-actor="=0.1.0"
-parrot-api="=0.1.0"
+parrot-actor="=0.1.1"
+parrot-api="=0.1.1"
 tokio={version="1",features=["macros","rt-multi-thread","sync","time"]}
 """)
     env = dict(os.environ, CARGO_HOME=str(work / "empty"), CARGO_NET_OFFLINE="true",

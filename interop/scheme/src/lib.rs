@@ -1,17 +1,54 @@
 //! Optional in-process Scheme host. Only register trusted code.
 //! Every invocation gets a fresh VM and a closed set of capabilities.
+mod actor_lib;
 mod authority;
+mod capability;
 mod chain;
+mod codec;
+mod component;
+mod config_dsl;
+mod datum_bridge;
+mod eval_service;
+mod failure;
+mod launcher;
 mod metrics;
+mod resident;
+pub use actor_lib::{
+    ActorCapabilityMask, ActorCommand, ActorHostBackend, LocalActorBackend,
+    build_parrot_actor_library, build_parrot_component_library,
+};
 pub use authority::Grant;
+pub use capability::{
+    CapabilityHandle, CapabilityPayload, CapabilityRegistry, HandleKind, actor_host_type,
+    timer_host_type,
+};
+pub use codec::{FromDatum, HasSchema, ToDatum};
+pub use parrot_scheme_derive::SchemeValue;
+pub use component::{SchemeComponentHost, SchemeComponentSpec};
+pub use config_dsl::{CanonicalValue, ConfigLevel, ConfigLoader, LoadedConfig, datum_to_canonical};
+pub use datum_bridge::{
+    DATUM_SUFFIX, MAX_DATUM_DEPTH, MAX_DATUM_WIRE_BYTES, alist_get, alist_pair, datum_i64,
+    parse_portable_sexpr, render_portable_sexpr, validate_portable_sexpr1,
+};
+pub use eval_service::{EvalRequest, EvalResponse, EvalServiceConfig, ParrotEvalService};
+pub use failure::Failure;
+pub use launcher::{LauncherConfig, SchemeActorLauncher};
+pub use library::{AdmittedLibrarySet, AdmittedModule, LibraryMemberSpec, ReadyLibrarySet, ReadyModule};
 pub use metrics::Metrics;
+pub use resident::{
+    Command, DatumRequest, ParrotSchemeActor, ParrotSystemBackend, Reply as ActorReply,
+    SchemeActor, SchemeActorConfig, Status,
+};
+pub use value::ProtocolProfile;
+pub use runtime::{
+    HostOptions, SharedTemplate, VmExecutionMode, build_shared_template, default_shared_template,
+};
 use parrot_api::trace::TraceContext;
 use tokio_util::sync::CancellationToken;
 mod contract;
 mod drain;
 pub use drain::Usage;
 mod library;
-pub use library::{AdmittedModule, ReadyModule};
 mod entry;
 mod runtime;
 pub use contract::{Access, Binding, Contract, Schema};
@@ -22,7 +59,10 @@ use parrot_api::{
     typed::{ParrotMsgVariant, ParrotTypedDispatch},
     typed_channel::TypedActorRef,
 };
-pub use parrot_scheme_rust::{Datum, Number};
+pub use parrot_scheme_rust::{
+    CompiledCacheStats, Datum, EngineSecurityPolicy, Limits, NativeFunction, NativeLibrary, Number,
+    SecurityMode, VmMode, VmTemplate, VmTemplateConfig,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -333,21 +373,64 @@ impl Registry {
         )
     }
 
+    /// Bind a generic byte-payload heterogeneous actor (Dylib / Wasm / Remote / Erlang / Python)
+    /// without coupling Scheme to the target's language or runtime ABI.
+    pub fn bytes_actor<'a, F, Fut>(&mut self, key: impl Into<Binding<'a>>, handler: F) -> Result<()>
+    where
+        F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        let mut binding = key.into();
+        if binding.contract.input == Schema::Portable {
+            binding.contract.input = Schema::Bytes;
+        }
+        if binding.contract.output == Schema::Portable {
+            binding.contract.output = Schema::Bytes;
+        }
+        self.bind(
+            binding,
+            Mode::Ask,
+            Handler::Async(Arc::new(move |ctx, value| {
+                let Datum::Bytevector(bytes) = value else {
+                    return Box::pin(std::future::ready(Err(Error::InvalidValue)));
+                };
+                let fut = handler(bytes);
+                Box::pin(async move {
+                    ctx.remaining()?;
+                    let reply = fut.await?;
+                    Ok(Datum::Bytevector(reply))
+                })
+            })),
+        )
+    }
+
     /// A host owns a generation. Shutdown invalidates all contexts issued by it.
     pub fn build(self) -> Host {
         self.for_tenant("default").expect("valid default tenant")
     }
 
+    /// Build a host with explicit `HostOptions` (Shared/Isolated mode, L0–L3 policy,
+    /// error recovery, capability mask, extra native libraries).
+    pub fn build_with_options(self, options: HostOptions) -> Result<Host> {
+        self.for_tenant_with_options("default", options)
+    }
+
     pub fn for_tenant(self, tenant: &str) -> Result<Host> {
+        self.for_tenant_with_options(tenant, HostOptions::default())
+    }
+
+    pub fn for_tenant_with_options(self, tenant: &str, options: HostOptions) -> Result<Host> {
         if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
             return Err(Error::InvalidKey);
         }
+        let runtime = runtime::HostRuntime::new(options)?;
         Ok(Host {
             generation: Arc::new(authority::Generation {
                 tenant: tenant.into(),
                 counters: Default::default(),
             }),
             ops: Arc::new(self.0),
+            runtime,
             closed: CancellationToken::new(),
             usage: watch::channel(Usage::default()).0,
         })
@@ -358,6 +441,7 @@ pub struct Host {
     usage: watch::Sender<Usage>,
     generation: Arc<authority::Generation>,
     ops: Arc<BTreeMap<String, Operation>>,
+    runtime: Arc<runtime::HostRuntime>,
     closed: CancellationToken,
 }
 
@@ -365,6 +449,16 @@ impl Host {
     /// Only the trusted host can inspect all bindings.
     pub fn describe(&self, key: &str) -> Option<(Mode, &Contract)> {
         self.ops.get(key).map(|op| (op.mode, &op.contract))
+    }
+
+    /// Inspect compilation cache hit/miss/eviction statistics for this host.
+    pub fn compiled_cache_stats(&self) -> CompiledCacheStats {
+        self.runtime.cache_stats()
+    }
+
+    /// Active VM execution mode (`Shared` or `Isolated`).
+    pub fn vm_mode(&self) -> VmExecutionMode {
+        self.runtime.options.mode
     }
 
     pub fn scope(&self, keys: &[&str], deadline: Instant) -> Result<Context> {
@@ -391,6 +485,7 @@ pub struct Context {
     in_call: bool,
     quota: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ops: Arc<BTreeMap<String, Operation>>,
+    runtime: Arc<runtime::HostRuntime>,
     closed: CancellationToken,
     generation: Arc<authority::Generation>,
     allowed: BTreeMap<String, String>,

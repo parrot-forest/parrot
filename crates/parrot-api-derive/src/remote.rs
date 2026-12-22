@@ -4,38 +4,61 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, DeriveInput, LitStr};
 
-fn explicit_key(attrs: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
+struct RemoteOpts {
+    key: Option<LitStr>,
+    datum: bool,
+}
+
+fn parse_remote_opts(attrs: &[syn::Attribute]) -> syn::Result<RemoteOpts> {
     let mut key = None;
+    let mut datum: Option<bool> = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("remote")) {
         let mut found = false;
         attr.parse_nested_meta(|nested| {
-            if !nested.path.is_ident("key") {
-                return Err(nested.error("unknown remote option; expected key = \"bin:...\" or \"pb:...\""));
+            if nested.path.is_ident("key") {
+                if key.is_some() {
+                    return Err(nested.error("duplicate remote key"));
+                }
+                let value: LitStr = nested.value()?.parse()?;
+                let text = value.value();
+                let body = text.strip_prefix("bin:").or_else(|| text.strip_prefix("pb:"));
+                if body.is_none_or(str::is_empty)
+                    || text.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || text.len() > u16::MAX as usize
+                {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        "remote key must have a bin: or pb: prefix and a nonempty name, contain no whitespace/control characters, and fit in 65535 UTF-8 bytes",
+                    ));
+                }
+                key = Some(value);
+                found = true;
+                Ok(())
+            } else if nested.path.is_ident("datum") {
+                if datum.is_some() {
+                    return Err(nested.error("duplicate remote datum option"));
+                }
+                let value: syn::LitBool = nested.value()?.parse()?;
+                datum = Some(value.value);
+                found = true;
+                Ok(())
+            } else {
+                Err(nested.error(
+                    "unknown remote option; expected key = \"bin:...\" | \"pb:...\" or datum = true|false",
+                ))
             }
-            if key.is_some() {
-                return Err(nested.error("duplicate remote key"));
-            }
-            let value: LitStr = nested.value()?.parse()?;
-            let text = value.value();
-            let body = text.strip_prefix("bin:").or_else(|| text.strip_prefix("pb:"));
-            if body.is_none_or(str::is_empty)
-                || text.chars().any(|c| c.is_whitespace() || c.is_control())
-                || text.len() > u16::MAX as usize
-            {
-                return Err(syn::Error::new(value.span(), "remote key must have a bin: or pb: prefix and a nonempty name, contain no whitespace/control characters, and fit in 65535 UTF-8 bytes"));
-            }
-            key = Some(value);
-            found = true;
-            Ok(())
         })?;
         if !found {
             return Err(syn::Error::new_spanned(
                 attr,
-                "expected remote(key = \"...\")",
+                "expected remote(key = \"...\") or remote(datum = true)",
             ));
         }
     }
-    Ok(key)
+    Ok(RemoteOpts {
+        key,
+        datum: datum.unwrap_or(false),
+    })
 }
 
 fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -47,7 +70,9 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "RemoteMessage inventory requires a concrete type; wrap each generic instantiation in a non-generic message with its own wire key",
         ));
     }
-    let explicit = explicit_key(&input.attrs)?;
+    let opts = parse_remote_opts(&input.attrs)?;
+    let explicit = opts.key;
+    let datum_enabled = opts.datum;
     let protobuf = explicit
         .as_ref()
         .is_some_and(|key| key.value().starts_with("pb:"));
@@ -76,6 +101,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     Ok(quote! {
         impl #api::message::RemoteMessage for #name #where_clause {
             const TYPE_KEY: &'static str = #key;
+            const DATUM_ENABLED: bool = #datum_enabled;
         }
 
         #api::message::inventory::submit! {
@@ -139,6 +165,26 @@ mod tests {
             let err = expand(syn::parse_str(item).unwrap()).unwrap_err();
             assert!(err.to_string().contains("wrap each generic instantiation"));
         }
+    }
+
+    #[test]
+    fn accepts_datum_option_and_rejects_duplicates() {
+        let ok1: DeriveInput =
+            syn::parse_str("#[remote(key = \"bin:app.Order#v1\", datum = true)] struct Order;")
+                .unwrap();
+        let expanded1 = expand(ok1).unwrap().to_string();
+        assert!(expanded1.contains("DATUM_ENABLED : bool = true"));
+
+        let ok2: DeriveInput = syn::parse_str("#[remote(datum = true)] struct Event;").unwrap();
+        let expanded2 = expand(ok2).unwrap().to_string();
+        assert!(expanded2.contains("DATUM_ENABLED : bool = true"));
+
+        let dup: DeriveInput =
+            syn::parse_str("#[remote(datum = true, datum = false)] struct Bad;").unwrap();
+        assert!(expand(dup).is_err());
+
+        let non_bool: DeriveInput = syn::parse_str("#[remote(datum = 1)] struct Bad2;").unwrap();
+        assert!(expand(non_bool).is_err());
     }
 
     #[test]

@@ -9,9 +9,15 @@ pub enum Schema {
     Portable,
     Bool,
     I64,
+    F64,
+    Rational,
     Text,
+    Symbol,
     Bytes,
     List(Box<Schema>),
+    Vector(Box<Schema>),
+    Optional(Box<Schema>),
+    OneOf(Vec<Schema>),
     /// Ordered list of two-element (string, value) lists. Versioned by operation key.
     Record(Vec<(String, Schema)>),
 }
@@ -22,7 +28,17 @@ impl Schema {
             return Err(Error::Limit);
         }
         match self {
-            Self::List(inner) => inner.validate(depth + 1)?,
+            Self::List(inner) | Self::Vector(inner) | Self::Optional(inner) => {
+                inner.validate(depth + 1)?
+            }
+            Self::OneOf(options) => {
+                if options.is_empty() || options.len() > 64 {
+                    return Err(Error::Limit);
+                }
+                for opt in options {
+                    opt.validate(depth + 1)?;
+                }
+            }
             Self::Record(fields) => {
                 let mut seen = BTreeSet::new();
                 if fields.len() > 1365 {
@@ -42,16 +58,34 @@ impl Schema {
 
     pub(crate) fn accepts(&self, value: &Datum) -> bool {
         match (self, value) {
-            (Self::Portable, _) | (Self::I64, Datum::Number(_)) |
-            (Self::Text, Datum::String(_)) | (Self::Bool, Datum::Boolean(_)) |
-            (Self::Bytes, Datum::Bytevector(_)) => true,
-            (Self::List(schema), Datum::List(items, None)) => items.iter().all(|v| schema.accepts(v)),
-            (Self::Record(fields), Datum::List(items, None)) =>
-                fields.len() == items.len() && fields.iter().zip(items).all(|((name, schema), pair)| {
-                    let Datum::List(pair, None) = pair else { return false };
-                    matches!(pair.as_slice(), [Datum::String(key), v] if key == name && schema.accepts(v))
-                }),
-            _ => false
+            (Self::Portable, _)
+            | (Self::I64, Datum::Number(_))
+            | (Self::F64, Datum::Number(_))
+            | (Self::Rational, Datum::Number(_))
+            | (Self::Text, Datum::String(_))
+            | (Self::Symbol, Datum::Symbol(_))
+            | (Self::Bool, Datum::Boolean(_))
+            | (Self::Bytes, Datum::Bytevector(_)) => true,
+            (Self::List(schema), Datum::List(items, None)) => {
+                items.iter().all(|v| schema.accepts(v))
+            }
+            (Self::Vector(schema), Datum::Vector(items)) => items.iter().all(|v| schema.accepts(v)),
+            (Self::Optional(schema), Datum::Boolean(false)) => {
+                let _ = schema;
+                true
+            }
+            (Self::Optional(schema), other) => schema.accepts(other),
+            (Self::OneOf(options), other) => options.iter().any(|opt| opt.accepts(other)),
+            (Self::Record(fields), Datum::List(items, None)) => {
+                fields.len() == items.len()
+                    && fields.iter().zip(items).all(|((name, schema), pair)| {
+                        let Datum::List(pair, None) = pair else {
+                            return false;
+                        };
+                        matches!(pair.as_slice(), [Datum::String(key), v] if key == name && schema.accepts(v))
+                    })
+            }
+            _ => false,
         }
     }
 }

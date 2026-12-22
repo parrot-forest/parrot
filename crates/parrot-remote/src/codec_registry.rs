@@ -12,8 +12,20 @@ use parrot_api::types::BoxedMessage;
 
 use crate::codec::CodecStack;
 use crate::error::ErrCode;
+use crate::sexpr::SExpr;
 
 pub use parrot_api::message::{serde_remote_deserialize, serde_remote_serialize};
+
+/// Wire 1.0 `+datum` 通用消息信封（L0 `DATA_ONLY` 纯数据，不依赖任何 Scheme VM）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatumEnvelope {
+    pub type_key: String,
+    pub value: SExpr,
+}
+
+impl parrot_api::Message for DatumEnvelope {
+    type Result = DatumEnvelope;
+}
 
 #[derive(Clone)]
 pub struct CodecEntry {
@@ -95,7 +107,15 @@ impl CodecRegistry {
     }
 
     /// 编码出口：TypeId → TYPE_KEY → encode。未注册 → NotRemotable（RC6：不发帧）。
+    /// 支持 `DatumEnvelope` 自动走 Parrot S-Expr 1.0 (`+datum`) 编码管线。
     pub fn encode_outgoing(&self, msg: &BoxedMessage) -> Result<(String, Vec<u8>), ErrCode> {
+        if let Some(envelope) = msg.downcast_ref::<DatumEnvelope>() {
+            let key = CodecStack::with_datum_suffix(&envelope.type_key);
+            CodecStack::of_type_key(&key)?.assert_available()?;
+            let payload =
+                CodecStack::encode_datum_payload(&envelope.value).map_err(|_| ErrCode::CodecError)?;
+            return Ok((key, payload));
+        }
         let key = self.key_of((*msg).type_id()).ok_or(ErrCode::NotRemotable)?;
         let entry = self.get(key).expect("key→entry invariant");
         let stack = CodecStack::of_type_key(key)?;
@@ -105,10 +125,22 @@ impl CodecRegistry {
     }
 
     /// 解码入口：type_key → decode。未知键 → UnknownTypeKey（两端不一致）。
+    /// 若 type_key 以 `+datum` 结尾且未显式覆盖，自动走 L0 `sexpr` 解码为 `DatumEnvelope`。
     pub fn decode_incoming(&self, type_key: &str, payload: &[u8]) -> Result<BoxedMessage, ErrCode> {
-        let entry = self.get(type_key).ok_or(ErrCode::UnknownTypeKey)?;
-        CodecStack::of_type_key(type_key)?.assert_available()?;
-        (entry.decode)(payload).map_err(|_| ErrCode::CodecError)
+        if let Some(entry) = self.get(type_key) {
+            CodecStack::of_type_key(type_key)?.assert_available()?;
+            return (entry.decode)(payload).map_err(|_| ErrCode::CodecError);
+        }
+        if CodecStack::is_datum_type_key(type_key) {
+            CodecStack::of_type_key(type_key)?.assert_available()?;
+            let value =
+                CodecStack::decode_datum_payload(type_key, payload).map_err(|_| ErrCode::CodecError)?;
+            return Ok(Box::new(DatumEnvelope {
+                type_key: type_key.to_string(),
+                value,
+            }) as BoxedMessage);
+        }
+        Err(ErrCode::UnknownTypeKey)
     }
 }
 
@@ -230,5 +262,27 @@ mod tests {
         let bytes = serde_remote_serialize(&n).unwrap();
         let back: Nested = serde_remote_deserialize(&bytes).unwrap();
         assert_eq!(back, n);
+    }
+
+    #[test]
+    fn datum_envelope_routes_through_codec_registry_without_scheme_vm() {
+        let r = registry_with_test_msgs();
+        let env = DatumEnvelope {
+            type_key: "bin:merak.fsm.Fire#v1".into(),
+            value: SExpr::List(vec![
+                SExpr::Pair(
+                    Box::new(SExpr::Sym("event".into())),
+                    Box::new(SExpr::Str("PAY".into())),
+                ),
+                SExpr::Pair(Box::new(SExpr::Sym("amount".into())), Box::new(SExpr::Int(199))),
+            ]),
+        };
+        let boxed: BoxedMessage = Box::new(env.clone());
+        let (wire_key, payload) = r.encode_outgoing(&boxed).unwrap();
+        assert_eq!(wire_key, "bin:merak.fsm.Fire#v1+datum");
+        let decoded = r.decode_incoming(&wire_key, &payload).unwrap();
+        let back = decoded.downcast_ref::<DatumEnvelope>().unwrap();
+        assert_eq!(back.type_key, wire_key);
+        assert_eq!(back.value, env.value);
     }
 }

@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.64.0"
 name = "parrot-rumqttc"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["tekjar <raviteja@bytebeam.io>", "Parrot Forest Contributors"]
 exclude = [
     "/.cargo_vcs_info.json",

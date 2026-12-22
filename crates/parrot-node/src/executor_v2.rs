@@ -1050,6 +1050,7 @@ fn validate(command: &ComponentDeploy) -> Result<(), Failure> {
         AdminArtifactRef::Props { .. }
             | AdminArtifactRef::Wasm { .. }
             | AdminArtifactRef::Dylib { .. }
+            | AdminArtifactRef::Scheme { .. }
     ) {
         return Err((
             v2_err::DIALECT_MISMATCH,
@@ -1077,6 +1078,19 @@ fn validate(command: &ComponentDeploy) -> Result<(), Failure> {
             if digest.len() > 71 || uri.len() > 8192 =>
         {
             return Err(bad("artifact metadata exceeds byte limit"))
+        }
+        AdminArtifactRef::Scheme {
+            entry,
+            digest,
+            security,
+            uri,
+        } if entry.is_empty()
+            || entry.len() > 1024
+            || digest.len() > 71
+            || security.as_ref().is_some_and(|s| s.len() > 64)
+            || uri.as_ref().is_some_and(|u| u.len() > 8192) =>
+        {
+            return Err(bad("scheme artifact metadata exceeds byte limit"))
         }
         _ => {}
     }

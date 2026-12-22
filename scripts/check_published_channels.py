@@ -84,7 +84,7 @@ def run(base, published):
               'tokio = { version = "1", features = ["macros", "rt"] }']
     for package, path in [("parrot-actor", "crates/parrot"), ("parrot-api", "crates/parrot-api"),
                           ("parrot-flume", "vendor/flume")]:
-        value = '"=0.1.0"' if published else '{ path = ' + json.dumps(str(ROOT / path)) + ' }'
+        value = '"=0.1.1"' if published else '{ path = ' + json.dumps(str(ROOT / path)) + ' }'
         config.append(f"{package} = {value}")
     (folder / "Cargo.toml").write_text("\n".join(config) + "\n")
     (folder / "tests/channels.rs").write_text(SOURCE)
