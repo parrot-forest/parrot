@@ -2026,6 +2026,110 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-agent"
+version = "0.1.0"
+dependencies = [
+ "parrot-agent-core",
+ "parrot-agent-durable",
+ "parrot-agent-mcp",
+ "parrot-agent-provider-api",
+ "parrot-agent-providers",
+ "parrot-agent-runtime",
+ "parrot-agent-wire",
+]
+
+[[package]]
+name = "parrot-agent-cli"
+version = "0.1.0"
+dependencies = [
+ "parrot-agent",
+]
+
+[[package]]
+name = "parrot-agent-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-agent-durable"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-agent-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-agent-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-actor",
+ "parrot-agent-core",
+ "parrot-agent-provider-api",
+ "parrot-api",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-agent-provider-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-agent-core",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parrot-agent-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-agent-core",
+ "parrot-agent-provider-api",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-actor",
+ "parrot-agent-core",
+ "parrot-agent-provider-api",
+ "parrot-agent-providers",
+ "parrot-api",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-agent-wire"
+version = "0.1.0"
+dependencies = [
+ "parrot-agent-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parrot-api"
 version = "0.1.0"
 dependencies = [

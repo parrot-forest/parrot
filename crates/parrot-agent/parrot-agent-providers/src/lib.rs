@@ -1,0 +1,302 @@
+//! Provider implementations that compose the abstract Provider SPI.
+
+use async_trait::async_trait;
+use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
+use parrot_agent_provider_api::{
+    FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
+    ProviderId, Usage, charge_usage,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::time::{sleep, timeout};
+
+pub type SharedProvider = Arc<dyn Provider>;
+
+#[derive(Default, Clone)]
+pub struct ProviderRegistry {
+    providers: Arc<Mutex<HashMap<ProviderId, SharedProvider>>>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RegistryError {
+    #[error("provider id is empty")]
+    EmptyId,
+    #[error("provider {0} is not registered")]
+    NotFound(String),
+    #[error("provider {0} is already registered")]
+    Duplicate(String),
+}
+
+impl ProviderRegistry {
+    pub fn register(&self, provider: SharedProvider) -> Result<(), RegistryError> {
+        if provider.id().trim().is_empty() {
+            return Err(RegistryError::EmptyId);
+        }
+        let mut providers = self
+            .providers
+            .lock()
+            .expect("provider registry mutex poisoned");
+        if providers.contains_key(provider.id()) {
+            return Err(RegistryError::Duplicate(provider.id().into()));
+        }
+        providers.insert(provider.id().into(), provider);
+        Ok(())
+    }
+    pub fn get(&self, id: &str) -> Result<SharedProvider, RegistryError> {
+        self.providers
+            .lock()
+            .expect("provider registry mutex poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RegistryError::NotFound(id.into()))
+    }
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .providers
+            .lock()
+            .expect("provider registry mutex poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RoutePolicy {
+    pub preferred: Vec<String>,
+    pub max_attempts: u32,
+    pub backoff: Duration,
+    pub request_timeout: Option<Duration>,
+    pub budget: parrot_agent_core::UsageBudget,
+    pub allowed_providers: std::collections::BTreeSet<String>,
+}
+impl Default for RoutePolicy {
+    fn default() -> Self {
+        Self {
+            preferred: Vec::new(),
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            request_timeout: Some(Duration::from_secs(120)),
+            budget: Default::default(),
+            allowed_providers: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RouteError {
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+    #[error("no provider supports requested input")]
+    NoProvider,
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+}
+
+#[derive(Clone)]
+pub struct ProviderRouter {
+    registry: ProviderRegistry,
+    policy: RoutePolicy,
+}
+impl ProviderRouter {
+    pub fn new(registry: ProviderRegistry, policy: RoutePolicy) -> Self {
+        Self { registry, policy }
+    }
+    pub async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, RouteError> {
+        let mut candidates = Vec::new();
+        for id in &self.policy.preferred {
+            if let Ok(provider) = self.registry.get(id) {
+                candidates.push(provider);
+            }
+        }
+        for id in self.registry.ids() {
+            if !self.policy.preferred.contains(&id) {
+                candidates.push(self.registry.get(&id)?);
+            }
+        }
+        candidates.retain(|provider| provider.capabilities().supports_parts(&request.messages));
+        candidates.retain(|provider| {
+            self.policy.allowed_providers.is_empty()
+                || self.policy.allowed_providers.contains(provider.id())
+        });
+        if request.output_schema.is_some() {
+            candidates.retain(|provider| provider.capabilities().structured_output);
+        }
+        if !request.tools.is_empty() {
+            candidates.retain(|provider| provider.capabilities().tool_calling);
+        }
+        if candidates.is_empty() {
+            return Err(RouteError::NoProvider);
+        }
+        let attempts = self.policy.max_attempts.max(1);
+        let mut last = None;
+        let mut totals = parrot_agent_core::UsageTotals::default();
+        for attempt in 0..attempts {
+            for provider in &candidates {
+                let request = request.clone();
+                let result = match self
+                    .policy
+                    .request_timeout
+                    .or_else(|| provider.default_timeout())
+                {
+                    Some(limit) => match timeout(limit, provider.complete(request)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(ProviderError::Timeout),
+                    },
+                    None => provider.complete(request).await,
+                };
+                match result {
+                    Ok(response) => {
+                        charge_usage(&mut totals, self.policy.budget, &response.usage)?;
+                        return Ok(response);
+                    }
+                    Err(error) if error.retryable() => {
+                        last = Some(error);
+                    }
+                    Err(error) => return Err(RouteError::Provider(error)),
+                }
+            }
+            if attempt + 1 < attempts {
+                sleep(self.policy.backoff.saturating_mul(attempt + 1)).await;
+            }
+        }
+        Err(RouteError::Provider(last.unwrap_or(
+            ProviderError::Unavailable("all providers failed".into()),
+        )))
+    }
+
+    pub async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<Vec<parrot_agent_provider_api::ProviderEvent>, RouteError> {
+        let mut candidates = Vec::new();
+        for id in &self.policy.preferred {
+            if let Ok(provider) = self.registry.get(id) {
+                candidates.push(provider);
+            }
+        }
+        for id in self.registry.ids() {
+            if !self.policy.preferred.contains(&id) {
+                candidates.push(self.registry.get(&id)?);
+            }
+        }
+        candidates.retain(|provider| {
+            provider.capabilities().supports_parts(&request.messages)
+                && provider.capabilities().streaming
+                && (self.policy.allowed_providers.is_empty()
+                    || self.policy.allowed_providers.contains(provider.id()))
+        });
+        if candidates.is_empty() {
+            return Err(RouteError::NoProvider);
+        }
+        let provider = &candidates[0];
+        match self
+            .policy
+            .request_timeout
+            .or_else(|| provider.default_timeout())
+        {
+            Some(limit) => Ok(timeout(limit, provider.stream(request))
+                .await
+                .map_err(|_| RouteError::Provider(ProviderError::Timeout))??),
+            None => Ok(provider.stream(request).await?),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MockProvider {
+    id: String,
+    capabilities: ProviderCapabilities,
+    responses: Arc<Mutex<Vec<Result<ModelResponse, ProviderError>>>>,
+    calls: Arc<Mutex<usize>>,
+}
+impl MockProvider {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            capabilities: ProviderCapabilities {
+                text_input: true,
+                text_output: true,
+                structured_output: true,
+                tool_calling: true,
+                streaming: true,
+                ..Default::default()
+            },
+            responses: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+        }
+    }
+    pub fn with_capabilities(mut self, capabilities: ProviderCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+    pub fn push_response(&self, response: Result<ModelResponse, ProviderError>) {
+        self.responses
+            .lock()
+            .expect("mock provider mutex poisoned")
+            .push(response);
+    }
+    pub fn call_count(&self) -> usize {
+        *self.calls.lock().expect("mock provider mutex poisoned")
+    }
+    pub fn response(
+        request: &ModelRequest,
+        text: impl Into<String>,
+        provider_id: impl Into<String>,
+    ) -> ModelResponse {
+        ModelResponse {
+            request_id: request.request_id.clone(),
+            provider_id: provider_id.into(),
+            message: ChatMessage::text(MessageRole::Assistant, text),
+            structured: None,
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for MockProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.capabilities
+    }
+    async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError> {
+        *self.calls.lock().expect("mock provider mutex poisoned") += 1;
+        if let Some(result) = self
+            .responses
+            .lock()
+            .expect("mock provider mutex poisoned")
+            .pop()
+        {
+            return result;
+        }
+        Ok(Self::response(&request, "mock", self.id.clone()))
+    }
+}
+
+pub fn text_request(request_id: impl Into<String>, text: impl Into<String>) -> ModelRequest {
+    ModelRequest {
+        request_id: request_id.into(),
+        model: "mock".into(),
+        messages: vec![ChatMessage::text(MessageRole::User, text)],
+        tools: Vec::new(),
+        output_schema: None,
+        max_tokens: None,
+        temperature: None,
+        metadata: Default::default(),
+    }
+}
+
+pub fn has_media(message: &ChatMessage) -> bool {
+    message
+        .parts
+        .iter()
+        .any(|part| !matches!(part, ContentPart::Text { .. }))
+}

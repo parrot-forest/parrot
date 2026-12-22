@@ -1,0 +1,19 @@
+[package]
+name = "parrot-agent-mcp"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "MCP protocol contracts and session actor boundary for Parrot Agent"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-agent-core = { path = "../parrot-agent-core" }
+parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }
+parrot-api = { path = "../../parrot-api" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+parrot = { package = "parrot-actor", path = "../../parrot" }

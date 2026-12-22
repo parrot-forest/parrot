@@ -1,0 +1,22 @@
+[package]
+name = "parrot-agent"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Parrot Agent facade"
+
+[dependencies]
+parrot-agent-core = { path = "../parrot-agent-core" }
+parrot-agent-durable = { path = "../parrot-agent-durable" }
+parrot-agent-mcp = { path = "../parrot-agent-mcp" }
+parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }
+parrot-agent-providers = { path = "../parrot-agent-providers" }
+parrot-agent-runtime = { path = "../parrot-agent-runtime" }
+parrot-agent-wire = { path = "../parrot-agent-wire" }
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "parrot-agent-wire"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Versioned wire envelope for Parrot Agent"
+
+[dependencies]
+parrot-agent-core = { path = "../parrot-agent-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

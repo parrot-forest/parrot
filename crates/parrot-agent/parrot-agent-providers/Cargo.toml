@@ -1,0 +1,16 @@
+[package]
+name = "parrot-agent-providers"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Provider registry, routing and test providers for Parrot Agent"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-agent-core = { path = "../parrot-agent-core" }
+parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -1,0 +1,181 @@
+use async_trait::async_trait;
+use parrot::thread::{ThreadActorSystem, ThreadContext};
+use parrot_agent_core::AgentValue;
+use parrot_agent_mcp::{
+    ActorMcpTransport, McpActorRequest, McpActorResponse, McpCapabilities, McpError, McpNotification,
+    McpRequest, McpResponse, McpServer, McpSession, McpTransport, MemoryTransport,
+    RetryingTransport,
+};
+use parrot_api::{
+    actor::{Actor, ActorState, EmptyConfig},
+    address::ActorRef,
+    errors::ActorError,
+    types::{ActorResult, BoxedFuture, BoxedMessage},
+};
+use std::sync::{Arc, Mutex};
+
+struct FakeTransport {
+    seen: Arc<Mutex<Vec<McpRequest>>>,
+}
+#[async_trait]
+impl McpTransport for FakeTransport {
+    async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        self.seen.lock().unwrap().push(request.clone());
+        match request {
+            McpRequest::Initialize {
+                protocol_version, ..
+            } => Ok(McpResponse::Initialized {
+                protocol_version,
+                capabilities: McpCapabilities::default(),
+            }),
+            McpRequest::ToolsCall { .. } => Ok(McpResponse::ToolResult {
+                content: Vec::new(),
+                structured: Some(AgentValue::Text("ok".into())),
+                is_error: false,
+            }),
+            McpRequest::CompletionComplete { .. } => Ok(McpResponse::Completion {
+                values: vec!["completed".into()],
+                total: Some(1),
+            }),
+            _ => Ok(McpResponse::Empty),
+        }
+    }
+    async fn notify(&self, _notification: McpNotification) -> Result<(), McpError> {
+        Ok(())
+    }
+    async fn close(&self) -> Result<(), McpError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn session_requires_initialize_and_maps_tool_call() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut session = McpSession::new(FakeTransport { seen: seen.clone() });
+    assert!(matches!(
+        session.call_tool("echo", AgentValue::Null).await,
+        Err(McpError::NotInitialized)
+    ));
+    assert!(matches!(
+        session
+            .request(McpRequest::ToolsList { cursor: None })
+            .await,
+        Err(McpError::NotInitialized)
+    ));
+    session
+        .initialize("2025-06-18", McpCapabilities::default())
+        .await
+        .unwrap();
+    let response = session
+        .call_tool("echo", AgentValue::Text("hi".into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        McpResponse::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        session.complete("prompt", "par").await.unwrap(),
+        McpResponse::Completion { values, .. } if values == vec!["completed"]
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+struct McpEchoActor;
+impl Actor for McpEchoActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let request = message
+                .downcast::<McpActorRequest>()
+                .map_err(|_| ActorError::MessageHandlingError("unknown MCP request".into()))?;
+            let response = match request.request {
+                McpRequest::Initialize {
+                    protocol_version,
+                    capabilities,
+                } => McpResponse::Initialized {
+                    protocol_version,
+                    capabilities,
+                },
+                McpRequest::ToolsList { .. } => McpResponse::Tools {
+                    tools: Vec::new(),
+                    next_cursor: None,
+                },
+                _ => McpResponse::Empty,
+            };
+            Ok(Box::new(McpActorResponse { response }) as BoxedMessage)
+        })
+    }
+}
+
+#[tokio::test]
+async fn actor_transport_roundtrips_over_parrot_mailbox() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(McpEchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let transport = ActorMcpTransport::new(actor.clone_boxed());
+    let mut session = McpSession::new(transport);
+    session
+        .initialize("2025-06-18", McpCapabilities::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.list_tools(None).await.unwrap(),
+        McpResponse::Tools { .. }
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+struct MemoryServer;
+#[async_trait]
+impl McpServer for MemoryServer {
+    async fn handle(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        match request {
+            McpRequest::Initialize {
+                protocol_version,
+                capabilities,
+            } => Ok(McpResponse::Initialized {
+                protocol_version,
+                capabilities,
+            }),
+            McpRequest::ToolsCall { .. } => Ok(McpResponse::ToolResult {
+                content: Vec::new(),
+                structured: Some(AgentValue::Text("memory".into())),
+                is_error: false,
+            }),
+            _ => Ok(McpResponse::Empty),
+        }
+    }
+
+    async fn notify(&self, _notification: McpNotification) -> Result<(), McpError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn memory_transport_and_retrying_decorator_preserve_protocol_boundary() {
+    let transport = MemoryTransport::new(Arc::new(MemoryServer));
+    let retrying = RetryingTransport::new(transport, 1, std::time::Duration::from_millis(1));
+    let mut session = McpSession::new(retrying);
+    session
+        .initialize("2025-06-18", McpCapabilities::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.call_tool("echo", AgentValue::Null).await.unwrap(),
+        McpResponse::ToolResult { is_error: false, .. }
+    ));
+}
