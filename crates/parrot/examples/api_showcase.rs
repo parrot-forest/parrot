@@ -10,9 +10,9 @@ fn main() {
 #[cfg(feature = "actor-macros")]
 mod enabled {
     use parrot::stable::{
-        ActorRef, ActorRefExt, ActorResult, BoxedFuture, Message, ParrotMsgVariant,
-        ParrotTypedActor, ParrotTypedDispatch, RequestDeadline, ThreadActorSystem, TypedContext,
-        TypedReceive, WaitPolicy,
+        ActorRef, ActorResult, BoxedFuture, Message, ParrotMsgVariant, ParrotTypedActor,
+        ParrotTypedDispatch, RequestDeadline, ThreadActorSystem, TypedContext, TypedReceive,
+        WaitPolicy,
     };
     use parrot::{actor, api::types::BoxedMessage};
 
@@ -41,14 +41,14 @@ mod enabled {
         }
     }
 
-    struct Ping(u64);
+    pub struct Ping(pub u64);
     impl Message for Ping {
         type Result = u64;
     }
 
     #[derive(ParrotTypedActor)]
     #[ParrotTypedActor(msgs(Ping))]
-    struct DerivedCounter(u64);
+    pub struct DerivedCounter(pub u64);
 
     impl TypedReceive<Ping> for DerivedCounter {
         fn receive_typed(&mut self, message: Ping) -> BoxedFuture<'_, ActorResult<u64>> {
