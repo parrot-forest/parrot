@@ -131,18 +131,18 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
     manifest = folder / "Cargo.toml"
     manifest.write_text(BASE + (WIRE if wire else LOCAL))
     env = dict(os.environ, CARGO_NET_OFFLINE="true")
+    config_parts = []
     if runtime == "project":
-        config = folder / ".cargo"
-        config.mkdir()
-        (config / "config.toml").write_text(
+        config_parts.append(
             '[patch.crates-io]\ntokio = {path=' + json.dumps(str(ROOT/"vendor/tokio")) + '}\n')
     if registry:
-        home = folder.parent.parent / "cargo"
-        home.mkdir(exist_ok=True)
-        (home / "config.toml").write_text(
+        config_parts.append(
             '[source.crates-io]\nreplace-with = "candidate"\n'
             '[source.candidate]\nlocal-registry = ' + json.dumps(str(registry)) + '\n')
-        env["CARGO_HOME"] = str(home)
+    if config_parts:
+        config = folder / ".cargo"
+        config.mkdir()
+        (config / "config.toml").write_text("\n".join(config_parts))
     keys = [name for name in inputs if (name == "consumer") == wire]
     for name in keys:
         (tests / (name + ".rs")).write_bytes(inputs[name])
