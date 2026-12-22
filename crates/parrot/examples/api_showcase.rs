@@ -11,8 +11,8 @@ fn main() {
 mod enabled {
     use parrot::stable::{
         ActorRef, ActorRefExt, ActorResult, BoxedFuture, Message, ParrotMsgVariant,
-        ParrotTypedActor, ParrotTypedDispatch, RequestDeadline, ThreadActorSystem, TypedActorRef,
-        TypedContext, TypedReceive, WaitPolicy,
+        ParrotTypedActor, ParrotTypedDispatch, RequestDeadline, ThreadActorSystem, TypedContext,
+        TypedReceive, WaitPolicy,
     };
     use parrot::{actor, api::types::BoxedMessage};
 
@@ -25,7 +25,8 @@ mod enabled {
 
     #[actor(message = Command, state = u64)]
     impl MethodCounter {
-        async fn pre_start(&self, _context: &TypedContext) -> ActorResult<u64> {
+        async fn pre_start(&self, #[context] context: &TypedContext) -> ActorResult<u64> {
+            let _ = context.path();
             Ok(0)
         }
 
