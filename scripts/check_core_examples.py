@@ -11,6 +11,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# This example is an integration driver. Its real run is covered by the Ray
+# gateway contract, while the inventory check verifies that its CLI is usable.
+EXAMPLE_ARGS = {'ray_proto_batch': ['--help']}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -49,9 +53,10 @@ def main():
     cases = {}
     for name, binary in sorted(programs.items()):
         log = output / (name + '.log')
+        command = [sys.executable, ROOT / 'scripts/with_timeout.py', '30', binary,
+                   *EXAMPLE_ARGS.get(name, ())]
         with log.open('w') as sink:
-            run = subprocess.run([sys.executable, ROOT / 'scripts/with_timeout.py', '30', binary],
-                                 cwd=ROOT, stdout=sink, stderr=subprocess.STDOUT)
+            run = subprocess.run(command, cwd=ROOT, stdout=sink, stderr=subprocess.STDOUT)
         cases[name] = dict(exit_code=run.returncode, executable=str(binary), source=targets[name],
                            sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                            log_sha256=hashlib.sha256(log.read_bytes()).hexdigest())

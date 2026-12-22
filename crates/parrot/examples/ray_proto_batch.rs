@@ -79,8 +79,13 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let mut args = std::env::args().skip(1);
-    let port: u16 = args
-        .next()
+    let first_arg = args.next();
+    if matches!(first_arg.as_deref(), Some("--help") | Some("-h")) {
+        println!("usage: ray_proto_batch <gateway-port> <batch-start>");
+        println!("Runs the protobuf batch against an already running Ray gateway.");
+        return Ok(());
+    }
+    let port: u16 = first_arg
         .ok_or_else(|| anyhow::anyhow!("missing port"))?
         .parse()?;
     let first: u64 = args
