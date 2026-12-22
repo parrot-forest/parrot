@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use parrot_agent_core::{
-    AgentSchema, AgentValue, CanonicalSchema, EffectClass, ToolCall, ToolCapabilities,
-    ToolDefinition,
+    AgentSchema, AgentValue, CapabilityPolicy, CanonicalSchema, EffectClass, ToolCall,
+    ToolCapabilities, ToolDefinition,
 };
-use parrot_agent_runtime::{EventBus, ToolExecutor, ToolRegistry, ToolRunner};
+use parrot_agent_runtime::{EventBus, ToolExecutor, ToolPolicy, ToolRegistry, ToolRunner};
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -141,6 +141,60 @@ async fn tool_runner_enforces_definition_timeout() {
         runner.call(call).await,
         Err(parrot_agent_runtime::ToolRuntimeError::Tool(
             parrot_agent_core::ToolError::TimedOut
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn tool_runner_enforces_capabilities_and_write_idempotency() {
+    let mut network_definition = definition();
+    network_definition.name = "network".into();
+    network_definition.capabilities.network = true;
+    let registry = ToolRegistry::default();
+    registry
+        .register(network_definition.clone(), Arc::new(EchoTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .unwrap();
+    let runner = ToolRunner::new(registry).with_policy(ToolPolicy {
+        capabilities: CapabilityPolicy::default(),
+        ..Default::default()
+    });
+    let call = ToolCall {
+        call_id: "denied".into(),
+        tool: network_definition,
+        input: AgentValue::Null,
+        messages: Vec::new(),
+        metadata: BTreeMap::new(),
+        idempotency_key: None,
+    };
+    assert!(matches!(
+        runner.call(call).await,
+        Err(parrot_agent_runtime::ToolRuntimeError::PermissionDenied(_))
+    ));
+
+    let mut write_definition = definition();
+    write_definition.name = "write".into();
+    write_definition.effect_class = EffectClass::NonIdempotentWrite;
+    let registry = ToolRegistry::default();
+    registry
+        .register(write_definition.clone(), Arc::new(EchoTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .unwrap();
+    let runner = ToolRunner::new(registry);
+    let call = ToolCall {
+        call_id: "write".into(),
+        tool: write_definition,
+        input: AgentValue::Null,
+        messages: Vec::new(),
+        metadata: BTreeMap::new(),
+        idempotency_key: None,
+    };
+    assert!(matches!(
+        runner.call(call).await,
+        Err(parrot_agent_runtime::ToolRuntimeError::Tool(
+            parrot_agent_core::ToolError::InvalidInput(_)
         ))
     ));
 }

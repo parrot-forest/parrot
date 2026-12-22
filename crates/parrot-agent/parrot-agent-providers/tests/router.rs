@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use parrot_agent_core::UsageBudget;
 use parrot_agent_provider_api::{
     ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
 };
@@ -7,6 +8,7 @@ use parrot_agent_providers::{
 };
 use std::sync::Arc;
 use std::time::Duration;
+use std::collections::BTreeSet;
 
 struct SlowProvider {
     id: String,
@@ -124,4 +126,45 @@ async fn router_falls_back_after_provider_timeout() {
         .await
         .unwrap();
     assert_eq!(response.provider_id, "fallback");
+}
+
+#[tokio::test]
+async fn router_enforces_provider_allow_list_and_usage_budget() {
+    let provider = Arc::new(MockProvider::new("allowed"));
+    let registry = ProviderRegistry::default();
+    registry.register(provider).unwrap();
+
+    let mut denied = BTreeSet::new();
+    denied.insert("different".into());
+    let router = ProviderRouter::new(
+        registry.clone(),
+        RoutePolicy {
+            allowed_providers: denied,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        router.complete(text_request("r5", "denied")).await,
+        Err(parrot_agent_providers::RouteError::NoProvider)
+    ));
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert("allowed".into());
+    let router = ProviderRouter::new(
+        registry,
+        RoutePolicy {
+            allowed_providers: allowed,
+            budget: UsageBudget {
+                max_calls: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        router.complete(text_request("r6", "budget")).await,
+        Err(parrot_agent_providers::RouteError::Provider(
+            ProviderError::BudgetExceeded(_)
+        ))
+    ));
 }

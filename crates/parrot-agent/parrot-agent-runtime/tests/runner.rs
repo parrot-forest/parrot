@@ -95,6 +95,68 @@ async fn runner_executes_mailbox_independent_nodes_in_order() {
 }
 
 #[tokio::test]
+async fn parallel_runner_fans_out_and_joins_in_stable_node_order() {
+    let s = schema("parallel");
+    let parallel_graph = GraphDefinition {
+        id: "parallel".into(),
+        version: 1,
+        input_schema: s.clone(),
+        state_schema: s.clone(),
+        output_schema: s.clone(),
+        nodes: ["start", "left", "right"]
+            .into_iter()
+            .map(|id| NodeDefinition {
+                id: id.into(),
+                kind: NodeKind::Transform,
+                input_schema: s.clone(),
+                output_schema: s.clone(),
+                state_reads: Vec::new(),
+                state_writes: Vec::new(),
+                timeout_ms: None,
+                metadata: BTreeMap::new(),
+            })
+            .collect(),
+        edges: vec![
+            EdgeDefinition {
+                from: "start".into(),
+                to: "right".into(),
+                condition: EdgeCondition::Always,
+            },
+            EdgeDefinition {
+                from: "start".into(),
+                to: "left".into(),
+                condition: EdgeCondition::Always,
+            },
+        ],
+        budgets: GraphBudget::default(),
+        metadata: BTreeMap::new(),
+    };
+    let runner = GraphRunner::new(parallel_graph)
+        .unwrap()
+        .with_executor("start", Arc::new(Increment))
+        .with_executor("left", Arc::new(Increment))
+        .with_executor("right", Arc::new(Increment));
+    let result = runner
+        .run_parallel("parallel-run", AgentValue::Integer(0), &CancellationFlag::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.output,
+        AgentValue::List(vec![AgentValue::Integer(2), AgentValue::Integer(2)])
+    );
+    assert_eq!(result.steps, 3);
+    let completed = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            parrot_agent_core::AgentEvent::NodeCompleted { node_id, .. } => Some(node_id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completed, vec!["start", "left", "right"]);
+}
+
+#[tokio::test]
 async fn run_actor_tracks_completion_and_cancel_boundary() {
     let runner = GraphRunner::new(graph())
         .unwrap()

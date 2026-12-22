@@ -182,3 +182,15 @@ async fn memory_transport_and_retrying_decorator_preserve_protocol_boundary() {
         }
     ));
 }
+
+#[tokio::test]
+async fn retrying_transport_reconnects_after_disconnect() {
+    let transport = MemoryTransport::new(Arc::new(MemoryServer));
+    transport.disconnect();
+    let retrying = RetryingTransport::new(transport, 1, std::time::Duration::ZERO);
+    let mut session = McpSession::new(retrying);
+    session
+        .initialize("2025-06-18", McpCapabilities::default())
+        .await
+        .unwrap();
+}

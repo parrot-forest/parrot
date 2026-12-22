@@ -173,6 +173,11 @@ pub enum McpError {
 pub trait McpTransport: Send + Sync {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError>;
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError>;
+    /// Re-establish a disconnected transport before a bounded retry.
+    /// Transports that do not need an explicit handshake can keep the default.
+    async fn reconnect(&self) -> Result<(), McpError> {
+        Ok(())
+    }
     async fn close(&self) -> Result<(), McpError>;
 }
 
@@ -222,6 +227,10 @@ impl McpTransport for MemoryTransport {
         }
         self.server.notify(notification).await
     }
+    async fn reconnect(&self) -> Result<(), McpError> {
+        self.reconnect();
+        Ok(())
+    }
     async fn close(&self) -> Result<(), McpError> {
         self.disconnect();
         Ok(())
@@ -254,6 +263,7 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
             match self.inner.request(request.clone()).await {
                 Err(McpError::Disconnected) if attempts < self.retries => {
                     attempts += 1;
+                    self.inner.reconnect().await?;
                     sleep(self.delay).await;
                 }
                 result => return result,
@@ -266,6 +276,7 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
             match self.inner.notify(notification.clone()).await {
                 Err(McpError::Disconnected) if attempts < self.retries => {
                     attempts += 1;
+                    self.inner.reconnect().await?;
                     sleep(self.delay).await;
                 }
                 result => return result,
@@ -284,6 +295,9 @@ impl<T: McpTransport + ?Sized> McpTransport for Box<T> {
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
         (**self).notify(notification).await
+    }
+    async fn reconnect(&self) -> Result<(), McpError> {
+        (**self).reconnect().await
     }
     async fn close(&self) -> Result<(), McpError> {
         (**self).close().await
