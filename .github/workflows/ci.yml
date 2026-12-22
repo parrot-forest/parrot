@@ -9,7 +9,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  PARROT_SCHEME_REVISION: fa2ef592dcaeea61bfc6d760b68a1024e86d3901
+  PARROT_SCHEME_REVISION: 0b7df7c383ec9961ba35e189d2b1069b7a8489ac
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
 # the queue. Default-branch runs are never cancelled once started.
