@@ -6,7 +6,10 @@ use parrot_agent::core::{
     NodeDefinition, NodeKind,
 };
 use parrot_agent::durable::{Checkpoint, CheckpointStore, FileStore};
-use parrot_agent::mcp::{McpCapabilities, McpError, McpNotification, McpRequest, McpResponse, McpServer, McpSession, MemoryTransport};
+use parrot_agent::mcp::{
+    McpCapabilities, McpError, McpNotification, McpRequest, McpResponse, McpServer, McpSession,
+    MemoryTransport,
+};
 use parrot_agent::prelude::*;
 use parrot_agent::wire::{WireEnvelope, WIRE_VERSION};
 use std::collections::BTreeMap;
@@ -28,7 +31,10 @@ impl NodeExecutor for Increment {
             AgentValue::Integer(value) => AgentValue::Integer(value + 1),
             value => value,
         };
-        Ok(NodeResult { output, events: Vec::new() })
+        Ok(NodeResult {
+            output,
+            events: Vec::new(),
+        })
     }
 }
 
@@ -77,9 +83,13 @@ struct ShowcaseMcp;
 impl McpServer for ShowcaseMcp {
     async fn handle(&self, request: McpRequest) -> Result<McpResponse, McpError> {
         match request {
-            McpRequest::Initialize { protocol_version, capabilities } => {
-                Ok(McpResponse::Initialized { protocol_version, capabilities })
-            }
+            McpRequest::Initialize {
+                protocol_version,
+                capabilities,
+            } => Ok(McpResponse::Initialized {
+                protocol_version,
+                capabilities,
+            }),
             McpRequest::ToolsCall { .. } => Ok(McpResponse::ToolResult {
                 content: Vec::new(),
                 structured: Some(AgentValue::Text("ok".into())),
@@ -88,7 +98,9 @@ impl McpServer for ShowcaseMcp {
             _ => Ok(McpResponse::Empty),
         }
     }
-    async fn notify(&self, _notification: McpNotification) -> Result<(), McpError> { Ok(()) }
+    async fn notify(&self, _notification: McpNotification) -> Result<(), McpError> {
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -115,8 +127,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let transport = MemoryTransport::new(Arc::new(ShowcaseMcp));
     let mut session = McpSession::new(transport);
-    session.initialize("2025-06-18", McpCapabilities::default()).await?;
-    let mcp = session.call_tool("echo", AgentValue::Text("hello".into())).await?;
+    session
+        .initialize("2025-06-18", McpCapabilities::default())
+        .await?;
+    let mcp = session
+        .call_tool("echo", AgentValue::Text("hello".into()))
+        .await?;
     let wire = WireEnvelope {
         version: WIRE_VERSION,
         request_id: "showcase-request".into(),
@@ -127,8 +143,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let roundtrip = WireEnvelope::<AgentValue>::decode(&wire.encode()?)?;
     assert_eq!(roundtrip.payload, AgentValue::Integer(3));
-    assert!(matches!(mcp, McpResponse::ToolResult { is_error: false, .. }));
+    assert!(matches!(
+        mcp,
+        McpResponse::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
     let _ = std::fs::remove_dir_all(root);
-    println!("H0-H5 showcase graph={:?} mcp=ok durable=file wire=v{}", result.output, WIRE_VERSION);
+    println!(
+        "H0-H5 showcase graph={:?} mcp=ok durable=file wire=v{}",
+        result.output, WIRE_VERSION
+    );
     Ok(())
 }

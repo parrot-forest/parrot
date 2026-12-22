@@ -70,7 +70,9 @@ impl FileStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|error| StoreError::Failure(error.to_string()))?;
-        Ok(Self { root: Arc::new(root) })
+        Ok(Self {
+            root: Arc::new(root),
+        })
     }
 
     fn path(&self, prefix: &str, key: &str) -> PathBuf {
@@ -92,7 +94,8 @@ impl FileStore {
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|error| StoreError::Failure(error.to_string()))?;
         let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        std::fs::write(&temporary, bytes).map_err(|error| StoreError::Failure(error.to_string()))?;
+        std::fs::write(&temporary, bytes)
+            .map_err(|error| StoreError::Failure(error.to_string()))?;
         std::fs::rename(&temporary, path).map_err(|error| StoreError::Failure(error.to_string()))
     }
 }

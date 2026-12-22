@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use parrot::thread::{ThreadActorSystem, ThreadContext};
 use parrot_agent_core::AgentValue;
 use parrot_agent_mcp::{
-    ActorMcpTransport, McpActorRequest, McpActorResponse, McpCapabilities, McpError, McpNotification,
-    McpRequest, McpResponse, McpServer, McpSession, McpTransport, MemoryTransport,
+    ActorMcpTransport, McpActorRequest, McpActorResponse, McpCapabilities, McpError,
+    McpNotification, McpRequest, McpResponse, McpServer, McpSession, McpTransport, MemoryTransport,
     RetryingTransport,
 };
 use parrot_api::{
@@ -176,6 +176,9 @@ async fn memory_transport_and_retrying_decorator_preserve_protocol_boundary() {
         .unwrap();
     assert!(matches!(
         session.call_tool("echo", AgentValue::Null).await.unwrap(),
-        McpResponse::ToolResult { is_error: false, .. }
+        McpResponse::ToolResult {
+            is_error: false,
+            ..
+        }
     ));
 }

@@ -211,19 +211,13 @@ impl MemoryTransport {
 #[async_trait]
 impl McpTransport for MemoryTransport {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
-        if !self
-            .connected
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.connected.load(std::sync::atomic::Ordering::Acquire) {
             return Err(McpError::Disconnected);
         }
         self.server.handle(request).await
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
-        if !self
-            .connected
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.connected.load(std::sync::atomic::Ordering::Acquire) {
             return Err(McpError::Disconnected);
         }
         self.server.notify(notification).await
@@ -333,9 +327,9 @@ impl<T: McpTransport> McpSession<T> {
                 self.capabilities = Some(capabilities.clone());
                 Ok(capabilities)
             }
-            McpResponse::Initialized { .. } => Err(McpError::Protocol(
-                "MCP protocol version mismatch".into(),
-            )),
+            McpResponse::Initialized { .. } => {
+                Err(McpError::Protocol("MCP protocol version mismatch".into()))
+            }
             _ => Err(McpError::Protocol("initialize response mismatch".into())),
         }
     }

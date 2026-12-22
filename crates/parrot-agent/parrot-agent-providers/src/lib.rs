@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
 use parrot_agent_provider_api::{
-    FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
-    ProviderId, Usage, charge_usage,
+    charge_usage, FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities,
+    ProviderError, ProviderId, Usage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

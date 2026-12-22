@@ -1,5 +1,7 @@
 use parrot_agent_core::{AgentEvent, AgentValue, RunState};
-use parrot_agent_durable::{Checkpoint, CheckpointStore, EventStore, FileStore, MemoryStore, StoreError};
+use parrot_agent_durable::{
+    Checkpoint, CheckpointStore, EventStore, FileStore, MemoryStore, StoreError,
+};
 
 #[tokio::test]
 async fn memory_store_enforces_checkpoint_versions_and_keeps_event_order() {

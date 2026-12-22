@@ -102,7 +102,10 @@ impl UsageTotals {
     }
 }
 
-pub fn validate_tool_effect(tool: &ToolDefinition, has_idempotency_key: bool) -> Result<(), ToolError> {
+pub fn validate_tool_effect(
+    tool: &ToolDefinition,
+    has_idempotency_key: bool,
+) -> Result<(), ToolError> {
     if matches!(tool.effect_class, EffectClass::NonIdempotentWrite) && !has_idempotency_key {
         return Err(ToolError::InvalidInput(
             "non-idempotent tools require an idempotency key".into(),

@@ -23,8 +23,8 @@ pub use session::{
     SessionId, Turn, TurnId,
 };
 pub use tools::{
-    ActorToolAdapter, ActorToolRequest, ActorToolResponse, ToolExecutor, ToolRegistry, ToolRunner,
-    ToolPolicy, ToolRuntimeError,
+    ActorToolAdapter, ActorToolRequest, ActorToolResponse, ToolExecutor, ToolPolicy, ToolRegistry,
+    ToolRunner, ToolRuntimeError,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -321,7 +321,12 @@ impl GraphRunner {
                     .cloned()
                     .ok_or_else(|| RuntimeError::MissingExecutor(node.id.clone()));
                 let node = node.clone();
-                let step = steps + 1 + level.iter().position(|item| item.id == node.id).unwrap_or(0) as u32;
+                let step = steps
+                    + 1
+                    + level
+                        .iter()
+                        .position(|item| item.id == node.id)
+                        .unwrap_or(0) as u32;
                 async move {
                     let executor = executor?;
                     let step_id = format!("{run}:step:{step}:{}", node.id);
@@ -338,12 +343,14 @@ impl GraphRunner {
                     };
                     let execution = executor.execute(&node, context);
                     let result = match node.timeout() {
-                        Some(limit) => tokio::time::timeout(limit, execution).await.map_err(|_| {
-                            RuntimeError::Node {
-                                node: node.id.clone(),
-                                reason: "node timeout".into(),
-                            }
-                        })?,
+                        Some(limit) => {
+                            tokio::time::timeout(limit, execution).await.map_err(|_| {
+                                RuntimeError::Node {
+                                    node: node.id.clone(),
+                                    reason: "node timeout".into(),
+                                }
+                            })?
+                        }
                         None => Ok(execution.await),
                     }?
                     .map_err(|error| RuntimeError::Node {
@@ -397,7 +404,9 @@ impl GraphRunner {
             for (node, _, _) in completed {
                 for edge in self.graph.edges.iter().filter(|edge| edge.from == node.id) {
                     if condition_matches(&edge.condition, &state.value) {
-                        if let Some(target) = self.graph.nodes.iter().find(|item| item.id == edge.to) {
+                        if let Some(target) =
+                            self.graph.nodes.iter().find(|item| item.id == edge.to)
+                        {
                             next.insert(target.id.clone(), target.clone());
                         }
                     }
