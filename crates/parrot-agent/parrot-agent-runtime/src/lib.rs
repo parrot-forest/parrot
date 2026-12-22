@@ -351,7 +351,7 @@ impl GraphRunner {
                             }),
                         },
                         None => execution.await,
-                    }?
+                    }
                     .map_err(|error| RuntimeError::Node {
                         node: node.id.clone(),
                         reason: error.to_string(),
