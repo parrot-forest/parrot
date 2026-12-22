@@ -73,18 +73,18 @@ edition = "2024"
 version = "0.1.0"
 
 [dependencies]
-tokio = {version = "1", features = ["macros", "rt-multi-thread", "time", "sync"]}
-parrot-api-derive = "=0.1.0"
+tokio = {{version = "1", features = ["macros", "rt-multi-thread", "time", "sync"]}}
+parrot-api-derive = "={version}"
 """
-LOCAL = """parrot-api = "=0.1.0"
-parrot-actor = "=0.1.0"
-parrot-flume = "=0.1.0"
+LOCAL = """parrot-api = "={version}"
+parrot-actor = "={version}"
+parrot-flume = "={version}"
 actix = "0.13"
 futures = "0.3"
 """
-WIRE = """actor-api = {package="parrot-api", version="=0.1.0", default-features=false}
-serde = {version="1", features=["derive"], optional=true}
-prost = {version="0.14.4", optional=true}
+WIRE = """actor-api = {{package="parrot-api", version="={version}", default-features=false}}
+serde = {{version="1", features=["derive"], optional=true}}
+prost = {{version="0.14.4", optional=true}}
 [features]
 remote = ["actor-api/remote", "dep:serde"]
 remote-protobuf = ["remote", "actor-api/remote-protobuf", "dep:prost"]
@@ -122,6 +122,16 @@ def test_command(profile, release):
     return command
 
 
+def candidate_version(registry):
+    """Read the version staged for the candidate parrot packages."""
+    index = registry / "index" / "pa" / "rr" / "parrot-actor"
+    entries = [json.loads(line) for line in index.read_bytes().splitlines() if line]
+    versions = [entry["vers"] for entry in entries if not entry.get("yanked")]
+    if len(versions) != 1:
+        raise ValueError(f"expected one candidate parrot-actor version, found {versions}")
+    return versions[0]
+
+
 def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks, warm=False):
     import tomllib
     from check_first_counter import digest
@@ -129,7 +139,8 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
     tests = folder / "tests"
     tests.mkdir(parents=True)
     manifest = folder / "Cargo.toml"
-    manifest.write_text(BASE + (WIRE if wire else LOCAL))
+    version = candidate_version(registry) if registry else "0.1.0"
+    manifest.write_text(BASE.format(version=version) + (WIRE if wire else LOCAL).format(version=version))
     env = dict(os.environ, CARGO_NET_OFFLINE="true")
     if runtime == "project":
         config = folder / ".cargo"
@@ -182,7 +193,11 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
         names = verify(output, len(required), required)
     else:
         names = verify(output, sum(COUNTS[key] for key in keys), ACTOR_TESTS)
-    return dict(manifest=digest(manifest), sources={k:digest(tests/(k+".rs")) for k in keys},
+    manifest_bytes = manifest.read_bytes()
+    if version != "0.1.0":
+        manifest_bytes = manifest_bytes.replace(f"={version}".encode(), b"=0.1.0")
+    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    return dict(manifest=manifest_digest, sources={k:digest(tests/(k+".rs")) for k in keys},
                 lock=digest(lock), tests=names, archives=checksums, command=command,
                 tokio=tokio["version"], runtime=runtime, release=release)
 
