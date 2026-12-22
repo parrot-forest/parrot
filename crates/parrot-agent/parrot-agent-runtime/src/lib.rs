@@ -327,6 +327,8 @@ impl GraphRunner {
                         .iter()
                         .position(|item| item.id == node.id)
                         .unwrap_or(0) as u32;
+                let run = run.clone();
+                let base_state = base_state.clone();
                 async move {
                     let executor = executor?;
                     let step_id = format!("{run}:step:{step}:{}", node.id);
