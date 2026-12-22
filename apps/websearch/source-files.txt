@@ -132,6 +132,7 @@
 644 apps/websearch/tests/run_launcher_integration.py
 644 apps/websearch/tests/run_manifest_integration.py
 644 apps/websearch/tests/run_portable_host.py
+644 apps/websearch/tests/run_request_deadlines.py
 644 apps/websearch/tests/run_shutdown_integration.py
 644 apps/websearch/tests/run_tutorial_integration.py
 644 apps/websearch/tests/shutdown_process.rs
@@ -151,6 +152,7 @@
 644 crates/parrot-abi/src/lib.rs
 644 crates/parrot-abi/src/loader.rs
 644 crates/parrot-abi/src/loader/artifact.rs
+644 crates/parrot-abi/src/loader/artifact/upgrade.rs
 644 crates/parrot-abi/src/loader/lifecycle.rs
 644 crates/parrot-api-consumer-tests/Cargo.toml
 644 crates/parrot-api-consumer-tests/tests/consumer.rs
@@ -162,6 +164,7 @@
 644 crates/parrot-api-derive/src/common.rs
 644 crates/parrot-api-derive/src/lib.rs
 644 crates/parrot-api-derive/src/message.rs
+644 crates/parrot-api-derive/src/methods.rs
 644 crates/parrot-api-derive/src/remote.rs
 644 crates/parrot-api-derive/src/typed.rs
 644 crates/parrot-api/Cargo.toml
@@ -170,7 +173,10 @@
 644 crates/parrot-api/src/actor.rs
 644 crates/parrot-api/src/address.rs
 644 crates/parrot-api/src/address/business_drain.rs
+644 crates/parrot-api/src/address/diagnostic.rs
+644 crates/parrot-api/src/address/replay.rs
 644 crates/parrot-api/src/address/retirement.rs
+644 crates/parrot-api/src/address/wait_policy.rs
 644 crates/parrot-api/src/batch_dispatch.rs
 644 crates/parrot-api/src/context.rs
 644 crates/parrot-api/src/death_watch.rs
@@ -210,7 +216,9 @@
 644 crates/parrot-api/src/trace/recording.rs
 644 crates/parrot-api/src/typed.rs
 644 crates/parrot-api/src/typed_channel.rs
+644 crates/parrot-api/src/typed_channel/capacity.rs
 644 crates/parrot-api/src/typed_channel/registration_contracts.rs
+644 crates/parrot-api/src/typed_channel/startup.rs
 644 crates/parrot-api/src/typed_channel/tests/closure.rs
 644 crates/parrot-api/src/typed_channel/tests/rendezvous.rs
 644 crates/parrot-api/src/typed_channel/wake_contracts.rs
@@ -407,7 +415,9 @@
 644 crates/parrot-remote/src/durable/inbox/inspection.rs
 644 crates/parrot-remote/src/durable/inbox/migration_tests.rs
 644 crates/parrot-remote/src/durable/inbox/snapshot.rs
+644 crates/parrot-remote/src/durable/inbox/snapshot/recovery_tests.rs
 644 crates/parrot-remote/src/durable/inbox/transfer.rs
+644 crates/parrot-remote/src/durable/inbox/transfer/history.rs
 644 crates/parrot-remote/src/durable/inbox/unwind.rs
 644 crates/parrot-remote/src/durable/outbox.rs
 644 crates/parrot-remote/src/durable/outbox/binding.rs
@@ -586,6 +596,7 @@
 644 crates/parrot-wasm/wit/services-parrot-actor.wit
 644 crates/parrot-wasm/wit/traced-parrot-actor.wit
 644 crates/parrot/Cargo.toml
+644 crates/parrot/benches/native_cost.rs
 644 crates/parrot/examples/actix_basic.rs
 644 crates/parrot/examples/actix_basic_no_tokio.rs
 644 crates/parrot/examples/actix_child_factory.rs
@@ -736,6 +747,7 @@
 644 crates/parrot/src/owned_payload/quota_contracts.rs
 644 crates/parrot/src/owned_payload/receipt.rs
 644 crates/parrot/src/owned_payload/saturation_contracts.rs
+644 crates/parrot/src/prelude.rs
 644 crates/parrot/src/receive_timeout.rs
 644 crates/parrot/src/root_cohort.rs
 644 crates/parrot/src/root_cohort/retirement.rs
@@ -807,6 +819,7 @@
 644 crates/parrot/src/thread/native_budget.rs
 644 crates/parrot/src/thread/native_budget/fallback_contracts.rs
 644 crates/parrot/src/thread/native_budget/pid_exhaustion_contract.rs
+644 crates/parrot/src/thread/native_resource_contracts.rs
 644 crates/parrot/src/thread/processor/core.rs
 644 crates/parrot/src/thread/processor/core/batch.rs
 644 crates/parrot/src/thread/processor/core/dispatch_input.rs
@@ -948,9 +961,12 @@
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/akka/COPYING.protobuf
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/akka/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/akka/akka-docs/src/main/paradox/project/licenses.md
+644 interop/jvm/src/main/resources/META-INF/parrot/notices/commons-numbers-complex/META-INF/LICENSE
+644 interop/jvm/src/main/resources/META-INF/parrot/notices/commons-numbers-complex/META-INF/NOTICE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/compat/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/compat/NOTICE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/config/LICENSE-2.0.txt
+644 interop/jvm/src/main/resources/META-INF/parrot/notices/icu4j/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/index.json
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/jackson-annotations/META-INF/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/jackson-annotations/META-INF/NOTICE
@@ -998,6 +1014,7 @@
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/netty/license/LICENSE.zstd-jni.txt
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/netty/license/NOTICE.harmony.txt
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/otel/LICENSE
+644 interop/jvm/src/main/resources/META-INF/parrot/notices/parrot-scheme-jvm/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/protobuf/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/scala-library/LICENSE
 644 interop/jvm/src/main/resources/META-INF/parrot/notices/scala-library/NOTICE
@@ -1219,6 +1236,7 @@
 644 tools/federation-lab/tests/folded/cross_host_side.py
 644 tools/federation-lab/tests/folded/full_cluster.py
 644 tools/federation-lab/tests/folded/hub_mesh.py
+644 tools/federation-lab/tests/folded/restart_cycles.py
 755 tools/federation-lab/tests/folded/run.sh
 644 tools/federation-lab/tests/folded/sessions.py
 644 tools/federation-lab/tests/folded/soak.py
