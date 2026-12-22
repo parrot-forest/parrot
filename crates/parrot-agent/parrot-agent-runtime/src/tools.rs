@@ -147,6 +147,7 @@ impl ToolRunner {
             ));
         }
         registered.definition.validate_input(&call.input)?;
+        let input = call.input.clone();
         validate_tool_effect(&registered.definition, call.idempotency_key.is_some())?;
         if let Some(key) = &call.idempotency_key {
             if let Some((input, output)) = self
@@ -168,7 +169,7 @@ impl ToolRunner {
                 None => registered.executor.execute(call.clone()).await?,
             };
             registered.definition.validate_output(&output)?;
-            let bytes = serde_json::to_vec(&call.input)
+            let bytes = serde_json::to_vec(&input)
                 .map(|value| value.len() as u64)
                 .unwrap_or_default()
                 .saturating_add(
@@ -194,7 +195,7 @@ impl ToolRunner {
                 None => registered.executor.execute(call).await?,
             };
             registered.definition.validate_output(&output)?;
-            let bytes = serde_json::to_vec(&call.input)
+            let bytes = serde_json::to_vec(&input)
                 .map(|value| value.len() as u64)
                 .unwrap_or_default()
                 .saturating_add(

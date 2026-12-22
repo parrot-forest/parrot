@@ -343,15 +343,14 @@ impl GraphRunner {
                     };
                     let execution = executor.execute(&node, context);
                     let result = match node.timeout() {
-                        Some(limit) => {
-                            tokio::time::timeout(limit, execution).await.map_err(|_| {
-                                RuntimeError::Node {
-                                    node: node.id.clone(),
-                                    reason: "node timeout".into(),
-                                }
-                            })?
-                        }
-                        None => Ok(execution.await),
+                        Some(limit) => match tokio::time::timeout(limit, execution).await {
+                            Ok(result) => result,
+                            Err(_) => Err(RuntimeError::Node {
+                                node: node.id.clone(),
+                                reason: "node timeout".into(),
+                            }),
+                        },
+                        None => execution.await,
                     }?
                     .map_err(|error| RuntimeError::Node {
                         node: node.id.clone(),
