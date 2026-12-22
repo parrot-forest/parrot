@@ -9,6 +9,7 @@ description = "Checkpoint and event store contracts for Parrot Agent"
 async-trait = { workspace = true }
 parrot-agent-core = { path = "../parrot-agent-core" }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
