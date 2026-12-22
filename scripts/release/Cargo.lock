@@ -74,7 +74,7 @@ version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
 dependencies = [
- "gimli 0.34.0",
+ "gimli 0.34.1",
 ]
 
 [[package]]
@@ -1287,9 +1287,9 @@ dependencies = [
 
 [[package]]
 name = "gimli"
-version = "0.34.0"
+version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
+checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "half"
@@ -2044,9 +2044,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openssl"
-version = "0.10.82"
+version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2075,9 +2075,9 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-abi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "hex",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "actix",
  "anyhow",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "darling",
  "parrot-api",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "parrot-api",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-cpp-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "crossbeam-channel",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-remote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-rumqttc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-http-proxy",
  "async-tungstenite",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "libc",
@@ -4070,9 +4070,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "waker-fn"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5b2c62b4012a3e1eca5a7e077d13b3bf498c4073e33ccd58626607748ceeca"
+checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
 
 [[package]]
 name = "walkdir"
@@ -4789,9 +4789,9 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ws_stream_tungstenite"
-version = "0.15.0"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3c9c55940d22313a53398bfeb9438c5f519de475fa37ed7ff068f8c1ca8eb45"
+checksum = "e766093c8d3c8076e389975941759367a08e65879790adcbaa022648a467fbf9"
 dependencies = [
  "async-tungstenite",
  "async_io_stream",
