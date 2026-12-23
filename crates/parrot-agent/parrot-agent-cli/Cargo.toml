@@ -10,7 +10,6 @@ async-trait = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 parrot-agent = { path = "../parrot-agent" }
-tokio = { workspace = true }
 
 [lib]
 name = "parrot_agent_cli"
