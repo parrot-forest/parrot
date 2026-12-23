@@ -141,6 +141,21 @@ fn safe_key(value: &str) -> String {
         .collect()
 }
 
+// A run can finish several steps between saves. The CAS compares the stored
+// version, while the proposed snapshot must move the run forward.
+fn check_version(previous: Option<&Checkpoint>, next: &Checkpoint, expected: Option<u64>) -> Result<(), StoreError> {
+    let actual = previous.map_or(0, |cp| cp.version);
+    if let Some(expected) = expected {
+        if actual != expected {
+            return Err(StoreError::VersionConflict { expected, actual });
+        }
+    }
+    if previous.is_some_and(|cp| cp.run_id != next.run_id) || next.version <= actual {
+        return Err(StoreError::Failure("invalid checkpoint identity or non-increasing version".into()));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl CheckpointStore for MemoryStore {
     async fn load(&self, run_id: &str) -> Result<Checkpoint, StoreError> {
@@ -157,15 +172,7 @@ impl CheckpointStore for MemoryStore {
         expected_version: Option<u64>,
     ) -> Result<(), StoreError> {
         let mut checkpoints = self.checkpoints.lock().expect("checkpoint mutex poisoned");
-        if let Some(expected) = expected_version {
-            let actual = checkpoints
-                .get(&checkpoint.run_id)
-                .map(|value| value.version)
-                .unwrap_or(0);
-            if actual != expected || actual.checked_add(1)!=Some(checkpoint.version) {
-                return Err(StoreError::VersionConflict { expected, actual });
-            }
-        }
+        check_version(checkpoints.get(&checkpoint.run_id), &checkpoint, expected_version)?;
         checkpoints.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
     }
@@ -205,16 +212,12 @@ impl CheckpointStore for FileStore {
     ) -> Result<(), StoreError> {
         let _lock=self.lock()?;
         let path = self.path("checkpoint", &checkpoint.run_id);
-        if let Some(expected) = expected_version {
-            let actual = if path.exists() {
-                self.read_json::<Checkpoint>(&path)?.version
-            } else {
-                0
-            };
-            if actual != expected || actual.checked_add(1)!=Some(checkpoint.version) {
-                return Err(StoreError::VersionConflict { expected, actual });
-            }
-        }
+        let previous = match self.read_json::<Checkpoint>(&path) {
+            Ok(cp) => Some(cp),
+            Err(StoreError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        check_version(previous.as_ref(), &checkpoint, expected_version)?;
         self.write_json(&path, &checkpoint)
     }
 }
@@ -313,6 +316,9 @@ pub async fn recover<S: CheckpointStore + EventStore>(
     run_id: &str,
 ) -> Result<RecoveryState, StoreError> {
     let mut checkpoint = store.load(run_id).await?;
+    if checkpoint.run_id != run_id {
+        return Err(StoreError::Failure("checkpoint belongs to another run".into()));
+    }
     let events = store.read(run_id).await?;
     let mut ids = std::collections::BTreeSet::new();
     for e in &events {
@@ -336,14 +342,14 @@ pub async fn recover<S: CheckpointStore + EventStore>(
     for event in &events[offset..] {
         let id = event.identity().1.to_owned();
         match event {
-            AgentEvent::NodeCompleted { output, .. } => {
+            AgentEvent::NodeCompleted { node_id, output, .. } => {
                 checkpoint.state.value = output.clone();
                 checkpoint.state.version = checkpoint
                     .state
                     .version
                     .checked_add(1)
                     .ok_or_else(|| StoreError::Failure("state version overflow".into()))?;
-                checkpoint.state.updated_by = Some(id.trim_end_matches(":complete").to_owned());
+                checkpoint.state.updated_by = Some(node_id.clone());
             }
             AgentEvent::RunCompleted { output, .. } => checkpoint.state.value = output.clone(),
             _ => {}
