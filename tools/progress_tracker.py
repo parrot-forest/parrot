@@ -3,12 +3,14 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 from urllib.parse import unquote, urlsplit
 import uuid
 
@@ -430,11 +432,15 @@ def checkpoint(root, note):
     return destination
 
 
-def export(root, output):
+def export(root, output, agent_only=False):
     root = Path(root).resolve()
     state = load_state(root)
     _, _, documents = settings(root)
-    state["embedded_documents"] = {key: read_text(path) for key, path in documents.items() if path.is_file()}
+    if agent_only:
+        state = agent_view(state)
+        state["embedded_documents"] = agent_documents(root, state)
+    else:
+        state["embedded_documents"] = {key: read_text(path) for key, path in documents.items() if path.is_file()}
     payload = json.dumps(state, ensure_ascii=False).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     if len(payload.encode("utf-8")) > 16 * 1024 * 1024:
         raise ValueError("离线导出超过16MiB")
@@ -448,10 +454,84 @@ def export(root, output):
     return destination
 
 
-def make_server(root, port=None, strict_port=False):
+def agent_view(state):
+    """Whitelist only Agent tasks, summaries and receipts for the LAN view."""
+    tasks = [t for t in state["tasks"] if t["id"].startswith("T36-")]
+    if not tasks:
+        raise ValueError("Agent plan unavailable")
+    active = [t for t in tasks if t["status"] != "已验证"]
+    current = next((t for t in active if t["id"] == state["notes"]["current_task_id"]), (active or tasks)[0])
+    counts = Counter(s["status"] for t in tasks for s in t["steps"])
+    notes = state["notes"]
+    receipts = {key for task in tasks for key in task["evidence_ids"]}
+    batches = [b for b in notes["batches"] if b["id"] in receipts and b["id"].startswith("agent36-")]
+    title = "Parrot Agent"
+    detail = current["current_detail"] or current["remaining"]
+    return dict(schema_version=1, project_name=title, source_path="crates/parrot-agent",
+                phases={"T36": title}, all_states=list(STATES), total=len(tasks),
+                states=dict(Counter(t["status"] for t in tasks)), tasks=tasks,
+                step_summary=dict(active=sum(counts.values()) - counts["已移除"],
+                                  states={s: counts[s] for s in STEP_STATES}),
+                remaining_person_days=[sum(t["remaining_person_days"][i] for t in tasks) for i in (0, 1)],
+                effort_is_uncalibrated=True, completed_scope_receipts=sum(b["passed"] for b in batches), optional_enhancements=0,
+                scope_revision=state["scope_revision"], removed_tasks=[], generated_at=state["generated_at"],
+                source_updated_at=state["source_updated_at"], current_title=current["title"], current_text=detail,
+                warnings=[], documents=[dict(id="tasks", name="Agent 任务", available=True)] +
+                [d for d in state["documents"] if d["id"] in {b["document"] for b in batches}],
+                notes=dict(scope=title, updated=notes["updated"], headline=current["title"],
+                           current_task_id=current["id"], current_status=current["status"],
+                           current_detail=detail, boundary="仅展示 Agent 专项任务与复验结果。",
+                           scope_change="M1 至 M5 实现与验证", limits=[], batches=batches,
+                           delivery=[dict(name=title, value=f"{len(tasks)-len(active)} / {len(tasks)}")],
+                           queue=[q for q in notes["queue"] if q["id"].startswith("T36-")]))
+
+
+def agent_documents(root, state):
+    docs = {"tasks": "\n\n".join(t["id"] + " " + t["title"] + "\n" + t["acceptance"]
+                                 for t in state["tasks"])}
+    for batch in state["notes"]["batches"]:
+        key = batch["id"]
+        if not key.startswith("agent36-"):
+            continue
+        if (batch["document"] != key or not re.fullmatch(r"agent36-[a-z0-9-]+", key)
+                or batch["report"] != f"docs/progress/evidence/{key}.json"):
+            raise ValueError("unexpected LAN receipt")
+        raw = within(root, batch["report"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != batch["sha256"]:
+            raise ValueError("invalid LAN receipt")
+        docs[key] = raw.decode("utf-8").replace(str(root), "<repo>")
+    return docs
+
+
+def make_server(root, port=None, strict_port=False, agent_lan=None):
     root = Path(root).resolve()
     config, _, _ = settings(root)
-    load_state(root)
+    host = "127.0.0.1"
+    initial = load_state(root)
+    networks = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    if agent_lan:
+        host = str(ipaddress.IPv4Address(agent_lan))
+        if not any(ipaddress.ip_address(host) in net for net in networks):
+            raise ValueError("Agent LAN requires a private IPv4 interface")
+        cache_lock = threading.Lock()
+        def signature():
+            paths = [root / path for path in TRACKING_FILES]
+            paths.extend(sorted((root / "docs/progress/evidence").glob("agent36-*.json")))
+            return tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in paths)
+
+        cached = agent_view(initial)
+        safe_docs = agent_documents(root, cached)
+        revision = signature()
+
+        def snapshot():
+            nonlocal cached, safe_docs, revision
+            with cache_lock:
+                new_revision = signature()
+                if new_revision != revision:
+                    state = agent_view(load_state(root))
+                    docs = agent_documents(root, state)
+                    cached, safe_docs, revision = state, docs, new_revision
+                return cached, safe_docs
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -462,13 +542,22 @@ def make_server(root, port=None, strict_port=False):
 
         def respond(self, head=False):
             route = unquote(urlsplit(self.path).path)
+            if agent_lan and not any(ipaddress.ip_address(self.client_address[0]) in net for net in networks):
+                return self.send_error(403)
             try:
                 if route in ("/", "/PROJECT_TODO.html"):
                     body = read_text(within(root, "docs/progress/PROJECT_TODO.html")).encode("utf-8")
                     kind = "text/html; charset=utf-8"
                 elif route == "/api/status":
-                    body = json.dumps(load_state(root), ensure_ascii=False).encode("utf-8")
+                    state = snapshot()[0] if agent_lan else load_state(root)
+                    body = json.dumps(state, ensure_ascii=False).encode("utf-8")
                     kind = "application/json; charset=utf-8"
+                elif agent_lan and route.startswith("/documents/"):
+                    docs = snapshot()[1]
+                    if route[11:] not in docs:
+                        return self.send_error(404)
+                    body = docs[route[11:]].encode("utf-8")
+                    kind = "text/plain; charset=utf-8"
                 elif route.startswith("/documents/"):
                     _, _, live_documents = settings(root)
                     if route[11:] not in live_documents:
@@ -483,7 +572,7 @@ def make_server(root, port=None, strict_port=False):
                 if isinstance(error, FileNotFoundError) and route != "/api/status":
                     self.send_error(404)
                     return
-                body = json.dumps({"error": str(error)}, ensure_ascii=False).encode("utf-8")
+                body = json.dumps({"error": "tracker unavailable" if agent_lan else str(error)}, ensure_ascii=False).encode("utf-8")
                 self.send_response(503)
                 kind = "application/json; charset=utf-8"
             else:
@@ -503,7 +592,7 @@ def make_server(root, port=None, strict_port=False):
         raise ValueError("端口不合法")
     for candidate in range(first, min(first + (1 if strict_port or first == 0 else 20), 65536)):
         try:
-            return ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
+            return ThreadingHTTPServer((host, candidate), Handler)
         except OSError as error:
             import errno
             if error.errno != errno.EADDRINUSE:
@@ -520,15 +609,17 @@ def main():
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int)
     serve.add_argument("--strict-port", action="store_true")
+    serve.add_argument("--agent-lan", metavar="PRIVATE_IPV4")
     saved = commands.add_parser("checkpoint")
     saved.add_argument("--note", required=True)
     offline = commands.add_parser("export")
     offline.add_argument("--output", required=True)
+    offline.add_argument("--agent-only", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            with make_server(args.root, args.port, args.strict_port) as server:
-                print(json.dumps(dict(url="http://127.0.0.1:" + str(server.server_port) + "/PROJECT_TODO.html"), ensure_ascii=False), flush=True)
+            with make_server(args.root, args.port, args.strict_port, args.agent_lan) as server:
+                print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/PROJECT_TODO.html"), ensure_ascii=False), flush=True)
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:
@@ -536,7 +627,7 @@ def main():
         elif args.command == "checkpoint":
             print(checkpoint(args.root, args.note))
         elif args.command == "export":
-            print(export(args.root, args.output))
+            print(export(args.root, args.output, args.agent_only))
         else:
             if args.command == "sync-plan":
                 sync_plan(args.root)

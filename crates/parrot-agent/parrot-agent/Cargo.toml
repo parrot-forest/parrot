@@ -8,11 +8,13 @@ description = "Parrot Agent facade"
 [dependencies]
 parrot-agent-core = { path = "../parrot-agent-core" }
 parrot-agent-durable = { path = "../parrot-agent-durable" }
-parrot-agent-mcp = { path = "../parrot-agent-mcp" }
 parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }
+parrot-agent-wire = { path = "../parrot-agent-wire" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+parrot-agent-mcp = { path = "../parrot-agent-mcp" }
 parrot-agent-providers = { path = "../parrot-agent-providers" }
 parrot-agent-runtime = { path = "../parrot-agent-runtime" }
-parrot-agent-wire = { path = "../parrot-agent-wire" }
 
 [lib]
 path = "src/lib.rs"

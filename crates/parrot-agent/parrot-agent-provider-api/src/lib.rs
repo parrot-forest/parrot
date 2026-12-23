@@ -124,6 +124,17 @@ impl ProviderError {
 
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// Deliver events with backpressure. Dropping the receiver cancels delivery.
+    async fn stream_into(
+        &self,
+        request: ModelRequest,
+        tx: tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        for event in self.stream(request).await? {
+            tx.send(event).await.map_err(|_| ProviderError::Cancelled)?;
+        }
+        Ok(())
+    }
     fn id(&self) -> &str;
     fn capabilities(&self) -> &ProviderCapabilities;
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError>;

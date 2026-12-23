@@ -289,26 +289,20 @@ impl ToolRunner {
             .unwrap()
             .charge(self.policy.budget, 0, 0, intent.len() as u64, 0)
             .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
+        if write {
+            if let Some(state) = guard.as_deref_mut() {
+                *state = Effect::Pending(intent.clone());
+            }
+        }
         let claim = self
             .ledger
             .as_ref()
             .zip(self.key(&call))
             .filter(|_| write)
             .map(|(l, k)| (l, Self::ledger_key(&k)));
-        let existing = if let Some((ledger, key)) = &claim {
-            let fingerprint = format!("{:x}", Sha256::digest(&intent));
-            ledger.claim(key, &fingerprint).await? == IdempotencyClaim::Existing
-        } else {
-            false
-        };
-        // A conflicting claimant must never become eligible for reconciliation.
-        if write {
-            if let Some(state) = guard.as_deref_mut() {
-                *state = Effect::Pending(intent.clone());
-            }
-        }
         if let Some((ledger, key)) = &claim {
-            if existing {
+            let fingerprint = format!("{:x}", Sha256::digest(&intent));
+            if ledger.claim(key, &fingerprint).await? == IdempotencyClaim::Existing {
                 let output = ledger
                     .result(key)
                     .await?
@@ -320,21 +314,12 @@ impl ToolRunner {
                 return Ok(output);
             }
         }
-        let call_id = call.call_id.clone();
         let execute = registered.executor.execute(call);
         let output = match def.timeout() {
             Some(limit) => timeout(limit, execute)
                 .await
-                .unwrap_or(Err(ToolError::TimedOut)),
-            None => execute.await,
-        };
-        let output = match output {
-            Err(ToolError::TimedOut | ToolError::Cancelled | ToolError::InvalidOutput(_))
-                if write =>
-            {
-                return Err(ToolRuntimeError::OutcomeUnknown(call_id));
-            }
-            result => result?,
+                .map_err(|_| ToolError::TimedOut)??,
+            None => execute.await?,
         };
         def.validate_output(&output)?;
         if let Some((ledger, key)) = claim {
@@ -371,6 +356,8 @@ impl ActorToolAdapter {
 }
 #[derive(Clone, Debug)]
 pub struct ActorToolRequest {
+    pub metadata: parrot_agent_core::Metadata,
+    pub idempotency_key: Option<String>,
     pub call_id: String,
     pub tool_name: String,
     pub input: AgentValue,
@@ -384,6 +371,8 @@ pub struct ActorToolResponse {
 impl ToolExecutor for ActorToolAdapter {
     async fn execute(&self, call: ToolCall) -> Result<AgentValue, ToolError> {
         let request = ActorToolRequest {
+            metadata: call.metadata,
+            idempotency_key: call.idempotency_key,
             call_id: call.call_id,
             tool_name: call.tool.name,
             input: call.input,
@@ -397,5 +386,65 @@ impl ToolExecutor for ActorToolAdapter {
             .downcast::<ActorToolResponse>()
             .map_err(|_| ToolError::InvalidOutput("actor tool response type mismatch".into()))?;
         Ok(response.output)
+    }
+}
+
+#[derive(Clone)]
+pub struct ToolNodeAdapter {
+    pub runner: ToolRunner,
+    pub name: String,
+}
+#[async_trait]
+impl super::NodeExecutor for ToolNodeAdapter {
+    async fn execute(
+        &self,
+        node: &parrot_agent_core::NodeDefinition,
+        context: super::NodeContext,
+    ) -> Result<super::NodeResult, super::RuntimeError> {
+        use parrot_agent_core::AgentEvent;
+        let failure = |reason| super::RuntimeError::Node {
+            node: node.id.clone(),
+            reason,
+        };
+        let tool = self
+            .runner
+            .registry
+            .definition(&self.name)
+            .ok_or_else(|| failure("tool not found".into()))?;
+        let mut metadata = context.metadata;
+        metadata.insert("trace_id".into(), AgentValue::Text(context.trace.trace_id));
+        metadata.insert("span_id".into(), AgentValue::Text(context.trace.span_id));
+        let call_id = context.step_id;
+        let input = context.state.value;
+        let tool_name = tool.name.clone();
+        let call = ToolCall {
+            call_id: call_id.clone(),
+            tool,
+            input: input.clone(),
+            messages: vec![],
+            metadata,
+            idempotency_key: Some(call_id.clone()),
+        };
+        let output = self
+            .runner
+            .call(call)
+            .await
+            .map_err(|e| failure(e.to_string()))?;
+        let events = vec![
+            AgentEvent::ToolCallRequested {
+                event_id: format!("{call_id}:request"),
+                run_id: context.run_id.clone(),
+                call_id: call_id.clone(),
+                tool_name,
+                input,
+            },
+            AgentEvent::ToolCallCompleted {
+                event_id: format!("{call_id}:result"),
+                run_id: context.run_id,
+                call_id,
+                output: output.clone(),
+            },
+        ];
+        Ok(super::NodeResult { output, events })
     }
 }

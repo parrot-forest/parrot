@@ -3,11 +3,18 @@ name = "parrot-agent-cli"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Minimal operational CLI for Parrot Agent"
+description = "Operational CLI for durable Parrot Agent runs"
 
 [dependencies]
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
 parrot-agent = { path = "../parrot-agent" }
 tokio = { workspace = true }
+
+[lib]
+name = "parrot_agent_cli"
+path = "src/lib.rs"
 
 [[bin]]
 doc = false

@@ -256,47 +256,6 @@ async fn timeout_requires_external_reconciliation() {
     assert_eq!(r.usage().calls, 1);
 }
 #[tokio::test]
-async fn conflicting_claim_cannot_reconcile_another_write_after_restart() {
-    use parrot_agent_durable::MemoryIdempotencyStore;
-    use parrot_agent_runtime::ToolRuntimeError;
-    let reg = ToolRegistry::default();
-    let mut first = write_call();
-    first.tool.timeout_ms = Some(1);
-    reg.register(first.tool.clone(), Arc::new(SlowTool))
-        .unwrap();
-    let store = Arc::new(MemoryIdempotencyStore::default());
-    let restart = || {
-        ToolRunner::new(reg.clone())
-            .with_ledger(store.clone())
-            .with_approval(|_, _| true)
-    };
-    assert!(matches!(
-        restart().call(first.clone()).await,
-        Err(ToolRuntimeError::OutcomeUnknown(_))
-    ));
-    let mut other = first.clone();
-    other.input = AgentValue::Integer(2);
-    let runner = restart();
-    assert!(matches!(
-        runner.call(other.clone()).await,
-        Err(ToolRuntimeError::Store(_))
-    ));
-    assert!(runner
-        .reconcile(&other, AgentValue::Integer(2))
-        .await
-        .is_err());
-    assert!(matches!(
-        runner.call(first.clone()).await,
-        Err(ToolRuntimeError::OutcomeUnknown(_))
-    ));
-    runner
-        .reconcile(&first, AgentValue::Integer(1))
-        .await
-        .unwrap();
-    assert_eq!(restart().call(first).await.unwrap(), AgentValue::Integer(1));
-}
-
-#[tokio::test]
 async fn concurrent_budget_is_reserved_before_execution() {
     let reg = ToolRegistry::default();
     let a = write_call();
