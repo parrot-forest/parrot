@@ -209,11 +209,12 @@ async fn provider_node_rejects_unsupported_image() {
 
 #[test]
 fn scheme_and_canonical_mismatch_cannot_be_exact() {
-    if let Ok(s) =
-        AgentSchema::from_scheme_datum("s", 1, b"(integer)".to_vec(), CanonicalSchema::String)
-    {
-        assert_ne!(s.compatibility, SchemaCompatibility::Exact);
-    }
+    let result =
+        AgentSchema::from_scheme_datum("s", 1, b"(integer)".to_vec(), CanonicalSchema::String);
+    assert!(
+        result.is_err(),
+        "a Scheme datum and canonical schema mismatch must be rejected"
+    );
 }
 
 #[test]
@@ -221,9 +222,11 @@ fn unresolved_schema_ref_must_not_accept_arbitrary_values() {
     let s = schema(CanonicalSchema::Any);
     let mut json = s.to_json_projection().unwrap();
     json["$ref"] = "#/$defs/missing".into();
-    if let Ok(schema) = AgentSchema::from_json("a", 1, json) {
-        assert!(schema.validate(&AgentValue::Null).is_err());
-    }
+    let result = AgentSchema::from_json("a", 1, json);
+    assert!(
+        result.is_err(),
+        "an unresolved JSON Schema reference must be rejected"
+    );
 }
 
 #[test]
