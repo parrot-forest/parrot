@@ -24,7 +24,7 @@ class WireRoundtrip {
         if (parts.size()!=tags.length) throw new IllegalArgumentException("bad part count");
         for (int i=0;i<tags.length;i++) {
             var part = map(list(parts).get(i), tags[i]);
-            if (i>0 && ((Number) list(map(map(part, "media"), "source"), "Inline").get(2)).intValue()!=255)
+            if (i>0 && ((Number) list(map(map(map(part, "media"), "source"), "Inline")).get(2)).intValue()!=255)
                 throw new IllegalArgumentException("media mismatch");
         }
         envelope.put("request_id", "reply");
