@@ -1,7 +1,7 @@
 use parrot_agent_core::{AgentEvent, AgentValue, RunState};
 use parrot_agent_durable::{
-    recover, Checkpoint, CheckpointStore, EventStore, FileStore, IdempotencyClaim, IdempotencyStore,
-    MemoryIdempotencyStore, MemoryStore,
+    recover, Checkpoint, CheckpointStore, EventStore, FileStore, IdempotencyClaim,
+    IdempotencyStore, MemoryIdempotencyStore, MemoryStore,
 };
 
 fn snapshot(version: u64) -> Checkpoint {
@@ -25,21 +25,30 @@ async fn check_replay<S: CheckpointStore + EventStore>(store: &S) {
     assert!(store.save(snapshot(5), Some(5)).await.is_err());
     assert!(store.save(snapshot(3), None).await.is_err());
     assert_eq!(store.load("r").await.unwrap(), snapshot(5));
-    let first = AgentEvent::Checkpoint { run_id: "r".into(), event_id: "e1".into(), version: 7 };
+    let first = AgentEvent::Checkpoint {
+        run_id: "r".into(),
+        event_id: "e1".into(),
+        version: 7,
+    };
     store.append("r", first).await.unwrap();
     let mut cp = snapshot(7);
     cp.last_event_id = Some("e1".into());
     store.save(cp, Some(5)).await.unwrap();
     let node = AgentEvent::NodeCompleted {
-        run_id: "r".into(), event_id: "opaque".into(),
-        node_id: "business".into(), output: AgentValue::Integer(42),
+        run_id: "r".into(),
+        event_id: "opaque".into(),
+        node_id: "business".into(),
+        output: AgentValue::Integer(42),
     };
     store.append("r", node.clone()).await.unwrap();
     store.append("r", node).await.unwrap();
     let replay = recover(store, "r").await.unwrap();
     assert_eq!(replay.events_replayed, 1);
     assert_eq!(replay.last_event_id.as_deref(), Some("opaque"));
-    assert_eq!(replay.checkpoint.state.updated_by.as_deref(), Some("business"));
+    assert_eq!(
+        replay.checkpoint.state.updated_by.as_deref(),
+        Some("business")
+    );
     assert_eq!(replay.checkpoint.state.value, AgentValue::Integer(42));
     assert_eq!(replay.checkpoint.state.version, 8);
 }
@@ -56,14 +65,20 @@ async fn replay_uses_the_event_cursor_and_the_actual_node_identity() {
         let gate = gate.clone();
         std::thread::spawn(move || {
             gate.wait();
-            tokio::runtime::Builder::new_current_thread().build().unwrap()
-                .block_on(store.save(snapshot(version), Some(7))).map(|_| version)
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(store.save(snapshot(version), Some(7)))
+                .map(|_| version)
         })
     });
     let results = writers.map(|w| w.join().unwrap());
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     let winner = results.into_iter().flatten().next().unwrap();
-    assert_eq!(FileStore::open(&root).unwrap().load("r").await.unwrap(), snapshot(winner));
+    assert_eq!(
+        FileStore::open(&root).unwrap().load("r").await.unwrap(),
+        snapshot(winner)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
