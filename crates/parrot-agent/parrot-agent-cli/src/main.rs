@@ -13,19 +13,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let store = FileStore::open_existing(dir)?;
             let recovered = parrot_agent::durable::recover(&store, run).await?;
             let events = store.read(run).await?;
-            if events.last().map(|event|event.identity().1) != recovered.last_event_id.as_deref() {
+            if events.last().map(|event| event.identity().1) != recovered.last_event_id.as_deref() {
                 return Err("run changed during inspection, retry".into());
             }
             if cmd == "replay" {
-                for (index,event) in events.iter().enumerate() {
+                for (index, event) in events.iter().enumerate() {
                     println!("{} {:?}", index + 1, event.kind());
                 }
             }
-            println!("checkpoint={} state={} replayed={} latest={:?}",
+            println!(
+                "checkpoint={} state={} replayed={} latest={:?}",
                 recovered.checkpoint.version,
                 recovered.checkpoint.state.version,
                 recovered.events_replayed,
-                events.last().map(AgentEvent::kind));
+                events.last().map(AgentEvent::kind)
+            );
         }
         _ => {
             eprintln!("{HELP}");

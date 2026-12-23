@@ -73,7 +73,9 @@ impl FileStore {
         if !std::fs::metadata(&root).map_err(io_error)?.is_dir() {
             return Err(StoreError::Failure("expected a store directory".into()));
         }
-        Ok(Self { root: Arc::new(root) })
+        Ok(Self {
+            root: Arc::new(root),
+        })
     }
 
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {

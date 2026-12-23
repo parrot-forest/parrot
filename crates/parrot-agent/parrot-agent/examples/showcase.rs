@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use parrot_agent::core::{
-    AgentSchema, AgentValue, CanonicalSchema, EdgeCondition, EdgeDefinition, GraphDefinition,
-    NodeDefinition, NodeKind, ApprovalPolicy, EffectClass, ToolCall, ToolError,
+    AgentSchema, AgentValue, ApprovalPolicy, CanonicalSchema, EdgeCondition, EdgeDefinition,
+    EffectClass, GraphDefinition, NodeDefinition, NodeKind, ToolCall, ToolError,
 };
 use parrot_agent::durable::{Checkpoint, CheckpointStore, FileStore};
 use parrot_agent::mcp::{
@@ -47,10 +47,14 @@ impl NodeExecutor for ApprovedCount {
             metadata: context.metadata,
             idempotency_key: Some(context.step_id),
         };
-        let output = self.0.call(call).await.map_err(|err| parrot_agent::runtime::RuntimeError::Node {
-            node: _node.id.clone(),
-            reason: err.to_string(),
-        })?;
+        let output =
+            self.0
+                .call(call)
+                .await
+                .map_err(|err| parrot_agent::runtime::RuntimeError::Node {
+                    node: _node.id.clone(),
+                    reason: err.to_string(),
+                })?;
         Ok(NodeResult {
             output,
             events: Vec::new(),
@@ -126,8 +130,12 @@ impl McpServer for ShowcaseMcp {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::args_os().nth(1);
-    let root = dir.as_ref().map(std::path::PathBuf::from).unwrap_or_else(||
-        std::env::temp_dir().join(format!("parrot-agent-showcase-{}", std::process::id())));
+    let root = dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("parrot-agent-showcase-{}", std::process::id()))
+        });
     std::fs::create_dir(&root)?;
     let store = FileStore::open(&root)?;
     let tool = ToolDefinition {
@@ -145,11 +153,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     registry.register(tool.clone(), Arc::new(CountLetters))?;
     let tools = ToolRunner::new(registry)
         .with_scope("demo")
-        .with_approval(|scope, call| scope == "demo" && call.tool.name == "count" && call.input == AgentValue::Text("mock".into()));
+        .with_approval(|scope, call| {
+            scope == "demo"
+                && call.tool.name == "count"
+                && call.input == AgentValue::Text("mock".into())
+        });
     let provider = Arc::new(MockProvider::new("mock"));
     let runner = GraphRunner::new(graph())?
-        .with_executor("a", Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")))
-        .with_executor("b", Arc::new(ApprovedCount(tools.clone(),tool)));
+        .with_executor(
+            "a",
+            Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")),
+        )
+        .with_executor("b", Arc::new(ApprovedCount(tools.clone(), tool)));
     let result = runner.run("showcase-run", AgentValue::Integer(1)).await?;
     assert_eq!(provider.call_count(), 1);
     assert_eq!(tools.usage().calls, 1);
@@ -169,7 +184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-    let recovered = parrot_agent::durable::recover(&FileStore::open_existing(&root)?, &result.run_id).await?;
+    let recovered =
+        parrot_agent::durable::recover(&FileStore::open_existing(&root)?, &result.run_id).await?;
     assert_eq!(recovered.checkpoint.state, result.state);
     assert_eq!(recovered.events_replayed, 0);
 
