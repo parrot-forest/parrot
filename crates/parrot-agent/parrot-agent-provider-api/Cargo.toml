@@ -6,8 +6,13 @@ license = "AGPL-3.0-only"
 description = "Provider SPI for Parrot Agent"
 
 [dependencies]
-tokio = { workspace = true }
 async-trait = { workspace = true }
 parrot-agent-core = { path = "../parrot-agent-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync"] }
