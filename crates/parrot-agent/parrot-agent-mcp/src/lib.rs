@@ -304,8 +304,7 @@ impl HttpTransport {
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self, McpError> {
         let endpoint =
             reqwest::Url::parse(endpoint).map_err(|e| McpError::Protocol(e.to_string()))?;
-        if endpoint.scheme() != "https"
-            && !matches!(endpoint.host_str(), Some("127.0.0.1" | "::1"))
+        if endpoint.scheme() != "https" && !matches!(endpoint.host_str(), Some("127.0.0.1" | "::1"))
         {
             return Err(McpError::Protocol("HTTPS required".into()));
         }
