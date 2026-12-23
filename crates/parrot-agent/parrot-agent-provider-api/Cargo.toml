@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 description = "Provider SPI for Parrot Agent"
 
 [dependencies]
+tokio = { workspace = true }
 async-trait = { workspace = true }
 parrot-agent-core = { path = "../parrot-agent-core" }
 serde = { workspace = true }

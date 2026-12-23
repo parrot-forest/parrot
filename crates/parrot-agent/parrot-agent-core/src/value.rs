@@ -126,7 +126,11 @@ impl AgentValue {
                 for (key, value) in values {
                     map.insert(key.clone(), value.to_tagged_json()?);
                 }
-                Value::Object(map)
+                if map.keys().any(|k| k.starts_with('$')) {
+                    json!({"$map":map})
+                } else {
+                    Value::Object(map)
+                }
             }
         })
     }
@@ -137,9 +141,7 @@ impl AgentValue {
             Value::Null => Self::Null,
             Value::Bool(value) => Self::Bool(value),
             Value::Number(value) if value.is_i64() => Self::Integer(value.as_i64().unwrap()),
-            Value::Number(value) if value.as_f64().is_some() => {
-                Self::Float(value.as_f64().unwrap())
-            }
+            Value::Number(value) if value.is_f64() => Self::Float(value.as_f64().unwrap()),
             Value::Number(_) => return Err(ValueError::Json("unsupported JSON number".into())),
             Value::String(value) => Self::Text(value),
             Value::Array(values) => Self::List(
@@ -149,38 +151,47 @@ impl AgentValue {
                     .collect::<Result<_, _>>()?,
             ),
             Value::Object(mut values) => {
-                if let Some(value) = values.remove("$symbol") {
-                    return value
-                        .as_str()
-                        .map(|value| Self::Symbol(value.to_owned()))
-                        .ok_or_else(|| ValueError::Json("$symbol must be a string".into()));
-                }
-                if let Some(value) = values.remove("$bytes") {
-                    let bytes = value
-                        .as_array()
-                        .ok_or_else(|| ValueError::Json("$bytes must be an array".into()))?
-                        .iter()
-                        .map(|value| {
-                            value
-                                .as_u64()
-                                .and_then(|value| u8::try_from(value).ok())
-                                .ok_or_else(|| ValueError::Json("invalid byte".into()))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    return Ok(Self::Bytes(bytes));
-                }
-                if let Some(value) = values.remove("$media") {
-                    return serde_json::from_value(value)
-                        .map(Self::Media)
-                        .map_err(|error| ValueError::Json(error.to_string()));
-                }
-                if let Some(value) = values.remove("$ref") {
-                    let reference: ReferenceJson = serde_json::from_value(value)
-                        .map_err(|error| ValueError::Json(error.to_string()))?;
-                    return Ok(Self::Reference {
-                        namespace: reference.namespace,
-                        key: reference.key,
-                    });
+                if values.len() == 1 && values.contains_key("$map") {
+                    values = values
+                        .remove("$map")
+                        .unwrap()
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| ValueError::Json("expected map".into()))?;
+                } else if values.len() == 1 {
+                    if let Some(value) = values.remove("$symbol") {
+                        return value
+                            .as_str()
+                            .map(|value| Self::Symbol(value.to_owned()))
+                            .ok_or_else(|| ValueError::Json("$symbol must be a string".into()));
+                    }
+                    if let Some(value) = values.remove("$bytes") {
+                        let bytes = value
+                            .as_array()
+                            .ok_or_else(|| ValueError::Json("$bytes must be an array".into()))?
+                            .iter()
+                            .map(|value| {
+                                value
+                                    .as_u64()
+                                    .and_then(|value| u8::try_from(value).ok())
+                                    .ok_or_else(|| ValueError::Json("invalid byte".into()))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(Self::Bytes(bytes));
+                    }
+                    if let Some(value) = values.remove("$media") {
+                        return serde_json::from_value(value)
+                            .map(Self::Media)
+                            .map_err(|error| ValueError::Json(error.to_string()));
+                    }
+                    if let Some(value) = values.remove("$ref") {
+                        let reference: ReferenceJson = serde_json::from_value(value)
+                            .map_err(|error| ValueError::Json(error.to_string()))?;
+                        return Ok(Self::Reference {
+                            namespace: reference.namespace,
+                            key: reference.key,
+                        });
+                    }
                 }
                 Self::Map(
                     values
@@ -197,4 +208,20 @@ impl AgentValue {
 struct ReferenceJson {
     namespace: String,
     key: String,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_reserved_maps_are_lossless() {
+        for tag in ["$map", "$media", "$bytes", "$symbol", "$ref"] {
+            let inner =
+                AgentValue::Map([(tag.to_owned(), AgentValue::Text("literal".into()))].into());
+            let outer = AgentValue::Map([("$map".into(), inner)].into());
+            assert_eq!(
+                AgentValue::from_tagged_json(outer.to_tagged_json().unwrap()).unwrap(),
+                outer
+            );
+        }
+    }
 }

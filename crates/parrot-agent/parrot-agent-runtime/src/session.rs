@@ -41,11 +41,7 @@ impl Session {
     }
     pub fn begin_turn(&mut self, id: impl Into<String>) -> Result<&mut Turn, SessionError> {
         let id = id.into();
-        if self
-            .turns
-            .iter()
-            .any(|turn| turn.id == id && turn.completed)
-        {
+        if self.turns.iter().any(|turn| turn.id == id) {
             return Err(SessionError::CompletedTurn(id));
         }
         self.version += 1;
@@ -64,10 +60,55 @@ impl Session {
             .iter_mut()
             .find(|turn| turn.id == id)
             .ok_or_else(|| SessionError::MissingTurn(id.into()))?;
+        if turn.completed {
+            return Err(SessionError::CompletedTurn(id.into()));
+        }
         turn.output = Some(output);
         turn.completed = true;
         self.version += 1;
         Ok(())
+    }
+
+    /// Keep the source turns intact and record a versioned audit receipt.
+    pub fn compact(&mut self, compactor: &dyn ContextCompactor) -> Vec<ChatMessage> {
+        let before: Vec<_> = self
+            .turns
+            .iter()
+            .flat_map(|t| t.messages.iter().cloned())
+            .collect();
+        let after = compactor.compact(&before);
+        self.version += 1;
+        self.metadata.insert(
+            format!("compaction:{}", self.version),
+            AgentValue::Map(
+                [
+                    ("before".into(), AgentValue::Integer(before.len() as i64)),
+                    ("after".into(), AgentValue::Integer(after.len() as i64)),
+                ]
+                .into(),
+            ),
+        );
+        after
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parrot_agent_core::MessageRole;
+    #[test]
+    fn compaction_preserves_audit_and_rejects_duplicate_turns() {
+        let mut s = Session::new("s");
+        let t = s.begin_turn("a").unwrap();
+        t.messages.push(ChatMessage::text(MessageRole::User, "q"));
+        t.messages
+            .push(ChatMessage::text(MessageRole::Assistant, "a"));
+        assert!(s.begin_turn("a").is_err());
+        s.complete_turn("a", AgentValue::Null).unwrap();
+        assert!(s.complete_turn("a", AgentValue::Null).is_err());
+        assert_eq!(s.compact(&KeepLastMessages(1)).len(), 1);
+        assert_eq!(s.turns[0].messages.len(), 2);
+        assert!(s.metadata.contains_key("compaction:3"));
     }
 }
 

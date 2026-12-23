@@ -22,8 +22,9 @@ pub mod prelude {
     };
     pub use parrot_agent_providers::{MockProvider, ProviderRegistry, ProviderRouter};
     pub use parrot_agent_runtime::{
-        ActorNodeAdapter, ActorToolAdapter, CancellationFlag, EventBus, GraphRunner, NodeContext,
-        NodeExecutor, NodeResult, ProviderNodeAdapter, RunActor, ToolExecutor, ToolPolicy,
-        ToolRegistry, ToolRunner,
+        ActixRunActor, ActorNodeAdapter, ActorToolAdapter, CancellationFlag, EventBus, GraphRunner,
+        NodeContext, NodeExecutor, NodeResult, ProviderNodeAdapter, RunActor, RunCommand,
+        RunInspection, RunStatus, ToolExecutor, ToolNodeAdapter, ToolPolicy, ToolRegistry,
+        ToolRunner,
     };
 }

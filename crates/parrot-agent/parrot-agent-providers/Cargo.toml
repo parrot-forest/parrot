@@ -6,6 +6,9 @@ license = "AGPL-3.0-only"
 description = "Provider registry, routing and test providers for Parrot Agent"
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = { workspace = true }
+parrot-api = { path = "../../parrot-api" }
 async-trait = { workspace = true }
 parrot-agent-core = { path = "../parrot-agent-core" }
 parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }

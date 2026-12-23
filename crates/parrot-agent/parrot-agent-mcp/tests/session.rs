@@ -26,7 +26,11 @@ impl McpTransport for FakeTransport {
                 protocol_version, ..
             } => Ok(McpResponse::Initialized {
                 protocol_version,
-                capabilities: McpCapabilities::default(),
+                capabilities: McpCapabilities {
+                    sampling: true,
+                    elicitation: true,
+                    ..Default::default()
+                },
             }),
             McpRequest::ToolsCall { .. } => Ok(McpResponse::ToolResult {
                 content: Vec::new(),
@@ -36,6 +40,15 @@ impl McpTransport for FakeTransport {
             McpRequest::CompletionComplete { .. } => Ok(McpResponse::Completion {
                 values: vec!["completed".into()],
                 total: Some(1),
+            }),
+            McpRequest::SamplingCreate { .. } => Ok(McpResponse::SamplingResult {
+                content: vec![parrot_agent_core::ContentPart::Text {
+                    text: "sampled".into(),
+                }],
+            }),
+            McpRequest::ElicitationCreate { .. } => Ok(McpResponse::ElicitationResult {
+                action: "accept".into(),
+                content: Some(AgentValue::Bool(true)),
             }),
             _ => Ok(McpResponse::Empty),
         }
@@ -81,7 +94,15 @@ async fn session_requires_initialize_and_maps_tool_call() {
         session.complete("prompt", "par").await.unwrap(),
         McpResponse::Completion { values, .. } if values == vec!["completed"]
     ));
-    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(matches!(
+        session.sample(Vec::new(), None).await.unwrap(),
+        McpResponse::SamplingResult { .. }
+    ));
+    assert!(matches!(
+        session.elicit("confirm").await.unwrap(),
+        McpResponse::ElicitationResult { action, .. } if action == "accept"
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 5);
 }
 
 struct McpEchoActor;

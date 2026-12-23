@@ -27,6 +27,7 @@ pub enum CanonicalSchema {
         additional_properties: bool,
     },
     Union(Vec<CanonicalSchema>),
+    Exclusive(Vec<CanonicalSchema>),
     Const(AgentValue),
     Ref(String),
 }
@@ -51,6 +52,8 @@ pub struct AgentSchema {
 pub enum SchemaError {
     #[error("schema id is empty")]
     EmptyId,
+    #[error("schema source and canonical representation disagree")]
+    SourceMismatch,
     #[error("schema version must be greater than zero")]
     InvalidVersion,
     #[error("unsupported JSON Schema shape: {0}")]
@@ -62,6 +65,14 @@ pub enum SchemaError {
 }
 
 impl AgentSchema {
+    /// Construct a primitive schema without evaluating Scheme code.
+    ///
+    /// ```
+    /// use parrot_agent_core::{AgentSchema, AgentValue, CanonicalSchema};
+    /// let s = AgentSchema::from_scheme_datum("age", 1, b"(integer)".to_vec(), CanonicalSchema::Integer).unwrap();
+    /// assert!(s.validate(&AgentValue::Integer(12)).is_ok());
+    /// assert!(s.validate(&AgentValue::Null).is_err());
+    /// ```
     pub fn from_scheme_datum(
         schema_id: impl Into<String>,
         version: u32,
@@ -108,6 +119,45 @@ impl AgentSchema {
         if version == 0 {
             return Err(SchemaError::InvalidVersion);
         }
+        let mut compatibility = compatibility;
+        match &source {
+            SchemaSource::SchemeDatum(datum) => {
+                let literal = std::str::from_utf8(datum)
+                    .map_err(|_| SchemaError::SourceMismatch)?
+                    .trim();
+                let expected = match literal {
+                    "(any)" => Some(CanonicalSchema::Any),
+                    "(boolean)" => Some(CanonicalSchema::Boolean),
+                    "(integer)" => Some(CanonicalSchema::Integer),
+                    "(number)" => Some(CanonicalSchema::Number),
+                    "(string)" => Some(CanonicalSchema::String),
+                    "(bytes)" => Some(CanonicalSchema::Bytes),
+                    "(null)" => Some(CanonicalSchema::Null),
+                    "(media)" => Some(CanonicalSchema::Media),
+                    "" => return Err(SchemaError::SourceMismatch),
+                    _ => None,
+                };
+                match expected {
+                    Some(schema) if schema != canonical => return Err(SchemaError::SourceMismatch),
+                    None => {
+                        compatibility = SchemaCompatibility::Projection {
+                            lossy: true,
+                            reasons: vec!["unverified external Scheme datum".into()],
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            SchemaSource::JsonSchema(json) if CanonicalSchema::from_json(json)? != canonical => {
+                return Err(SchemaError::SourceMismatch)
+            }
+            _ => (),
+        }
+        if let Some(projection) = &json_projection {
+            if CanonicalSchema::from_json(projection)? != canonical {
+                return Err(SchemaError::SourceMismatch);
+            }
+        }
         Ok(Self {
             schema_id,
             version,
@@ -116,6 +166,13 @@ impl AgentSchema {
             json_projection,
             compatibility,
         })
+    }
+
+    /// Conservative reader compatibility. Unproven widenings require migration.
+    pub fn accepts_previous(&self, old: &Self) -> bool {
+        self.schema_id == old.schema_id
+            && (self == old
+                || (self.version > old.version && self.canonical.accepts(&old.canonical)))
     }
 
     pub fn canonical_hash(&self) -> Result<[u8; 32], SchemaError> {
@@ -132,6 +189,12 @@ impl AgentSchema {
     }
 
     pub fn validate(&self, value: &AgentValue) -> Result<(), SchemaError> {
+        value
+            .validate(Default::default())
+            .map_err(|e| SchemaError::Validation {
+                path: "$".into(),
+                reason: e.to_string(),
+            })?;
         self.canonical.validate(value, "$".into())
     }
 
@@ -144,12 +207,70 @@ impl AgentSchema {
 }
 
 impl CanonicalSchema {
+    pub fn accepts(&self, old: &Self) -> bool {
+        if self == old {
+            return true;
+        }
+        match (self, old) {
+            (Self::Any, _) | (Self::Number, Self::Integer) => true,
+            (Self::Array(a), Self::Array(b)) => a.accepts(b),
+            (Self::Union(items), v) => items.iter().any(|s| s.accepts(v)),
+            (
+                Self::Object {
+                    properties: new,
+                    required: req,
+                    additional_properties: open,
+                },
+                Self::Object {
+                    properties: prev,
+                    required: was,
+                    additional_properties: extra,
+                },
+            ) => {
+                (!extra || *open)
+                    && req.iter().all(|k| was.contains(k))
+                    && prev
+                        .iter()
+                        .all(|(k, v)| new.get(k).map_or(*open, |s| s.accepts(v)))
+                    && (!extra
+                        || new
+                            .iter()
+                            .all(|(k, v)| prev.contains_key(k) || v == &Self::Any))
+            }
+            _ => false,
+        }
+    }
+
     fn from_json(value: &serde_json::Value) -> Result<Self, SchemaError> {
         let object = value
             .as_object()
             .ok_or_else(|| SchemaError::UnsupportedJson("schema must be an object".into()))?;
-        if let Some(reference) = object.get("$ref").and_then(|value| value.as_str()) {
-            return Ok(Self::Ref(reference.into()));
+        if object.contains_key("x-parrot-agent") {
+            for kind in [Self::Media, Self::Bytes] {
+                if value == &kind.to_json()? {
+                    return Ok(kind);
+                }
+            }
+            return Err(SchemaError::UnsupportedJson("invalid extension".into()));
+        }
+        let typ = object.get("type");
+        for key in object.keys() {
+            let supported = match key.as_str() {
+                "title" | "description" | "$schema" => object[key].is_string(),
+                "type" => object[key].is_string(),
+                "const" | "oneOf" | "anyOf" => object
+                    .keys()
+                    .all(|k| k == key || matches!(k.as_str(), "title" | "description" | "$schema")),
+                "items" => typ.and_then(|v| v.as_str()) == Some("array"),
+                "required" | "properties" | "additionalProperties" => {
+                    typ.and_then(|v| v.as_str()) == Some("object")
+                        && (key != "additionalProperties" || object[key].is_boolean())
+                }
+                _ => false,
+            };
+            if !supported {
+                return Err(SchemaError::UnsupportedJson(key.clone()));
+            }
         }
         if let Some(constant) = object.get("const") {
             return Ok(Self::Const(
@@ -161,12 +282,18 @@ impl CanonicalSchema {
             let values = union
                 .as_array()
                 .ok_or_else(|| SchemaError::UnsupportedJson("oneOf must be an array".into()))?;
-            return Ok(Self::Union(
-                values
-                    .iter()
-                    .map(Self::from_json)
-                    .collect::<Result<_, _>>()?,
-            ));
+            if values.is_empty() {
+                return Err(SchemaError::UnsupportedJson("empty union".into()));
+            }
+            let branches = values
+                .iter()
+                .map(Self::from_json)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(if object.contains_key("oneOf") {
+                Self::Exclusive(branches)
+            } else {
+                Self::Union(branches)
+            });
         }
         match object.get("type").and_then(|value| value.as_str()) {
             None => Ok(Self::Any),
@@ -283,7 +410,19 @@ impl CanonicalSchema {
                 }
             }
             Self::Const(expected) if expected == value => Ok(()),
-            Self::Ref(_) => Ok(()),
+            Self::Exclusive(items) => {
+                if items
+                    .iter()
+                    .filter(|s| s.validate(value, path.clone()).is_ok())
+                    .count()
+                    == 1
+                {
+                    Ok(())
+                } else {
+                    mismatch("expected exactly one matching branch")
+                }
+            }
+            Self::Ref(_) => mismatch("unresolved schema reference"),
             _ => mismatch("type mismatch"),
         }
     }
@@ -297,7 +436,9 @@ impl CanonicalSchema {
             Self::Integer => json!({"type":"integer"}),
             Self::Number => json!({"type":"number"}),
             Self::String => json!({"type":"string"}),
-            Self::Bytes => json!({"type":"array","items":{"type":"integer"}}),
+            Self::Bytes => {
+                json!({"type":"array","items":{"type":"integer"},"x-parrot-agent":"bytes"})
+            }
             Self::Media => json!({"type":"object","x-parrot-agent":"media"}),
             Self::Array(item) => json!({"type":"array","items": item.to_json()?}),
             Self::Object {
@@ -308,6 +449,9 @@ impl CanonicalSchema {
                 json!({"type":"object","properties": properties.iter().map(|(key, value)| Ok((key.clone(), value.to_json()?))).collect::<Result<serde_json::Map<_, _>, SchemaError>>()?,"required":required,"additionalProperties":additional_properties})
             }
             Self::Union(values) => {
+                json!({"anyOf": values.iter().map(Self::to_json).collect::<Result<Vec<_>, _>>()?})
+            }
+            Self::Exclusive(values) => {
                 json!({"oneOf": values.iter().map(Self::to_json).collect::<Result<Vec<_>, _>>()?})
             }
             Self::Const(value) => {
@@ -315,5 +459,53 @@ impl CanonicalSchema {
             }
             Self::Ref(value) => json!({"$ref":value}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn reject_ignored_constraints_and_distinguish_union_modes() {
+        for obj in [
+            json!({"type":"integer","minimum":1}),
+            json!({"additionalProperties":false}),
+            json!({"type":["string","integer"]}),
+            json!({"oneOf":[]}),
+        ] {
+            assert!(AgentSchema::from_json("test", 1, obj).is_err());
+        }
+        let branches = json!([{"type":"integer"},{"type":"number"}]);
+        for (name, expected) in [("oneOf", false), ("anyOf", true)] {
+            let s = AgentSchema::from_json("test", 1, json!({(name):branches})).unwrap();
+            assert_eq!(s.validate(&AgentValue::Integer(1)).is_ok(), expected);
+        }
+    }
+    #[test]
+    fn version_direction_and_projection_roundtrip() {
+        let a = AgentSchema::from_scheme_datum(
+            "id",
+            1,
+            b"(integer)".to_vec(),
+            CanonicalSchema::Integer,
+        )
+        .unwrap();
+        let b =
+            AgentSchema::from_scheme_datum("id", 2, b"(number)".to_vec(), CanonicalSchema::Number)
+                .unwrap();
+        assert!(b.accepts_previous(&a));
+        assert!(!a.accepts_previous(&b));
+        for kind in [
+            CanonicalSchema::Integer,
+            CanonicalSchema::Bytes,
+            CanonicalSchema::Media,
+            CanonicalSchema::Union(vec![CanonicalSchema::Null, CanonicalSchema::Number]),
+        ] {
+            assert_eq!(
+                CanonicalSchema::from_json(&kind.to_json().unwrap()).unwrap(),
+                kind
+            );
+        }
     }
 }

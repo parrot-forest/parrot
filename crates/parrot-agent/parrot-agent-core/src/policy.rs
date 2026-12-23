@@ -75,12 +75,27 @@ impl UsageTotals {
         bytes: u64,
         cost_micros: u64,
     ) -> Result<(), BudgetError> {
+        self.accumulate(
+            budget,
+            Self {
+                calls: 1,
+                input_tokens,
+                output_tokens,
+                bytes,
+                cost_micros,
+            },
+        )
+    }
+
+    /// Apply one reservation or a usage delta atomically, rejecting numeric overflow.
+    pub fn accumulate(&mut self, budget: UsageBudget, delta: Self) -> Result<(), BudgetError> {
+        let add = |a: u64, b, name| a.checked_add(b).ok_or(BudgetError::Exceeded(name));
         let next = Self {
-            calls: self.calls.saturating_add(1),
-            input_tokens: self.input_tokens.saturating_add(input_tokens),
-            output_tokens: self.output_tokens.saturating_add(output_tokens),
-            bytes: self.bytes.saturating_add(bytes),
-            cost_micros: self.cost_micros.saturating_add(cost_micros),
+            calls: add(self.calls, delta.calls, "calls")?,
+            input_tokens: add(self.input_tokens, delta.input_tokens, "input_tokens")?,
+            output_tokens: add(self.output_tokens, delta.output_tokens, "output_tokens")?,
+            bytes: add(self.bytes, delta.bytes, "bytes")?,
+            cost_micros: add(self.cost_micros, delta.cost_micros, "cost_micros")?,
         };
         if next.calls > budget.max_calls {
             return Err(BudgetError::Exceeded("calls"));

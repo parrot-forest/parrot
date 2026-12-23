@@ -11,8 +11,12 @@ use parrot_api::{
     types::{ActorResult, BoxedFuture, BoxedMessage},
 };
 use serde::{Deserialize, Serialize};
+use std::process::Stdio;
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +71,13 @@ pub enum McpRequest {
         reference: String,
         argument: String,
     },
+    SamplingCreate {
+        messages: Vec<ContentPart>,
+        model_preferences: Option<AgentValue>,
+    },
+    ElicitationCreate {
+        message: String,
+    },
     TasksGet {
         task_id: String,
     },
@@ -107,6 +118,13 @@ pub enum McpResponse {
     Completion {
         values: Vec<String>,
         total: Option<u32>,
+    },
+    SamplingResult {
+        content: Vec<ContentPart>,
+    },
+    ElicitationResult {
+        action: String,
+        content: Option<AgentValue>,
     },
     Task {
         task_id: String,
@@ -165,6 +183,8 @@ pub enum McpError {
     Protocol(String),
     #[error("MCP transport disconnected")]
     Disconnected,
+    #[error("MCP reply lost after dispatch, reconcile before retrying")]
+    OutcomeUnknown,
     #[error("MCP request cancelled")]
     Cancelled,
 }
@@ -179,6 +199,182 @@ pub trait McpTransport: Send + Sync {
         Ok(())
     }
     async fn close(&self) -> Result<(), McpError>;
+}
+
+/// Newline-delimited MCP JSON transport for a child process.
+pub struct StdioTransport {
+    child: AsyncMutex<Child>,
+    stdin: AsyncMutex<ChildStdin>,
+    stdout: AsyncMutex<BufReader<ChildStdout>>,
+}
+impl StdioTransport {
+    pub async fn spawn(
+        program: impl AsRef<std::ffi::OsStr>,
+        args: &[&str],
+    ) -> Result<Self, McpError> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpError::Protocol("stdio stdin unavailable".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| McpError::Protocol("stdio stdout unavailable".into()))?;
+        Ok(Self {
+            child: AsyncMutex::new(child),
+            stdin: AsyncMutex::new(stdin),
+            stdout: AsyncMutex::new(BufReader::new(stdout)),
+        })
+    }
+    async fn line<T: serde::Serialize, U: for<'de> serde::Deserialize<'de>>(
+        &self,
+        value: &T,
+    ) -> Result<U, McpError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| McpError::Protocol(e.to_string()))?;
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|_| McpError::Disconnected)?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|_| McpError::Disconnected)?;
+        stdin.flush().await.map_err(|_| McpError::Disconnected)?;
+        drop(stdin);
+        let mut line = String::new();
+        self.stdout
+            .lock()
+            .await
+            .read_line(&mut line)
+            .await
+            .map_err(|_| McpError::Disconnected)?;
+        if line.trim().is_empty() {
+            return Err(McpError::Disconnected);
+        }
+        serde_json::from_str(line.trim()).map_err(|e| McpError::Protocol(e.to_string()))
+    }
+
+    async fn write<T: serde::Serialize>(&self, value: &T) -> Result<(), McpError> {
+        let bytes = serde_json::to_vec(value).map_err(|e| McpError::Protocol(e.to_string()))?;
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|_| McpError::Disconnected)?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|_| McpError::Disconnected)?;
+        stdin.flush().await.map_err(|_| McpError::Disconnected)
+    }
+}
+#[async_trait]
+impl McpTransport for StdioTransport {
+    async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        self.line(&request).await
+    }
+    async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
+        self.write(&notification).await
+    }
+    async fn close(&self) -> Result<(), McpError> {
+        self.child
+            .lock()
+            .await
+            .kill()
+            .await
+            .map_err(|e| McpError::Protocol(e.to_string()))
+    }
+}
+
+/// MCP Streamable HTTP transport. SSE responses are accepted as data lines.
+pub struct HttpTransport {
+    client: reqwest::Client,
+    endpoint: reqwest::Url,
+    token: Option<String>,
+}
+impl HttpTransport {
+    pub fn new(endpoint: &str, token: Option<String>) -> Result<Self, McpError> {
+        let endpoint =
+            reqwest::Url::parse(endpoint).map_err(|e| McpError::Protocol(e.to_string()))?;
+        if endpoint.scheme() != "https"
+            && !matches!(endpoint.host_str(), Some("127.0.0.1" | "::1"))
+        {
+            return Err(McpError::Protocol("HTTPS required".into()));
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        Ok(Self {
+            client,
+            endpoint,
+            token,
+        })
+    }
+    async fn send<T: serde::Serialize, U: for<'de> serde::Deserialize<'de>>(
+        &self,
+        value: &T,
+    ) -> Result<U, McpError> {
+        let mut request = self.client.post(self.endpoint.clone()).json(value);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|_| McpError::Disconnected)?;
+        if !response.status().is_success() {
+            return Err(McpError::Protocol(format!("HTTP {}", response.status())));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if content_type.contains("text/event-stream") {
+            let text = response.text().await.map_err(|_| McpError::Disconnected)?;
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .ok_or_else(|| McpError::Protocol("SSE data missing".into()))?;
+            serde_json::from_str(data.trim()).map_err(|e| McpError::Protocol(e.to_string()))
+        } else {
+            response
+                .json()
+                .await
+                .map_err(|e| McpError::Protocol(e.to_string()))
+        }
+    }
+
+    async fn send_notification<T: serde::Serialize>(&self, value: &T) -> Result<(), McpError> {
+        let mut request = self.client.post(self.endpoint.clone()).json(value);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|_| McpError::Disconnected)?;
+        if response.status().is_success() || response.status().as_u16() == 202 {
+            Ok(())
+        } else {
+            Err(McpError::Protocol(format!("HTTP {}", response.status())))
+        }
+    }
+}
+#[async_trait]
+impl McpTransport for HttpTransport {
+    async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        self.send(&request).await
+    }
+    async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
+        self.send_notification(&notification).await
+    }
+    async fn close(&self) -> Result<(), McpError> {
+        Ok(())
+    }
 }
 
 /// Server-side boundary used by every transport adapter. The adapter owns
@@ -261,6 +457,14 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
         let mut attempts = 0;
         loop {
             match self.inner.request(request.clone()).await {
+                Err(McpError::Disconnected)
+                    if matches!(
+                        request,
+                        McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
+                    ) =>
+                {
+                    return Err(McpError::OutcomeUnknown);
+                }
                 Err(McpError::Disconnected) if attempts < self.retries => {
                     attempts += 1;
                     self.inner.reconnect().await?;
@@ -325,7 +529,11 @@ impl<T: McpTransport> McpSession<T> {
         protocol_version: impl Into<String>,
         capabilities: McpCapabilities,
     ) -> Result<McpCapabilities, McpError> {
+        self.capabilities = None;
         let requested_version = protocol_version.into();
+        if requested_version.trim().is_empty() {
+            return Err(McpError::Protocol("empty protocol version".into()));
+        }
         let response = self
             .transport
             .request(McpRequest::Initialize {
@@ -347,6 +555,93 @@ impl<T: McpTransport> McpSession<T> {
             _ => Err(McpError::Protocol("initialize response mismatch".into())),
         }
     }
+
+    async fn checked(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        use McpRequest as Q;
+        use McpResponse as R;
+        let response = match self.transport.request(request.clone()).await {
+            Err(McpError::Disconnected)
+                if matches!(request, Q::ToolsCall { .. } | Q::TasksCancel { .. }) =>
+            {
+                return Err(McpError::OutcomeUnknown)
+            }
+            other => other?,
+        };
+        let valid = match (&request, &response) {
+            (Q::ToolsList { .. }, R::Tools { .. })
+            | (Q::ToolsCall { .. }, R::ToolResult { .. })
+            | (Q::ResourcesList { .. }, R::Resources { .. })
+            | (Q::ResourcesRead { .. }, R::Resource { .. })
+            | (Q::PromptsList { .. }, R::Prompts { .. })
+            | (Q::PromptsGet { .. }, R::Prompt { .. })
+            | (Q::CompletionComplete { .. }, R::Completion { .. })
+            | (Q::SamplingCreate { .. }, R::SamplingResult { .. })
+            | (Q::ElicitationCreate { .. }, R::ElicitationResult { .. }) => true,
+            (Q::TasksGet { task_id } | Q::TasksCancel { task_id }, R::Task { task_id: id, .. }) => {
+                id == task_id
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(McpError::Protocol("response does not match request".into()));
+        }
+        Ok(response)
+    }
+    /// Re-negotiate before refreshing graph dependencies. A removed or changed tool blocks dispatch.
+    pub async fn reconnect(
+        &mut self,
+        version: &str,
+        wanted: McpCapabilities,
+        required: &[ToolDefinition],
+    ) -> Result<(), McpError> {
+        self.capabilities = None;
+        self.transport.reconnect().await?;
+        self.initialize(version, wanted).await?;
+        if !required.is_empty() {
+            let available = match self.discover_tools().await {
+                Ok(tools) => tools,
+                Err(e) => {
+                    self.capabilities = None;
+                    return Err(e);
+                }
+            };
+            if !required.iter().all(|d| available.contains(d)) {
+                self.capabilities = None;
+                return Err(McpError::Unsupported(
+                    "graph tool dependency changed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub async fn discover_tools(&self) -> Result<Vec<ToolDefinition>, McpError> {
+        let mut cursor = None;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        let mut all = vec![];
+        for _ in 0..256 {
+            let McpResponse::Tools { tools, next_cursor } = self.list_tools(cursor).await? else {
+                return Err(McpError::Protocol("tools/list".into()));
+            };
+            for tool in tools {
+                if tool.name.trim().is_empty()
+                    || !names.insert(tool.name.clone())
+                    || names.len() > 10000
+                {
+                    return Err(McpError::Protocol("invalid tool catalogue".into()));
+                }
+                all.push(tool);
+            }
+            let Some(next) = next_cursor else {
+                return Ok(all);
+            };
+            if next.is_empty() || !seen.insert(next.clone()) {
+                return Err(McpError::Protocol("invalid pagination cursor".into()));
+            }
+            cursor = Some(next);
+        }
+        Err(McpError::Protocol("page limit exceeded".into()))
+    }
     pub async fn call_tool(
         &self,
         name: impl Into<String>,
@@ -360,12 +655,11 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::ToolsCall {
-                name: name.into(),
-                arguments,
-            })
-            .await
+        self.checked(McpRequest::ToolsCall {
+            name: name.into(),
+            arguments,
+        })
+        .await
     }
     pub async fn list_tools(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -376,9 +670,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::ToolsList { cursor })
-            .await
+        self.checked(McpRequest::ToolsList { cursor }).await
     }
     pub async fn list_resources(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -389,9 +681,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("resources".into()));
         }
-        self.transport
-            .request(McpRequest::ResourcesList { cursor })
-            .await
+        self.checked(McpRequest::ResourcesList { cursor }).await
     }
     pub async fn read_resource(&self, uri: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -402,8 +692,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("resources".into()));
         }
-        self.transport
-            .request(McpRequest::ResourcesRead { uri: uri.into() })
+        self.checked(McpRequest::ResourcesRead { uri: uri.into() })
             .await
     }
     pub async fn list_prompts(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
@@ -415,9 +704,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("prompts".into()));
         }
-        self.transport
-            .request(McpRequest::PromptsList { cursor })
-            .await
+        self.checked(McpRequest::PromptsList { cursor }).await
     }
     pub async fn get_prompt(
         &self,
@@ -432,12 +719,11 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("prompts".into()));
         }
-        self.transport
-            .request(McpRequest::PromptsGet {
-                name: name.into(),
-                arguments,
-            })
-            .await
+        self.checked(McpRequest::PromptsGet {
+            name: name.into(),
+            arguments,
+        })
+        .await
     }
     pub async fn complete(
         &self,
@@ -447,12 +733,44 @@ impl<T: McpTransport> McpSession<T> {
         if self.capabilities.is_none() {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::CompletionComplete {
-                reference: reference.into(),
-                argument: argument.into(),
-            })
-            .await
+        self.checked(McpRequest::CompletionComplete {
+            reference: reference.into(),
+            argument: argument.into(),
+        })
+        .await
+    }
+    pub async fn sample(
+        &self,
+        messages: Vec<ContentPart>,
+        model_preferences: Option<AgentValue>,
+    ) -> Result<McpResponse, McpError> {
+        if !self
+            .capabilities
+            .as_ref()
+            .map(|value| value.sampling)
+            .unwrap_or(false)
+        {
+            return Err(McpError::Unsupported("sampling".into()));
+        }
+        self.checked(McpRequest::SamplingCreate {
+            messages,
+            model_preferences,
+        })
+        .await
+    }
+    pub async fn elicit(&self, message: impl Into<String>) -> Result<McpResponse, McpError> {
+        if !self
+            .capabilities
+            .as_ref()
+            .map(|value| value.elicitation)
+            .unwrap_or(false)
+        {
+            return Err(McpError::Unsupported("elicitation".into()));
+        }
+        self.checked(McpRequest::ElicitationCreate {
+            message: message.into(),
+        })
+        .await
     }
     pub async fn cancel_task(&self, task_id: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -463,11 +781,10 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("tasks".into()));
         }
-        self.transport
-            .request(McpRequest::TasksCancel {
-                task_id: task_id.into(),
-            })
-            .await
+        self.checked(McpRequest::TasksCancel {
+            task_id: task_id.into(),
+        })
+        .await
     }
     pub async fn get_task(&self, task_id: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -478,11 +795,10 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("tasks".into()));
         }
-        self.transport
-            .request(McpRequest::TasksGet {
-                task_id: task_id.into(),
-            })
-            .await
+        self.checked(McpRequest::TasksGet {
+            task_id: task_id.into(),
+        })
+        .await
     }
     pub async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
         match request {
@@ -499,6 +815,11 @@ impl<T: McpTransport> McpSession<T> {
                 reference,
                 argument,
             } => self.complete(reference, argument).await,
+            McpRequest::SamplingCreate {
+                messages,
+                model_preferences,
+            } => self.sample(messages, model_preferences).await,
+            McpRequest::ElicitationCreate { message } => self.elicit(message).await,
             McpRequest::TasksGet { task_id } => self.get_task(task_id).await,
             McpRequest::TasksCancel { task_id } => self.cancel_task(task_id).await,
         }

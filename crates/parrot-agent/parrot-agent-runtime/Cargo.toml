@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 description = "Actor-aware graph runtime for Parrot Agent"
 
 [dependencies]
+parrot-agent-durable = { path = "../parrot-agent-durable" }
+sha2 = "0.10"
 async-trait = { workspace = true }
 futures = { workspace = true }
 parrot-agent-core = { path = "../parrot-agent-core" }
@@ -16,6 +18,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
-[dev-dependencies]
 parrot = { package = "parrot-actor", path = "../../parrot" }
+
+[dev-dependencies]
+actix = "0.13"
 parrot-agent-providers = { path = "../parrot-agent-providers" }

@@ -1,10 +1,12 @@
 //! Provider implementations that compose the abstract Provider SPI.
 
 use async_trait::async_trait;
+mod adapters;
+pub use adapters::{GatewayCodec, HttpProvider, JsonGateway, RemoteProvider};
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
 use parrot_agent_provider_api::{
-    charge_usage, FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities,
-    ProviderError, ProviderId, Usage,
+    FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
+    ProviderEvent, ProviderId, Usage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -101,10 +103,42 @@ pub enum RouteError {
 pub struct ProviderRouter {
     registry: ProviderRegistry,
     policy: RoutePolicy,
+    totals: Arc<Mutex<parrot_agent_core::UsageTotals>>,
 }
 impl ProviderRouter {
     pub fn new(registry: ProviderRegistry, policy: RoutePolicy) -> Self {
-        Self { registry, policy }
+        Self {
+            registry,
+            policy,
+            totals: Default::default(),
+        }
+    }
+    pub fn usage(&self) -> parrot_agent_core::UsageTotals {
+        *self.totals.lock().unwrap()
+    }
+    fn reserve(&self) -> Result<(), ProviderError> {
+        self.totals
+            .lock()
+            .unwrap()
+            .charge(self.policy.budget, 0, 0, 0, 0)
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
+    }
+    fn account(&self, usage: &Usage) -> Result<(), ProviderError> {
+        let delta = parrot_agent_core::UsageTotals {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            bytes: usage
+                .input_bytes
+                .checked_add(usage.output_bytes)
+                .ok_or_else(|| ProviderError::BudgetExceeded("bytes".into()))?,
+            cost_micros: usage.estimated_cost_micros,
+            calls: 0,
+        };
+        self.totals
+            .lock()
+            .unwrap()
+            .accumulate(self.policy.budget, delta)
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
     }
     pub async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, RouteError> {
         let mut candidates = Vec::new();
@@ -134,9 +168,10 @@ impl ProviderRouter {
         }
         let attempts = self.policy.max_attempts.max(1);
         let mut last = None;
-        let mut totals = parrot_agent_core::UsageTotals::default();
+
         for attempt in 0..attempts {
             for provider in &candidates {
+                self.reserve()?;
                 let request = request.clone();
                 let result = match self
                     .policy
@@ -151,7 +186,10 @@ impl ProviderRouter {
                 };
                 match result {
                     Ok(response) => {
-                        charge_usage(&mut totals, self.policy.budget, &response.usage)?;
+                        self.account(&response.usage)?;
+                        if response.provider_id != provider.id() {
+                            return Err(ProviderError::Protocol("wrong provider id".into()).into());
+                        }
                         return Ok(response);
                     }
                     Err(error) if error.retryable() => {
@@ -169,10 +207,24 @@ impl ProviderRouter {
         )))
     }
 
-    pub async fn stream(
+    pub async fn stream(&self, request: ModelRequest) -> Result<Vec<ProviderEvent>, RouteError> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (sent, events) = tokio::join!(self.stream_into(request, tx), async move {
+            let mut events = vec![];
+            while let Some(event) = rx.recv().await {
+                events.push(event)
+            }
+            events
+        });
+        sent?;
+        Ok(events)
+    }
+
+    pub async fn stream_into(
         &self,
         request: ModelRequest,
-    ) -> Result<Vec<parrot_agent_provider_api::ProviderEvent>, RouteError> {
+        out: tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), RouteError> {
         let mut candidates = Vec::new();
         for id in &self.policy.preferred {
             if let Ok(provider) = self.registry.get(id) {
@@ -187,6 +239,8 @@ impl ProviderRouter {
         candidates.retain(|provider| {
             provider.capabilities().supports_parts(&request.messages)
                 && provider.capabilities().streaming
+                && (request.tools.is_empty() || provider.capabilities().tool_calling)
+                && (request.output_schema.is_none() || provider.capabilities().structured_output)
                 && (self.policy.allowed_providers.is_empty()
                     || self.policy.allowed_providers.contains(provider.id()))
         });
@@ -194,16 +248,75 @@ impl ProviderRouter {
             return Err(RouteError::NoProvider);
         }
         let provider = &candidates[0];
-        match self
+        self.reserve()?;
+        let limit = self
             .policy
             .request_timeout
             .or_else(|| provider.default_timeout())
-        {
-            Some(limit) => Ok(timeout(limit, provider.stream(request))
-                .await
-                .map_err(|_| RouteError::Provider(ProviderError::Timeout))??),
-            None => Ok(provider.stream(request).await?),
+            .unwrap_or(Duration::from_secs(120));
+        let request_id = request.request_id.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let forward = async {
+            let mut used = Usage::default();
+            let mut completed = false;
+            while let Some(event) = rx.recv().await {
+                if completed {
+                    return Err(ProviderError::Protocol("event after completion".into()));
+                }
+                let current = match &event {
+                    ProviderEvent::Completed(r)
+                        if r.request_id == request_id && r.provider_id == provider.id() =>
+                    {
+                        completed = true;
+                        Some(&r.usage)
+                    }
+                    ProviderEvent::Usage(u) => Some(u),
+                    ProviderEvent::Delta {
+                        request_id: id,
+                        content,
+                    } if *id == request_id => {
+                        content
+                            .validate(Default::default())
+                            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+                        None
+                    }
+                    _ => {
+                        return Err(ProviderError::Protocol(
+                            "unexpected response identity".into(),
+                        ))
+                    }
+                };
+                if let Some(u) = current {
+                    let mut delta = Usage::default();
+                    macro_rules! charge {
+                        ($field:ident) => {
+                            delta.$field = u.$field.saturating_sub(used.$field);
+                            used.$field = used.$field.max(u.$field);
+                        };
+                    }
+                    charge!(input_tokens);
+                    charge!(output_tokens);
+                    charge!(estimated_cost_micros);
+                    charge!(input_bytes);
+                    charge!(output_bytes);
+                    self.account(&delta)?;
+                }
+                out.send(event)
+                    .await
+                    .map_err(|_| ProviderError::Cancelled)?;
+            }
+            if !completed {
+                return Err(ProviderError::Protocol("missing completion".into()));
+            }
+            Ok(())
+        };
+        let deliver = async { tokio::try_join!(provider.stream_into(request, tx), forward) };
+        tokio::select! {
+            biased;
+            _=out.closed()=>return Err(ProviderError::Cancelled.into()),
+            result=timeout(limit,deliver)=>{result.map_err(|_|ProviderError::Timeout)??;}
         }
+        Ok(())
     }
 }
 
