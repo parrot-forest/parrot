@@ -104,6 +104,49 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
+    pub fn identity(&self) -> (&str, &str) {
+        match self {
+            Self::RunStarted {
+                event_id, run_id, ..
+            }
+            | Self::RunCompleted {
+                event_id, run_id, ..
+            }
+            | Self::RunFailed {
+                event_id, run_id, ..
+            }
+            | Self::NodeStarted {
+                event_id, run_id, ..
+            }
+            | Self::NodeCompleted {
+                event_id, run_id, ..
+            }
+            | Self::ToolCallRequested {
+                event_id, run_id, ..
+            }
+            | Self::ToolCallCompleted {
+                event_id, run_id, ..
+            }
+            | Self::ProviderDelta {
+                event_id, run_id, ..
+            }
+            | Self::TextDelta {
+                event_id, run_id, ..
+            }
+            | Self::Media {
+                event_id, run_id, ..
+            }
+            | Self::Progress {
+                event_id, run_id, ..
+            }
+            | Self::Interrupt {
+                event_id, run_id, ..
+            }
+            | Self::Checkpoint {
+                event_id, run_id, ..
+            } => (run_id, event_id),
+        }
+    }
     pub fn kind(&self) -> EventKind {
         match self {
             Self::RunStarted { .. } => EventKind::RunStarted,

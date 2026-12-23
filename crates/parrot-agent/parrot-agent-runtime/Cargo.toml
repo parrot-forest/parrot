@@ -16,6 +16,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
-[dev-dependencies]
 parrot = { package = "parrot-actor", path = "../../parrot" }
+
+[dev-dependencies]
+actix = "0.13"
 parrot-agent-providers = { path = "../parrot-agent-providers" }

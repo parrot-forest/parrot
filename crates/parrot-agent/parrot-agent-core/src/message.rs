@@ -53,6 +53,12 @@ pub enum MediaError {
     PixelsTooLarge { actual: u64, limit: u64 },
     #[error("media type is empty")]
     EmptyMediaType,
+    #[error("invalid media metadata or content digest")]
+    InvalidMetadata,
+    #[error("media is expired, missing or outside the tenant namespace")]
+    Unavailable,
+    #[error("media quota exceeded")]
+    Quota,
 }
 
 impl MediaRef {
@@ -74,7 +80,18 @@ impl MediaRef {
         if self.media_type.trim().is_empty() {
             return Err(MediaError::EmptyMediaType);
         }
+        if self.width.is_some() != self.height.is_some()
+            || self.width == Some(0)
+            || self.height == Some(0)
+        {
+            return Err(MediaError::InvalidMetadata);
+        }
         if let MediaSource::Inline(data) = &self.source {
+            if self.size_bytes.is_some_and(|n| n != data.len() as u64)
+                || self.checksum.is_some_and(|c| c != checksum_bytes(data))
+            {
+                return Err(MediaError::InvalidMetadata);
+            }
             if data.len() > limits.max_inline_bytes {
                 return Err(MediaError::InlineTooLarge {
                     actual: data.len(),
@@ -123,11 +140,55 @@ pub trait MediaStore: Send + Sync {
 }
 
 type MediaKey = (String, String);
-type MediaEntries = BTreeMap<MediaKey, Vec<u8>>;
+struct StoredMedia {
+    data: Vec<u8>,
+    media: MediaRef,
+    expires: std::time::Instant,
+}
+type MediaEntries = BTreeMap<MediaKey, StoredMedia>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MemoryMediaStore {
     entries: Arc<Mutex<MediaEntries>>,
+    tenant: String,
+    max_bytes: u64,
+    ttl: std::time::Duration,
+}
+impl Default for MemoryMediaStore {
+    fn default() -> Self {
+        Self {
+            entries: Default::default(),
+            tenant: "memory".into(),
+            max_bytes: 64 * 1024 * 1024,
+            ttl: std::time::Duration::from_secs(3600),
+        }
+    }
+}
+impl MemoryMediaStore {
+    /// Construct a tenant handle from the authenticated host context.
+    pub fn scoped(&self, tenant: &str, max_bytes: u64, ttl: std::time::Duration) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            tenant: format!("memory:{tenant}"),
+            max_bytes,
+            ttl,
+        }
+    }
+    fn key(&self, media: &MediaRef) -> Result<MediaKey, MediaError> {
+        match &media.source {
+            MediaSource::Reference { namespace, key } if namespace == &self.tenant => {
+                Ok((namespace.clone(), key.clone()))
+            }
+            _ => Err(MediaError::Unavailable),
+        }
+    }
+    pub fn purge_expired(&self) -> usize {
+        let mut entries = self.entries.lock().unwrap();
+        let before = entries.len();
+        let now = std::time::Instant::now();
+        entries.retain(|_, entry| entry.expires > now);
+        before - entries.len()
+    }
 }
 
 impl std::fmt::Debug for MemoryMediaStore {
@@ -142,11 +203,13 @@ impl std::fmt::Debug for MemoryMediaStore {
 impl MediaStore for MemoryMediaStore {
     async fn put(&self, media_type: &str, data: Vec<u8>) -> Result<MediaRef, MediaError> {
         let mut checksum = Sha256::new();
+        checksum.update(media_type.as_bytes());
+        checksum.update([0]);
         checksum.update(&data);
         let key = format!("sha256:{}", hex_string(&checksum.finalize()));
         let media = MediaRef {
             source: MediaSource::Reference {
-                namespace: "memory".into(),
+                namespace: self.tenant.clone(),
                 key: key.clone(),
             },
             media_type: media_type.into(),
@@ -157,36 +220,47 @@ impl MediaStore for MemoryMediaStore {
             checksum: Some(checksum_bytes(&data)),
         };
         media.validate(MediaLimits::default())?;
-        self.entries
-            .lock()
-            .expect("media store mutex poisoned")
-            .insert(("memory".into(), key.clone()), data.clone());
+        self.purge_expired();
+        let mut entries = self.entries.lock().unwrap();
+        let used: u64 = entries
+            .iter()
+            .filter(|((tenant, id), _)| tenant == &self.tenant && id != &key)
+            .map(|(_, v)| v.data.len() as u64)
+            .sum();
+        if used.saturating_add(data.len() as u64) > self.max_bytes {
+            return Err(MediaError::Quota);
+        }
+        let expires = std::time::Instant::now()
+            .checked_add(self.ttl)
+            .ok_or(MediaError::InvalidMetadata)?;
+        entries.insert(
+            (self.tenant.clone(), key),
+            StoredMedia {
+                data,
+                media: media.clone(),
+                expires,
+            },
+        );
         Ok(media)
     }
     async fn open(&self, media: &MediaRef) -> Result<MediaReader, MediaError> {
-        let (namespace, key) = match &media.source {
-            MediaSource::Reference { namespace, key } => (namespace.clone(), key.clone()),
-            _ => return Err(MediaError::EmptyMediaType),
-        };
-        let data = self
-            .entries
-            .lock()
-            .expect("media store mutex poisoned")
-            .get(&(namespace, key))
-            .cloned()
-            .ok_or(MediaError::EmptyMediaType)?;
+        let key = self.key(media)?;
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get(&key).ok_or(MediaError::Unavailable)?;
+        if entry.expires <= std::time::Instant::now() {
+            entries.remove(&key);
+            return Err(MediaError::Unavailable);
+        }
+        if &entry.media != media {
+            return Err(MediaError::InvalidMetadata);
+        }
         Ok(MediaReader {
             media: media.clone(),
-            data,
+            data: entry.data.clone(),
         })
     }
     async fn delete(&self, media: &MediaRef) -> Result<(), MediaError> {
-        if let MediaSource::Reference { namespace, key } = &media.source {
-            self.entries
-                .lock()
-                .expect("media store mutex poisoned")
-                .remove(&(namespace.clone(), key.clone()));
-        }
+        self.entries.lock().unwrap().remove(&self.key(media)?);
         Ok(())
     }
 }

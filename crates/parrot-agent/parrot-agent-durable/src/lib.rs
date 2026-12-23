@@ -75,6 +75,13 @@ impl FileStore {
         })
     }
 
+    fn lock(&self)->Result<std::fs::File,StoreError>{
+        let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(self.root.join(".writer")).map_err(io_error)?;
+        file.lock().map_err(io_error)?;
+        Ok(file)
+    }
+
     fn path(&self, prefix: &str, key: &str) -> PathBuf {
         self.root.join(format!("{prefix}-{}.json", safe_key(key)))
     }
@@ -94,10 +101,36 @@ impl FileStore {
         let bytes = serde_json::to_vec_pretty(value)
             .map_err(|error| StoreError::Failure(error.to_string()))?;
         let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        std::fs::write(&temporary, bytes)
-            .map_err(|error| StoreError::Failure(error.to_string()))?;
-        std::fs::rename(&temporary, path).map_err(|error| StoreError::Failure(error.to_string()))
+        use std::io::Write;
+        let mut f=std::fs::File::create(&temporary).map_err(io_error)?;
+        f.write_all(&bytes).map_err(io_error)?;
+        f.sync_all().map_err(io_error)?;
+        drop(f);
+        std::fs::rename(&temporary,path).map_err(io_error)?;
+        #[cfg(unix)]
+        std::fs::File::open(&*self.root).and_then(|d|d.sync_all()).map_err(io_error)?;
+        Ok(())
     }
+}
+
+fn io_error(e:std::io::Error)->StoreError{StoreError::Failure(e.to_string())}
+
+fn append_checked(events:&mut Vec<AgentEvent>,run:&str,event:AgentEvent)->Result<(),StoreError>{
+    let (owner,id)=event.identity();
+    if owner!=run || id.trim().is_empty(){return Err(StoreError::Failure("event identity mismatch".into()))}
+    if let Some(existing)=events.iter().find(|e|e.identity().1==id){
+        return if existing==&event {Ok(())} else {Err(StoreError::Failure("conflicting event".into()))}
+    }
+    if matches!(events.last(),Some(AgentEvent::RunCompleted{..}|AgentEvent::RunFailed{..})){
+        return Err(StoreError::Failure("event after terminal state".into()));
+    }
+    if let AgentEvent::Checkpoint{version,..}=&event{
+        if events.iter().rev().any(|e|matches!(e,AgentEvent::Checkpoint{version:old,..} if old>=version)){
+            return Err(StoreError::Failure("non-monotonic checkpoint".into()));
+        }
+    }
+    events.push(event);
+    Ok(())
 }
 
 fn safe_key(value: &str) -> String {
@@ -129,7 +162,7 @@ impl CheckpointStore for MemoryStore {
                 .get(&checkpoint.run_id)
                 .map(|value| value.version)
                 .unwrap_or(0);
-            if actual != expected {
+            if actual != expected || actual.checked_add(1)!=Some(checkpoint.version) {
                 return Err(StoreError::VersionConflict { expected, actual });
             }
         }
@@ -141,13 +174,8 @@ impl CheckpointStore for MemoryStore {
 #[async_trait]
 impl EventStore for MemoryStore {
     async fn append(&self, run_id: &str, event: AgentEvent) -> Result<(), StoreError> {
-        self.events
-            .lock()
-            .expect("event mutex poisoned")
-            .entry(run_id.into())
-            .or_default()
-            .push(event);
-        Ok(())
+        let mut all=self.events.lock().expect("event mutex poisoned");
+        append_checked(all.entry(run_id.into()).or_default(),run_id,event)
     }
     async fn read(&self, run_id: &str) -> Result<Vec<AgentEvent>, StoreError> {
         Ok(self
@@ -175,6 +203,7 @@ impl CheckpointStore for FileStore {
         checkpoint: Checkpoint,
         expected_version: Option<u64>,
     ) -> Result<(), StoreError> {
+        let _lock=self.lock()?;
         let path = self.path("checkpoint", &checkpoint.run_id);
         if let Some(expected) = expected_version {
             let actual = if path.exists() {
@@ -182,7 +211,7 @@ impl CheckpointStore for FileStore {
             } else {
                 0
             };
-            if actual != expected {
+            if actual != expected || actual.checked_add(1)!=Some(checkpoint.version) {
                 return Err(StoreError::VersionConflict { expected, actual });
             }
         }
@@ -194,12 +223,13 @@ impl CheckpointStore for FileStore {
 impl EventStore for FileStore {
     async fn append(&self, run_id: &str, event: AgentEvent) -> Result<(), StoreError> {
         let path = self.path("events", run_id);
+        let _lock=self.lock()?;
         let mut events = if path.exists() {
             self.read_json::<Vec<AgentEvent>>(&path)?
         } else {
             Vec::new()
         };
-        events.push(event);
+        append_checked(&mut events,run_id,event)?;
         self.write_json(&path, &events)
     }
 
@@ -222,6 +252,7 @@ struct FileIdempotencyEntry {
 impl IdempotencyStore for FileStore {
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError> {
         let path = self.path("idempotency", "ledger");
+        let _lock=self.lock()?;
         let mut ledger = if path.exists() {
             self.read_json::<BTreeMap<String, FileIdempotencyEntry>>(&path)?
         } else {
@@ -248,10 +279,12 @@ impl IdempotencyStore for FileStore {
 
     async fn complete(&self, key: &str, result: AgentValue) -> Result<(), StoreError> {
         let path = self.path("idempotency", "ledger");
+        let _lock=self.lock()?;
         let mut ledger = self.read_json::<BTreeMap<String, FileIdempotencyEntry>>(&path)?;
         let entry = ledger
             .get_mut(key)
             .ok_or_else(|| StoreError::Failure(format!("idempotency key {key} was not claimed")))?;
+        if entry.result.as_ref().is_some_and(|v|v!=&result){return Err(StoreError::Failure("result conflict".into()))}
         entry.result = Some(result);
         self.write_json(&path, &ledger)
     }
@@ -279,27 +312,48 @@ pub async fn recover<S: CheckpointStore + EventStore>(
     store: &S,
     run_id: &str,
 ) -> Result<RecoveryState, StoreError> {
-    let checkpoint = store.load(run_id).await?;
+    let mut checkpoint = store.load(run_id).await?;
     let events = store.read(run_id).await?;
-    let last_event_id = events.last().map(|event| match event {
-        AgentEvent::RunStarted { event_id, .. }
-        | AgentEvent::RunCompleted { event_id, .. }
-        | AgentEvent::RunFailed { event_id, .. }
-        | AgentEvent::NodeStarted { event_id, .. }
-        | AgentEvent::NodeCompleted { event_id, .. }
-        | AgentEvent::ToolCallRequested { event_id, .. }
-        | AgentEvent::ToolCallCompleted { event_id, .. }
-        | AgentEvent::ProviderDelta { event_id, .. }
-        | AgentEvent::TextDelta { event_id, .. }
-        | AgentEvent::Media { event_id, .. }
-        | AgentEvent::Progress { event_id, .. }
-        | AgentEvent::Interrupt { event_id, .. }
-        | AgentEvent::Checkpoint { event_id, .. } => event_id.clone(),
-    });
+    let mut ids = std::collections::BTreeSet::new();
+    for e in &events {
+        let (run, id) = e.identity();
+        if run != run_id || id.is_empty() || !ids.insert(id) {
+            return Err(StoreError::Failure(
+                "wrong run or duplicate event identity".into(),
+            ));
+        }
+    }
+    let offset = match &checkpoint.last_event_id {
+        None => 0,
+        Some(cursor) => {
+            events
+                .iter()
+                .position(|e| e.identity().1 == cursor)
+                .ok_or_else(|| StoreError::Failure("checkpoint cursor missing from log".into()))?
+                + 1
+        }
+    };
+    for event in &events[offset..] {
+        let id = event.identity().1.to_owned();
+        match event {
+            AgentEvent::NodeCompleted { output, .. } => {
+                checkpoint.state.value = output.clone();
+                checkpoint.state.version = checkpoint
+                    .state
+                    .version
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Failure("state version overflow".into()))?;
+                checkpoint.state.updated_by = Some(id.trim_end_matches(":complete").to_owned());
+            }
+            AgentEvent::RunCompleted { output, .. } => checkpoint.state.value = output.clone(),
+            _ => {}
+        }
+        checkpoint.last_event_id = Some(id);
+    }
     Ok(RecoveryState {
+        events_replayed: events.len() - offset,
+        last_event_id: checkpoint.last_event_id.clone(),
         checkpoint,
-        events_replayed: events.len(),
-        last_event_id,
     })
 }
 
@@ -331,6 +385,7 @@ impl IdempotencyStore for MemoryIdempotencyStore {
         let value = entries
             .get_mut(key)
             .ok_or_else(|| StoreError::Failure(format!("idempotency key {key} was not claimed")))?;
+        if value.1.as_ref().is_some_and(|v|v!=&result){return Err(StoreError::Failure("result conflict".into()))}
         value.1 = Some(result);
         Ok(())
     }

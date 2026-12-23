@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
 use parrot_agent_provider_api::{
-    charge_usage, FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities,
-    ProviderError, ProviderId, Usage,
+    FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
+    ProviderEvent, ProviderId, Usage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -101,10 +101,42 @@ pub enum RouteError {
 pub struct ProviderRouter {
     registry: ProviderRegistry,
     policy: RoutePolicy,
+    totals: Arc<Mutex<parrot_agent_core::UsageTotals>>,
 }
 impl ProviderRouter {
     pub fn new(registry: ProviderRegistry, policy: RoutePolicy) -> Self {
-        Self { registry, policy }
+        Self {
+            registry,
+            policy,
+            totals: Default::default(),
+        }
+    }
+    pub fn usage(&self) -> parrot_agent_core::UsageTotals {
+        *self.totals.lock().unwrap()
+    }
+    fn reserve(&self) -> Result<(), ProviderError> {
+        self.totals
+            .lock()
+            .unwrap()
+            .charge(self.policy.budget, 0, 0, 0, 0)
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
+    }
+    fn account(&self, usage: &Usage) -> Result<(), ProviderError> {
+        let delta = parrot_agent_core::UsageTotals {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            bytes: usage
+                .input_bytes
+                .checked_add(usage.output_bytes)
+                .ok_or_else(|| ProviderError::BudgetExceeded("bytes".into()))?,
+            cost_micros: usage.estimated_cost_micros,
+            calls: 0,
+        };
+        self.totals
+            .lock()
+            .unwrap()
+            .accumulate(self.policy.budget, delta)
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
     }
     pub async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, RouteError> {
         let mut candidates = Vec::new();
@@ -134,9 +166,10 @@ impl ProviderRouter {
         }
         let attempts = self.policy.max_attempts.max(1);
         let mut last = None;
-        let mut totals = parrot_agent_core::UsageTotals::default();
+
         for attempt in 0..attempts {
             for provider in &candidates {
+                self.reserve()?;
                 let request = request.clone();
                 let result = match self
                     .policy
@@ -151,7 +184,7 @@ impl ProviderRouter {
                 };
                 match result {
                     Ok(response) => {
-                        charge_usage(&mut totals, self.policy.budget, &response.usage)?;
+                        self.account(&response.usage)?;
                         return Ok(response);
                     }
                     Err(error) if error.retryable() => {
@@ -187,6 +220,8 @@ impl ProviderRouter {
         candidates.retain(|provider| {
             provider.capabilities().supports_parts(&request.messages)
                 && provider.capabilities().streaming
+                && (request.tools.is_empty() || provider.capabilities().tool_calling)
+                && (request.output_schema.is_none() || provider.capabilities().structured_output)
                 && (self.policy.allowed_providers.is_empty()
                     || self.policy.allowed_providers.contains(provider.id()))
         });
@@ -194,16 +229,33 @@ impl ProviderRouter {
             return Err(RouteError::NoProvider);
         }
         let provider = &candidates[0];
-        match self
+        self.reserve()?;
+        let events = match self
             .policy
             .request_timeout
             .or_else(|| provider.default_timeout())
         {
-            Some(limit) => Ok(timeout(limit, provider.stream(request))
+            Some(limit) => timeout(limit, provider.stream(request))
                 .await
-                .map_err(|_| RouteError::Provider(ProviderError::Timeout))??),
-            None => Ok(provider.stream(request).await?),
+                .map_err(|_| ProviderError::Timeout)??,
+            None => provider.stream(request).await?,
+        };
+        // Usage events are cumulative snapshots. Charge once, including the terminal usage.
+        let mut used = Usage::default();
+        for event in &events {
+            let u = match event {
+                ProviderEvent::Completed(r) => &r.usage,
+                ProviderEvent::Usage(u) => u,
+                _ => continue,
+            };
+            used.input_tokens = used.input_tokens.max(u.input_tokens);
+            used.output_tokens = used.output_tokens.max(u.output_tokens);
+            used.input_bytes = used.input_bytes.max(u.input_bytes);
+            used.output_bytes = used.output_bytes.max(u.output_bytes);
+            used.estimated_cost_micros = used.estimated_cost_micros.max(u.estimated_cost_micros);
         }
+        self.account(&used)?;
+        Ok(events)
     }
 }
 

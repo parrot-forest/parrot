@@ -9,12 +9,14 @@ use parrot_agent_provider_api::{ModelRequest, Provider};
 use parrot_api::types::BoxedActorRef;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::time::Instant;
 
 mod events;
+mod mailbox;
+pub use mailbox::ActixRunActor;
 mod session;
 mod tools;
 pub use events::EventBus;
@@ -62,20 +64,30 @@ pub enum RuntimeError {
     Actor(String),
 }
 
-#[derive(Clone, Default)]
-pub struct CancellationFlag(Arc<AtomicBool>);
+#[derive(Default, Clone)]
+struct Signal {
+    cancelled: bool,
+    paused: bool,
+}
+#[derive(Clone)]
+pub struct CancellationFlag(tokio::sync::watch::Sender<Signal>);
+impl Default for CancellationFlag {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(Signal::default()).0)
+    }
+}
 impl CancellationFlag {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.send_modify(|s| s.cancelled = true);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.borrow().cancelled
     }
     pub fn reset(&self) {
-        self.0.store(false, Ordering::Release);
+        self.0.send_replace(Signal::default());
     }
 }
 
@@ -91,6 +103,8 @@ pub trait NodeExecutor: Send + Sync {
 #[derive(Clone)]
 pub struct GraphRunner {
     graph: Arc<GraphDefinition>,
+    bus: Option<EventBus>,
+    reducer: Option<Arc<dyn parrot_agent_core::StateReducer>>,
     executors: Arc<HashMap<NodeId, Arc<dyn NodeExecutor>>>,
 }
 
@@ -108,6 +122,8 @@ impl GraphRunner {
         graph.validate()?;
         Ok(Self {
             graph: Arc::new(graph),
+            bus: None,
+            reducer: None,
             executors: Arc::new(HashMap::new()),
         })
     }
@@ -137,296 +153,286 @@ impl GraphRunner {
         input: AgentValue,
         cancellation: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
-        let run_id = run_id.into();
-        self.graph
-            .input_schema
-            .validate(&input)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        input
-            .validate(ValueLimits {
-                max_encoded_bytes: self.graph.budgets.max_input_bytes,
-                ..Default::default()
-            })
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        let started = Instant::now();
-        let mut current = self.graph.entry().ok_or(GraphError::InvalidEntry)?;
-        let mut state = RunState {
-            value: input.clone(),
-            version: 0,
-            updated_by: None,
-        };
-        let mut events = vec![AgentEvent::RunStarted {
-            event_id: format!("{run_id}:start"),
-            run_id: run_id.clone(),
-            input,
-            metadata: Default::default(),
-        }];
-        let mut steps = 0;
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(RuntimeError::Cancelled(run_id.clone()));
-            }
-            if steps >= self.graph.budgets.max_steps {
-                return Err(RuntimeError::StepBudgetExceeded);
-            }
-            if started.elapsed() > Duration::from_millis(self.graph.budgets.max_wall_time_ms) {
-                return Err(RuntimeError::WallTimeExceeded);
-            }
-            steps += 1;
-            let executor = self
-                .executors
-                .get(&current.id)
-                .ok_or_else(|| RuntimeError::MissingExecutor(current.id.clone()))?;
-            let step_id = format!("{run_id}:step:{steps}");
-            events.push(AgentEvent::NodeStarted {
-                event_id: format!("{step_id}:start"),
-                run_id: run_id.clone(),
-                node_id: current.id.clone(),
-                step_id: step_id.clone(),
-            });
-            let context = NodeContext {
-                run_id: run_id.clone(),
-                step_id: step_id.clone(),
-                state: state.clone(),
-                metadata: current.metadata.clone(),
-                trace: TraceContext {
-                    trace_id: run_id.clone(),
-                    span_id: step_id.clone(),
-                    parent_span_id: None,
-                },
-            };
-            let execution = executor.execute(current, context);
-            let result = match current.timeout() {
-                Some(limit) => tokio::time::timeout(limit, execution).await.map_err(|_| {
-                    RuntimeError::Node {
-                        node: current.id.clone(),
-                        reason: "node timeout".into(),
-                    }
-                })?,
-                None => execution.await,
-            }
-            .map_err(|error| RuntimeError::Node {
-                node: current.id.clone(),
-                reason: error.to_string(),
-            })?;
-            current
-                .output_schema
-                .validate(&result.output)
-                .map_err(|error| RuntimeError::Node {
-                    node: current.id.clone(),
-                    reason: error.to_string(),
-                })?;
-            state = RunState {
-                value: result.output.clone(),
-                version: state.version + 1,
-                updated_by: Some(step_id),
-            };
-            events.extend(result.events);
-            events.push(AgentEvent::NodeCompleted {
-                event_id: format!("{run_id}:node:{}:{steps}", current.id),
-                run_id: run_id.clone(),
-                node_id: current.id.clone(),
-                output: result.output.clone(),
-            });
-            let next = self
-                .graph
-                .edges
-                .iter()
-                .filter(|edge| {
-                    edge.from == current.id && condition_matches(&edge.condition, &state.value)
-                })
-                .find_map(|edge| self.graph.nodes.iter().find(|node| node.id == edge.to));
-            match next {
-                Some(node) => current = node,
-                None => {
-                    self.graph
-                        .output_schema
-                        .validate(&state.value)
-                        .map_err(|error| RuntimeError::Node {
-                            node: current.id.clone(),
-                            reason: error.to_string(),
-                        })?;
-                    events.push(AgentEvent::RunCompleted {
-                        event_id: format!("{run_id}:complete"),
-                        run_id: run_id.clone(),
-                        output: state.value.clone(),
-                    });
-                    return Ok(GraphRunResult {
-                        run_id,
-                        output: state.value.clone(),
-                        state,
-                        steps,
-                        events,
-                    });
-                }
-            }
-        }
+        self.schedule(run_id.into(), input, cancellation, false)
+            .await
     }
 
-    /// Execute all currently eligible outgoing nodes concurrently. Their
-    /// outputs are joined in stable node-id order, which makes replay and
-    /// checkpoint comparison deterministic even when completion order varies.
-    /// A graph with one eligible edge has exactly the same result shape as
-    /// [`run`]. Multiple outputs are represented as an `AgentValue::List` and
-    /// can be consumed by a `NodeKind::Join` node or a custom reducer.
+    /// Like [Self::run], with fan-out and deterministic joins in node ID order.
     pub async fn run_parallel(
         &self,
         run_id: impl Into<String>,
         input: AgentValue,
         cancellation: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
-        let run_id = run_id.into();
-        self.graph
-            .input_schema
-            .validate(&input)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        self.schedule(run_id.into(), input, cancellation, true)
+            .await
+    }
+
+    pub fn with_events(mut self, bus: EventBus) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+    fn record(&self, events: &mut Vec<AgentEvent>, e: AgentEvent) {
+        if let Some(bus) = &self.bus {
+            let _ = bus.publish(e.clone());
+        }
+        events.push(e);
+    }
+
+    pub fn with_reducer(mut self, reducer: Arc<dyn parrot_agent_core::StateReducer>) -> Self {
+        self.reducer = Some(reducer);
+        self
+    }
+
+    fn combine(&self, mut values: Vec<(String, AgentValue)>) -> Result<AgentValue, RuntimeError> {
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut it = values.into_iter().map(|(_, v)| v);
+        let first = it.next().ok_or(GraphError::InvalidEntry)?;
+        if let Some(reducer) = &self.reducer {
+            it.try_fold(first, |acc, v| {
+                reducer
+                    .reduce(&acc, &v)
+                    .map_err(|e| RuntimeError::InvalidInput(e.to_string()))
+            })
+        } else if it.len() == 0 {
+            Ok(first)
+        } else {
+            Ok(AgentValue::List(std::iter::once(first).chain(it).collect()))
+        }
+    }
+
+    fn reachable(&self, from: &str, target: &str) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for edge in self.graph.edges.iter().filter(|e| e.from == id) {
+                if edge.to == target {
+                    return true;
+                }
+                stack.push(&edge.to);
+            }
+        }
+        false
+    }
+
+    async fn schedule(
+        &self,
+        run: String,
+        input: AgentValue,
+        cancel: &CancellationFlag,
+        parallel: bool,
+    ) -> Result<GraphRunResult, RuntimeError> {
+        use std::collections::BTreeMap;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(self.graph.budgets.max_wall_time_ms))
+            .ok_or(RuntimeError::WallTimeExceeded)?;
+        let check = || {
+            if cancel.is_cancelled() {
+                return Err(RuntimeError::Cancelled(run.clone()));
+            }
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::WallTimeExceeded);
+            }
+            Ok(())
+        };
+        let validate = |schema: &parrot_agent_core::AgentSchema, v: &AgentValue| {
+            schema
+                .validate(v)
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))
+        };
+        check()?;
         input
             .validate(ValueLimits {
                 max_encoded_bytes: self.graph.budgets.max_input_bytes,
                 ..Default::default()
             })
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        let started = Instant::now();
-        let mut frontier = vec![self.graph.entry().ok_or(GraphError::InvalidEntry)?.clone()];
-        let mut state = RunState {
-            value: input.clone(),
-            version: 0,
-            updated_by: None,
-        };
-        let mut events = vec![AgentEvent::RunStarted {
-            event_id: format!("{run_id}:start"),
-            run_id: run_id.clone(),
-            input,
-            metadata: Default::default(),
-        }];
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        validate(&self.graph.input_schema, &input)?;
+        validate(&self.graph.state_schema, &input)?;
+        let entry = self.graph.entry().ok_or(GraphError::InvalidEntry)?;
+        let mut pending =
+            BTreeMap::from([(entry.id.clone(), vec![(String::new(), input.clone())])]);
+        let mut terminal = vec![];
+        let mut events = Vec::new();
+        self.record(
+            &mut events,
+            AgentEvent::RunStarted {
+                event_id: format!("{run}:start"),
+                run_id: run.clone(),
+                input,
+                metadata: Default::default(),
+            },
+        );
         let mut steps = 0u32;
-        while !frontier.is_empty() {
-            if cancellation.is_cancelled() {
-                return Err(RuntimeError::Cancelled(run_id));
+        let mut updated_by = None;
+        let mut signals = cancel.0.subscribe();
+        while !pending.is_empty() {
+            check()?;
+            let ready: Vec<_> = pending
+                .keys()
+                .filter(|id| {
+                    !parallel
+                        || !pending
+                            .keys()
+                            .any(|other| other != *id && self.reachable(other, id))
+                })
+                .cloned()
+                .collect();
+            if ready.is_empty() {
+                return Err(RuntimeError::InvalidInput(
+                    "cyclic parallel dependency".into(),
+                ));
             }
-            if steps.saturating_add(frontier.len() as u32) > self.graph.budgets.max_steps {
+            if ready.len() > self.graph.budgets.max_steps.saturating_sub(steps) as usize {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
-            if started.elapsed() > Duration::from_millis(self.graph.budgets.max_wall_time_ms) {
-                return Err(RuntimeError::WallTimeExceeded);
-            }
-            frontier.sort_by(|left, right| left.id.cmp(&right.id));
-            let level = frontier.clone();
-            let base_state = state.clone();
-            let run = run_id.clone();
-            let jobs = level.iter().map(|node| {
+            let mut jobs = vec![];
+            let mut writers = std::collections::BTreeSet::new();
+            for id in ready {
+                let node = self
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| GraphError::UnknownNode(id.clone()))?;
+                let value = self.combine(pending.remove(&id).unwrap())?;
+                validate(&node.input_schema, &value)?;
+                validate(&self.graph.state_schema, &value)?;
+                if self.reducer.is_none() && node.state_writes.iter().any(|k| !writers.insert(k)) {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "concurrent state write by {id} requires a reducer"
+                    )));
+                }
                 let executor = self
                     .executors
-                    .get(&node.id)
-                    .cloned()
-                    .ok_or_else(|| RuntimeError::MissingExecutor(node.id.clone()));
-                let node = node.clone();
-                let step = steps
-                    + 1
-                    + level
-                        .iter()
-                        .position(|item| item.id == node.id)
-                        .unwrap_or(0) as u32;
-                let run = run.clone();
-                let base_state = base_state.clone();
-                async move {
-                    let executor = executor?;
-                    let step_id = format!("{run}:step:{step}:{}", node.id);
-                    let context = NodeContext {
-                        run_id: run.clone(),
-                        step_id: step_id.clone(),
-                        state: base_state.clone(),
-                        metadata: node.metadata.clone(),
-                        trace: TraceContext {
-                            trace_id: run.clone(),
-                            span_id: step_id.clone(),
-                            parent_span_id: None,
-                        },
-                    };
-                    let execution = executor.execute(&node, context);
-                    let result = match node.timeout() {
-                        Some(limit) => match tokio::time::timeout(limit, execution).await {
-                            Ok(result) => result,
-                            Err(_) => Err(RuntimeError::Node {
-                                node: node.id.clone(),
-                                reason: "node timeout".into(),
-                            }),
-                        },
-                        None => execution.await,
-                    }
-                    .map_err(|error| RuntimeError::Node {
-                        node: node.id.clone(),
-                        reason: error.to_string(),
-                    })?;
-                    node.output_schema
-                        .validate(&result.output)
-                        .map_err(|error| RuntimeError::Node {
-                            node: node.id.clone(),
-                            reason: error.to_string(),
-                        })?;
-                    Ok::<_, RuntimeError>((node, step_id, result))
-                }
-            });
-            let mut completed = futures::future::join_all(jobs)
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            completed.sort_by(|left, right| left.0.id.cmp(&right.0.id));
-            steps = steps.saturating_add(completed.len() as u32);
-            let outputs = completed
-                .iter()
-                .map(|(_, _, result)| result.output.clone())
-                .collect::<Vec<_>>();
-            for (node, step_id, result) in &completed {
-                events.push(AgentEvent::NodeStarted {
-                    event_id: format!("{step_id}:start"),
-                    run_id: run_id.clone(),
-                    node_id: node.id.clone(),
+                    .get(&id)
+                    .ok_or_else(|| RuntimeError::MissingExecutor(id.clone()))?;
+                let step = steps + jobs.len() as u32 + 1;
+                let step_id = format!("{run}:step:{step}");
+                let context = NodeContext {
+                    run_id: run.clone(),
                     step_id: step_id.clone(),
-                });
-                events.extend(result.events.clone());
-                events.push(AgentEvent::NodeCompleted {
-                    event_id: format!("{run_id}:node:{}:{step_id}", node.id),
-                    run_id: run_id.clone(),
-                    node_id: node.id.clone(),
-                    output: result.output.clone(),
+                    state: RunState {
+                        value,
+                        version: steps as u64,
+                        updated_by: updated_by.clone(),
+                    },
+                    metadata: node.metadata.clone(),
+                    trace: TraceContext {
+                        trace_id: run.clone(),
+                        span_id: step_id.clone(),
+                        parent_span_id: None,
+                    },
+                };
+                self.record(
+                    &mut events,
+                    AgentEvent::NodeStarted {
+                        event_id: format!("{step_id}:start"),
+                        run_id: run.clone(),
+                        node_id: id.clone(),
+                        step_id: step_id.clone(),
+                    },
+                );
+                jobs.push(async move {
+                    let execute = executor.execute(node, context);
+                    let result = match node.timeout() {
+                        Some(limit) => {
+                            tokio::time::timeout(limit, execute).await.map_err(|_| {
+                                RuntimeError::Node {
+                                    node: id.clone(),
+                                    reason: "node timeout".into(),
+                                }
+                            })?
+                        }
+                        None => execute.await,
+                    }
+                    .map_err(|e| RuntimeError::Node {
+                        node: id.clone(),
+                        reason: e.to_string(),
+                    })?;
+                    node.output_schema.validate(&result.output).map_err(|e| {
+                        RuntimeError::Node {
+                            node: id.clone(),
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    Ok::<_, RuntimeError>((id, step_id, result))
                 });
             }
-            state = RunState {
-                value: if outputs.len() == 1 {
-                    outputs.into_iter().next().expect("one output")
-                } else {
-                    AgentValue::List(outputs)
-                },
-                version: state.version.saturating_add(1),
-                updated_by: Some(format!("{run_id}:parallel:{steps}")),
+            check()?;
+            let completed = tokio::select! {
+                biased;
+                _=signals.wait_for(|s|s.cancelled)=>return Err(RuntimeError::Cancelled(run.clone())),
+                _=tokio::time::sleep_until(deadline)=>return Err(RuntimeError::WallTimeExceeded),
+                result=futures::future::try_join_all(jobs)=>result?,
             };
-            let mut next = std::collections::BTreeMap::new();
-            for (node, _, _) in completed {
-                for edge in self.graph.edges.iter().filter(|edge| edge.from == node.id) {
-                    if condition_matches(&edge.condition, &state.value) {
-                        if let Some(target) =
-                            self.graph.nodes.iter().find(|item| item.id == edge.to)
-                        {
-                            next.insert(target.id.clone(), target.clone());
-                        }
+            if cancel.0.borrow().paused {
+                tokio::time::timeout_at(deadline, signals.wait_for(|s| !s.paused || s.cancelled))
+                    .await
+                    .map_err(|_| RuntimeError::WallTimeExceeded)?
+                    .map_err(|_| RuntimeError::Cancelled(run.clone()))?;
+            }
+            check()?;
+            for (id, step_id, result) in completed {
+                validate(&self.graph.state_schema, &result.output)?;
+                steps += 1;
+                updated_by = Some(step_id.clone());
+                for event in result.events {
+                    self.record(&mut events, event);
+                }
+                self.record(
+                    &mut events,
+                    AgentEvent::NodeCompleted {
+                        event_id: format!("{step_id}:complete"),
+                        run_id: run.clone(),
+                        node_id: id.clone(),
+                        output: result.output.clone(),
+                    },
+                );
+                let mut routed = false;
+                for edge in self
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.from == id && condition_matches(&e.condition, &result.output))
+                {
+                    pending
+                        .entry(edge.to.clone())
+                        .or_default()
+                        .push((id.clone(), result.output.clone()));
+                    routed = true;
+                    if !parallel {
+                        break;
                     }
                 }
+                if !routed {
+                    terminal.push((id, result.output));
+                }
             }
-            frontier = next.into_values().collect();
         }
-        self.graph
-            .output_schema
-            .validate(&state.value)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        events.push(AgentEvent::RunCompleted {
-            event_id: format!("{run_id}:complete"),
-            run_id: run_id.clone(),
-            output: state.value.clone(),
-        });
+        let output = self.combine(terminal)?;
+        validate(&self.graph.state_schema, &output)?;
+        validate(&self.graph.output_schema, &output)?;
+        check()?;
+        let state = RunState {
+            value: output.clone(),
+            version: steps as u64,
+            updated_by,
+        };
+        self.record(
+            &mut events,
+            AgentEvent::RunCompleted {
+                event_id: format!("{run}:complete"),
+                run_id: run.clone(),
+                output: output.clone(),
+            },
+        );
         Ok(GraphRunResult {
-            run_id,
-            output: state.value.clone(),
+            run_id: run,
+            output,
             state,
             steps,
             events,
@@ -442,12 +448,26 @@ fn condition_matches(condition: &EdgeCondition, state: &AgentValue) -> bool {
             path,
             value: expected,
         } => lookup_path(state, path)
-            .map(|actual| format!("{actual:?}") == *expected)
+            .map(|actual| {
+                let literal = match expected.as_str() {
+                    "Bool(true)" => "true",
+                    "Bool(false)" => "false",
+                    s => s,
+                };
+                serde_json::from_str(literal)
+                    .ok()
+                    .and_then(|v| AgentValue::from_tagged_json(v).ok())
+                    .as_ref()
+                    == Some(actual)
+            })
             .unwrap_or(false),
     }
 }
 
 fn lookup_path<'a>(value: &'a AgentValue, path: &str) -> Option<&'a AgentValue> {
+    if path == "$" {
+        return Some(value);
+    }
     let mut current = value;
     for segment in path.trim_start_matches("$.").split('.') {
         current = match current {
@@ -560,9 +580,31 @@ impl NodeExecutor for ProviderNodeAdapter {
             model: self.model.clone(),
             messages: vec![ChatMessage {
                 role: MessageRole::User,
-                parts: vec![ContentPart::Data {
-                    media_type: "application/x-parrot-agent-value".into(),
-                    value: context.state.value,
+                parts: vec![match context.state.value {
+                    AgentValue::Text(text) => ContentPart::Text { text },
+                    AgentValue::Media(media) if media.media_type.starts_with("image/") => {
+                        ContentPart::Image { media, alt: None }
+                    }
+                    AgentValue::Media(media) if media.media_type.starts_with("audio/") => {
+                        ContentPart::Audio {
+                            media,
+                            transcript: None,
+                        }
+                    }
+                    AgentValue::Media(media) if media.media_type.starts_with("video/") => {
+                        ContentPart::Video {
+                            media,
+                            transcript: None,
+                        }
+                    }
+                    AgentValue::Media(media) => ContentPart::File {
+                        media,
+                        filename: None,
+                    },
+                    value => ContentPart::Data {
+                        media_type: "application/x-parrot-agent-value".into(),
+                        value,
+                    },
                 }],
                 name: None,
                 tool_call_id: None,
@@ -574,6 +616,16 @@ impl NodeExecutor for ProviderNodeAdapter {
             temperature: None,
             metadata: context.metadata,
         };
+        if !self
+            .provider
+            .capabilities()
+            .supports_parts(&request.messages)
+        {
+            return Err(RuntimeError::Node {
+                node: node.id.clone(),
+                reason: "unsupported provider input".into(),
+            });
+        }
         let response = match self.timeout {
             Some(limit) => tokio::time::timeout(limit, self.provider.complete(request))
                 .await
@@ -646,8 +698,7 @@ pub enum RunCommand {
     Inspect,
 }
 
-/// A logical run state machine. Engine-specific spawning remains outside this
-/// crate, so the same state machine can be hosted by Thread or Actix actors.
+/// Thread mailbox entry point. Use [ActixRunActor] on the Actix engine.
 pub struct RunActor {
     run_id: String,
     runner: GraphRunner,
@@ -655,6 +706,7 @@ pub struct RunActor {
     state: Option<RunState>,
     last_error: Option<String>,
     cancellation: CancellationFlag,
+    worker: Option<tokio::task::JoinHandle<Result<GraphRunResult, RuntimeError>>>,
 }
 impl RunActor {
     pub fn new(run_id: impl Into<String>, runner: GraphRunner) -> Self {
@@ -665,6 +717,7 @@ impl RunActor {
             state: None,
             last_error: None,
             cancellation: CancellationFlag::new(),
+            worker: None,
         }
     }
     pub fn cancellation(&self) -> CancellationFlag {
@@ -685,12 +738,14 @@ impl RunActor {
     }
     pub fn pause(&mut self, reason: impl Into<String>) {
         if self.status == RunStatus::Running {
+            self.cancellation.0.send_modify(|s| s.paused = true);
             self.status = RunStatus::Paused;
             self.last_error = Some(reason.into());
         }
     }
     pub fn resume(&mut self) {
         if self.status == RunStatus::Paused {
+            self.cancellation.0.send_modify(|s| s.paused = false);
             self.status = RunStatus::Running;
             self.last_error = None;
         }
@@ -727,23 +782,6 @@ impl RunActor {
     }
 
     pub async fn handle(&mut self, command: RunCommand) -> Result<RunInspection, RuntimeError> {
-        match command {
-            RunCommand::Start { input } => {
-                self.start(input).await?;
-            }
-            RunCommand::Pause { reason } => self.pause(reason),
-            RunCommand::Resume { input } => {
-                self.cancellation.reset();
-                let next = input.or_else(|| self.state.as_ref().map(|state| state.value.clone()));
-                let Some(next) = next else {
-                    return Err(RuntimeError::InvalidInput("resume input is missing".into()));
-                };
-                self.resume();
-                self.start(next).await?;
-            }
-            RunCommand::Cancel { reason } => self.cancel(reason),
-            RunCommand::Inspect => {}
-        }
-        Ok(self.inspect())
+        self.dispatch(command).await
     }
 }

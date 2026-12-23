@@ -276,6 +276,139 @@ async fn runner_enforces_node_timeout_and_cancellation_flag() {
     ));
 }
 
+use parrot_agent_runtime::{ActixRunActor, EventBus, RunCommand, RunInspection};
+use tokio::time::{timeout, Duration};
+async fn ask(actor: &dyn ActorRef, cmd: RunCommand) -> RunInspection {
+    *timeout(Duration::from_secs(3), actor.send(Box::new(cmd)))
+        .await
+        .unwrap()
+        .unwrap()
+        .downcast::<RunInspection>()
+        .unwrap()
+}
+struct Block(Arc<tokio::sync::Notify>);
+#[async_trait]
+impl NodeExecutor for Block {
+    async fn execute(
+        &self,
+        _: &NodeDefinition,
+        ctx: NodeContext,
+    ) -> Result<NodeResult, RuntimeError> {
+        self.0.notified().await;
+        Ok(NodeResult {
+            output: ctx.state.value,
+            events: vec![],
+        })
+    }
+}
+fn controlled() -> (RunActor, Arc<tokio::sync::Notify>, EventBus) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let bus = EventBus::new(2);
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_events(bus.clone())
+        .with_executor("a", Arc::new(Block(gate.clone())))
+        .with_executor("b", Arc::new(Increment));
+    (RunActor::new("controlled", runner), gate, bus)
+}
+
+#[tokio::test]
+async fn mailbox_pause_resume_does_not_restart_entry() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let (run, gate, bus) = controlled();
+    let mut slow = bus.subscribe();
+    let a = system
+        .spawn_root_typed_thread(run, EmptyConfig)
+        .await
+        .unwrap()
+        .clone_boxed();
+    assert_eq!(
+        ask(
+            &*a,
+            RunCommand::Start {
+                input: AgentValue::Integer(7)
+            }
+        )
+        .await
+        .status,
+        RunStatus::Running
+    );
+    assert_eq!(
+        ask(
+            &*a,
+            RunCommand::Pause {
+                reason: "hold".into()
+            }
+        )
+        .await
+        .status,
+        RunStatus::Paused
+    );
+    gate.notify_one();
+    assert_eq!(
+        ask(&*a, RunCommand::Inspect).await.status,
+        RunStatus::Paused
+    );
+    ask(&*a, RunCommand::Resume { input: None }).await;
+    let done = timeout(Duration::from_secs(3), async {
+        loop {
+            let reply = ask(&*a, RunCommand::Inspect).await;
+            if reply.status != RunStatus::Running {
+                break reply;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done.status, RunStatus::Completed);
+    assert_eq!(done.state.unwrap().value, AgentValue::Integer(8));
+    assert!(matches!(
+        slow.recv().await,
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[actix::test]
+async fn actix_mailbox_cancels_while_node_is_blocked() {
+    let system = parrot::actix::ActixActorSystem::with_settings(Default::default())
+        .await
+        .unwrap();
+    let (run, _gate, _) = controlled();
+    let a = system
+        .spawn_root_typed(ActixRunActor(run), EmptyConfig)
+        .await
+        .unwrap();
+    assert_eq!(
+        ask(
+            &*a,
+            RunCommand::Start {
+                input: AgentValue::Null
+            }
+        )
+        .await
+        .status,
+        RunStatus::Running
+    );
+    assert_eq!(
+        ask(
+            &*a,
+            RunCommand::Cancel {
+                reason: "test".into()
+            }
+        )
+        .await
+        .status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(
+        ask(&*a, RunCommand::Inspect).await.status,
+        RunStatus::Cancelled
+    );
+    system.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn runner_rejects_input_over_graph_byte_budget() {
     let mut graph = graph();

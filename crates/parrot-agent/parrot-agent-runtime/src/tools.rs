@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use parrot_agent_core::{
-    validate_tool_effect, AgentValue, CapabilityPolicy, ToolCall, ToolDefinition, ToolError,
-    UsageBudget, UsageTotals,
+    validate_tool_effect, AgentValue, ApprovalPolicy, CapabilityPolicy, EffectClass, ToolCall,
+    ToolDefinition, ToolError, UsageBudget, UsageTotals,
 };
 use parrot_api::types::BoxedActorRef;
 use std::collections::HashMap;
@@ -26,6 +26,10 @@ pub enum ToolRuntimeError {
     PermissionDenied(String),
     #[error("tool usage budget exceeded: {0}")]
     BudgetExceeded(String),
+    #[error("approval required for {0}")]
+    ApprovalRequired(String),
+    #[error("effect outcome unknown for {0}, reconcile before retry")]
+    OutcomeUnknown(String),
 }
 
 #[derive(Clone)]
@@ -101,115 +105,199 @@ impl Default for ToolPolicy {
     }
 }
 
+type Key = (String, String, String, String);
+type Entry = Arc<tokio::sync::Mutex<Effect>>;
+type Approver = Arc<dyn Fn(&str, &ToolCall) -> bool + Send + Sync>;
+
+#[derive(Default)]
+enum Effect {
+    #[default]
+    New,
+    Pending(Vec<u8>),
+    Done(Vec<u8>, AgentValue),
+}
+
 #[derive(Clone)]
 pub struct ToolRunner {
     registry: ToolRegistry,
-    completed: Arc<Mutex<HashMap<String, (AgentValue, AgentValue)>>>,
+    entries: Arc<Mutex<HashMap<Key, Entry>>>,
     policy: ToolPolicy,
     usage: Arc<Mutex<UsageTotals>>,
+    scope: String,
+    approve: Option<Approver>,
 }
 
 impl ToolRunner {
     pub fn new(registry: ToolRegistry) -> Self {
         Self {
             registry,
-            completed: Default::default(),
+            entries: Default::default(),
             policy: Default::default(),
             usage: Default::default(),
+            scope: String::new(),
+            approve: None,
         }
     }
     pub fn with_policy(mut self, policy: ToolPolicy) -> Self {
         self.policy = policy;
         self
     }
+    /// Set the tenant and principal namespace from authenticated host context.
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = scope.into();
+        self
+    }
+    /// The host must check approval against the full intent and authenticated scope.
+    pub fn with_approval(
+        mut self,
+        check: impl Fn(&str, &ToolCall) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.approve = Some(Arc::new(check));
+        self
+    }
     pub fn usage(&self) -> UsageTotals {
         *self.usage.lock().expect("tool usage mutex poisoned")
     }
-    pub async fn call(&self, call: ToolCall) -> Result<AgentValue, ToolRuntimeError> {
+    fn key(&self, call: &ToolCall) -> Option<Key> {
+        call.idempotency_key.as_ref().map(|key| {
+            (
+                self.scope.clone(),
+                call.tool.name.clone(),
+                call.tool.version.clone(),
+                key.clone(),
+            )
+        })
+    }
+    fn intent(call: &ToolCall) -> Result<Vec<u8>, ToolError> {
+        serde_json::to_vec(&(&call.input, &call.messages, &call.metadata))
+            .map_err(|e| ToolError::InvalidInput(e.to_string()))
+    }
+    /// Record a verified external result after cancellation, timeout or loss of a reply.
+    pub async fn reconcile(
+        &self,
+        call: &ToolCall,
+        output: AgentValue,
+    ) -> Result<(), ToolRuntimeError> {
+        let conflict = || ToolRuntimeError::IdempotencyConflict(call.call_id.clone());
+        let key = self.key(call).ok_or_else(conflict)?;
+        let entry = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or_else(conflict)?;
+        let mut state = entry.lock().await;
+        let intent = Self::intent(call)?;
+        if !matches!(&*state, Effect::Pending(old) if old==&intent) {
+            return Err(conflict());
+        }
+        let tool = self
+            .registry
+            .definition(&call.tool.name)
+            .ok_or_else(conflict)?;
+        if tool != call.tool || !self.policy.capabilities.allows_tool(&tool) {
+            return Err(conflict());
+        }
+        tool.validate_output(&output)?;
+        *state = Effect::Done(intent, output);
+        Ok(())
+    }
+
+    pub async fn call(&self, mut call: ToolCall) -> Result<AgentValue, ToolRuntimeError> {
         let registered = self
             .registry
             .tools
             .lock()
-            .expect("tool registry mutex poisoned")
+            .unwrap()
             .get(&call.tool.name)
             .cloned()
             .ok_or_else(|| ToolRuntimeError::NotFound(call.tool.name.clone()))?;
-        if !self.policy.capabilities.allows_tool(&registered.definition)
-            || (!self.policy.capabilities.allowed_tools.is_empty()
-                && !self
-                    .policy
-                    .capabilities
-                    .allowed_tools
-                    .contains(&registered.definition.name))
+        let def = &registered.definition;
+        if !self.policy.capabilities.allows_tool(def) || call.tool.version != def.version {
+            return Err(ToolRuntimeError::PermissionDenied(def.name.clone()));
+        }
+        call.tool = def.clone();
+        def.validate_input(&call.input)?;
+        if call
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| key.trim().is_empty())
         {
-            return Err(ToolRuntimeError::PermissionDenied(
-                registered.definition.name.clone(),
-            ));
+            return Err(ToolError::InvalidInput("empty idempotency key".into()).into());
         }
-        registered.definition.validate_input(&call.input)?;
-        let input = call.input.clone();
-        validate_tool_effect(&registered.definition, call.idempotency_key.is_some())?;
-        if let Some(key) = &call.idempotency_key {
-            if let Some((input, output)) = self
-                .completed
-                .lock()
-                .expect("tool idempotency mutex poisoned")
-                .get(key)
-                .cloned()
-            {
-                if input != call.input {
-                    return Err(ToolRuntimeError::IdempotencyConflict(key.clone()));
-                }
-                return Ok(output);
+        validate_tool_effect(def, call.idempotency_key.is_some())?;
+        let write = def.effect_class != EffectClass::ReadOnly;
+        let needs_approval = match def.approval_policy {
+            ApprovalPolicy::Never => false,
+            ApprovalPolicy::BeforeSideEffect => write,
+            ApprovalPolicy::BeforeCall => true,
+        };
+        if needs_approval
+            && !self
+                .approve
+                .as_ref()
+                .is_some_and(|approve| approve(&self.scope, &call))
+        {
+            return Err(ToolRuntimeError::ApprovalRequired(def.name.clone()));
+        }
+        let intent = Self::intent(&call)?;
+        let entry = self
+            .key(&call)
+            .map(|key| self.entries.lock().unwrap().entry(key).or_default().clone());
+        // Only this key is serialized. Cancellation drops the guard but preserves Pending.
+        let mut guard = match entry {
+            Some(e) => Some(e.lock_owned().await),
+            None => None,
+        };
+        match guard.as_deref() {
+            Some(Effect::Done(old, out)) if old == &intent => return Ok(out.clone()),
+            Some(Effect::Pending(old)) if old == &intent => {
+                return Err(ToolRuntimeError::OutcomeUnknown(call.call_id))
             }
-            let output = match registered.definition.timeout() {
-                Some(limit) => timeout(limit, registered.executor.execute(call.clone()))
-                    .await
-                    .map_err(|_| ToolError::TimedOut)??,
-                None => registered.executor.execute(call.clone()).await?,
-            };
-            registered.definition.validate_output(&output)?;
-            let bytes = serde_json::to_vec(&input)
-                .map(|value| value.len() as u64)
-                .unwrap_or_default()
-                .saturating_add(
-                    serde_json::to_vec(&output)
-                        .map(|value| value.len() as u64)
-                        .unwrap_or_default(),
-                );
-            self.usage
-                .lock()
-                .expect("tool usage mutex poisoned")
-                .charge(self.policy.budget, 0, 0, bytes, 0)
-                .map_err(|error| ToolRuntimeError::BudgetExceeded(error.to_string()))?;
-            self.completed
-                .lock()
-                .expect("tool idempotency mutex poisoned")
-                .insert(key.clone(), (call.input, output.clone()));
-            Ok(output)
-        } else {
-            let output = match registered.definition.timeout() {
-                Some(limit) => timeout(limit, registered.executor.execute(call))
-                    .await
-                    .map_err(|_| ToolError::TimedOut)??,
-                None => registered.executor.execute(call).await?,
-            };
-            registered.definition.validate_output(&output)?;
-            let bytes = serde_json::to_vec(&input)
-                .map(|value| value.len() as u64)
-                .unwrap_or_default()
-                .saturating_add(
-                    serde_json::to_vec(&output)
-                        .map(|value| value.len() as u64)
-                        .unwrap_or_default(),
-                );
-            self.usage
-                .lock()
-                .expect("tool usage mutex poisoned")
-                .charge(self.policy.budget, 0, 0, bytes, 0)
-                .map_err(|error| ToolRuntimeError::BudgetExceeded(error.to_string()))?;
-            Ok(output)
+            Some(Effect::New) | None => (),
+            _ => {
+                return Err(ToolRuntimeError::IdempotencyConflict(
+                    call.idempotency_key.unwrap(),
+                ))
+            }
         }
+        self.usage
+            .lock()
+            .unwrap()
+            .charge(self.policy.budget, 0, 0, intent.len() as u64, 0)
+            .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
+        if write {
+            if let Some(state) = guard.as_deref_mut() {
+                *state = Effect::Pending(intent.clone());
+            }
+        }
+        let execute = registered.executor.execute(call);
+        let output = match def.timeout() {
+            Some(limit) => timeout(limit, execute)
+                .await
+                .map_err(|_| ToolError::TimedOut)??,
+            None => execute.await?,
+        };
+        def.validate_output(&output)?;
+        let bytes = serde_json::to_vec(&output)
+            .map_err(|e| ToolError::InvalidOutput(e.to_string()))?
+            .len() as u64;
+        self.usage
+            .lock()
+            .unwrap()
+            .accumulate(
+                self.policy.budget,
+                UsageTotals {
+                    bytes,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
+        if let Some(state) = guard.as_deref_mut() {
+            *state = Effect::Done(intent, output.clone());
+        }
+        Ok(output)
     }
 }
 

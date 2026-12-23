@@ -255,3 +255,29 @@ async fn media_store_returns_reference_and_keeps_bytes_out_of_state() {
         Err(MediaError::InlineTooLarge { .. })
     ));
 }
+
+#[tokio::test]
+async fn tenant_media_quota_integrity_and_expiry() {
+    use std::time::Duration;
+    let root = MemoryMediaStore::default();
+    let a = root.scoped("a", 3, Duration::from_secs(60));
+    let b = root.scoped("b", 3, Duration::ZERO);
+    let m = a.put("image/png", vec![1, 2, 3]).await.unwrap();
+    assert_eq!(b.open(&m).await.unwrap_err(), MediaError::Unavailable);
+    assert!(b.delete(&m).await.is_err());
+    let mut tampered = m.clone();
+    tampered.size_bytes = Some(0);
+    assert_eq!(
+        a.open(&tampered).await.unwrap_err(),
+        MediaError::InvalidMetadata
+    );
+    assert_eq!(
+        a.put("audio/wav", vec![0]).await.unwrap_err(),
+        MediaError::Quota
+    );
+    let expired = b.put("image/png", vec![1, 2, 3]).await.unwrap();
+    assert!(b.open(&expired).await.is_err());
+    assert!(a.open(&m).await.is_ok());
+    a.delete(&m).await.unwrap();
+    assert!(a.put("audio/wav", vec![0]).await.is_ok());
+}

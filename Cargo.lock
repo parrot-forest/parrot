@@ -2111,6 +2111,7 @@ dependencies = [
 name = "parrot-agent-runtime"
 version = "0.1.0"
 dependencies = [
+ "actix",
  "async-trait",
  "futures",
  "parrot-actor",

@@ -165,6 +165,8 @@ pub enum McpError {
     Protocol(String),
     #[error("MCP transport disconnected")]
     Disconnected,
+    #[error("MCP reply lost after dispatch, reconcile before retrying")]
+    OutcomeUnknown,
     #[error("MCP request cancelled")]
     Cancelled,
 }
@@ -261,6 +263,14 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
         let mut attempts = 0;
         loop {
             match self.inner.request(request.clone()).await {
+                Err(McpError::Disconnected)
+                    if matches!(
+                        request,
+                        McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
+                    ) =>
+                {
+                    return Err(McpError::OutcomeUnknown);
+                }
                 Err(McpError::Disconnected) if attempts < self.retries => {
                     attempts += 1;
                     self.inner.reconnect().await?;

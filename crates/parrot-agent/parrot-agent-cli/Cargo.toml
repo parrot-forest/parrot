@@ -9,5 +9,6 @@ description = "Minimal operational CLI for Parrot Agent"
 parrot-agent = { path = "../parrot-agent" }
 
 [[bin]]
+doc = false
 name = "parrot-agent"
 path = "src/main.rs"
