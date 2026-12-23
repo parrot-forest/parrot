@@ -171,6 +171,8 @@ class WireRoundtrip {
         static String write(Object value) {
             if (value == null) return "null";
             if (value instanceof String text) return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+            if (value instanceof Double number && number.isFinite() && number == Math.rint(number))
+                return Long.toString(number.longValue());
             if (value instanceof Number || value instanceof Boolean) return value.toString();
             if (value instanceof List<?> list) return list.stream().map(Json::write).collect(java.util.stream.Collectors.joining(",", "[", "]"));
             if (value instanceof Map<?, ?> map) return map.entrySet().stream().map(entry -> write(String.valueOf(entry.getKey())) + ":" + write(entry.getValue())).collect(java.util.stream.Collectors.joining(",", "{", "}"));
