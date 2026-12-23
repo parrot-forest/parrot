@@ -262,9 +262,14 @@ async fn conflicting_claim_cannot_reconcile_another_write_after_restart() {
     let reg = ToolRegistry::default();
     let mut first = write_call();
     first.tool.timeout_ms = Some(1);
-    reg.register(first.tool.clone(), Arc::new(SlowTool)).unwrap();
+    reg.register(first.tool.clone(), Arc::new(SlowTool))
+        .unwrap();
     let store = Arc::new(MemoryIdempotencyStore::default());
-    let restart = || ToolRunner::new(reg.clone()).with_ledger(store.clone()).with_approval(|_, _| true);
+    let restart = || {
+        ToolRunner::new(reg.clone())
+            .with_ledger(store.clone())
+            .with_approval(|_, _| true)
+    };
     assert!(matches!(
         restart().call(first.clone()).await,
         Err(ToolRuntimeError::OutcomeUnknown(_))
@@ -272,13 +277,22 @@ async fn conflicting_claim_cannot_reconcile_another_write_after_restart() {
     let mut other = first.clone();
     other.input = AgentValue::Integer(2);
     let runner = restart();
-    assert!(matches!(runner.call(other.clone()).await, Err(ToolRuntimeError::Store(_))));
-    assert!(runner.reconcile(&other, AgentValue::Integer(2)).await.is_err());
+    assert!(matches!(
+        runner.call(other.clone()).await,
+        Err(ToolRuntimeError::Store(_))
+    ));
+    assert!(runner
+        .reconcile(&other, AgentValue::Integer(2))
+        .await
+        .is_err());
     assert!(matches!(
         runner.call(first.clone()).await,
         Err(ToolRuntimeError::OutcomeUnknown(_))
     ));
-    runner.reconcile(&first, AgentValue::Integer(1)).await.unwrap();
+    runner
+        .reconcile(&first, AgentValue::Integer(1))
+        .await
+        .unwrap();
     assert_eq!(restart().call(first).await.unwrap(), AgentValue::Integer(1));
 }
 

@@ -158,7 +158,8 @@ impl GraphRunner {
         input: AgentValue,
         cancellation: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
-        self.schedule(run_id.into(), input, cancellation, false).await
+        self.schedule(run_id.into(), input, cancellation, false)
+            .await
     }
 
     /// Like [Self::run], with fan-out and deterministic joins in node ID order.

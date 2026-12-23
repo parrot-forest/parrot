@@ -329,7 +329,9 @@ impl ToolRunner {
             None => execute.await,
         };
         let output = match output {
-            Err(ToolError::TimedOut | ToolError::Cancelled | ToolError::InvalidOutput(_)) if write => {
+            Err(ToolError::TimedOut | ToolError::Cancelled | ToolError::InvalidOutput(_))
+                if write =>
+            {
                 return Err(ToolRuntimeError::OutcomeUnknown(call_id));
             }
             result => result?,
