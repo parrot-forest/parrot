@@ -70,8 +70,10 @@ def main():
             raise RuntimeError('descendant did not start')
         os.close(read)
         record = Path(os.environ['LAUNCHER_RECORDS']) / (name + '.json')
-        record.write_text(json.dumps(dict(pid=os.getpid(), descendant=descendant.pid,
-                                         port=sock.getsockname()[1], group=os.getpgrp())))
+        temporary = record.with_suffix('.tmp')
+        temporary.write_text(json.dumps(dict(pid=os.getpid(), descendant=descendant.pid,
+                                            port=sock.getsockname()[1], group=os.getpgrp())))
+        temporary.replace(record)
         if scenario == 'bad' and name == 'ray':
             print('READY=invalid', flush=True)
         elif scenario != 'never':
