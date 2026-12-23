@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use parrot_agent::core::{
     AgentSchema, AgentValue, CanonicalSchema, EdgeCondition, EdgeDefinition, GraphDefinition,
-    NodeDefinition, NodeKind,
+    NodeDefinition, NodeKind, ApprovalPolicy, EffectClass, ToolCall, ToolError,
 };
 use parrot_agent::durable::{Checkpoint, CheckpointStore, FileStore};
 use parrot_agent::mcp::{
@@ -19,18 +19,38 @@ fn schema(id: &str) -> AgentSchema {
     AgentSchema::from_scheme_datum(id, 1, b"(any)".to_vec(), CanonicalSchema::Any).unwrap()
 }
 
-struct Increment;
+struct CountLetters;
 #[async_trait]
-impl NodeExecutor for Increment {
+impl ToolExecutor for CountLetters {
+    async fn execute(&self, call: ToolCall) -> Result<AgentValue, ToolError> {
+        match call.input {
+            AgentValue::Text(s) => Ok(AgentValue::Integer(s.chars().count() as i64)),
+            _ => Err(ToolError::InvalidInput("expected provider text".into())),
+        }
+    }
+}
+
+struct ApprovedCount(ToolRunner, ToolDefinition);
+
+#[async_trait]
+impl NodeExecutor for ApprovedCount {
     async fn execute(
         &self,
         _node: &NodeDefinition,
         context: NodeContext,
     ) -> Result<NodeResult, parrot_agent::runtime::RuntimeError> {
-        let output = match context.state.value {
-            AgentValue::Integer(value) => AgentValue::Integer(value + 1),
-            value => value,
+        let call = ToolCall {
+            call_id: context.step_id.clone(),
+            tool: self.1.clone(),
+            input: context.state.value,
+            messages: vec![],
+            metadata: context.metadata,
+            idempotency_key: Some(context.step_id),
         };
+        let output = self.0.call(call).await.map_err(|err| parrot_agent::runtime::RuntimeError::Node {
+            node: _node.id.clone(),
+            reason: err.to_string(),
+        })?;
         Ok(NodeResult {
             output,
             events: Vec::new(),
@@ -49,7 +69,7 @@ fn graph() -> GraphDefinition {
         nodes: vec![
             NodeDefinition {
                 id: "a".into(),
-                kind: NodeKind::Transform,
+                kind: NodeKind::Provider,
                 input_schema: node_schema.clone(),
                 output_schema: node_schema.clone(),
                 state_reads: Vec::new(),
@@ -59,7 +79,7 @@ fn graph() -> GraphDefinition {
             },
             NodeDefinition {
                 id: "b".into(),
-                kind: NodeKind::Transform,
+                kind: NodeKind::Tool,
                 input_schema: node_schema.clone(),
                 output_schema: node_schema,
                 state_reads: Vec::new(),
@@ -105,13 +125,37 @@ impl McpServer for ShowcaseMcp {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runner = GraphRunner::new(graph())?
-        .with_executor("a", Arc::new(Increment))
-        .with_executor("b", Arc::new(Increment));
-    let result = runner.run("showcase-run", AgentValue::Integer(1)).await?;
-
-    let root = std::env::temp_dir().join(format!("parrot-agent-showcase-{}", std::process::id()));
+    let dir = std::env::args_os().nth(1);
+    let root = dir.as_ref().map(std::path::PathBuf::from).unwrap_or_else(||
+        std::env::temp_dir().join(format!("parrot-agent-showcase-{}", std::process::id())));
+    std::fs::create_dir(&root)?;
     let store = FileStore::open(&root)?;
+    let tool = ToolDefinition {
+        name: "count".into(),
+        description: "Count characters in the approved text".into(),
+        version: "1".into(),
+        input_schema: schema("text"),
+        output_schema: Some(schema("count")),
+        capabilities: Default::default(),
+        timeout_ms: Some(1000),
+        approval_policy: ApprovalPolicy::BeforeCall,
+        effect_class: EffectClass::ReadOnly,
+    };
+    let registry = ToolRegistry::default();
+    registry.register(tool.clone(), Arc::new(CountLetters))?;
+    let tools = ToolRunner::new(registry)
+        .with_scope("demo")
+        .with_approval(|scope, call| scope == "demo" && call.tool.name == "count" && call.input == AgentValue::Text("mock".into()));
+    let provider = Arc::new(MockProvider::new("mock"));
+    let runner = GraphRunner::new(graph())?
+        .with_executor("a", Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")))
+        .with_executor("b", Arc::new(ApprovedCount(tools.clone(),tool)));
+    let result = runner.run("showcase-run", AgentValue::Integer(1)).await?;
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(tools.usage().calls, 1);
+    for event in &result.events {
+        store.append(&result.run_id, event.clone()).await?;
+    }
     store
         .save(
             Checkpoint {
@@ -119,11 +163,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 graph_version: 1,
                 version: result.state.version,
                 state: result.state.clone(),
-                last_event_id: Some("showcase-run:complete".into()),
+                last_event_id: result.events.last().map(|e| e.identity().1.into()),
             },
             Some(0),
         )
         .await?;
+
+    let recovered = parrot_agent::durable::recover(&FileStore::open_existing(&root)?, &result.run_id).await?;
+    assert_eq!(recovered.checkpoint.state, result.state);
+    assert_eq!(recovered.events_replayed, 0);
 
     let transport = MemoryTransport::new(Arc::new(ShowcaseMcp));
     let mut session = McpSession::new(transport);
@@ -142,7 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metadata: BTreeMap::new(),
     };
     let roundtrip = WireEnvelope::<AgentValue>::decode(&wire.encode()?)?;
-    assert_eq!(roundtrip.payload, AgentValue::Integer(3));
+    assert_eq!(roundtrip.payload, AgentValue::Integer(4));
     assert!(matches!(
         mcp,
         McpResponse::ToolResult {
@@ -150,9 +198,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }
     ));
-    let _ = std::fs::remove_dir_all(root);
+    if dir.is_none() {
+        std::fs::remove_dir_all(root)?;
+    }
     println!(
-        "H0-H5 showcase graph={:?} mcp=ok durable=file wire=v{}",
+        "H0-H5 showcase graph={:?} provider=mock approval=ok mcp=ok durable=file wire=v{}",
         result.output, WIRE_VERSION
     );
     Ok(())

@@ -67,6 +67,15 @@ pub struct FileStore {
 }
 
 impl FileStore {
+    /// Open an existing store without creating a missing directory.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        if !std::fs::metadata(&root).map_err(io_error)?.is_dir() {
+            return Err(StoreError::Failure("expected a store directory".into()));
+        }
+        Ok(Self { root: Arc::new(root) })
+    }
+
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|error| StoreError::Failure(error.to_string()))?;

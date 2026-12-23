@@ -7,6 +7,7 @@ description = "Minimal operational CLI for Parrot Agent"
 
 [dependencies]
 parrot-agent = { path = "../parrot-agent" }
+tokio = { workspace = true }
 
 [[bin]]
 doc = false
