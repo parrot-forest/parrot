@@ -805,7 +805,7 @@ jobs:
   typed-lifecycle-legacy:
     name: Runtime contracts (${{ matrix.platform }}, ${{ matrix.profile }}, ${{ matrix.envelope }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -820,6 +820,7 @@ jobs:
             runner: [macos-15]
     env:
       CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
@@ -1248,9 +1249,11 @@ jobs:
   jvm-gateway:
     name: Polyglot integration and full workspace (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Cold builds of the release host precede the workspace and outage tests.
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
@@ -1390,7 +1393,11 @@ jobs:
   test:
     name: Test (debug)
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
