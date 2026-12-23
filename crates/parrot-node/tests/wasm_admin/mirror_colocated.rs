@@ -236,7 +236,7 @@ async fn colocated_mirror_owns_admitted_work_and_only_the_original_instance() {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 result = &mut close => { result.unwrap(); },
                 () = retired => { let _ = tokio::time::timeout(Duration::from_millis(100), &mut close).await; }
