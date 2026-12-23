@@ -2116,11 +2116,13 @@ dependencies = [
  "futures",
  "parrot-actor",
  "parrot-agent-core",
+ "parrot-agent-durable",
  "parrot-agent-provider-api",
  "parrot-agent-providers",
  "parrot-api",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]

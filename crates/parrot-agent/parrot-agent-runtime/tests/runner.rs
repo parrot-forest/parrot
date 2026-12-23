@@ -276,6 +276,110 @@ async fn runner_enforces_node_timeout_and_cancellation_flag() {
     ));
 }
 
+#[tokio::test]
+async fn asymmetric_join_budget_and_write_conflict() {
+    let mut g = graph();
+    g.budgets.max_steps = 5;
+    for id in ["c", "d", "end"] {
+        let mut node = g.nodes[0].clone();
+        node.id = id.into();
+        g.nodes.push(node);
+    }
+    for (from, to) in [("a", "c"), ("b", "end"), ("c", "d"), ("d", "end")] {
+        g.edges.push(EdgeDefinition {
+            from: from.into(),
+            to: to.into(),
+            condition: EdgeCondition::Always,
+        });
+    }
+    let run = |g| {
+        GraphRunner::new(g)
+            .unwrap()
+            .with_executor("a", Arc::new(Increment))
+            .with_executor("b", Arc::new(Increment))
+            .with_executor("c", Arc::new(Increment))
+            .with_executor("d", Arc::new(Increment))
+            .with_executor("end", Arc::new(Identity))
+    };
+    let flag = CancellationFlag::new();
+    let r = run(g.clone())
+        .run_parallel("join", AgentValue::Integer(0), &flag)
+        .await
+        .unwrap();
+    assert_eq!(r.steps, 5);
+    assert_eq!(
+        r.output,
+        AgentValue::List(vec![AgentValue::Integer(2), AgentValue::Integer(3)])
+    );
+    g.nodes[1].state_writes.push("x".into());
+    g.nodes[2].state_writes.push("x".into());
+    assert!(run(g.clone())
+        .run_parallel("conflict", AgentValue::Integer(0), &flag)
+        .await
+        .is_err());
+    let r = run(g.clone())
+        .with_reducer(Arc::new(parrot_agent_core::builtin_reducers::numeric_add()))
+        .run_parallel("sum", AgentValue::Integer(0), &flag)
+        .await
+        .unwrap();
+    assert_eq!(r.output, AgentValue::Integer(5));
+    g.budgets.max_steps = 2;
+    assert!(matches!(
+        run(g)
+            .run_parallel("budget", AgentValue::Integer(0), &flag)
+            .await,
+        Err(RuntimeError::StepBudgetExceeded)
+    ));
+}
+
+struct Fail(bool);
+#[async_trait]
+impl NodeExecutor for Fail {
+    fn retry_safe(&self) -> bool {
+        self.0
+    }
+    async fn execute(
+        &self,
+        _: &NodeDefinition,
+        _: NodeContext,
+    ) -> Result<NodeResult, RuntimeError> {
+        Err(RuntimeError::Actor("failure".into()))
+    }
+}
+#[tokio::test]
+async fn retry_requires_opt_in_and_routes_original_state_to_fallback() {
+    use parrot_agent_core::AgentEvent;
+    for safe in [false, true] {
+        let mut g = graph();
+        g.edges[0].condition = EdgeCondition::OnFailure;
+        let r = GraphRunner::new(g)
+            .unwrap()
+            .with_retry(2, Duration::ZERO)
+            .with_executor("a", Arc::new(Fail(safe)))
+            .with_executor("b", Arc::new(Increment))
+            .run("f", AgentValue::Integer(8))
+            .await
+            .unwrap();
+        assert_eq!(r.output, AgentValue::Integer(9));
+        assert_eq!(r.steps, if safe { 4 } else { 2 });
+        assert!(r
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::EdgeTaken { failed: true, .. })));
+    }
+    let r = GraphRunner::new(graph())
+        .unwrap()
+        .with_executor("a", Arc::new(Identity))
+        .with_executor("b", Arc::new(Identity))
+        .run("success", AgentValue::Null)
+        .await
+        .unwrap();
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::EdgeTaken { failed: false, .. })));
+}
+
 use parrot_agent_runtime::{ActixRunActor, EventBus, RunCommand, RunInspection};
 use tokio::time::{timeout, Duration};
 async fn ask(actor: &dyn ActorRef, cmd: RunCommand) -> RunInspection {

@@ -3,7 +3,9 @@ use parrot_agent_core::{
     validate_tool_effect, AgentValue, ApprovalPolicy, CapabilityPolicy, EffectClass, ToolCall,
     ToolDefinition, ToolError, UsageBudget, UsageTotals,
 };
+use parrot_agent_durable::{IdempotencyClaim, IdempotencyStore, StoreError};
 use parrot_api::types::BoxedActorRef;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -30,6 +32,8 @@ pub enum ToolRuntimeError {
     ApprovalRequired(String),
     #[error("effect outcome unknown for {0}, reconcile before retry")]
     OutcomeUnknown(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 #[derive(Clone)]
@@ -123,6 +127,7 @@ pub struct ToolRunner {
     entries: Arc<Mutex<HashMap<Key, Entry>>>,
     policy: ToolPolicy,
     usage: Arc<Mutex<UsageTotals>>,
+    ledger: Option<Arc<dyn IdempotencyStore>>,
     scope: String,
     approve: Option<Approver>,
 }
@@ -134,9 +139,21 @@ impl ToolRunner {
             entries: Default::default(),
             policy: Default::default(),
             usage: Default::default(),
+            ledger: None,
             scope: String::new(),
             approve: None,
         }
+    }
+    pub fn with_ledger(mut self, ledger: Arc<dyn IdempotencyStore>) -> Self {
+        self.entries = Default::default();
+        self.ledger = Some(ledger);
+        self
+    }
+    fn ledger_key(key: &Key) -> String {
+        format!(
+            "tool:{:x}",
+            Sha256::digest(serde_json::to_vec(key).expect("string tuple"))
+        )
     }
     pub fn with_policy(mut self, policy: ToolPolicy) -> Self {
         self.policy = policy;
@@ -200,6 +217,11 @@ impl ToolRunner {
             return Err(conflict());
         }
         tool.validate_output(&output)?;
+        if let Some(ledger) = &self.ledger {
+            ledger
+                .complete(&Self::ledger_key(&key), output.clone())
+                .await?;
+        }
         *state = Effect::Done(intent, output);
         Ok(())
     }
@@ -267,19 +289,55 @@ impl ToolRunner {
             .unwrap()
             .charge(self.policy.budget, 0, 0, intent.len() as u64, 0)
             .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
+        let claim = self
+            .ledger
+            .as_ref()
+            .zip(self.key(&call))
+            .filter(|_| write)
+            .map(|(l, k)| (l, Self::ledger_key(&k)));
+        let existing = if let Some((ledger, key)) = &claim {
+            let fingerprint = format!("{:x}", Sha256::digest(&intent));
+            ledger.claim(key, &fingerprint).await? == IdempotencyClaim::Existing
+        } else {
+            false
+        };
+        // A conflicting claimant must never become eligible for reconciliation.
         if write {
             if let Some(state) = guard.as_deref_mut() {
                 *state = Effect::Pending(intent.clone());
             }
         }
+        if let Some((ledger, key)) = &claim {
+            if existing {
+                let output = ledger
+                    .result(key)
+                    .await?
+                    .ok_or_else(|| ToolRuntimeError::OutcomeUnknown(call.call_id.clone()))?;
+                def.validate_output(&output)?;
+                if let Some(state) = guard.as_deref_mut() {
+                    *state = Effect::Done(intent, output.clone());
+                }
+                return Ok(output);
+            }
+        }
+        let call_id = call.call_id.clone();
         let execute = registered.executor.execute(call);
         let output = match def.timeout() {
             Some(limit) => timeout(limit, execute)
                 .await
-                .map_err(|_| ToolError::TimedOut)??,
-            None => execute.await?,
+                .unwrap_or(Err(ToolError::TimedOut)),
+            None => execute.await,
+        };
+        let output = match output {
+            Err(ToolError::TimedOut | ToolError::Cancelled | ToolError::InvalidOutput(_)) if write => {
+                return Err(ToolRuntimeError::OutcomeUnknown(call_id));
+            }
+            result => result?,
         };
         def.validate_output(&output)?;
+        if let Some((ledger, key)) = claim {
+            ledger.complete(&key, output.clone()).await?;
+        }
         let bytes = serde_json::to_vec(&output)
             .map_err(|e| ToolError::InvalidOutput(e.to_string()))?
             .len() as u64;

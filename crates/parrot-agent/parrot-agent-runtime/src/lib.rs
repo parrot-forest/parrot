@@ -93,6 +93,9 @@ impl CancellationFlag {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    fn retry_safe(&self) -> bool {
+        false
+    }
     async fn execute(
         &self,
         node: &NodeDefinition,
@@ -103,6 +106,7 @@ pub trait NodeExecutor: Send + Sync {
 #[derive(Clone)]
 pub struct GraphRunner {
     graph: Arc<GraphDefinition>,
+    retry: Option<(u32, Duration)>,
     bus: Option<EventBus>,
     reducer: Option<Arc<dyn parrot_agent_core::StateReducer>>,
     executors: Arc<HashMap<NodeId, Arc<dyn NodeExecutor>>>,
@@ -122,6 +126,7 @@ impl GraphRunner {
         graph.validate()?;
         Ok(Self {
             graph: Arc::new(graph),
+            retry: None,
             bus: None,
             reducer: None,
             executors: Arc::new(HashMap::new()),
@@ -153,8 +158,7 @@ impl GraphRunner {
         input: AgentValue,
         cancellation: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
-        self.schedule(run_id.into(), input, cancellation, false)
-            .await
+        self.schedule(run_id.into(), input, cancellation, false).await
     }
 
     /// Like [Self::run], with fan-out and deterministic joins in node ID order.
@@ -168,6 +172,10 @@ impl GraphRunner {
             .await
     }
 
+    pub fn with_retry(mut self, retries: u32, backoff: Duration) -> Self {
+        self.retry = Some((retries, backoff));
+        self
+    }
     pub fn with_events(mut self, bus: EventBus) -> Self {
         self.bus = Some(bus);
         self
@@ -289,6 +297,9 @@ impl GraphRunner {
             if ready.len() > self.graph.budgets.max_steps.saturating_sub(steps) as usize {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
+            let retries_left = std::sync::atomic::AtomicU32::new(
+                self.graph.budgets.max_steps - steps - ready.len() as u32,
+            );
             let mut jobs = vec![];
             let mut writers = std::collections::BTreeSet::new();
             for id in ready {
@@ -336,30 +347,76 @@ impl GraphRunner {
                         step_id: step_id.clone(),
                     },
                 );
+                let remaining = &retries_left;
                 jobs.push(async move {
-                    let execute = executor.execute(node, context);
-                    let result = match node.timeout() {
-                        Some(limit) => {
-                            tokio::time::timeout(limit, execute).await.map_err(|_| {
-                                RuntimeError::Node {
-                                    node: id.clone(),
-                                    reason: "node timeout".into(),
-                                }
-                            })?
+                    let (limit, delay) = self
+                        .retry
+                        .filter(|_| executor.retry_safe())
+                        .unwrap_or_default();
+                    let mut attempts = 0u32;
+                    loop {
+                        let execute = executor.execute(node, context.clone());
+                        let result = match node.timeout() {
+                            Some(limit) => tokio::time::timeout(limit, execute)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(RuntimeError::Node {
+                                        node: id.clone(),
+                                        reason: "node timeout".into(),
+                                    })
+                                }),
+                            None => execute.await,
+                        };
+                        match result {
+                            Ok(result) => {
+                                node.output_schema.validate(&result.output).map_err(|e| {
+                                    RuntimeError::Node {
+                                        node: id.clone(),
+                                        reason: e.to_string(),
+                                    }
+                                })?;
+                                return Ok::<_, RuntimeError>((
+                                    id, step_id, result, false, attempts,
+                                ));
+                            }
+                            Err(
+                                e @ (RuntimeError::Cancelled(_)
+                                | RuntimeError::WallTimeExceeded
+                                | RuntimeError::StepBudgetExceeded),
+                            ) => return Err(e),
+                            Err(_) if attempts < limit => {
+                                use std::sync::atomic::Ordering::SeqCst;
+                                remaining
+                                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                                    .map_err(|_| RuntimeError::StepBudgetExceeded)?;
+                                attempts += 1;
+                                tokio::time::sleep(delay.saturating_mul(attempts)).await;
+                            }
+                            Err(_)
+                                if self.graph.edges.iter().any(|edge| {
+                                    edge.from == id && edge.condition == EdgeCondition::OnFailure
+                                }) =>
+                            {
+                                return Ok((
+                                    id,
+                                    step_id,
+                                    NodeResult {
+                                        output: context.state.value,
+                                        events: vec![],
+                                    },
+                                    true,
+                                    attempts,
+                                ))
+                            }
+                            Err(e @ RuntimeError::Node { .. }) => return Err(e),
+                            Err(e) => {
+                                return Err(RuntimeError::Node {
+                                    node: id,
+                                    reason: e.to_string(),
+                                })
+                            }
                         }
-                        None => execute.await,
                     }
-                    .map_err(|e| RuntimeError::Node {
-                        node: id.clone(),
-                        reason: e.to_string(),
-                    })?;
-                    node.output_schema.validate(&result.output).map_err(|e| {
-                        RuntimeError::Node {
-                            node: id.clone(),
-                            reason: e.to_string(),
-                        }
-                    })?;
-                    Ok::<_, RuntimeError>((id, step_id, result))
                 });
             }
             check()?;
@@ -376,29 +433,43 @@ impl GraphRunner {
                     .map_err(|_| RuntimeError::Cancelled(run.clone()))?;
             }
             check()?;
-            for (id, step_id, result) in completed {
+            for (id, step_id, result, failed, retries) in completed {
                 validate(&self.graph.state_schema, &result.output)?;
-                steps += 1;
-                updated_by = Some(step_id.clone());
+                steps += 1 + retries;
+                updated_by = Some(id.clone());
                 for event in result.events {
                     self.record(&mut events, event);
                 }
-                self.record(
-                    &mut events,
-                    AgentEvent::NodeCompleted {
-                        event_id: format!("{step_id}:complete"),
-                        run_id: run.clone(),
-                        node_id: id.clone(),
-                        output: result.output.clone(),
-                    },
-                );
+                if !failed {
+                    self.record(
+                        &mut events,
+                        AgentEvent::NodeCompleted {
+                            event_id: format!("{step_id}:complete"),
+                            run_id: run.clone(),
+                            node_id: id.clone(),
+                            output: result.output.clone(),
+                        },
+                    );
+                }
                 let mut routed = false;
-                for edge in self
-                    .graph
-                    .edges
-                    .iter()
-                    .filter(|e| e.from == id && condition_matches(&e.condition, &result.output))
-                {
+                for edge in self.graph.edges.iter().filter(|e| {
+                    e.from == id
+                        && if failed {
+                            e.condition == EdgeCondition::OnFailure
+                        } else {
+                            condition_matches(&e.condition, &result.output)
+                        }
+                }) {
+                    self.record(
+                        &mut events,
+                        AgentEvent::EdgeTaken {
+                            event_id: format!("{step_id}:edge:{}", edge.to),
+                            run_id: run.clone(),
+                            from: id.clone(),
+                            to: edge.to.clone(),
+                            failed,
+                        },
+                    );
                     pending
                         .entry(edge.to.clone())
                         .or_default()
@@ -442,6 +513,7 @@ impl GraphRunner {
 
 fn condition_matches(condition: &EdgeCondition, state: &AgentValue) -> bool {
     match condition {
+        EdgeCondition::OnFailure => false,
         EdgeCondition::Always => true,
         EdgeCondition::StatePathExists(path) => lookup_path(state, path).is_some(),
         EdgeCondition::StateEquals {

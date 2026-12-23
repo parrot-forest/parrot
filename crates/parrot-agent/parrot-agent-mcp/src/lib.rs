@@ -335,7 +335,11 @@ impl<T: McpTransport> McpSession<T> {
         protocol_version: impl Into<String>,
         capabilities: McpCapabilities,
     ) -> Result<McpCapabilities, McpError> {
+        self.capabilities = None;
         let requested_version = protocol_version.into();
+        if requested_version.trim().is_empty() {
+            return Err(McpError::Protocol("empty protocol version".into()));
+        }
         let response = self
             .transport
             .request(McpRequest::Initialize {
@@ -357,6 +361,91 @@ impl<T: McpTransport> McpSession<T> {
             _ => Err(McpError::Protocol("initialize response mismatch".into())),
         }
     }
+
+    async fn checked(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        use McpRequest as Q;
+        use McpResponse as R;
+        let response = match self.transport.request(request.clone()).await {
+            Err(McpError::Disconnected)
+                if matches!(request, Q::ToolsCall { .. } | Q::TasksCancel { .. }) =>
+            {
+                return Err(McpError::OutcomeUnknown)
+            }
+            other => other?,
+        };
+        let valid = match (&request, &response) {
+            (Q::ToolsList { .. }, R::Tools { .. })
+            | (Q::ToolsCall { .. }, R::ToolResult { .. })
+            | (Q::ResourcesList { .. }, R::Resources { .. })
+            | (Q::ResourcesRead { .. }, R::Resource { .. })
+            | (Q::PromptsList { .. }, R::Prompts { .. })
+            | (Q::PromptsGet { .. }, R::Prompt { .. })
+            | (Q::CompletionComplete { .. }, R::Completion { .. }) => true,
+            (Q::TasksGet { task_id } | Q::TasksCancel { task_id }, R::Task { task_id: id, .. }) => {
+                id == task_id
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(McpError::Protocol("response does not match request".into()));
+        }
+        Ok(response)
+    }
+    /// Re-negotiate before refreshing graph dependencies. A removed or changed tool blocks dispatch.
+    pub async fn reconnect(
+        &mut self,
+        version: &str,
+        wanted: McpCapabilities,
+        required: &[ToolDefinition],
+    ) -> Result<(), McpError> {
+        self.capabilities = None;
+        self.transport.reconnect().await?;
+        self.initialize(version, wanted).await?;
+        if !required.is_empty() {
+            let available = match self.discover_tools().await {
+                Ok(tools) => tools,
+                Err(e) => {
+                    self.capabilities = None;
+                    return Err(e);
+                }
+            };
+            if !required.iter().all(|d| available.contains(d)) {
+                self.capabilities = None;
+                return Err(McpError::Unsupported(
+                    "graph tool dependency changed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub async fn discover_tools(&self) -> Result<Vec<ToolDefinition>, McpError> {
+        let mut cursor = None;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        let mut all = vec![];
+        for _ in 0..256 {
+            let McpResponse::Tools { tools, next_cursor } = self.list_tools(cursor).await? else {
+                return Err(McpError::Protocol("tools/list".into()));
+            };
+            for tool in tools {
+                if tool.name.trim().is_empty()
+                    || !names.insert(tool.name.clone())
+                    || names.len() > 10000
+                {
+                    return Err(McpError::Protocol("invalid tool catalogue".into()));
+                }
+                all.push(tool);
+            }
+            let Some(next) = next_cursor else {
+                return Ok(all);
+            };
+            if next.is_empty() || !seen.insert(next.clone()) {
+                return Err(McpError::Protocol("invalid pagination cursor".into()));
+            }
+            cursor = Some(next);
+        }
+        Err(McpError::Protocol("page limit exceeded".into()))
+    }
     pub async fn call_tool(
         &self,
         name: impl Into<String>,
@@ -370,12 +459,11 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::ToolsCall {
-                name: name.into(),
-                arguments,
-            })
-            .await
+        self.checked(McpRequest::ToolsCall {
+            name: name.into(),
+            arguments,
+        })
+        .await
     }
     pub async fn list_tools(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -386,9 +474,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::ToolsList { cursor })
-            .await
+        self.checked(McpRequest::ToolsList { cursor }).await
     }
     pub async fn list_resources(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -399,9 +485,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("resources".into()));
         }
-        self.transport
-            .request(McpRequest::ResourcesList { cursor })
-            .await
+        self.checked(McpRequest::ResourcesList { cursor }).await
     }
     pub async fn read_resource(&self, uri: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -412,8 +496,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("resources".into()));
         }
-        self.transport
-            .request(McpRequest::ResourcesRead { uri: uri.into() })
+        self.checked(McpRequest::ResourcesRead { uri: uri.into() })
             .await
     }
     pub async fn list_prompts(&self, cursor: Option<String>) -> Result<McpResponse, McpError> {
@@ -425,9 +508,7 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("prompts".into()));
         }
-        self.transport
-            .request(McpRequest::PromptsList { cursor })
-            .await
+        self.checked(McpRequest::PromptsList { cursor }).await
     }
     pub async fn get_prompt(
         &self,
@@ -442,12 +523,11 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("prompts".into()));
         }
-        self.transport
-            .request(McpRequest::PromptsGet {
-                name: name.into(),
-                arguments,
-            })
-            .await
+        self.checked(McpRequest::PromptsGet {
+            name: name.into(),
+            arguments,
+        })
+        .await
     }
     pub async fn complete(
         &self,
@@ -457,12 +537,11 @@ impl<T: McpTransport> McpSession<T> {
         if self.capabilities.is_none() {
             return Err(McpError::NotInitialized);
         }
-        self.transport
-            .request(McpRequest::CompletionComplete {
-                reference: reference.into(),
-                argument: argument.into(),
-            })
-            .await
+        self.checked(McpRequest::CompletionComplete {
+            reference: reference.into(),
+            argument: argument.into(),
+        })
+        .await
     }
     pub async fn cancel_task(&self, task_id: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -473,11 +552,10 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("tasks".into()));
         }
-        self.transport
-            .request(McpRequest::TasksCancel {
-                task_id: task_id.into(),
-            })
-            .await
+        self.checked(McpRequest::TasksCancel {
+            task_id: task_id.into(),
+        })
+        .await
     }
     pub async fn get_task(&self, task_id: impl Into<String>) -> Result<McpResponse, McpError> {
         if !self
@@ -488,11 +566,10 @@ impl<T: McpTransport> McpSession<T> {
         {
             return Err(McpError::Unsupported("tasks".into()));
         }
-        self.transport
-            .request(McpRequest::TasksGet {
-                task_id: task_id.into(),
-            })
-            .await
+        self.checked(McpRequest::TasksGet {
+            task_id: task_id.into(),
+        })
+        .await
     }
     pub async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
         match request {

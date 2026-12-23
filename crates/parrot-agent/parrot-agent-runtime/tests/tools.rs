@@ -145,6 +145,62 @@ async fn tool_runner_enforces_definition_timeout() {
     ));
 }
 
+#[tokio::test]
+async fn new_runner_after_restart_uses_file_ledger() {
+    use parrot_agent_durable::FileStore;
+    let root = std::env::temp_dir().join(format!(
+        "agent-ledger-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reg = ToolRegistry::default();
+    let call = write_call();
+    reg.register(
+        call.tool.clone(),
+        Arc::new(EchoTool {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let runner = ToolRunner::new(reg.clone())
+            .with_ledger(Arc::new(FileStore::open(&root).unwrap()))
+            .with_approval(|_, _| true);
+        assert_eq!(runner.call(call.clone()).await.unwrap(), AgentValue::Null);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_input_prevents_dispatch_and_invalid_output_is_not_retried() {
+    let reg = ToolRegistry::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut c = write_call();
+    c.tool.input_schema =
+        AgentSchema::from_scheme_datum("in", 1, b"(integer)".to_vec(), CanonicalSchema::Integer)
+            .unwrap();
+    c.tool.output_schema = Some(
+        AgentSchema::from_scheme_datum("out", 1, b"(string)".to_vec(), CanonicalSchema::String)
+            .unwrap(),
+    );
+    reg.register(
+        c.tool.clone(),
+        Arc::new(EchoTool {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let r = ToolRunner::new(reg).with_approval(|_, _| true);
+    assert!(r.call(c.clone()).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    c.input = AgentValue::Integer(1);
+    assert!(r.call(c.clone()).await.is_err());
+    assert!(r.call(c).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 fn write_call() -> ToolCall {
     let mut tool = definition();
     tool.effect_class = EffectClass::NonIdempotentWrite;
@@ -199,6 +255,33 @@ async fn timeout_requires_external_reconciliation() {
     assert_eq!(r.call(c).await.unwrap(), AgentValue::Integer(1));
     assert_eq!(r.usage().calls, 1);
 }
+#[tokio::test]
+async fn conflicting_claim_cannot_reconcile_another_write_after_restart() {
+    use parrot_agent_durable::MemoryIdempotencyStore;
+    use parrot_agent_runtime::ToolRuntimeError;
+    let reg = ToolRegistry::default();
+    let mut first = write_call();
+    first.tool.timeout_ms = Some(1);
+    reg.register(first.tool.clone(), Arc::new(SlowTool)).unwrap();
+    let store = Arc::new(MemoryIdempotencyStore::default());
+    let restart = || ToolRunner::new(reg.clone()).with_ledger(store.clone()).with_approval(|_, _| true);
+    assert!(matches!(
+        restart().call(first.clone()).await,
+        Err(ToolRuntimeError::OutcomeUnknown(_))
+    ));
+    let mut other = first.clone();
+    other.input = AgentValue::Integer(2);
+    let runner = restart();
+    assert!(matches!(runner.call(other.clone()).await, Err(ToolRuntimeError::Store(_))));
+    assert!(runner.reconcile(&other, AgentValue::Integer(2)).await.is_err());
+    assert!(matches!(
+        runner.call(first.clone()).await,
+        Err(ToolRuntimeError::OutcomeUnknown(_))
+    ));
+    runner.reconcile(&first, AgentValue::Integer(1)).await.unwrap();
+    assert_eq!(restart().call(first).await.unwrap(), AgentValue::Integer(1));
+}
+
 #[tokio::test]
 async fn concurrent_budget_is_reserved_before_execution() {
     let reg = ToolRegistry::default();

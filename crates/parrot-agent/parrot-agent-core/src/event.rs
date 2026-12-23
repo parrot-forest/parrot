@@ -21,6 +21,7 @@ pub enum EventKind {
     Progress,
     Interrupt,
     Checkpoint,
+    EdgeTaken,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +97,13 @@ pub enum AgentEvent {
         run_id: String,
         reason: String,
     },
+    EdgeTaken {
+        event_id: EventId,
+        run_id: String,
+        from: String,
+        to: String,
+        failed: bool,
+    },
     Checkpoint {
         event_id: EventId,
         run_id: String,
@@ -142,6 +150,9 @@ impl AgentEvent {
             | Self::Interrupt {
                 event_id, run_id, ..
             }
+            | Self::EdgeTaken {
+                event_id, run_id, ..
+            }
             | Self::Checkpoint {
                 event_id, run_id, ..
             } => (run_id, event_id),
@@ -162,6 +173,7 @@ impl AgentEvent {
             Self::Progress { .. } => EventKind::Progress,
             Self::Interrupt { .. } => EventKind::Interrupt,
             Self::Checkpoint { .. } => EventKind::Checkpoint,
+            Self::EdgeTaken { .. } => EventKind::EdgeTaken,
         }
     }
 }

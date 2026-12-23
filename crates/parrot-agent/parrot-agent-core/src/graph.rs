@@ -23,6 +23,7 @@ pub enum NodeKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdgeCondition {
     Always,
+    OnFailure,
     StatePathExists(String),
     StateEquals { path: String, value: String },
 }
@@ -84,6 +85,8 @@ pub struct GraphDefinition {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GraphError {
+    #[error("invalid graph structure: {0}")]
+    Invalid(String),
     #[error("graph id is empty")]
     EmptyId,
     #[error("graph version must be greater than zero")]
@@ -113,6 +116,9 @@ impl GraphDefinition {
         }
         let mut ids = BTreeSet::new();
         for node in &self.nodes {
+            if node.id.trim().is_empty() {
+                return Err(GraphError::Invalid("empty node id".into()));
+            }
             if !ids.insert(node.id.clone()) {
                 return Err(GraphError::DuplicateNode(node.id.clone()));
             }
@@ -146,6 +152,21 @@ impl GraphDefinition {
             == 0
         {
             return Err(GraphError::NoTerminal);
+        }
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![self.entry().ok_or(GraphError::InvalidEntry)?];
+        while let Some(n) = stack.pop() {
+            if seen.insert(&n.id) {
+                stack.extend(self.next_nodes(&n.id));
+            }
+        }
+        if seen.len() != self.nodes.len() {
+            return Err(GraphError::Invalid("unreachable component".into()));
+        }
+        for (i, edge) in self.edges.iter().enumerate() {
+            if self.edges[..i].contains(edge) {
+                return Err(GraphError::Invalid("duplicate edge".into()));
+            }
         }
         Ok(())
     }
