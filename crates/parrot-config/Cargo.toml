@@ -11,7 +11,7 @@ keywords = ["actor", "config", "toml", "parrot"]
 categories = ["config"]
 
 [dependencies]
-parrot-api = { version = "0.1.0", path = "../parrot-api" }
+parrot-api = { version = "=0.1.0", path = "../parrot-api" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"

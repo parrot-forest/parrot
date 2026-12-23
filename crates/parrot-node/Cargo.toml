@@ -14,12 +14,12 @@ categories = ["network-programming", "asynchronous"]
 # 这是 E5.2 分层的预期组装点——库 crate 之间互不依赖，部署产物统一组装。
 
 [dependencies]
-parrot = { package = "parrot-actor", version = "0.1.0", path = "../parrot" }
-parrot-api = { version = "0.1.0", path = "../parrot-api", features = ["remote"] }
-parrot-remote = { version = "0.1.0", path = "../parrot-remote" }
-parrot-app = { version = "0.1.0", path = "../parrot-app", features = ["host"] }
-parrot-config = { version = "0.1.0", path = "../parrot-config" }
-parrot-wasm = { version = "0.1.0", path = "../parrot-wasm", optional = true }
+parrot = { package = "parrot-actor", version = "=0.1.0", path = "../parrot" }
+parrot-api = { version = "=0.1.0", path = "../parrot-api", features = ["remote"] }
+parrot-remote = { version = "=0.1.0", path = "../parrot-remote" }
+parrot-app = { version = "=0.1.0", path = "../parrot-app", features = ["host"] }
+parrot-config = { version = "=0.1.0", path = "../parrot-config" }
+parrot-wasm = { version = "=0.1.0", path = "../parrot-wasm", optional = true }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"

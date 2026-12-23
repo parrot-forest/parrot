@@ -178,7 +178,7 @@ version = "0.5.7"
 
 [dependencies.flume]
 package = "parrot-flume"
-version = "0.1.0"
+version = "=0.1.0"
 path = "../flume"
 features = ["async"]
 default-features = false

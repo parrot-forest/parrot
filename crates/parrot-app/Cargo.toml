@@ -12,9 +12,9 @@ categories = ["asynchronous", "network-programming"]
 
 # 默认库提供应用定义和宿主注入接口；host feature 启用直接依赖 parrot 的 Runner。
 [dependencies]
-parrot-api = { version = "0.1.0", path = "../parrot-api", features = ["remote"] }
-parrot-config = { version = "0.1.0", path = "../parrot-config" }
-parrot-remote = { version = "0.1.0", path = "../parrot-remote" }
+parrot-api = { version = "=0.1.0", path = "../parrot-api", features = ["remote"] }
+parrot-config = { version = "=0.1.0", path = "../parrot-config" }
+parrot-remote = { version = "=0.1.0", path = "../parrot-remote" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,9 +29,9 @@ futures = "0.3"
 bytes = { version = "1", features = ["serde"] }
 
 # 可选宿主形态：host/wasm/dylib 启用相应引擎适配器。
-parrot = { package = "parrot-actor", version = "0.1.0", path = "../parrot", optional = true }
-parrot-wasm = { version = "0.1.0", path = "../parrot-wasm", features = ["runtime"], optional = true }
-parrot-abi = { version = "0.1.0", path = "../parrot-abi", features = ["loader"], optional = true }
+parrot = { package = "parrot-actor", version = "=0.1.0", path = "../parrot", optional = true }
+parrot-wasm = { version = "=0.1.0", path = "../parrot-wasm", features = ["runtime"], optional = true }
+parrot-abi = { version = "=0.1.0", path = "../parrot-abi", features = ["loader"], optional = true }
 sha2 = "0.10"
 zeroize = "1"
 url = { version = "2", optional = true }
