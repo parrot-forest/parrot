@@ -23,6 +23,8 @@ members = [
     "crates/parrot-agent/parrot-agent-wire",
     "crates/parrot-agent/parrot-agent-cli",
     "crates/parrot-agent/parrot-agent",
+    "crates/parrot-orchestration/parrot-orchestration-core",
+    "crates/parrot-orchestration/parrot-orchestration-runtime",
     "apps/crawler-lab",
     "apps/crawler-lab/core",
     "apps/crawler-lab/dylib",

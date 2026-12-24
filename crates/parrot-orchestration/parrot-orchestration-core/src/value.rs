@@ -1,0 +1,86 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "value")]
+pub enum OrchestrationValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Number(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    List(Vec<Self>),
+    Map(BTreeMap<String, Self>),
+}
+
+pub type Metadata = BTreeMap<String, OrchestrationValue>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueLimits {
+    pub max_depth: usize,
+    pub max_nodes: usize,
+    pub max_encoded_bytes: usize,
+}
+
+impl Default for ValueLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 64,
+            max_nodes: 100_000,
+            max_encoded_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ValueError {
+    #[error("value exceeds maximum depth")]
+    Depth,
+    #[error("value exceeds maximum node count")]
+    Nodes,
+    #[error("value exceeds encoded byte limit")]
+    Bytes,
+    #[error("number must be finite")]
+    NonFiniteNumber,
+}
+
+impl OrchestrationValue {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Text(value.into())
+    }
+
+    pub fn validate(&self, limits: ValueLimits) -> Result<(), ValueError> {
+        let mut nodes = 0usize;
+        self.validate_inner(0, &mut nodes, limits)?;
+        let encoded = serde_json::to_vec(self).map_err(|_| ValueError::Bytes)?;
+        if encoded.len() > limits.max_encoded_bytes {
+            return Err(ValueError::Bytes);
+        }
+        Ok(())
+    }
+
+    fn validate_inner(
+        &self,
+        depth: usize,
+        nodes: &mut usize,
+        limits: ValueLimits,
+    ) -> Result<(), ValueError> {
+        if depth > limits.max_depth {
+            return Err(ValueError::Depth);
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > limits.max_nodes {
+            return Err(ValueError::Nodes);
+        }
+        match self {
+            Self::Number(number) if !number.is_finite() => Err(ValueError::NonFiniteNumber),
+            Self::List(values) => values
+                .iter()
+                .try_for_each(|value| value.validate_inner(depth + 1, nodes, limits)),
+            Self::Map(values) => values
+                .values()
+                .try_for_each(|value| value.validate_inner(depth + 1, nodes, limits)),
+            _ => Ok(()),
+        }
+    }
+}

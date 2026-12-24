@@ -1,0 +1,197 @@
+use crate::{OrchestrationValue, SchemaDescriptor};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type FlowId = String;
+pub type FlowVersion = u64;
+pub type NodeTypeId = String;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExecutionProfile {
+    Inline,
+    TokioTask { pool: String },
+    ParrotActor { runtime_id: String },
+    DedicatedActorRuntime { runtime_id: String },
+}
+
+impl Default for ExecutionProfile {
+    fn default() -> Self {
+        Self::Inline
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NodeSpec {
+    pub id: String,
+    pub kind: NodeTypeId,
+    pub version: String,
+    pub input_schema: SchemaDescriptor,
+    pub output_schema: SchemaDescriptor,
+    pub config: OrchestrationValue,
+    pub execution: ExecutionProfile,
+    pub timeout_ms: Option<u64>,
+    pub max_attempts: u32,
+    pub metadata: BTreeMap<String, OrchestrationValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TransitionCondition {
+    Always,
+    OutputEquals(OrchestrationValue),
+    OutputExists,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TransitionSpec {
+    pub from: String,
+    pub to: String,
+    pub condition: TransitionCondition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExecutionPolicies {
+    pub max_steps: u32,
+    pub max_wall_time_ms: u64,
+    pub allow_cycles: bool,
+}
+
+impl Default for ExecutionPolicies {
+    fn default() -> Self {
+        Self {
+            max_steps: 1_000,
+            max_wall_time_ms: 60_000,
+            allow_cycles: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FlowDefinition {
+    pub id: FlowId,
+    pub version: FlowVersion,
+    pub input_schema: SchemaDescriptor,
+    pub state_schema: SchemaDescriptor,
+    pub output_schema: SchemaDescriptor,
+    pub nodes: Vec<NodeSpec>,
+    pub transitions: Vec<TransitionSpec>,
+    pub policies: ExecutionPolicies,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StatePatch {
+    pub value: OrchestrationValue,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum FlowError {
+    #[error("flow id must not be empty")]
+    EmptyId,
+    #[error("flow version must be non-zero")]
+    ZeroVersion,
+    #[error("flow must contain at least one node")]
+    EmptyNodes,
+    #[error("duplicate node id {0}")]
+    DuplicateNode(String),
+    #[error("unknown node {0}")]
+    UnknownNode(String),
+    #[error("duplicate transition {from}->{to}")]
+    DuplicateTransition { from: String, to: String },
+    #[error("cycles are not allowed")]
+    Cycle,
+    #[error("max steps must be non-zero")]
+    ZeroStepBudget,
+}
+
+impl FlowDefinition {
+    pub fn validate(&self) -> Result<(), FlowError> {
+        if self.id.trim().is_empty() {
+            return Err(FlowError::EmptyId);
+        }
+        if self.version == 0 {
+            return Err(FlowError::ZeroVersion);
+        }
+        if self.nodes.is_empty() {
+            return Err(FlowError::EmptyNodes);
+        }
+        if self.policies.max_steps == 0 {
+            return Err(FlowError::ZeroStepBudget);
+        }
+        let ids = self
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<BTreeSet<_>>();
+        if ids.len() != self.nodes.len() {
+            let mut seen = BTreeSet::new();
+            for node in &self.nodes {
+                if !seen.insert(&node.id) {
+                    return Err(FlowError::DuplicateNode(node.id.clone()));
+                }
+            }
+        }
+        let mut edges = BTreeSet::new();
+        for transition in &self.transitions {
+            if !ids.contains(transition.from.as_str()) {
+                return Err(FlowError::UnknownNode(transition.from.clone()));
+            }
+            if !ids.contains(transition.to.as_str()) {
+                return Err(FlowError::UnknownNode(transition.to.clone()));
+            }
+            if !edges.insert((transition.from.clone(), transition.to.clone())) {
+                return Err(FlowError::DuplicateTransition {
+                    from: transition.from.clone(),
+                    to: transition.to.clone(),
+                });
+            }
+        }
+        if !self.policies.allow_cycles && has_cycle(&ids, &self.transitions) {
+            return Err(FlowError::Cycle);
+        }
+        Ok(())
+    }
+
+    pub fn entry_nodes(&self) -> Vec<&NodeSpec> {
+        let incoming = self
+            .transitions
+            .iter()
+            .map(|edge| edge.to.as_str())
+            .collect::<BTreeSet<_>>();
+        self.nodes
+            .iter()
+            .filter(|node| !incoming.contains(node.id.as_str()))
+            .collect()
+    }
+
+    pub fn node(&self, id: &str) -> Option<&NodeSpec> {
+        self.nodes.iter().find(|node| node.id == id)
+    }
+}
+
+fn has_cycle(ids: &BTreeSet<&str>, edges: &[TransitionSpec]) -> bool {
+    fn visit(
+        id: &str,
+        edges: &[TransitionSpec],
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        if visiting.contains(id) {
+            return true;
+        }
+        if visited.contains(id) {
+            return false;
+        }
+        visiting.insert(id.to_owned());
+        for edge in edges.iter().filter(|edge| edge.from == id) {
+            if visit(&edge.to, edges, visiting, visited) {
+                return true;
+            }
+        }
+        visiting.remove(id);
+        visited.insert(id.to_owned());
+        false
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    ids.iter()
+        .any(|id| visit(id, edges, &mut visiting, &mut visited))
+}
