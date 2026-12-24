@@ -133,6 +133,19 @@ class TaskDetails(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '未验收的小步'):
                 tracker.load_state(root)
 
+    def test_page_view_keeps_recent_receipts_and_indexes_history(self):
+        batches = [dict(id=f"batch-{i}", title=f"批次 {i}", outcome="passed", passed=True,
+                        document="tasks", report_exists=True, detail="诊断详情", failed_stages=["old"])
+                   for i in range(82)]
+        state = {"notes": {"batches": batches}, "tasks": []}
+        projected = tracker.page_view(state)
+        self.assertEqual(len(projected["notes"]["batches"]), 82)
+        self.assertEqual(projected["notes"]["batches"][0], {
+            "id": "batch-0", "title": "批次 0", "outcome": "passed", "passed": True,
+            "document": "tasks", "report_exists": True})
+        self.assertIn("failed_stages", projected["notes"]["batches"][-1])
+        self.assertIn("failed_stages", state["notes"]["batches"][0])
+
     def test_multi_command_stage_requires_each_observed_result(self):
         for codes in ([], [0], [0, 0, 0], [0, False], [0, 1], '00', None):
             with self.subTest(codes=codes):
@@ -241,6 +254,16 @@ class LiveDocumentsTest(unittest.TestCase):
                         status = json.load(response)
                     self.assertEqual((status['current_title'], status['current_text']),
                                      ('当前任务标题', '当前任务详情'))
+                    with urlopen(status_url + '?view=page', timeout=5) as response:
+                        page_status = json.load(response)
+                    self.assertEqual(page_status['total'], status['total'])
+                    self.assertEqual(page_status['tasks'], status['tasks'])
+                    health_url = f'http://127.0.0.1:{server.server_port}/healthz'
+                    with urlopen(health_url, timeout=5) as response:
+                        health = json.load(response)
+                    self.assertTrue(health['ok'])
+                    self.assertEqual(health['total'], 1)
+                    self.assertEqual(health['states'], {'进行中': 1})
                     (root / 'docs/TASKS.md').write_text('## 当前：手工标题\n手工详情\n## 任务\n' + task,
                                                       encoding='utf-8')
                     with urlopen(status_url, timeout=5) as response:

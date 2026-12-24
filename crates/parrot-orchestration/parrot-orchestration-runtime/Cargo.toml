@@ -1,0 +1,14 @@
+[package]
+name = "parrot-orchestration-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Lightweight inline runtime for Parrot orchestration graphs"
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+parrot-orchestration-core = { path = "../parrot-orchestration-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio-orchestration = { workspace = true }

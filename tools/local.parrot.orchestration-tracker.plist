@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.parrot.orchestration-tracker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/biluochun/.local/bin/python3.12</string>
+    <string>-B</string>
+    <string>/Users/biluochun/work/error.d/library/parrot/tools/progress_tracker.py</string>
+    <string>--root</string>
+    <string>/Users/biluochun/work/error.d/library/parrot</string>
+    <string>serve</string>
+    <string>--lan</string>
+    <string>172.16.192.203</string>
+    <string>--port</string>
+    <string>8784</string>
+    <string>--strict-port</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/parrot-orchestration-tracker-out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/parrot-orchestration-tracker-error.log</string>
+</dict>
+</plist>

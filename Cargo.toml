@@ -23,6 +23,16 @@ members = [
     "crates/parrot-agent/parrot-agent-wire",
     "crates/parrot-agent/parrot-agent-cli",
     "crates/parrot-agent/parrot-agent",
+    "crates/parrot-orchestration/parrot-orchestration-core",
+    "crates/parrot-orchestration/parrot-orchestration-runtime",
+    "crates/parrot-orchestration/parrot-orchestration-durable",
+    "crates/parrot-orchestration/parrot-orchestration-parrot-adapter",
+    "crates/parrot-decision/parrot-decision-core",
+    "crates/parrot-decision/parrot-decision-runtime",
+    "crates/parrot-workflow/parrot-workflow-core",
+    "crates/parrot-workflow/parrot-workflow-runtime",
+    "crates/parrot-orchestration/parrot-orchestration-agent-adapter",
+    "crates/parrot-orchestration/parrot-orchestration-scheme-api",
     "apps/crawler-lab",
     "apps/crawler-lab/core",
     "apps/crawler-lab/dylib",
@@ -43,6 +53,9 @@ darling = "0.20"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
+# Orchestration packages do not require Tokio's native networking stack. Keep
+# this dependency target-portable so core runtime APIs can compile to wasm.
+tokio-orchestration = { package = "tokio", version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 async-trait = "0.1"
 futures = "0.3"
 thiserror = "2.0"
