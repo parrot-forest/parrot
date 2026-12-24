@@ -140,6 +140,13 @@ async fn independent_file_handles_serialize_writers_and_ignore_abandoned_temp() 
     let reopened = FileStore::open(&root).unwrap();
     assert_eq!(reopened.load("r").await.unwrap(), snapshot());
     assert_eq!(reopened.read("r").await.unwrap().len(), 12);
+    let existing = FileStore::open_existing(&root).unwrap();
+    assert_eq!(existing.load("r").await.unwrap(), snapshot());
+    let missing = root.with_file_name("missing-existing-store");
+    assert!(matches!(
+        FileStore::open_existing(&missing),
+        Err(StoreError::NotFound(_))
+    ));
     std::fs::remove_dir_all(root).unwrap();
 }
 

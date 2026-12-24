@@ -130,6 +130,27 @@ impl FileStore {
         })
     }
 
+    /// Open an existing store without creating a new directory.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        let metadata = std::fs::metadata(&root).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(root.display().to_string())
+            } else {
+                StoreError::Failure(error.to_string())
+            }
+        })?;
+        if !metadata.is_dir() {
+            return Err(StoreError::Failure(format!(
+                "file store root is not a directory: {}",
+                root.display()
+            )));
+        }
+        Ok(Self {
+            root: Arc::new(root),
+        })
+    }
+
     fn lock(&self) -> Result<std::fs::File, StoreError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
