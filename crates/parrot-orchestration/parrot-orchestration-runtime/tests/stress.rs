@@ -100,3 +100,25 @@ async fn repeated_runs_remain_stable_on_one_runtime() {
         assert_eq!(result.events.len(), 5);
     }
 }
+
+#[tokio::test]
+async fn sustained_run_window_keeps_results_and_event_shapes_stable() {
+    let runtime = runtime();
+    let started = std::time::Instant::now();
+    let mut runs = 0u32;
+    while started.elapsed() < std::time::Duration::from_millis(250) {
+        let result = runtime
+            .run_with_cancel(
+                format!("window-{runs}"),
+                OrchestrationValue::Integer(runs as i64),
+                &CancellationHandle::new(),
+                false,
+            )
+            .await
+            .expect("sustained run");
+        assert_eq!(result.output, OrchestrationValue::Integer(runs as i64));
+        assert_eq!(result.events.len(), 5);
+        runs = runs.saturating_add(1);
+    }
+    assert!(runs >= 100, "sustained window only completed {runs} runs");
+}

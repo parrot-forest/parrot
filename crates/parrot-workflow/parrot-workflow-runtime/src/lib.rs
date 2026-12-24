@@ -776,6 +776,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn activity_compensation_and_human_task_keep_explicit_node_semantics() {
+        let context = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "r".into(),
+            flow_version: 1,
+            tenant_id: "t".into(),
+            run_id: "run".into(),
+            node_id: "node".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::text("payload"),
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let spec = node("activity", ACTIVITY, OrchestrationValue::Null);
+        let activity = ActivityNode::new(Arc::new(Identity));
+        assert!(matches!(
+            activity.execute(&spec, context.clone()).await.unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("payload")
+        ));
+
+        let compensation = CompensationNode::new(Arc::new(Identity));
+        assert!(matches!(
+            compensation.execute(&node("comp", COMPENSATION, OrchestrationValue::Null), context.clone()).await.unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("payload")
+        ));
+
+        let human = HumanTaskNode {
+            task_id: "fallback-task".into(),
+        };
+        let outcome = human
+            .execute(
+                &node(
+                    "approval",
+                    HUMAN_TASK,
+                    OrchestrationValue::Map(BTreeMap::from([(
+                        String::from("task_id"),
+                        OrchestrationValue::text("approve-order-1"),
+                    )])),
+                ),
+                context,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Waiting(WaitHandle { key, .. }) if key == "approve-order-1"
+        ));
+    }
+
+    #[tokio::test]
     async fn subflow_node_runs_a_child_workflow() {
         let child_definition = WorkflowDefinition {
             id: "child-flow".into(),

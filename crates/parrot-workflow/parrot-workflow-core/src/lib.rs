@@ -74,6 +74,8 @@ pub enum WorkflowError {
     ZeroVersion,
     #[error("duplicate workflow resource id {0}")]
     DuplicateResource(String),
+    #[error("workflow resource id must not be empty")]
+    EmptyResource,
     #[error("workflow graph error: {0}")]
     Graph(String),
     #[error("workflow version {workflow} does not match graph version {graph}")]
@@ -106,9 +108,19 @@ impl WorkflowDefinition {
             .chain(self.wait_events.iter().map(|v| &v.id))
             .chain(self.human_tasks.iter().map(|v| &v.id))
         {
+            if id.trim().is_empty() {
+                return Err(WorkflowError::EmptyResource);
+            }
             if !ids.insert(id) {
                 return Err(WorkflowError::DuplicateResource(id.clone()));
             }
+        }
+        if self
+            .compensation
+            .iter()
+            .any(|(source, target)| source.trim().is_empty() || target.trim().is_empty())
+        {
+            return Err(WorkflowError::EmptyResource);
         }
         Ok(())
     }

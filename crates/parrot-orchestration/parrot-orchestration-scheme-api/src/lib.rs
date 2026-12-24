@@ -469,8 +469,15 @@ impl SchemeHost for InlineSchemeHost {
             cancellation.cancel();
             return Ok(());
         }
-        let run_id = call_id.split(':').next().unwrap_or(call_id);
+        // Run IDs are opaque and may contain colons. Prefer an exact lookup,
+        // then accept the legacy `run_id:call` convenience form only when no
+        // exact run was registered.
         let runs = self.runs.read().await;
+        let run_id = if runs.contains_key(call_id) {
+            call_id
+        } else {
+            call_id.split(':').next().unwrap_or(call_id)
+        };
         let entry = runs
             .get(run_id)
             .ok_or_else(|| SchemeApiError::RunNotFound(run_id.into()))?;
@@ -1161,6 +1168,37 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         host.cancel("cancel-run").await.unwrap();
+        let reply = running.await.unwrap();
+        assert_eq!(
+            reply.error.as_ref().map(|error| error.code.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_scheme_host_cancels_run_ids_that_contain_colons() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(Slow)),
+            CapabilitySet::default().grant("workflow.execute"),
+        );
+        let run_id = "tenant:orders:42";
+        let request = SchemeRunRequest {
+            application_id: "scheme-app".into(),
+            tenant_id: "tenant".into(),
+            run_id: run_id.into(),
+            input: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
+            flow_version: 1,
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            capabilities: CapabilitySet::default().grant("workflow.execute"),
+            budget: BudgetSnapshot::new(1_000, 60_000),
+        };
+        let running = {
+            let host = host.clone();
+            tokio::spawn(async move { host.run(request).await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        host.cancel(run_id).await.unwrap();
         let reply = running.await.unwrap();
         assert_eq!(
             reply.error.as_ref().map(|error| error.code.as_str()),

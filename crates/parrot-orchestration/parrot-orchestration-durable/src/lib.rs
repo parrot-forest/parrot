@@ -592,4 +592,111 @@ mod tests {
             1
         );
     }
+
+    #[tokio::test]
+    async fn file_stores_preserve_unknown_recovery_lease_expiry_and_timer_delivery() {
+        let dir = tempdir().unwrap();
+        let checkpoint = FileCheckpointStore::new(dir.path());
+        let unknown = RunCheckpoint {
+            run_id: "unknown-run".into(),
+            flow_id: "flow".into(),
+            flow_version: 7,
+            state: RunState::new(OrchestrationValue::text("before")),
+            output: None,
+            steps: 2,
+            completed: false,
+            input: Some(OrchestrationValue::text("before")),
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::Unknown {
+                node_id: "charge".into(),
+                operation_id: "charge-42".into(),
+                reason: "reply lost after admission".into(),
+            },
+        };
+        checkpoint.save(unknown.clone()).await.unwrap();
+        let fresh_checkpoint = FileCheckpointStore::new(dir.path())
+            .load("unknown-run")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_checkpoint, unknown);
+
+        let leases = FileLeaseStore::new(dir.path());
+        leases
+            .acquire("worker".into(), "owner-a".into(), 100, 10)
+            .await
+            .unwrap();
+        assert!(matches!(
+            FileLeaseStore::new(dir.path())
+                .acquire("worker".into(), "owner-b".into(), 105, 10)
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        let renewed = FileLeaseStore::new(dir.path())
+            .acquire("worker".into(), "owner-b".into(), 110, 10)
+            .await
+            .unwrap();
+        assert_eq!(renewed.owner, "owner-b");
+
+        let timers = FileTimerStore::new(dir.path());
+        timers
+            .schedule(TimerRecord {
+                timer_id: "timer-1".into(),
+                run_id: "unknown-run".into(),
+                due_unix_ms: 200,
+            })
+            .await
+            .unwrap();
+        assert!(FileTimerStore::new(dir.path())
+            .due(199)
+            .await
+            .unwrap()
+            .is_empty());
+        let due = FileTimerStore::new(dir.path()).due(200).await.unwrap();
+        assert_eq!(
+            due,
+            vec![TimerRecord {
+                timer_id: "timer-1".into(),
+                run_id: "unknown-run".into(),
+                due_unix_ms: 200,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_event_and_idempotency_records_are_deduplicated_across_instances() {
+        let dir = tempdir().unwrap();
+        let events_a = FileEventStore::new(dir.path());
+        let events_b = FileEventStore::new(dir.path());
+        let event = OrchestrationEvent {
+            event_id: "event-1".into(),
+            run_id: "run-1".into(),
+            step_id: None,
+            node_id: None,
+            kind: parrot_orchestration_core::EventKind::RunCreated,
+            payload: Some(OrchestrationValue::text("ok")),
+        };
+        events_a.append(event.clone()).await.unwrap();
+        events_b.append(event).await.unwrap();
+        assert_eq!(events_a.read("run-1").await.unwrap().len(), 1);
+
+        let first = FileIdempotencyStore::new(dir.path());
+        let second = FileIdempotencyStore::new(dir.path());
+        let (left, right) = tokio::join!(first.claim("same"), second.claim("same"));
+        assert_eq!(usize::from(left.unwrap()) + usize::from(right.unwrap()), 1);
+        let result = RunResult {
+            run_id: "run-1".into(),
+            output: OrchestrationValue::text("done"),
+            state: RunState::new(OrchestrationValue::text("done")),
+            steps: 1,
+            events: Vec::new(),
+        };
+        first.put("same".into(), result.clone()).await.unwrap();
+        assert_eq!(second.get("same").await.unwrap(), Some(result));
+        assert!(!second.claim("same").await.unwrap());
+    }
 }

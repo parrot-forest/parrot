@@ -10,6 +10,8 @@ pub enum EventKind {
     NodeCompleted,
     NodeSkipped,
     NodeWaiting,
+    NodeUnknown,
+    NodeSuspended,
     ExternalEventAccepted,
     TimerScheduled,
     RunPaused,

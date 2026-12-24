@@ -1839,6 +1839,22 @@ impl InlineRuntime {
                         });
                     }
                     NodeOutcome::Suspended(reason) => {
+                        self.record(
+                            &mut events,
+                            OrchestrationEvent {
+                                event_id: node_event_id(
+                                    &context.step_id,
+                                    context.attempt,
+                                    "suspended",
+                                ),
+                                run_id: run_id.clone(),
+                                step_id: Some(context.step_id.clone()),
+                                node_id: Some(node.id.clone()),
+                                kind: EventKind::NodeSuspended,
+                                payload: None,
+                            },
+                        )
+                        .await?;
                         return Err(RuntimeError::Suspended {
                             node: node.id,
                             reason: reason.reason,
@@ -1870,6 +1886,22 @@ impl InlineRuntime {
                         operation_id,
                         reason,
                     } => {
+                        self.record(
+                            &mut events,
+                            OrchestrationEvent {
+                                event_id: node_event_id(
+                                    &context.step_id,
+                                    context.attempt,
+                                    "unknown",
+                                ),
+                                run_id: run_id.clone(),
+                                step_id: Some(context.step_id.clone()),
+                                node_id: Some(node.id.clone()),
+                                kind: EventKind::NodeUnknown,
+                                payload: None,
+                            },
+                        )
+                        .await?;
                         if let Some(store) = &checkpoint_store {
                             persist_checkpoint(
                                 store,
@@ -2877,6 +2909,9 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| event.kind == EventKind::NodeStarted));
+        assert!(events
+            .iter()
+            .any(|event| event.kind == EventKind::NodeUnknown));
     }
 
     #[tokio::test]
