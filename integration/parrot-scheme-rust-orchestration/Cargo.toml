@@ -2,6 +2,7 @@
 name = "parrot-scheme-rust-orchestration-integration"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 publish = false
 
 # Keep this validation fixture independent from the parent workspace.

@@ -278,7 +278,9 @@ mod tests {
     #[test]
     fn concrete_actor_timeout_is_retryable() {
         let error = map_actor_error(ActorError::TimeoutDetail("deadline elapsed".into()));
-        assert!(matches!(error, NodeError::Failed(message) if message == "actor request timed out"));
+        assert!(
+            matches!(error, NodeError::Failed(message) if message == "actor request timed out")
+        );
     }
 
     #[test]
