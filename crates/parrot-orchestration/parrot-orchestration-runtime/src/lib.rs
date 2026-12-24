@@ -5,8 +5,7 @@ use futures::future::join_all;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, FlowError, NodeContext, NodeFailure,
     NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState, StatePatch,
-    TraceContext,
-    TransitionCondition, ValueLimits, WaitHandle,
+    TraceContext, TransitionCondition, ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -872,7 +871,7 @@ impl CancellationHandle {
         *self.sender.borrow()
     }
 
-    fn subscribe(&self) -> watch::Receiver<bool> {
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.sender.subscribe()
     }
 }
@@ -975,6 +974,10 @@ impl InlineRuntime {
         &self.runtime_id
     }
 
+    pub fn application_id(&self) -> &str {
+        &self.application_id
+    }
+
     pub async fn run(
         &self,
         run_id: impl Into<String>,
@@ -988,6 +991,7 @@ impl InlineRuntime {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -998,8 +1002,17 @@ impl InlineRuntime {
         input: OrchestrationValue,
         cancellation: &CancellationHandle,
     ) -> Result<RunResult, RuntimeError> {
-        self.run_internal(run_id.into(), input, cancellation, true, None, None, None)
-            .await
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn run_with_cancel(
@@ -1017,6 +1030,44 @@ impl InlineRuntime {
             None,
             None,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Runs a graph with a per-run budget that may be narrower than the flow
+    /// policy. A caller can never expand the flow's configured limits.
+    pub async fn run_with_cancel_and_budget(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        budget: BudgetSnapshot,
+    ) -> Result<RunResult, RuntimeError> {
+        if budget.max_steps == 0 || budget.max_wall_time_ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "run budget max_steps and max_wall_time_ms must be non-zero".into(),
+            ));
+        }
+        if budget.max_steps > self.flow.policies.max_steps
+            || budget.max_wall_time_ms > self.flow.policies.max_wall_time_ms
+            || budget.consumed_steps > budget.max_steps
+            || budget.consumed_wall_time_ms > budget.max_wall_time_ms
+        {
+            return Err(RuntimeError::InvalidInput(
+                "run budget exceeds flow policy or has invalid consumption".into(),
+            ));
+        }
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            parallel,
+            None,
+            None,
+            None,
+            Some(budget),
         )
         .await
     }
@@ -1036,6 +1087,7 @@ impl InlineRuntime {
             parallel,
             None,
             Some(store),
+            None,
             None,
         )
         .await
@@ -1059,6 +1111,7 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
+            None,
             None,
         )
         .await
@@ -1087,6 +1140,7 @@ impl InlineRuntime {
             Some(checkpoint),
             Some(store),
             Some(resolved_output),
+            None,
         )
         .await
     }
@@ -1101,7 +1155,24 @@ impl InlineRuntime {
         initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
         resolution: Option<OrchestrationValue>,
+        budget_override: Option<BudgetSnapshot>,
     ) -> Result<RunResult, RuntimeError> {
+        let max_steps = budget_override
+            .as_ref()
+            .map(|budget| budget.max_steps)
+            .unwrap_or(self.flow.policies.max_steps);
+        let max_wall_time_ms = budget_override
+            .as_ref()
+            .map(|budget| budget.max_wall_time_ms)
+            .unwrap_or(self.flow.policies.max_wall_time_ms);
+        let consumed_steps = budget_override
+            .as_ref()
+            .map(|budget| budget.consumed_steps)
+            .unwrap_or(0);
+        let consumed_wall_time_ms = budget_override
+            .as_ref()
+            .map(|budget| budget.consumed_wall_time_ms)
+            .unwrap_or(0);
         if let Some(checkpoint) = &initial_checkpoint {
             match &checkpoint.status {
                 CheckpointStatus::Waiting { node_id, wait } if resolution.is_none() => {
@@ -1156,7 +1227,9 @@ impl InlineRuntime {
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
 
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.flow.policies.max_wall_time_ms))
+            .checked_add(Duration::from_millis(
+                max_wall_time_ms.saturating_sub(consumed_wall_time_ms),
+            ))
             .ok_or(RuntimeError::WallTimeExceeded)?;
         let started_at = Instant::now();
         let mut pending = initial_checkpoint
@@ -1188,7 +1261,8 @@ impl InlineRuntime {
         let mut steps = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.steps)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(consumed_steps);
         if initial_checkpoint.is_none() {
             self.record(
                 &mut events,
@@ -1281,7 +1355,8 @@ impl InlineRuntime {
         } else {
             completed_nodes.len() < self.flow.nodes.len()
         } {
-            if let Err(error) = self.check_limits(&run_id, cancellation, deadline, steps) {
+            if let Err(error) = self.check_limits(&run_id, cancellation, deadline, steps, max_steps)
+            {
                 if matches!(error, RuntimeError::Cancelled(_)) {
                     self.record(
                         &mut events,
@@ -1323,7 +1398,7 @@ impl InlineRuntime {
                     message: "no runnable node remains".into(),
                 });
             }
-            if steps.saturating_add(ready.len() as u32) > self.flow.policies.max_steps {
+            if steps.saturating_add(ready.len() as u32) > max_steps {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
 
@@ -1360,6 +1435,7 @@ impl InlineRuntime {
                 let context = NodeContext {
                     application_id: self.application_id.clone(),
                     runtime_id: self.runtime_id.clone(),
+                    flow_version: self.flow.version,
                     tenant_id: String::new(),
                     run_id: run_id.clone(),
                     node_id: node.id.clone(),
@@ -1370,19 +1446,18 @@ impl InlineRuntime {
                     metadata: node.metadata.clone(),
                     capabilities: self.capabilities.clone(),
                     budget: BudgetSnapshot {
-                        max_steps: self.flow.policies.max_steps,
+                        max_steps,
                         consumed_steps: steps,
-                        max_wall_time_ms: self.flow.policies.max_wall_time_ms,
-                        consumed_wall_time_ms: started_at.elapsed().as_millis() as u64,
+                        max_wall_time_ms,
+                        consumed_wall_time_ms: consumed_wall_time_ms
+                            .saturating_add(started_at.elapsed().as_millis() as u64),
                     },
                     trace: TraceContext {
                         trace_id: run_id.clone(),
                         span_id: format!("{run_id}:step:{step}"),
                         parent_span_id: None,
                     },
-                    deadline_unix_ms: Some(
-                        now_unix_ms().saturating_add(self.flow.policies.max_wall_time_ms),
-                    ),
+                    deadline_unix_ms: Some(now_unix_ms().saturating_add(max_wall_time_ms)),
                 };
                 self.record(
                     &mut events,
@@ -1445,6 +1520,7 @@ impl InlineRuntime {
                         executor.clone(),
                         context.clone(),
                         cancellation.clone(),
+                        deadline,
                     )
                 }))
                 .await
@@ -1480,7 +1556,7 @@ impl InlineRuntime {
                 }
                 let (node, executor, context) = jobs.into_iter().next().unwrap();
                 vec![
-                    self.execute_node(&node, executor, context, cancellation.clone())
+                    self.execute_node(&node, executor, context, cancellation.clone(), deadline)
                         .await,
                 ]
             };
@@ -1722,6 +1798,7 @@ impl InlineRuntime {
         executor: Arc<dyn NodeExecutor>,
         context: NodeContext,
         cancellation: CancellationHandle,
+        deadline: Instant,
     ) -> Result<(NodeSpec, NodeContext, NodeOutcome), RuntimeError> {
         let attempts = node.max_attempts.max(1);
         let mut last_failure = None;
@@ -1730,34 +1807,36 @@ impl InlineRuntime {
             context.attempt = attempt;
             let mut cancelled = cancellation.subscribe();
             let execute = executor.execute(node, context.clone());
-            let result = if let Some(timeout_ms) = node.timeout_ms {
-                match tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-                    tokio::select! {
-                        result = execute => result,
-                        _ = cancelled.changed() => Err(NodeError::Cancelled),
-                    }
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) if attempt < attempts => {
-                        last_failure = Some(NodeFailure {
-                            code: "timeout".into(),
-                            message: format!("node {} timed out", node.id),
-                            retryable: true,
-                        });
-                        continue;
-                    }
-                    Err(_) => {
-                        return Err(RuntimeError::NodeTimeout {
-                            node: node.id.clone(),
-                        });
-                    }
-                }
-            } else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RuntimeError::WallTimeExceeded);
+            }
+            let node_timeout = node.timeout_ms.map(Duration::from_millis);
+            let timeout_duration = node_timeout.map_or(remaining, |timeout| timeout.min(remaining));
+            let result = match tokio::time::timeout(timeout_duration, async {
                 tokio::select! {
                     result = execute => result,
                     _ = cancelled.changed() => Err(NodeError::Cancelled),
+                }
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) if Instant::now() >= deadline => {
+                    return Err(RuntimeError::WallTimeExceeded);
+                }
+                Err(_) if attempt < attempts && node_timeout.is_some() => {
+                    last_failure = Some(NodeFailure {
+                        code: "timeout".into(),
+                        message: format!("node {} timed out", node.id),
+                        retryable: true,
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    return Err(RuntimeError::NodeTimeout {
+                        node: node.id.clone(),
+                    });
                 }
             };
             match result {
@@ -1853,6 +1932,7 @@ impl InlineRuntime {
         cancellation: &CancellationHandle,
         deadline: Instant,
         steps: u32,
+        max_steps: u32,
     ) -> Result<(), RuntimeError> {
         if cancellation.is_cancelled() {
             return Err(RuntimeError::Cancelled(run_id.to_owned()));
@@ -1860,7 +1940,7 @@ impl InlineRuntime {
         if Instant::now() >= deadline {
             return Err(RuntimeError::WallTimeExceeded);
         }
-        if steps >= self.flow.policies.max_steps {
+        if steps >= max_steps {
             return Err(RuntimeError::StepBudgetExceeded);
         }
         Ok(())
@@ -2049,6 +2129,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("ok"));
+    }
+
+    #[tokio::test]
+    async fn per_run_budget_cannot_expand_flow_and_stops_after_limit() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(
+                vec![node("one"), node("two")],
+                vec![TransitionSpec {
+                    from: "one".into(),
+                    to: "two".into(),
+                    condition: TransitionCondition::Always,
+                }],
+            ),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let error = runtime
+            .run_with_cancel_and_budget(
+                "budgeted",
+                OrchestrationValue::Null,
+                &CancellationHandle::new(),
+                false,
+                BudgetSnapshot::new(1, 60_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::StepBudgetExceeded));
+        let error = runtime
+            .run_with_cancel_and_budget(
+                "too-wide",
+                OrchestrationValue::Null,
+                &CancellationHandle::new(),
+                false,
+                BudgetSnapshot::new(2_000, 60_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::InvalidInput(_)));
     }
 
     #[tokio::test]
@@ -2384,6 +2504,23 @@ mod tests {
         assert!(matches!(
             task.await.unwrap(),
             Err(RuntimeError::Cancelled(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wall_time_budget_interrupts_an_in_flight_node() {
+        let mut definition = flow(vec![node("slow")], vec![]);
+        definition.policies.max_wall_time_ms = 5;
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            definition,
+            NodeRegistry::default().with_executor("replace", Arc::new(SlowNode)),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.run("wall-time", OrchestrationValue::Null).await,
+            Err(RuntimeError::WallTimeExceeded)
         ));
     }
 

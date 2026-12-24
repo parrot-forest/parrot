@@ -5,10 +5,15 @@
 
 use async_trait::async_trait;
 use parrot_orchestration_core::{
-    NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue,
+    BudgetSnapshot, CapabilitySet, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent,
+    OrchestrationValue,
 };
-use parrot_orchestration_runtime::{NodeError, NodeExecutor};
-use std::sync::Arc;
+use parrot_orchestration_runtime::{
+    CancellationHandle, EventBus, InlineRuntime, NodeError, NodeExecutor, RuntimeError,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeDatum {
@@ -23,6 +28,15 @@ impl SchemeDatum {
             bytes,
         }
     }
+
+    pub fn validate(&self) -> Result<(), SchemeApiError> {
+        if self.encoding.trim().is_empty() {
+            return Err(SchemeApiError::Decode(
+                "scheme datum encoding must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +44,7 @@ pub struct SchemeCall {
     pub call_id: String,
     pub procedure: String,
     pub context: NodeContext,
+    pub flow_version: u64,
     pub input_datum: SchemeDatum,
     pub deadline_unix_ms: Option<u64>,
     pub capability: String,
@@ -55,9 +70,27 @@ pub struct SchemeError {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SchemeHostEvent {
     Orchestration(OrchestrationEvent),
-    CallStarted { call_id: String },
-    CallCompleted { call_id: String },
-    CallCancelled { call_id: String },
+    CallStarted {
+        call_id: String,
+    },
+    CallCompleted {
+        call_id: String,
+    },
+    CallCancelled {
+        call_id: String,
+    },
+    RunStarted {
+        run_id: String,
+        flow_version: u64,
+    },
+    RunCompleted {
+        run_id: String,
+        output: OrchestrationValue,
+    },
+    RunFailed {
+        run_id: String,
+        error: SchemeError,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,12 +99,38 @@ pub enum SchemeApiError {
     Rejected(String),
     #[error("scheme wire decode failed: {0}")]
     Decode(String),
-    #[error("scheme capability denied: {0}")]
-    CapabilityDenied(String),
     #[error("scheme call cancelled")]
     Cancelled,
+    #[error("scheme call deadline exceeded")]
+    DeadlineExceeded,
     #[error("scheme reply call id does not match request")]
     CallIdMismatch,
+    #[error("scheme run id is already registered: {0}")]
+    RunExists(String),
+    #[error("scheme run is already active: {0}")]
+    RunActive(String),
+    #[error("scheme run id is not registered: {0}")]
+    RunNotFound(String),
+    #[error("scheme flow version mismatch: expected {expected}, received {received}")]
+    VersionMismatch { expected: u64, received: u64 },
+    #[error("scheme capability denied: {0}")]
+    CapabilityDenied(String),
+    #[error("scheme budget is invalid: {0}")]
+    BudgetInvalid(String),
+    #[error("scheme procedure is not registered: {0}")]
+    ProcedureNotFound(String),
+    #[error("orchestration runtime failed: {0}")]
+    Runtime(String),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SchemeRunRequest {
+    pub application_id: String,
+    pub run_id: String,
+    pub input: SchemeDatum,
+    pub flow_version: u64,
+    pub capabilities: CapabilitySet,
+    pub budget: BudgetSnapshot,
 }
 
 #[async_trait]
@@ -84,6 +143,12 @@ pub trait SchemeHost: Send + Sync {
     async fn invoke(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError>;
     async fn cancel(&self, call_id: &str) -> Result<(), SchemeApiError>;
     async fn publish(&self, event: SchemeHostEvent) -> Result<(), SchemeApiError>;
+
+    async fn run(&self, _request: SchemeRunRequest) -> Result<SchemeReply, SchemeApiError> {
+        Err(SchemeApiError::Rejected(
+            "run execution is not implemented by this host".into(),
+        ))
+    }
 
     async fn create_run(
         &self,
@@ -101,6 +166,482 @@ pub trait SchemeHost: Send + Sync {
             "run observation is not implemented by this host".into(),
         ))
     }
+}
+
+#[derive(Clone)]
+struct SchemeRunEntry {
+    input: SchemeDatum,
+    flow_version: u64,
+    capabilities: Option<CapabilitySet>,
+    budget: Option<BudgetSnapshot>,
+    cancellation: Option<CancellationHandle>,
+    result: Option<SchemeReply>,
+}
+
+/// A concrete Rust-side Scheme host for the stable ABI.
+///
+/// `parrot-scheme-rust` remains responsible for the VM and Scheme datum
+/// implementation. This host supplies run lifecycle, cancellation, event
+/// observation, capability checks and registered Rust procedures so a VM
+/// binding can remain a thin transport adapter.
+#[derive(Clone)]
+pub struct InlineSchemeHost {
+    runtime: Arc<InlineRuntime>,
+    event_bus: EventBus,
+    allowed_capabilities: CapabilitySet,
+    procedures: Arc<RwLock<BTreeMap<String, Arc<dyn SchemeProcedure>>>>,
+    active_calls: Arc<tokio::sync::RwLock<BTreeMap<String, CancellationHandle>>>,
+    runs: Arc<tokio::sync::RwLock<BTreeMap<String, SchemeRunEntry>>>,
+    events: Arc<tokio::sync::RwLock<BTreeMap<String, Vec<SchemeHostEvent>>>>,
+}
+
+impl InlineSchemeHost {
+    pub fn new(runtime: InlineRuntime, allowed_capabilities: CapabilitySet) -> Self {
+        let event_bus = EventBus::new(1024);
+        let runtime = runtime
+            .with_event_bus(event_bus.clone())
+            .with_capabilities(allowed_capabilities.clone());
+        Self {
+            runtime: Arc::new(runtime),
+            event_bus,
+            allowed_capabilities,
+            procedures: Arc::new(RwLock::new(BTreeMap::new())),
+            active_calls: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+            runs: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+            events: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn runtime(&self) -> &Arc<InlineRuntime> {
+        &self.runtime
+    }
+
+    pub fn with_procedure(
+        self,
+        name: impl Into<String>,
+        procedure: Arc<dyn SchemeProcedure>,
+    ) -> Result<Self, SchemeApiError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(SchemeApiError::Rejected(
+                "scheme procedure name must not be empty".into(),
+            ));
+        }
+        self.procedures
+            .write()
+            .map_err(|_| SchemeApiError::Rejected("procedure registry poisoned".into()))?
+            .insert(name, procedure);
+        Ok(self)
+    }
+
+    fn decode_datum(datum: &SchemeDatum) -> Result<OrchestrationValue, SchemeApiError> {
+        datum.validate()?;
+        serde_json::from_slice(&datum.bytes)
+            .map_err(|error| SchemeApiError::Decode(error.to_string()))
+    }
+
+    fn encode_reply(
+        run_id: String,
+        result: Result<parrot_orchestration_runtime::RunResult, RuntimeError>,
+    ) -> Result<SchemeReply, SchemeApiError> {
+        match result {
+            Ok(result) => Ok(SchemeReply {
+                call_id: run_id,
+                output: Some(result.output),
+                output_datum: None,
+                error: None,
+            }),
+            Err(error) => Ok(SchemeReply {
+                call_id: run_id,
+                output: None,
+                output_datum: None,
+                error: Some(SchemeError {
+                    code: runtime_error_code(&error).into(),
+                    message: error.to_string(),
+                    retryable: matches!(error, RuntimeError::NodeFailed { .. }),
+                }),
+            }),
+        }
+    }
+
+    async fn append_event(&self, run_id: &str, event: SchemeHostEvent) {
+        self.events
+            .write()
+            .await
+            .entry(run_id.to_owned())
+            .or_default()
+            .push(event);
+    }
+
+    async fn drain_runtime_events(
+        &self,
+        run_id: &str,
+        receiver: &mut tokio::sync::broadcast::Receiver<OrchestrationEvent>,
+    ) {
+        while let Ok(event) = receiver.try_recv() {
+            if event.run_id == run_id {
+                self.append_event(run_id, SchemeHostEvent::Orchestration(event))
+                    .await;
+            }
+        }
+    }
+}
+
+fn runtime_error_code(error: &RuntimeError) -> &'static str {
+    match error {
+        RuntimeError::Cancelled(_) => "cancelled",
+        RuntimeError::WallTimeExceeded => "wall-time-exceeded",
+        RuntimeError::StepBudgetExceeded => "step-budget-exceeded",
+        RuntimeError::CapabilityDenied { .. } => "capability-denied",
+        RuntimeError::Waiting { .. } => "waiting",
+        RuntimeError::Unknown { .. } => "unknown",
+        RuntimeError::NodeTimeout { .. } => "node-timeout",
+        RuntimeError::NodeFailed { .. } => "node-failed",
+        RuntimeError::InvalidInput(_) => "invalid-input",
+        RuntimeError::InvalidOutput { .. } => "invalid-output",
+        RuntimeError::MissingExecutor(_) => "missing-executor",
+        RuntimeError::NoEntry => "no-entry",
+        RuntimeError::Suspended { .. } => "suspended",
+        RuntimeError::Flow(_) => "flow-invalid",
+    }
+}
+
+#[async_trait]
+impl SchemeHost for InlineSchemeHost {
+    async fn invoke(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError> {
+        if call.call_id.trim().is_empty() || call.procedure.trim().is_empty() {
+            return Err(SchemeApiError::Rejected(
+                "scheme call id and procedure must not be empty".into(),
+            ));
+        }
+        if call.flow_version != self.runtime.flow().version {
+            return Err(SchemeApiError::VersionMismatch {
+                expected: self.runtime.flow().version,
+                received: call.flow_version,
+            });
+        }
+        call.input_datum.validate()?;
+        if call.budget.max_steps == 0 || call.budget.max_wall_time_ms == 0 {
+            return Err(SchemeApiError::BudgetInvalid(
+                "scheme call budget must be non-zero".into(),
+            ));
+        }
+        for capability in &call.capabilities.names {
+            self.allowed_capabilities
+                .require(capability)
+                .map_err(|error| SchemeApiError::CapabilityDenied(error.to_string()))?;
+        }
+        self.allowed_capabilities
+            .require(&call.capability)
+            .map_err(|error| SchemeApiError::CapabilityDenied(error.to_string()))?;
+        let procedure = self
+            .procedures
+            .read()
+            .map_err(|_| SchemeApiError::Rejected("procedure registry poisoned".into()))?
+            .get(&call.procedure)
+            .cloned()
+            .ok_or_else(|| SchemeApiError::ProcedureNotFound(call.procedure.clone()))?;
+        let call_id = call.call_id.clone();
+        let cancellation = CancellationHandle::new();
+        self.active_calls
+            .write()
+            .await
+            .insert(call_id.clone(), cancellation.clone());
+        self.append_event(
+            call_id.split(':').next().unwrap_or(&call_id),
+            SchemeHostEvent::CallStarted {
+                call_id: call_id.clone(),
+            },
+        )
+        .await;
+        let mut cancelled = cancellation.subscribe();
+        let procedure_call = async {
+            if let Some(deadline) = call.deadline_unix_ms {
+                let remaining = deadline.saturating_sub(now_unix_ms());
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(remaining),
+                    procedure.call(call),
+                )
+                .await
+                .map_err(|_| SchemeApiError::DeadlineExceeded)?
+            } else {
+                procedure.call(call).await
+            }
+        };
+        let result = tokio::select! {
+            result = procedure_call => result,
+            _ = cancelled.changed() => Err(SchemeApiError::Cancelled),
+        };
+        self.active_calls.write().await.remove(&call_id);
+        match &result {
+            Ok(_) => {
+                self.append_event(
+                    call_id.split(':').next().unwrap_or(&call_id),
+                    SchemeHostEvent::CallCompleted {
+                        call_id: call_id.clone(),
+                    },
+                )
+                .await
+            }
+            Err(SchemeApiError::Cancelled) => {
+                self.append_event(
+                    call_id.split(':').next().unwrap_or(&call_id),
+                    SchemeHostEvent::CallCancelled {
+                        call_id: call_id.clone(),
+                    },
+                )
+                .await
+            }
+            _ => {}
+        }
+        let result = result?;
+        if result.call_id != call_id {
+            return Err(SchemeApiError::CallIdMismatch);
+        }
+        Ok(result)
+    }
+
+    async fn cancel(&self, call_id: &str) -> Result<(), SchemeApiError> {
+        if let Some(cancellation) = self.active_calls.read().await.get(call_id).cloned() {
+            cancellation.cancel();
+            return Ok(());
+        }
+        let run_id = call_id.split(':').next().unwrap_or(call_id);
+        let runs = self.runs.read().await;
+        let entry = runs
+            .get(run_id)
+            .ok_or_else(|| SchemeApiError::RunNotFound(run_id.into()))?;
+        if let Some(cancellation) = &entry.cancellation {
+            cancellation.cancel();
+            drop(runs);
+            self.append_event(
+                run_id,
+                SchemeHostEvent::CallCancelled {
+                    call_id: call_id.into(),
+                },
+            )
+            .await;
+            Ok(())
+        } else {
+            Err(SchemeApiError::Rejected("scheme run is not active".into()))
+        }
+    }
+
+    async fn publish(&self, event: SchemeHostEvent) -> Result<(), SchemeApiError> {
+        let run_id = match &event {
+            SchemeHostEvent::Orchestration(event) => event.run_id.clone(),
+            SchemeHostEvent::RunStarted { run_id, .. }
+            | SchemeHostEvent::RunCompleted { run_id, .. }
+            | SchemeHostEvent::RunFailed { run_id, .. } => run_id.clone(),
+            SchemeHostEvent::CallStarted { call_id }
+            | SchemeHostEvent::CallCompleted { call_id }
+            | SchemeHostEvent::CallCancelled { call_id } => {
+                call_id.split(':').next().unwrap_or(call_id).into()
+            }
+        };
+        self.append_event(&run_id, event).await;
+        Ok(())
+    }
+
+    async fn create_run(
+        &self,
+        application_id: &str,
+        run_id: &str,
+        input: SchemeDatum,
+    ) -> Result<(), SchemeApiError> {
+        if application_id != self.runtime.application_id() {
+            return Err(SchemeApiError::Rejected("application id mismatch".into()));
+        }
+        if run_id.trim().is_empty() {
+            return Err(SchemeApiError::Rejected("run id must not be empty".into()));
+        }
+        Self::decode_datum(&input)?;
+        let mut runs = self.runs.write().await;
+        if runs.contains_key(run_id) {
+            return Err(SchemeApiError::RunExists(run_id.into()));
+        }
+        runs.insert(
+            run_id.into(),
+            SchemeRunEntry {
+                input,
+                flow_version: self.runtime.flow().version,
+                capabilities: None,
+                budget: None,
+                cancellation: None,
+                result: None,
+            },
+        );
+        drop(runs);
+        self.append_event(
+            run_id,
+            SchemeHostEvent::RunStarted {
+                run_id: run_id.into(),
+                flow_version: self.runtime.flow().version,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn run(&self, request: SchemeRunRequest) -> Result<SchemeReply, SchemeApiError> {
+        if request.application_id != self.runtime.application_id() {
+            return Err(SchemeApiError::Rejected("application id mismatch".into()));
+        }
+        if request.flow_version != self.runtime.flow().version {
+            return Err(SchemeApiError::VersionMismatch {
+                expected: self.runtime.flow().version,
+                received: request.flow_version,
+            });
+        }
+        for capability in &request.capabilities.names {
+            self.allowed_capabilities
+                .require(capability)
+                .map_err(|error| SchemeApiError::CapabilityDenied(error.to_string()))?;
+        }
+        if request.budget.max_steps == 0 || request.budget.max_wall_time_ms == 0 {
+            return Err(SchemeApiError::BudgetInvalid(
+                "max_steps and max_wall_time_ms must be non-zero".into(),
+            ));
+        }
+        if request.budget.max_steps > self.runtime.flow().policies.max_steps
+            || request.budget.max_wall_time_ms > self.runtime.flow().policies.max_wall_time_ms
+            || request.budget.consumed_steps > request.budget.max_steps
+            || request.budget.consumed_wall_time_ms > request.budget.max_wall_time_ms
+        {
+            return Err(SchemeApiError::BudgetInvalid(
+                "requested budget exceeds flow policy".into(),
+            ));
+        }
+        let input = Self::decode_datum(&request.input)?;
+        let mut runs = self.runs.write().await;
+        let mut emit_started = false;
+        if let Some(existing) = runs.get(&request.run_id) {
+            if existing.input != request.input || existing.flow_version != request.flow_version {
+                return Err(SchemeApiError::Rejected(
+                    "run id is bound to a different input or version".into(),
+                ));
+            }
+            if let Some(result) = &existing.result {
+                if existing.capabilities.as_ref() == Some(&request.capabilities)
+                    && existing.budget.as_ref() == Some(&request.budget)
+                {
+                    return Ok(result.clone());
+                }
+                return Err(SchemeApiError::Rejected(
+                    "completed run id is bound to a different capability or budget".into(),
+                ));
+            }
+            if existing.cancellation.is_some() {
+                return Err(SchemeApiError::RunActive(request.run_id.clone()));
+            }
+        } else {
+            emit_started = true;
+            runs.insert(
+                request.run_id.clone(),
+                SchemeRunEntry {
+                    input: request.input.clone(),
+                    flow_version: request.flow_version,
+                    capabilities: None,
+                    budget: None,
+                    cancellation: None,
+                    result: None,
+                },
+            );
+        }
+        let cancellation = CancellationHandle::new();
+        if let Some(entry) = runs.get_mut(&request.run_id) {
+            if let Some(bound) = &entry.capabilities {
+                if bound != &request.capabilities {
+                    return Err(SchemeApiError::Rejected(
+                        "run id is bound to a different capability set".into(),
+                    ));
+                }
+            }
+            if let Some(bound) = &entry.budget {
+                if bound != &request.budget {
+                    return Err(SchemeApiError::Rejected(
+                        "run id is bound to a different budget".into(),
+                    ));
+                }
+            }
+            entry.capabilities = Some(request.capabilities.clone());
+            entry.budget = Some(request.budget.clone());
+            entry.cancellation = Some(cancellation.clone());
+        }
+        drop(runs);
+
+        if emit_started {
+            self.append_event(
+                &request.run_id,
+                SchemeHostEvent::RunStarted {
+                    run_id: request.run_id.clone(),
+                    flow_version: request.flow_version,
+                },
+            )
+            .await;
+        }
+
+        let mut receiver = self.event_bus.subscribe();
+        let runtime = self
+            .runtime
+            .as_ref()
+            .clone()
+            .with_capabilities(request.capabilities.clone());
+        let result = runtime
+            .run_with_cancel_and_budget(
+                request.run_id.clone(),
+                input,
+                &cancellation,
+                false,
+                request.budget.clone(),
+            )
+            .await;
+        self.drain_runtime_events(&request.run_id, &mut receiver)
+            .await;
+        let reply = Self::encode_reply(request.run_id.clone(), result)?;
+        match &reply.error {
+            None => {
+                self.append_event(
+                    &request.run_id,
+                    SchemeHostEvent::RunCompleted {
+                        run_id: request.run_id.clone(),
+                        output: reply.output.clone().unwrap_or(OrchestrationValue::Null),
+                    },
+                )
+                .await
+            }
+            Some(error) => {
+                self.append_event(
+                    &request.run_id,
+                    SchemeHostEvent::RunFailed {
+                        run_id: request.run_id.clone(),
+                        error: error.clone(),
+                    },
+                )
+                .await
+            }
+        }
+        if let Some(entry) = self.runs.write().await.get_mut(&request.run_id) {
+            entry.cancellation = None;
+            entry.result = Some(reply.clone());
+        }
+        Ok(reply)
+    }
+
+    async fn observe_run(&self, run_id: &str) -> Result<Vec<SchemeHostEvent>, SchemeApiError> {
+        let events = self.events.read().await;
+        if !events.contains_key(run_id) {
+            return Err(SchemeApiError::RunNotFound(run_id.into()));
+        }
+        Ok(events.get(run_id).cloned().unwrap_or_default())
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Turns a Rust registered procedure into a normal orchestration node.
@@ -143,6 +684,7 @@ impl NodeExecutor for SchemeNode {
             .call(SchemeCall {
                 call_id: call_id.clone(),
                 procedure: self.procedure_name.clone(),
+                flow_version: context.flow_version,
                 context,
                 input_datum,
                 deadline_unix_ms,
@@ -185,6 +727,13 @@ impl NodeExecutor for SchemeNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use parrot_orchestration_core::{
+        ExecutionPolicies, ExecutionProfile, FlowDefinition, SchemaDescriptor, SchemaKind,
+        SchemaSource,
+    };
+    use parrot_orchestration_runtime::{MemoryNode, NodeRegistry};
+    use std::collections::BTreeMap;
     struct Echo;
     #[async_trait]
     impl SchemeProcedure for Echo {
@@ -207,6 +756,7 @@ mod tests {
         let context = NodeContext {
             application_id: "a".into(),
             runtime_id: "r".into(),
+            flow_version: 1,
             tenant_id: "t".into(),
             run_id: "run".into(),
             node_id: "n".into(),
@@ -240,5 +790,206 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, NodeOutcome::Completed { .. }));
+    }
+
+    fn any_schema(id: &str) -> SchemaDescriptor {
+        SchemaDescriptor {
+            id: id.into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Any,
+        }
+    }
+
+    fn host_runtime(executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
+        InlineRuntime::new(
+            "scheme-app",
+            "scheme-runtime",
+            FlowDefinition {
+                id: "scheme-flow".into(),
+                version: 1,
+                input_schema: any_schema("input"),
+                state_schema: any_schema("state"),
+                output_schema: any_schema("output"),
+                nodes: vec![NodeSpec {
+                    id: "node".into(),
+                    kind: "scheme.test".into(),
+                    version: "1".into(),
+                    input_schema: any_schema("node-input"),
+                    output_schema: any_schema("node-output"),
+                    config: OrchestrationValue::Null,
+                    execution: ExecutionProfile::Inline,
+                    timeout_ms: None,
+                    max_attempts: 1,
+                    required_capabilities: Default::default(),
+                    metadata: BTreeMap::new(),
+                }],
+                transitions: vec![],
+                policies: ExecutionPolicies::default(),
+            },
+            NodeRegistry::default().with_executor("scheme.test", executor),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inline_scheme_host_creates_runs_observes_and_checks_capabilities() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
+            CapabilitySet::default().grant("workflow.execute"),
+        );
+        let input =
+            SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::text("hello")).unwrap());
+        host.create_run("scheme-app", "host-run", input.clone())
+            .await
+            .unwrap();
+        let reply = host
+            .run(SchemeRunRequest {
+                application_id: "scheme-app".into(),
+                run_id: "host-run".into(),
+                input,
+                flow_version: 1,
+                capabilities: CapabilitySet::default().grant("workflow.execute"),
+                budget: BudgetSnapshot::new(1_000, 60_000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.output, Some(OrchestrationValue::text("hello")));
+        let replay = host
+            .run(SchemeRunRequest {
+                application_id: "scheme-app".into(),
+                run_id: "host-run".into(),
+                input: SchemeDatum::new(
+                    serde_json::to_vec(&OrchestrationValue::text("hello")).unwrap(),
+                ),
+                flow_version: 1,
+                capabilities: CapabilitySet::default().grant("workflow.execute"),
+                budget: BudgetSnapshot::new(1_000, 60_000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay, reply);
+        let events = host.observe_run("host-run").await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, SchemeHostEvent::RunStarted { .. })));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, SchemeHostEvent::RunCompleted { .. })));
+        let denied = host
+            .run(SchemeRunRequest {
+                application_id: "scheme-app".into(),
+                run_id: "denied-run".into(),
+                input: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
+                flow_version: 1,
+                capabilities: CapabilitySet::default().grant("billing.write"),
+                budget: BudgetSnapshot::new(1_000, 60_000),
+            })
+            .await;
+        assert!(matches!(denied, Err(SchemeApiError::CapabilityDenied(_))));
+    }
+
+    struct Slow;
+    #[async_trait]
+    impl NodeExecutor for Slow {
+        async fn execute(
+            &self,
+            _node: &NodeSpec,
+            _context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::Null,
+                state_patch: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_scheme_host_cancellation_reaches_runtime() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(Slow)),
+            CapabilitySet::default().grant("workflow.execute"),
+        );
+        let request = SchemeRunRequest {
+            application_id: "scheme-app".into(),
+            run_id: "cancel-run".into(),
+            input: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
+            flow_version: 1,
+            capabilities: CapabilitySet::default().grant("workflow.execute"),
+            budget: BudgetSnapshot::new(1_000, 60_000),
+        };
+        let running = {
+            let host = host.clone();
+            tokio::spawn(async move { host.run(request).await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        host.cancel("cancel-run").await.unwrap();
+        let reply = running.await.unwrap();
+        assert_eq!(
+            reply.error.as_ref().map(|error| error.code.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    struct BlockingProcedure;
+    #[async_trait]
+    impl SchemeProcedure for BlockingProcedure {
+        async fn call(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError> {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(SchemeReply {
+                call_id: call.call_id,
+                output: Some(OrchestrationValue::Null),
+                output_datum: None,
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_scheme_host_cancels_registered_procedure_call() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
+            CapabilitySet::default().grant("workflow.execute"),
+        )
+        .with_procedure("blocking", Arc::new(BlockingProcedure))
+        .unwrap();
+        let call = SchemeCall {
+            call_id: "procedure-run:call".into(),
+            procedure: "blocking".into(),
+            context: NodeContext {
+                application_id: "scheme-app".into(),
+                runtime_id: "scheme-runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant".into(),
+                run_id: "procedure-run".into(),
+                node_id: "node".into(),
+                step_id: "step".into(),
+                attempt: 1,
+                input: OrchestrationValue::Null,
+                state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+                metadata: Default::default(),
+                capabilities: CapabilitySet::default().grant("workflow.execute"),
+                budget: BudgetSnapshot::new(10, 60_000),
+                trace: Default::default(),
+                deadline_unix_ms: None,
+            },
+            flow_version: 1,
+            input_datum: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
+            deadline_unix_ms: None,
+            capability: "workflow.execute".into(),
+            capabilities: CapabilitySet::default().grant("workflow.execute"),
+            budget: BudgetSnapshot::new(10, 60_000),
+        };
+        let running = {
+            let host = host.clone();
+            tokio::spawn(async move { host.invoke(call).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        host.cancel("procedure-run:call").await.unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(SchemeApiError::Cancelled)
+        ));
     }
 }

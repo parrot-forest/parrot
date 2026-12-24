@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActorNodeRequest {
     pub application_id: String,
+    pub flow_version: u64,
     pub run_id: String,
     pub node_id: String,
     pub step_id: String,
@@ -122,6 +123,7 @@ impl NodeExecutor for ActorNodeAdapter {
         let deadline_unix_ms = context.deadline_unix_ms;
         let request = ActorNodeRequest {
             application_id: context.application_id,
+            flow_version: context.flow_version,
             run_id: context.run_id,
             node_id: node.id.clone(),
             step_id: context.step_id,

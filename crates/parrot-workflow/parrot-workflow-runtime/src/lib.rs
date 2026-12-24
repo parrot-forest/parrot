@@ -334,6 +334,7 @@ mod tests {
         let context = NodeContext {
             application_id: "workflow".into(),
             runtime_id: "r".into(),
+            flow_version: 1,
             tenant_id: "t".into(),
             run_id: "run".into(),
             node_id: "wait".into(),

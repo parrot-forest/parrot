@@ -126,6 +126,7 @@ impl RunState {
 pub struct NodeContext {
     pub application_id: String,
     pub runtime_id: String,
+    pub flow_version: FlowVersion,
     pub tenant_id: String,
     pub run_id: RunId,
     pub node_id: NodeId,
