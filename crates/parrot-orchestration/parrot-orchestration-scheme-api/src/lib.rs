@@ -3,6 +3,9 @@
 //! The Scheme VM remains an external host. This crate defines the bytes,
 //! lifecycle, cancellation and capability semantics that both hosts share.
 
+#[cfg(test)]
+extern crate tokio_orchestration as tokio;
+
 use async_trait::async_trait;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent,
@@ -266,9 +269,9 @@ pub struct InlineSchemeHost {
     runtime: Arc<InlineRuntime>,
     allowed_capabilities: CapabilitySet,
     procedures: Arc<RwLock<BTreeMap<String, Arc<dyn SchemeProcedure>>>>,
-    active_calls: Arc<tokio::sync::RwLock<BTreeMap<String, CancellationHandle>>>,
-    runs: Arc<tokio::sync::RwLock<BTreeMap<String, SchemeRunEntry>>>,
-    events: Arc<tokio::sync::RwLock<BTreeMap<String, Vec<SchemeHostEvent>>>>,
+    active_calls: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, CancellationHandle>>>,
+    runs: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, SchemeRunEntry>>>,
+    events: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<SchemeHostEvent>>>>,
 }
 
 impl InlineSchemeHost {
@@ -281,9 +284,9 @@ impl InlineSchemeHost {
             runtime: Arc::new(runtime),
             allowed_capabilities,
             procedures: Arc::new(RwLock::new(BTreeMap::new())),
-            active_calls: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
-            runs: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
-            events: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+            active_calls: Arc::new(tokio_orchestration::sync::RwLock::new(BTreeMap::new())),
+            runs: Arc::new(tokio_orchestration::sync::RwLock::new(BTreeMap::new())),
+            events: Arc::new(tokio_orchestration::sync::RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -421,7 +424,7 @@ impl SchemeHost for InlineSchemeHost {
         let procedure_call = async {
             if let Some(deadline) = call.deadline_unix_ms {
                 let remaining = deadline.saturating_sub(now_unix_ms());
-                tokio::time::timeout(
+                tokio_orchestration::time::timeout(
                     std::time::Duration::from_millis(remaining),
                     procedure.call(call),
                 )
@@ -431,7 +434,7 @@ impl SchemeHost for InlineSchemeHost {
                 procedure.call(call).await
             }
         };
-        let result = tokio::select! {
+        let result = tokio_orchestration::select! {
             result = procedure_call => result,
             _ = cancelled.changed() => Err(SchemeApiError::Cancelled),
         };
@@ -848,7 +851,7 @@ mod tests {
             })
         }
     }
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn datum_and_procedure_round_trip() {
         let datum = SchemeDatum::new(vec![1, 2, 3]);
         assert_eq!(datum.encoding, "parrot-scheme-datum-v1");
@@ -892,7 +895,7 @@ mod tests {
         assert!(matches!(outcome, NodeOutcome::Completed { .. }));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn invoke_events_use_context_run_id_when_call_id_contains_colons() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
@@ -1032,7 +1035,7 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_scheme_host_creates_runs_observes_and_checks_capabilities() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
@@ -1098,7 +1101,7 @@ mod tests {
         assert!(matches!(denied, Err(SchemeApiError::CapabilityDenied(_))));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn scheme_observation_preserves_colon_delimited_run_ids_and_runtime_events() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
@@ -1137,7 +1140,7 @@ mod tests {
             _node: &NodeSpec,
             _context: NodeContext,
         ) -> Result<NodeOutcome, NodeError> {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio_orchestration::time::sleep(std::time::Duration::from_secs(5)).await;
             Ok(NodeOutcome::Completed {
                 output: OrchestrationValue::Null,
                 state_patch: None,
@@ -1145,7 +1148,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_scheme_host_cancellation_reaches_runtime() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(Slow)),
@@ -1164,9 +1167,9 @@ mod tests {
         };
         let running = {
             let host = host.clone();
-            tokio::spawn(async move { host.run(request).await.unwrap() })
+            tokio_orchestration::spawn(async move { host.run(request).await.unwrap() })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio_orchestration::time::sleep(std::time::Duration::from_millis(20)).await;
         host.cancel("cancel-run").await.unwrap();
         let reply = running.await.unwrap();
         assert_eq!(
@@ -1175,7 +1178,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_scheme_host_cancels_run_ids_that_contain_colons() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(Slow)),
@@ -1195,9 +1198,9 @@ mod tests {
         };
         let running = {
             let host = host.clone();
-            tokio::spawn(async move { host.run(request).await.unwrap() })
+            tokio_orchestration::spawn(async move { host.run(request).await.unwrap() })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio_orchestration::time::sleep(std::time::Duration::from_millis(20)).await;
         host.cancel(run_id).await.unwrap();
         let reply = running.await.unwrap();
         assert_eq!(
@@ -1210,7 +1213,7 @@ mod tests {
     #[async_trait]
     impl SchemeProcedure for BlockingProcedure {
         async fn call(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError> {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio_orchestration::time::sleep(std::time::Duration::from_secs(5)).await;
             Ok(SchemeReply {
                 call_id: call.call_id,
                 output: Some(OrchestrationValue::Null),
@@ -1220,7 +1223,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_scheme_host_cancels_registered_procedure_call() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
@@ -1257,9 +1260,9 @@ mod tests {
         };
         let running = {
             let host = host.clone();
-            tokio::spawn(async move { host.invoke(call).await })
+            tokio_orchestration::spawn(async move { host.invoke(call).await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio_orchestration::time::sleep(std::time::Duration::from_millis(20)).await;
         host.cancel("procedure-run:call").await.unwrap();
         assert!(matches!(
             running.await.unwrap(),
@@ -1267,7 +1270,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_scheme_host_enforces_procedure_deadline() {
         let host = InlineSchemeHost::new(
             host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),

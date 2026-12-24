@@ -1,5 +1,8 @@
 //! Runtime for orchestration graphs that can run without a Parrot Actor System.
 
+#[cfg(test)]
+extern crate tokio_orchestration as tokio;
+
 use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
@@ -11,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio_orchestration::sync::{broadcast, watch, RwLock};
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -2012,8 +2015,8 @@ impl InlineRuntime {
             }
             let node_timeout = node.timeout_ms.map(Duration::from_millis);
             let timeout_duration = node_timeout.map_or(remaining, |timeout| timeout.min(remaining));
-            let result = match tokio::time::timeout(timeout_duration, async {
-                tokio::select! {
+            let result = match tokio_orchestration::time::timeout(timeout_duration, async {
+                tokio_orchestration::select! {
                     result = execute => result,
                     _ = cancelled.changed() => Err(NodeError::Cancelled),
                 }
@@ -2282,7 +2285,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn inline_runtime_executes_and_emits_events() {
         let runtime = InlineRuntime::new(
             "test-app",
@@ -2310,7 +2313,7 @@ mod tests {
             .any(|event| event.kind == EventKind::RunCompleted));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn capabilities_are_enforced_and_budget_is_propagated() {
         struct Inspect;
         #[async_trait]
@@ -2361,7 +2364,7 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("ok"));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn host_context_overrides_reach_node_context() {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let seen_for_node = seen.clone();
@@ -2405,7 +2408,7 @@ mod tests {
         assert_eq!(context.trace.parent_span_id, Some("parent-span".into()));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn per_run_budget_cannot_expand_flow_and_stops_after_limit() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2445,7 +2448,7 @@ mod tests {
         assert!(matches!(error, RuntimeError::InvalidInput(_)));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn parallel_join_is_deterministic() {
         let runtime = InlineRuntime::new(
             "test-app",
@@ -2485,7 +2488,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn parallel_join_waits_for_all_incoming_branches() {
         let runtime = InlineRuntime::new(
             "test-app",
@@ -2536,7 +2539,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn registry_and_durable_runtime_are_idempotent() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2603,7 +2606,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn durable_stores_enforce_cas_leases_and_timers() {
         let checkpoints = MemoryCheckpointStore::default();
         let checkpoint = RunCheckpoint {
@@ -2655,7 +2658,7 @@ mod tests {
         assert_eq!(timers.due(50).await.unwrap().len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn memory_node_is_configurable_without_actor_runtime() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2682,7 +2685,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn conditional_transition_is_selected_deterministically() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2706,7 +2709,7 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("stop"));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn cycles_are_bounded_by_the_step_budget() {
         let mut definition = flow(
             vec![node("start"), node("loop")],
@@ -2746,7 +2749,7 @@ mod tests {
             _node: &NodeSpec,
             context: NodeContext,
         ) -> Result<NodeOutcome, NodeError> {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio_orchestration::time::sleep(Duration::from_secs(5)).await;
             Ok(NodeOutcome::Completed {
                 output: context.input,
                 state_patch: None,
@@ -2754,7 +2757,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn cancellation_interrupts_node_execution() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2764,7 +2767,7 @@ mod tests {
         )
         .unwrap();
         let cancellation = CancellationHandle::new();
-        let task = tokio::spawn({
+        let task = tokio_orchestration::spawn({
             let runtime = runtime.clone();
             let cancellation = cancellation.clone();
             async move {
@@ -2773,7 +2776,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio_orchestration::time::sleep(Duration::from_millis(10)).await;
         cancellation.cancel();
         assert!(matches!(
             task.await.unwrap(),
@@ -2781,7 +2784,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn wall_time_budget_interrupts_an_in_flight_node() {
         let mut definition = flow(vec![node("slow")], vec![]);
         definition.policies.max_wall_time_ms = 5;
@@ -2811,7 +2814,7 @@ mod tests {
         ) -> Result<NodeOutcome, NodeError> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio_orchestration::time::sleep(Duration::from_millis(20)).await;
             }
             Ok(NodeOutcome::Completed {
                 output: context.input,
@@ -2820,7 +2823,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn timeout_retries_before_failing_the_node() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let event_store = Arc::new(MemoryEventStore::default());
@@ -2872,7 +2875,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn unknown_outcome_is_not_retried_as_success() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2887,7 +2890,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn event_store_receives_lifecycle_events_before_failure_returns() {
         let event_store = Arc::new(MemoryEventStore::default());
         let runtime = InlineRuntime::new(
@@ -2914,7 +2917,7 @@ mod tests {
             .any(|event| event.kind == EventKind::NodeUnknown));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn event_store_failure_blocks_node_execution() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_node = calls.clone();
@@ -2940,7 +2943,7 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn durable_unknown_can_only_advance_after_explicit_resolution() {
         let runtime = InlineRuntime::new(
             "app",
@@ -2972,7 +2975,7 @@ mod tests {
         assert_eq!(resolved.output, OrchestrationValue::text("settled"));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn durable_runtime_resumes_from_an_in_progress_checkpoint() {
         let runtime = InlineRuntime::new(
             "app",
@@ -3028,7 +3031,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn durable_unknown_checkpoint_blocks_duplicate_side_effects() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_node = calls.clone();
@@ -3061,7 +3064,7 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn checkpoint_store_exposes_generic_cas_contract() {
         let store = MemoryCheckpointStore::default();
         let checkpoint = RunCheckpoint {

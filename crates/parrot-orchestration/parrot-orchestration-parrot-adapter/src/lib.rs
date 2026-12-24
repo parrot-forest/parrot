@@ -118,22 +118,34 @@ fn map_actor_error(error: ActorError) -> NodeError {
     if normalized.contains("timeout") {
         return NodeError::Failed(ActorAdapterError::Timeout.to_string());
     }
-    if normalized.contains("full")
-        || normalized.contains("capacity")
-        || normalized.contains("backpressure")
-    {
+    // Only classify the engine's documented admission error as transient.
+    // Application handler text is otherwise terminal and must not silently
+    // turn into a workflow retry because it happens to mention "full".
+    if matches!(
+        &error,
+        ActorError::MessageHandlingError(message)
+            if message.eq_ignore_ascii_case("Actix mailbox is full")
+                || message.eq_ignore_ascii_case("mailbox is full")
+                || message.eq_ignore_ascii_case("mailbox capacity exhausted")
+    ) {
         return NodeError::Failed(ActorAdapterError::MailboxFull(raw).to_string());
     }
-    if normalized.contains("closed") || matches!(&error, ActorError::Stopped) {
-        return NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string());
-    }
-    let message = ActorAdapterError::Request(raw).to_string();
+    let message = ActorAdapterError::Request(raw.clone()).to_string();
     match error {
+        ActorError::Stopped => {
+            NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string())
+        }
         ActorError::ActorNotFound(_)
         | ActorError::MessageHandlingError(_)
-        | ActorError::Panic(_) => NodeError::NonRetryable(message),
+        | ActorError::Panic(_)
+        | ActorError::InitializationError(_)
+        | ActorError::InternalError(_)
+        | ActorError::ProcessMessageError(_)
+        | ActorError::ReplyChannelError(_)
+        | ActorError::Other(_) => {
+            NodeError::NonRetryable(ActorAdapterError::Request(raw).to_string())
+        }
         ActorError::Timeout | ActorError::TimeoutDetail(_) => NodeError::Failed(message),
-        _ => NodeError::Failed(message),
     }
 }
 
@@ -239,4 +251,33 @@ pub fn failed_outcome(code: impl Into<String>, message: impl Into<String>) -> No
         message: message.into(),
         retryable: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_handler_failure_is_not_retryable() {
+        let error = map_actor_error(ActorError::MessageHandlingError(
+            "application handler failed: mailbox full business state".into(),
+        ));
+        assert!(matches!(error, NodeError::NonRetryable(_)));
+    }
+
+    #[test]
+    fn only_documented_mailbox_admission_error_is_retryable() {
+        let error = map_actor_error(ActorError::MessageHandlingError(
+            "Actix mailbox is full".into(),
+        ));
+        assert!(matches!(error, NodeError::Failed(message) if message.contains("mailbox is full")));
+    }
+
+    #[test]
+    fn stopped_actor_is_not_retryable() {
+        let error = map_actor_error(ActorError::Stopped);
+        assert!(
+            matches!(error, NodeError::NonRetryable(message) if message.contains("mailbox is closed"))
+        );
+    }
 }

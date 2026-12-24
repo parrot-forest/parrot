@@ -11,4 +11,4 @@ futures = { workspace = true }
 parrot-orchestration-core = { path = "../parrot-orchestration-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio-orchestration = { workspace = true }

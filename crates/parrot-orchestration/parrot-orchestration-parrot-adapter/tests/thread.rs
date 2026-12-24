@@ -1,4 +1,4 @@
-use parrot::actix::{ActixActor, ActixActorSystem, ActixContext};
+use parrot::actix::{ActixActor, ActixActorSystem, ActixContext, ActixSystemSettings};
 use parrot::thread::{ThreadActorSystem, ThreadContext};
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -13,9 +13,12 @@ use parrot_orchestration_core::{
 use parrot_orchestration_parrot_adapter::{
     ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorNodeStreamResponse,
 };
-use parrot_orchestration_runtime::{InlineRuntime, NodeRegistry};
+use parrot_orchestration_runtime::{InlineRuntime, NodeRegistry, RuntimeError};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 struct EchoActor;
 
@@ -90,7 +93,33 @@ impl Actor for PressureActor {
         _message: BoxedMessage,
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
-        Box::pin(async { Err(ActorError::MessageHandlingError("mailbox full".into())) })
+        Box::pin(async { Err(ActorError::Stopped) })
+    }
+}
+
+struct FailingActor {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Actor for FailingActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        _message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(ActorError::MessageHandlingError(
+                "application handler failed: mailbox full business state".into(),
+            ))
+        })
     }
 }
 
@@ -143,6 +172,39 @@ impl parrot_api::actor::Actor for ActixEcho {
         _: &'a mut Self::Context,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            let request = message
+                .downcast::<ActorNodeRequest>()
+                .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+            Ok(Box::new(ActorNodeResponse {
+                output: request.input,
+            }) as BoxedMessage)
+        })
+    }
+}
+
+struct ActixSlow;
+
+impl parrot_api::actor::ActixEngineExt for ActixSlow {}
+
+impl parrot_api::actor::Actor for ActixSlow {
+    type Config = EmptyConfig;
+    type Context = ActixContext<ActixActor<Self>>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn use_async_handler(&self) -> bool {
+        true
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let request = message
                 .downcast::<ActorNodeRequest>()
                 .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
@@ -410,6 +472,60 @@ async fn actor_mailbox_closed_and_cancellation_are_observed() {
         .unwrap_err();
     assert!(error.to_string().contains("mailbox is closed"), "{error:?}");
 
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failing = system
+        .spawn_root_typed_thread(
+            FailingActor {
+                calls: calls.clone(),
+            },
+            EmptyConfig,
+        )
+        .await
+        .unwrap();
+    let failure_runtime = InlineRuntime::new(
+        "adapter-supervision-test",
+        "shared-thread",
+        FlowDefinition {
+            id: "actor-supervision-flow".into(),
+            version: 1,
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            nodes: vec![NodeSpec {
+                id: "actor".into(),
+                kind: "actor.failure".into(),
+                version: "1".into(),
+                input_schema: schema("node"),
+                output_schema: schema("node"),
+                config: OrchestrationValue::Null,
+                execution: ExecutionProfile::ParrotActor {
+                    runtime_id: "shared-thread".into(),
+                },
+                timeout_ms: Some(1_000),
+                max_attempts: 3,
+                required_capabilities: Default::default(),
+                metadata: BTreeMap::new(),
+            }],
+            transitions: vec![],
+            policies: ExecutionPolicies::default(),
+        },
+        NodeRegistry::default().with_executor(
+            "actor.failure",
+            Arc::new(ActorNodeAdapter::new(failing.clone_boxed())),
+        ),
+    )
+    .unwrap();
+    let failure = failure_runtime
+        .run("actor-supervision-run", OrchestrationValue::text("failure"))
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("application handler failed"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "supervision failure must not retry"
+    );
+
     let slow = system
         .spawn_root_typed_thread(SlowActor, EmptyConfig)
         .await
@@ -470,4 +586,86 @@ async fn actor_mailbox_closed_and_cancellation_are_observed() {
         Err(parrot_orchestration_runtime::RuntimeError::Cancelled(_))
     ));
     system.shutdown_internal().await.unwrap();
+}
+
+#[test]
+fn actix_mailbox_backpressure_is_retryable_but_handler_failures_are_terminal() {
+    actix::System::new().block_on(async {
+        let system = ActixActorSystem::with_settings(ActixSystemSettings {
+            arbiter_count: 1,
+            mailbox_capacity: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let actor = system
+            .spawn_root_typed(ActixSlow, EmptyConfig)
+            .await
+            .unwrap();
+        let node_schema = schema("node");
+        let flow = FlowDefinition {
+            id: "actix-backpressure-flow".into(),
+            version: 1,
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            nodes: vec![NodeSpec {
+                id: "actor".into(),
+                kind: "actor.backpressure".into(),
+                version: "1".into(),
+                input_schema: node_schema.clone(),
+                output_schema: node_schema,
+                config: OrchestrationValue::Null,
+                execution: ExecutionProfile::ParrotActor {
+                    runtime_id: "shared-actix".into(),
+                },
+                timeout_ms: Some(1_000),
+                max_attempts: 1,
+                required_capabilities: Default::default(),
+                metadata: BTreeMap::new(),
+            }],
+            transitions: vec![],
+            policies: ExecutionPolicies::default(),
+        };
+        let runtime = Arc::new(
+            InlineRuntime::new(
+                "adapter-actix-backpressure-test",
+                "shared-actix",
+                flow,
+                NodeRegistry::default().with_executor(
+                    "actor.backpressure",
+                    Arc::new(ActorNodeAdapter::new(actor).with_tell()),
+                ),
+            )
+            .unwrap(),
+        );
+        let tasks = (0..6)
+            .map(|index| {
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    runtime
+                        .run(
+                            format!("actix-backpressure-run-{index}"),
+                            OrchestrationValue::text("pressure"),
+                        )
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut backpressure = 0;
+        for task in tasks {
+            let result = task.await.unwrap();
+            if matches!(
+                result,
+                Err(RuntimeError::NodeFailed { message, .. }) if message.contains("mailbox is full")
+            ) {
+                backpressure += 1;
+            }
+        }
+        assert!(
+            backpressure > 0,
+            "concurrent tell delivery must expose Actix mailbox backpressure"
+        );
+        system.shutdown().await.unwrap();
+    });
 }

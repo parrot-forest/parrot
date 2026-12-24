@@ -1,5 +1,8 @@
 //! Workflow nodes and runtime adapter.
 
+#[cfg(test)]
+extern crate tokio_orchestration as tokio;
+
 use async_trait::async_trait;
 use parrot_orchestration_core::{
     BudgetSnapshot, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue, WaitHandle,
@@ -14,7 +17,7 @@ use parrot_workflow_core::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio_orchestration::sync::RwLock;
 
 pub struct ActivityNode {
     executor: Arc<dyn NodeExecutor>,
@@ -89,7 +92,7 @@ impl NodeExecutor for TimerNode {
                 reason: "durable timer is waiting for scheduler delivery".into(),
             }));
         }
-        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+        tokio_orchestration::time::sleep(Duration::from_millis(duration_ms)).await;
         Ok(NodeOutcome::Completed {
             output: context.input,
             state_patch: None,
@@ -550,7 +553,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn timer_workflow_runs_through_application_runtime() {
         let definition = WorkflowDefinition {
             id: "timer-flow".into(),
@@ -587,7 +590,7 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("ok"));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn durable_timer_uses_timer_store_and_resumes_after_delivery() {
         let timer_store = Arc::new(MemoryTimerStore::default());
         let definition = WorkflowDefinition {
@@ -652,7 +655,7 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("after"));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn workflow_versions_are_selected_explicitly() {
         let definition = WorkflowDefinition {
             id: "versioned-flow".into(),
@@ -700,7 +703,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn workflow_checkpoint_migration_requires_registered_path() {
         let registry = WorkflowVersionRegistry::default();
         let checkpoint = RunCheckpoint {
@@ -732,7 +735,7 @@ mod tests {
         assert_eq!(migrated.state.version, 1);
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn wait_event_uses_node_configuration() {
         let wait_node = WaitEventNode {
             event_type: "default".into(),
@@ -775,7 +778,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn activity_compensation_and_human_task_keep_explicit_node_semantics() {
         let context = NodeContext {
             application_id: "workflow".into(),
@@ -830,7 +833,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio_orchestration::test]
     async fn subflow_node_runs_a_child_workflow() {
         let child_definition = WorkflowDefinition {
             id: "child-flow".into(),

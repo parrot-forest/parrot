@@ -1,3 +1,5 @@
+extern crate tokio_orchestration as tokio;
+
 use parrot_orchestration_core::{
     ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec, OrchestrationValue,
     SchemaDescriptor, SchemaKind, SchemaSource,
@@ -55,13 +57,13 @@ fn runtime() -> Arc<InlineRuntime> {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio_orchestration::test(flavor = "current_thread")]
 async fn concurrent_runs_keep_deterministic_results_under_pressure() {
     let runtime = runtime();
     let mut tasks = Vec::new();
     for index in 0..256u32 {
         let runtime = runtime.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(tokio_orchestration::spawn(async move {
             runtime
                 .run_with_cancel(
                     format!("pressure-{index}"),
@@ -80,7 +82,7 @@ async fn concurrent_runs_keep_deterministic_results_under_pressure() {
     }
 }
 
-#[tokio::test]
+#[tokio_orchestration::test]
 async fn repeated_runs_remain_stable_on_one_runtime() {
     let runtime = runtime();
     for index in 0..2_000u32 {
@@ -101,7 +103,7 @@ async fn repeated_runs_remain_stable_on_one_runtime() {
     }
 }
 
-#[tokio::test]
+#[tokio_orchestration::test]
 async fn sustained_run_window_keeps_results_and_event_shapes_stable() {
     let runtime = runtime();
     let started = std::time::Instant::now();

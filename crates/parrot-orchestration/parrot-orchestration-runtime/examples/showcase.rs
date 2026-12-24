@@ -1,6 +1,8 @@
 //! Runnable orchestration showcase covering media values, parallel branches,
 //! deterministic joins, event persistence and a shared RuntimeRegistry.
 
+extern crate tokio_orchestration as tokio;
+
 use parrot_orchestration_core::{
     ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec, OrchestrationValue,
     SchemaDescriptor, SchemaKind, SchemaSource, TransitionCondition, TransitionSpec,
@@ -36,7 +38,7 @@ fn node(id: &str) -> NodeSpec {
     }
 }
 
-#[tokio::main]
+#[tokio_orchestration::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flow = FlowDefinition {
         id: "showcase".into(),

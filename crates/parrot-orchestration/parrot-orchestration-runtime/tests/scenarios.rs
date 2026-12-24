@@ -1,3 +1,5 @@
+extern crate tokio_orchestration as tokio;
+
 use parrot_orchestration_core::{
     ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec, OrchestrationValue,
     SchemaDescriptor, SchemaKind, SchemaSource, TransitionCondition, TransitionSpec,
@@ -33,7 +35,7 @@ fn node(id: &str) -> NodeSpec {
     }
 }
 
-#[tokio::test]
+#[tokio_orchestration::test]
 async fn scenario_matrix_covers_join_media_event_ledger_and_replay(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let flow = FlowDefinition {

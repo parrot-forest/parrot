@@ -12,4 +12,4 @@ parrot-orchestration-runtime = { path = "../../parrot-orchestration/parrot-orche
 parrot-workflow-core = { path = "../parrot-workflow-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio-orchestration = { workspace = true }
