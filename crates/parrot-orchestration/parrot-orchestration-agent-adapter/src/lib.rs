@@ -90,7 +90,7 @@ impl NodeExecutor for AgentActivity {
             (None, None) => None,
         };
         if remaining_steps == Some(0) || remaining_wall_time_ms == Some(0) {
-            return Err(NodeError::Failed(
+            return Err(NodeError::NonRetryable(
                 AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
             ));
         }
@@ -124,16 +124,26 @@ impl NodeExecutor for AgentActivity {
                 return Err(NodeError::Cancelled);
             }
         };
-        let result = result.map_err(|error| match error {
-            parrot_agent_runtime::RuntimeError::Cancelled(_) => NodeError::Cancelled,
-            error => NodeError::Failed(AgentActivityError::Agent(error.to_string()).to_string()),
-        })?;
+        let result = result.map_err(map_agent_error)?;
         let output =
             from_agent_value(result.output).map_err(|e| NodeError::Failed(e.to_string()))?;
         Ok(NodeOutcome::Completed {
             output,
             state_patch: None,
         })
+    }
+}
+
+fn map_agent_error(error: parrot_agent_runtime::RuntimeError) -> NodeError {
+    match error {
+        parrot_agent_runtime::RuntimeError::Cancelled(_) => NodeError::Cancelled,
+        e @ (parrot_agent_runtime::RuntimeError::StepBudgetExceeded
+        | parrot_agent_runtime::RuntimeError::WallTimeExceeded
+        | parrot_agent_runtime::RuntimeError::InvalidInput(_)
+        | parrot_agent_runtime::RuntimeError::Graph(_)) => {
+            NodeError::NonRetryable(AgentActivityError::Agent(e.to_string()).to_string())
+        }
+        error => NodeError::Failed(AgentActivityError::Agent(error.to_string()).to_string()),
     }
 }
 
