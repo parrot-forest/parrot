@@ -135,13 +135,14 @@ class TaskDetails(unittest.TestCase):
 
     def test_page_view_keeps_recent_receipts_and_indexes_history(self):
         batches = [dict(id=f"batch-{i}", title=f"批次 {i}", outcome="passed", passed=True,
-                        document="tasks", detail="诊断详情", failed_stages=["old"]) for i in range(82)]
+                        document="tasks", report_exists=True, detail="诊断详情", failed_stages=["old"])
+                   for i in range(82)]
         state = {"notes": {"batches": batches}, "tasks": []}
         projected = tracker.page_view(state)
         self.assertEqual(len(projected["notes"]["batches"]), 82)
         self.assertEqual(projected["notes"]["batches"][0], {
             "id": "batch-0", "title": "批次 0", "outcome": "passed", "passed": True,
-            "document": "tasks"})
+            "document": "tasks", "report_exists": True})
         self.assertIn("failed_stages", projected["notes"]["batches"][-1])
         self.assertIn("failed_stages", state["notes"]["batches"][0])
 

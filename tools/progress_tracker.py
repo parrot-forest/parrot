@@ -455,7 +455,7 @@ def export(root, output, agent_only=False):
 
 
 PAGE_BATCH_WINDOW = 80
-PAGE_BATCH_INDEX_FIELDS = ("id", "title", "outcome", "passed", "document")
+PAGE_BATCH_INDEX_FIELDS = ("id", "title", "outcome", "passed", "document", "report_exists")
 
 
 def page_view(state):
