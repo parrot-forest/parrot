@@ -283,6 +283,7 @@ mod tests {
             execution: ExecutionProfile::Inline,
             timeout_ms: None,
             max_attempts: 1,
+            required_capabilities: Default::default(),
             metadata: BTreeMap::new(),
         }
     }
@@ -341,6 +342,8 @@ mod tests {
             input: OrchestrationValue::Null,
             state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
             metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
             trace: Default::default(),
             deadline_unix_ms: None,
         };

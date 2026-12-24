@@ -1,4 +1,4 @@
-use crate::{OrchestrationValue, SchemaDescriptor};
+use crate::{CapabilitySet, OrchestrationValue, SchemaDescriptor};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type FlowId = String;
@@ -31,6 +31,8 @@ pub struct NodeSpec {
     pub execution: ExecutionProfile,
     pub timeout_ms: Option<u64>,
     pub max_attempts: u32,
+    #[serde(default)]
+    pub required_capabilities: CapabilitySet,
     pub metadata: BTreeMap<String, OrchestrationValue>,
 }
 
@@ -244,6 +246,7 @@ mod tests {
             execution: ExecutionProfile::Inline,
             timeout_ms: None,
             max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
             metadata: BTreeMap::new(),
         }
     }

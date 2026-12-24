@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
-    EventKind, FlowDefinition, FlowError, NodeContext, NodeFailure, NodeOutcome, NodeSpec,
-    OrchestrationEvent, OrchestrationValue, RunState, StatePatch, TraceContext,
+    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, FlowError, NodeContext, NodeFailure,
+    NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState, StatePatch,
+    TraceContext,
     TransitionCondition, ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,6 +46,8 @@ pub enum RuntimeError {
     NodeTimeout { node: String },
     #[error("node {node} failed: {message}")]
     NodeFailed { node: String, message: String },
+    #[error("node {node} requires denied capability {capability}")]
+    CapabilityDenied { node: String, capability: String },
     #[error("node {node} is waiting for {wait:?}")]
     Waiting { node: String, wait: WaitHandle },
     #[error("node {node} suspended: {reason}")]
@@ -922,6 +925,7 @@ pub struct InlineRuntime {
     registry: NodeRegistry,
     event_bus: Option<EventBus>,
     value_limits: ValueLimits,
+    capabilities: CapabilitySet,
 }
 
 impl InlineRuntime {
@@ -942,6 +946,7 @@ impl InlineRuntime {
             registry,
             event_bus: None,
             value_limits: ValueLimits::default(),
+            capabilities: CapabilitySet::default(),
         })
     }
 
@@ -952,6 +957,13 @@ impl InlineRuntime {
 
     pub fn with_value_limits(mut self, value_limits: ValueLimits) -> Self {
         self.value_limits = value_limits;
+        self
+    }
+
+    /// Grants the capabilities that this runtime may propagate to nodes.
+    /// Individual nodes still declare their own required capability set.
+    pub fn with_capabilities(mut self, capabilities: CapabilitySet) -> Self {
+        self.capabilities = capabilities;
         self
     }
 
@@ -1146,6 +1158,7 @@ impl InlineRuntime {
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(self.flow.policies.max_wall_time_ms))
             .ok_or(RuntimeError::WallTimeExceeded)?;
+        let started_at = Instant::now();
         let mut pending = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.pending.clone())
@@ -1324,6 +1337,17 @@ impl InlineRuntime {
                         node: node_id.clone(),
                         message: "node disappeared from flow".into(),
                     })?;
+                if let Some(capability) = node
+                    .required_capabilities
+                    .names
+                    .iter()
+                    .find(|capability| !self.capabilities.allows(capability))
+                {
+                    return Err(RuntimeError::CapabilityDenied {
+                        node: node.id.clone(),
+                        capability: capability.clone(),
+                    });
+                }
                 let input = combine_inputs(values);
                 node.input_schema
                     .validate(&input)
@@ -1344,6 +1368,13 @@ impl InlineRuntime {
                     input: input.clone(),
                     state: state.clone(),
                     metadata: node.metadata.clone(),
+                    capabilities: self.capabilities.clone(),
+                    budget: BudgetSnapshot {
+                        max_steps: self.flow.policies.max_steps,
+                        consumed_steps: steps,
+                        max_wall_time_ms: self.flow.policies.max_wall_time_ms,
+                        consumed_wall_time_ms: started_at.elapsed().as_millis() as u64,
+                    },
                     trace: TraceContext {
                         trace_id: run_id.clone(),
                         span_id: format!("{run_id}:step:{step}"),
@@ -1923,6 +1954,7 @@ mod tests {
             execution: ExecutionProfile::Inline,
             timeout_ms: None,
             max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
             metadata: BTreeMap::new(),
         }
     }
@@ -1966,6 +1998,57 @@ mod tests {
             .events
             .iter()
             .any(|event| event.kind == EventKind::RunCompleted));
+    }
+
+    #[tokio::test]
+    async fn capabilities_are_enforced_and_budget_is_propagated() {
+        struct Inspect;
+        #[async_trait]
+        impl NodeExecutor for Inspect {
+            async fn execute(
+                &self,
+                _node: &NodeSpec,
+                context: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                assert!(context.capabilities.allows("orders.read"));
+                assert_eq!(context.budget.max_steps, 1_000);
+                assert_eq!(context.budget.consumed_steps, 0);
+                Ok(NodeOutcome::Completed {
+                    output: OrchestrationValue::text("ok"),
+                    state_patch: None,
+                })
+            }
+        }
+
+        let mut protected = node("protected");
+        protected.required_capabilities = CapabilitySet::default().grant("orders.read");
+        let flow = flow(vec![protected], vec![]);
+        let denied = InlineRuntime::new(
+            "app",
+            "inline",
+            flow.clone(),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap()
+        .run("denied", OrchestrationValue::Null)
+        .await;
+        assert!(matches!(
+            denied,
+            Err(RuntimeError::CapabilityDenied { capability, .. }) if capability == "orders.read"
+        ));
+
+        let result = InlineRuntime::new(
+            "app",
+            "inline",
+            flow,
+            NodeRegistry::default().with_executor("replace", Arc::new(Inspect)),
+        )
+        .unwrap()
+        .with_capabilities(CapabilitySet::default().grant("orders.read"))
+        .run("allowed", OrchestrationValue::Null)
+        .await
+        .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("ok"));
     }
 
     #[tokio::test]

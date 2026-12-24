@@ -134,6 +134,10 @@ pub struct NodeContext {
     pub input: OrchestrationValue,
     pub state: RunState,
     pub metadata: Metadata,
+    #[serde(default)]
+    pub capabilities: CapabilitySet,
+    #[serde(default)]
+    pub budget: BudgetSnapshot,
     pub trace: TraceContext,
     pub deadline_unix_ms: Option<u64>,
 }

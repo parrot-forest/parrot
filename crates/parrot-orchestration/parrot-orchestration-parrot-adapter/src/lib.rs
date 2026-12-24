@@ -24,6 +24,8 @@ pub struct ActorNodeRequest {
     pub tenant_id: String,
     pub deadline_unix_ms: Option<u64>,
     pub metadata: parrot_orchestration_core::Metadata,
+    pub capabilities: parrot_orchestration_core::CapabilitySet,
+    pub budget: parrot_orchestration_core::BudgetSnapshot,
     pub input: OrchestrationValue,
 }
 
@@ -130,6 +132,8 @@ impl NodeExecutor for ActorNodeAdapter {
             tenant_id: context.tenant_id,
             deadline_unix_ms,
             metadata: context.metadata,
+            capabilities: context.capabilities,
+            budget: context.budget,
             input: context.input,
         };
         let timeout = self.timeout.or_else(|| {

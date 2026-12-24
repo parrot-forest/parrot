@@ -33,6 +33,8 @@ pub struct SchemeCall {
     pub input_datum: SchemeDatum,
     pub deadline_unix_ms: Option<u64>,
     pub capability: String,
+    pub capabilities: parrot_orchestration_core::CapabilitySet,
+    pub budget: parrot_orchestration_core::BudgetSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -134,6 +136,8 @@ impl NodeExecutor for SchemeNode {
             serde_json::to_vec(&context.input).map_err(|e| NodeError::Failed(e.to_string()))?,
         );
         let call_id = format!("{}:{}", context.run_id, context.step_id);
+        let capabilities = context.capabilities.clone();
+        let budget = context.budget.clone();
         let reply = self
             .procedure
             .call(SchemeCall {
@@ -143,6 +147,8 @@ impl NodeExecutor for SchemeNode {
                 input_datum,
                 deadline_unix_ms,
                 capability: self.capability.clone(),
+                capabilities,
+                budget,
             })
             .await
             .map_err(|e| NodeError::Failed(e.to_string()))?;
@@ -209,6 +215,8 @@ mod tests {
             input: OrchestrationValue::text("ok"),
             state: parrot_orchestration_core::RunState::new(OrchestrationValue::text("ok")),
             metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
             trace: Default::default(),
             deadline_unix_ms: Some(123),
         };
@@ -224,6 +232,7 @@ mod tests {
                     execution: parrot_orchestration_core::ExecutionProfile::Inline,
                     timeout_ms: None,
                     max_attempts: 1,
+                    required_capabilities: Default::default(),
                     metadata: Default::default(),
                 },
                 context,
