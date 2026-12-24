@@ -2030,6 +2030,7 @@ name = "parrot-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "parrot-actor",
  "parrot-agent-core",
  "parrot-agent-durable",
  "parrot-agent-mcp",
@@ -2037,6 +2038,7 @@ dependencies = [
  "parrot-agent-providers",
  "parrot-agent-runtime",
  "parrot-agent-wire",
+ "parrot-api",
  "tokio",
 ]
 

@@ -21,4 +21,6 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 async-trait = { workspace = true }
+parrot = { package = "parrot-actor", path = "../../parrot" }
+parrot-api = { path = "../../parrot-api" }
 tokio = { workspace = true }
