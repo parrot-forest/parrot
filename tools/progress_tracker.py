@@ -11,7 +11,7 @@ import re
 import shutil
 import sys
 import threading
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 STATES = ("未开始", "进行中", "已实现待验证", "已验证", "受外部条件阻塞", "延期", "不支持")
@@ -454,6 +454,30 @@ def export(root, output, agent_only=False):
     return destination
 
 
+PAGE_BATCH_WINDOW = 80
+PAGE_BATCH_INDEX_FIELDS = ("id", "title", "outcome", "passed", "document")
+
+
+def page_view(state):
+    """Project the status fields needed by the interactive page.
+
+    The complete API keeps every evidence receipt and diagnostic field. The page
+    only renders the newest window, while task details still need a title and
+    outcome for older receipts. Keeping older entries as small indexes avoids
+    transferring historical failure diagnostics on every refresh.
+    """
+    notes = dict(state["notes"])
+    batches = notes.get("batches", [])
+    if len(batches) > PAGE_BATCH_WINDOW:
+        notes["batches"] = [
+            {key: batch[key] for key in PAGE_BATCH_INDEX_FIELDS if key in batch}
+            for batch in batches[:-PAGE_BATCH_WINDOW]
+        ] + batches[-PAGE_BATCH_WINDOW:]
+    page = dict(state)
+    page["notes"] = notes
+    return page
+
+
 def agent_view(state):
     """Whitelist only Agent tasks, summaries and receipts for the LAN view."""
     tasks = [t for t in state["tasks"] if t["id"].startswith("T36-")]
@@ -546,7 +570,9 @@ def make_server(root, port=None, strict_port=False, agent_lan=None, lan=None):
             self.respond(head=True)
 
         def respond(self, head=False):
-            route = unquote(urlsplit(self.path).path)
+            request = urlsplit(self.path)
+            route = unquote(request.path)
+            query = parse_qs(request.query)
             if agent_lan and not any(ipaddress.ip_address(self.client_address[0]) in net for net in networks):
                 return self.send_error(403)
             try:
@@ -568,6 +594,8 @@ def make_server(root, port=None, strict_port=False, agent_lan=None, lan=None):
                     kind = "application/json; charset=utf-8"
                 elif route == "/api/status":
                     state = snapshot()[0] if agent_lan else load_state(root)
+                    if query.get("view") == ["page"]:
+                        state = page_view(state)
                     body = json.dumps(state, ensure_ascii=False).encode("utf-8")
                     kind = "application/json; charset=utf-8"
                 elif agent_lan and route.startswith("/documents/"):
