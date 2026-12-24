@@ -20,7 +20,7 @@ PATHS = [
     "interop/erlang", "interop/python", "scripts/image_license.py",
     "scripts/verify_jvm_source.py", "scripts/check_jvm_tests.py", "scripts/fixtures/websearch_corpus.py",
     ":(exclude,glob)**/._*",
-    ":(glob)crates/*/Cargo.toml", ":(glob)crates/*/src/**/*.rs",
+    ":(glob)crates/**/Cargo.toml", ":(glob)crates/**/src/**/*.rs",
     ":(glob)apps/*/Cargo.toml", ":(glob)apps/*/src/**/*.rs",
     ":(glob)crates/*/benches/**/*.rs", ":(glob)crates/*/examples/**",
     "apps/crawler-lab/core", "apps/crawler-lab/dylib",
