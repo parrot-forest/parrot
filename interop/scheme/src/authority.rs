@@ -72,6 +72,7 @@ impl Host {
             in_call: false,
             quota: None,
             ops: self.ops.clone(),
+            runtime: self.runtime.clone(),
             closed: self.closed.child_token(),
             deadline: grant.deadline,
             allowed: grant.aliases.clone(),

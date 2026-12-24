@@ -213,7 +213,8 @@ impl EngineKind {
         match (self, a) {
             (EngineKind::Parrot, ArtifactRef::Props { .. })
             | (EngineKind::Parrot, ArtifactRef::Wasm { .. })
-            | (EngineKind::Parrot, ArtifactRef::Dylib { .. }) => true,
+            | (EngineKind::Parrot, ArtifactRef::Dylib { .. })
+            | (EngineKind::Parrot, ArtifactRef::Scheme { .. }) => true,
             (EngineKind::Akka, ArtifactRef::Jvm { .. }) => true,
             (EngineKind::Ray, ArtifactRef::PyModule { .. }) => true,
             (EngineKind::Erlang, ArtifactRef::Beam { .. }) => true,
@@ -280,6 +281,15 @@ pub enum ArtifactRef {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
     },
+    /// parrot：Scheme 脚本组件（纯元数据引用，零 Scheme VM 依赖）。
+    Scheme {
+        entry: String,
+        digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        security: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+    },
 }
 
 impl ArtifactRef {
@@ -292,6 +302,7 @@ impl ArtifactRef {
             ArtifactRef::Jvm { .. } => "jvm",
             ArtifactRef::PyModule { .. } => "pymodule",
             ArtifactRef::Beam { .. } => "beam",
+            ArtifactRef::Scheme { .. } => "scheme",
         }
     }
 
@@ -366,6 +377,17 @@ impl ArtifactRef {
             }
             Self::Beam { app, uri } => AdminArtifactRef::Beam {
                 app: app.clone(),
+                uri: uri.clone(),
+            },
+            Self::Scheme {
+                entry,
+                digest,
+                security,
+                uri,
+            } => AdminArtifactRef::Scheme {
+                entry: entry.clone(),
+                digest: digest.clone(),
+                security: security.clone(),
                 uri: uri.clone(),
             },
         })
@@ -1177,6 +1199,17 @@ impl ArtifactRef {
                 }
             }
             AdminArtifactRef::Beam { app, uri } => ArtifactRef::Beam { app, uri },
+            AdminArtifactRef::Scheme {
+                entry,
+                digest,
+                security,
+                uri,
+            } => ArtifactRef::Scheme {
+                entry,
+                digest,
+                security,
+                uri,
+            },
         };
         if let Err(error) = limits.check_artifact(&result) {
             if let ArtifactRef::PyModule {
@@ -1925,5 +1958,40 @@ mod r5_tests {
         assert!(
             matches!(m.components[0].artifact, ArtifactRef::Beam { ref uri, .. } if uri.is_some())
         );
+    }
+
+    #[test]
+    fn scheme_artifact_ref_roundtrips_toml_and_admin_v2() {
+        let toml_src = r#"
+name = "scheme-demo"
+version = "0.1.0"
+
+[[components]]
+name = "policy-actor"
+engine = "parrot"
+[components.artifact]
+Scheme = { entry = "actors/policy.ss", digest = "sha256:0123456789abcdef", security = "l2-capability", uri = "file:///opt/app/policy.ss" }
+"#;
+        let m: AppManifest = toml::from_str(toml_src).unwrap();
+        validate(&m).unwrap();
+        assert_eq!(m.components[0].artifact.kind(), "scheme");
+        let deploy = m.components[0].deployment("0.1.0").unwrap();
+        let bytes = parrot_remote::admin_v2::encode_admin_cmd_v2(
+            &parrot_remote::admin_v2::AdminCommandV2::DeployComponent {
+                req_id: 7,
+                component: deploy.clone(),
+            },
+        );
+        let decoded = parrot_remote::admin::decode_sys_event(&bytes).unwrap();
+        match decoded {
+            parrot_remote::admin::SysEvent::AdminCommandV2(
+                parrot_remote::admin_v2::AdminCommandV2::DeployComponent { component, .. },
+            ) => {
+                assert_eq!(component, deploy);
+                let back = ArtifactRef::try_from(component.artifact).unwrap();
+                assert_eq!(back, m.components[0].artifact);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -53,10 +53,15 @@ impl Drop for Source {
             .lock()
             .unwrap()
             .push((self.id, TraceContext::current()));
-        if self.id == 0 && self.hostile {
-            std::panic::panic_any(Payload);
+        // The registry rotates pending sources, so retirement order is not
+        // guaranteed. Keep one deterministic primary failure while every
+        // other source can still retire and be recorded independently.
+        if self.id == 0 {
+            if self.hostile {
+                std::panic::panic_any(Payload);
+            }
+            panic!("source destructor 0");
         }
-        assert!(self.id == 2, "source destructor {}", self.id);
     }
 }
 struct Actor {

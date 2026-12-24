@@ -2,14 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, scheme-rust-check]
   pull_request:
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  PARROT_SCHEME_REVISION: 3a51e9f6868adaa798cf1025701a9d749f0b71b5
+  PARROT_SCHEME_REVISION: 0b7df7c383ec9961ba35e189d2b1069b7a8489ac
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
 # the queue. Default-branch runs are never cancelled once started.
@@ -805,7 +805,7 @@ jobs:
   typed-lifecycle-legacy:
     name: Runtime contracts (${{ matrix.platform }}, ${{ matrix.profile }}, ${{ matrix.envelope }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -820,6 +820,7 @@ jobs:
             runner: [macos-15]
     env:
       CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
@@ -1248,9 +1249,11 @@ jobs:
   jvm-gateway:
     name: Polyglot integration and full workspace (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Cold builds of the release host precede the workspace and outage tests.
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
@@ -1390,7 +1393,11 @@ jobs:
   test:
     name: Test (debug)
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -1424,6 +1431,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install Erlang toolchain
+        run: brew install erlang
       - name: Build application gateway artifacts before workspace tests
         run: |
           npm ci --prefix interop/typescript-lite

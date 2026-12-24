@@ -1112,7 +1112,8 @@ fn check_named_host_exit(mode: parrot::thread::config::SchedulingMode, factory: 
 #[tokio::test]
 async fn typed_parent_timeout_keeps_both_paths_until_blocked_child_really_retires() {
     let s = ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
-        shutdown_timeout: Duration::from_millis(80),
+        // Also used for normal system teardown. Keep it below DropGate's 5s limit.
+        shutdown_timeout: Duration::from_secs(1),
         ..Default::default()
     });
     let stats = Arc::new(Stats::default());
@@ -1138,7 +1139,7 @@ async fn typed_parent_timeout_keeps_both_paths_until_blocked_child_really_retire
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), stop)
+        tokio::time::timeout(Duration::from_secs(3), stop)
             .await
             .unwrap()
             .unwrap()

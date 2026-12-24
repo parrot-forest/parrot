@@ -41,6 +41,8 @@ pub mod tlv_tag {
     /// Negotiate 256 entries per snapshot under the existing 64 KiB wire limit.
     pub const LARGE_PREFIX_VIEW: u8 = 23;
     pub const MEMBERSHIP_RECORD_DIGEST: u8 = 24;
+    /// Optional forward-compatible TLV advertising Parrot S-Expr 1.0 (`+datum`) support.
+    pub const DATUM_CODEC: u8 = 25;
 }
 
 /// The durable group and its immutable transport roster. Each digest is

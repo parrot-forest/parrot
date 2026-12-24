@@ -1086,6 +1086,10 @@ inventory::collect!(CodecRegistration);
 pub trait RemoteMessage: Message {
     /// 线上类型键（两端一致才可互通；schema-diff 对拍凭据）
     const TYPE_KEY: &'static str;
+
+    /// Whether this message opts into Parrot S-Expr 1.0 (`+datum`) dual-protocol
+    /// negotiation via `#[remote(..., datum = true)]`.
+    const DATUM_ENABLED: bool = false;
 }
 
 #[cfg(feature = "remote")]

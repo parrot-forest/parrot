@@ -12,13 +12,19 @@ license = "AGPL-3.0-only"
 [dependencies]
 sha2 = "0.10.9"
 tokio-util = { version = "0.7", features = ["rt"] }
-parrot-api = { version = "=0.1.0", path = "../../crates/parrot-api" }
-parrot-scheme-rust = { version = "=0.3.0", path = "../../../parrot-scheme-rust/crates/scheme" }
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+parrot-api = { version = "=0.1.1", path = "../../crates/parrot-api" }
+parrot-scheme-derive = { version = "=0.1.0", path = "derive" }
+parrot-scheme-host-metadata = { version = "=0.4.0", path = "../../../parrot-scheme-rust/crates/host-metadata" }
+parrot-scheme-rust = { version = "=0.4.0", path = "../../../parrot-scheme-rust/crates/scheme" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+
+[[bin]]
+name = "parrot-scheme-host"
+path = "src/bin/parrot_scheme_host.rs"
 
 [dev-dependencies]
 actix = "0.13"
-parrot-actor = { version = "=0.1.0", path = "../../crates/parrot", features = ["actor-macros"] }
+parrot-actor = { version = "=0.1.1", path = "../../crates/parrot", features = ["actor-macros"] }
 
 [patch.crates-io]
 num-bigint = { path = "../../../parrot-scheme-rust/third_party/num-bigint-0.4.8" }

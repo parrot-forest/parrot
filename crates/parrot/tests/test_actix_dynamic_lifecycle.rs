@@ -288,7 +288,10 @@ async fn stop_reports_hook_errors_panics_and_deadlines_with_owned_cleanup() {
 async fn cancelled_stop_caller_does_not_cancel_cleanup() {
     let system = ActixActorSystem::with_settings(parrot::actix::ActixSystemSettings {
         arbiter_count: 1,
-        shutdown_timeout: Duration::from_millis(50),
+        // This setting also supplies the default creation deadline. Keep enough
+        // room for a busy CI runner to admit and initialize the actor before the
+        // pending stop hook exercises the timeout path below.
+        shutdown_timeout: Duration::from_millis(500),
         ..Default::default()
     })
     .await

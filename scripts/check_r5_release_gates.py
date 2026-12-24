@@ -99,7 +99,7 @@ def validate_first_use(report):
 
 
 # Keep the evidence reader usable on Python 3.10 without the packaging toolchain.
-R5_PACKAGES = {f"parrot-{name}": "0.1.0" for name in (
+R5_PACKAGES = {f"parrot-{name}": "0.1.1" for name in (
     "abi", "actor", "api", "api-derive", "app", "config", "cpp-tls", "flume",
     "node", "remote", "rumqttc", "wasm",
 )}

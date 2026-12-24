@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "actix",
  "anyhow",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "darling",
  "proc-macro-crate",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "parrot-api",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -672,6 +672,8 @@ dependencies = [
  "actix",
  "parrot-actor",
  "parrot-api",
+ "parrot-scheme-derive",
+ "parrot-scheme-host-metadata",
  "parrot-scheme-rust",
  "sha2",
  "tokio",
@@ -679,8 +681,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-scheme-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "parrot-scheme-host-metadata"
+version = "0.4.0"
+dependencies = [
+ "parrot-scheme-rust",
+ "serde_json",
+]
+
+[[package]]
 name = "parrot-scheme-rust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fallible_collections",
  "hashbrown",

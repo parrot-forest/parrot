@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-config"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Configuration parsing, three-layer merging, and runtime knob validation for Parrot"
 repository = "https://github.com/parrot-forest/parrot"
@@ -11,7 +11,7 @@ keywords = ["actor", "config", "toml", "parrot"]
 categories = ["config"]
 
 [dependencies]
-parrot-api = { version = "=0.1.0", path = "../parrot-api" }
+parrot-api = { version = "0.1.1", path = "../parrot-api" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 thiserror = "2"

@@ -1,4 +1,21 @@
-use crate::{Datum, Error, Result};
+use crate::{Datum, Error, Result, datum_bridge::validate_portable_sexpr1};
+
+/// Boundary wire/value protocol profile enforced on `Context::run` / `Context::invoke`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolProfile {
+    /// Strict V1 subset (exact i64, booleans, text, bytes, proper lists).
+    #[default]
+    PortableV1,
+    /// Full Parrot S-Expr 1.0 (adds finite f64, exact rationals, symbols, vectors, dotted alists).
+    PortableSExpr1,
+}
+
+pub(crate) fn check_with_profile(input: &Datum, profile: ProtocolProfile) -> Result<()> {
+    match profile {
+        ProtocolProfile::PortableV1 => check(input),
+        ProtocolProfile::PortableSExpr1 => validate_portable_sexpr1(input),
+    }
+}
 
 /// The first protocol supports only exact i64, booleans, text, bytes and proper lists.
 pub(crate) fn check(input: &Datum) -> Result<()> {

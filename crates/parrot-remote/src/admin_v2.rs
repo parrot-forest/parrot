@@ -70,6 +70,18 @@ pub enum AdminArtifactRef {
         uri: String,
         abi: u32,
     },
+    /// Scheme 脚本组件（P6-2：追加于枚举末尾，保持既有 bincode 判别码 0..5 零变动）。
+    Scheme {
+        entry: String,
+        digest: String,
+        /// 可选安全策略档位（如 `"l1-compute"` / `"l2-capability"` / `"l3-trusted"`）。
+        /// 线上恒写存在字节（同 Beam.uri/Jvm.uri——不加 skip_serializing_if）。
+        #[serde(default)]
+        security: Option<String>,
+        /// 可选脚本源 URI（file:// 形态）。
+        #[serde(default)]
+        uri: Option<String>,
+    },
 }
 
 /// 实例策略镜像（`parrot_app::InstancePolicy` 同形）。

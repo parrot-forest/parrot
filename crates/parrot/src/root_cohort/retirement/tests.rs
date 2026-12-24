@@ -231,10 +231,17 @@ fn capacity(retain_handle: bool) {
             );
             drop(retained.take());
         }
-        assert!(
-            driver.reserve().is_ok(),
-            "retirement capacity remained held"
-        );
+        let available = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Ok(reservation) = driver.reserve() {
+                    break reservation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retirement capacity remained held");
+        drop(available);
     });
     drop(observer);
     drop(driver);

@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-abi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "hex",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "actix",
  "anyhow",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "darling",
  "parrot-api",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "parrot-api",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-cpp-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-remote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-rumqttc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "fixedbitset 0.5.7",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "libc",
@@ -4458,7 +4458,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

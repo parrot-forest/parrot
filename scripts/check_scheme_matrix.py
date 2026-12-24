@@ -68,8 +68,10 @@ def main():
         cases = re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)
         summary = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; "
                              r"0 filtered out;", log, re.M)
+        target = artifact["target"]
+        empty_host_harness = target["name"] == "parrot-scheme-host"
         if (summary != [str(len(cases))] or digest(exe) != sha or
-                (not cases and "lib" not in artifact["target"]["kind"])):
+                (not cases and "lib" not in target["kind"] and not empty_host_harness)):
             raise ValueError(f"incomplete test program: {exe.name}")
         names.extend(cases)
         results.append(dict(binary=exe.name, sha256=sha, tests=sorted(cases)))
