@@ -2030,6 +2030,7 @@ name = "parrot-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "parrot-actor",
  "parrot-agent-core",
  "parrot-agent-durable",
  "parrot-agent-mcp",
@@ -2037,6 +2038,7 @@ dependencies = [
  "parrot-agent-providers",
  "parrot-agent-runtime",
  "parrot-agent-wire",
+ "parrot-api",
  "tokio",
 ]
 
@@ -2044,7 +2046,9 @@ dependencies = [
 name = "parrot-agent-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "parrot-agent",
+ "serde_json",
  "tokio",
 ]
 
@@ -2081,6 +2085,7 @@ dependencies = [
  "parrot-agent-core",
  "parrot-agent-provider-api",
  "parrot-api",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2095,6 +2100,7 @@ dependencies = [
  "parrot-agent-core",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2104,6 +2110,9 @@ dependencies = [
  "async-trait",
  "parrot-agent-core",
  "parrot-agent-provider-api",
+ "parrot-api",
+ "reqwest",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

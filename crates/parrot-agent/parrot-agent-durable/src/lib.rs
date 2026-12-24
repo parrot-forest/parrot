@@ -7,6 +7,60 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+mod journal;
+pub use journal::{Journal, JournalStatus, RunJournal};
+
+/// Composition boundary for an external checkpoint/event/idempotency service.
+/// Each backend can use its own transaction, authentication and retry policy.
+#[derive(Clone)]
+pub struct ExternalStoreAdapter {
+    checkpoints: Arc<dyn CheckpointStore>,
+    events: Arc<dyn EventStore>,
+    idempotency: Arc<dyn IdempotencyStore>,
+}
+impl ExternalStoreAdapter {
+    pub fn new(
+        checkpoints: Arc<dyn CheckpointStore>,
+        events: Arc<dyn EventStore>,
+        idempotency: Arc<dyn IdempotencyStore>,
+    ) -> Self {
+        Self {
+            checkpoints,
+            events,
+            idempotency,
+        }
+    }
+}
+#[async_trait]
+impl CheckpointStore for ExternalStoreAdapter {
+    async fn load(&self, run_id: &str) -> Result<Checkpoint, StoreError> {
+        self.checkpoints.load(run_id).await
+    }
+    async fn save(&self, checkpoint: Checkpoint, expected: Option<u64>) -> Result<(), StoreError> {
+        self.checkpoints.save(checkpoint, expected).await
+    }
+}
+#[async_trait]
+impl EventStore for ExternalStoreAdapter {
+    async fn append(&self, run_id: &str, event: AgentEvent) -> Result<(), StoreError> {
+        self.events.append(run_id, event).await
+    }
+    async fn read(&self, run_id: &str) -> Result<Vec<AgentEvent>, StoreError> {
+        self.events.read(run_id).await
+    }
+}
+#[async_trait]
+impl IdempotencyStore for ExternalStoreAdapter {
+    async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError> {
+        self.idempotency.claim(key, fingerprint).await
+    }
+    async fn complete(&self, key: &str, result: AgentValue) -> Result<(), StoreError> {
+        self.idempotency.complete(key, result).await
+    }
+    async fn result(&self, key: &str) -> Result<Option<AgentValue>, StoreError> {
+        self.idempotency.result(key).await
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -57,6 +111,7 @@ pub trait IdempotencyStore: Send + Sync {
 pub struct MemoryStore {
     checkpoints: Arc<Mutex<BTreeMap<String, Checkpoint>>>,
     events: Arc<Mutex<BTreeMap<String, Vec<AgentEvent>>>>,
+    runs: Arc<Mutex<BTreeMap<String, Journal>>>,
 }
 
 /// Crash-safe single-host JSON store. Each logical record is replaced through
@@ -67,20 +122,30 @@ pub struct FileStore {
 }
 
 impl FileStore {
-    /// Open an existing store without creating a missing directory.
-    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        if !std::fs::metadata(&root).map_err(io_error)?.is_dir() {
-            return Err(StoreError::Failure("expected a store directory".into()));
-        }
+        std::fs::create_dir_all(&root).map_err(|error| StoreError::Failure(error.to_string()))?;
         Ok(Self {
             root: Arc::new(root),
         })
     }
 
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+    /// Open an existing store without creating a new directory.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        std::fs::create_dir_all(&root).map_err(|error| StoreError::Failure(error.to_string()))?;
+        let metadata = std::fs::metadata(&root).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(root.display().to_string())
+            } else {
+                StoreError::Failure(error.to_string())
+            }
+        })?;
+        if !metadata.is_dir() {
+            return Err(StoreError::Failure(format!(
+                "file store root is not a directory: {}",
+                root.display()
+            )));
+        }
         Ok(Self {
             root: Arc::new(root),
         })
@@ -178,27 +243,6 @@ fn safe_key(value: &str) -> String {
         .collect()
 }
 
-// A run can finish several steps between saves. The CAS compares the stored
-// version, while the proposed snapshot must move the run forward.
-fn check_version(
-    previous: Option<&Checkpoint>,
-    next: &Checkpoint,
-    expected: Option<u64>,
-) -> Result<(), StoreError> {
-    let actual = previous.map_or(0, |cp| cp.version);
-    if let Some(expected) = expected {
-        if actual != expected {
-            return Err(StoreError::VersionConflict { expected, actual });
-        }
-    }
-    if previous.is_some_and(|cp| cp.run_id != next.run_id) || next.version <= actual {
-        return Err(StoreError::Failure(
-            "invalid checkpoint identity or non-increasing version".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[async_trait]
 impl CheckpointStore for MemoryStore {
     async fn load(&self, run_id: &str) -> Result<Checkpoint, StoreError> {
@@ -215,11 +259,15 @@ impl CheckpointStore for MemoryStore {
         expected_version: Option<u64>,
     ) -> Result<(), StoreError> {
         let mut checkpoints = self.checkpoints.lock().expect("checkpoint mutex poisoned");
-        check_version(
-            checkpoints.get(&checkpoint.run_id),
-            &checkpoint,
-            expected_version,
-        )?;
+        if let Some(expected) = expected_version {
+            let actual = checkpoints
+                .get(&checkpoint.run_id)
+                .map(|value| value.version)
+                .unwrap_or(0);
+            if actual != expected || checkpoint.version <= actual {
+                return Err(StoreError::VersionConflict { expected, actual });
+            }
+        }
         checkpoints.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
     }
@@ -243,6 +291,37 @@ impl EventStore for MemoryStore {
 }
 
 #[async_trait]
+impl RunJournal for MemoryStore {
+    async fn restore(&self, id: &str) -> Result<Journal, StoreError> {
+        self.runs
+            .lock()
+            .expect("run journal mutex poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(id.into()))
+    }
+
+    async fn commit(&self, run: &mut Journal) -> Result<(), StoreError> {
+        let mut runs = self.runs.lock().expect("run journal mutex poisoned");
+        let actual = runs
+            .get(&run.checkpoint.run_id)
+            .map(|value| value.checkpoint.version)
+            .unwrap_or(0);
+        let expected = run.checkpoint.version;
+        if actual != expected {
+            return Err(StoreError::VersionConflict { expected, actual });
+        }
+        let mut next = run.clone();
+        next.checkpoint.version = expected
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Failure("version overflow".into()))?;
+        runs.insert(next.checkpoint.run_id.clone(), next.clone());
+        *run = next;
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl CheckpointStore for FileStore {
     async fn load(&self, run_id: &str) -> Result<Checkpoint, StoreError> {
         self.read_json(&self.path("checkpoint", run_id))
@@ -259,12 +338,16 @@ impl CheckpointStore for FileStore {
     ) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         let path = self.path("checkpoint", &checkpoint.run_id);
-        let previous = match self.read_json::<Checkpoint>(&path) {
-            Ok(cp) => Some(cp),
-            Err(StoreError::NotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
-        check_version(previous.as_ref(), &checkpoint, expected_version)?;
+        if let Some(expected) = expected_version {
+            let actual = if path.exists() {
+                self.read_json::<Checkpoint>(&path)?.version
+            } else {
+                0
+            };
+            if actual != expected || checkpoint.version <= actual {
+                return Err(StoreError::VersionConflict { expected, actual });
+            }
+        }
         self.write_json(&path, &checkpoint)
     }
 }
@@ -365,11 +448,6 @@ pub async fn recover<S: CheckpointStore + EventStore>(
     run_id: &str,
 ) -> Result<RecoveryState, StoreError> {
     let mut checkpoint = store.load(run_id).await?;
-    if checkpoint.run_id != run_id {
-        return Err(StoreError::Failure(
-            "checkpoint belongs to another run".into(),
-        ));
-    }
     let events = store.read(run_id).await?;
     let mut ids = std::collections::BTreeSet::new();
     for e in &events {
@@ -393,16 +471,14 @@ pub async fn recover<S: CheckpointStore + EventStore>(
     for event in &events[offset..] {
         let id = event.identity().1.to_owned();
         match event {
-            AgentEvent::NodeCompleted {
-                node_id, output, ..
-            } => {
+            AgentEvent::NodeCompleted { output, .. } => {
                 checkpoint.state.value = output.clone();
                 checkpoint.state.version = checkpoint
                     .state
                     .version
                     .checked_add(1)
                     .ok_or_else(|| StoreError::Failure("state version overflow".into()))?;
-                checkpoint.state.updated_by = Some(node_id.clone());
+                checkpoint.state.updated_by = Some(id.trim_end_matches(":complete").to_owned());
             }
             AgentEvent::RunCompleted { output, .. } => checkpoint.state.value = output.clone(),
             _ => {}

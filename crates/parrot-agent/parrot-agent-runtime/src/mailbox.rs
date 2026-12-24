@@ -27,6 +27,14 @@ impl RunActor {
                     self.state = Some(result.state);
                     self.status = RunStatus::Completed;
                 }
+                Err(RuntimeError::ApprovalRequired) => {
+                    self.status = RunStatus::Paused;
+                    if let Some(store) = &self.runner.journal {
+                        if let Ok(run) = store.restore(&self.run_id).await {
+                            self.state = Some(run.checkpoint.state);
+                        }
+                    }
+                }
                 Err(e) => {
                     self.last_error = Some(e.to_string());
                     self.status = if matches!(e, RuntimeError::Cancelled(_)) {
@@ -55,6 +63,9 @@ impl RunActor {
                 self.worker = Some(tokio::spawn(async move {
                     let result = runner.run_with_cancel(id.clone(), input, &flag).await;
                     if let (Err(e), Some(bus)) = (&result, &runner.bus) {
+                        if matches!(e, RuntimeError::ApprovalRequired) {
+                            return result;
+                        }
                         let _ = bus.publish(AgentEvent::RunFailed {
                             event_id: format!("{id}:failed"),
                             run_id: id,
@@ -65,10 +76,46 @@ impl RunActor {
                 }));
             }
             RunCommand::Pause { reason } if self.status == RunStatus::Running => self.pause(reason),
-            RunCommand::Resume { input: None } if self.status == RunStatus::Paused => self.resume(),
+            RunCommand::Resume { input: None }
+                if self.status == RunStatus::Paused && self.worker.is_some() =>
+            {
+                self.resume()
+            }
+            RunCommand::Approve { operator }
+                if self.status == RunStatus::Paused
+                    && self.worker.is_none()
+                    && !operator.trim().is_empty() =>
+            {
+                let store = self
+                    .runner
+                    .journal
+                    .clone()
+                    .ok_or_else(|| RuntimeError::Actor("missing journal".into()))?;
+                let mut run = store.restore(&self.run_id).await?;
+                if run.graph != *self.runner.graph {
+                    return Err(RuntimeError::InvalidInput("graph mismatch".into()));
+                }
+                run.transition(
+                    parrot_agent_durable::JournalStatus::Ready,
+                    &format!("approved by {operator}"),
+                )?;
+                store.commit(&mut run).await?;
+                self.resume();
+                let runner = self.runner.clone();
+                let flag = self.cancellation.clone();
+                self.worker = Some(tokio::spawn(async move {
+                    runner.run_journal(&mut run, store.as_ref(), &flag).await
+                }));
+            }
             RunCommand::Cancel { reason }
                 if matches!(self.status, RunStatus::Paused | RunStatus::Running) =>
             {
+                if let Some(store) = &self.runner.journal {
+                    if let Ok(mut run) = store.restore(&self.run_id).await {
+                        run.transition(parrot_agent_durable::JournalStatus::Cancelled, &reason)?;
+                        store.commit(&mut run).await?;
+                    }
+                }
                 self.cancel(reason)
             }
             RunCommand::Inspect => (),

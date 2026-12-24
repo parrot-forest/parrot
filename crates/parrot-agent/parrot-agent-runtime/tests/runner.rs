@@ -194,6 +194,9 @@ impl Actor for EchoActor {
             let request = message
                 .downcast::<ActorNodeRequest>()
                 .map_err(|_| ActorError::MessageHandlingError("unexpected agent request".into()))?;
+            assert_eq!(request.step_id, "mailbox-run:step:1");
+            assert_eq!(request.trace.trace_id, "mailbox-run");
+            assert_eq!(request.trace.span_id, "mailbox-run:step:1");
             Ok(Box::new(ActorNodeResponse {
                 output: request.input,
             }) as BoxedMessage)
@@ -274,6 +277,187 @@ async fn runner_enforces_node_timeout_and_cancellation_flag() {
             .await,
         Err(RuntimeError::Cancelled(_))
     ));
+}
+
+struct Worker;
+impl Actor for Worker {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+    fn use_async_handler(&self) -> bool {
+        true
+    }
+    fn receive_message<'a>(
+        &'a mut self,
+        msg: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        use parrot_agent_provider_api::ModelRequest;
+        use parrot_agent_runtime::{ActorToolRequest, ActorToolResponse};
+        Box::pin(async move {
+            if let Some(request) = msg.downcast_ref::<ModelRequest>() {
+                return Ok(
+                    Box::new(MockProvider::response(request, "remote text", "worker"))
+                        as BoxedMessage,
+                );
+            }
+            let call = msg
+                .downcast::<ActorToolRequest>()
+                .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+            assert_eq!(
+                call.metadata.get("trace_id"),
+                Some(&AgentValue::Text("pipeline".into()))
+            );
+            assert_eq!(call.idempotency_key.as_deref(), Some("pipeline:step:2"));
+            match call.tool_name.as_str() {
+                "fail" => return Err(ActorError::MessageHandlingError("business failure".into())),
+                "slow" => tokio::time::sleep(Duration::from_millis(100)).await,
+                _ => (),
+            }
+            Ok(Box::new(ActorToolResponse { output: call.input }) as BoxedMessage)
+        })
+    }
+}
+#[tokio::test]
+async fn remote_provider_to_actor_tool_success_failure_timeout() {
+    use parrot_agent_core::{ApprovalPolicy, EffectClass, ToolDefinition};
+    use parrot_agent_providers::RemoteProvider;
+    use parrot_agent_runtime::{ActorToolAdapter, ToolNodeAdapter, ToolRegistry, ToolRunner};
+    for name in ["ok", "fail", "slow"] {
+        let sys = ThreadActorSystem::shared(Default::default());
+        let worker = sys
+            .spawn_root_typed_thread(Worker, EmptyConfig)
+            .await
+            .unwrap();
+        let provider = RemoteProvider {
+            id: "worker".into(),
+            actor: worker.clone_boxed(),
+            capabilities: parrot_agent_provider_api::ProviderCapabilities {
+                text_input: true,
+                text_output: true,
+                ..Default::default()
+            },
+            timeout: Duration::from_secs(2),
+        };
+        let reg = ToolRegistry::default();
+        reg.register(
+            ToolDefinition {
+                name: name.into(),
+                version: "1".into(),
+                description: String::new(),
+                input_schema: schema("input"),
+                output_schema: Some(schema("output")),
+                capabilities: Default::default(),
+                timeout_ms: Some(if name == "slow" { 5 } else { 2000 }),
+                approval_policy: ApprovalPolicy::Never,
+                effect_class: EffectClass::ReadOnly,
+            },
+            Arc::new(ActorToolAdapter::new(worker.clone_boxed())),
+        )
+        .unwrap();
+        let mut g = graph();
+        g.nodes[0].kind = NodeKind::Provider;
+        g.nodes[1].kind = NodeKind::Tool;
+        let runner = GraphRunner::new(g)
+            .unwrap()
+            .with_executor(
+                "a",
+                Arc::new(ProviderNodeAdapter::new(Arc::new(provider), "test")),
+            )
+            .with_executor(
+                "b",
+                Arc::new(ToolNodeAdapter {
+                    runner: ToolRunner::new(reg),
+                    name: name.into(),
+                }),
+            );
+        let result = runner.run("pipeline", AgentValue::Text("q".into())).await;
+        match name {
+            "ok" => assert_eq!(
+                result.unwrap().output,
+                AgentValue::Text("remote text".into())
+            ),
+            "fail" => assert!(result.unwrap_err().to_string().contains("business failure")),
+            _ => assert!(result.unwrap_err().to_string().contains("timed out")),
+        }
+        sys.shutdown_internal().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn actor_recovers_paused_journal_and_requires_audited_approval() {
+    use parrot_agent_durable::{FileStore, JournalStatus, RunJournal};
+    let root = std::env::temp_dir().join(format!(
+        "actor-journal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = Arc::new(FileStore::open(&root).unwrap());
+    let mut g = graph();
+    g.nodes[0].kind = NodeKind::HumanApproval;
+    let runner = GraphRunner::new(g.clone())
+        .unwrap()
+        .with_executor("a", Arc::new(Identity))
+        .with_executor("b", Arc::new(Increment))
+        .with_journal(store.clone());
+    assert!(matches!(
+        runner.run("r", AgentValue::Integer(3)).await,
+        Err(RuntimeError::ApprovalRequired)
+    ));
+    assert!(matches!(
+        runner.run("r", AgentValue::Integer(4)).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    let mut snapshot = store.restore("r").await.unwrap();
+    assert_eq!(snapshot.status, JournalStatus::Paused);
+    assert!(snapshot.migrate(g.clone(), AgentValue::Integer(2)).is_err());
+    g.version = 2;
+    snapshot.migrate(g, AgentValue::Integer(2)).unwrap();
+    assert_eq!(snapshot.checkpoint.graph_version, 2);
+    let mut actor = RunActor::new("r", runner);
+    actor
+        .handle(RunCommand::Start {
+            input: AgentValue::Integer(3),
+        })
+        .await
+        .unwrap();
+    async fn settle(actor: &mut RunActor) -> RunInspection {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = actor.handle(RunCommand::Inspect).await.unwrap();
+                if state.status != RunStatus::Running {
+                    return state;
+                }
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap()
+    }
+    assert_eq!(settle(&mut actor).await.status, RunStatus::Paused);
+    assert!(actor
+        .handle(RunCommand::Resume { input: None })
+        .await
+        .is_err());
+    actor
+        .handle(RunCommand::Approve {
+            operator: "reviewer".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        settle(&mut actor).await.state.unwrap().value,
+        AgentValue::Integer(4)
+    );
+    let stored = store.restore("r").await.unwrap();
+    assert_eq!(stored.status, JournalStatus::Completed);
+    assert_eq!(stored.checkpoint.state.version, 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

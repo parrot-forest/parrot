@@ -1,6 +1,8 @@
 //! Provider implementations that compose the abstract Provider SPI.
 
 use async_trait::async_trait;
+mod adapters;
+pub use adapters::{GatewayCodec, HttpProvider, JsonGateway, RemoteProvider};
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
 use parrot_agent_provider_api::{
     FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
@@ -185,6 +187,9 @@ impl ProviderRouter {
                 match result {
                     Ok(response) => {
                         self.account(&response.usage)?;
+                        if response.provider_id != provider.id() {
+                            return Err(ProviderError::Protocol("wrong provider id".into()).into());
+                        }
                         return Ok(response);
                     }
                     Err(error) if error.retryable() => {
@@ -202,10 +207,24 @@ impl ProviderRouter {
         )))
     }
 
-    pub async fn stream(
+    pub async fn stream(&self, request: ModelRequest) -> Result<Vec<ProviderEvent>, RouteError> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (sent, events) = tokio::join!(self.stream_into(request, tx), async move {
+            let mut events = vec![];
+            while let Some(event) = rx.recv().await {
+                events.push(event)
+            }
+            events
+        });
+        sent?;
+        Ok(events)
+    }
+
+    pub async fn stream_into(
         &self,
         request: ModelRequest,
-    ) -> Result<Vec<parrot_agent_provider_api::ProviderEvent>, RouteError> {
+        out: tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), RouteError> {
         let mut candidates = Vec::new();
         for id in &self.policy.preferred {
             if let Ok(provider) = self.registry.get(id) {
@@ -230,32 +249,74 @@ impl ProviderRouter {
         }
         let provider = &candidates[0];
         self.reserve()?;
-        let events = match self
+        let limit = self
             .policy
             .request_timeout
             .or_else(|| provider.default_timeout())
-        {
-            Some(limit) => timeout(limit, provider.stream(request))
-                .await
-                .map_err(|_| ProviderError::Timeout)??,
-            None => provider.stream(request).await?,
+            .unwrap_or(Duration::from_secs(120));
+        let request_id = request.request_id.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let forward = async {
+            let mut used = Usage::default();
+            let mut completed = false;
+            while let Some(event) = rx.recv().await {
+                if completed {
+                    return Err(ProviderError::Protocol("event after completion".into()));
+                }
+                let current = match &event {
+                    ProviderEvent::Completed(r)
+                        if r.request_id == request_id && r.provider_id == provider.id() =>
+                    {
+                        completed = true;
+                        Some(&r.usage)
+                    }
+                    ProviderEvent::Usage(u) => Some(u),
+                    ProviderEvent::Delta {
+                        request_id: id,
+                        content,
+                    } if *id == request_id => {
+                        content
+                            .validate(Default::default())
+                            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+                        None
+                    }
+                    _ => {
+                        return Err(ProviderError::Protocol(
+                            "unexpected response identity".into(),
+                        ))
+                    }
+                };
+                if let Some(u) = current {
+                    let mut delta = Usage::default();
+                    macro_rules! charge {
+                        ($field:ident) => {
+                            delta.$field = u.$field.saturating_sub(used.$field);
+                            used.$field = used.$field.max(u.$field);
+                        };
+                    }
+                    charge!(input_tokens);
+                    charge!(output_tokens);
+                    charge!(estimated_cost_micros);
+                    charge!(input_bytes);
+                    charge!(output_bytes);
+                    self.account(&delta)?;
+                }
+                out.send(event)
+                    .await
+                    .map_err(|_| ProviderError::Cancelled)?;
+            }
+            if !completed {
+                return Err(ProviderError::Protocol("missing completion".into()));
+            }
+            Ok(())
         };
-        // Usage events are cumulative snapshots. Charge once, including the terminal usage.
-        let mut used = Usage::default();
-        for event in &events {
-            let u = match event {
-                ProviderEvent::Completed(r) => &r.usage,
-                ProviderEvent::Usage(u) => u,
-                _ => continue,
-            };
-            used.input_tokens = used.input_tokens.max(u.input_tokens);
-            used.output_tokens = used.output_tokens.max(u.output_tokens);
-            used.input_bytes = used.input_bytes.max(u.input_bytes);
-            used.output_bytes = used.output_bytes.max(u.output_bytes);
-            used.estimated_cost_micros = used.estimated_cost_micros.max(u.estimated_cost_micros);
+        let deliver = async { tokio::try_join!(provider.stream_into(request, tx), forward) };
+        tokio::select! {
+            biased;
+            _=out.closed()=>return Err(ProviderError::Cancelled.into()),
+            result=timeout(limit,deliver)=>{result.map_err(|_|ProviderError::Timeout)??;}
         }
-        self.account(&used)?;
-        Ok(events)
+        Ok(())
     }
 }
 

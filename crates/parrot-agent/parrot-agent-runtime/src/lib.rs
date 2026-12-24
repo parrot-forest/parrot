@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 mod events;
 mod mailbox;
+mod persistent;
 pub use mailbox::ActixRunActor;
 mod session;
 mod tools;
@@ -25,8 +26,8 @@ pub use session::{
     SessionId, Turn, TurnId,
 };
 pub use tools::{
-    ActorToolAdapter, ActorToolRequest, ActorToolResponse, ToolExecutor, ToolPolicy, ToolRegistry,
-    ToolRunner, ToolRuntimeError,
+    ActorToolAdapter, ActorToolRequest, ActorToolResponse, ToolExecutor, ToolNodeAdapter,
+    ToolPolicy, ToolRegistry, ToolRunner, ToolRuntimeError,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,6 +47,10 @@ pub struct NodeResult {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("run paused pending approval")]
+    ApprovalRequired,
+    #[error(transparent)]
+    Storage(#[from] parrot_agent_durable::StoreError),
     #[error(transparent)]
     Graph(#[from] GraphError),
     #[error("node executor missing for {0}")]
@@ -105,6 +110,7 @@ pub trait NodeExecutor: Send + Sync {
 
 #[derive(Clone)]
 pub struct GraphRunner {
+    journal: Option<Arc<dyn parrot_agent_durable::RunJournal>>,
     graph: Arc<GraphDefinition>,
     retry: Option<(u32, Duration)>,
     bus: Option<EventBus>,
@@ -126,6 +132,7 @@ impl GraphRunner {
         graph.validate()?;
         Ok(Self {
             graph: Arc::new(graph),
+            journal: None,
             retry: None,
             bus: None,
             reducer: None,
@@ -158,11 +165,38 @@ impl GraphRunner {
         input: AgentValue,
         cancellation: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
+        if let Some(store) = &self.journal {
+            let id = run_id.into();
+            let mut run = match store.restore(&id).await {
+                Ok(r) => {
+                    if !matches!(r.events.first(),Some(AgentEvent::RunStarted{input:old,..}) if old==&input)
+                    {
+                        return Err(RuntimeError::InvalidInput(
+                            "run id already bound to a different input".into(),
+                        ));
+                    }
+                    if r.status == parrot_agent_durable::JournalStatus::Paused {
+                        return Err(RuntimeError::ApprovalRequired);
+                    }
+                    r
+                }
+                Err(parrot_agent_durable::StoreError::NotFound(_)) => {
+                    let mut r =
+                        parrot_agent_durable::Journal::create((*self.graph).clone(), id, input)?;
+                    store.commit(&mut r).await?;
+                    r
+                }
+                Err(e) => return Err(e.into()),
+            };
+            return self
+                .run_journal(&mut run, store.as_ref(), cancellation)
+                .await;
+        }
         self.schedule(run_id.into(), input, cancellation, false)
             .await
     }
 
-    /// Like [Self::run], with fan-out and deterministic joins in node ID order.
+    /// Like [`Self::run`], with fan-out and deterministic joins in node ID order.
     pub async fn run_parallel(
         &self,
         run_id: impl Into<String>,
@@ -437,7 +471,7 @@ impl GraphRunner {
             for (id, step_id, result, failed, retries) in completed {
                 validate(&self.graph.state_schema, &result.output)?;
                 steps += 1 + retries;
-                updated_by = Some(id.clone());
+                updated_by = Some(step_id.clone());
                 for event in result.events {
                     self.record(&mut events, event);
                 }
@@ -555,6 +589,8 @@ fn lookup_path<'a>(value: &'a AgentValue, path: &str) -> Option<&'a AgentValue> 
 pub struct ActorNodeRequest {
     pub run_id: String,
     pub node_id: String,
+    pub step_id: String,
+    pub trace: TraceContext,
     pub input: AgentValue,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -592,6 +628,8 @@ impl NodeExecutor for ActorNodeAdapter {
         let request = ActorNodeRequest {
             run_id: context.run_id,
             node_id: node.id.clone(),
+            step_id: context.step_id,
+            trace: context.trace,
             input: context.state.value,
         };
         let reply = self
@@ -767,6 +805,7 @@ pub enum RunCommand {
     Start { input: AgentValue },
     Pause { reason: String },
     Resume { input: Option<AgentValue> },
+    Approve { operator: String },
     Cancel { reason: String },
     Inspect,
 }
