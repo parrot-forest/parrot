@@ -17,7 +17,7 @@ PREFIX = "parrot-websearch"
 PATHS = [
     "Cargo.toml", "Cargo.lock", "LICENSE", "Makefile", "rust-toolchain.toml", "parrot.toml.example",
     "apps/websearch", "apps/test_support", "apps/test-support", "vendor", "deploy/images", "interop/jvm",
-    "interop/erlang", "interop/python", "scripts/image_license.py",
+    "interop/erlang", "interop/python", "interop/scheme", "scripts/image_license.py",
     "scripts/verify_jvm_source.py", "scripts/check_jvm_tests.py", "scripts/fixtures/websearch_corpus.py",
     ":(exclude,glob)**/._*",
     ":(glob)crates/*/Cargo.toml", ":(glob)crates/*/src/**/*.rs",
