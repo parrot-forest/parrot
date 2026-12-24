@@ -98,6 +98,15 @@ impl CancellationFlag {
     pub fn cancel(&self) {
         self.0.send_modify(|s| s.cancelled = true);
     }
+    pub fn pause(&self) {
+        self.0.send_modify(|s| s.paused = true);
+    }
+    pub fn resume(&self) {
+        self.0.send_modify(|s| s.paused = false);
+    }
+    pub fn is_paused(&self) -> bool {
+        self.0.borrow().paused
+    }
     pub fn is_cancelled(&self) -> bool {
         self.0.borrow().cancelled
     }

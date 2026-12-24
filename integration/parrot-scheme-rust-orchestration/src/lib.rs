@@ -377,7 +377,10 @@ fn vm_cancellation_reaches_the_orchestration_run_and_preserves_error_mapping() {
         }
     }
     assert!(terminal, "cancelled fiber must reach a terminal state");
-    for _ in 0..50 {
+    // Fiber cancellation and the host's worker run on separate schedulers.
+    // Wait for the explicit reply instead of assuming it is observable in the
+    // same 500 ms window as the fiber's terminal transition.
+    for _ in 0..200 {
         if !log.replies.lock().expect("reply log lock").is_empty() {
             break;
         }

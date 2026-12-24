@@ -135,7 +135,9 @@ impl AgentNodeExecutor for TransformAgent {
     }
 }
 
-struct SlowAgent;
+struct SlowAgent {
+    delay: Duration,
+}
 
 #[async_trait]
 impl AgentNodeExecutor for SlowAgent {
@@ -144,7 +146,7 @@ impl AgentNodeExecutor for SlowAgent {
         _node: &AgentNodeDefinition,
         context: AgentNodeContext,
     ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(self.delay).await;
         Ok(NodeResult {
             output: context.state.value,
             events: Vec::new(),
@@ -257,7 +259,9 @@ async fn workflow_agent_activity_and_decision_share_context() {
 
 #[tokio::test]
 async fn cancelling_workflow_cancels_agent_activity() {
-    let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(SlowAgent))));
+    let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_secs(5),
+    }))));
     let workflow = WorkflowRuntime::new(
         workflow_definition(vec![workflow_node("agent", ACTIVITY)], Vec::new()),
         workflow_registry(activity),
@@ -289,4 +293,49 @@ async fn cancelling_workflow_cancels_agent_activity() {
         task.await.expect("join"),
         Err(RuntimeError::Cancelled(_))
     ));
+}
+
+#[tokio::test]
+async fn agent_activity_can_pause_resume_and_observe_child_run() {
+    let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_millis(100),
+    }))));
+    let workflow = WorkflowRuntime::new(
+        workflow_definition(vec![workflow_node("agent", ACTIVITY)], Vec::new()),
+        workflow_registry(activity.clone()),
+    )
+    .expect("valid pause workflow");
+    let task = tokio::spawn(async move {
+        workflow
+            .run_with_cancel_and_context(
+                "pause-run",
+                OrchestrationValue::text("input"),
+                &CancellationHandle::new(),
+                BudgetSnapshot::new(10, 5_000),
+                RunContextOverrides {
+                    tenant_id: "tenant-a".into(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    activity.pause("pause-run", "operator review").unwrap();
+    assert_eq!(
+        activity.inspect("pause-run").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Paused
+    );
+    activity.resume("pause-run").unwrap();
+    assert_eq!(
+        activity.inspect("pause-run").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Running
+    );
+    let result = task.await.expect("join").expect("resumed workflow");
+    assert_eq!(result.output, OrchestrationValue::text("input"));
+    assert_eq!(
+        activity.inspect("pause-run").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Completed
+    );
 }

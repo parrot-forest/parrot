@@ -2356,6 +2356,7 @@ dependencies = [
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
  "parrot-workflow-runtime",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

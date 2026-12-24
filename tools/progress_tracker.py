@@ -553,6 +553,19 @@ def make_server(root, port=None, strict_port=False, agent_lan=None, lan=None):
                 if route in ("/", "/PROJECT_TODO.html"):
                     body = read_text(within(root, "docs/progress/PROJECT_TODO.html")).encode("utf-8")
                     kind = "text/html; charset=utf-8"
+                elif route == "/healthz":
+                    # Keep this endpoint independent from the multi-megabyte status
+                    # payload so LAN probes can distinguish a live server quickly.
+                    state = snapshot()[0] if agent_lan else load_state(root)
+                    body = json.dumps({
+                        "ok": not bool(state["warnings"]),
+                        "project_name": state["project_name"],
+                        "generated_at": state["generated_at"],
+                        "total": state["total"],
+                        "states": state["states"],
+                        "warnings": state["warnings"],
+                    }, ensure_ascii=False).encode("utf-8")
+                    kind = "application/json; charset=utf-8"
                 elif route == "/api/status":
                     state = snapshot()[0] if agent_lan else load_state(root)
                     body = json.dumps(state, ensure_ascii=False).encode("utf-8")
@@ -627,7 +640,8 @@ def main():
             if args.agent_lan and args.lan:
                 raise ValueError("--agent-lan and --lan are mutually exclusive")
             with make_server(args.root, args.port, args.strict_port, args.agent_lan, args.lan) as server:
-                print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/PROJECT_TODO.html"), ensure_ascii=False), flush=True)
+                print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/",
+                                      health="http://" + server.server_address[0] + ":" + str(server.server_port) + "/healthz"), ensure_ascii=False), flush=True)
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:

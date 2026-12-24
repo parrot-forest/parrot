@@ -241,6 +241,12 @@ class LiveDocumentsTest(unittest.TestCase):
                         status = json.load(response)
                     self.assertEqual((status['current_title'], status['current_text']),
                                      ('当前任务标题', '当前任务详情'))
+                    health_url = f'http://127.0.0.1:{server.server_port}/healthz'
+                    with urlopen(health_url, timeout=5) as response:
+                        health = json.load(response)
+                    self.assertTrue(health['ok'])
+                    self.assertEqual(health['total'], 1)
+                    self.assertEqual(health['states'], {'进行中': 1})
                     (root / 'docs/TASKS.md').write_text('## 当前：手工标题\n手工详情\n## 任务\n' + task,
                                                       encoding='utf-8')
                     with urlopen(status_url, timeout=5) as response:

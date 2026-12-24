@@ -8,7 +8,10 @@ use parrot_agent_core::{AgentValue, Metadata as AgentMetadata, TraceContext as A
 use parrot_agent_runtime::{CancellationFlag as AgentCancellationFlag, GraphRunner, RunOverrides};
 use parrot_orchestration_core::{NodeContext, NodeOutcome, NodeSpec, OrchestrationValue};
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
@@ -17,18 +20,141 @@ pub enum AgentActivityError {
     Conversion(String),
     #[error("agent run failed: {0}")]
     Agent(String),
+    #[error("agent activity run not found: {0}")]
+    RunNotFound(String),
+    #[error("agent activity run is already active: {0}")]
+    RunAlreadyActive(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentActivityStatus {
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivityInspection {
+    pub run_id: String,
+    pub status: AgentActivityStatus,
+    pub last_error: Option<String>,
+}
+
+struct AgentActivityControl {
+    cancellation: AgentCancellationFlag,
+    inspection: AgentActivityInspection,
 }
 
 pub struct AgentActivity {
     runner: Arc<GraphRunner>,
+    controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
 }
 
 impl AgentActivity {
     pub fn new(runner: Arc<GraphRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            controls: Arc::new(Mutex::new(BTreeMap::new())),
+        }
     }
     pub fn runner(&self) -> &Arc<GraphRunner> {
         &self.runner
+    }
+
+    /// Pauses an in-flight child run at the next Agent node boundary.
+    pub fn pause(&self, run_id: &str, reason: impl Into<String>) -> Result<(), AgentActivityError> {
+        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let control = controls
+            .get_mut(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
+        control.cancellation.pause();
+        control.inspection.status = AgentActivityStatus::Paused;
+        control.inspection.last_error = Some(reason.into());
+        Ok(())
+    }
+
+    /// Resumes a child run paused by [`Self::pause`].
+    pub fn resume(&self, run_id: &str) -> Result<(), AgentActivityError> {
+        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let control = controls
+            .get_mut(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
+        control.cancellation.resume();
+        if control.inspection.status == AgentActivityStatus::Paused {
+            control.inspection.status = AgentActivityStatus::Running;
+            control.inspection.last_error = None;
+        }
+        Ok(())
+    }
+
+    /// Cancels an in-flight child run and lets the orchestration node observe
+    /// the cancellation as a structured `NodeError::Cancelled`.
+    pub fn cancel(
+        &self,
+        run_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), AgentActivityError> {
+        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let control = controls
+            .get_mut(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
+        control.cancellation.cancel();
+        control.inspection.status = AgentActivityStatus::Cancelled;
+        control.inspection.last_error = Some(reason.into());
+        Ok(())
+    }
+
+    /// Returns the last observed lifecycle state for a child run.
+    pub fn inspect(&self, run_id: &str) -> Option<AgentActivityInspection> {
+        self.controls
+            .lock()
+            .expect("agent activity control lock")
+            .get(run_id)
+            .map(|control| control.inspection.clone())
+    }
+
+    fn register_run(
+        &self,
+        run_id: &str,
+        cancellation: AgentCancellationFlag,
+    ) -> Result<(), NodeError> {
+        let mut controls = self.controls.lock().expect("agent activity control lock");
+        if controls.get(run_id).is_some_and(|control| {
+            matches!(
+                control.inspection.status,
+                AgentActivityStatus::Running | AgentActivityStatus::Paused
+            )
+        }) {
+            return Err(NodeError::NonRetryable(
+                AgentActivityError::RunAlreadyActive(run_id.into()).to_string(),
+            ));
+        }
+        controls.insert(
+            run_id.into(),
+            AgentActivityControl {
+                cancellation,
+                inspection: AgentActivityInspection {
+                    run_id: run_id.into(),
+                    status: AgentActivityStatus::Running,
+                    last_error: None,
+                },
+            },
+        );
+        Ok(())
+    }
+
+    fn finish_run(&self, run_id: &str, status: AgentActivityStatus, last_error: Option<String>) {
+        if let Some(control) = self
+            .controls
+            .lock()
+            .expect("agent activity control lock")
+            .get_mut(run_id)
+        {
+            control.inspection.status = status;
+            control.inspection.last_error = last_error;
+        }
     }
 }
 
@@ -109,6 +235,7 @@ impl NodeExecutor for AgentActivity {
             max_wall_time_ms: remaining_wall_time_ms,
         };
         let agent_cancellation = AgentCancellationFlag::new();
+        self.register_run(&context.run_id, agent_cancellation.clone())?;
         let run = self.runner.run_with_context(
             context.run_id.clone(),
             input,
@@ -121,10 +248,30 @@ impl NodeExecutor for AgentActivity {
             result = &mut run => result,
             _ = cancellation_signal.wait_for(|cancelled| *cancelled) => {
                 agent_cancellation.cancel();
+                self.finish_run(
+                    &context.run_id,
+                    AgentActivityStatus::Cancelled,
+                    Some("orchestration cancellation".into()),
+                );
                 return Err(NodeError::Cancelled);
             }
         };
-        let result = result.map_err(map_agent_error)?;
+        let result = match result {
+            Ok(result) => {
+                self.finish_run(&context.run_id, AgentActivityStatus::Completed, None);
+                result
+            }
+            Err(error) => {
+                let node_error = map_agent_error(error);
+                let status = if matches!(node_error, NodeError::Cancelled) {
+                    AgentActivityStatus::Cancelled
+                } else {
+                    AgentActivityStatus::Failed
+                };
+                self.finish_run(&context.run_id, status, Some(node_error.to_string()));
+                return Err(node_error);
+            }
+        };
         let output =
             from_agent_value(result.output).map_err(|e| NodeError::Failed(e.to_string()))?;
         Ok(NodeOutcome::Completed {
