@@ -111,13 +111,6 @@ impl ActorNodeAdapter {
 
 fn map_actor_error(error: ActorError) -> NodeError {
     let raw = error.to_string();
-    let normalized = raw.to_ascii_lowercase();
-    if normalized.contains("cancel") {
-        return NodeError::Cancelled;
-    }
-    if normalized.contains("timeout") {
-        return NodeError::Failed(ActorAdapterError::Timeout.to_string());
-    }
     // Only classify the engine's documented admission error as transient.
     // Application handler text is otherwise terminal and must not silently
     // turn into a workflow retry because it happens to mention "full".
@@ -130,8 +123,10 @@ fn map_actor_error(error: ActorError) -> NodeError {
     ) {
         return NodeError::Failed(ActorAdapterError::MailboxFull(raw).to_string());
     }
-    let message = ActorAdapterError::Request(raw.clone()).to_string();
     match error {
+        ActorError::Timeout | ActorError::TimeoutDetail(_) => {
+            NodeError::Failed(ActorAdapterError::Timeout.to_string())
+        }
         ActorError::Stopped => {
             NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string())
         }
@@ -145,7 +140,6 @@ fn map_actor_error(error: ActorError) -> NodeError {
         | ActorError::Other(_) => {
             NodeError::NonRetryable(ActorAdapterError::Request(raw).to_string())
         }
-        ActorError::Timeout | ActorError::TimeoutDetail(_) => NodeError::Failed(message),
     }
 }
 
@@ -271,6 +265,20 @@ mod tests {
             "Actix mailbox is full".into(),
         ));
         assert!(matches!(error, NodeError::Failed(message) if message.contains("mailbox is full")));
+    }
+
+    #[test]
+    fn business_timeout_text_is_not_retryable() {
+        let error = map_actor_error(ActorError::MessageHandlingError(
+            "handler timeout while validating business input".into(),
+        ));
+        assert!(matches!(error, NodeError::NonRetryable(_)));
+    }
+
+    #[test]
+    fn concrete_actor_timeout_is_retryable() {
+        let error = map_actor_error(ActorError::TimeoutDetail("deadline elapsed".into()));
+        assert!(matches!(error, NodeError::Failed(message) if message == "actor request timed out"));
     }
 
     #[test]
