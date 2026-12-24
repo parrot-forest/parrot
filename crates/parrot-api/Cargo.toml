@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-api"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Unified Actor programming model traits, messages, supervision, and context API for Parrot"
 repository = "https://github.com/parrot-forest/parrot"
@@ -24,7 +24,7 @@ futures = "0.3"
 fastrand = "2.5"
 pin-project-lite = "0.2"
 tokio = { version = "1.0", features = ["full"] }
-flume = { package = "parrot-flume", version = "0.1.1", path = "../../vendor/flume" }
+flume = { package = "parrot-flume", version = "0.1.2", path = "../../vendor/flume" }
 tracing = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
 anyhow = "1.0"
@@ -32,4 +32,4 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 inventory = { version = "0.3", optional = true }
 bincode = { workspace = true, optional = true }
 prost = { version = "0.14.4", optional = true }
-parrot-api-derive = { version = "0.1.1", path = "../parrot-api-derive" }
+parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }

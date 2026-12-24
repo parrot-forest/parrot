@@ -176,8 +176,13 @@ impl Registry {
             let entry = entry.clone();
             let module = module.clone();
             async move {
-                ctx.evaluate(&module.name, &entry, input, &[(&module.name, &module.source)])
-                    .await
+                ctx.evaluate(
+                    &module.name,
+                    &entry,
+                    input,
+                    &[(&module.name, &module.source)],
+                )
+                .await
             }
         })
     }

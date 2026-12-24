@@ -32,10 +32,7 @@ edition = "2024"
 [dependencies]
 tokio = {version="1",features=["rt-multi-thread","macros","sync","time"]}
 parrot-scheme = {path=BRIDGE}
-[patch.crates-io]
-num-bigint = {path=BIGINT}
-""".replace("BRIDGE",json.dumps(str(BRIDGE))).replace(
-            "BIGINT",json.dumps(str(ROOT.parent/"parrot-scheme-rust/third_party/num-bigint-0.4.8")))
+""".replace("BRIDGE",json.dumps(str(BRIDGE)))
         (project/"Cargo.toml").write_text(manifest)
         subprocess.run(["cargo","generate-lockfile","--offline"],cwd=project,check=True)
         if mode:

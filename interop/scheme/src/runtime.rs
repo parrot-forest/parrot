@@ -165,8 +165,7 @@ pub fn build_shared_template(
 ) -> Result<SharedTemplate> {
     let mut cfg = VmTemplateConfig::with_policy(policy);
     cfg.native_libraries.push(build_parrot_actor_library()?);
-    cfg.native_libraries
-        .push(build_parrot_component_library()?);
+    cfg.native_libraries.push(build_parrot_component_library()?);
     for lib in extra_native_libraries {
         cfg.native_libraries.push(lib.clone());
     }
@@ -206,10 +205,8 @@ impl Context {
             .map(|(n, s)| ((*n).to_string(), (*s).to_string()))
             .collect();
         self.traced("bridge.evaluate", |ctx| async move {
-            let refs: Vec<(&str, &str)> = libs
-                .iter()
-                .map(|(n, s)| (n.as_str(), s.as_str()))
-                .collect();
+            let refs: Vec<(&str, &str)> =
+                libs.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
             ctx.evaluate_inner(name, source, input, &refs).await
         })
         .await
@@ -235,9 +232,9 @@ impl Context {
         let opts = &rt.options;
 
         let mut session = if let Some(template) = &rt.template {
-            let compiled = rt
-                .cache
-                .get_or_compile_with_libraries(template, name, source, extra_libraries)?;
+            let compiled =
+                rt.cache
+                    .get_or_compile_with_libraries(template, name, source, extra_libraries)?;
             let mut vm = Vm::from_template(template, opts.limits.clone())?;
             vm.start_compiled(&compiled)?;
             Session {

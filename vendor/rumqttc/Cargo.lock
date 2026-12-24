@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-rumqttc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-http-proxy",
  "async-tungstenite",

@@ -337,8 +337,8 @@ impl<'a> JsonParser<'a> {
                 break;
             }
         }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| Error::InvalidValue)?;
+        let raw =
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| Error::InvalidValue)?;
         if is_float {
             let f: f64 = raw.parse().map_err(|_| Error::InvalidValue)?;
             if !f.is_finite() {

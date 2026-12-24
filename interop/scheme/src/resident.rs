@@ -162,7 +162,14 @@ impl SchemeActor {
     ) -> Result<Self> {
         let mut actor = Self::new_uninitialized(config, backend)?;
         let reply = actor
-            .run_script_internal(script_name, script_source, Datum::Boolean(false), None, None, None)
+            .run_script_internal(
+                script_name,
+                script_source,
+                Datum::Boolean(false),
+                None,
+                None,
+                None,
+            )
             .await;
         if reply.status != Status::Succeeded {
             return Err(Error::Component(
@@ -263,9 +270,7 @@ impl SchemeActor {
 
     /// Deliver a structured `Datum` message to `(handle-message msg)` and return the reply.
     pub async fn deliver(&mut self, message: Datum) -> Result<Datum> {
-        let reply = self
-            .deliver_with_context(message, None, None, None)
-            .await;
+        let reply = self.deliver_with_context(message, None, None, None).await;
         if reply.status == Status::Succeeded {
             Ok(reply.datum.unwrap_or(Datum::Boolean(true)))
         } else {
@@ -460,13 +465,19 @@ impl SchemeActor {
                         }
                         Ok(Err(err)) => {
                             if self.config.recoverable_errors && is_recoverable_error(&err) {
-                                let vm_err = VmError::new(ErrorKind::Host, err.to_string());
-                                if !pending.token.fail(vm_err) {
-                                    break Reply::failure(
-                                        self.generation,
-                                        VmError::new(ErrorKind::Host, "failed to deliver host error"),
-                                    );
-                                }
+                                let kind = match &err {
+                                    Error::Actor(
+                                        parrot_api::errors::ActorError::Timeout
+                                        | parrot_api::errors::ActorError::TimeoutDetail(_),
+                                    )
+                                    | Error::Deadline => ErrorKind::HostTimeout,
+                                    _ => ErrorKind::Host,
+                                };
+                                let vm_err = VmError::new(kind, err.to_string());
+                                // If the token already expired concurrently with the remote
+                                // deadline, `fail` returns `false` and the next `run_slice`
+                                // will raise the VM's recorded `HostTimeout` into `(guard ...)`.
+                                let _ = pending.token.fail(vm_err);
                             } else {
                                 break Reply::failure(
                                     self.generation,
@@ -684,7 +695,10 @@ impl parrot_api::typed::ParrotMsgVariant<ParrotSchemeActor> for Command {
 /// Async bridge backend connecting resident `SchemeActor`s to real Parrot `TypedActorRef`
 /// Rust actors as well as local/remote handlers.
 type AsyncDatumHandler = Arc<
-    dyn Fn(Datum, Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Datum>> + Send>>
+    dyn Fn(
+            Datum,
+            Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Datum>> + Send>>
         + Send
         + Sync,
 >;
@@ -693,11 +707,34 @@ type AsyncDatumHandler = Arc<
 pub struct ParrotSystemBackend {
     local: LocalActorBackend,
     async_actors: std::sync::Mutex<std::collections::BTreeMap<String, AsyncDatumHandler>>,
+    remote: std::sync::Mutex<Option<Arc<parrot_remote::RemoteActorSystem>>>,
 }
 
 impl ParrotSystemBackend {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Construct a backend connected to a real Parrot Wire 1.0 [`parrot_remote::RemoteActorSystem`].
+    ///
+    /// Outbound `(parrot-lookup ...)`, `(parrot-ask ...)`, `(parrot-tell ...)`, and
+    /// `(parrot-deliver ...)` calls (as well as `parrot://` URIs passed to `actor-ask`/`actor-tell`)
+    /// are routed directly over Parrot Wire 1.0 (`+datum` S-Expr 1.0 or `SchemeRawDeliver`).
+    pub fn with_remote(remote: Arc<parrot_remote::RemoteActorSystem>) -> Arc<Self> {
+        let backend = Self::new();
+        backend.attach_remote(remote);
+        backend
+    }
+
+    /// Attach or replace the underlying [`parrot_remote::RemoteActorSystem`] for real
+    /// cross-node `parrot://` Wire 1.0 transport.
+    pub fn attach_remote(&self, remote: Arc<parrot_remote::RemoteActorSystem>) {
+        *self.remote.lock().unwrap() = Some(remote);
+    }
+
+    /// Return the currently attached [`parrot_remote::RemoteActorSystem`], if any.
+    pub fn remote(&self) -> Option<Arc<parrot_remote::RemoteActorSystem>> {
+        self.remote.lock().unwrap().clone()
     }
 
     /// Bind a real Parrot `TypedActorRef<A, M>` (running on Thread or Actix) to an actor path
@@ -735,6 +772,138 @@ impl ParrotSystemBackend {
     ) {
         self.local.register_actor(path, handler);
     }
+
+    pub fn register_remote_handler(
+        &self,
+        uri: impl Into<String>,
+        handler: impl Fn(Datum) -> Result<Datum> + Send + Sync + 'static,
+    ) {
+        self.local.register_remote(uri, handler);
+    }
+
+    async fn remote_lookup(
+        remote: &Arc<parrot_remote::RemoteActorSystem>,
+        uri: &str,
+    ) -> Result<Datum> {
+        use parrot_api::address::ActorRef;
+        if !uri.starts_with("parrot://") {
+            return Err(Error::InvalidKey);
+        }
+        match remote.remote_ref(uri) {
+            Ok(reference) => {
+                if reference.is_alive().await {
+                    Ok(Datum::String(uri.to_string()))
+                } else {
+                    Ok(Datum::Boolean(false))
+                }
+            }
+            Err(parrot_remote::RemoteError::UnknownNode(_)) => Ok(Datum::Boolean(false)),
+            Err(_) => Err(Error::InvalidKey),
+        }
+    }
+
+    async fn remote_ask(
+        remote: &Arc<parrot_remote::RemoteActorSystem>,
+        uri: &str,
+        body: &Datum,
+        timeout: Duration,
+    ) -> Result<Datum> {
+        use parrot_api::address::ActorRef;
+        if !uri.starts_with("parrot://") {
+            return Err(Error::InvalidKey);
+        }
+        let reference = remote
+            .remote_ref(uri)
+            .map_err(|err| Error::Component(format!("remote_ref({uri}): {err}")))?;
+        let envelope = crate::datum_bridge::datum_to_envelope(
+            crate::datum_bridge::DEFAULT_DATUM_TYPE_KEY,
+            body,
+        )?;
+        let reply = reference
+            .send_with_timeout(Box::new(envelope), Some(timeout))
+            .await
+            .map_err(Error::Actor)?;
+        if let Some(env) = reply.downcast_ref::<parrot_remote::codec_registry::DatumEnvelope>() {
+            crate::datum_bridge::envelope_to_datum(env)
+        } else if reply.is::<()>() {
+            Ok(Datum::Boolean(true))
+        } else {
+            Err(Error::InvalidValue)
+        }
+    }
+
+    async fn remote_tell(
+        remote: &Arc<parrot_remote::RemoteActorSystem>,
+        uri: &str,
+        body: &Datum,
+    ) -> Result<Datum> {
+        use parrot_api::address::ActorRef;
+        if !uri.starts_with("parrot://") {
+            return Err(Error::InvalidKey);
+        }
+        let reference = remote
+            .remote_ref(uri)
+            .map_err(|err| Error::Component(format!("remote_ref({uri}): {err}")))?;
+        let envelope = crate::datum_bridge::datum_to_envelope(
+            crate::datum_bridge::DEFAULT_DATUM_TYPE_KEY,
+            body,
+        )?;
+        reference
+            .deliver(Box::new(envelope))
+            .await
+            .map_err(Error::Actor)?;
+        Ok(Datum::Boolean(true))
+    }
+
+    async fn remote_deliver(
+        remote: &Arc<parrot_remote::RemoteActorSystem>,
+        uri: &str,
+        payload: &[u8],
+        content_type: &str,
+    ) -> Result<Datum> {
+        use parrot_api::address::ActorRef;
+        if !uri.starts_with("parrot://") {
+            return Err(Error::InvalidKey);
+        }
+        let reference = remote
+            .remote_ref(uri)
+            .map_err(|err| Error::Component(format!("remote_ref({uri}): {err}")))?;
+        let is_sexpr = content_type.ends_with(crate::DATUM_SUFFIX)
+            || content_type.eq_ignore_ascii_case("application/parrot-sexpr")
+            || content_type.eq_ignore_ascii_case("application/sexpr");
+        if is_sexpr {
+            let value = parrot_remote::sexpr::parse_with_limits(
+                payload,
+                crate::MAX_DATUM_DEPTH,
+                crate::MAX_DATUM_WIRE_BYTES,
+            )
+            .map_err(|_| Error::InvalidValue)?;
+            let type_key = if content_type.ends_with(crate::DATUM_SUFFIX) {
+                if content_type.starts_with("bin:") || content_type.starts_with("pb:") {
+                    content_type.to_string()
+                } else {
+                    format!("bin:{content_type}")
+                }
+            } else {
+                crate::datum_bridge::DEFAULT_DATUM_TYPE_KEY.to_string()
+            };
+            let envelope = parrot_remote::codec_registry::DatumEnvelope { type_key, value };
+            reference
+                .deliver(Box::new(envelope))
+                .await
+                .map_err(Error::Actor)?;
+        } else {
+            let raw = crate::datum_bridge::SchemeRawDeliver {
+                content_type: content_type.to_string(),
+                payload: payload.to_vec(),
+            };
+            reference
+                .deliver(Box::new(raw))
+                .await
+                .map_err(Error::Actor)?;
+        }
+        Ok(Datum::Boolean(true))
+    }
 }
 
 impl ActorHostBackend for ParrotSystemBackend {
@@ -745,6 +914,7 @@ impl ActorHostBackend for ParrotSystemBackend {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Datum>> + Send + '_>> {
         let actor_path = actor_path.to_string();
         Box::pin(async move {
+            let remote = self.remote();
             match &command {
                 crate::ActorCommand::Ask {
                     target,
@@ -755,6 +925,11 @@ impl ActorHostBackend for ParrotSystemBackend {
                     if let Some(h) = handler {
                         return h(body.clone(), *timeout).await;
                     }
+                    if target.starts_with("parrot://")
+                        && let Some(ref sys) = remote
+                    {
+                        return Self::remote_ask(sys, target, body, *timeout).await;
+                    }
                 }
                 crate::ActorCommand::Tell { target, body } => {
                     let handler = { self.async_actors.lock().unwrap().get(target).cloned() };
@@ -762,11 +937,45 @@ impl ActorHostBackend for ParrotSystemBackend {
                         let _ = h(body.clone(), Duration::from_secs(5)).await?;
                         return Ok(Datum::Boolean(true));
                     }
+                    if target.starts_with("parrot://")
+                        && let Some(ref sys) = remote
+                    {
+                        return Self::remote_tell(sys, target, body).await;
+                    }
                 }
                 crate::ActorCommand::Lookup { path } => {
                     let exists = { self.async_actors.lock().unwrap().contains_key(path) };
                     if exists {
                         return Ok(Datum::String(path.clone()));
+                    }
+                    if path.starts_with("parrot://")
+                        && let Some(ref sys) = remote
+                    {
+                        return Self::remote_lookup(sys, path).await;
+                    }
+                }
+                crate::ActorCommand::ParrotLookup { uri } => {
+                    if let Some(ref sys) = remote {
+                        return Self::remote_lookup(sys, uri).await;
+                    }
+                }
+                crate::ActorCommand::ParrotAsk { uri, body, timeout } => {
+                    if let Some(ref sys) = remote {
+                        return Self::remote_ask(sys, uri, body, *timeout).await;
+                    }
+                }
+                crate::ActorCommand::ParrotTell { uri, body } => {
+                    if let Some(ref sys) = remote {
+                        return Self::remote_tell(sys, uri, body).await;
+                    }
+                }
+                crate::ActorCommand::ParrotDeliver {
+                    uri,
+                    payload,
+                    content_type,
+                } => {
+                    if let Some(ref sys) = remote {
+                        return Self::remote_deliver(sys, uri, payload, content_type).await;
                     }
                 }
                 _ => {}

@@ -145,7 +145,8 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 })
             }
             Fields::Unnamed(fields) => {
-                let indices: Vec<syn::Index> = (0..fields.unnamed.len()).map(syn::Index::from).collect();
+                let indices: Vec<syn::Index> =
+                    (0..fields.unnamed.len()).map(syn::Index::from).collect();
                 let tys: Vec<_> = fields.unnamed.iter().map(|f| &f.ty).collect();
                 let expected_len = fields.unnamed.len();
                 Ok(quote! {

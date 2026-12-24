@@ -8,7 +8,7 @@
 use parrot::prelude::*;
 use parrot_scheme::{
     Datum, DatumRequest, FromDatum, HasSchema, ParrotSchemeActor, ParrotSystemBackend, Registry,
-    Result, SchemeActorConfig, Schema, ToDatum, datum_i64,
+    Result, Schema, SchemeActorConfig, ToDatum, datum_i64,
 };
 use std::time::{Duration, Instant};
 

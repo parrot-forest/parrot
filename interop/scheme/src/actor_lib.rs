@@ -420,8 +420,10 @@ fn resolve_actor_target_arg(
     arg: &parrot_scheme_rust::Root,
 ) -> parrot_scheme_rust::Result<String> {
     if let Ok(href) = ctx.export_reference(arg) {
-        let handle = CapabilityHandle::from_host_reference(&href, HandleKind::Actor)
-            .map_err(|_| VmError::new(ErrorKind::Type, "expected opaque actor capability handle"))?;
+        let handle =
+            CapabilityHandle::from_host_reference(&href, HandleKind::Actor).map_err(|_| {
+                VmError::new(ErrorKind::Type, "expected opaque actor capability handle")
+            })?;
         return match active.registry.resolve(handle, HandleKind::Actor) {
             Ok(CapabilityPayload::ActorPath(path)) => Ok(path.clone()),
             _ => Err(VmError::new(
@@ -617,7 +619,9 @@ pub fn build_parrot_actor_library() -> parrot_scheme_rust::Result<NativeLibrary>
         "actor-local?".into(),
         NativeFunction::new(1, 1, |ctx, args| {
             let path = with_active(|a| resolve_actor_target_arg(ctx, a, &args[0]))?;
-            Ok(vec![ctx.import(&Datum::Boolean(!path.starts_with("parrot://")))?])
+            Ok(vec![
+                ctx.import(&Datum::Boolean(!path.starts_with("parrot://")))?,
+            ])
         })?,
     );
 
@@ -660,7 +664,10 @@ pub fn build_parrot_actor_library() -> parrot_scheme_rust::Result<NativeLibrary>
                 return Err(VmError::new(ErrorKind::Type, "expected child actor name"));
             };
             let Datum::String(source) = ctx.export(&args[1])? else {
-                return Err(VmError::new(ErrorKind::Type, "expected Scheme source string"));
+                return Err(VmError::new(
+                    ErrorKind::Type,
+                    "expected Scheme source string",
+                ));
             };
             with_active(|a| {
                 require_cap(a, ActorCapabilityMask::SPAWN_STOP, "actor-spawn")?;
@@ -848,7 +855,13 @@ pub fn build_parrot_actor_library() -> parrot_scheme_rust::Result<NativeLibrary>
             };
             with_active(|a| {
                 require_cap(a, ActorCapabilityMask::SCHEDULE, "schedule-cancel")?;
-                enqueue_async(ctx, a, ActorCommand::ScheduleCancel { timer_id }, None, None)
+                enqueue_async(
+                    ctx,
+                    a,
+                    ActorCommand::ScheduleCancel { timer_id },
+                    None,
+                    None,
+                )
             })
         })
     };
@@ -862,7 +875,11 @@ pub fn build_parrot_actor_library() -> parrot_scheme_rust::Result<NativeLibrary>
                 return Err(VmError::new(ErrorKind::Type, "expected service key string"));
             };
             with_active(|a| {
-                require_cap(a, ActorCapabilityMask::RECEPTIONIST, "receptionist-register")?;
+                require_cap(
+                    a,
+                    ActorCapabilityMask::RECEPTIONIST,
+                    "receptionist-register",
+                )?;
                 let actor_path = resolve_actor_target_arg(ctx, a, &args[1])?;
                 enqueue_async(
                     ctx,
@@ -981,7 +998,12 @@ pub fn build_parrot_actor_library() -> parrot_scheme_rust::Result<NativeLibrary>
             let content_type = if args.len() == 3 {
                 match ctx.export(&args[2])? {
                     Datum::String(ct) => ct,
-                    _ => return Err(VmError::new(ErrorKind::Type, "expected content-type string")),
+                    _ => {
+                        return Err(VmError::new(
+                            ErrorKind::Type,
+                            "expected content-type string",
+                        ));
+                    }
                 }
             } else {
                 "application/vnd.parrot.wire+datum".to_string()

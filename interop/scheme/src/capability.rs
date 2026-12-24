@@ -34,8 +34,12 @@ impl CapabilityHandle {
         expected: HandleKind,
     ) -> Result<CapabilityHandle> {
         let h = match expected {
-            HandleKind::Actor => *actor_host_type().unwrap(href).map_err(|_| Error::InvalidValue)?,
-            HandleKind::Timer => *timer_host_type().unwrap(href).map_err(|_| Error::InvalidValue)?,
+            HandleKind::Actor => *actor_host_type()
+                .unwrap(href)
+                .map_err(|_| Error::InvalidValue)?,
+            HandleKind::Timer => *timer_host_type()
+                .unwrap(href)
+                .map_err(|_| Error::InvalidValue)?,
             _ => return Err(Error::InvalidValue),
         };
         if h.kind != expected {

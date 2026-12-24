@@ -215,6 +215,13 @@ impl NodeComponentExecutor {
         }
     }
 
+    /// Attach a live [`parrot_remote::RemoteActorSystem`] so deployed Scheme and
+    /// application components can perform outbound `parrot://` Wire 1.0 calls.
+    pub fn with_remote(mut self, remote: Weak<parrot_remote::RemoteActorSystem>) -> Self {
+        self.remote = remote;
+        self
+    }
+
     /// Install explicit process limits before any deployment owner is used.
     /// An existing owner must never be silently replaced or reconfigured.
     pub(crate) fn for_running_node(
@@ -696,6 +703,18 @@ impl NodeComponentExecutor {
                         abi: *abi,
                     }
                 }
+                #[cfg(feature = "scheme")]
+                AdminArtifactRef::Scheme {
+                    entry,
+                    digest,
+                    security,
+                    uri,
+                } => parrot_app::manifest::ArtifactRef::Scheme {
+                    entry: entry.clone(),
+                    digest: digest.clone(),
+                    security: security.clone(),
+                    uri: uri.clone(),
+                },
                 _ => {
                     return Err((
                         (
@@ -706,9 +725,11 @@ impl NodeComponentExecutor {
                     ))
                 }
             };
-            return self
-                .owner
-                .spawner
+            let spawner = match self.remote.upgrade() {
+                Some(remote) => self.owner.spawner.clone().with_remote_system(remote),
+                None => self.owner.spawner.clone(),
+            };
+            return spawner
                 .spawn_artifact(&artifact, paths, config)
                 .await
                 .map(|actors| {

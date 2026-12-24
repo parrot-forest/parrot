@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "actix",
  "anyhow",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "darling",
  "proc-macro-crate",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "parrot-api",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-core",
  "futures-sink",

@@ -927,7 +927,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -950,6 +950,12 @@ dependencies = [
  "parking",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "fallible_collections"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b3e85d14d419ba3e1db925519461c0d17a49bdd2d67ea6316fa965ca7acdf74"
 
 [[package]]
 name = "fastbloom"
@@ -1544,7 +1550,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1844,6 +1850,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1884,6 +1902,17 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
+ "num-integer",
  "num-traits",
 ]
 
@@ -1976,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-abi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "hex",
@@ -1992,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "actix",
  "anyhow",
@@ -2027,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2059,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "darling",
  "parrot-api",
@@ -2086,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2100,6 +2129,7 @@ dependencies = [
  "parrot-api",
  "parrot-config",
  "parrot-remote",
+ "parrot-scheme",
  "parrot-wasm",
  "rcgen",
  "reqwest",
@@ -2122,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "parrot-api",
@@ -2135,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-cpp-tls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "libc",
@@ -2149,17 +2179,17 @@ dependencies = [
 
 [[package]]
 name = "parrot-flume"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-core",
  "futures-sink",
  "nanorand",
- "spin",
+ "spin 0.9.9",
 ]
 
 [[package]]
 name = "parrot-node"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2171,6 +2201,7 @@ dependencies = [
  "parrot-app",
  "parrot-config",
  "parrot-remote",
+ "parrot-scheme",
  "parrot-wasm",
  "rcgen",
  "reqwest",
@@ -2203,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-remote"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2242,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-rumqttc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "fixedbitset 0.5.7",
@@ -2260,8 +2291,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-scheme"
+version = "0.1.2"
+dependencies = [
+ "parrot-api",
+ "parrot-remote",
+ "parrot-scheme-derive",
+ "parrot-scheme-host-metadata",
+ "parrot-scheme-rust",
+ "serde",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "parrot-scheme-derive"
+version = "0.1.2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "parrot-scheme-host-metadata"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d17463677fc1d1bf0e0440be8bea2a6ad5f0d64818ba2edd533ddf3c2fdc9a1b"
+dependencies = [
+ "parrot-scheme-rust",
+ "serde_json",
+]
+
+[[package]]
+name = "parrot-scheme-rust"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb230a02191fc6880d32150ed5eb05d9d8d3746d89e67c563148460c9ee152c9"
+dependencies = [
+ "fallible_collections",
+ "hashbrown 0.17.1",
+ "libm",
+ "nix",
+ "num-bigint",
+ "num-integer",
+ "num-rational",
+ "num-traits",
+ "sha2",
+ "spin 0.12.3",
+ "triomphe",
+]
+
+[[package]]
 name = "parrot-wasm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "criterion",
  "libc",
@@ -2423,7 +2507,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -2442,7 +2526,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2535,7 +2619,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2819,7 +2903,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2877,7 +2961,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3138,6 +3222,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+
+[[package]]
 name = "sqlx"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3355,7 +3445,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3738,6 +3828,12 @@ dependencies = [
  "tracing-log",
  "tracing-serde",
 ]
+
+[[package]]
+name = "triomphe"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "try-lock"
@@ -4336,7 +4432,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -74,7 +74,10 @@ impl TypedReceive<DoubleMsg> for Doubler {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_ask_and_metadata_json_export() -> Result<()> {
     let system = start_thread(Default::default()).unwrap();
-    let doubler = system.spawn_typed::<_, DoubleMsg>(Doubler, "/doubler").await.unwrap();
+    let doubler = system
+        .spawn_typed::<_, DoubleMsg>(Doubler, "/doubler")
+        .await
+        .unwrap();
 
     let mut reg = Registry::new();
     reg.typed_ask("math.double/v1", doubler.clone())?;

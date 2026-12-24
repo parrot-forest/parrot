@@ -44,6 +44,13 @@ impl ArtifactChannel {
             | AdminArtifactRef::Dylib { digest, uri, .. } => Self::materialize(uri)
                 .map(|path| (path, digest.as_str()))
                 .map_err(|e| (v2_err::ARTIFACT_FETCH, e)),
+            AdminArtifactRef::Scheme {
+                digest,
+                uri: Some(uri),
+                ..
+            } => Self::materialize(uri)
+                .map(|path| (path, digest.as_str()))
+                .map_err(|e| (v2_err::ARTIFACT_FETCH, e)),
             _ => Err((
                 v2_err::DIALECT_MISMATCH,
                 "unsupported artifact dialect".into(),

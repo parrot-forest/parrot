@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-remote"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Parrot remote layer: Wire 1.0 framing, TCP/QUIC/MQTT transports, +datum S-expr codec, and federation routing"
 repository = "https://github.com/parrot-forest/parrot"
@@ -11,8 +11,8 @@ keywords = ["actor", "rpc", "quic", "distributed", "parrot"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-parrot-config = { version = "0.1.1", path = "../parrot-config" }
-parrot-api = { version = "0.1.1", path = "../parrot-api", features = ["remote-protobuf"] }
+parrot-config = { version = "0.1.2", path = "../parrot-config" }
+parrot-api = { version = "0.1.2", path = "../parrot-api", features = ["remote-protobuf"] }
 tokio = { version = "1", features = ["net", "time", "sync", "io-util", "io-std", "rt-multi-thread", "macros", "test-util", "process", "signal"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 bytes = { version = "1", features = ["serde"] }
@@ -40,7 +40,7 @@ x509-parser = { version = "0.18.1", default-features = false, features = ["verif
 prost = { version = "0.14.4", features = ["derive"] }
 rcgen = "0.14.10"
 # E7 MQTT 桥（DECISIONS_DEPENDENCIES 2026-10-04 裁定：rumqttc 锁 minor）
-rumqttc = { package = "parrot-rumqttc", version = "0.1.1", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
+rumqttc = { package = "parrot-rumqttc", version = "0.1.2", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

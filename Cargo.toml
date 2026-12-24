@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/rumqttc", "vendor/tokio", "vendor/flume"]
+exclude = ["vendor/rumqttc", "vendor/tokio", "vendor/flume", "interop/scheme", "interop/scheme/derive"]
 members = [
     "crates/parrot",
     "crates/parrot-api",

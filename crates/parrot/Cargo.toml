@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-actor"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Parrot Actor Framework: Actix and Thread actor runtimes with a unified facade"
 repository = "https://github.com/parrot-forest/parrot"
@@ -21,9 +21,9 @@ actor-macros = ["parrot-api-derive/actor-macros"]
 parrot_envelope_legacy = []
 
 [dependencies]
-parrot-api = { version = "0.1.1", path = "../parrot-api" }
-parrot-api-derive = { version = "0.1.1", path = "../parrot-api-derive" }
-parrot-config = { version = "0.1.1", path = "../parrot-config" }
+parrot-api = { version = "0.1.2", path = "../parrot-api" }
+parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }
+parrot-config = { version = "0.1.2", path = "../parrot-config" }
 actix = "0.13"
 async-trait = "0.1"
 thiserror = "2.0"
@@ -34,7 +34,7 @@ tracing = "0.1"
 uuid = { version = "1.0", features = ["v4"] }
 anyhow = "1.0"
 num_cpus = "1.0"
-flume = { package = "parrot-flume", version = "0.1.1", path = "../../vendor/flume" }
+flume = { package = "parrot-flume", version = "0.1.2", path = "../../vendor/flume" }
 ringbuf = { version = "0.5.3", features = ["alloc"] }
 crossbeam-queue = "0.3.10"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "json"] }

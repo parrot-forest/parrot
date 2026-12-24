@@ -1,6 +1,6 @@
 [package]
 name = "parrot-cpp-tls"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "C ABI / TLS bridge library for Parrot C++ Lite remote interoperability"
@@ -16,9 +16,9 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(unix)'.dependencies]
 async-trait.workspace = true
 libc = "0.2"
-parrot-api = { version = "0.1.1", path = "../parrot-api" }
-parrot-config = { version = "0.1.1", path = "../parrot-config" }
-parrot-remote = { version = "0.1.1", path = "../parrot-remote" }
+parrot-api = { version = "0.1.2", path = "../parrot-api" }
+parrot-config = { version = "0.1.2", path = "../parrot-config" }
+parrot-remote = { version = "0.1.2", path = "../parrot-remote" }
 tokio.workspace = true
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

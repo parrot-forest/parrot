@@ -3,9 +3,7 @@
 //! Deploys Scheme service components from L0 `.sexp` and L1 `.ss` manifests into
 //! `SchemeComponentHost`, performs SHA-256 verified blue-green hot replacement, and drains.
 
-use parrot_scheme::{
-    ConfigLoader, Datum, Result, SchemeComponentHost, SchemeComponentSpec,
-};
+use parrot_scheme::{ConfigLoader, Datum, Result, SchemeComponentHost, SchemeComponentSpec};
 use sha2::{Digest, Sha256};
 
 #[tokio::main(flavor = "multi_thread")]
@@ -25,9 +23,14 @@ async fn main() -> Result<()> {
 
     let (host, _backend) = SchemeComponentHost::new_local();
     host.deploy(spec_v1).await?;
-    println!("[04_mode_a] ready components = {:?}", host.ready_components().await);
+    println!(
+        "[04_mode_a] ready components = {:?}",
+        host.ready_components().await
+    );
 
-    let r1 = host.deliver("/user/router", Datum::String("eu".into())).await?;
+    let r1 = host
+        .deliver("/user/router", Datum::String("eu".into()))
+        .await?;
     println!("[04_mode_a] v1 route(eu) = {r1:?}");
     assert_eq!(r1, Datum::String("cluster-eu-v1".into()));
 
@@ -39,7 +42,9 @@ async fn main() -> Result<()> {
         .with_sha256(Sha256::digest(v2_source.as_bytes()).into());
     host.deploy(spec_v2).await?;
 
-    let r2 = host.deliver("/user/router", Datum::String("eu".into())).await?;
+    let r2 = host
+        .deliver("/user/router", Datum::String("eu".into()))
+        .await?;
     println!("[04_mode_a] v2 route(eu) = {r2:?}");
     assert_eq!(r2, Datum::String("cluster-eu-v2".into()));
 

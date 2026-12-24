@@ -27,7 +27,10 @@ async fn main() -> Result<()> {
     let c1 = ConfigLoader::load_l1_scheme(l1)?;
     assert_eq!(cj.content_sha256, c0.content_sha256);
     assert_eq!(c0.content_sha256, c1.content_sha256);
-    println!("[07_config_and_eval] JSON == L0 == L1 canonical JSON: {}", c1.value.canonical_json());
+    println!(
+        "[07_config_and_eval] JSON == L0 == L1 canonical JSON: {}",
+        c1.value.canonical_json()
+    );
 
     // Remote /user/parrot-eval with structured `call_value` arguments
     let svc = ParrotEvalService::new(EvalServiceConfig::default())?;

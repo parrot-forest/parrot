@@ -69,6 +69,8 @@ pub mod singleton;
 pub use native::NativeTrust;
 #[cfg(feature = "dylib")]
 pub use parrot_app::host::dylib::{DylibAsk, DylibReply, DylibTell};
+#[cfg(feature = "scheme")]
+pub use parrot_app::host::scheme::{SchemeAsk, SchemeReply, SchemeTell};
 
 // ══════════════════════════════════════════════════════════════════════════
 // 消息
