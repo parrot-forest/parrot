@@ -6,21 +6,21 @@ license = "AGPL-3.0-only"
 description = "Parrot Agent facade"
 
 [dependencies]
-parrot-agent-core = { path = "../parrot-agent-core" }
-parrot-agent-durable = { path = "../parrot-agent-durable" }
-parrot-agent-provider-api = { path = "../parrot-agent-provider-api" }
-parrot-agent-wire = { path = "../parrot-agent-wire" }
+parrot-agent-core = { version = "0.1.0", path = "../parrot-agent-core" }
+parrot-agent-durable = { version = "0.1.0", path = "../parrot-agent-durable" }
+parrot-agent-provider-api = { version = "0.1.0", path = "../parrot-agent-provider-api" }
+parrot-agent-wire = { version = "0.1.0", path = "../parrot-agent-wire" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-parrot-agent-mcp = { path = "../parrot-agent-mcp" }
-parrot-agent-providers = { path = "../parrot-agent-providers" }
-parrot-agent-runtime = { path = "../parrot-agent-runtime" }
+parrot-agent-mcp = { version = "0.1.0", path = "../parrot-agent-mcp" }
+parrot-agent-providers = { version = "0.1.0", path = "../parrot-agent-providers" }
+parrot-agent-runtime = { version = "0.1.0", path = "../parrot-agent-runtime" }
 
 [lib]
 path = "src/lib.rs"
 
 [dev-dependencies]
 async-trait = { workspace = true }
-parrot = { package = "parrot-actor", path = "../../parrot" }
-parrot-api = { path = "../../parrot-api" }
+parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
+parrot-api = { version = "0.1", path = "../../parrot-api" }
 tokio = { workspace = true }

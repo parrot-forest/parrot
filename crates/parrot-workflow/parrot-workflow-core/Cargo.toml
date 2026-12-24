@@ -6,6 +6,6 @@ license = "AGPL-3.0-only"
 description = "Workflow application contracts for Parrot orchestration"
 
 [dependencies]
-parrot-orchestration-core = { path = "../../parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-core = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
