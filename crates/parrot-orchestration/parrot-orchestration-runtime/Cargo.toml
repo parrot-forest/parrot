@@ -8,7 +8,7 @@ description = "Lightweight inline runtime for Parrot orchestration graphs"
 [dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
-parrot-orchestration-core = { path = "../parrot-orchestration-core" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio-orchestration = { workspace = true }

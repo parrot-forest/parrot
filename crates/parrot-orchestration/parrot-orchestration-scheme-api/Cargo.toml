@@ -7,8 +7,8 @@ description = "VM-neutral Scheme and Rust interoperability boundary for orchestr
 
 [dependencies]
 async-trait = { workspace = true }
-parrot-orchestration-core = { path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { path = "../parrot-orchestration-runtime" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

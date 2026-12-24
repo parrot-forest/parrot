@@ -7,10 +7,10 @@ description = "Parrot Actor Runtime adapter for orchestration nodes"
 
 [dependencies]
 async-trait = { workspace = true }
-parrot = { package = "parrot-actor", path = "../../parrot" }
-parrot-api = { path = "../../parrot-api" }
-parrot-orchestration-core = { path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { path = "../parrot-orchestration-runtime" }
+parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
+parrot-api = { version = "0.1", path = "../../parrot-api" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

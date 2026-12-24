@@ -7,9 +7,9 @@ description = "Workflow application runtime for Parrot orchestration"
 
 [dependencies]
 async-trait = { workspace = true }
-parrot-orchestration-core = { path = "../../parrot-orchestration/parrot-orchestration-core" }
-parrot-orchestration-runtime = { path = "../../parrot-orchestration/parrot-orchestration-runtime" }
-parrot-workflow-core = { path = "../parrot-workflow-core" }
+parrot-orchestration-core = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-runtime" }
+parrot-workflow-core = { version = "0.1.0", path = "../parrot-workflow-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio-orchestration = { workspace = true }

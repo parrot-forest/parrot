@@ -7,17 +7,17 @@ description = "Agent application adapter for Parrot orchestration"
 
 [dependencies]
 async-trait = { workspace = true }
-parrot-agent-core = { path = "../../parrot-agent/parrot-agent-core" }
-parrot-agent-runtime = { path = "../../parrot-agent/parrot-agent-runtime" }
-parrot-orchestration-core = { path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { path = "../parrot-orchestration-runtime" }
+parrot-agent-core = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-core" }
+parrot-agent-runtime = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-runtime" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-parrot-decision-core = { path = "../../parrot-decision/parrot-decision-core" }
-parrot-decision-runtime = { path = "../../parrot-decision/parrot-decision-runtime" }
-parrot-workflow-core = { path = "../../parrot-workflow/parrot-workflow-core" }
-parrot-workflow-runtime = { path = "../../parrot-workflow/parrot-workflow-runtime" }
+parrot-decision-core = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-core" }
+parrot-decision-runtime = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-runtime" }
+parrot-workflow-core = { version = "0.1.0", path = "../../parrot-workflow/parrot-workflow-core" }
+parrot-workflow-runtime = { version = "0.1.0", path = "../../parrot-workflow/parrot-workflow-runtime" }
