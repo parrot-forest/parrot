@@ -79,18 +79,9 @@ async fn resident_scheme_actor_lifecycle_state_and_commands() -> Result<()> {
     )
     .await?;
 
-    assert_eq!(
-        actor.deliver(Datum::String("inc".into())).await?,
-        int(11)
-    );
-    assert_eq!(
-        actor.deliver(Datum::String("inc".into())).await?,
-        int(12)
-    );
-    assert_eq!(
-        actor.deliver(Datum::String("get".into())).await?,
-        int(12)
-    );
+    assert_eq!(actor.deliver(Datum::String("inc".into())).await?, int(11));
+    assert_eq!(actor.deliver(Datum::String("inc".into())).await?, int(12));
+    assert_eq!(actor.deliver(Datum::String("get".into())).await?, int(12));
 
     // Command protocol + stale generation + Failure snapshot safety.
     let bad = actor
@@ -283,7 +274,9 @@ async fn host_bridge_recoverable_errors_and_capability_gating() -> Result<()> {
             Datum::Boolean(false),
         )
         .await;
-    assert!(matches!(cap_err, Err(Error::Scheme(e)) if e.message.contains("security:capability-denied")));
+    assert!(
+        matches!(cap_err, Err(Error::Scheme(e)) if e.message.contains("security:capability-denied"))
+    );
     Ok(())
 }
 

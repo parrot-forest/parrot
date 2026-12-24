@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Run every Scheme adapter test binary, binding exact case names to both source revisions."""
+"""Run every Scheme adapter test binary, binding exact case names to the source revision."""
 import argparse
 import json
 import os
@@ -13,23 +13,16 @@ from check_scheme_consumer import ROOT, BRIDGE
 from release_registry import digest
 from scheme_inventory import REQUIRED, check_names
 
-VM = ROOT.parent / "parrot-scheme-rust"
-
-
 def run(cwd, *args):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
 def snapshot():
     data = {}
-    for label, root in (("source", ROOT), ("vm", VM)):
-        if run(root, "git", "status", "--porcelain", "--ignore-submodules=all"):
-            raise ValueError(f"dirty checkout: {label}")
-        data[label] = run(root, "git", "rev-parse", "HEAD")
-    if os.environ.get("PARROT_SCHEME_REVISION", data["vm"]) != data["vm"]:
-        raise ValueError("wrong Scheme checkout")
+    if run(ROOT, "git", "status", "--porcelain", "--ignore-submodules=all"):
+        raise ValueError("dirty checkout: source")
+    data["source"] = run(ROOT, "git", "rev-parse", "HEAD")
     data["bridge_lock"] = digest(BRIDGE / "Cargo.lock")
-    data["vm_lock"] = digest(VM / "Cargo.lock")
     return data
 
 
@@ -40,7 +33,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
-    if output.exists() or any(output.is_relative_to(base) for base in (ROOT, VM)):
+    if output.exists() or output.is_relative_to(ROOT):
         parser.error("use a new external report")
     inputs = snapshot()
     cmd = ["cargo", "test", "--tests", "--locked", "--no-run",

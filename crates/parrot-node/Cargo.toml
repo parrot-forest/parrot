@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-node"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Parrot standalone node runtime combining actor facade, thread engine, remote TCP/QUIC, and directory services"
 repository = "https://github.com/parrot-forest/parrot"
@@ -14,12 +14,13 @@ categories = ["network-programming", "asynchronous"]
 # 这是 E5.2 分层的预期组装点——库 crate 之间互不依赖，部署产物统一组装。
 
 [dependencies]
-parrot = { package = "parrot-actor", version = "0.1.1", path = "../parrot" }
-parrot-api = { version = "0.1.1", path = "../parrot-api", features = ["remote"] }
-parrot-remote = { version = "0.1.1", path = "../parrot-remote" }
-parrot-app = { version = "0.1.1", path = "../parrot-app", features = ["host"] }
-parrot-config = { version = "0.1.1", path = "../parrot-config" }
-parrot-wasm = { version = "0.1.1", path = "../parrot-wasm", optional = true }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../parrot" }
+parrot-api = { version = "0.1.2", path = "../parrot-api", features = ["remote"] }
+parrot-remote = { version = "0.1.2", path = "../parrot-remote" }
+parrot-app = { version = "0.1.2", path = "../parrot-app", features = ["host"] }
+parrot-config = { version = "0.1.2", path = "../parrot-config" }
+parrot-wasm = { version = "0.1.2", path = "../parrot-wasm", optional = true }
+parrot-scheme = { version = "0.1.2", path = "../../interop/scheme", optional = true }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
@@ -45,6 +46,8 @@ postgres = ["dep:sqlx"]
 wasm = ["dep:parrot-wasm", "parrot-wasm/runtime", "parrot-app/wasm"]
 # Native loader support only; execution additionally requires explicit NativeTrust.
 dylib = ["parrot-app/dylib"]
+# Optional R6RS Scheme component runtime for Admin V2 / AppManifest ArtifactRef::Scheme.
+scheme = ["dep:parrot-scheme", "parrot-app/scheme"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

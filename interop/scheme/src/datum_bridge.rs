@@ -174,3 +174,72 @@ pub fn alist_pair(key: impl Into<String>, value: Datum) -> Datum {
 pub fn datum_i64(value: i64) -> Datum {
     Datum::Number(Number::integer(value))
 }
+
+/// Default Wire 1.0 `+datum` type key used by `parrot-ask` / `parrot-tell`.
+pub const DEFAULT_DATUM_TYPE_KEY: &str = "bin:parrot.scheme.Message#v1+datum";
+
+/// Wire 1.0 raw-byte delivery envelope for `(parrot-deliver uri bytes content-type)`
+/// when the content type is not Parrot S-Expr 1.0 (`+datum`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemeRawDeliver {
+    pub content_type: String,
+    pub payload: Vec<u8>,
+}
+
+impl parrot_api::Message for SchemeRawDeliver {
+    type Result = ();
+}
+
+parrot_api::message::inventory::submit! {
+    parrot_api::message::CodecRegistration {
+        type_key: "bin:parrot.scheme.RawDeliver#v1",
+        type_id: std::any::TypeId::of::<SchemeRawDeliver>(),
+        encode: |msg| {
+            let value = msg
+                .downcast_ref::<SchemeRawDeliver>()
+                .ok_or("wrong SchemeRawDeliver wire type")?;
+            parrot_api::message::serde_remote_serialize(value)
+        },
+        decode: |bytes| {
+            let value = parrot_api::message::serde_remote_deserialize::<SchemeRawDeliver>(bytes)?;
+            Ok(Box::new(value) as parrot_api::types::BoxedMessage)
+        },
+    }
+}
+
+/// Convert a Scheme `Datum` into a Wire 1.0 L0 `parrot_remote::sexpr::SExpr`,
+/// validating all Parrot S-Expr 1.0 depth, size, and pure-data constraints.
+pub fn datum_to_sexpr(datum: &Datum) -> Result<parrot_remote::sexpr::SExpr> {
+    let rendered = render_portable_sexpr(datum)?;
+    parrot_remote::sexpr::parse(&rendered).map_err(|_| Error::InvalidValue)
+}
+
+/// Convert a Wire 1.0 L0 `parrot_remote::sexpr::SExpr` into a Scheme `Datum`.
+pub fn sexpr_to_datum(sexpr: &parrot_remote::sexpr::SExpr) -> Result<Datum> {
+    let rendered = parrot_remote::sexpr::render(sexpr);
+    parse_portable_sexpr(&rendered)
+}
+
+/// Wrap a Scheme `Datum` into a Wire 1.0 `+datum` [`parrot_remote::codec_registry::DatumEnvelope`].
+pub fn datum_to_envelope(
+    type_key: impl Into<String>,
+    datum: &Datum,
+) -> Result<parrot_remote::codec_registry::DatumEnvelope> {
+    let raw = type_key.into();
+    let prefixed = if raw.starts_with("bin:") || raw.starts_with("pb:") {
+        raw
+    } else {
+        format!("bin:{raw}")
+    };
+    let key = parrot_remote::codec::CodecStack::with_datum_suffix(&prefixed);
+    let value = datum_to_sexpr(datum)?;
+    Ok(parrot_remote::codec_registry::DatumEnvelope {
+        type_key: key,
+        value,
+    })
+}
+
+/// Unwrap a Wire 1.0 `+datum` [`parrot_remote::codec_registry::DatumEnvelope`] into a Scheme `Datum`.
+pub fn envelope_to_datum(envelope: &parrot_remote::codec_registry::DatumEnvelope) -> Result<Datum> {
+    sexpr_to_datum(&envelope.value)
+}

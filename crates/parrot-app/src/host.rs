@@ -40,6 +40,8 @@ pub mod dylib;
 #[cfg(all(test, unix))]
 mod gateway_process_tests;
 mod inbox;
+#[cfg(feature = "scheme")]
+pub mod scheme;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -88,6 +90,8 @@ pub struct ThreadPropsSpawner {
     wasm: Arc<wasm::WasmHost>,
     #[cfg(feature = "dylib")]
     dylib: Arc<dylib::DylibHost>,
+    #[cfg(feature = "scheme")]
+    scheme: Arc<scheme::SchemeHost>,
 }
 
 struct HostRemoteGateway {
@@ -224,6 +228,8 @@ impl ThreadPropsSpawner {
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
             dylib: Arc::new(dylib::DylibHost::default()),
+            #[cfg(feature = "scheme")]
+            scheme: Arc::new(scheme::SchemeHost::default()),
         }
     }
     /// Enable host factories which own network-backed application components.
@@ -246,7 +252,15 @@ impl ThreadPropsSpawner {
             wasm: Arc::new(wasm::WasmHost::default()),
             #[cfg(feature = "dylib")]
             dylib: Arc::new(dylib::DylibHost::default()),
+            #[cfg(feature = "scheme")]
+            scheme: Arc::new(scheme::SchemeHost::default()),
         }
+    }
+
+    /// Attach a remote system to a cloned spawner without altering engine gateways.
+    pub fn with_remote_system(mut self, remote: Arc<RemoteActorSystem>) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// Use the same path registry as the remote system's ApplicationLookup.
@@ -369,6 +383,14 @@ impl ParrotSpawner for ThreadPropsSpawner {
             ArtifactRef::Dylib { digest, uri, abi } => {
                 self.dylib.validate(digest, uri, *abi).map(|_| ())
             }
+            #[cfg(feature = "scheme")]
+            ArtifactRef::Scheme {
+                entry,
+                digest,
+                security,
+                uri,
+            } => scheme::validate_artifact(entry, digest, security.as_deref(), uri.as_deref())
+                .map(|_| ()),
             other => Err(DeployError::Artifact(format!(
                 "{} artifact runtime is not enabled by this spawner",
                 other.kind()
@@ -390,9 +412,10 @@ impl ParrotSpawner for ThreadPropsSpawner {
         // must not race the subsequent transition to Running and skip before_stop.
         let gate = match (&self.application_admission, artifact) {
             (Some(admission), _) => Some(admission.flag().clone()),
-            (None, ArtifactRef::Dylib { .. } | ArtifactRef::Wasm { .. }) => {
-                Some(Arc::new(std::sync::atomic::AtomicBool::new(true)))
-            }
+            (
+                None,
+                ArtifactRef::Dylib { .. } | ArtifactRef::Wasm { .. } | ArtifactRef::Scheme { .. },
+            ) => Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             _ => None,
         };
         if let Some(gate) = gate {
@@ -510,6 +533,27 @@ impl ThreadPropsSpawner {
             ArtifactRef::Dylib { digest, uri, abi } => {
                 self.dylib
                     .spawn(&self.engine, reply, (digest, uri, *abi), config, cleanup)
+                    .await
+            }
+            #[cfg(feature = "scheme")]
+            ArtifactRef::Scheme {
+                entry,
+                digest,
+                security,
+                uri,
+            } => {
+                self.scheme
+                    .spawn(
+                        &self.engine,
+                        self.remote.as_ref(),
+                        reply,
+                        entry,
+                        digest,
+                        security.as_deref(),
+                        uri.as_deref(),
+                        config,
+                        cleanup,
+                    )
                     .await
             }
             other => Err(DeployError::Artifact(format!(

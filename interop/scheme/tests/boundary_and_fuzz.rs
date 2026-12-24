@@ -133,9 +133,15 @@ async fn eval_service_status_code_matrix_200_400_403_408_429() -> Result<()> {
 #[test]
 fn portable_sexpr1_boundary_limits_depth_size_and_floats() {
     // Reject trailing garbage
-    assert!(matches!(parse_portable_sexpr("1 2"), Err(Error::InvalidValue)));
+    assert!(matches!(
+        parse_portable_sexpr("1 2"),
+        Err(Error::InvalidValue)
+    ));
     // Reject empty input
-    assert!(matches!(parse_portable_sexpr("   "), Err(Error::InvalidValue)));
+    assert!(matches!(
+        parse_portable_sexpr("   "),
+        Err(Error::InvalidValue)
+    ));
     // Reject payload > MAX_DATUM_WIRE_BYTES
     let huge = format!("\"{}\"", "a".repeat(MAX_DATUM_WIRE_BYTES + 10));
     assert!(matches!(parse_portable_sexpr(&huge), Err(Error::Limit)));
@@ -164,14 +170,19 @@ async fn protocol_profile_v1_vs_sexpr1_enforcement() -> Result<()> {
     let ctx_v1 = host_v1.scope(&[], end())?;
     assert!(matches!(
         ctx_v1
-            .run("v1", "(import (rnrs) (parrot actor)) (request)", f_val.clone())
+            .run(
+                "v1",
+                "(import (rnrs) (parrot actor)) (request)",
+                f_val.clone()
+            )
             .await,
         Err(Error::InvalidValue)
     ));
 
     // PortableSExpr1 accepts finite float, symbols, vectors, dotted alists
-    let host_sx = Registry::new()
-        .build_with_options(HostOptions::default().with_protocol_profile(ProtocolProfile::PortableSExpr1))?;
+    let host_sx = Registry::new().build_with_options(
+        HostOptions::default().with_protocol_profile(ProtocolProfile::PortableSExpr1),
+    )?;
     let ctx_sx = host_sx.scope(&[], end())?;
     let out = ctx_sx
         .run(
@@ -318,12 +329,16 @@ async fn config_loader_and_component_host_edge_cases() {
 
     let mut bad_prof = SchemeComponentSpec::new("badp", "(+ 1 1)");
     bad_prof.security_profile = "super-root".into();
-    assert!(matches!(host.deploy(bad_prof).await, Err(Error::InvalidValue)));
+    assert!(matches!(
+        host.deploy(bad_prof).await,
+        Err(Error::InvalidValue)
+    ));
 
     // Post-drain deploy rejected
     host.drain().await;
     assert!(matches!(
-        host.deploy(SchemeComponentSpec::new("late", "(+ 1 1)")).await,
+        host.deploy(SchemeComponentSpec::new("late", "(+ 1 1)"))
+            .await,
         Err(Error::Revoked)
     ));
 }
@@ -336,7 +351,10 @@ fn codec_traits_roundtrip_and_negative_type_checks() -> Result<()> {
     assert!((f64::from_datum(&3.5f64.to_datum()?)? - 3.5).abs() < 1e-12);
     assert!(f64::NAN.to_datum().is_err());
     assert_eq!(String::from_datum(&"hi".to_datum()?)?, "hi");
-    assert_eq!(Vec::<u8>::from_datum(&vec![1u8, 2, 3].to_datum()?)?, vec![1, 2, 3]);
+    assert_eq!(
+        Vec::<u8>::from_datum(&vec![1u8, 2, 3].to_datum()?)?,
+        vec![1, 2, 3]
+    );
     assert_eq!(Option::<i64>::from_datum(&Some(7i64).to_datum()?)?, Some(7));
     assert_eq!(Option::<i64>::from_datum(&None::<i64>.to_datum()?)?, None);
     assert_eq!(

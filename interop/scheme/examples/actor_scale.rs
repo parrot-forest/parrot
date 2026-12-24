@@ -113,7 +113,10 @@ async fn main() {
         })
         .await;
     assert_eq!(r0.status, parrot_scheme::Status::Succeeded);
-    assert_eq!(actors[0].deliver(datum_i64(5)).await.unwrap(), datum_i64(105));
+    assert_eq!(
+        actors[0].deliver(datum_i64(5)).await.unwrap(),
+        datum_i64(105)
+    );
 
     let last = actors.len() - 1;
     let rn = actors[last]

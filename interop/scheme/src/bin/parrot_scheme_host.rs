@@ -102,7 +102,10 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        eprintln!("parrot-scheme-host running at {} (Ctrl-C to drain)", root.path());
+        eprintln!(
+            "parrot-scheme-host running at {} (Ctrl-C to drain)",
+            root.path()
+        );
         let _ = tokio::signal::ctrl_c().await;
         let _ = root.stop().await;
         eprintln!("parrot-scheme-host drained cleanly.");

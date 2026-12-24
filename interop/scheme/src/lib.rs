@@ -23,33 +23,36 @@ pub use capability::{
     timer_host_type,
 };
 pub use codec::{FromDatum, HasSchema, ToDatum};
-pub use parrot_scheme_derive::SchemeValue;
 pub use component::{SchemeComponentHost, SchemeComponentSpec};
 pub use config_dsl::{CanonicalValue, ConfigLevel, ConfigLoader, LoadedConfig, datum_to_canonical};
 pub use datum_bridge::{
-    DATUM_SUFFIX, MAX_DATUM_DEPTH, MAX_DATUM_WIRE_BYTES, alist_get, alist_pair, datum_i64,
-    parse_portable_sexpr, render_portable_sexpr, validate_portable_sexpr1,
+    DATUM_SUFFIX, DEFAULT_DATUM_TYPE_KEY, MAX_DATUM_DEPTH, MAX_DATUM_WIRE_BYTES, SchemeRawDeliver,
+    alist_get, alist_pair, datum_i64, datum_to_envelope, datum_to_sexpr, envelope_to_datum,
+    parse_portable_sexpr, render_portable_sexpr, sexpr_to_datum, validate_portable_sexpr1,
 };
 pub use eval_service::{EvalRequest, EvalResponse, EvalServiceConfig, ParrotEvalService};
 pub use failure::Failure;
 pub use launcher::{LauncherConfig, SchemeActorLauncher};
-pub use library::{AdmittedLibrarySet, AdmittedModule, LibraryMemberSpec, ReadyLibrarySet, ReadyModule};
+pub use library::{
+    AdmittedLibrarySet, AdmittedModule, LibraryMemberSpec, ReadyLibrarySet, ReadyModule,
+};
 pub use metrics::Metrics;
+use parrot_api::trace::TraceContext;
+pub use parrot_scheme_derive::SchemeValue;
 pub use resident::{
     Command, DatumRequest, ParrotSchemeActor, ParrotSystemBackend, Reply as ActorReply,
     SchemeActor, SchemeActorConfig, Status,
 };
-pub use value::ProtocolProfile;
 pub use runtime::{
     HostOptions, SharedTemplate, VmExecutionMode, build_shared_template, default_shared_template,
 };
-use parrot_api::trace::TraceContext;
 use tokio_util::sync::CancellationToken;
+pub use value::ProtocolProfile;
 mod contract;
 mod drain;
 pub use drain::Usage;
-mod library;
 mod entry;
+mod library;
 mod runtime;
 pub use contract::{Access, Binding, Contract, Schema};
 pub use entry::{Entry, Ownership};

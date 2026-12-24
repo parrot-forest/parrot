@@ -1,4 +1,6 @@
-use crate::{Access, Binding, Contract, Datum, Error, Host, Mode, Number, Registry, Result, Schema};
+use crate::{
+    Access, Binding, Contract, Datum, Error, Host, Mode, Number, Registry, Result, Schema,
+};
 use parrot_api::{
     typed::{ParrotMsgVariant, ParrotTypedDispatch},
     typed_channel::TypedActorRef,
@@ -303,7 +305,13 @@ impl Host {
                 Schema::Record(fields) => {
                     let parts: Vec<_> = fields
                         .iter()
-                        .map(|(k, v)| format!("{{\"name\":\"{}\",\"schema\":{}}}", escape(k), schema_json(v)))
+                        .map(|(k, v)| {
+                            format!(
+                                "{{\"name\":\"{}\",\"schema\":{}}}",
+                                escape(k),
+                                schema_json(v)
+                            )
+                        })
                         .collect();
                     format!("{{\"record\":[{}]}}", parts.join(","))
                 }

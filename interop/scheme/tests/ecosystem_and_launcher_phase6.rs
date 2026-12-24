@@ -1,7 +1,7 @@
 use parrot_scheme::{
-    AdmittedLibrarySet, ConfigLoader, Datum, Error, HostOptions, LauncherConfig,
-    LibraryMemberSpec, NativeFunction, NativeLibrary, Registry, Result, SchemeActorLauncher,
-    SchemeComponentHost, SchemeComponentSpec, VmExecutionMode, datum_i64,
+    AdmittedLibrarySet, ConfigLoader, Datum, Error, HostOptions, LauncherConfig, LibraryMemberSpec,
+    NativeFunction, NativeLibrary, Registry, Result, SchemeActorLauncher, SchemeComponentHost,
+    SchemeComponentSpec, VmExecutionMode, datum_i64,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -125,7 +125,8 @@ async fn mode_a_declarative_component_host_deploy_upgrade_and_drain() -> Result<
     assert_eq!(r1, Datum::String("v1:alice".into()));
 
     // Atomic blue-green upgrade to v2 with SHA-256 verification
-    let v2_src = r#"(import (rnrs) (parrot actor)) (define (handle-message msg) (string-append "v2:" msg))"#;
+    let v2_src =
+        r#"(import (rnrs) (parrot actor)) (define (handle-message msg) (string-append "v2:" msg))"#;
     let spec_v2 = SchemeComponentSpec::new("greeter", v2_src)
         .with_sha256(Sha256::digest(v2_src.as_bytes()).into());
     host.deploy(spec_v2).await?;
@@ -138,7 +139,8 @@ async fn mode_a_declarative_component_host_deploy_upgrade_and_drain() -> Result<
     // Graceful drain stops component and rejects new deliveries
     assert_eq!(host.drain().await, 1);
     assert!(matches!(
-        host.deliver("/user/greeter", Datum::String("late".into())).await,
+        host.deliver("/user/greeter", Datum::String("late".into()))
+            .await,
         Err(Error::Revoked)
     ));
     Ok(())

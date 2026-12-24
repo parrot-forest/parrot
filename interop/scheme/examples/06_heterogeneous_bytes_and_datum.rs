@@ -19,7 +19,10 @@ async fn main() -> Result<()> {
     let spec = alist_get(&golden, "spec").cloned();
     let rendered = render_portable_sexpr(&golden)?;
     assert_eq!(parse_portable_sexpr(&rendered)?, golden);
-    println!("[06_bytes_and_datum] golden-vectors spec = {spec:?}, len = {} B", rendered.len());
+    println!(
+        "[06_bytes_and_datum] golden-vectors spec = {spec:?}, len = {} B",
+        rendered.len()
+    );
 
     // 2. Register heterogeneous Wasm/Dylib/Remote binary actor via `bytes_actor`
     let mut reg = Registry::new();
@@ -31,7 +34,10 @@ async fn main() -> Result<()> {
     let host = reg.build_with_options(
         HostOptions::default().with_protocol_profile(ProtocolProfile::PortableSExpr1),
     )?;
-    let ctx = host.scope(&["wasm.checksum/v1"], Instant::now() + Duration::from_secs(5))?;
+    let ctx = host.scope(
+        &["wasm.checksum/v1"],
+        Instant::now() + Duration::from_secs(5),
+    )?;
 
     let out = ctx
         .run(

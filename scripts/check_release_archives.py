@@ -15,7 +15,7 @@ import time
 import tomllib
 
 from release_registry import install
-from release_inventory import checked_graph, inventory, release_graph
+from release_inventory import EXTERNAL_PARROT_CRATES, checked_graph, inventory, release_graph
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_LOCK = ROOT / 'scripts/release/Cargo.lock'
@@ -31,6 +31,8 @@ MANIFESTS = {
     'parrot-wasm': 'crates/parrot-wasm/Cargo.toml',
     'parrot-abi': 'crates/parrot-abi/Cargo.toml',
     'parrot-cpp-tls': 'crates/parrot-cpp-tls/Cargo.toml',
+    'parrot-scheme-derive': 'interop/scheme/derive/Cargo.toml',
+    'parrot-scheme': 'interop/scheme/Cargo.toml',
     'parrot-app': 'crates/parrot-app/Cargo.toml',
     'parrot-node': 'crates/parrot-node/Cargo.toml',
 }
@@ -48,7 +50,7 @@ def release_plan():
         package = data['package']
         require(package['name'] == name and package.get('publish') is not False,
                 f'{manifest}: wrong identity or publishing disabled')
-        if manifest.startswith('crates/'):
+        if manifest.startswith(('crates/', 'interop/')):
             require(package['license'] == 'AGPL-3.0-only', f'{name}: unexpected license')
         for table in [data, *data.get('target', {}).values()]:
             for section in ('dependencies', 'build-dependencies'):
@@ -67,7 +69,8 @@ def prepare_source(directory, env, *, refresh=False):
     # Include both forks in the same Cargo packaging operation, so dependents'
     # embedded locks refer to these archives even before they exist on crates.io.
     members = [str(Path(p).parent) for p in MANIFESTS.values()]
-    inputs = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'README.md', 'LICENSE', *members]
+    archive_members = [m for m in members if not any(m.startswith(other + '/') for other in members)]
+    inputs = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'README.md', 'LICENSE', *archive_members]
 
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=ROOT, env=env)
@@ -132,6 +135,8 @@ def verify_sources(tree, folders):
             require(package['source'] is None and Path(package['manifest_path']).resolve()
                     == folders[name] / 'Cargo.toml', f'{name}: unexpected dependency source')
             seen.add(name)
+        elif name in EXTERNAL_PARROT_CRATES:
+            require(package['source'] == REGISTRY, f'{name}: external crate must come from crates.io')
         elif name.startswith('parrot-'):
             raise ValueError(f'unplanned dependency: {name}')
     require(seen == folders.keys(), f'missing packages: {folders.keys() - seen}')

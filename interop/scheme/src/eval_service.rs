@@ -89,10 +89,11 @@ pub struct ParrotEvalService {
 impl ParrotEvalService {
     pub fn new(config: EvalServiceConfig) -> crate::Result<Self> {
         let expr_template = if config.ceiling.mode != SecurityMode::DataOnly {
-            let expr_policy = EngineSecurityPolicy::restricted_expr().clamp_within(&config.ceiling)?;
-            Some(Arc::new(VmTemplate::try_new(VmTemplateConfig::with_policy(
-                expr_policy,
-            ))?))
+            let expr_policy =
+                EngineSecurityPolicy::restricted_expr().clamp_within(&config.ceiling)?;
+            Some(Arc::new(VmTemplate::try_new(
+                VmTemplateConfig::with_policy(expr_policy),
+            )?))
         } else {
             None
         };
@@ -100,10 +101,11 @@ impl ParrotEvalService {
             config.ceiling.mode,
             SecurityMode::DataOnly | SecurityMode::RestrictedExpr
         ) {
-            let pure_policy = EngineSecurityPolicy::restricted_pure().clamp_within(&config.ceiling)?;
-            Some(Arc::new(VmTemplate::try_new(VmTemplateConfig::with_policy(
-                pure_policy,
-            ))?))
+            let pure_policy =
+                EngineSecurityPolicy::restricted_pure().clamp_within(&config.ceiling)?;
+            Some(Arc::new(VmTemplate::try_new(
+                VmTemplateConfig::with_policy(pure_policy),
+            )?))
         } else {
             None
         };
@@ -173,7 +175,9 @@ impl ParrotEvalService {
             _ => {
                 return EvalResponse::err(
                     403,
-                    format!("security:profile-denied: unsupported or privileged profile {requested_profile}"),
+                    format!(
+                        "security:profile-denied: unsupported or privileged profile {requested_profile}"
+                    ),
                     started.elapsed().as_micros() as u64,
                 );
             }
@@ -206,7 +210,9 @@ impl ParrotEvalService {
         };
 
         // 5. Execute in fresh shared-template VM with clamped instruction & wall-clock limits
-        let mut limits = template.security_policy().apply_to_limits(&Limits::default());
+        let mut limits = template
+            .security_policy()
+            .apply_to_limits(&Limits::default());
         if let Some(max_ins) = req.max_instructions {
             limits.instructions = limits.instructions.min(max_ins.max(1));
         }

@@ -14,6 +14,10 @@ deploy/**
 !apps/**
 !vendor
 !vendor/**
+!interop
+interop/**
+!interop/scheme
+!interop/scheme/**
 
 # Local configuration and generated outputs must not enter the builder layers.
 **/.env

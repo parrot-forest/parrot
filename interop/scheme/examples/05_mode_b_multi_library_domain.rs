@@ -79,7 +79,13 @@ async fn main() -> Result<()> {
         .await?;
 
     let mut reg = Registry::new();
-    reg.procedure_multi("workflow.eval/v1", &ready, "workflow", "evaluate-order", &[])?;
+    reg.procedure_multi(
+        "workflow.eval/v1",
+        &ready,
+        "workflow",
+        "evaluate-order",
+        &[],
+    )?;
     let host = reg.build_with_options(
         HostOptions::default()
             .with_native_library(merak_graph)

@@ -6,7 +6,7 @@ import re
 import tomllib
 from urllib.parse import quote
 
-from release_registry import CRATES_IO
+from release_registry import CRATES_IO, EXTERNAL_PARROT_CRATES, is_local_release_member
 
 
 def graph(text):
@@ -36,7 +36,7 @@ def graph(text):
 def release_graph(text):
     packages, edges = graph(text)
     for key, package in packages.items():
-        if package['name'].startswith('parrot-'):
+        if is_local_release_member(package['name']):
             if 'source' in package or 'checksum' in package:
                 raise ValueError(f'{key}: expected a local release member')
         elif package.get('source') != CRATES_IO or not re.fullmatch('[0-9a-f]{64}', package.get('checksum', '')):
@@ -56,7 +56,7 @@ def checked_graph(folder, hashes, release):
                 raise ValueError(f'{identifier}: unexpected root checksum')
             roots.append(key)
         else:
-            if name.startswith('parrot-'):
+            if is_local_release_member(name):
                 expected = hashes.get(identifier + '.crate')
             else:
                 expected = pinned.get(key, {}).get('checksum')
@@ -86,7 +86,7 @@ def purl(key):
 def inventory(folders, hashes, release_text):
     release = release_graph(release_text)
     packages, _ = release
-    members = {f'{n}-{v}.crate' for n, v in packages if n.startswith('parrot-')}
+    members = {f'{n}-{v}.crate' for n, v in packages if is_local_release_member(n)}
     if set(hashes) != members or {folder.name + '.crate' for folder in folders.values()} != members:
         raise ValueError('release members differ from the pinned inventory')
     edges = defaultdict(set)

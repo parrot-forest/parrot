@@ -66,7 +66,10 @@ async fn main() -> Result<()> {
         )
         .await;
     assert_eq!(reply.status, Status::Succeeded, "err: {:?}", reply.error);
-    println!("[08_guard_recovery_and_capabilities] result = {:?}", reply.datum);
+    println!(
+        "[08_guard_recovery_and_capabilities] result = {:?}",
+        reply.datum
+    );
     actor.stop().await;
     Ok(())
 }

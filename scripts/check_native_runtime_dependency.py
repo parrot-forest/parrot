@@ -20,6 +20,7 @@ import subprocess
 import time
 
 from native_contracts import verify_loader, verify_native
+from release_registry import is_local_release_member
 from tokio_patch import NATIVE_MARKER as MARKER, VERSION, inventory, verify_resolution
 
 
@@ -96,7 +97,7 @@ class Check:
         selected = []
         for package in packages:
             name = package['name']
-            if name.startswith('parrot-'):
+            if is_local_release_member(name):
                 require(name in self.archives and package['source'] is None
                         and Path(package['manifest_path']).resolve() == self.archives[name] / 'Cargo.toml',
                         f'{name}: resolved outside the release archives')

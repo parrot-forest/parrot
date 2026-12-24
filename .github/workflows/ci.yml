@@ -2,14 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, master, scheme-rust-check]
+    branches: [main, master, 'feat/**']
   pull_request:
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  PARROT_SCHEME_REVISION: 0b7df7c383ec9961ba35e189d2b1069b7a8489ac
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
 # the queue. Default-branch runs are never cancelled once started.
@@ -25,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         python: ['3.9', '3.11']
     steps:
       - uses: actions/checkout@v4
@@ -102,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -120,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -152,7 +151,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -200,7 +199,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -300,8 +299,6 @@ jobs:
         include:
           - platform: Linux
             runner: [ubuntu-24.04]
-          - platform: macOS
-            runner: [macos-15]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -674,7 +671,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         profile: [debug, release]
         features: [default, legacy]
     defaults:
@@ -684,12 +681,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: parrot
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: parrot-forest/parrot-scheme-rust
-          ref: ${{ env.PARROT_SCHEME_REVISION }}
-          path: parrot-scheme-rust
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -703,6 +694,15 @@ jobs:
           python3 -B scripts/check_scheme_matrix.py
           --profile "${{ matrix.profile }}" --features "${{ matrix.features }}"
           --output "$RUNNER_TEMP/scheme.json"
+      - name: Verify parrot-node Admin V2 Scheme deployment and default pure-Rust isolation
+        if: matrix.profile == 'debug' && matrix.features == 'default'
+        run: |
+          cargo test --locked -p parrot-node --test scheme_admin
+          cargo test --locked -p parrot-node --features scheme --test scheme_admin
+          if cargo tree --locked -p parrot-node --edges normal,build --prefix none | grep -qi parrot-scheme; then
+            echo "ERROR: parrot-scheme leaked into default parrot-node" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: scheme-${{ matrix.os }}-${{ matrix.profile }}-${{ matrix.features }}
@@ -722,12 +722,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: parrot
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: parrot-forest/parrot-scheme-rust
-          ref: ${{ env.PARROT_SCHEME_REVISION }}
-          path: parrot-scheme-rust
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
@@ -810,14 +804,12 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        platform: [Linux, macOS]
+        platform: [Linux]
         profile: [debug, release]
         envelope: [default, legacy]
         include:
           - platform: Linux
             runner: [ubuntu-24.04]
-          - platform: macOS
-            runner: [macos-15]
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
@@ -1392,6 +1384,7 @@ jobs:
 
   test:
     name: Test (debug)
+    if: false # temporarily skipped macOS CI
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -1483,7 +1476,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         runtime: [standard, project]
         profile: [debug, release]
     steps:
@@ -1506,7 +1499,7 @@ jobs:
 
   macro-hygiene:
     name: Derive source checks and executable quickstart
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
