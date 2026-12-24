@@ -68,6 +68,8 @@ pub enum SchemeApiError {
     CapabilityDenied(String),
     #[error("scheme call cancelled")]
     Cancelled,
+    #[error("scheme reply call id does not match request")]
+    CallIdMismatch,
 }
 
 #[async_trait]
@@ -80,6 +82,23 @@ pub trait SchemeHost: Send + Sync {
     async fn invoke(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError>;
     async fn cancel(&self, call_id: &str) -> Result<(), SchemeApiError>;
     async fn publish(&self, event: SchemeHostEvent) -> Result<(), SchemeApiError>;
+
+    async fn create_run(
+        &self,
+        _application_id: &str,
+        _run_id: &str,
+        _input: SchemeDatum,
+    ) -> Result<(), SchemeApiError> {
+        Err(SchemeApiError::Rejected(
+            "run creation is not implemented by this host".into(),
+        ))
+    }
+
+    async fn observe_run(&self, _run_id: &str) -> Result<Vec<SchemeHostEvent>, SchemeApiError> {
+        Err(SchemeApiError::Rejected(
+            "run observation is not implemented by this host".into(),
+        ))
+    }
 }
 
 /// Turns a Rust registered procedure into a normal orchestration node.
@@ -110,6 +129,7 @@ impl NodeExecutor for SchemeNode {
         _node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
+        let deadline_unix_ms = context.deadline_unix_ms;
         let input_datum = SchemeDatum::new(
             serde_json::to_vec(&context.input).map_err(|e| NodeError::Failed(e.to_string()))?,
         );
@@ -117,15 +137,20 @@ impl NodeExecutor for SchemeNode {
         let reply = self
             .procedure
             .call(SchemeCall {
-                call_id,
+                call_id: call_id.clone(),
                 procedure: self.procedure_name.clone(),
                 context,
                 input_datum,
-                deadline_unix_ms: None,
+                deadline_unix_ms,
                 capability: self.capability.clone(),
             })
             .await
             .map_err(|e| NodeError::Failed(e.to_string()))?;
+        if reply.call_id != call_id {
+            return Err(NodeError::NonRetryable(
+                SchemeApiError::CallIdMismatch.to_string(),
+            ));
+        }
         if let Some(error) = reply.error {
             return Ok(NodeOutcome::Failed(
                 parrot_orchestration_core::NodeFailure {
@@ -135,14 +160,15 @@ impl NodeExecutor for SchemeNode {
                 },
             ));
         }
-        let output = reply
-            .output
-            .or_else(|| {
-                reply
-                    .output_datum
-                    .and_then(|datum| serde_json::from_slice(&datum.bytes).ok())
-            })
-            .ok_or_else(|| NodeError::Failed("scheme reply has no output".into()))?;
+        let output = if let Some(output) = reply.output {
+            output
+        } else if let Some(datum) = reply.output_datum {
+            serde_json::from_slice(&datum.bytes).map_err(|error| {
+                NodeError::NonRetryable(SchemeApiError::Decode(error.to_string()).to_string())
+            })?
+        } else {
+            return Err(NodeError::NonRetryable("scheme reply has no output".into()));
+        };
         Ok(NodeOutcome::Completed {
             output,
             state_patch: None,
@@ -157,6 +183,8 @@ mod tests {
     #[async_trait]
     impl SchemeProcedure for Echo {
         async fn call(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError> {
+            assert_eq!(call.capability, "test");
+            assert_eq!(call.deadline_unix_ms, Some(123));
             Ok(SchemeReply {
                 call_id: call.call_id,
                 output: Some(call.context.input),
@@ -182,7 +210,7 @@ mod tests {
             state: parrot_orchestration_core::RunState::new(OrchestrationValue::text("ok")),
             metadata: Default::default(),
             trace: Default::default(),
-            deadline_unix_ms: None,
+            deadline_unix_ms: Some(123),
         };
         let outcome = node
             .execute(

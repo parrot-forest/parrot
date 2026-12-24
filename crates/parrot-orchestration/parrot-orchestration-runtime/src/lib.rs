@@ -17,6 +17,8 @@ use tokio::sync::{broadcast, watch, RwLock};
 pub enum NodeError {
     #[error("node executor failed: {0}")]
     Failed(String),
+    #[error("node executor rejected the request: {0}")]
+    NonRetryable(String),
     #[error("node execution cancelled")]
     Cancelled,
 }
@@ -136,8 +138,13 @@ pub struct ActiveNode {
 pub enum CheckpointStatus {
     #[default]
     InProgress,
-    InFlight { node_ids: Vec<String> },
-    Waiting { node_id: String, wait: WaitHandle },
+    InFlight {
+        node_ids: Vec<String>,
+    },
+    Waiting {
+        node_id: String,
+        wait: WaitHandle,
+    },
     Unknown {
         node_id: String,
         operation_id: String,
@@ -277,12 +284,14 @@ pub struct MemoryEventStore {
 #[async_trait]
 impl EventStore for MemoryEventStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
-        self.events
-            .write()
-            .await
-            .entry(event.run_id.clone())
-            .or_default()
-            .push(event);
+        let mut events = self.events.write().await;
+        let run_events = events.entry(event.run_id.clone()).or_default();
+        if !run_events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            run_events.push(event);
+        }
         Ok(())
     }
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
@@ -509,32 +518,37 @@ where
                 message: "idempotency key is already in flight".into(),
             });
         }
-        let checkpoint = self
-            .checkpoints
-            .load(&run_id)
-            .await
-            .map_err(|e| RuntimeError::NodeFailed {
-                node: run_id.clone(),
-                message: e.to_string(),
-            })?;
+        let checkpoint = match self.checkpoints.load(&run_id).await {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                let _ = self.idempotency.release(&key).await;
+                return Err(RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: error.to_string(),
+                });
+            }
+        };
         let result = match checkpoint {
-            Some(checkpoint) if checkpoint.completed => checkpoint_result(checkpoint).ok_or_else(|| {
-                RuntimeError::NodeFailed {
+            Some(checkpoint) if checkpoint.completed => {
+                checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
                     node: run_id.clone(),
                     message: "completed checkpoint has no output".into(),
-                }
-            }),
+                })
+            }
             Some(checkpoint) => match checkpoint.status.clone() {
-                CheckpointStatus::Waiting { node_id, wait } => {
-                    Err(RuntimeError::Waiting { node: node_id, wait })
-                }
-                CheckpointStatus::Unknown { node_id, operation_id, reason } => {
-                    Err(RuntimeError::Unknown {
-                        node: node_id,
-                        operation_id,
-                        reason,
-                    })
-                }
+                CheckpointStatus::Waiting { node_id, wait } => Err(RuntimeError::Waiting {
+                    node: node_id,
+                    wait,
+                }),
+                CheckpointStatus::Unknown {
+                    node_id,
+                    operation_id,
+                    reason,
+                } => Err(RuntimeError::Unknown {
+                    node: node_id,
+                    operation_id,
+                    reason,
+                }),
                 CheckpointStatus::InFlight { node_ids } => Err(RuntimeError::Unknown {
                     node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
                     operation_id: format!("{run_id}:in-flight"),
@@ -550,12 +564,12 @@ where
                         )
                         .await
                 }
-                CheckpointStatus::Completed => checkpoint_result(checkpoint).ok_or_else(|| {
-                    RuntimeError::NodeFailed {
+                CheckpointStatus::Completed => {
+                    checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
                         node: run_id.clone(),
                         message: "completed checkpoint has no output".into(),
-                    }
-                }),
+                    })
+                }
             },
             None => {
                 self.runtime
@@ -578,27 +592,155 @@ where
         };
         if let Some(store) = &self.event_store {
             for event in &result.events {
-                store
-                    .append(event.clone())
-                    .await
-                    .map_err(|e| RuntimeError::NodeFailed {
+                if let Err(error) = store.append(event.clone()).await {
+                    let _ = self.idempotency.release(&key).await;
+                    return Err(RuntimeError::NodeFailed {
                         node: run_id.clone(),
-                        message: e.to_string(),
-                    })?;
+                        message: error.to_string(),
+                    });
+                }
             }
         }
-        self.idempotency
-            .put(key, result.clone())
-            .await
-            .map_err(|e| RuntimeError::NodeFailed {
+        if let Err(error) = self.idempotency.put(key.clone(), result.clone()).await {
+            let _ = self.idempotency.release(&key).await;
+            return Err(RuntimeError::NodeFailed {
                 node: run_id,
-                message: e.to_string(),
-            })?;
+                message: error.to_string(),
+            });
+        }
         Ok(result)
     }
 
     pub async fn checkpoint(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         self.checkpoints.load(run_id).await
+    }
+
+    /// Accepts an externally reconciled result for a waiting or unknown node.
+    /// The caller must provide the operation identifier recorded in the
+    /// checkpoint. This is the only path that advances an unknown operation.
+    pub async fn resolve(
+        &self,
+        idempotency_key: impl Into<String>,
+        run_id: impl Into<String>,
+        operation_id: impl Into<String>,
+        output: OrchestrationValue,
+    ) -> Result<RunResult, RuntimeError> {
+        let idempotency_key = idempotency_key.into();
+        let run_id = run_id.into();
+        if let Some(result) = self
+            .idempotency
+            .get(&idempotency_key)
+            .await
+            .map_err(|error| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: error.to_string(),
+            })?
+        {
+            return Ok(result);
+        }
+        if !self
+            .idempotency
+            .claim(&idempotency_key)
+            .await
+            .map_err(|error| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: error.to_string(),
+            })?
+        {
+            return self
+                .idempotency
+                .get(&idempotency_key)
+                .await
+                .map_err(|error| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: error.to_string(),
+                })?
+                .ok_or_else(|| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "resolution key is already in flight".into(),
+                });
+        }
+        let checkpoint =
+            self.checkpoints
+                .load(&run_id)
+                .await
+                .map_err(|error| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: error.to_string(),
+                });
+        let checkpoint = match checkpoint {
+            Ok(Some(checkpoint)) => checkpoint,
+            Ok(None) => {
+                let _ = self.idempotency.release(&idempotency_key).await;
+                return Err(RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "no checkpoint exists for resolution".into(),
+                });
+            }
+            Err(error) => {
+                let _ = self.idempotency.release(&idempotency_key).await;
+                return Err(error);
+            }
+        };
+        let expected = match &checkpoint.status {
+            CheckpointStatus::Unknown { operation_id, .. } => operation_id.clone(),
+            CheckpointStatus::InFlight { .. } => format!("{run_id}:in-flight"),
+            CheckpointStatus::Waiting { wait, .. } => wait.key.clone(),
+            _ => {
+                let _ = self.idempotency.release(&idempotency_key).await;
+                return Err(RuntimeError::NodeFailed {
+                    node: run_id,
+                    message: "checkpoint is not waiting for a resolution".into(),
+                });
+            }
+        };
+        if expected != operation_id.into() {
+            let _ = self.idempotency.release(&idempotency_key).await;
+            return Err(RuntimeError::NodeFailed {
+                node: checkpoint.run_id,
+                message: "resolution operation id does not match checkpoint".into(),
+            });
+        }
+        let result = match self
+            .runtime
+            .resume_from_checkpoint_with_resolution(
+                checkpoint,
+                output,
+                &CancellationHandle::new(),
+                false,
+                self.checkpoints.clone(),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self.idempotency.release(&idempotency_key).await;
+                return Err(error);
+            }
+        };
+        if let Some(store) = &self.event_store {
+            for event in &result.events {
+                if let Err(error) = store.append(event.clone()).await {
+                    let _ = self.idempotency.release(&idempotency_key).await;
+                    return Err(RuntimeError::NodeFailed {
+                        node: result.run_id.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        if let Err(error) = self
+            .idempotency
+            .put(idempotency_key.clone(), result.clone())
+            .await
+        {
+            let _ = self.idempotency.release(&idempotency_key).await;
+            return Err(RuntimeError::NodeFailed {
+                node: result.run_id.clone(),
+                message: error.to_string(),
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -612,6 +754,7 @@ fn checkpoint_result(checkpoint: RunCheckpoint) -> Option<RunResult> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_checkpoint(
     run_id: &str,
     flow: &FlowDefinition,
@@ -752,7 +895,12 @@ impl EventBus {
         self.sender.subscribe()
     }
 
-    fn publish(&self, event: OrchestrationEvent) {
+    /// Publish an application-owned event to all current subscribers.
+    ///
+    /// The runtime records its own lifecycle events. Application nodes use
+    /// this method for external-event, timer, pause and resume notifications
+    /// without coupling the core contract to a specific application.
+    pub fn publish(&self, event: OrchestrationEvent) {
         let _ = self.sender.send(event);
     }
 }
@@ -811,6 +959,10 @@ impl InlineRuntime {
         &self.flow
     }
 
+    pub fn runtime_id(&self) -> &str {
+        &self.runtime_id
+    }
+
     pub async fn run(
         &self,
         run_id: impl Into<String>,
@@ -823,6 +975,7 @@ impl InlineRuntime {
             false,
             None,
             None,
+            None,
         )
         .await
     }
@@ -833,15 +986,8 @@ impl InlineRuntime {
         input: OrchestrationValue,
         cancellation: &CancellationHandle,
     ) -> Result<RunResult, RuntimeError> {
-        self.run_internal(
-            run_id.into(),
-            input,
-            cancellation,
-            true,
-            None,
-            None,
-        )
-        .await
+        self.run_internal(run_id.into(), input, cancellation, true, None, None, None)
+            .await
     }
 
     pub async fn run_with_cancel(
@@ -856,6 +1002,7 @@ impl InlineRuntime {
             input,
             cancellation,
             parallel,
+            None,
             None,
             None,
         )
@@ -877,6 +1024,7 @@ impl InlineRuntime {
             parallel,
             None,
             Some(store),
+            None,
         )
         .await
     }
@@ -899,10 +1047,39 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
+            None,
         )
         .await
     }
 
+    /// Resolves a durable wait or unknown external operation with an
+    /// externally verified output and continues the graph from its checkpoint.
+    /// The runtime never invents this output and never retries the side effect.
+    pub async fn resume_from_checkpoint_with_resolution(
+        &self,
+        checkpoint: RunCheckpoint,
+        resolved_output: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Result<RunResult, RuntimeError> {
+        let input = checkpoint
+            .input
+            .clone()
+            .unwrap_or_else(|| checkpoint.state.value.clone());
+        self.run_internal(
+            checkpoint.run_id.clone(),
+            input,
+            cancellation,
+            parallel,
+            Some(checkpoint),
+            Some(store),
+            Some(resolved_output),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_internal(
         &self,
         run_id: String,
@@ -911,10 +1088,11 @@ impl InlineRuntime {
         parallel: bool,
         initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+        resolution: Option<OrchestrationValue>,
     ) -> Result<RunResult, RuntimeError> {
         if let Some(checkpoint) = &initial_checkpoint {
             match &checkpoint.status {
-                CheckpointStatus::Waiting { node_id, wait } => {
+                CheckpointStatus::Waiting { node_id, wait } if resolution.is_none() => {
                     return Err(RuntimeError::Waiting {
                         node: node_id.clone(),
                         wait: wait.clone(),
@@ -924,20 +1102,24 @@ impl InlineRuntime {
                     node_id,
                     operation_id,
                     reason,
-                } => {
+                } if resolution.is_none() => {
                     return Err(RuntimeError::Unknown {
                         node: node_id.clone(),
                         operation_id: operation_id.clone(),
                         reason: reason.clone(),
                     });
                 }
-                CheckpointStatus::InFlight { node_ids } => {
+                CheckpointStatus::InFlight { node_ids } if resolution.is_none() => {
                     return Err(RuntimeError::Unknown {
                         node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
                         operation_id: format!("{run_id}:in-flight"),
-                        reason: "execution was interrupted before a durable result was recorded".into(),
+                        reason: "execution was interrupted before a durable result was recorded"
+                            .into(),
                     });
                 }
+                CheckpointStatus::InFlight { .. }
+                | CheckpointStatus::Waiting { .. }
+                | CheckpointStatus::Unknown { .. } => {}
                 CheckpointStatus::Completed => {
                     return checkpoint_result(checkpoint.clone()).ok_or_else(|| {
                         RuntimeError::NodeFailed {
@@ -1007,6 +1189,59 @@ impl InlineRuntime {
                 },
             );
         }
+        if let Some(resolved_output) = resolution {
+            let active = initial_checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.active_nodes.first())
+                .cloned()
+                .ok_or_else(|| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "resolution requires an active checkpoint node".into(),
+                })?;
+            active
+                .node
+                .output_schema
+                .validate(&resolved_output)
+                .map_err(|error| RuntimeError::InvalidOutput {
+                    node: active.node.id.clone(),
+                    reason: error.to_string(),
+                })?;
+            state = RunState {
+                value: resolved_output.clone(),
+                version: state.version.saturating_add(1),
+                updated_by: Some(active.node.id.clone()),
+            };
+            completed_nodes.insert(active.node.id.clone());
+            self.record(
+                &mut events,
+                OrchestrationEvent {
+                    event_id: format!("{}:resolved", active.context.step_id),
+                    run_id: run_id.clone(),
+                    step_id: Some(active.context.step_id.clone()),
+                    node_id: Some(active.node.id.clone()),
+                    kind: EventKind::NodeCompleted,
+                    payload: Some(resolved_output.clone()),
+                },
+            );
+            let mut traversed = false;
+            for edge in self
+                .flow
+                .transitions
+                .iter()
+                .filter(|edge| edge.from == active.node.id)
+            {
+                if condition_matches(&edge.condition, &resolved_output) {
+                    pending
+                        .entry(edge.to.clone())
+                        .or_default()
+                        .push(resolved_output.clone());
+                    traversed = true;
+                }
+            }
+            if !traversed {
+                terminal.push((active.node.id, resolved_output));
+            }
+        }
         if let Some(store) = &checkpoint_store {
             persist_checkpoint(
                 store,
@@ -1028,10 +1263,48 @@ impl InlineRuntime {
             .await?;
         }
 
-        while !pending.is_empty() {
-            self.check_limits(&run_id, cancellation, deadline, steps)?;
-            let ready = self.ready_nodes(&pending, parallel);
+        while if self.flow.policies.allow_cycles {
+            !pending.is_empty()
+        } else {
+            completed_nodes.len() < self.flow.nodes.len()
+        } {
+            if let Err(error) = self.check_limits(&run_id, cancellation, deadline, steps) {
+                if matches!(error, RuntimeError::Cancelled(_)) {
+                    self.record(
+                        &mut events,
+                        OrchestrationEvent {
+                            event_id: format!("{run_id}:cancelled"),
+                            run_id: run_id.clone(),
+                            step_id: None,
+                            node_id: None,
+                            kind: EventKind::RunCancelled,
+                            payload: None,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+            let (ready, skipped) = self.ready_nodes(&pending, &completed_nodes, parallel);
+            for node_id in skipped {
+                completed_nodes.insert(node_id.clone());
+                self.record(
+                    &mut events,
+                    OrchestrationEvent {
+                        event_id: format!("{run_id}:{node_id}:skipped"),
+                        run_id: run_id.clone(),
+                        step_id: None,
+                        node_id: Some(node_id),
+                        kind: EventKind::NodeSkipped,
+                        payload: None,
+                    },
+                );
+            }
             if ready.is_empty() {
+                if !self.flow.policies.allow_cycles
+                    && completed_nodes.len() >= self.flow.nodes.len()
+                {
+                    break;
+                }
                 return Err(RuntimeError::NodeFailed {
                     node: run_id.clone(),
                     message: "no runnable node remains".into(),
@@ -1279,8 +1552,14 @@ impl InlineRuntime {
                                     &terminal,
                                     &events,
                                     steps,
-                                    vec![ActiveNode { node: node.clone(), context: context.clone() }],
-                                    CheckpointStatus::Waiting { node_id: node.id.clone(), wait: wait.clone() },
+                                    vec![ActiveNode {
+                                        node: node.clone(),
+                                        context: context.clone(),
+                                    }],
+                                    CheckpointStatus::Waiting {
+                                        node_id: node.id.clone(),
+                                        wait: wait.clone(),
+                                    },
                                     None,
                                 ),
                             )
@@ -1331,8 +1610,15 @@ impl InlineRuntime {
                                     &terminal,
                                     &events,
                                     steps,
-                                    vec![ActiveNode { node: node.clone(), context: context.clone() }],
-                                    CheckpointStatus::Unknown { node_id: node.id.clone(), operation_id: operation_id.clone(), reason: reason.clone() },
+                                    vec![ActiveNode {
+                                        node: node.clone(),
+                                        context: context.clone(),
+                                    }],
+                                    CheckpointStatus::Unknown {
+                                        node_id: node.id.clone(),
+                                        operation_id: operation_id.clone(),
+                                        reason: reason.clone(),
+                                    },
                                     None,
                                 ),
                             )
@@ -1420,7 +1706,8 @@ impl InlineRuntime {
                         _ = cancelled.changed() => Err(NodeError::Cancelled),
                     }
                 })
-                .await {
+                .await
+                {
                     Ok(result) => result,
                     Err(_) if attempt < attempts => {
                         last_failure = Some(NodeFailure {
@@ -1449,6 +1736,12 @@ impl InlineRuntime {
                 Ok(outcome) => return Ok((node.clone(), context, outcome)),
                 Err(NodeError::Cancelled) => {
                     return Err(RuntimeError::Cancelled(context.run_id));
+                }
+                Err(NodeError::NonRetryable(message)) => {
+                    return Err(RuntimeError::NodeFailed {
+                        node: node.id.clone(),
+                        message,
+                    });
                 }
                 Err(error) if attempt < attempts => {
                     last_failure = Some(NodeFailure {
@@ -1479,23 +1772,48 @@ impl InlineRuntime {
     fn ready_nodes(
         &self,
         pending: &BTreeMap<String, Vec<OrchestrationValue>>,
+        completed: &BTreeSet<String>,
         parallel: bool,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<String>) {
+        if self.flow.policies.allow_cycles {
+            let mut ready = Vec::new();
+            for node_id in pending.keys() {
+                let blocked = self.flow.transitions.iter().any(|edge| {
+                    edge.to == *node_id && edge.from != *node_id && pending.contains_key(&edge.from)
+                });
+                if !blocked {
+                    ready.push(node_id.clone());
+                    if !parallel {
+                        break;
+                    }
+                }
+            }
+            return (ready, Vec::new());
+        }
         let mut ready = Vec::new();
-        for node_id in pending.keys() {
-            let blocked = self
+        let mut skipped = Vec::new();
+        for node in &self.flow.nodes {
+            if completed.contains(&node.id) {
+                continue;
+            }
+            let incoming = self
                 .flow
                 .transitions
                 .iter()
-                .any(|edge| edge.to == *node_id && pending.contains_key(&edge.from));
-            if !blocked {
-                ready.push(node_id.clone());
+                .filter(|edge| edge.to == node.id)
+                .map(|edge| edge.from.as_str())
+                .collect::<Vec<_>>();
+            let all_incoming_done = incoming.iter().all(|source| completed.contains(*source));
+            if pending.contains_key(&node.id) && all_incoming_done {
+                ready.push(node.id.clone());
                 if !parallel {
                     break;
                 }
+            } else if !pending.contains_key(&node.id) && !incoming.is_empty() && all_incoming_done {
+                skipped.push(node.id.clone());
             }
         }
-        ready
+        (ready, skipped)
     }
 
     fn check_limits(
@@ -1691,6 +2009,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parallel_join_waits_for_all_incoming_branches() {
+        let runtime = InlineRuntime::new(
+            "test-app",
+            "inline",
+            flow(
+                vec![node("start"), node("left"), node("right"), node("join")],
+                vec![
+                    TransitionSpec {
+                        from: "start".into(),
+                        to: "left".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                    TransitionSpec {
+                        from: "start".into(),
+                        to: "right".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                    TransitionSpec {
+                        from: "left".into(),
+                        to: "join".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                    TransitionSpec {
+                        from: "right".into(),
+                        to: "join".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                ],
+            ),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let result = runtime
+            .run_parallel(
+                "join-run",
+                OrchestrationValue::Integer(7),
+                &CancellationHandle::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.steps, 4);
+        assert_eq!(
+            result.output,
+            OrchestrationValue::List(vec![
+                OrchestrationValue::Integer(7),
+                OrchestrationValue::Integer(7),
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn registry_and_durable_runtime_are_idempotent() {
         let runtime = InlineRuntime::new(
             "app",
@@ -1709,6 +2078,30 @@ mod tests {
             .register_shared("shared", runtime.clone())
             .await
             .is_err());
+        let dedicated = registry
+            .dedicated(
+                "app-dedicated",
+                "dedicated",
+                flow(vec![node("echo")], vec![]),
+                NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+            )
+            .unwrap();
+        let shared_result = registry
+            .get("shared")
+            .await
+            .unwrap()
+            .run("shared-run", OrchestrationValue::text("same"))
+            .await
+            .unwrap();
+        let dedicated_result = dedicated
+            .run("dedicated-run", OrchestrationValue::text("same"))
+            .await
+            .unwrap();
+        assert_eq!(shared_result.output, dedicated_result.output);
+        assert_ne!(
+            registry.get("shared").await.unwrap().runtime_id(),
+            dedicated.runtime_id()
+        );
         let durable = DurableRuntime::new(
             runtime,
             Arc::new(MemoryCheckpointStore::default()),
@@ -1836,6 +2229,38 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("stop"));
     }
 
+    #[tokio::test]
+    async fn cycles_are_bounded_by_the_step_budget() {
+        let mut definition = flow(
+            vec![node("start"), node("loop")],
+            vec![
+                TransitionSpec {
+                    from: "start".into(),
+                    to: "loop".into(),
+                    condition: TransitionCondition::Always,
+                },
+                TransitionSpec {
+                    from: "loop".into(),
+                    to: "loop".into(),
+                    condition: TransitionCondition::Always,
+                },
+            ],
+        );
+        definition.policies.allow_cycles = true;
+        definition.policies.max_steps = 3;
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            definition,
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.run("bounded-loop", OrchestrationValue::Null).await,
+            Err(RuntimeError::StepBudgetExceeded)
+        ));
+    }
+
     struct SlowNode;
     #[async_trait]
     impl NodeExecutor for SlowNode {
@@ -1879,6 +2304,54 @@ mod tests {
         ));
     }
 
+    struct SlowThenFast {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NodeExecutor for SlowThenFast {
+        async fn execute(
+            &self,
+            _node: &NodeSpec,
+            context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(NodeOutcome::Completed {
+                output: context.input,
+                state_patch: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_retries_before_failing_the_node() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut retry_node = node("retry");
+        retry_node.timeout_ms = Some(5);
+        retry_node.max_attempts = 2;
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![retry_node], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(SlowThenFast {
+                    calls: calls.clone(),
+                }),
+            ),
+        )
+        .unwrap();
+        let result = runtime
+            .run("timeout-retry", OrchestrationValue::text("ok"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("ok"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     struct UnknownNode;
     #[async_trait]
     impl NodeExecutor for UnknownNode {
@@ -1907,6 +2380,38 @@ mod tests {
             runtime.run("unknown", OrchestrationValue::Null).await,
             Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == "payment-1"
         ));
+    }
+
+    #[tokio::test]
+    async fn durable_unknown_can_only_advance_after_explicit_resolution() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "durable",
+            flow(vec![node("remote")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(UnknownNode)),
+        )
+        .unwrap();
+        let durable = DurableRuntime::new(
+            runtime,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(MemoryIdempotencyStore::default()),
+        );
+        assert!(matches!(
+            durable
+                .run("payment-key", "payment-run", OrchestrationValue::Null)
+                .await,
+            Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == "payment-1"
+        ));
+        let resolved = durable
+            .resolve(
+                "payment-key",
+                "payment-run",
+                "payment-1",
+                OrchestrationValue::text("settled"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.output, OrchestrationValue::text("settled"));
     }
 
     #[tokio::test]
@@ -1947,16 +2452,22 @@ mod tests {
             Arc::new(MemoryIdempotencyStore::default()),
         );
         let result = durable
-            .run("resume-key", "resume-run", OrchestrationValue::text("ignored"))
+            .run(
+                "resume-key",
+                "resume-run",
+                OrchestrationValue::text("ignored"),
+            )
             .await
             .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("before"));
-        assert!(checkpoints
-            .load("resume-run")
-            .await
-            .unwrap()
-            .unwrap()
-            .completed);
+        assert!(
+            checkpoints
+                .load("resume-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .completed
+        );
     }
 
     #[tokio::test]

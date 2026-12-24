@@ -50,7 +50,9 @@ impl FileStore {
     }
 
     fn path(&self, namespace: &str, key: &str) -> PathBuf {
-        self.root.join(namespace).join(format!("{}.json", encode_key(key)))
+        self.root
+            .join(namespace)
+            .join(format!("{}.json", encode_key(key)))
     }
 
     async fn read<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, FileStoreError> {
@@ -101,7 +103,9 @@ pub struct FileCheckpointStore {
 
 impl FileCheckpointStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { store: FileStore::new(root) }
+        Self {
+            store: FileStore::new(root),
+        }
     }
 }
 
@@ -118,7 +122,10 @@ impl CheckpointStore for FileCheckpointStore {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         self.store
-            .write(&self.store.path("checkpoints", &checkpoint.run_id), &checkpoint)
+            .write(
+                &self.store.path("checkpoints", &checkpoint.run_id),
+                &checkpoint,
+            )
             .await
             .map_err(Into::into)
     }
@@ -132,11 +139,23 @@ impl CheckpointStore for FileCheckpointStore {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let path = self.store.path("checkpoints", run_id);
-        let current = self.store.read::<RunCheckpoint>(&path).await.map_err(DurableError::from)?;
-        if current.as_ref().map(|value| value.state.version).unwrap_or(0) != expected_version {
+        let current = self
+            .store
+            .read::<RunCheckpoint>(&path)
+            .await
+            .map_err(DurableError::from)?;
+        if current
+            .as_ref()
+            .map(|value| value.state.version)
+            .unwrap_or(0)
+            != expected_version
+        {
             return Err(DurableError::Conflict);
         }
-        self.store.write(&path, &checkpoint).await.map_err(Into::into)
+        self.store
+            .write(&path, &checkpoint)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -147,27 +166,48 @@ pub struct FileEventStore {
 
 impl FileEventStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { store: FileStore::new(root) }
+        Self {
+            store: FileStore::new(root),
+        }
     }
 }
 
 #[async_trait]
 impl EventStore for FileEventStore {
-    async fn append(&self, event: parrot_orchestration_runtime::OrchestrationEvent) -> Result<(), DurableError> {
+    async fn append(
+        &self,
+        event: parrot_orchestration_core::OrchestrationEvent,
+    ) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let path = self.store.path("events", &event.run_id);
-        let mut events = self.store.read::<Vec<parrot_orchestration_runtime::OrchestrationEvent>>(&path).await.map_err(DurableError::from)?.unwrap_or_default();
-        events.push(event);
-        self.store.write(&path, &events).await.map_err(Into::into)
+        let mut events = self
+            .store
+            .read::<Vec<parrot_orchestration_core::OrchestrationEvent>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        if !events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            events.push(event);
+        }
+        self.store
+            .write(&path, &events)
+            .await
+            .map_err(DurableError::from)
     }
 
-    async fn read(&self, run_id: &str) -> Result<Vec<parrot_orchestration_runtime::OrchestrationEvent>, DurableError> {
+    async fn read(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<parrot_orchestration_core::OrchestrationEvent>, DurableError> {
         self.store
             .read(&self.store.path("events", run_id))
             .await
             .map(|events| events.unwrap_or_default())
-            .map_err(Into::into)
+            .map_err(DurableError::from)
     }
 }
 
@@ -178,7 +218,9 @@ pub struct FileIdempotencyStore {
 
 impl FileIdempotencyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { store: FileStore::new(root) }
+        Self {
+            store: FileStore::new(root),
+        }
     }
 }
 
@@ -197,30 +239,57 @@ impl IdempotencyStore for FileIdempotencyStore {
         self.store
             .write(&self.store.path("idempotency", &key), &result)
             .await
-            .map_err(Into::into)?;
-        self.store.remove(&self.store.path("claims", &key)).await.map_err(Into::into)
+            .map_err(DurableError::from)?;
+        self.store
+            .remove(&self.store.path("claims", &key))
+            .await
+            .map_err(DurableError::from)
     }
 
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
-        if self.store.read::<RunResult>(&self.store.path("idempotency", key)).await.map_err(DurableError::from)?.is_some() {
+        if self
+            .store
+            .read::<RunResult>(&self.store.path("idempotency", key))
+            .await
+            .map_err(DurableError::from)?
+            .is_some()
+        {
             return Ok(false);
         }
         let path = self.store.path("claims", key);
-        if path.exists() {
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(FileStoreError::Io)
+                .map_err(DurableError::from)?;
+        }
+        if tokio::fs::try_exists(&path)
+            .await
+            .map_err(FileStoreError::Io)
+            .map_err(DurableError::from)?
+        {
             return Ok(false);
         }
-        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(FileStoreError::Io(error).into()),
         }
     }
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
-        self.store.remove(&self.store.path("claims", key)).await.map_err(Into::into)
+        self.store
+            .remove(&self.store.path("claims", key))
+            .await
+            .map_err(DurableError::from)
     }
 }
 
@@ -231,30 +300,55 @@ pub struct FileLeaseStore {
 
 impl FileLeaseStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { store: FileStore::new(root) }
+        Self {
+            store: FileStore::new(root),
+        }
     }
 }
 
 #[async_trait]
 impl LeaseStore for FileLeaseStore {
-    async fn acquire(&self, key: String, owner: String, now_unix_ms: u64, ttl_ms: u64) -> Result<Lease, DurableError> {
+    async fn acquire(
+        &self,
+        key: String,
+        owner: String,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let path = self.store.path("leases", &key);
-        if let Some(existing) = self.store.read::<Lease>(&path).await.map_err(DurableError::from)? {
+        if let Some(existing) = self
+            .store
+            .read::<Lease>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
             if existing.expires_unix_ms > now_unix_ms && existing.owner != owner {
                 return Err(DurableError::Conflict);
             }
         }
-        let lease = Lease { key, owner, expires_unix_ms: now_unix_ms.saturating_add(ttl_ms) };
-        self.store.write(&path, &lease).await.map_err(Into::into)?;
+        let lease = Lease {
+            key,
+            owner,
+            expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+        };
+        self.store
+            .write(&path, &lease)
+            .await
+            .map_err(DurableError::from)?;
         Ok(lease)
     }
 
     async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         let path = self.store.path("leases", key);
-        if let Some(existing) = self.store.read::<Lease>(&path).await.map_err(DurableError::from)? {
+        if let Some(existing) = self
+            .store
+            .read::<Lease>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
             if existing.owner == owner {
                 self.store.remove(&path).await.map_err(DurableError::from)?;
             }
@@ -270,7 +364,9 @@ pub struct FileTimerStore {
 
 impl FileTimerStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { store: FileStore::new(root) }
+        Self {
+            store: FileStore::new(root),
+        }
     }
 }
 
@@ -280,8 +376,16 @@ impl TimerStore for FileTimerStore {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let path = self.store.root.join("timers.json");
-        let mut timers = self.store.read::<Vec<TimerRecord>>(&path).await.map_err(DurableError::from)?.unwrap_or_default();
-        if timers.iter().any(|existing| existing.timer_id == timer.timer_id) {
+        let mut timers = self
+            .store
+            .read::<Vec<TimerRecord>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        if timers
+            .iter()
+            .any(|existing| existing.timer_id == timer.timer_id)
+        {
             return Err(DurableError::Conflict);
         }
         timers.push(timer);
@@ -292,9 +396,19 @@ impl TimerStore for FileTimerStore {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let path = self.store.root.join("timers.json");
-        let timers = self.store.read::<Vec<TimerRecord>>(&path).await.map_err(DurableError::from)?.unwrap_or_default();
-        let (due, remaining): (Vec<_>, Vec<_>) = timers.into_iter().partition(|timer| timer.due_unix_ms <= now_unix_ms);
-        self.store.write(&path, &remaining).await.map_err(DurableError::from)?;
+        let timers = self
+            .store
+            .read::<Vec<TimerRecord>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        let (due, remaining): (Vec<_>, Vec<_>) = timers
+            .into_iter()
+            .partition(|timer| timer.due_unix_ms <= now_unix_ms);
+        self.store
+            .write(&path, &remaining)
+            .await
+            .map_err(DurableError::from)?;
         Ok(due)
     }
 }

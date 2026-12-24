@@ -1,6 +1,7 @@
 //! Optional Parrot Actor Runtime integration for orchestration nodes.
 
 use async_trait::async_trait;
+use parrot_api::errors::ActorError;
 use parrot_api::types::BoxedActorRef;
 use parrot_orchestration_core::{
     NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationValue,
@@ -19,12 +20,22 @@ pub struct ActorNodeRequest {
     pub attempt: u32,
     pub trace_id: String,
     pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub tenant_id: String,
+    pub deadline_unix_ms: Option<u64>,
+    pub metadata: parrot_orchestration_core::Metadata,
     pub input: OrchestrationValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActorNodeResponse {
     pub output: OrchestrationValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActorNodeStreamResponse {
+    pub chunks: Vec<OrchestrationValue>,
+    pub final_output: Option<OrchestrationValue>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +50,7 @@ pub enum ActorAdapterError {
 pub enum ActorCallMode {
     Ask,
     Tell,
+    Stream,
 }
 
 pub struct ActorNodeAdapter {
@@ -79,6 +91,23 @@ impl ActorNodeAdapter {
         self.mode = ActorCallMode::Tell;
         self
     }
+
+    pub fn with_stream(mut self) -> Self {
+        self.mode = ActorCallMode::Stream;
+        self
+    }
+}
+
+fn map_actor_error(error: ActorError) -> NodeError {
+    let message = ActorAdapterError::Request(error.to_string()).to_string();
+    match error {
+        ActorError::Stopped
+        | ActorError::ActorNotFound(_)
+        | ActorError::MessageHandlingError(_)
+        | ActorError::Panic(_) => NodeError::NonRetryable(message),
+        ActorError::Timeout | ActorError::TimeoutDetail(_) => NodeError::Failed(message),
+        _ => NodeError::Failed(message),
+    }
 }
 
 #[async_trait]
@@ -88,6 +117,7 @@ impl NodeExecutor for ActorNodeAdapter {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
+        let deadline_unix_ms = context.deadline_unix_ms;
         let request = ActorNodeRequest {
             application_id: context.application_id,
             run_id: context.run_id,
@@ -96,15 +126,26 @@ impl NodeExecutor for ActorNodeAdapter {
             attempt: context.attempt,
             trace_id: context.trace.trace_id,
             span_id: context.trace.span_id,
+            parent_span_id: context.trace.parent_span_id,
+            tenant_id: context.tenant_id,
+            deadline_unix_ms,
+            metadata: context.metadata,
             input: context.input,
         };
+        let timeout = self.timeout.or_else(|| {
+            deadline_unix_ms
+                .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())))
+        });
         if self.mode == ActorCallMode::Tell {
-            self.actor
-                .deliver(Box::new(request))
-                .await
-                .map_err(|error| {
-                    NodeError::Failed(ActorAdapterError::Request(error.to_string()).to_string())
-                })?;
+            let delivery = self.actor.deliver(Box::new(request));
+            if let Some(timeout) = timeout {
+                tokio::time::timeout(timeout, delivery)
+                    .await
+                    .map_err(|_| NodeError::Failed("actor tell timed out".into()))?
+                    .map_err(map_actor_error)?;
+            } else {
+                delivery.await.map_err(map_actor_error)?;
+            }
             return Ok(NodeOutcome::Completed {
                 output: OrchestrationValue::Null,
                 state_patch: None,
@@ -112,19 +153,38 @@ impl NodeExecutor for ActorNodeAdapter {
         }
         let reply = self
             .actor
-            .send_with_timeout(Box::new(request), self.timeout)
+            .send_with_timeout(Box::new(request), timeout)
             .await
-            .map_err(|error| {
-                NodeError::Failed(ActorAdapterError::Request(error.to_string()).to_string())
+            .map_err(map_actor_error)?;
+        if self.mode == ActorCallMode::Stream {
+            let response = reply.downcast::<ActorNodeStreamResponse>().map_err(|_| {
+                NodeError::NonRetryable(ActorAdapterError::ResponseType.to_string())
             })?;
+            let ActorNodeStreamResponse {
+                chunks,
+                final_output,
+            } = *response;
+            let output = final_output.unwrap_or(OrchestrationValue::List(chunks));
+            return Ok(NodeOutcome::Completed {
+                output,
+                state_patch: None,
+            });
+        }
         let response = reply
             .downcast::<ActorNodeResponse>()
-            .map_err(|_| NodeError::Failed(ActorAdapterError::ResponseType.to_string()))?;
+            .map_err(|_| NodeError::NonRetryable(ActorAdapterError::ResponseType.to_string()))?;
         Ok(NodeOutcome::Completed {
             output: response.output,
             state_patch: None,
         })
     }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 pub struct ActorNodeBinding {

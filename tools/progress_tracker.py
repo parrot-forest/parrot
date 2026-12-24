@@ -503,10 +503,15 @@ def agent_documents(root, state):
     return docs
 
 
-def make_server(root, port=None, strict_port=False, agent_lan=None):
+def make_server(root, port=None, strict_port=False, agent_lan=None, lan=None):
     root = Path(root).resolve()
     config, _, _ = settings(root)
     host = "127.0.0.1"
+    if lan:
+        host = str(ipaddress.IPv4Address(lan))
+        networks = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        if not any(ipaddress.ip_address(host) in net for net in networks):
+            raise ValueError("LAN requires a private IPv4 interface")
     initial = load_state(root)
     networks = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
     if agent_lan:
@@ -610,6 +615,7 @@ def main():
     serve.add_argument("--port", type=int)
     serve.add_argument("--strict-port", action="store_true")
     serve.add_argument("--agent-lan", metavar="PRIVATE_IPV4")
+    serve.add_argument("--lan", metavar="PRIVATE_IPV4", help="serve the complete project on a private LAN interface")
     saved = commands.add_parser("checkpoint")
     saved.add_argument("--note", required=True)
     offline = commands.add_parser("export")
@@ -618,7 +624,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            with make_server(args.root, args.port, args.strict_port, args.agent_lan) as server:
+            if args.agent_lan and args.lan:
+                raise ValueError("--agent-lan and --lan are mutually exclusive")
+            with make_server(args.root, args.port, args.strict_port, args.agent_lan, args.lan) as server:
                 print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/PROJECT_TODO.html"), ensure_ascii=False), flush=True)
                 try:
                     server.serve_forever()

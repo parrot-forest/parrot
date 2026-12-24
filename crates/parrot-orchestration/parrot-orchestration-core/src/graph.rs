@@ -218,3 +218,102 @@ fn has_cycle(ids: &BTreeSet<&str>, edges: &[TransitionSpec]) -> bool {
     ids.iter()
         .any(|id| visit(id, edges, &mut visiting, &mut visited))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SchemaDescriptor, SchemaKind, SchemaSource};
+
+    fn schema() -> SchemaDescriptor {
+        SchemaDescriptor {
+            id: "any".into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Any,
+        }
+    }
+
+    fn node(id: &str) -> NodeSpec {
+        NodeSpec {
+            id: id.into(),
+            kind: "memory".into(),
+            version: "1".into(),
+            input_schema: schema(),
+            output_schema: schema(),
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn flow(nodes: Vec<NodeSpec>, transitions: Vec<TransitionSpec>) -> FlowDefinition {
+        FlowDefinition {
+            id: "flow".into(),
+            version: 1,
+            input_schema: schema(),
+            state_schema: schema(),
+            output_schema: schema(),
+            nodes,
+            transitions,
+            policies: ExecutionPolicies::default(),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_node_contracts() {
+        let mut empty_id = node("node");
+        empty_id.id.clear();
+        assert_eq!(
+            flow(vec![empty_id], vec![]).validate(),
+            Err(FlowError::EmptyNodeId)
+        );
+        let mut empty_kind = node("node");
+        empty_kind.kind.clear();
+        assert_eq!(
+            flow(vec![empty_kind], vec![]).validate(),
+            Err(FlowError::EmptyNodeKind)
+        );
+        let mut no_attempts = node("node");
+        no_attempts.max_attempts = 0;
+        assert_eq!(
+            flow(vec![no_attempts], vec![]).validate(),
+            Err(FlowError::ZeroAttempts("node".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_cycles_by_default_and_allows_explicit_cycle_policy() {
+        let mut cyclic = flow(
+            vec![node("a"), node("b")],
+            vec![
+                TransitionSpec {
+                    from: "a".into(),
+                    to: "b".into(),
+                    condition: TransitionCondition::Always,
+                },
+                TransitionSpec {
+                    from: "b".into(),
+                    to: "a".into(),
+                    condition: TransitionCondition::Always,
+                },
+            ],
+        );
+        assert_eq!(cyclic.validate(), Err(FlowError::Cycle));
+        cyclic.policies.allow_cycles = true;
+        assert!(cyclic.validate().is_ok());
+    }
+
+    #[test]
+    fn entry_nodes_are_stable_in_definition_order() {
+        let flow = flow(vec![node("second"), node("first")], vec![]);
+        assert_eq!(
+            flow.entry_nodes()
+                .into_iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second", "first"]
+        );
+    }
+}

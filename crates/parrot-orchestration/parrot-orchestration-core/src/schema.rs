@@ -64,6 +64,48 @@ impl SchemaDescriptor {
         Self::native(id, 1, SchemaKind::Any)
     }
 
+    pub fn scheme(
+        id: impl Into<String>,
+        version: u64,
+        datum: Vec<u8>,
+        kind: SchemaKind,
+    ) -> Result<Self, SchemaError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(SchemaError::EmptyId);
+        }
+        if version == 0 {
+            return Err(SchemaError::ZeroVersion);
+        }
+        Ok(Self {
+            id,
+            version,
+            source: SchemaSource::SchemeDatum(datum),
+            kind,
+        })
+    }
+
+    pub fn json_projection(
+        id: impl Into<String>,
+        version: u64,
+        schema: serde_json::Value,
+        kind: SchemaKind,
+    ) -> Result<Self, SchemaError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(SchemaError::EmptyId);
+        }
+        if version == 0 {
+            return Err(SchemaError::ZeroVersion);
+        }
+        Ok(Self {
+            id,
+            version,
+            source: SchemaSource::JsonProjection(schema),
+            kind,
+        })
+    }
+
     pub fn validate(&self, value: &OrchestrationValue) -> Result<(), SchemaError> {
         if let SchemaSource::JsonProjection(schema) = &self.source {
             validate_json_schema(schema, value).map_err(|_| SchemaError::InvalidValue {

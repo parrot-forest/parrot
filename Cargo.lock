@@ -2366,6 +2366,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-orchestration-durable"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "parrot-orchestration-parrot-adapter"
 version = "0.1.0"
 dependencies = [

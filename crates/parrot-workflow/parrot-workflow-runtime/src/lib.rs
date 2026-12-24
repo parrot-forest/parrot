@@ -8,7 +8,7 @@ use parrot_orchestration_runtime::{
     InlineRuntime, NodeError, NodeExecutor, NodeRegistry, RuntimeError,
 };
 use parrot_workflow_core::{
-    WorkflowDefinition, ACTIVITY, COMPENSATION, HUMAN_TASK, TIMER, WAIT_EVENT,
+    WorkflowDefinition, ACTIVITY, COMPENSATION, HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -362,5 +362,60 @@ mod tests {
         assert!(
             matches!(outcome, NodeOutcome::Waiting(WaitHandle { key, .. }) if key == "order-1")
         );
+    }
+
+    #[tokio::test]
+    async fn subflow_node_runs_a_child_workflow() {
+        let child_definition = WorkflowDefinition {
+            id: "child-flow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "child-flow".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("child", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let child = Arc::new(
+            WorkflowRuntime::new(child_definition, workflow_registry(Arc::new(Identity))).unwrap(),
+        );
+        let parent_definition = WorkflowDefinition {
+            id: "parent-flow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "parent-flow".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("child", SUBFLOW, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let parent = WorkflowRuntime::new(
+            parent_definition,
+            workflow_registry_with_subflow(Arc::new(Identity), child),
+        )
+        .unwrap();
+        let result = parent
+            .run("parent-run", OrchestrationValue::text("nested"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("nested"));
     }
 }

@@ -55,6 +55,8 @@ pub enum ValueError {
     Bytes,
     #[error("number must be finite")]
     NonFiniteNumber,
+    #[error("media must contain exactly one URI or inline byte payload")]
+    MediaSource,
 }
 
 impl OrchestrationValue {
@@ -88,6 +90,9 @@ impl OrchestrationValue {
         match self {
             Self::Number(number) if !number.is_finite() => Err(ValueError::NonFiniteNumber),
             Self::Media(media) if media.media_type.trim().is_empty() => Err(ValueError::Bytes),
+            Self::Media(media) if media.uri.is_none() == media.bytes.is_none() => {
+                Err(ValueError::MediaSource)
+            }
             Self::List(values) => values
                 .iter()
                 .try_for_each(|value| value.validate_inner(depth + 1, nodes, limits)),
@@ -96,5 +101,44 @@ impl OrchestrationValue {
                 .try_for_each(|value| value.validate_inner(depth + 1, nodes, limits)),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_requires_one_transport_and_preserves_multimedia_types() {
+        let image = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: Some("https://media.example/image.png".into()),
+            bytes: None,
+            metadata: BTreeMap::new(),
+        });
+        assert!(image.validate(ValueLimits::default()).is_ok());
+        let invalid = OrchestrationValue::Media(MediaValue {
+            media_type: "video/mp4".into(),
+            uri: None,
+            bytes: None,
+            metadata: BTreeMap::new(),
+        });
+        assert_eq!(
+            invalid.validate(ValueLimits::default()),
+            Err(ValueError::MediaSource)
+        );
+    }
+
+    #[test]
+    fn nested_values_obey_depth_and_node_limits() {
+        let value = OrchestrationValue::List(vec![OrchestrationValue::text("x")]);
+        assert_eq!(
+            value.validate(ValueLimits {
+                max_depth: 0,
+                max_nodes: 10,
+                max_encoded_bytes: 100,
+            }),
+            Err(ValueError::Depth)
+        );
     }
 }
