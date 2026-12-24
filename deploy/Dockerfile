@@ -16,6 +16,7 @@ COPY crates/ crates/
 COPY tools/ tools/
 COPY apps/ apps/
 COPY vendor/ vendor/
+COPY interop/scheme/ interop/scheme/
 
 # 静态偏好构建（release；目标仅节点 crate 链）
 RUN cargo build --locked --release -p parrot-node
