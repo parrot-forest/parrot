@@ -6,19 +6,90 @@
 use async_trait::async_trait;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent,
-    OrchestrationValue,
+    OrchestrationValue, TraceContext,
 };
 use parrot_orchestration_runtime::{
-    CancellationHandle, EventBus, InlineRuntime, NodeError, NodeExecutor, RuntimeError,
+    CancellationHandle, EventBus, InlineRuntime, NodeError, NodeExecutor, RunContextOverrides,
+    RuntimeError,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const SCHEME_PROTOCOL_VERSION: u16 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeDatum {
     pub encoding: String,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SchemeMessageKind {
+    Invoke,
+    Run,
+    Cancel,
+    Observe,
+    Event,
+}
+
+/// Stable transport envelope. The payload remains an opaque Scheme datum so
+/// the VM can evolve its representation without changing the Rust ABI.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SchemeWireEnvelope {
+    pub protocol_version: u16,
+    pub request_id: String,
+    pub kind: SchemeMessageKind,
+    pub application_id: String,
+    pub tenant_id: String,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub trace: TraceContext,
+    pub deadline_unix_ms: Option<u64>,
+    pub capabilities: CapabilitySet,
+    pub budget: BudgetSnapshot,
+    pub payload: SchemeDatum,
+}
+
+impl SchemeWireEnvelope {
+    pub fn validate(&self) -> Result<(), SchemeApiError> {
+        if self.protocol_version != SCHEME_PROTOCOL_VERSION {
+            return Err(SchemeApiError::ProtocolVersion {
+                expected: SCHEME_PROTOCOL_VERSION,
+                received: self.protocol_version,
+            });
+        }
+        if self.request_id.trim().is_empty()
+            || self.application_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
+        {
+            return Err(SchemeApiError::Rejected(
+                "wire request_id, application_id and tenant_id must not be empty".into(),
+            ));
+        }
+        if self.budget.max_steps == 0
+            || self.budget.max_wall_time_ms == 0
+            || self.budget.consumed_steps > self.budget.max_steps
+            || self.budget.consumed_wall_time_ms > self.budget.max_wall_time_ms
+        {
+            return Err(SchemeApiError::BudgetInvalid(
+                "wire budget must be non-zero and within its limits".into(),
+            ));
+        }
+        self.payload.validate()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, SchemeApiError> {
+        self.validate()?;
+        serde_json::to_vec(self).map_err(|error| SchemeApiError::Decode(error.to_string()))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SchemeApiError> {
+        let envelope: Self = serde_json::from_slice(bytes)
+            .map_err(|error| SchemeApiError::Decode(error.to_string()))?;
+        envelope.validate()?;
+        Ok(envelope)
+    }
 }
 
 impl SchemeDatum {
@@ -103,6 +174,8 @@ pub enum SchemeApiError {
     Cancelled,
     #[error("scheme call deadline exceeded")]
     DeadlineExceeded,
+    #[error("scheme protocol version mismatch: expected {expected}, received {received}")]
+    ProtocolVersion { expected: u16, received: u16 },
     #[error("scheme reply call id does not match request")]
     CallIdMismatch,
     #[error("scheme run id is already registered: {0}")]
@@ -126,9 +199,12 @@ pub enum SchemeApiError {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeRunRequest {
     pub application_id: String,
+    pub tenant_id: String,
     pub run_id: String,
     pub input: SchemeDatum,
     pub flow_version: u64,
+    pub trace: TraceContext,
+    pub deadline_unix_ms: Option<u64>,
     pub capabilities: CapabilitySet,
     pub budget: BudgetSnapshot,
 }
@@ -172,6 +248,7 @@ pub trait SchemeHost: Send + Sync {
 struct SchemeRunEntry {
     input: SchemeDatum,
     flow_version: u64,
+    context: RunContextOverrides,
     capabilities: Option<CapabilitySet>,
     budget: Option<BudgetSnapshot>,
     cancellation: Option<CancellationHandle>,
@@ -187,7 +264,6 @@ struct SchemeRunEntry {
 #[derive(Clone)]
 pub struct InlineSchemeHost {
     runtime: Arc<InlineRuntime>,
-    event_bus: EventBus,
     allowed_capabilities: CapabilitySet,
     procedures: Arc<RwLock<BTreeMap<String, Arc<dyn SchemeProcedure>>>>,
     active_calls: Arc<tokio::sync::RwLock<BTreeMap<String, CancellationHandle>>>,
@@ -203,7 +279,6 @@ impl InlineSchemeHost {
             .with_capabilities(allowed_capabilities.clone());
         Self {
             runtime: Arc::new(runtime),
-            event_bus,
             allowed_capabilities,
             procedures: Arc::new(RwLock::new(BTreeMap::new())),
             active_calls: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
@@ -272,19 +347,6 @@ impl InlineSchemeHost {
             .or_default()
             .push(event);
     }
-
-    async fn drain_runtime_events(
-        &self,
-        run_id: &str,
-        receiver: &mut tokio::sync::broadcast::Receiver<OrchestrationEvent>,
-    ) {
-        while let Ok(event) = receiver.try_recv() {
-            if event.run_id == run_id {
-                self.append_event(run_id, SchemeHostEvent::Orchestration(event))
-                    .await;
-            }
-        }
-    }
 }
 
 fn runtime_error_code(error: &RuntimeError) -> &'static str {
@@ -342,13 +404,14 @@ impl SchemeHost for InlineSchemeHost {
             .cloned()
             .ok_or_else(|| SchemeApiError::ProcedureNotFound(call.procedure.clone()))?;
         let call_id = call.call_id.clone();
+        let event_run_id = call.context.run_id.clone();
         let cancellation = CancellationHandle::new();
         self.active_calls
             .write()
             .await
             .insert(call_id.clone(), cancellation.clone());
         self.append_event(
-            call_id.split(':').next().unwrap_or(&call_id),
+            &event_run_id,
             SchemeHostEvent::CallStarted {
                 call_id: call_id.clone(),
             },
@@ -376,7 +439,7 @@ impl SchemeHost for InlineSchemeHost {
         match &result {
             Ok(_) => {
                 self.append_event(
-                    call_id.split(':').next().unwrap_or(&call_id),
+                    &event_run_id,
                     SchemeHostEvent::CallCompleted {
                         call_id: call_id.clone(),
                     },
@@ -385,7 +448,7 @@ impl SchemeHost for InlineSchemeHost {
             }
             Err(SchemeApiError::Cancelled) => {
                 self.append_event(
-                    call_id.split(':').next().unwrap_or(&call_id),
+                    &event_run_id,
                     SchemeHostEvent::CallCancelled {
                         call_id: call_id.clone(),
                     },
@@ -465,6 +528,7 @@ impl SchemeHost for InlineSchemeHost {
             SchemeRunEntry {
                 input,
                 flow_version: self.runtime.flow().version,
+                context: RunContextOverrides::default(),
                 capabilities: None,
                 budget: None,
                 cancellation: None,
@@ -513,12 +577,32 @@ impl SchemeHost for InlineSchemeHost {
             ));
         }
         let input = Self::decode_datum(&request.input)?;
+        if request.tenant_id.trim().is_empty() {
+            return Err(SchemeApiError::Rejected(
+                "scheme run tenant_id must not be empty".into(),
+            ));
+        }
+        let context = RunContextOverrides {
+            tenant_id: request.tenant_id.clone(),
+            trace: request.trace.clone(),
+            deadline_unix_ms: request.deadline_unix_ms,
+            metadata: Default::default(),
+        };
         let mut runs = self.runs.write().await;
         let mut emit_started = false;
         if let Some(existing) = runs.get(&request.run_id) {
             if existing.input != request.input || existing.flow_version != request.flow_version {
                 return Err(SchemeApiError::Rejected(
                     "run id is bound to a different input or version".into(),
+                ));
+            }
+            if existing.context != context
+                && (existing.capabilities.is_some()
+                    || existing.budget.is_some()
+                    || existing.result.is_some())
+            {
+                return Err(SchemeApiError::Rejected(
+                    "run id is bound to a different tenant, trace or deadline".into(),
                 ));
             }
             if let Some(result) = &existing.result {
@@ -541,6 +625,7 @@ impl SchemeHost for InlineSchemeHost {
                 SchemeRunEntry {
                     input: request.input.clone(),
                     flow_version: request.flow_version,
+                    context: context.clone(),
                     capabilities: None,
                     budget: None,
                     cancellation: None,
@@ -566,6 +651,7 @@ impl SchemeHost for InlineSchemeHost {
             }
             entry.capabilities = Some(request.capabilities.clone());
             entry.budget = Some(request.budget.clone());
+            entry.context = context.clone();
             entry.cancellation = Some(cancellation.clone());
         }
         drop(runs);
@@ -581,23 +667,30 @@ impl SchemeHost for InlineSchemeHost {
             .await;
         }
 
-        let mut receiver = self.event_bus.subscribe();
         let runtime = self
             .runtime
             .as_ref()
             .clone()
             .with_capabilities(request.capabilities.clone());
         let result = runtime
-            .run_with_cancel_and_budget(
+            .run_with_cancel_and_budget_context(
                 request.run_id.clone(),
                 input,
                 &cancellation,
                 false,
                 request.budget.clone(),
+                context,
             )
             .await;
-        self.drain_runtime_events(&request.run_id, &mut receiver)
-            .await;
+        if let Ok(result) = &result {
+            for event in &result.events {
+                self.append_event(
+                    &request.run_id,
+                    SchemeHostEvent::Orchestration(event.clone()),
+                )
+                .await;
+            }
+        }
         let reply = Self::encode_reply(request.run_id.clone(), result)?;
         match &reply.error {
             None => {
@@ -792,6 +885,106 @@ mod tests {
         assert!(matches!(outcome, NodeOutcome::Completed { .. }));
     }
 
+    #[tokio::test]
+    async fn invoke_events_use_context_run_id_when_call_id_contains_colons() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
+            CapabilitySet::default().grant("test"),
+        )
+        .with_procedure("echo", Arc::new(Echo))
+        .unwrap();
+        let run_id = "tenant:run:42";
+        let reply = host
+            .invoke(SchemeCall {
+                call_id: format!("{run_id}:call"),
+                procedure: "echo".into(),
+                context: NodeContext {
+                    application_id: "scheme-app".into(),
+                    runtime_id: "scheme-runtime".into(),
+                    flow_version: 1,
+                    tenant_id: "tenant".into(),
+                    run_id: run_id.into(),
+                    node_id: "node".into(),
+                    step_id: "step".into(),
+                    attempt: 1,
+                    input: OrchestrationValue::text("ok"),
+                    state: parrot_orchestration_core::RunState::new(OrchestrationValue::text("ok")),
+                    metadata: Default::default(),
+                    capabilities: CapabilitySet::default().grant("test"),
+                    budget: BudgetSnapshot::new(10, 1_000),
+                    trace: Default::default(),
+                    deadline_unix_ms: Some(123),
+                },
+                flow_version: 1,
+                input_datum: SchemeDatum::new(
+                    serde_json::to_vec(&OrchestrationValue::text("ok")).unwrap(),
+                ),
+                deadline_unix_ms: Some(123),
+                capability: "test".into(),
+                capabilities: CapabilitySet::default().grant("test"),
+                budget: BudgetSnapshot::new(10, 1_000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.output, Some(OrchestrationValue::text("ok")));
+        let events = host.observe_run(run_id).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SchemeHostEvent::CallStarted { call_id } if call_id.ends_with(":call")
+        )));
+    }
+
+    #[test]
+    fn wire_envelope_round_trips_and_rejects_unknown_protocols() {
+        let envelope = SchemeWireEnvelope {
+            protocol_version: SCHEME_PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            kind: SchemeMessageKind::Run,
+            application_id: "scheme-app".into(),
+            tenant_id: "tenant".into(),
+            run_id: Some("run-1".into()),
+            node_id: None,
+            trace: Default::default(),
+            deadline_unix_ms: None,
+            capabilities: CapabilitySet::default().grant("workflow.execute"),
+            budget: BudgetSnapshot::new(10, 1_000),
+            payload: SchemeDatum::new(vec![1, 2, 3]),
+        };
+        let encoded = envelope.encode().unwrap();
+        assert_eq!(SchemeWireEnvelope::decode(&encoded).unwrap(), envelope);
+        let mut invalid = envelope;
+        invalid.protocol_version = 99;
+        assert!(matches!(
+            invalid.encode(),
+            Err(SchemeApiError::ProtocolVersion { .. })
+        ));
+        let mut missing_tenant = SchemeWireEnvelope {
+            protocol_version: SCHEME_PROTOCOL_VERSION,
+            request_id: "request-2".into(),
+            kind: SchemeMessageKind::Run,
+            application_id: "scheme-app".into(),
+            tenant_id: String::new(),
+            run_id: None,
+            node_id: None,
+            trace: Default::default(),
+            deadline_unix_ms: None,
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(1, 1),
+            payload: SchemeDatum::new(vec![]),
+        };
+        assert!(matches!(
+            missing_tenant.validate(),
+            Err(SchemeApiError::Rejected(_))
+        ));
+        missing_tenant.tenant_id = "tenant".into();
+        assert!(missing_tenant.validate().is_ok());
+        missing_tenant.budget = BudgetSnapshot::default();
+        assert!(matches!(
+            missing_tenant.validate(),
+            Err(SchemeApiError::BudgetInvalid(_))
+        ));
+    }
+
     fn any_schema(id: &str) -> SchemaDescriptor {
         SchemaDescriptor {
             id: id.into(),
@@ -846,9 +1039,12 @@ mod tests {
         let reply = host
             .run(SchemeRunRequest {
                 application_id: "scheme-app".into(),
+                tenant_id: "tenant".into(),
                 run_id: "host-run".into(),
                 input,
                 flow_version: 1,
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
                 capabilities: CapabilitySet::default().grant("workflow.execute"),
                 budget: BudgetSnapshot::new(1_000, 60_000),
             })
@@ -858,11 +1054,14 @@ mod tests {
         let replay = host
             .run(SchemeRunRequest {
                 application_id: "scheme-app".into(),
+                tenant_id: "tenant".into(),
                 run_id: "host-run".into(),
                 input: SchemeDatum::new(
                     serde_json::to_vec(&OrchestrationValue::text("hello")).unwrap(),
                 ),
                 flow_version: 1,
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
                 capabilities: CapabilitySet::default().grant("workflow.execute"),
                 budget: BudgetSnapshot::new(1_000, 60_000),
             })
@@ -879,14 +1078,48 @@ mod tests {
         let denied = host
             .run(SchemeRunRequest {
                 application_id: "scheme-app".into(),
+                tenant_id: "tenant".into(),
                 run_id: "denied-run".into(),
                 input: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
                 flow_version: 1,
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
                 capabilities: CapabilitySet::default().grant("billing.write"),
                 budget: BudgetSnapshot::new(1_000, 60_000),
             })
             .await;
         assert!(matches!(denied, Err(SchemeApiError::CapabilityDenied(_))));
+    }
+
+    #[tokio::test]
+    async fn scheme_observation_preserves_colon_delimited_run_ids_and_runtime_events() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
+            CapabilitySet::default().grant("workflow.execute"),
+        );
+        let run_id = "tenant:run:42";
+        let reply = host
+            .run(SchemeRunRequest {
+                application_id: "scheme-app".into(),
+                tenant_id: "tenant".into(),
+                run_id: run_id.into(),
+                input: SchemeDatum::new(
+                    serde_json::to_vec(&OrchestrationValue::text("hello")).unwrap(),
+                ),
+                flow_version: 1,
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                capabilities: CapabilitySet::default().grant("workflow.execute"),
+                budget: BudgetSnapshot::new(10, 5_000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.output, Some(OrchestrationValue::text("hello")));
+        let events = host.observe_run(run_id).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SchemeHostEvent::Orchestration(event) if event.run_id == run_id
+        )));
     }
 
     struct Slow;
@@ -913,9 +1146,12 @@ mod tests {
         );
         let request = SchemeRunRequest {
             application_id: "scheme-app".into(),
+            tenant_id: "tenant".into(),
             run_id: "cancel-run".into(),
             input: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
             flow_version: 1,
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
             capabilities: CapabilitySet::default().grant("workflow.execute"),
             budget: BudgetSnapshot::new(1_000, 60_000),
         };
@@ -990,6 +1226,48 @@ mod tests {
         assert!(matches!(
             running.await.unwrap(),
             Err(SchemeApiError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn inline_scheme_host_enforces_procedure_deadline() {
+        let host = InlineSchemeHost::new(
+            host_runtime(Arc::new(MemoryNode::new(|context| Ok(context.input)))),
+            CapabilitySet::default().grant("workflow.execute"),
+        )
+        .with_procedure("blocking", Arc::new(BlockingProcedure))
+        .unwrap();
+        let now = super::now_unix_ms();
+        let call = SchemeCall {
+            call_id: "deadline-run:call".into(),
+            procedure: "blocking".into(),
+            context: NodeContext {
+                application_id: "scheme-app".into(),
+                runtime_id: "scheme-runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant".into(),
+                run_id: "deadline-run".into(),
+                node_id: "node".into(),
+                step_id: "step".into(),
+                attempt: 1,
+                input: OrchestrationValue::Null,
+                state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+                metadata: Default::default(),
+                capabilities: CapabilitySet::default().grant("workflow.execute"),
+                budget: BudgetSnapshot::new(10, 60_000),
+                trace: Default::default(),
+                deadline_unix_ms: Some(now.saturating_add(10)),
+            },
+            flow_version: 1,
+            input_datum: SchemeDatum::new(serde_json::to_vec(&OrchestrationValue::Null).unwrap()),
+            deadline_unix_ms: Some(now.saturating_add(10)),
+            capability: "workflow.execute".into(),
+            capabilities: CapabilitySet::default().grant("workflow.execute"),
+            budget: BudgetSnapshot::new(10, 60_000),
+        };
+        assert!(matches!(
+            host.invoke(call).await,
+            Err(SchemeApiError::DeadlineExceeded)
         ));
     }
 }

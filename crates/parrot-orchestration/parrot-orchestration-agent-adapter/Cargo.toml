@@ -13,3 +13,10 @@ parrot-orchestration-core = { path = "../parrot-orchestration-core" }
 parrot-orchestration-runtime = { path = "../parrot-orchestration-runtime" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+parrot-decision-core = { path = "../../parrot-decision/parrot-decision-core" }
+parrot-decision-runtime = { path = "../../parrot-decision/parrot-decision-runtime" }
+parrot-workflow-core = { path = "../../parrot-workflow/parrot-workflow-core" }
+parrot-workflow-runtime = { path = "../../parrot-workflow/parrot-workflow-runtime" }

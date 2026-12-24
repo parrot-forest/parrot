@@ -4,11 +4,12 @@
 //! Agent crates.
 
 use async_trait::async_trait;
-use parrot_agent_core::AgentValue;
-use parrot_agent_runtime::GraphRunner;
+use parrot_agent_core::{AgentValue, Metadata as AgentMetadata, TraceContext as AgentTraceContext};
+use parrot_agent_runtime::{CancellationFlag as AgentCancellationFlag, GraphRunner, RunOverrides};
 use parrot_orchestration_core::{NodeContext, NodeOutcome, NodeSpec, OrchestrationValue};
-use parrot_orchestration_runtime::{NodeError, NodeExecutor};
+use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentActivityError {
@@ -35,15 +36,98 @@ impl AgentActivity {
 impl NodeExecutor for AgentActivity {
     async fn execute(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        let input = to_agent_value(context.input).map_err(|e| NodeError::Failed(e.to_string()))?;
-        let result = self
-            .runner
-            .run(context.run_id.clone(), input)
+        self.execute_with_cancel(node, context, &CancellationHandle::new())
             .await
-            .map_err(|e| NodeError::Failed(AgentActivityError::Agent(e.to_string()).to_string()))?;
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let input = to_agent_value(context.input).map_err(|e| NodeError::Failed(e.to_string()))?;
+        let mut metadata = context
+            .metadata
+            .into_iter()
+            .map(|(key, value)| to_agent_value(value).map(|value| (key, value)))
+            .collect::<Result<AgentMetadata, _>>()
+            .map_err(|error| NodeError::Failed(error.to_string()))?;
+        metadata.insert(
+            "parrot.application_id".into(),
+            AgentValue::Text(context.application_id),
+        );
+        metadata.insert(
+            "parrot.runtime_id".into(),
+            AgentValue::Text(context.runtime_id),
+        );
+        metadata.insert(
+            "parrot.tenant_id".into(),
+            AgentValue::Text(context.tenant_id),
+        );
+        metadata.insert("parrot.node_id".into(), AgentValue::Text(context.node_id));
+        metadata.insert("parrot.step_id".into(), AgentValue::Text(context.step_id));
+
+        let now_ms = now_unix_ms();
+        let remaining_steps = context
+            .budget
+            .max_steps
+            .checked_sub(context.budget.consumed_steps);
+        let remaining_budget_ms = context
+            .budget
+            .max_wall_time_ms
+            .checked_sub(context.budget.consumed_wall_time_ms);
+        let remaining_deadline_ms = context
+            .deadline_unix_ms
+            .map(|deadline| deadline.saturating_sub(now_ms));
+        let remaining_wall_time_ms = match (remaining_budget_ms, remaining_deadline_ms) {
+            (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
+            (Some(budget), None) => Some(budget),
+            (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        };
+        if remaining_steps == Some(0) || remaining_wall_time_ms == Some(0) {
+            return Err(NodeError::Failed(
+                AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
+            ));
+        }
+
+        let overrides = RunOverrides {
+            trace: Some(AgentTraceContext {
+                trace_id: context.trace.trace_id,
+                span_id: context.trace.span_id,
+                // The Agent graph is a child of the current orchestration
+                // node. GraphRunner will use this span as the child node's
+                // parent, preserving the full application trace hierarchy.
+                parent_span_id: None,
+            }),
+            metadata,
+            max_steps: remaining_steps,
+            max_wall_time_ms: remaining_wall_time_ms,
+        };
+        let agent_cancellation = AgentCancellationFlag::new();
+        let run = self.runner.run_with_context(
+            context.run_id.clone(),
+            input,
+            &agent_cancellation,
+            overrides,
+        );
+        tokio::pin!(run);
+        let mut cancellation_signal = cancellation.subscribe();
+        let result = tokio::select! {
+            result = &mut run => result,
+            _ = cancellation_signal.wait_for(|cancelled| *cancelled) => {
+                agent_cancellation.cancel();
+                return Err(NodeError::Cancelled);
+            }
+        };
+        let result = result.map_err(|error| match error {
+            parrot_agent_runtime::RuntimeError::Cancelled(_) => NodeError::Cancelled,
+            error => NodeError::Failed(AgentActivityError::Agent(error.to_string()).to_string()),
+        })?;
         let output =
             from_agent_value(result.output).map_err(|e| NodeError::Failed(e.to_string()))?;
         Ok(NodeOutcome::Completed {
@@ -51,6 +135,13 @@ impl NodeExecutor for AgentActivity {
             state_patch: None,
         })
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn to_agent_value(value: OrchestrationValue) -> Result<AgentValue, AgentActivityError> {

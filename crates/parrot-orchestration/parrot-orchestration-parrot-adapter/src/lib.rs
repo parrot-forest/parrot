@@ -45,6 +45,14 @@ pub struct ActorNodeStreamResponse {
 pub enum ActorAdapterError {
     #[error("actor request failed: {0}")]
     Request(String),
+    #[error("actor mailbox is full or applying backpressure: {0}")]
+    MailboxFull(String),
+    #[error("actor mailbox is closed: {0}")]
+    MailboxClosed(String),
+    #[error("actor request timed out")]
+    Timeout,
+    #[error("actor request was cancelled")]
+    Cancelled,
     #[error("actor response type mismatch")]
     ResponseType,
 }
@@ -102,10 +110,26 @@ impl ActorNodeAdapter {
 }
 
 fn map_actor_error(error: ActorError) -> NodeError {
-    let message = ActorAdapterError::Request(error.to_string()).to_string();
+    let raw = error.to_string();
+    let normalized = raw.to_ascii_lowercase();
+    if normalized.contains("cancel") {
+        return NodeError::Cancelled;
+    }
+    if normalized.contains("timeout") {
+        return NodeError::Failed(ActorAdapterError::Timeout.to_string());
+    }
+    if normalized.contains("full")
+        || normalized.contains("capacity")
+        || normalized.contains("backpressure")
+    {
+        return NodeError::Failed(ActorAdapterError::MailboxFull(raw).to_string());
+    }
+    if normalized.contains("closed") || matches!(&error, ActorError::Stopped) {
+        return NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string());
+    }
+    let message = ActorAdapterError::Request(raw).to_string();
     match error {
-        ActorError::Stopped
-        | ActorError::ActorNotFound(_)
+        ActorError::ActorNotFound(_)
         | ActorError::MessageHandlingError(_)
         | ActorError::Panic(_) => NodeError::NonRetryable(message),
         ActorError::Timeout | ActorError::TimeoutDetail(_) => NodeError::Failed(message),

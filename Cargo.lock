@@ -2350,10 +2350,15 @@ dependencies = [
  "async-trait",
  "parrot-agent-core",
  "parrot-agent-runtime",
+ "parrot-decision-core",
+ "parrot-decision-runtime",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
+ "parrot-workflow-core",
+ "parrot-workflow-runtime",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2383,6 +2388,7 @@ dependencies = [
 name = "parrot-orchestration-parrot-adapter"
 version = "0.1.0"
 dependencies = [
+ "actix",
  "async-trait",
  "parrot-actor",
  "parrot-api",

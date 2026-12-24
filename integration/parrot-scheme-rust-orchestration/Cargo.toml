@@ -1,0 +1,23 @@
+[package]
+name = "parrot-scheme-rust-orchestration-integration"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep this validation fixture independent from the parent workspace.
+[workspace]
+
+[patch.crates-io]
+num-bigint = { path = "../../../../project/parrot-scheme-rust/third_party/num-bigint-0.4.8" }
+
+# This fixture deliberately lives outside the Parrot workspace. The Scheme VM
+# remains an external host and is resolved from the sibling source checkout.
+[dependencies]
+async-trait = "0.1"
+parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parrot-orchestration-runtime" }
+parrot-orchestration-scheme-api = { path = "../../crates/parrot-orchestration/parrot-orchestration-scheme-api" }
+parrot-scheme-rust = { path = "../../../../project/parrot-scheme-rust/crates/scheme" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+

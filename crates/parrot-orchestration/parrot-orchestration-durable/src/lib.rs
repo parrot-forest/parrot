@@ -36,6 +36,16 @@ struct FileStore {
     lock: Arc<Mutex<()>>,
 }
 
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -47,6 +57,40 @@ impl FileStore {
     async fn ensure_root(&self) -> Result<(), FileStoreError> {
         tokio::fs::create_dir_all(self.root.as_path()).await?;
         Ok(())
+    }
+
+    async fn acquire_file_lock(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<FileLockGuard, FileStoreError> {
+        let lock_dir = self.root.join(".locks");
+        tokio::fs::create_dir_all(&lock_dir).await?;
+        let path = lock_dir.join(format!(
+            "{}.lock",
+            encode_key(&format!("{namespace}:{key}"))
+        ));
+        for _ in 0..200 {
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await
+            {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(FileLockGuard { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(FileStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "file store lock acquisition timed out",
+        )))
     }
 
     fn path(&self, namespace: &str, key: &str) -> PathBuf {
@@ -121,6 +165,11 @@ impl CheckpointStore for FileCheckpointStore {
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("checkpoints", &checkpoint.run_id)
+            .await
+            .map_err(DurableError::from)?;
         self.store
             .write(
                 &self.store.path("checkpoints", &checkpoint.run_id),
@@ -138,6 +187,11 @@ impl CheckpointStore for FileCheckpointStore {
     ) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("checkpoints", run_id)
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.path("checkpoints", run_id);
         let current = self
             .store
@@ -180,6 +234,11 @@ impl EventStore for FileEventStore {
     ) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("events", &event.run_id)
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.path("events", &event.run_id);
         let mut events = self
             .store
@@ -236,6 +295,11 @@ impl IdempotencyStore for FileIdempotencyStore {
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", &key)
+            .await
+            .map_err(DurableError::from)?;
         self.store
             .write(&self.store.path("idempotency", &key), &result)
             .await
@@ -249,6 +313,11 @@ impl IdempotencyStore for FileIdempotencyStore {
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", key)
+            .await
+            .map_err(DurableError::from)?;
         if self
             .store
             .read::<RunResult>(&self.store.path("idempotency", key))
@@ -286,6 +355,11 @@ impl IdempotencyStore for FileIdempotencyStore {
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", key)
+            .await
+            .map_err(DurableError::from)?;
         self.store
             .remove(&self.store.path("claims", key))
             .await
@@ -317,6 +391,11 @@ impl LeaseStore for FileLeaseStore {
     ) -> Result<Lease, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("leases", &key)
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.path("leases", &key);
         if let Some(existing) = self
             .store
@@ -342,6 +421,11 @@ impl LeaseStore for FileLeaseStore {
 
     async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("leases", key)
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.path("leases", key);
         if let Some(existing) = self
             .store
@@ -375,6 +459,11 @@ impl TimerStore for FileTimerStore {
     async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("timers", "all")
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.root.join("timers.json");
         let mut timers = self
             .store
@@ -395,6 +484,11 @@ impl TimerStore for FileTimerStore {
     async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("timers", "all")
+            .await
+            .map_err(DurableError::from)?;
         let path = self.store.root.join("timers.json");
         let timers = self
             .store
@@ -416,7 +510,8 @@ impl TimerStore for FileTimerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parrot_orchestration_core::{OrchestrationEvent, OrchestrationValue};
+    use parrot_orchestration_core::{OrchestrationEvent, OrchestrationValue, RunState};
+    use parrot_orchestration_runtime::{CheckpointStatus, RunCheckpoint};
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -440,5 +535,61 @@ mod tests {
         assert!(!idempotency.claim("key").await.unwrap());
         idempotency.release("key").await.unwrap();
         assert!(idempotency.claim("key").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn file_checkpoint_cas_is_serialized_across_store_instances() {
+        let dir = tempdir().unwrap();
+        let first = FileCheckpointStore::new(dir.path());
+        let second = FileCheckpointStore::new(dir.path());
+        first
+            .save(RunCheckpoint {
+                run_id: "cas".into(),
+                flow_id: "flow".into(),
+                flow_version: 1,
+                state: RunState::new(OrchestrationValue::text("before")),
+                output: None,
+                steps: 0,
+                completed: false,
+                input: Some(OrchestrationValue::text("before")),
+                pending: Default::default(),
+                completed_nodes: Default::default(),
+                terminal: Vec::new(),
+                events: Vec::new(),
+                active_nodes: Vec::new(),
+                status: CheckpointStatus::InProgress,
+            })
+            .await
+            .unwrap();
+        let make_next = || RunCheckpoint {
+            run_id: "cas".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState {
+                value: OrchestrationValue::text("after"),
+                version: 1,
+                updated_by: None,
+            },
+            output: None,
+            steps: 1,
+            completed: false,
+            input: Some(OrchestrationValue::text("before")),
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        let (left, right) = tokio::join!(
+            first.compare_and_set("cas", 0, make_next()),
+            second.compare_and_set("cas", 0, make_next()),
+        );
+        assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+        assert_eq!(
+            usize::from(matches!(left, Err(DurableError::Conflict)))
+                + usize::from(matches!(right, Err(DurableError::Conflict))),
+            1
+        );
     }
 }

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use parrot_agent_core::{
     AgentEvent, AgentValue, ChatMessage, ContentPart, EdgeCondition, GraphDefinition, GraphError,
-    MessageRole, NodeDefinition, NodeId, RunState, TraceContext, ValueLimits,
+    MessageRole, Metadata, NodeDefinition, NodeId, RunState, TraceContext, ValueLimits,
 };
 use parrot_agent_provider_api::{ModelRequest, Provider};
 use parrot_api::types::BoxedActorRef;
@@ -43,6 +43,16 @@ pub struct NodeContext {
 pub struct NodeResult {
     pub output: AgentValue,
     pub events: Vec<AgentEvent>,
+}
+
+/// Host-provided context for an Agent child run. Limits are upper bounds and
+/// are always intersected with the graph's own budgets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunOverrides {
+    pub trace: Option<TraceContext>,
+    pub metadata: Metadata,
+    pub max_steps: Option<u32>,
+    pub max_wall_time_ms: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -196,6 +206,22 @@ impl GraphRunner {
             .await
     }
 
+    pub async fn run_with_context(
+        &self,
+        run_id: impl Into<String>,
+        input: AgentValue,
+        cancellation: &CancellationFlag,
+        overrides: RunOverrides,
+    ) -> Result<GraphRunResult, RuntimeError> {
+        if self.journal.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "run context overrides require a non-journal graph runner".into(),
+            ));
+        }
+        self.schedule_with_overrides(run_id.into(), input, cancellation, false, overrides)
+            .await
+    }
+
     /// Like [`Self::run`], with fan-out and deterministic joins in node ID order.
     pub async fn run_parallel(
         &self,
@@ -268,9 +294,34 @@ impl GraphRunner {
         cancel: &CancellationFlag,
         parallel: bool,
     ) -> Result<GraphRunResult, RuntimeError> {
+        self.schedule_with_overrides(run, input, cancel, parallel, RunOverrides::default())
+            .await
+    }
+
+    async fn schedule_with_overrides(
+        &self,
+        run: String,
+        input: AgentValue,
+        cancel: &CancellationFlag,
+        parallel: bool,
+        overrides: RunOverrides,
+    ) -> Result<GraphRunResult, RuntimeError> {
         use std::collections::BTreeMap;
+        let max_steps = overrides
+            .max_steps
+            .unwrap_or(self.graph.budgets.max_steps)
+            .min(self.graph.budgets.max_steps);
+        let max_wall_time_ms = overrides
+            .max_wall_time_ms
+            .unwrap_or(self.graph.budgets.max_wall_time_ms)
+            .min(self.graph.budgets.max_wall_time_ms);
+        if max_steps == 0 || max_wall_time_ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "agent run budget must be non-zero".into(),
+            ));
+        }
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.graph.budgets.max_wall_time_ms))
+            .checked_add(Duration::from_millis(max_wall_time_ms))
             .ok_or(RuntimeError::WallTimeExceeded)?;
         let check = || {
             if cancel.is_cancelled() {
@@ -306,7 +357,7 @@ impl GraphRunner {
                 event_id: format!("{run}:start"),
                 run_id: run.clone(),
                 input,
-                metadata: Default::default(),
+                metadata: overrides.metadata.clone(),
             },
         );
         let mut steps = 0u32;
@@ -329,12 +380,11 @@ impl GraphRunner {
                     "cyclic parallel dependency".into(),
                 ));
             }
-            if ready.len() > self.graph.budgets.max_steps.saturating_sub(steps) as usize {
+            if ready.len() > max_steps.saturating_sub(steps) as usize {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
-            let retries_left = std::sync::atomic::AtomicU32::new(
-                self.graph.budgets.max_steps - steps - ready.len() as u32,
-            );
+            let retries_left =
+                std::sync::atomic::AtomicU32::new(max_steps - steps - ready.len() as u32);
             let mut jobs = vec![];
             let mut writers = std::collections::BTreeSet::new();
             for id in ready {
@@ -358,6 +408,9 @@ impl GraphRunner {
                     .ok_or_else(|| RuntimeError::MissingExecutor(id.clone()))?;
                 let step = steps + jobs.len() as u32 + 1;
                 let step_id = format!("{run}:step:{step}");
+                let mut metadata = overrides.metadata.clone();
+                metadata.extend(node.metadata.clone());
+                let host_trace = overrides.trace.clone().unwrap_or_default();
                 let context = NodeContext {
                     run_id: run.clone(),
                     step_id: step_id.clone(),
@@ -366,11 +419,17 @@ impl GraphRunner {
                         version: steps as u64,
                         updated_by: updated_by.clone(),
                     },
-                    metadata: node.metadata.clone(),
+                    metadata,
                     trace: TraceContext {
-                        trace_id: run.clone(),
+                        trace_id: if host_trace.trace_id.is_empty() {
+                            run.clone()
+                        } else {
+                            host_trace.trace_id
+                        },
                         span_id: step_id.clone(),
-                        parent_span_id: None,
+                        parent_span_id: host_trace.parent_span_id.or_else(|| {
+                            (!host_trace.span_id.is_empty()).then_some(host_trace.span_id)
+                        }),
                     },
                 };
                 self.record(

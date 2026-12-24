@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, FlowError, NodeContext, NodeFailure,
-    NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState, StatePatch,
-    TraceContext, TransitionCondition, ValueLimits, WaitHandle,
+    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, FlowError, Metadata, NodeContext,
+    NodeFailure, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState,
+    StatePatch, TraceContext, TransitionCondition, ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -66,6 +66,29 @@ pub trait NodeExecutor: Send + Sync {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError>;
+
+    /// Executes a node with the run cancellation boundary available to the
+    /// application adapter. Existing executors keep the original contract by
+    /// inheriting this default implementation.
+    async fn execute_with_cancel(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+        _cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute(node, context).await
+    }
+}
+
+/// Per-run metadata supplied by an embedding host such as Scheme or an HTTP
+/// gateway. Empty fields keep the runtime's deterministic defaults.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunContextOverrides {
+    pub tenant_id: String,
+    pub trace: TraceContext,
+    pub deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub metadata: Metadata,
 }
 
 /// Lightweight configurable node for pure in-memory decisions and transforms.
@@ -175,6 +198,46 @@ pub trait CheckpointStore: Send + Sync {
             return Err(DurableError::Conflict);
         }
         self.save(checkpoint).await
+    }
+}
+
+/// Generic compare-and-set view over a durable value store.
+///
+/// `CheckpointStore` is the orchestration-specific implementation. This
+/// separate contract lets another durable backend expose the same optimistic
+/// concurrency boundary without depending on the runtime's concrete store
+/// type. The blanket implementation keeps existing checkpoint stores
+/// source-compatible.
+#[async_trait]
+pub trait CasStore<V>: Send + Sync
+where
+    V: Clone + Send + Sync + 'static,
+{
+    async fn load_cas(&self, key: &str) -> Result<Option<V>, DurableError>;
+    async fn compare_and_set_cas(
+        &self,
+        key: &str,
+        expected_version: u64,
+        value: V,
+    ) -> Result<(), DurableError>;
+}
+
+#[async_trait]
+impl<T> CasStore<RunCheckpoint> for T
+where
+    T: CheckpointStore + ?Sized,
+{
+    async fn load_cas(&self, key: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.load(key).await
+    }
+
+    async fn compare_and_set_cas(
+        &self,
+        key: &str,
+        expected_version: u64,
+        value: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        self.compare_and_set(key, expected_version, value).await
     }
 }
 
@@ -472,6 +535,7 @@ where
     }
 
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
+        self.runtime = self.runtime.clone().with_event_store(event_store.clone());
         self.event_store = Some(event_store);
         self
     }
@@ -923,6 +987,7 @@ pub struct InlineRuntime {
     flow: Arc<FlowDefinition>,
     registry: NodeRegistry,
     event_bus: Option<EventBus>,
+    event_store: Option<Arc<dyn EventStore>>,
     value_limits: ValueLimits,
     capabilities: CapabilitySet,
 }
@@ -944,6 +1009,7 @@ impl InlineRuntime {
             flow: Arc::new(flow),
             registry,
             event_bus: None,
+            event_store: None,
             value_limits: ValueLimits::default(),
             capabilities: CapabilitySet::default(),
         })
@@ -951,6 +1017,14 @@ impl InlineRuntime {
 
     pub fn with_event_bus(mut self, event_bus: EventBus) -> Self {
         self.event_bus = Some(event_bus);
+        self
+    }
+
+    /// Persists every lifecycle event before execution advances. This keeps
+    /// the event ledger useful after a process crash, not only after a clean
+    /// RunResult return.
+    pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
+        self.event_store = Some(event_store);
         self
     }
 
@@ -992,6 +1066,7 @@ impl InlineRuntime {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1007,6 +1082,7 @@ impl InlineRuntime {
             input,
             cancellation,
             true,
+            None,
             None,
             None,
             None,
@@ -1027,6 +1103,7 @@ impl InlineRuntime {
             input,
             cancellation,
             parallel,
+            None,
             None,
             None,
             None,
@@ -1068,6 +1145,47 @@ impl InlineRuntime {
             None,
             None,
             Some(budget),
+            None,
+        )
+        .await
+    }
+
+    /// Runs with host-supplied tenant, trace and deadline metadata. The
+    /// budget remains bounded by the flow policy exactly as in the simpler
+    /// `run_with_cancel_and_budget` API.
+    pub async fn run_with_cancel_and_budget_context(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        budget: BudgetSnapshot,
+        context: RunContextOverrides,
+    ) -> Result<RunResult, RuntimeError> {
+        if budget.max_steps == 0 || budget.max_wall_time_ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "run budget max_steps and max_wall_time_ms must be non-zero".into(),
+            ));
+        }
+        if budget.max_steps > self.flow.policies.max_steps
+            || budget.max_wall_time_ms > self.flow.policies.max_wall_time_ms
+            || budget.consumed_steps > budget.max_steps
+            || budget.consumed_wall_time_ms > budget.max_wall_time_ms
+        {
+            return Err(RuntimeError::InvalidInput(
+                "run budget exceeds flow policy or has invalid consumption".into(),
+            ));
+        }
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            parallel,
+            None,
+            None,
+            None,
+            Some(budget),
+            Some(context),
         )
         .await
     }
@@ -1087,6 +1205,7 @@ impl InlineRuntime {
             parallel,
             None,
             Some(store),
+            None,
             None,
             None,
         )
@@ -1111,6 +1230,7 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
+            None,
             None,
             None,
         )
@@ -1141,6 +1261,7 @@ impl InlineRuntime {
             Some(store),
             Some(resolved_output),
             None,
+            None,
         )
         .await
     }
@@ -1156,6 +1277,7 @@ impl InlineRuntime {
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
         resolution: Option<OrchestrationValue>,
         budget_override: Option<BudgetSnapshot>,
+        context_overrides: Option<RunContextOverrides>,
     ) -> Result<RunResult, RuntimeError> {
         let max_steps = budget_override
             .as_ref()
@@ -1226,12 +1348,18 @@ impl InlineRuntime {
             .validate(&input)
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
 
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(
-                max_wall_time_ms.saturating_sub(consumed_wall_time_ms),
-            ))
-            .ok_or(RuntimeError::WallTimeExceeded)?;
         let started_at = Instant::now();
+        let budget_remaining_ms = max_wall_time_ms.saturating_sub(consumed_wall_time_ms);
+        let now_ms = now_unix_ms();
+        let context_overrides = context_overrides.unwrap_or_default();
+        let effective_remaining_ms = context_overrides
+            .deadline_unix_ms
+            .map(|deadline| budget_remaining_ms.min(deadline.saturating_sub(now_ms)))
+            .unwrap_or(budget_remaining_ms);
+        let deadline = started_at
+            .checked_add(Duration::from_millis(effective_remaining_ms))
+            .ok_or(RuntimeError::WallTimeExceeded)?;
+        let run_deadline_unix_ms = Some(now_ms.saturating_add(effective_remaining_ms));
         let mut pending = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.pending.clone())
@@ -1274,7 +1402,8 @@ impl InlineRuntime {
                     kind: EventKind::RunCreated,
                     payload: Some(state.value.clone()),
                 },
-            );
+            )
+            .await?;
         }
         if let Some(resolved_output) = resolution {
             let active = initial_checkpoint
@@ -1302,14 +1431,19 @@ impl InlineRuntime {
             self.record(
                 &mut events,
                 OrchestrationEvent {
-                    event_id: format!("{}:resolved", active.context.step_id),
+                    event_id: node_event_id(
+                        &active.context.step_id,
+                        active.context.attempt,
+                        "resolved",
+                    ),
                     run_id: run_id.clone(),
                     step_id: Some(active.context.step_id.clone()),
                     node_id: Some(active.node.id.clone()),
                     kind: EventKind::NodeCompleted,
                     payload: Some(resolved_output.clone()),
                 },
-            );
+            )
+            .await?;
             let mut traversed = false;
             for edge in self
                 .flow
@@ -1368,7 +1502,8 @@ impl InlineRuntime {
                             kind: EventKind::RunCancelled,
                             payload: None,
                         },
-                    );
+                    )
+                    .await?;
                 }
                 return Err(error);
             }
@@ -1385,7 +1520,8 @@ impl InlineRuntime {
                         kind: EventKind::NodeSkipped,
                         payload: None,
                     },
-                );
+                )
+                .await?;
             }
             if ready.is_empty() {
                 if !self.flow.policies.allow_cycles
@@ -1436,14 +1572,18 @@ impl InlineRuntime {
                     application_id: self.application_id.clone(),
                     runtime_id: self.runtime_id.clone(),
                     flow_version: self.flow.version,
-                    tenant_id: String::new(),
+                    tenant_id: context_overrides.tenant_id.clone(),
                     run_id: run_id.clone(),
                     node_id: node.id.clone(),
                     step_id: format!("{run_id}:step:{step}"),
                     attempt: 1,
                     input: input.clone(),
                     state: state.clone(),
-                    metadata: node.metadata.clone(),
+                    metadata: {
+                        let mut metadata = context_overrides.metadata.clone();
+                        metadata.extend(node.metadata.clone());
+                        metadata
+                    },
                     capabilities: self.capabilities.clone(),
                     budget: BudgetSnapshot {
                         max_steps,
@@ -1453,11 +1593,20 @@ impl InlineRuntime {
                             .saturating_add(started_at.elapsed().as_millis() as u64),
                     },
                     trace: TraceContext {
-                        trace_id: run_id.clone(),
+                        trace_id: if context_overrides.trace.trace_id.is_empty() {
+                            run_id.clone()
+                        } else {
+                            context_overrides.trace.trace_id.clone()
+                        },
                         span_id: format!("{run_id}:step:{step}"),
-                        parent_span_id: None,
+                        parent_span_id: context_overrides.trace.parent_span_id.clone().or_else(
+                            || {
+                                (!context_overrides.trace.span_id.is_empty())
+                                    .then(|| context_overrides.trace.span_id.clone())
+                            },
+                        ),
                     },
-                    deadline_unix_ms: Some(now_unix_ms().saturating_add(max_wall_time_ms)),
+                    deadline_unix_ms: run_deadline_unix_ms,
                 };
                 self.record(
                     &mut events,
@@ -1469,18 +1618,20 @@ impl InlineRuntime {
                         kind: EventKind::NodeScheduled,
                         payload: Some(input),
                     },
-                );
+                )
+                .await?;
                 self.record(
                     &mut events,
                     OrchestrationEvent {
-                        event_id: format!("{}:started", context.step_id),
+                        event_id: node_event_id(&context.step_id, context.attempt, "started"),
                         run_id: run_id.clone(),
                         step_id: Some(context.step_id.clone()),
                         node_id: Some(node.id.clone()),
                         kind: EventKind::NodeStarted,
                         payload: None,
                     },
-                );
+                )
+                .await?;
                 jobs.push((node.clone(), executor, context));
             }
 
@@ -1587,14 +1738,19 @@ impl InlineRuntime {
                         self.record(
                             &mut events,
                             OrchestrationEvent {
-                                event_id: format!("{}:completed", context.step_id),
+                                event_id: node_event_id(
+                                    &context.step_id,
+                                    context.attempt,
+                                    "completed",
+                                ),
                                 run_id: run_id.clone(),
                                 step_id: Some(context.step_id.clone()),
                                 node_id: Some(node.id.clone()),
                                 kind: EventKind::NodeCompleted,
                                 payload: Some(output.clone()),
                             },
-                        );
+                        )
+                        .await?;
                         let mut traversed = false;
                         for edge in self
                             .flow
@@ -1638,14 +1794,19 @@ impl InlineRuntime {
                         self.record(
                             &mut events,
                             OrchestrationEvent {
-                                event_id: format!("{}:waiting", context.step_id),
+                                event_id: node_event_id(
+                                    &context.step_id,
+                                    context.attempt,
+                                    "waiting",
+                                ),
                                 run_id: run_id.clone(),
                                 step_id: Some(context.step_id.clone()),
                                 node_id: Some(node.id.clone()),
                                 kind: EventKind::NodeWaiting,
                                 payload: None,
                             },
-                        );
+                        )
+                        .await?;
                         if let Some(store) = &checkpoint_store {
                             persist_checkpoint(
                                 store,
@@ -1687,14 +1848,19 @@ impl InlineRuntime {
                         self.record(
                             &mut events,
                             OrchestrationEvent {
-                                event_id: format!("{}:failed", context.step_id),
+                                event_id: node_event_id(
+                                    &context.step_id,
+                                    context.attempt,
+                                    "failed",
+                                ),
                                 run_id: run_id.clone(),
                                 step_id: Some(context.step_id.clone()),
                                 node_id: Some(node.id.clone()),
                                 kind: EventKind::NodeFailed,
                                 payload: None,
                             },
-                        );
+                        )
+                        .await?;
                         return Err(RuntimeError::NodeFailed {
                             node: node.id,
                             message: failure.message,
@@ -1762,7 +1928,8 @@ impl InlineRuntime {
                 kind: EventKind::RunCompleted,
                 payload: Some(output.clone()),
             },
-        );
+        )
+        .await?;
         if let Some(store) = &checkpoint_store {
             persist_checkpoint(
                 store,
@@ -1806,7 +1973,7 @@ impl InlineRuntime {
             let mut context = context.clone();
             context.attempt = attempt;
             let mut cancelled = cancellation.subscribe();
-            let execute = executor.execute(node, context.clone());
+            let execute = executor.execute_with_cancel(node, context.clone(), &cancellation);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RuntimeError::WallTimeExceeded);
@@ -1946,11 +2113,25 @@ impl InlineRuntime {
         Ok(())
     }
 
-    fn record(&self, events: &mut Vec<OrchestrationEvent>, event: OrchestrationEvent) {
+    async fn record(
+        &self,
+        events: &mut Vec<OrchestrationEvent>,
+        event: OrchestrationEvent,
+    ) -> Result<(), RuntimeError> {
+        if let Some(store) = &self.event_store {
+            store
+                .append(event.clone())
+                .await
+                .map_err(|error| RuntimeError::NodeFailed {
+                    node: "event-store".into(),
+                    message: error.to_string(),
+                })?;
+        }
         if let Some(bus) = &self.event_bus {
             bus.publish(event.clone());
         }
         events.push(event);
+        Ok(())
     }
 }
 
@@ -1986,6 +2167,10 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn node_event_id(step_id: &str, attempt: u32, suffix: &str) -> String {
+    format!("{step_id}:attempt:{attempt}:{suffix}")
 }
 
 #[derive(Clone)]
@@ -2049,6 +2234,19 @@ mod tests {
             nodes,
             transitions,
             policies: ExecutionPolicies::default(),
+        }
+    }
+
+    struct FailingEventStore;
+
+    #[async_trait]
+    impl EventStore for FailingEventStore {
+        async fn append(&self, _event: OrchestrationEvent) -> Result<(), DurableError> {
+            Err(DurableError::Store("event store unavailable".into()))
+        }
+
+        async fn read(&self, _run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            Ok(Vec::new())
         }
     }
 
@@ -2129,6 +2327,50 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("ok"));
+    }
+
+    #[tokio::test]
+    async fn host_context_overrides_reach_node_context() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_for_node = seen.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("context")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |context| {
+                    *seen_for_node.lock().unwrap() = Some(context);
+                    Ok(OrchestrationValue::Null)
+                })),
+            ),
+        )
+        .unwrap();
+        let trace = TraceContext {
+            trace_id: "trace-from-host".into(),
+            span_id: "parent-span".into(),
+            parent_span_id: None,
+        };
+        runtime
+            .run_with_cancel_and_budget_context(
+                "context-run",
+                OrchestrationValue::Null,
+                &CancellationHandle::new(),
+                false,
+                BudgetSnapshot::new(10, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant-1".into(),
+                    trace,
+                    deadline_unix_ms: Some(now_unix_ms().saturating_add(60_000)),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let context = seen.lock().unwrap().clone().expect("node context captured");
+        assert_eq!(context.tenant_id, "tenant-1");
+        assert_eq!(context.trace.trace_id, "trace-from-host");
+        assert_eq!(context.trace.parent_span_id, Some("parent-span".into()));
     }
 
     #[tokio::test]
@@ -2549,6 +2791,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_retries_before_failing_the_node() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let event_store = Arc::new(MemoryEventStore::default());
         let mut retry_node = node("retry");
         retry_node.timeout_ms = Some(5);
         retry_node.max_attempts = 2;
@@ -2564,12 +2807,22 @@ mod tests {
             ),
         )
         .unwrap();
+        let runtime = runtime.with_event_store(event_store.clone());
         let result = runtime
             .run("timeout-retry", OrchestrationValue::text("ok"))
             .await
             .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("ok"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let completed = event_store
+            .read("timeout-retry")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == EventKind::NodeCompleted)
+            .collect::<Vec<_>>();
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].event_id.contains(":attempt:2:completed"));
     }
 
     struct UnknownNode;
@@ -2600,6 +2853,56 @@ mod tests {
             runtime.run("unknown", OrchestrationValue::Null).await,
             Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == "payment-1"
         ));
+    }
+
+    #[tokio::test]
+    async fn event_store_receives_lifecycle_events_before_failure_returns() {
+        let event_store = Arc::new(MemoryEventStore::default());
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("remote")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(UnknownNode)),
+        )
+        .unwrap()
+        .with_event_store(event_store.clone());
+        assert!(runtime
+            .run("event-failure", OrchestrationValue::Null)
+            .await
+            .is_err());
+        let events = event_store.read("event-failure").await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.kind == EventKind::RunCreated));
+        assert!(events
+            .iter()
+            .any(|event| event.kind == EventKind::NodeStarted));
+    }
+
+    #[tokio::test]
+    async fn event_store_failure_blocks_node_execution() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_node = calls.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("blocked")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |input| {
+                    calls_for_node.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(input.input)
+                })),
+            ),
+        )
+        .unwrap()
+        .with_event_store(Arc::new(FailingEventStore));
+        let error = runtime
+            .run("event-store-down", OrchestrationValue::Null)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::NodeFailed { node, .. } if node == "event-store"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2721,5 +3024,39 @@ mod tests {
             .await
             .is_err());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_store_exposes_generic_cas_contract() {
+        let store = MemoryCheckpointStore::default();
+        let checkpoint = RunCheckpoint {
+            run_id: "cas-run".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::text("before")),
+            output: None,
+            steps: 0,
+            completed: false,
+            input: Some(OrchestrationValue::text("before")),
+            pending: BTreeMap::new(),
+            completed_nodes: BTreeSet::new(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        store.save(checkpoint.clone()).await.unwrap();
+        let loaded = store.load_cas("cas-run").await.unwrap().unwrap();
+        assert_eq!(loaded.state.version, 0);
+        let mut next = checkpoint;
+        next.state.version = 1;
+        store
+            .compare_and_set_cas("cas-run", 0, next.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.compare_and_set_cas("cas-run", 0, next).await,
+            Err(DurableError::Conflict)
+        ));
     }
 }

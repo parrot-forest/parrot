@@ -76,6 +76,8 @@ pub enum WorkflowError {
     DuplicateResource(String),
     #[error("workflow graph error: {0}")]
     Graph(String),
+    #[error("workflow version {workflow} does not match graph version {graph}")]
+    VersionMismatch { workflow: u64, graph: u64 },
 }
 
 impl WorkflowDefinition {
@@ -85,6 +87,12 @@ impl WorkflowDefinition {
         }
         if self.version == 0 {
             return Err(WorkflowError::ZeroVersion);
+        }
+        if self.flow.version != self.version {
+            return Err(WorkflowError::VersionMismatch {
+                workflow: self.version,
+                graph: self.flow.version,
+            });
         }
         self.flow
             .validate()

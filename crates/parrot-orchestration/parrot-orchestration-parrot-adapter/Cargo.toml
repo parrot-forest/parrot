@@ -16,4 +16,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+actix = "0.13"
 tokio = { workspace = true }

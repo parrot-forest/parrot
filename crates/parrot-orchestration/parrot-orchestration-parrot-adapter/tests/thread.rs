@@ -1,3 +1,4 @@
+use parrot::actix::{ActixActor, ActixActorSystem, ActixContext};
 use parrot::thread::{ThreadActorSystem, ThreadContext};
 use parrot_api::{
     actor::{Actor, ActorState, EmptyConfig},
@@ -24,6 +25,10 @@ impl Actor for EchoActor {
 
     fn state(&self) -> ActorState {
         ActorState::Running
+    }
+
+    fn use_async_handler(&self) -> bool {
+        true
     }
 
     fn receive_message<'a>(
@@ -65,6 +70,84 @@ impl Actor for StreamActor {
             Ok(Box::new(ActorNodeStreamResponse {
                 chunks: vec![request.input.clone(), OrchestrationValue::text("chunk-2")],
                 final_output: None,
+            }) as BoxedMessage)
+        })
+    }
+}
+
+struct PressureActor;
+
+impl Actor for PressureActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        _message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async { Err(ActorError::MessageHandlingError("mailbox full".into())) })
+    }
+}
+
+struct SlowActor;
+
+impl Actor for SlowActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let request = message
+                .downcast::<ActorNodeRequest>()
+                .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+            Ok(Box::new(ActorNodeResponse {
+                output: request.input,
+            }) as BoxedMessage)
+        })
+    }
+}
+
+struct ActixEcho;
+
+impl parrot_api::actor::ActixEngineExt for ActixEcho {}
+
+impl parrot_api::actor::Actor for ActixEcho {
+    type Config = EmptyConfig;
+    type Context = ActixContext<ActixActor<Self>>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn use_async_handler(&self) -> bool {
+        true
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let request = message
+                .downcast::<ActorNodeRequest>()
+                .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+            Ok(Box::new(ActorNodeResponse {
+                output: request.input,
             }) as BoxedMessage)
         })
     }
@@ -127,6 +210,56 @@ async fn actor_node_executes_through_real_thread_mailbox() {
     system.shutdown_internal().await.unwrap();
 }
 
+#[test]
+fn actor_node_executes_through_real_actix_mailbox() {
+    actix::System::new().block_on(async {
+        let system = ActixActorSystem::with_arbiter_count(1).await.unwrap();
+        let actor = system
+            .spawn_root_typed(ActixEcho, EmptyConfig)
+            .await
+            .unwrap();
+        let adapter = Arc::new(ActorNodeAdapter::new(actor));
+        let node_schema = schema("node");
+        let flow = FlowDefinition {
+            id: "actix-actor-flow".into(),
+            version: 1,
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            nodes: vec![NodeSpec {
+                id: "actor".into(),
+                kind: "actor.actix".into(),
+                version: "1".into(),
+                input_schema: node_schema.clone(),
+                output_schema: node_schema,
+                config: OrchestrationValue::Null,
+                execution: ExecutionProfile::ParrotActor {
+                    runtime_id: "shared-actix".into(),
+                },
+                timeout_ms: Some(1_000),
+                max_attempts: 1,
+                required_capabilities: Default::default(),
+                metadata: BTreeMap::new(),
+            }],
+            transitions: vec![],
+            policies: ExecutionPolicies::default(),
+        };
+        let runtime = InlineRuntime::new(
+            "adapter-actix-test",
+            "shared-actix",
+            flow,
+            NodeRegistry::default().with_executor("actor.actix", adapter),
+        )
+        .unwrap();
+        let result = runtime
+            .run("actix-actor-run", OrchestrationValue::text("actix"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("actix"));
+        system.shutdown().await.unwrap();
+    });
+}
+
 #[tokio::test]
 async fn actor_node_supports_stream_envelopes() {
     let system = ThreadActorSystem::shared(Default::default());
@@ -178,5 +311,163 @@ async fn actor_node_supports_stream_envelopes() {
             OrchestrationValue::text("chunk-2"),
         ])
     );
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_node_supports_tell_delivery() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()).with_tell());
+    let node_schema = schema("node");
+    let flow = FlowDefinition {
+        id: "actor-tell-flow".into(),
+        version: 1,
+        input_schema: schema("input"),
+        state_schema: schema("state"),
+        output_schema: schema("output"),
+        nodes: vec![NodeSpec {
+            id: "actor".into(),
+            kind: "actor.tell".into(),
+            version: "1".into(),
+            input_schema: node_schema.clone(),
+            output_schema: node_schema,
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::ParrotActor {
+                runtime_id: "shared-thread".into(),
+            },
+            timeout_ms: Some(1_000),
+            max_attempts: 1,
+            required_capabilities: Default::default(),
+            metadata: BTreeMap::new(),
+        }],
+        transitions: vec![],
+        policies: ExecutionPolicies::default(),
+    };
+    let runtime = InlineRuntime::new(
+        "adapter-tell-test",
+        "shared-thread",
+        flow,
+        NodeRegistry::default().with_executor("actor.tell", adapter),
+    )
+    .unwrap();
+    let result = runtime
+        .run("actor-tell-run", OrchestrationValue::text("tell"))
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::Null);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_mailbox_closed_and_cancellation_are_observed() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let pressure = system
+        .spawn_root_typed_thread(PressureActor, EmptyConfig)
+        .await
+        .unwrap();
+    let node_schema = schema("node");
+    let pressure_flow = FlowDefinition {
+        id: "actor-pressure-flow".into(),
+        version: 1,
+        input_schema: schema("input"),
+        state_schema: schema("state"),
+        output_schema: schema("output"),
+        nodes: vec![NodeSpec {
+            id: "actor".into(),
+            kind: "actor.pressure".into(),
+            version: "1".into(),
+            input_schema: node_schema.clone(),
+            output_schema: node_schema,
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::ParrotActor {
+                runtime_id: "shared-thread".into(),
+            },
+            timeout_ms: Some(1_000),
+            max_attempts: 2,
+            required_capabilities: Default::default(),
+            metadata: BTreeMap::new(),
+        }],
+        transitions: vec![],
+        policies: ExecutionPolicies::default(),
+    };
+    let runtime = InlineRuntime::new(
+        "adapter-pressure-test",
+        "shared-thread",
+        pressure_flow,
+        NodeRegistry::default().with_executor(
+            "actor.pressure",
+            Arc::new(ActorNodeAdapter::new(pressure.clone_boxed())),
+        ),
+    )
+    .unwrap();
+    let error = runtime
+        .run("actor-pressure-run", OrchestrationValue::text("pressure"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("mailbox is closed"), "{error:?}");
+
+    let slow = system
+        .spawn_root_typed_thread(SlowActor, EmptyConfig)
+        .await
+        .unwrap();
+    let slow_runtime = InlineRuntime::new(
+        "adapter-cancel-test",
+        "shared-thread",
+        FlowDefinition {
+            id: "actor-cancel-flow".into(),
+            version: 1,
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            nodes: vec![NodeSpec {
+                id: "actor".into(),
+                kind: "actor.slow".into(),
+                version: "1".into(),
+                input_schema: schema("node"),
+                output_schema: schema("node"),
+                config: OrchestrationValue::Null,
+                execution: ExecutionProfile::ParrotActor {
+                    runtime_id: "shared-thread".into(),
+                },
+                timeout_ms: Some(1_000),
+                max_attempts: 1,
+                required_capabilities: Default::default(),
+                metadata: BTreeMap::new(),
+            }],
+            transitions: vec![],
+            policies: ExecutionPolicies::default(),
+        },
+        NodeRegistry::default().with_executor(
+            "actor.slow",
+            Arc::new(ActorNodeAdapter::new(slow.clone_boxed())),
+        ),
+    )
+    .unwrap();
+    let cancellation = parrot_orchestration_runtime::CancellationHandle::new();
+    let task = tokio::spawn({
+        let runtime = slow_runtime.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            runtime
+                .run_with_cancel(
+                    "actor-cancel-run",
+                    OrchestrationValue::text("cancel"),
+                    &cancellation,
+                    false,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cancellation.cancel();
+    let result = task.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(parrot_orchestration_runtime::RuntimeError::Cancelled(_))
+    ));
     system.shutdown_internal().await.unwrap();
 }

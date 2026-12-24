@@ -67,6 +67,8 @@ pub enum ConflictStrategy {
 pub enum DecisionError {
     #[error("decision id must not be empty")]
     EmptyId,
+    #[error("decision version must not be empty")]
+    EmptyVersion,
     #[error("rule id must not be empty")]
     EmptyRuleId,
     #[error("duplicate rule id {0}")]
@@ -83,6 +85,9 @@ impl RuleSet {
     pub fn validate(&self) -> Result<(), DecisionError> {
         if self.id.trim().is_empty() {
             return Err(DecisionError::EmptyId);
+        }
+        if self.version.trim().is_empty() {
+            return Err(DecisionError::EmptyVersion);
         }
         let mut ids = std::collections::BTreeSet::new();
         for rule in &self.rules {
