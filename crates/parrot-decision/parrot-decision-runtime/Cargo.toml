@@ -1,0 +1,13 @@
+[package]
+name = "parrot-decision-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Decision application adapter for Parrot orchestration"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-decision-core = { path = "../parrot-decision-core" }
+parrot-orchestration-core = { path = "../../parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-runtime = { path = "../../parrot-orchestration/parrot-orchestration-runtime" }
+thiserror = { workspace = true }

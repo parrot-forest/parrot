@@ -5,18 +5,19 @@ pub type FlowId = String;
 pub type FlowVersion = u64;
 pub type NodeTypeId = String;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionProfile {
+    #[default]
     Inline,
-    TokioTask { pool: String },
-    ParrotActor { runtime_id: String },
-    DedicatedActorRuntime { runtime_id: String },
-}
-
-impl Default for ExecutionProfile {
-    fn default() -> Self {
-        Self::Inline
-    }
+    TokioTask {
+        pool: String,
+    },
+    ParrotActor {
+        runtime_id: String,
+    },
+    DedicatedActorRuntime {
+        runtime_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +92,12 @@ pub enum FlowError {
     EmptyNodes,
     #[error("duplicate node id {0}")]
     DuplicateNode(String),
+    #[error("node id must not be empty")]
+    EmptyNodeId,
+    #[error("node kind must not be empty")]
+    EmptyNodeKind,
+    #[error("node {0} must allow at least one attempt")]
+    ZeroAttempts(String),
     #[error("unknown node {0}")]
     UnknownNode(String),
     #[error("duplicate transition {from}->{to}")]
@@ -99,6 +106,8 @@ pub enum FlowError {
     Cycle,
     #[error("max steps must be non-zero")]
     ZeroStepBudget,
+    #[error("max wall time must be non-zero")]
+    ZeroWallTimeBudget,
 }
 
 impl FlowDefinition {
@@ -114,6 +123,20 @@ impl FlowDefinition {
         }
         if self.policies.max_steps == 0 {
             return Err(FlowError::ZeroStepBudget);
+        }
+        if self.policies.max_wall_time_ms == 0 {
+            return Err(FlowError::ZeroWallTimeBudget);
+        }
+        for node in &self.nodes {
+            if node.id.trim().is_empty() {
+                return Err(FlowError::EmptyNodeId);
+            }
+            if node.kind.trim().is_empty() {
+                return Err(FlowError::EmptyNodeKind);
+            }
+            if node.max_attempts == 0 {
+                return Err(FlowError::ZeroAttempts(node.id.clone()));
+            }
         }
         let ids = self
             .nodes

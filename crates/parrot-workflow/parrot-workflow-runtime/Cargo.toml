@@ -1,0 +1,15 @@
+[package]
+name = "parrot-workflow-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Workflow application runtime for Parrot orchestration"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-orchestration-core = { path = "../../parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-runtime = { path = "../../parrot-orchestration/parrot-orchestration-runtime" }
+parrot-workflow-core = { path = "../parrot-workflow-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

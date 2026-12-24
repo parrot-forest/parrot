@@ -8,6 +8,7 @@ pub enum EventKind {
     NodeScheduled,
     NodeStarted,
     NodeCompleted,
+    NodeSkipped,
     NodeWaiting,
     NodeFailed,
     RunCancelled,

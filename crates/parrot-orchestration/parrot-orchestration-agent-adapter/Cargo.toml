@@ -1,0 +1,15 @@
+[package]
+name = "parrot-orchestration-agent-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Agent application adapter for Parrot orchestration"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-agent-core = { path = "../../parrot-agent/parrot-agent-core" }
+parrot-agent-runtime = { path = "../../parrot-agent/parrot-agent-runtime" }
+parrot-orchestration-core = { path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { path = "../parrot-orchestration-runtime" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

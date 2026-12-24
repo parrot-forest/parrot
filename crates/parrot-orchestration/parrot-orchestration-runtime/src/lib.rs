@@ -7,11 +7,11 @@ use parrot_orchestration_core::{
     OrchestrationEvent, OrchestrationValue, RunState, StatePatch, TraceContext,
     TransitionCondition, ValueLimits, WaitHandle,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, RwLock};
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -47,6 +47,12 @@ pub enum RuntimeError {
     Waiting { node: String, wait: WaitHandle },
     #[error("node {node} suspended: {reason}")]
     Suspended { node: String, reason: String },
+    #[error("node {node} has unknown outcome for operation {operation_id}: {reason}")]
+    Unknown {
+        node: String,
+        operation_id: String,
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -58,9 +64,609 @@ pub trait NodeExecutor: Send + Sync {
     ) -> Result<NodeOutcome, NodeError>;
 }
 
+/// Lightweight configurable node for pure in-memory decisions and transforms.
+/// It has no Actor or network dependency and shares the same context and
+/// outcome contract as Actor-backed nodes.
+pub struct MemoryNode {
+    handler: Arc<dyn Fn(NodeContext) -> Result<OrchestrationValue, String> + Send + Sync>,
+}
+
+impl MemoryNode {
+    pub fn new<F>(handler: F) -> Self
+    where
+        F: Fn(NodeContext) -> Result<OrchestrationValue, String> + Send + Sync + 'static,
+    {
+        Self {
+            handler: Arc::new(handler),
+        }
+    }
+}
+
+#[async_trait]
+impl NodeExecutor for MemoryNode {
+    async fn execute(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        (self.handler)(context)
+            .map(|output| NodeOutcome::Completed {
+                output,
+                state_patch: None,
+            })
+            .map_err(NodeError::Failed)
+    }
+}
+
+/// A runtime-independent durable checkpoint. Stores may persist this value in
+/// a database, file, actor, or a company service without pulling that backend
+/// into the orchestration core.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunCheckpoint {
+    pub run_id: String,
+    pub flow_id: String,
+    pub flow_version: u64,
+    pub state: RunState,
+    pub output: Option<OrchestrationValue>,
+    pub steps: u32,
+    pub completed: bool,
+    #[serde(default)]
+    pub input: Option<OrchestrationValue>,
+    #[serde(default)]
+    pub pending: BTreeMap<String, Vec<OrchestrationValue>>,
+    #[serde(default)]
+    pub completed_nodes: BTreeSet<String>,
+    #[serde(default)]
+    pub terminal: Vec<(String, OrchestrationValue)>,
+    #[serde(default)]
+    pub events: Vec<OrchestrationEvent>,
+    #[serde(default)]
+    pub active_nodes: Vec<ActiveNode>,
+    #[serde(default)]
+    pub status: CheckpointStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveNode {
+    pub node: NodeSpec,
+    pub context: NodeContext,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CheckpointStatus {
+    #[default]
+    InProgress,
+    InFlight { node_ids: Vec<String> },
+    Waiting { node_id: String, wait: WaitHandle },
+    Unknown {
+        node_id: String,
+        operation_id: String,
+        reason: String,
+    },
+    Completed,
+}
+
+#[async_trait]
+pub trait CheckpointStore: Send + Sync {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError>;
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError>;
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let current = self.load(run_id).await?;
+        if current
+            .as_ref()
+            .map(|value| value.state.version)
+            .unwrap_or(0)
+            != expected_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.save(checkpoint).await
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryCheckpointStore {
+    entries: Arc<RwLock<HashMap<String, RunCheckpoint>>>,
+}
+
+#[async_trait]
+impl CheckpointStore for MemoryCheckpointStore {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        Ok(self.entries.read().await.get(run_id).cloned())
+    }
+
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+        self.entries
+            .write()
+            .await
+            .insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let mut entries = self.entries.write().await;
+        if entries
+            .get(run_id)
+            .map(|value| value.state.version)
+            .unwrap_or(0)
+            != expected_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        entries.insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
+}
+
+#[async_trait]
+pub trait IdempotencyStore: Send + Sync {
+    async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError>;
+    async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError>;
+    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+        Ok(self.get(key).await?.is_none())
+    }
+    async fn release(&self, _key: &str) -> Result<(), DurableError> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryIdempotencyStore {
+    entries: Arc<RwLock<HashMap<String, RunResult>>>,
+    claims: Arc<RwLock<std::collections::BTreeSet<String>>>,
+}
+
+#[async_trait]
+impl IdempotencyStore for MemoryIdempotencyStore {
+    async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
+        Ok(self.entries.read().await.get(key).cloned())
+    }
+
+    async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError> {
+        self.entries
+            .write()
+            .await
+            .entry(key.clone())
+            .or_insert(result);
+        self.claims.write().await.remove(&key);
+        Ok(())
+    }
+
+    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+        if self.entries.read().await.contains_key(key) {
+            return Ok(false);
+        }
+        Ok(self.claims.write().await.insert(key.to_owned()))
+    }
+
+    async fn release(&self, key: &str) -> Result<(), DurableError> {
+        self.claims.write().await.remove(key);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DurableError {
+    #[error("durable store error: {0}")]
+    Store(String),
+    #[error("checkpoint compare-and-set conflict")]
+    Conflict,
+}
+
+#[async_trait]
+pub trait EventStore: Send + Sync {
+    async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError>;
+    async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryEventStore {
+    events: Arc<RwLock<HashMap<String, Vec<OrchestrationEvent>>>>,
+}
+
+#[async_trait]
+impl EventStore for MemoryEventStore {
+    async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
+        self.events
+            .write()
+            .await
+            .entry(event.run_id.clone())
+            .or_default()
+            .push(event);
+        Ok(())
+    }
+    async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+        Ok(self
+            .events
+            .read()
+            .await
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lease {
+    pub key: String,
+    pub owner: String,
+    pub expires_unix_ms: u64,
+}
+
+#[async_trait]
+pub trait LeaseStore: Send + Sync {
+    async fn acquire(
+        &self,
+        key: String,
+        owner: String,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError>;
+    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryLeaseStore {
+    leases: Arc<RwLock<HashMap<String, Lease>>>,
+}
+
+#[async_trait]
+impl LeaseStore for MemoryLeaseStore {
+    async fn acquire(
+        &self,
+        key: String,
+        owner: String,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        let mut leases = self.leases.write().await;
+        if let Some(existing) = leases.get(&key) {
+            if existing.expires_unix_ms > now_unix_ms && existing.owner != owner {
+                return Err(DurableError::Conflict);
+            }
+        }
+        let lease = Lease {
+            key: key.clone(),
+            owner,
+            expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+        };
+        leases.insert(key, lease.clone());
+        Ok(lease)
+    }
+    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
+        let mut leases = self.leases.write().await;
+        if leases.get(key).is_some_and(|lease| lease.owner == owner) {
+            leases.remove(key);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimerRecord {
+    pub timer_id: String,
+    pub run_id: String,
+    pub due_unix_ms: u64,
+}
+
+#[async_trait]
+pub trait TimerStore: Send + Sync {
+    async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError>;
+    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryTimerStore {
+    timers: Arc<RwLock<Vec<TimerRecord>>>,
+}
+
+#[async_trait]
+impl TimerStore for MemoryTimerStore {
+    async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
+        let mut timers = self.timers.write().await;
+        if timers
+            .iter()
+            .any(|existing| existing.timer_id == timer.timer_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        timers.push(timer);
+        Ok(())
+    }
+    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
+        let mut timers = self.timers.write().await;
+        let (due, remaining): (Vec<_>, Vec<_>) = timers
+            .drain(..)
+            .partition(|timer| timer.due_unix_ms <= now_unix_ms);
+        *timers = remaining;
+        Ok(due)
+    }
+}
+
+/// A process-local registry that makes the shared-versus-dedicated choice
+/// explicit. A registered runtime is shared by id. `dedicated` creates a new
+/// runtime with an independent registry and runtime id.
+#[derive(Clone, Default)]
+pub struct RuntimeRegistry {
+    runtimes: Arc<RwLock<HashMap<String, Arc<InlineRuntime>>>>,
+}
+
+impl RuntimeRegistry {
+    pub async fn register_shared(
+        &self,
+        id: impl Into<String>,
+        runtime: InlineRuntime,
+    ) -> Result<(), RuntimeError> {
+        let id = id.into();
+        let mut runtimes = self.runtimes.write().await;
+        if runtimes.contains_key(&id) {
+            return Err(RuntimeError::NodeFailed {
+                node: id,
+                message: "runtime id already registered".into(),
+            });
+        }
+        runtimes.insert(id, Arc::new(runtime));
+        Ok(())
+    }
+
+    pub async fn get(&self, id: &str) -> Option<Arc<InlineRuntime>> {
+        self.runtimes.read().await.get(id).cloned()
+    }
+
+    pub async fn remove(&self, id: &str) -> Option<Arc<InlineRuntime>> {
+        self.runtimes.write().await.remove(id)
+    }
+
+    pub fn dedicated(
+        &self,
+        application_id: impl Into<String>,
+        runtime_id: impl Into<String>,
+        flow: FlowDefinition,
+        registry: NodeRegistry,
+    ) -> Result<InlineRuntime, RuntimeError> {
+        InlineRuntime::new(application_id, runtime_id, flow, registry)
+    }
+}
+
+#[derive(Clone)]
+pub struct DurableRuntime<S, I> {
+    runtime: InlineRuntime,
+    checkpoints: Arc<S>,
+    idempotency: Arc<I>,
+    event_store: Option<Arc<dyn EventStore>>,
+}
+
+impl<S, I> DurableRuntime<S, I>
+where
+    S: CheckpointStore + 'static,
+    I: IdempotencyStore + 'static,
+{
+    pub fn new(runtime: InlineRuntime, checkpoints: Arc<S>, idempotency: Arc<I>) -> Self {
+        Self {
+            runtime,
+            checkpoints,
+            idempotency,
+            event_store: None,
+        }
+    }
+
+    pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
+        self.event_store = Some(event_store);
+        self
+    }
+
+    pub async fn run(
+        &self,
+        idempotency_key: impl Into<String>,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+    ) -> Result<RunResult, RuntimeError> {
+        let key = idempotency_key.into();
+        let run_id = run_id.into();
+        if let Some(result) =
+            self.idempotency
+                .get(&key)
+                .await
+                .map_err(|e| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: e.to_string(),
+                })?
+        {
+            return Ok(result);
+        }
+        if !self
+            .idempotency
+            .claim(&key)
+            .await
+            .map_err(|e| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: e.to_string(),
+            })?
+        {
+            if let Some(result) =
+                self.idempotency
+                    .get(&key)
+                    .await
+                    .map_err(|e| RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: e.to_string(),
+                    })?
+            {
+                return Ok(result);
+            }
+            return Err(RuntimeError::NodeFailed {
+                node: run_id,
+                message: "idempotency key is already in flight".into(),
+            });
+        }
+        let checkpoint = self
+            .checkpoints
+            .load(&run_id)
+            .await
+            .map_err(|e| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: e.to_string(),
+            })?;
+        let result = match checkpoint {
+            Some(checkpoint) if checkpoint.completed => checkpoint_result(checkpoint).ok_or_else(|| {
+                RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "completed checkpoint has no output".into(),
+                }
+            }),
+            Some(checkpoint) => match checkpoint.status.clone() {
+                CheckpointStatus::Waiting { node_id, wait } => {
+                    Err(RuntimeError::Waiting { node: node_id, wait })
+                }
+                CheckpointStatus::Unknown { node_id, operation_id, reason } => {
+                    Err(RuntimeError::Unknown {
+                        node: node_id,
+                        operation_id,
+                        reason,
+                    })
+                }
+                CheckpointStatus::InFlight { node_ids } => Err(RuntimeError::Unknown {
+                    node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
+                    operation_id: format!("{run_id}:in-flight"),
+                    reason: "execution was interrupted before a durable result was recorded".into(),
+                }),
+                CheckpointStatus::InProgress => {
+                    self.runtime
+                        .resume_from_checkpoint(
+                            checkpoint,
+                            &CancellationHandle::new(),
+                            false,
+                            self.checkpoints.clone(),
+                        )
+                        .await
+                }
+                CheckpointStatus::Completed => checkpoint_result(checkpoint).ok_or_else(|| {
+                    RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: "completed checkpoint has no output".into(),
+                    }
+                }),
+            },
+            None => {
+                self.runtime
+                    .run_with_checkpoint_store(
+                        run_id.clone(),
+                        input,
+                        &CancellationHandle::new(),
+                        false,
+                        self.checkpoints.clone(),
+                    )
+                    .await
+            }
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self.idempotency.release(&key).await;
+                return Err(error);
+            }
+        };
+        if let Some(store) = &self.event_store {
+            for event in &result.events {
+                store
+                    .append(event.clone())
+                    .await
+                    .map_err(|e| RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: e.to_string(),
+                    })?;
+            }
+        }
+        self.idempotency
+            .put(key, result.clone())
+            .await
+            .map_err(|e| RuntimeError::NodeFailed {
+                node: run_id,
+                message: e.to_string(),
+            })?;
+        Ok(result)
+    }
+
+    pub async fn checkpoint(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.checkpoints.load(run_id).await
+    }
+}
+
+fn checkpoint_result(checkpoint: RunCheckpoint) -> Option<RunResult> {
+    Some(RunResult {
+        run_id: checkpoint.run_id,
+        output: checkpoint.output?,
+        state: checkpoint.state,
+        steps: checkpoint.steps,
+        events: checkpoint.events,
+    })
+}
+
+fn make_checkpoint(
+    run_id: &str,
+    flow: &FlowDefinition,
+    input: &OrchestrationValue,
+    state: &RunState,
+    pending: &BTreeMap<String, Vec<OrchestrationValue>>,
+    completed_nodes: &BTreeSet<String>,
+    terminal: &[(String, OrchestrationValue)],
+    events: &[OrchestrationEvent],
+    steps: u32,
+    active_nodes: Vec<ActiveNode>,
+    status: CheckpointStatus,
+    output: Option<OrchestrationValue>,
+) -> RunCheckpoint {
+    RunCheckpoint {
+        run_id: run_id.to_owned(),
+        flow_id: flow.id.clone(),
+        flow_version: flow.version,
+        state: state.clone(),
+        output,
+        steps,
+        completed: matches!(status, CheckpointStatus::Completed),
+        input: Some(input.clone()),
+        pending: pending.clone(),
+        completed_nodes: completed_nodes.clone(),
+        terminal: terminal.to_vec(),
+        events: events.to_vec(),
+        active_nodes,
+        status,
+    }
+}
+
+async fn persist_checkpoint(
+    store: &Arc<dyn CheckpointStore>,
+    checkpoint: RunCheckpoint,
+) -> Result<(), RuntimeError> {
+    store
+        .save(checkpoint)
+        .await
+        .map_err(|error| RuntimeError::NodeFailed {
+            node: "durable-checkpoint".into(),
+            message: error.to_string(),
+        })
+}
+
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
     executors: Arc<HashMap<String, Arc<dyn NodeExecutor>>>,
+}
+
+/// Extension point for peer applications. Applications own their node kinds
+/// and configuration while the runtime owns scheduling and lifecycle.
+pub trait OrchestrationApplication: Send + Sync {
+    fn application_id(&self) -> &str;
+    fn register_nodes(&self, registry: &mut NodeRegistry) -> Result<(), RuntimeError>;
 }
 
 impl NodeRegistry {
@@ -210,8 +816,15 @@ impl InlineRuntime {
         run_id: impl Into<String>,
         input: OrchestrationValue,
     ) -> Result<RunResult, RuntimeError> {
-        self.run_with_cancel(run_id, input, &CancellationHandle::new(), false)
-            .await
+        self.run_internal(
+            run_id.into(),
+            input,
+            &CancellationHandle::new(),
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn run_parallel(
@@ -220,8 +833,15 @@ impl InlineRuntime {
         input: OrchestrationValue,
         cancellation: &CancellationHandle,
     ) -> Result<RunResult, RuntimeError> {
-        self.run_with_cancel(run_id, input, cancellation, true)
-            .await
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            true,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn run_with_cancel(
@@ -231,7 +851,104 @@ impl InlineRuntime {
         cancellation: &CancellationHandle,
         parallel: bool,
     ) -> Result<RunResult, RuntimeError> {
-        let run_id = run_id.into();
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            parallel,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_with_checkpoint_store(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Result<RunResult, RuntimeError> {
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            parallel,
+            None,
+            Some(store),
+        )
+        .await
+    }
+
+    pub async fn resume_from_checkpoint(
+        &self,
+        checkpoint: RunCheckpoint,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Result<RunResult, RuntimeError> {
+        let input = checkpoint
+            .input
+            .clone()
+            .unwrap_or_else(|| checkpoint.state.value.clone());
+        self.run_internal(
+            checkpoint.run_id.clone(),
+            input,
+            cancellation,
+            parallel,
+            Some(checkpoint),
+            Some(store),
+        )
+        .await
+    }
+
+    async fn run_internal(
+        &self,
+        run_id: String,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        initial_checkpoint: Option<RunCheckpoint>,
+        checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+    ) -> Result<RunResult, RuntimeError> {
+        if let Some(checkpoint) = &initial_checkpoint {
+            match &checkpoint.status {
+                CheckpointStatus::Waiting { node_id, wait } => {
+                    return Err(RuntimeError::Waiting {
+                        node: node_id.clone(),
+                        wait: wait.clone(),
+                    });
+                }
+                CheckpointStatus::Unknown {
+                    node_id,
+                    operation_id,
+                    reason,
+                } => {
+                    return Err(RuntimeError::Unknown {
+                        node: node_id.clone(),
+                        operation_id: operation_id.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                CheckpointStatus::InFlight { node_ids } => {
+                    return Err(RuntimeError::Unknown {
+                        node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
+                        operation_id: format!("{run_id}:in-flight"),
+                        reason: "execution was interrupted before a durable result was recorded".into(),
+                    });
+                }
+                CheckpointStatus::Completed => {
+                    return checkpoint_result(checkpoint.clone()).ok_or_else(|| {
+                        RuntimeError::NodeFailed {
+                            node: run_id.clone(),
+                            message: "completed checkpoint has no output".into(),
+                        }
+                    });
+                }
+                CheckpointStatus::InProgress => {}
+            }
+        }
         input
             .validate(self.value_limits)
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
@@ -247,25 +964,69 @@ impl InlineRuntime {
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(self.flow.policies.max_wall_time_ms))
             .ok_or(RuntimeError::WallTimeExceeded)?;
-        let mut pending = BTreeMap::<String, Vec<OrchestrationValue>>::new();
-        for entry in self.flow.entry_nodes() {
-            pending.insert(entry.id.clone(), vec![input.clone()]);
+        let mut pending = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.pending.clone())
+            .unwrap_or_else(|| {
+                self.flow
+                    .entry_nodes()
+                    .into_iter()
+                    .map(|entry| (entry.id.clone(), vec![input.clone()]))
+                    .collect()
+            });
+        let mut state = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.state.clone())
+            .unwrap_or_else(|| RunState::new(input.clone()));
+        let mut terminal = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.terminal.clone())
+            .unwrap_or_default();
+        let mut events = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.events.clone())
+            .unwrap_or_default();
+        let mut completed_nodes = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.completed_nodes.clone())
+            .unwrap_or_default();
+        let mut steps = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.steps)
+            .unwrap_or(0);
+        if initial_checkpoint.is_none() {
+            self.record(
+                &mut events,
+                OrchestrationEvent {
+                    event_id: format!("{run_id}:created"),
+                    run_id: run_id.clone(),
+                    step_id: None,
+                    node_id: None,
+                    kind: EventKind::RunCreated,
+                    payload: Some(state.value.clone()),
+                },
+            );
         }
-        let mut state = RunState::new(input);
-        let mut terminal = Vec::new();
-        let mut events = Vec::new();
-        self.record(
-            &mut events,
-            OrchestrationEvent {
-                event_id: format!("{run_id}:created"),
-                run_id: run_id.clone(),
-                step_id: None,
-                node_id: None,
-                kind: EventKind::RunCreated,
-                payload: Some(state.value.clone()),
-            },
-        );
-        let mut steps = 0u32;
+        if let Some(store) = &checkpoint_store {
+            persist_checkpoint(
+                store,
+                make_checkpoint(
+                    &run_id,
+                    &self.flow,
+                    &input,
+                    &state,
+                    &pending,
+                    &completed_nodes,
+                    &terminal,
+                    &events,
+                    steps,
+                    Vec::new(),
+                    CheckpointStatus::InProgress,
+                    None,
+                ),
+            )
+            .await?;
+        }
 
         while !pending.is_empty() {
             self.check_limits(&run_id, cancellation, deadline, steps)?;
@@ -330,10 +1091,50 @@ impl InlineRuntime {
                         payload: Some(input),
                     },
                 );
+                self.record(
+                    &mut events,
+                    OrchestrationEvent {
+                        event_id: format!("{}:started", context.step_id),
+                        run_id: run_id.clone(),
+                        step_id: Some(context.step_id.clone()),
+                        node_id: Some(node.id.clone()),
+                        kind: EventKind::NodeStarted,
+                        payload: None,
+                    },
+                );
                 jobs.push((node.clone(), executor, context));
             }
 
             let outcomes = if parallel {
+                if let Some(store) = &checkpoint_store {
+                    let active_nodes = jobs
+                        .iter()
+                        .map(|(node, _, context)| ActiveNode {
+                            node: node.clone(),
+                            context: context.clone(),
+                        })
+                        .collect();
+                    persist_checkpoint(
+                        store,
+                        make_checkpoint(
+                            &run_id,
+                            &self.flow,
+                            &input,
+                            &state,
+                            &pending,
+                            &completed_nodes,
+                            &terminal,
+                            &events,
+                            steps,
+                            active_nodes,
+                            CheckpointStatus::InFlight {
+                                node_ids: jobs.iter().map(|(node, _, _)| node.id.clone()).collect(),
+                            },
+                            None,
+                        ),
+                    )
+                    .await?;
+                }
                 join_all(jobs.iter().map(|(node, executor, context)| {
                     self.execute_node(
                         node,
@@ -344,6 +1145,35 @@ impl InlineRuntime {
                 }))
                 .await
             } else {
+                if let Some(store) = &checkpoint_store {
+                    let active_nodes = jobs
+                        .iter()
+                        .map(|(node, _, context)| ActiveNode {
+                            node: node.clone(),
+                            context: context.clone(),
+                        })
+                        .collect();
+                    persist_checkpoint(
+                        store,
+                        make_checkpoint(
+                            &run_id,
+                            &self.flow,
+                            &input,
+                            &state,
+                            &pending,
+                            &completed_nodes,
+                            &terminal,
+                            &events,
+                            steps,
+                            active_nodes,
+                            CheckpointStatus::InFlight {
+                                node_ids: jobs.iter().map(|(node, _, _)| node.id.clone()).collect(),
+                            },
+                            None,
+                        ),
+                    )
+                    .await?;
+                }
                 let (node, executor, context) = jobs.into_iter().next().unwrap();
                 vec![
                     self.execute_node(&node, executor, context, cancellation.clone())
@@ -373,6 +1203,7 @@ impl InlineRuntime {
                             version: state.version.saturating_add(1),
                             updated_by: Some(node.id.clone()),
                         };
+                        completed_nodes.insert(node.id.clone());
                         self.record(
                             &mut events,
                             OrchestrationEvent {
@@ -402,6 +1233,26 @@ impl InlineRuntime {
                         if !traversed {
                             terminal.push((node.id.clone(), output));
                         }
+                        if let Some(store) = &checkpoint_store {
+                            persist_checkpoint(
+                                store,
+                                make_checkpoint(
+                                    &run_id,
+                                    &self.flow,
+                                    &input,
+                                    &state,
+                                    &pending,
+                                    &completed_nodes,
+                                    &terminal,
+                                    &events,
+                                    steps,
+                                    Vec::new(),
+                                    CheckpointStatus::InProgress,
+                                    None,
+                                ),
+                            )
+                            .await?;
+                        }
                     }
                     NodeOutcome::Waiting(wait) => {
                         self.record(
@@ -409,12 +1260,32 @@ impl InlineRuntime {
                             OrchestrationEvent {
                                 event_id: format!("{}:waiting", context.step_id),
                                 run_id: run_id.clone(),
-                                step_id: Some(context.step_id),
+                                step_id: Some(context.step_id.clone()),
                                 node_id: Some(node.id.clone()),
                                 kind: EventKind::NodeWaiting,
                                 payload: None,
                             },
                         );
+                        if let Some(store) = &checkpoint_store {
+                            persist_checkpoint(
+                                store,
+                                make_checkpoint(
+                                    &run_id,
+                                    &self.flow,
+                                    &input,
+                                    &state,
+                                    &pending,
+                                    &completed_nodes,
+                                    &terminal,
+                                    &events,
+                                    steps,
+                                    vec![ActiveNode { node: node.clone(), context: context.clone() }],
+                                    CheckpointStatus::Waiting { node_id: node.id.clone(), wait: wait.clone() },
+                                    None,
+                                ),
+                            )
+                            .await?;
+                        }
                         return Err(RuntimeError::Waiting {
                             node: node.id,
                             wait,
@@ -432,7 +1303,7 @@ impl InlineRuntime {
                             OrchestrationEvent {
                                 event_id: format!("{}:failed", context.step_id),
                                 run_id: run_id.clone(),
-                                step_id: Some(context.step_id),
+                                step_id: Some(context.step_id.clone()),
                                 node_id: Some(node.id.clone()),
                                 kind: EventKind::NodeFailed,
                                 payload: None,
@@ -443,6 +1314,36 @@ impl InlineRuntime {
                             message: failure.message,
                         });
                     }
+                    NodeOutcome::Unknown {
+                        operation_id,
+                        reason,
+                    } => {
+                        if let Some(store) = &checkpoint_store {
+                            persist_checkpoint(
+                                store,
+                                make_checkpoint(
+                                    &run_id,
+                                    &self.flow,
+                                    &input,
+                                    &state,
+                                    &pending,
+                                    &completed_nodes,
+                                    &terminal,
+                                    &events,
+                                    steps,
+                                    vec![ActiveNode { node: node.clone(), context: context.clone() }],
+                                    CheckpointStatus::Unknown { node_id: node.id.clone(), operation_id: operation_id.clone(), reason: reason.clone() },
+                                    None,
+                                ),
+                            )
+                            .await?;
+                        }
+                        return Err(RuntimeError::Unknown {
+                            node: node.id,
+                            operation_id,
+                            reason,
+                        });
+                    }
                     NodeOutcome::Cancelled => {
                         return Err(RuntimeError::Cancelled(run_id.clone()));
                     }
@@ -450,7 +1351,7 @@ impl InlineRuntime {
             }
         }
 
-        let output = combine_terminal(terminal, state.value.clone());
+        let output = combine_terminal(terminal.clone(), state.value.clone());
         self.flow
             .output_schema
             .validate(&output)
@@ -469,6 +1370,26 @@ impl InlineRuntime {
                 payload: Some(output.clone()),
             },
         );
+        if let Some(store) = &checkpoint_store {
+            persist_checkpoint(
+                store,
+                make_checkpoint(
+                    &run_id,
+                    &self.flow,
+                    &input,
+                    &state,
+                    &pending,
+                    &completed_nodes,
+                    &terminal,
+                    &events,
+                    steps,
+                    Vec::new(),
+                    CheckpointStatus::Completed,
+                    Some(output.clone()),
+                ),
+            )
+            .await?;
+        }
         Ok(RunResult {
             run_id,
             output,
@@ -493,16 +1414,28 @@ impl InlineRuntime {
             let mut cancelled = cancellation.subscribe();
             let execute = executor.execute(node, context.clone());
             let result = if let Some(timeout_ms) = node.timeout_ms {
-                tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), async {
                     tokio::select! {
                         result = execute => result,
                         _ = cancelled.changed() => Err(NodeError::Cancelled),
                     }
                 })
-                .await
-                .map_err(|_| RuntimeError::NodeTimeout {
-                    node: node.id.clone(),
-                })?
+                .await {
+                    Ok(result) => result,
+                    Err(_) if attempt < attempts => {
+                        last_failure = Some(NodeFailure {
+                            code: "timeout".into(),
+                            message: format!("node {} timed out", node.id),
+                            retryable: true,
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err(RuntimeError::NodeTimeout {
+                            node: node.id.clone(),
+                        });
+                    }
+                }
             } else {
                 tokio::select! {
                     result = execute => result,
@@ -755,5 +1688,307 @@ mod tests {
                 OrchestrationValue::Integer(7),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn registry_and_durable_runtime_are_idempotent() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "shared",
+            flow(vec![node("echo")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let registry = RuntimeRegistry::default();
+        registry
+            .register_shared("shared", runtime.clone())
+            .await
+            .unwrap();
+        assert!(registry.get("shared").await.is_some());
+        assert!(registry
+            .register_shared("shared", runtime.clone())
+            .await
+            .is_err());
+        let durable = DurableRuntime::new(
+            runtime,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(MemoryIdempotencyStore::default()),
+        );
+        let first = durable
+            .run("request-1", "run-1", OrchestrationValue::text("ok"))
+            .await
+            .unwrap();
+        let second = durable
+            .run("request-1", "run-2", OrchestrationValue::text("different"))
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert!(
+            durable
+                .checkpoint("run-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .completed
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_stores_enforce_cas_leases_and_timers() {
+        let checkpoints = MemoryCheckpointStore::default();
+        let checkpoint = RunCheckpoint {
+            run_id: "r".into(),
+            flow_id: "f".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::Null),
+            output: None,
+            steps: 0,
+            completed: false,
+            input: None,
+            pending: BTreeMap::new(),
+            completed_nodes: BTreeSet::new(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        checkpoints.save(checkpoint.clone()).await.unwrap();
+        let mut next = checkpoint.clone();
+        next.state.version = 1;
+        assert!(checkpoints
+            .compare_and_set("r", 0, next.clone())
+            .await
+            .is_ok());
+        assert!(matches!(
+            checkpoints.compare_and_set("r", 0, checkpoint).await,
+            Err(DurableError::Conflict)
+        ));
+        let leases = MemoryLeaseStore::default();
+        leases
+            .acquire("worker".into(), "a".into(), 10, 100)
+            .await
+            .unwrap();
+        assert!(matches!(
+            leases.acquire("worker".into(), "b".into(), 20, 100).await,
+            Err(DurableError::Conflict)
+        ));
+        let timers = MemoryTimerStore::default();
+        timers
+            .schedule(TimerRecord {
+                timer_id: "timer".into(),
+                run_id: "r".into(),
+                due_unix_ms: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(timers.due(49).await.unwrap().len(), 0);
+        assert_eq!(timers.due(50).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn memory_node_is_configurable_without_actor_runtime() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("transform")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(|context| match context.input {
+                    OrchestrationValue::Integer(value) => {
+                        Ok(OrchestrationValue::Integer(value + 1))
+                    }
+                    value => Ok(value),
+                })),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .run("memory", OrchestrationValue::Integer(1))
+                .await
+                .unwrap()
+                .output,
+            OrchestrationValue::Integer(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_transition_is_selected_deterministically() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(
+                vec![node("start"), node("next")],
+                vec![TransitionSpec {
+                    from: "start".into(),
+                    to: "next".into(),
+                    condition: TransitionCondition::OutputEquals(OrchestrationValue::text("go")),
+                }],
+            ),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let result = runtime
+            .run("condition", OrchestrationValue::text("stop"))
+            .await
+            .unwrap();
+        assert_eq!(result.steps, 1);
+        assert_eq!(result.output, OrchestrationValue::text("stop"));
+    }
+
+    struct SlowNode;
+    #[async_trait]
+    impl NodeExecutor for SlowNode {
+        async fn execute(
+            &self,
+            _node: &NodeSpec,
+            context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(NodeOutcome::Completed {
+                output: context.input,
+                state_patch: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_node_execution() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("slow")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(SlowNode)),
+        )
+        .unwrap();
+        let cancellation = CancellationHandle::new();
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let cancellation = cancellation.clone();
+            async move {
+                runtime
+                    .run_with_cancel("cancel", OrchestrationValue::Null, &cancellation, false)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancellation.cancel();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(RuntimeError::Cancelled(_))
+        ));
+    }
+
+    struct UnknownNode;
+    #[async_trait]
+    impl NodeExecutor for UnknownNode {
+        async fn execute(
+            &self,
+            _node: &NodeSpec,
+            _context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            Ok(NodeOutcome::Unknown {
+                operation_id: "payment-1".into(),
+                reason: "reply lost".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_is_not_retried_as_success() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("remote")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(UnknownNode)),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.run("unknown", OrchestrationValue::Null).await,
+            Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == "payment-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn durable_runtime_resumes_from_an_in_progress_checkpoint() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "durable",
+            flow(vec![node("resume")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        checkpoints
+            .save(RunCheckpoint {
+                run_id: "resume-run".into(),
+                flow_id: "test".into(),
+                flow_version: 1,
+                state: RunState::new(OrchestrationValue::text("before")),
+                output: None,
+                steps: 0,
+                completed: false,
+                input: Some(OrchestrationValue::text("before")),
+                pending: BTreeMap::from([(
+                    "resume".into(),
+                    vec![OrchestrationValue::text("before")],
+                )]),
+                completed_nodes: BTreeSet::new(),
+                terminal: Vec::new(),
+                events: Vec::new(),
+                active_nodes: Vec::new(),
+                status: CheckpointStatus::InProgress,
+            })
+            .await
+            .unwrap();
+        let durable = DurableRuntime::new(
+            runtime,
+            checkpoints.clone(),
+            Arc::new(MemoryIdempotencyStore::default()),
+        );
+        let result = durable
+            .run("resume-key", "resume-run", OrchestrationValue::text("ignored"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("before"));
+        assert!(checkpoints
+            .load("resume-run")
+            .await
+            .unwrap()
+            .unwrap()
+            .completed);
+    }
+
+    #[tokio::test]
+    async fn durable_unknown_checkpoint_blocks_duplicate_side_effects() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_node = calls.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "durable",
+            flow(vec![node("remote")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |_| {
+                    calls_for_node.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("remote reply lost".into())
+                })),
+            ),
+        )
+        .unwrap();
+        let durable = DurableRuntime::new(
+            runtime,
+            Arc::new(MemoryCheckpointStore::default()),
+            Arc::new(MemoryIdempotencyStore::default()),
+        );
+        assert!(durable
+            .run("unknown-key", "unknown-run", OrchestrationValue::Null)
+            .await
+            .is_err());
+        assert!(durable
+            .run("unknown-key", "unknown-run", OrchestrationValue::Null)
+            .await
+            .is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

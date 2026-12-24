@@ -9,8 +9,21 @@ pub enum OrchestrationValue {
     Number(f64),
     Text(String),
     Bytes(Vec<u8>),
+    /// A media envelope keeps binary payloads and external references in one
+    /// value type. The envelope is deliberately provider-neutral so Agent,
+    /// Workflow and Decision applications can pass text, audio, images and
+    /// video through the same graph contract.
+    Media(MediaValue),
     List(Vec<Self>),
     Map(BTreeMap<String, Self>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MediaValue {
+    pub media_type: String,
+    pub uri: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 pub type Metadata = BTreeMap<String, OrchestrationValue>;
@@ -74,6 +87,7 @@ impl OrchestrationValue {
         }
         match self {
             Self::Number(number) if !number.is_finite() => Err(ValueError::NonFiniteNumber),
+            Self::Media(media) if media.media_type.trim().is_empty() => Err(ValueError::Bytes),
             Self::List(values) => values
                 .iter()
                 .try_for_each(|value| value.validate_inner(depth + 1, nodes, limits)),

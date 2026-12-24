@@ -2270,6 +2270,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-decision-core"
+version = "0.1.0"
+dependencies = [
+ "parrot-orchestration-core",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parrot-decision-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-decision-core",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parrot-flume"
 version = "0.1.0"
 dependencies = [
@@ -2324,12 +2344,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-orchestration-agent-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-agent-core",
+ "parrot-agent-runtime",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parrot-orchestration-core"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parrot-orchestration-parrot-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-actor",
+ "parrot-api",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2340,6 +2387,19 @@ dependencies = [
  "futures",
  "parrot-orchestration-core",
  "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-orchestration-scheme-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2413,6 +2473,28 @@ dependencies = [
  "tokio",
  "tracing",
  "wasmtime",
+]
+
+[[package]]
+name = "parrot-workflow-core"
+version = "0.1.0"
+dependencies = [
+ "parrot-orchestration-core",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parrot-workflow-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-workflow-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

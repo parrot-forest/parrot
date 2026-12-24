@@ -15,27 +15,40 @@ pub use graph::{
     NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
 };
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
-pub use value::{Metadata, OrchestrationValue, ValueError, ValueLimits};
+pub use value::{MediaValue, Metadata, OrchestrationValue, ValueError, ValueLimits};
 
 pub type RunId = String;
 pub type NodeId = String;
 pub type StepId = String;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapabilitySet {
+    pub names: std::collections::BTreeSet<String>,
+}
+
+impl CapabilitySet {
+    pub fn allows(&self, capability: &str) -> bool {
+        self.names.contains(capability)
+    }
+    pub fn grant(mut self, capability: impl Into<String>) -> Self {
+        self.names.insert(capability.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BudgetSnapshot {
+    pub max_steps: u32,
+    pub consumed_steps: u32,
+    pub max_wall_time_ms: u64,
+    pub consumed_wall_time_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TraceContext {
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: Option<String>,
-}
-
-impl Default for TraceContext {
-    fn default() -> Self {
-        Self {
-            trace_id: String::new(),
-            span_id: String::new(),
-            parent_span_id: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -98,5 +111,12 @@ pub enum NodeOutcome {
     Waiting(WaitHandle),
     Suspended(SuspendReason),
     Failed(NodeFailure),
+    /// The side effect may have been accepted remotely, but its result is not
+    /// known. Durable applications must reconcile this operation by idempotency
+    /// key before retrying it.
+    Unknown {
+        operation_id: String,
+        reason: String,
+    },
     Cancelled,
 }
