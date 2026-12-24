@@ -14,8 +14,8 @@ sha2 = "0.10.9"
 tokio-util = { version = "0.7", features = ["rt"] }
 parrot-api = { version = "=0.1.1", path = "../../crates/parrot-api" }
 parrot-scheme-derive = { version = "=0.1.0", path = "derive" }
-parrot-scheme-host-metadata = { version = "=0.4.0", path = "../../../parrot-scheme-rust/crates/host-metadata" }
-parrot-scheme-rust = { version = "=0.4.0", path = "../../../parrot-scheme-rust/crates/scheme" }
+parrot-scheme-host-metadata = { version = "=0.3.0", path = "../../../parrot-scheme-rust/crates/host-metadata" }
+parrot-scheme-rust = { version = "=0.3.0", path = "../../../parrot-scheme-rust/crates/scheme" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
 
 [[bin]]
