@@ -6,13 +6,7 @@ import re
 import tomllib
 from urllib.parse import quote
 
-from release_registry import CRATES_IO
-
-EXTERNAL_PARROT_CRATES = frozenset({'parrot-scheme-rust', 'parrot-scheme-host-metadata'})
-
-
-def is_local_release_member(name):
-    return name.startswith('parrot-') and name not in EXTERNAL_PARROT_CRATES
+from release_registry import CRATES_IO, EXTERNAL_PARROT_CRATES, is_local_release_member
 
 
 def graph(text):

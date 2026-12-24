@@ -12,6 +12,11 @@ import tomllib
 CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
 SPARSE_INDEX = 'index.crates.io-1949cf8c6b5b557f'
 BINS = ['parrot-membership', 'parrot-node', 'parrot-probe']
+EXTERNAL_PARROT_CRATES = frozenset({'parrot-scheme-rust', 'parrot-scheme-host-metadata'})
+
+
+def is_local_release_member(name):
+    return name.startswith('parrot-') and name not in EXTERNAL_PARROT_CRATES
 
 
 def digest(path):
@@ -65,7 +70,7 @@ def stage(registry, packages, versions, hashes, lock, cache):
             if version != versions[name]:
                 raise ValueError(f'{name}: unexpected candidate version')
             continue
-        if name.startswith('parrot-') or package.get('source') != CRATES_IO:
+        if is_local_release_member(name) or package.get('source') != CRATES_IO:
             raise ValueError(f'{name}: unexpected source in embedded lock')
         key = index_path(name)
         checksum = package['checksum']
