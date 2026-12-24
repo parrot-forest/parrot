@@ -729,6 +729,10 @@ jobs:
           ref: ${{ env.PARROT_SCHEME_REVISION }}
           path: parrot-scheme-rust
           persist-credentials: false
+      - name: Provide the local Scheme fixture path expected by the integration manifest
+        run: |
+          mkdir -p ../../project
+          ln -s ../parrot/parrot-scheme-rust ../../project/parrot-scheme-rust
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy, rustfmt
