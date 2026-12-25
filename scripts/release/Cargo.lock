@@ -2455,6 +2455,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-fsm"
+version = "0.1.2"
+dependencies = [
+ "parrot-fsm-actor",
+ "parrot-fsm-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "parrot-fsm-actor"
+version = "0.1.2"
+dependencies = [
+ "parking_lot",
+ "parrot-actor",
+ "parrot-api",
+ "parrot-fsm-core",
+ "parrot-remote",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "parrot-fsm-core"
+version = "0.1.2"
+dependencies = [
+ "parking_lot",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "parrot-node"
 version = "0.1.2"
 dependencies = [
