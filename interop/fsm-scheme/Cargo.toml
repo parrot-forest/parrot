@@ -1,0 +1,22 @@
+[package]
+name = "parrot-fsm-scheme"
+version = "0.1.2"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Bidirectional R6RS Scheme (parrot-scheme-rust) interoperability for parrot-fsm: L0/L1 S-Expr DSL, Scheme Condition/Action/Distribution SPI, and (parrot fsm) host library"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+keywords = ["fsm", "scheme", "r6rs", "probabilistic", "parrot"]
+categories = ["algorithms", "simulation", "asynchronous"]
+
+[workspace]
+
+[dependencies]
+parrot-fsm-core = { version = "0.1.2", path = "../../crates/parrot-fsm/parrot-fsm-core" }
+parrot-fsm-actor = { version = "0.1.2", path = "../../crates/parrot-fsm/parrot-fsm-actor" }
+parrot-scheme = { version = "0.1.2", path = "../scheme" }
+parrot-scheme-rust = "0.4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12.5"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }

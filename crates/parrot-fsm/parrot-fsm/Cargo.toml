@@ -1,0 +1,23 @@
+[package]
+name = "parrot-fsm"
+version = "0.1.2"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Unified facade crate for Parrot deterministic-first and probabilistic state machines"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+keywords = ["fsm", "state-machine", "probabilistic", "actor", "parrot"]
+categories = ["algorithms", "asynchronous", "concurrency"]
+
+[features]
+default = ["actor", "sim-parallel"]
+actor = ["dep:parrot-fsm-actor"]
+sim-parallel = ["parrot-fsm-core/sim-parallel"]
+
+[dependencies]
+parrot-fsm-core = { version = "0.1.2", path = "../parrot-fsm-core", default-features = false }
+parrot-fsm-actor = { version = "0.1.2", path = "../parrot-fsm-actor", optional = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

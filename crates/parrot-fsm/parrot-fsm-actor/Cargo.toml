@@ -1,0 +1,21 @@
+[package]
+name = "parrot-fsm-actor"
+version = "0.1.2"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Parrot Actor and Wire 1.0 (+datum/JSON) federation runtime for parrot-fsm"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+keywords = ["fsm", "actor", "parrot", "wire", "probabilistic"]
+categories = ["asynchronous", "concurrency"]
+
+[dependencies]
+parrot-fsm-core = { version = "0.1.2", path = "../parrot-fsm-core" }
+parrot-api = { version = "0.1.2", path = "../../parrot-api" }
+parrot-actor = { version = "0.1.2", path = "../../parrot" }
+parrot-remote = { version = "0.1.2", path = "../../parrot-remote" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+parking_lot = "0.12.5"
+tracing = "0.1"

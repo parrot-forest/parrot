@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/rumqttc", "vendor/tokio", "vendor/flume", "interop/scheme", "interop/scheme/derive"]
+exclude = ["vendor/rumqttc", "vendor/tokio", "vendor/flume", "interop/scheme", "interop/scheme/derive", "interop/fsm-scheme"]
 members = [
     "crates/parrot",
     "crates/parrot-api",
@@ -14,6 +14,9 @@ members = [
     "crates/parrot-node",
     "crates/parrot-wasm",
     "crates/parrot-abi",
+    "crates/parrot-fsm/parrot-fsm-core",
+    "crates/parrot-fsm/parrot-fsm-actor",
+    "crates/parrot-fsm/parrot-fsm",
     "crates/parrot-agent/parrot-agent-core",
     "crates/parrot-agent/parrot-agent-provider-api",
     "crates/parrot-agent/parrot-agent-providers",

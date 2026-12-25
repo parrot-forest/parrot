@@ -1,0 +1,25 @@
+[package]
+name = "parrot-fsm-core"
+version = "0.1.2"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Deterministic-first and probabilistic state machine engine with multi-random-variable logical composition, exact belief inference, and Monte Carlo simulation"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+keywords = ["fsm", "state-machine", "probabilistic", "markov", "parrot"]
+categories = ["algorithms", "simulation", "concurrency"]
+
+[features]
+default = ["sim-parallel"]
+sim-parallel = ["dep:rayon"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rand = "0.8"
+rand_chacha = "0.3"
+sha2 = "0.10.9"
+parking_lot = "0.12.5"
+tracing = "0.1"
+rayon = { version = "1.12", optional = true }
