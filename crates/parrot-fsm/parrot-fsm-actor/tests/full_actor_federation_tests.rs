@@ -222,7 +222,10 @@ async fn i02_i03_all_wire_10_operations_trace_propagation_and_quotas() {
     .await
     .unwrap();
     assert_eq!(create_rep.correlation_id.as_deref(), Some("corr-1"));
-    assert_eq!(create_rep.reply_to.as_deref(), Some("parrot://caller/user/cb"));
+    assert_eq!(
+        create_rep.reply_to.as_deref(),
+        Some("parrot://caller/user/cb")
+    );
 
     // Verify wrap_async_reply & wrap_async_error (JSON & +datum)
     let wrapped_ok =
@@ -477,15 +480,24 @@ async fn i04_cross_node_wire10_binary_frame_federation() {
     let engine_b = Arc::new(
         StateMachine::builder::<AutoState>("federated-fsm")
             .initial_state(AutoState::Waiting)
-            .state(AutoState::Waiting).done()
-            .state(AutoState::Active).final_state().done()
-            .state(AutoState::Done).final_state().done()
+            .state(AutoState::Waiting)
+            .done()
+            .state(AutoState::Active)
+            .final_state()
+            .done()
+            .state(AutoState::Done)
+            .final_state()
+            .done()
             .probabilistic_transition(AutoState::Waiting)
             .id("fed-split")
             .on("route")
             .remainder(RemainderPolicy::Fail)
-            .branch(AutoState::Active, Prob::rational(3, 10)).id("a").done()
-            .branch(AutoState::Done, Prob::rational(7, 10)).id("d").done()
+            .branch(AutoState::Active, Prob::rational(3, 10))
+            .id("a")
+            .done()
+            .branch(AutoState::Done, Prob::rational(7, 10))
+            .id("d")
+            .done()
             .done()
             .build_engine()
             .unwrap(),
@@ -564,19 +576,22 @@ async fn i04_cross_node_wire10_binary_frame_federation() {
             tokio::task::block_in_place(|| {
                 self.rt.block_on(async move {
                     let mut guard = stream.lock().await;
-                    guard
-                        .write_all(&wbuf)
-                        .await
-                        .map_err(|e| WireError::new(CODE_INTERNAL, "io.write", true, e.to_string()))?;
+                    guard.write_all(&wbuf).await.map_err(|e| {
+                        WireError::new(CODE_INTERNAL, "io.write", true, e.to_string())
+                    })?;
                     let mut rbuf = BytesMut::with_capacity(4096);
                     let mut tmp = [0u8; 4096];
                     loop {
-                        let n = guard
-                            .read(&mut tmp)
-                            .await
-                            .map_err(|e| WireError::new(CODE_INTERNAL, "io.read", true, e.to_string()))?;
+                        let n = guard.read(&mut tmp).await.map_err(|e| {
+                            WireError::new(CODE_INTERNAL, "io.read", true, e.to_string())
+                        })?;
                         if n == 0 {
-                            return Err(WireError::new(CODE_INTERNAL, "eof", true, "stream closed"));
+                            return Err(WireError::new(
+                                CODE_INTERNAL,
+                                "eof",
+                                true,
+                                "stream closed",
+                            ));
                         }
                         rbuf.extend_from_slice(&tmp[..n]);
                         if let Some(resp) = Frame::decode(&mut rbuf).map_err(|e| {
@@ -793,10 +808,16 @@ async fn i05_admin_v2_lifecycle_and_actor_throughput_comparison() {
     let inst_eng = Arc::new(
         StateMachine::builder::<AutoState>("inst-bench")
             .initial_state(AutoState::Waiting)
-            .state(AutoState::Waiting).done()
-            .state(AutoState::Active).done()
-            .transition(AutoState::Waiting, AutoState::Active).on("toggle").done()
-            .transition(AutoState::Active, AutoState::Waiting).on("toggle").done()
+            .state(AutoState::Waiting)
+            .done()
+            .state(AutoState::Active)
+            .done()
+            .transition(AutoState::Waiting, AutoState::Active)
+            .on("toggle")
+            .done()
+            .transition(AutoState::Active, AutoState::Waiting)
+            .on("toggle")
+            .done()
             .build_engine()
             .unwrap(),
     );

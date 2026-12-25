@@ -14,7 +14,10 @@ pub fn datum_to_prob(datum: &Datum) -> Result<Prob, FsmError> {
     let written = n.write();
     if let Some((num_s, den_s)) = written.split_once('/') {
         let num = num_s.parse::<u64>().map_err(|_| {
-            FsmError::InvalidArgument(format!("invalid rational probability numerator: {}", written))
+            FsmError::InvalidArgument(format!(
+                "invalid rational probability numerator: {}",
+                written
+            ))
         })?;
         let den = den_s.parse::<u64>().map_err(|_| {
             FsmError::InvalidArgument(format!(
@@ -79,7 +82,8 @@ pub fn exact_prob_to_datum(p: ExactProb) -> Datum {
                 }
             }
             let text = format!("{}/{}", num, den);
-            parse_portable_sexpr(&text).unwrap_or_else(|_| Datum::Number(Number::Inexact(p.to_f64())))
+            parse_portable_sexpr(&text)
+                .unwrap_or_else(|_| Datum::Number(Number::Inexact(p.to_f64())))
         }
         ExactProb::Approx { value } => Datum::Number(Number::Inexact(value)),
     }
@@ -165,7 +169,9 @@ pub fn datum_to_rv_value(datum: &Datum) -> Result<RvValue, FsmError> {
                 Err(FsmError::InvalidArgument("non-finite number".into()))
             }
         }
-        Datum::List(items, None) if items.len() == 2 && matches!(&items[0], Datum::Symbol(q) if q == "quote") => {
+        Datum::List(items, None)
+            if items.len() == 2 && matches!(&items[0], Datum::Symbol(q) if q == "quote") =>
+        {
             datum_to_rv_value(&items[1])
         }
         other => Err(FsmError::InvalidArgument(format!(
@@ -187,7 +193,12 @@ pub fn rv_value_to_datum(val: &RvValue) -> Datum {
 pub fn rv_map_to_datum(rvs: &BTreeMap<VarId, RvValue>) -> Datum {
     let entries = rvs
         .iter()
-        .map(|(k, v)| Datum::List(vec![Datum::Symbol(k.clone())], Some(Box::new(rv_value_to_datum(v)))))
+        .map(|(k, v)| {
+            Datum::List(
+                vec![Datum::Symbol(k.clone())],
+                Some(Box::new(rv_value_to_datum(v))),
+            )
+        })
         .collect();
     Datum::List(entries, None)
 }
@@ -206,7 +217,9 @@ pub fn datum_to_json(datum: &Datum) -> Result<Value, FsmError> {
             if f.is_finite() {
                 Ok(json!(f))
             } else {
-                Err(FsmError::InvalidArgument("non-finite float in datum".into()))
+                Err(FsmError::InvalidArgument(
+                    "non-finite float in datum".into(),
+                ))
             }
         }
         Datum::String(s) => Ok(Value::String(s.clone())),
@@ -320,14 +333,20 @@ fn json_to_datum_inner(val: &Value, kebab_keys: bool) -> Datum {
         }
         Value::String(s) => Datum::String(s.clone()),
         Value::Array(arr) => Datum::List(
-            arr.iter().map(|v| json_to_datum_inner(v, kebab_keys)).collect(),
+            arr.iter()
+                .map(|v| json_to_datum_inner(v, kebab_keys))
+                .collect(),
             None,
         ),
         Value::Object(map) => {
             let pairs = map
                 .iter()
                 .map(|(k, v)| {
-                    let sym = if kebab_keys { k.replace('_', "-") } else { k.clone() };
+                    let sym = if kebab_keys {
+                        k.replace('_', "-")
+                    } else {
+                        k.clone()
+                    };
                     Datum::List(
                         vec![Datum::Symbol(sym)],
                         Some(Box::new(json_to_datum_inner(v, kebab_keys))),
@@ -355,7 +374,9 @@ pub fn kebab_json_to_snake(val: Value) -> Value {
 }
 
 pub fn datum_to_context_map(datum: &Datum) -> Result<ContextMap, FsmError> {
-    if matches!(datum, Datum::List(items, None) if items.is_empty()) || matches!(datum, Datum::Boolean(false)) {
+    if matches!(datum, Datum::List(items, None) if items.is_empty())
+        || matches!(datum, Datum::Boolean(false))
+    {
         return Ok(ContextMap::new());
     }
     let val = datum_to_json(datum)?;

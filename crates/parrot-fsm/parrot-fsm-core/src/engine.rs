@@ -189,11 +189,8 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         listener: Option<Arc<dyn ExecutionListener<S>>>,
         options: ExecutionOptions,
     ) -> Result<Self, FsmError> {
-        let (compiled, mut report) = CompiledMachine::compile(
-            definition,
-            options.max_expr_depth,
-            options.max_rvs_per_step,
-        )?;
+        let (compiled, mut report) =
+            CompiledMachine::compile(definition, options.max_expr_depth, options.max_rvs_per_step)?;
 
         for name in compiled.required_action_names() {
             if !action_handlers.contains_key(&name) {
@@ -258,7 +255,11 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         self.options
     }
 
-    pub fn create(&self, instance_id: &str, context: C) -> Result<InstanceSnapshot<S, C>, FsmError> {
+    pub fn create(
+        &self,
+        instance_id: &str,
+        context: C,
+    ) -> Result<InstanceSnapshot<S, C>, FsmError> {
         self.create_from(instance_id, self.compiled.initial_state().clone(), context)
     }
 
@@ -364,7 +365,10 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         Ok(out.expect("snapshot populated under lock"))
     }
 
-    pub fn get_instance(&self, instance_id: &str) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
+    pub fn get_instance(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
         let Some(snap) = self.persistence.load(instance_id)? else {
             return Ok(None);
         };
@@ -752,18 +756,12 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
             let exec_id = next_exec_id();
 
             // 4. Route primary step (deterministic fast path or shared TrialScope)
-            let outcome = match self.route_single_step(
-                &snap,
-                &trigger,
-                event_label,
-                input,
-                event_id,
-                0,
-                rng,
-            ) {
-                Ok(o) => o,
-                Err(e) => restore_and_return!(Err(e)),
-            };
+            let outcome =
+                match self.route_single_step(&snap, &trigger, event_label, input, event_id, 0, rng)
+                {
+                    Ok(o) => o,
+                    Err(e) => restore_and_return!(Err(e)),
+                };
 
             let mut all_outputs = Vec::new();
             let mut all_steps = Vec::new();
@@ -1286,7 +1284,9 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         // FAST PATH: Purely deterministic machine with exact slice lookup -> ZERO Vec allocation,
         // ZERO TrialScope, ZERO RNG, ZERO DecisionRecord!
         if self.compiled.is_purely_deterministic() {
-            let exact_rules = self.compiled.exact_rules_slice(&snap.current_state, trigger);
+            let exact_rules = self
+                .compiled
+                .exact_rules_slice(&snap.current_state, trigger);
             let any_rules = if matches!(trigger, Trigger::Event(_)) {
                 self.compiled
                     .exact_rules_slice(&snap.current_state, &Trigger::AnyEvent)
@@ -1351,7 +1351,10 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         }
 
         // FAST PATH: Purely deterministic bucket -> ZERO TrialScope, ZERO RNG, ZERO DecisionRecord!
-        if !self.compiled.is_bucket_stochastic(&snap.current_state, trigger) {
+        if !self
+            .compiled
+            .is_bucket_stochastic(&snap.current_state, trigger)
+        {
             let empty_rvs = BTreeMap::new();
             for rule in rules {
                 if let CompiledRule::Transition(t) = rule {
@@ -1546,12 +1549,11 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                         params: &empty_params,
                         realized_rvs: &scope.realizations,
                     };
-                    ev.branch_weight(&eval_ctx).map_err(|msg| {
-                        FsmError::DistributionFailed {
+                    ev.branch_weight(&eval_ctx)
+                        .map_err(|msg| FsmError::DistributionFailed {
                             evaluator: evaluator.clone(),
                             message: msg,
-                        }
-                    })?
+                        })?
                 }
             };
             if w > 0.0 {
@@ -1588,15 +1590,16 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                         ),
                     });
                 }
-                let probs: Vec<(usize, f64)> = eligible.iter().copied().collect();
+                let probs: Vec<(usize, f64)> = eligible.to_vec();
                 (probs, (1.0 - total_w).max(0.0))
             }
             RemainderPolicy::Fail => {
                 if total_w <= 0.0 {
                     return Err(FsmError::StochasticFailure {
                         group_id: group.id.clone(),
-                        message: "no eligible branches with positive weight under RemainderPolicy::Fail"
-                            .into(),
+                        message:
+                            "no eligible branches with positive weight under RemainderPolicy::Fail"
+                                .into(),
                     });
                 }
                 if (total_w - 1.0).abs() > 1e-6 {
@@ -1739,12 +1742,12 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     params: &empty_params,
                     realized_rvs: &scope.realizations,
                 };
-                owned_dynamic = ev.distribution(&eval_ctx).map_err(|msg| {
-                    FsmError::DistributionFailed {
-                        evaluator: evaluator.clone(),
-                        message: msg,
-                    }
-                })?;
+                owned_dynamic =
+                    ev.distribution(&eval_ctx)
+                        .map_err(|msg| FsmError::DistributionFailed {
+                            evaluator: evaluator.clone(),
+                            message: msg,
+                        })?;
                 if let Err(msg) = owned_dynamic.validate() {
                     return Err(FsmError::DistributionFailed {
                         evaluator: evaluator.clone(),
@@ -1780,12 +1783,12 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
             GuardExpr::Always => Ok(true),
             GuardExpr::Never => Ok(false),
             GuardExpr::CtxExists { key } => Ok(context.get_value(key).is_some()),
-            GuardExpr::CtxEq { key, value } => {
-                Ok(context.get_value(key).as_ref() == Some(value))
-            }
-            GuardExpr::CtxCmp { key, cmp, value } => {
-                Ok(compare_json_opt(context.get_value(key).as_ref(), *cmp, value))
-            }
+            GuardExpr::CtxEq { key, value } => Ok(context.get_value(key).as_ref() == Some(value)),
+            GuardExpr::CtxCmp { key, cmp, value } => Ok(compare_json_opt(
+                context.get_value(key).as_ref(),
+                *cmp,
+                value,
+            )),
             GuardExpr::CtxIn { key, values } => Ok(context
                 .get_value(key)
                 .map(|v| values.iter().any(|x| x == &v))
@@ -1810,10 +1813,12 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     params,
                     realized_rvs,
                 };
-                let outcome = ev.evaluate(&eval_ctx).map_err(|msg| FsmError::ConditionFailed {
-                    evaluator: name.clone(),
-                    message: msg,
-                })?;
+                let outcome = ev
+                    .evaluate(&eval_ctx)
+                    .map_err(|msg| FsmError::ConditionFailed {
+                        evaluator: name.clone(),
+                        message: msg,
+                    })?;
                 Ok(outcome.matched)
             }
             GuardExpr::RvBool { var } => Ok(realized_rvs
@@ -1989,15 +1994,42 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
     ) -> Result<bool, FsmError> {
         match guard {
             GuardExpr::RvBool { var } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(v.as_bool().unwrap_or(false))
             }
             GuardExpr::RvEq { var, value } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(rv_values_equal(&v, value))
             }
             GuardExpr::RvIn { var, values } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(values.iter().any(|x| rv_values_equal(&v, x)))
             }
             GuardExpr::RvCmp {
@@ -2005,7 +2037,16 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                 cmp,
                 threshold,
             } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(eval_rv_cmp(Some(&v), *cmp, threshold.as_f64()))
             }
             GuardExpr::RvBetween {
@@ -2015,7 +2056,16 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                 inclusive_low,
                 inclusive_high,
             } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(v.as_f64()
                     .map(|x| {
                         let lo_ok = if *inclusive_low {
@@ -2033,15 +2083,42 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     .unwrap_or(false))
             }
             GuardExpr::RvCmpCtx { var, cmp, ctx_key } => {
-                let v = self.ensure_rv_sampled(var, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let v = self.ensure_rv_sampled(
+                    var,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 let Some(rhs) = context.get_value(ctx_key).and_then(|val| val.as_f64()) else {
                     return Ok(false);
                 };
                 Ok(eval_rv_cmp(Some(&v), *cmp, rhs))
             }
             GuardExpr::RvCmpRv { left, cmp, right } => {
-                let l = self.ensure_rv_sampled(left, current_state, trigger, instance_id, event_label, context, input, scope)?;
-                let r = self.ensure_rv_sampled(right, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let l = self.ensure_rv_sampled(
+                    left,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
+                let r = self.ensure_rv_sampled(
+                    right,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 let Some(rhs) = r.as_f64() else {
                     return Ok(false);
                 };
@@ -2049,7 +2126,16 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
             }
             GuardExpr::And { exprs } => {
                 for e in exprs {
-                    if !self.eval_guard_with_scope(e, current_state, trigger, instance_id, event_label, context, input, scope)? {
+                    if !self.eval_guard_with_scope(
+                        e,
+                        current_state,
+                        trigger,
+                        instance_id,
+                        event_label,
+                        context,
+                        input,
+                        scope,
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -2057,34 +2143,95 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
             }
             GuardExpr::Or { exprs } => {
                 for e in exprs {
-                    if self.eval_guard_with_scope(e, current_state, trigger, instance_id, event_label, context, input, scope)? {
+                    if self.eval_guard_with_scope(
+                        e,
+                        current_state,
+                        trigger,
+                        instance_id,
+                        event_label,
+                        context,
+                        input,
+                        scope,
+                    )? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            GuardExpr::Not { expr } => {
-                Ok(!self.eval_guard_with_scope(expr, current_state, trigger, instance_id, event_label, context, input, scope)?)
-            }
+            GuardExpr::Not { expr } => Ok(!self.eval_guard_with_scope(
+                expr,
+                current_state,
+                trigger,
+                instance_id,
+                event_label,
+                context,
+                input,
+                scope,
+            )?),
             GuardExpr::Xor { left, right } => {
-                let l = self.eval_guard_with_scope(left, current_state, trigger, instance_id, event_label, context, input, scope)?;
-                let r = self.eval_guard_with_scope(right, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let l = self.eval_guard_with_scope(
+                    left,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
+                let r = self.eval_guard_with_scope(
+                    right,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 Ok(l ^ r)
             }
             GuardExpr::Implies {
                 premise,
                 conclusion,
             } => {
-                let p = self.eval_guard_with_scope(premise, current_state, trigger, instance_id, event_label, context, input, scope)?;
+                let p = self.eval_guard_with_scope(
+                    premise,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )?;
                 if !p {
                     return Ok(true);
                 }
-                self.eval_guard_with_scope(conclusion, current_state, trigger, instance_id, event_label, context, input, scope)
+                self.eval_guard_with_scope(
+                    conclusion,
+                    current_state,
+                    trigger,
+                    instance_id,
+                    event_label,
+                    context,
+                    input,
+                    scope,
+                )
             }
             GuardExpr::AtLeast { k, exprs } => {
                 let mut count = 0usize;
                 for (i, e) in exprs.iter().enumerate() {
-                    if self.eval_guard_with_scope(e, current_state, trigger, instance_id, event_label, context, input, scope)? {
+                    if self.eval_guard_with_scope(
+                        e,
+                        current_state,
+                        trigger,
+                        instance_id,
+                        event_label,
+                        context,
+                        input,
+                        scope,
+                    )? {
                         count += 1;
                         if count >= *k {
                             return Ok(true);
@@ -2193,10 +2340,7 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         });
     }
 
-    fn take_checked(
-        &self,
-        instance_id: &str,
-    ) -> Result<(InstanceSnapshot<S, C>, bool), FsmError> {
+    fn take_checked(&self, instance_id: &str) -> Result<(InstanceSnapshot<S, C>, bool), FsmError> {
         let (snap, taken) = self
             .persistence
             .take_for_update(instance_id)?
@@ -2355,7 +2499,10 @@ fn eval_rv_cmp(lhs: Option<&RvValue>, cmp: CmpOp, rhs: f64) -> bool {
 
 fn require_non_empty(val: &str, field: &str) -> Result<(), FsmError> {
     if val.trim().is_empty() {
-        Err(FsmError::InvalidArgument(format!("{} cannot be empty", field)))
+        Err(FsmError::InvalidArgument(format!(
+            "{} cannot be empty",
+            field
+        )))
     } else {
         Ok(())
     }

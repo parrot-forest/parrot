@@ -23,7 +23,9 @@ pub struct StateMachine;
 
 impl StateMachine {
     /// Start building a new state machine with the default `ContextMap`.
-    pub fn builder<S: StateKey>(machine_id: impl Into<String>) -> StateMachineBuilder<S, ContextMap> {
+    pub fn builder<S: StateKey>(
+        machine_id: impl Into<String>,
+    ) -> StateMachineBuilder<S, ContextMap> {
         StateMachineBuilder::new(machine_id)
     }
 

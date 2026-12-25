@@ -346,7 +346,10 @@ impl<'a> TrialScope<'a> {
         Ok(u)
     }
 
-    pub fn into_decision_record(self, chosen_transition_id: Option<String>) -> Option<DecisionRecord> {
+    pub fn into_decision_record(
+        self,
+        chosen_transition_id: Option<String>,
+    ) -> Option<DecisionRecord> {
         if !self.sampled_any && self.normalized_branches.is_none() {
             return None;
         }

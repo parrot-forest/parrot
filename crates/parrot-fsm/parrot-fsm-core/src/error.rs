@@ -142,7 +142,9 @@ pub enum FsmError {
     #[error("persistence error: {0}")]
     Persistence(String),
 
-    #[error("definition mismatch for instance {instance_id}: expected {expected}, actual {actual}")]
+    #[error(
+        "definition mismatch for instance {instance_id}: expected {expected}, actual {actual}"
+    )]
     DefinitionMismatch {
         instance_id: String,
         expected: String,

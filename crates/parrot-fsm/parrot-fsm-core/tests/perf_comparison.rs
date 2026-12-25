@@ -22,8 +22,10 @@ fn perf_comparison_det_vs_prob_vs_exact_inference_vs_parallel_mc() {
     // 1. Pure Deterministic Fast Path vs 4-RV Multi-Logical Stochastic Path
     let det_engine = StateMachine::builder::<PerfState>("perf-det")
         .initial_state(PerfState::S0)
-        .state(PerfState::S0).done()
-        .state(PerfState::S1).done()
+        .state(PerfState::S0)
+        .done()
+        .state(PerfState::S1)
+        .done()
         .transition(PerfState::S0, PerfState::S1)
         .on("ping")
         .guard(Guard::ctx_gt("x", 0))
@@ -36,9 +38,12 @@ fn perf_comparison_det_vs_prob_vs_exact_inference_vs_parallel_mc() {
 
     let prob_engine = StateMachine::builder::<PerfState>("perf-prob-4rv")
         .initial_state(PerfState::S0)
-        .state(PerfState::S0).done()
-        .state(PerfState::S1).done()
-        .state(PerfState::S2).done()
+        .state(PerfState::S0)
+        .done()
+        .state(PerfState::S1)
+        .done()
+        .state(PerfState::S2)
+        .done()
         .random_var("r1", Distribution::bernoulli_rational(1, 2))
         .random_var("r2", Distribution::bernoulli_rational(1, 3))
         .random_var("r3", Distribution::bernoulli_rational(1, 4))
@@ -60,8 +65,12 @@ fn perf_comparison_det_vs_prob_vs_exact_inference_vs_parallel_mc() {
         .on("ping")
         .priority(0)
         .done()
-        .transition(PerfState::S1, PerfState::S0).on("ping").done()
-        .transition(PerfState::S2, PerfState::S0).on("ping").done()
+        .transition(PerfState::S1, PerfState::S0)
+        .on("ping")
+        .done()
+        .transition(PerfState::S2, PerfState::S0)
+        .on("ping")
+        .done()
         .build_engine()
         .unwrap();
 
@@ -95,9 +104,14 @@ fn perf_comparison_det_vs_prob_vs_exact_inference_vs_parallel_mc() {
     // 2. Exact Belief-State Inference on 10 independent Bernoulli RVs (2^10 = 1024 joint states)
     let mut b10 = StateMachine::builder::<PerfState>("perf-10rv")
         .initial_state(PerfState::S0)
-        .state(PerfState::S0).done()
-        .state(PerfState::S1).final_state().done()
-        .state(PerfState::S2).final_state().done();
+        .state(PerfState::S0)
+        .done()
+        .state(PerfState::S1)
+        .final_state()
+        .done()
+        .state(PerfState::S2)
+        .final_state()
+        .done();
     let mut rv_exprs = Vec::new();
     for i in 0..10 {
         let name = format!("v{}", i);
@@ -175,20 +189,47 @@ fn perf_comparison_det_vs_prob_vs_exact_inference_vs_parallel_mc() {
     let exact_p = dist10.prob_of(&PerfState::S1);
     let mc_err = (rep_par.prob_of(&PerfState::S1) - exact_p).abs();
     assert!(mc_err < 0.03, "MC error too large: {}", mc_err);
-    assert_eq!(rep_ser.prob_of(&PerfState::S1), rep_par.prob_of(&PerfState::S1));
+    assert_eq!(
+        rep_ser.prob_of(&PerfState::S1),
+        rep_par.prob_of(&PerfState::S1)
+    );
 
-    println!("=== Parrot-FSM Performance Comparison (release={}) ===", is_release);
-    println!("  Deterministic Fast-Path fire : p50={:.2} µs, p99={:.2} µs", det_p50_us, det_p99_us);
-    println!("  4-RV Multi-Logical prob fire : p50={:.2} µs, p99={:.2} µs", prob_p50_us, prob_p99_us);
-    println!("  10-RV Exact Inference (1024) : {:.3} ms (exact={})", inf_ms, dist10.exact);
+    println!(
+        "=== Parrot-FSM Performance Comparison (release={}) ===",
+        is_release
+    );
+    println!(
+        "  Deterministic Fast-Path fire : p50={:.2} µs, p99={:.2} µs",
+        det_p50_us, det_p99_us
+    );
+    println!(
+        "  4-RV Multi-Logical prob fire : p50={:.2} µs, p99={:.2} µs",
+        prob_p50_us, prob_p99_us
+    );
+    println!(
+        "  10-RV Exact Inference (1024) : {:.3} ms (exact={})",
+        inf_ms, dist10.exact
+    );
     println!("  Monte Carlo ({} trials)   : serial={:.2} ms, parallel={:.2} ms (speedup={:.2}x, err={:.5})",
         sim_trials, ser_ms, par_ms, ser_ms / par_ms.max(0.001), mc_err);
 
     if is_release {
         // Generous upper guard for CI/shared laptops while reporting exact numbers against §9.2 targets
-        assert!(det_p50_us < 10.0, "det p50 unexpectedly slow: {:.2} µs", det_p50_us);
-        assert!(prob_p50_us < 40.0, "prob p50 unexpectedly slow: {:.2} µs", prob_p50_us);
-        assert!(inf_ms < 25.0, "10-RV exact inference too slow: {:.2} ms", inf_ms);
+        assert!(
+            det_p50_us < 10.0,
+            "det p50 unexpectedly slow: {:.2} µs",
+            det_p50_us
+        );
+        assert!(
+            prob_p50_us < 40.0,
+            "prob p50 unexpectedly slow: {:.2} µs",
+            prob_p50_us
+        );
+        assert!(
+            inf_ms < 25.0,
+            "10-RV exact inference too slow: {:.2} ms",
+            inf_ms
+        );
         assert!(par_ms < 200.0, "10k parallel MC too slow: {:.2} ms", par_ms);
     }
 }

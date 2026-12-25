@@ -180,9 +180,13 @@ fn direction2_pure_scheme_host_library_exact_rationals_idempotency_and_rust_inte
     let rust_engine = Arc::new(
         StateMachine::builder::<RustOrderState>("rust-order")
             .initial_state(RustOrderState::Created)
-            .state(RustOrderState::Created).done()
-            .state(RustOrderState::Paid).done()
-            .state(RustOrderState::Completed).final_state().done()
+            .state(RustOrderState::Created)
+            .done()
+            .state(RustOrderState::Paid)
+            .done()
+            .state(RustOrderState::Completed)
+            .final_state()
+            .done()
             .transition(RustOrderState::Created, RustOrderState::Paid)
             .on("pay")
             .done()
@@ -265,7 +269,9 @@ fn direction2_pure_scheme_host_library_exact_rationals_idempotency_and_rust_inte
     (and rust-paid-ok rust-det-ok exact-ok idemp-ok sim-ok)
     "#;
 
-    let result = host.eval_program(scheme_program).expect("eval Scheme host program");
+    let result = host
+        .eval_program(scheme_program)
+        .expect("eval Scheme host program");
     assert_eq!(result, Datum::Boolean(true));
 }
 
@@ -279,9 +285,7 @@ fn l1_sandbox_blocks_forbidden_io_and_reentrant_fsm_calls() {
     assert!(SchemeFsmLoader::load_l1_scheme(malicious_l1).is_err());
 
     // SchemeActionHandler running in L1 sandbox cannot invoke fsm-fire (physically absent!)
-    let bad_action = SchemeActionHandler::new(
-        r#"(lambda (ctx input rvs) (fsm-fire "x" "y" "z"))"#,
-    );
+    let bad_action = SchemeActionHandler::new(r#"(lambda (ctx input rvs) (fsm-fire "x" "y" "z"))"#);
     let mut ctx = ContextMap::new();
     let input = InputMap::new();
     let rvs = std::collections::BTreeMap::new();

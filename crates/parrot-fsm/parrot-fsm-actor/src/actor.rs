@@ -239,6 +239,7 @@ pub enum FsmInstanceCmd<S: StateKey, C: FsmContext = ContextMap> {
 }
 
 /// Unified response enum from `FsmInstanceActor<S, C>`.
+#[allow(clippy::large_enum_variant)]
 pub enum FsmInstanceReply<S: StateKey, C: FsmContext = ContextMap> {
     Snapshot(Option<InstanceSnapshot<S, C>>),
     Transition(TransitionResult<S>),
@@ -371,9 +372,9 @@ impl<S: StateKey, C: FsmContext> Actor for FsmInstanceActor<S, C> {
         );
 
         let reply: Result<FsmInstanceReply<S, C>, FsmError> = match cmd {
-            FsmInstanceCmd::Create { context } => {
-                engine.create(&id, context).map(|s| FsmInstanceReply::Snapshot(Some(s)))
-            }
+            FsmInstanceCmd::Create { context } => engine
+                .create(&id, context)
+                .map(|s| FsmInstanceReply::Snapshot(Some(s))),
             FsmInstanceCmd::CreateFrom { state, context } => engine
                 .create_from(&id, state, context)
                 .map(|s| FsmInstanceReply::Snapshot(Some(s))),

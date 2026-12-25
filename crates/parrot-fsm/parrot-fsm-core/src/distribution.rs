@@ -218,7 +218,10 @@ impl DistributionSpec {
             }
             Self::Poisson { lambda } => {
                 if !lambda.is_finite() || *lambda <= 0.0 {
-                    Err(format!("poisson requires finite lambda > 0, got {}", lambda))
+                    Err(format!(
+                        "poisson requires finite lambda > 0, got {}",
+                        lambda
+                    ))
                 } else {
                     Ok(())
                 }
@@ -245,7 +248,10 @@ impl DistributionSpec {
             }
             Self::Exponential { rate } => {
                 if !rate.is_finite() || *rate <= 0.0 {
-                    Err(format!("exponential requires finite rate > 0, got {}", rate))
+                    Err(format!(
+                        "exponential requires finite rate > 0, got {}",
+                        rate
+                    ))
                 } else {
                     Ok(())
                 }
@@ -435,10 +441,7 @@ impl DistributionSpec {
     }
 
     /// Enumerate exact discrete PMF if finite and bounded within `max_support`.
-    pub fn enumerate_pmf(
-        &self,
-        max_support: usize,
-    ) -> Result<Vec<(RvValue, ExactProb)>, FsmError> {
+    pub fn enumerate_pmf(&self, max_support: usize) -> Result<Vec<(RvValue, ExactProb)>, FsmError> {
         match self {
             Self::Bernoulli { p } => {
                 let p_true = ExactProb::from_prob(*p);
@@ -532,7 +535,10 @@ impl DistributionSpec {
                                 .and_then(|t| t.checked_mul(qr.checked_pow(*n - k)?));
                             if let Some(prob) = term {
                                 if !prob.is_zero() {
-                                    out.push((RvValue::Int(k as i64), ExactProb::from_rational(prob)));
+                                    out.push((
+                                        RvValue::Int(k as i64),
+                                        ExactProb::from_rational(prob),
+                                    ));
                                 }
                             } else {
                                 exact_all = false;
@@ -666,8 +672,12 @@ pub struct ConditionalDistBuilder {
 
 impl ConditionalDistBuilder {
     pub fn when_eq(mut self, value: impl Into<RvValue>, dist: DistributionSpec) -> Self {
-        self.branches
-            .push((RvBranchMatcher::Eq { value: value.into() }, dist));
+        self.branches.push((
+            RvBranchMatcher::Eq {
+                value: value.into(),
+            },
+            dist,
+        ));
         self
     }
 
@@ -815,9 +825,7 @@ fn binomial_pmf(n: u32, k: u32, p: f64) -> f64 {
     if p >= 1.0 {
         return if k == n { 1.0 } else { 0.0 };
     }
-    let ln_c = ln_gamma((n + 1) as f64)
-        - ln_gamma((k + 1) as f64)
-        - ln_gamma((n - k + 1) as f64);
+    let ln_c = ln_gamma((n + 1) as f64) - ln_gamma((k + 1) as f64) - ln_gamma((n - k + 1) as f64);
     (ln_c + (k as f64) * p.ln() + ((n - k) as f64) * (1.0 - p).ln()).exp()
 }
 
@@ -828,14 +836,14 @@ fn poisson_pmf(lambda: f64, k: u64) -> f64 {
 /// Lanczos approximation for `ln(Gamma(z))`.
 fn ln_gamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     let z = z - 1.0;

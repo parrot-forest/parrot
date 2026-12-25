@@ -178,7 +178,10 @@ impl FsmHostContext {
         self.resolve_ref(href).is_ok()
     }
 
-    fn compile_definition(&self, def: StateMachineDefinition<String>) -> Result<HostReference, VmError> {
+    fn compile_definition(
+        &self,
+        def: StateMachineDefinition<String>,
+    ) -> Result<HostReference, VmError> {
         let actions = self.default_actions.read().clone();
         let conditions = self.default_conditions.read().clone();
         let distributions = self.default_distributions.read().clone();
@@ -200,16 +203,12 @@ impl FsmHostContext {
     }
 
     fn load_file_sandboxed(&self, rel_path: &str) -> Result<HostReference, VmError> {
-        let root = self
-            .allowed_file_root
-            .read()
-            .clone()
-            .ok_or_else(|| {
-                VmError::new(
-                    ErrorKind::Restriction,
-                    "fsm-load-file disabled: no allowed_file_root configured",
-                )
-            })?;
+        let root = self.allowed_file_root.read().clone().ok_or_else(|| {
+            VmError::new(
+                ErrorKind::Restriction,
+                "fsm-load-file disabled: no allowed_file_root configured",
+            )
+        })?;
         let canon_root = std::fs::canonicalize(&root).map_err(|e| {
             VmError::new(ErrorKind::Io, format!("invalid allowed_file_root: {}", e))
         })?;
@@ -222,7 +221,10 @@ impl FsmHostContext {
         }
         let candidate = canon_root.join(req_path);
         let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
-            VmError::new(ErrorKind::Io, format!("fsm-load-file cannot open '{}': {}", rel_path, e))
+            VmError::new(
+                ErrorKind::Io,
+                format!("fsm-load-file cannot open '{}': {}", rel_path, e),
+            )
         })?;
         if !canon_target.starts_with(&canon_root) {
             return Err(VmError::new(
@@ -256,16 +258,12 @@ impl FsmHostContext {
                 "fsm-remote-ref requires a parrot:// URI",
             ));
         }
-        let transport = self
-            .remote_transport
-            .read()
-            .clone()
-            .ok_or_else(|| {
-                VmError::new(
-                    ErrorKind::Restriction,
-                    "fsm-remote-ref requires remote_transport configured on FsmHostContext",
-                )
-            })?;
+        let transport = self.remote_transport.read().clone().ok_or_else(|| {
+            VmError::new(
+                ErrorKind::Restriction,
+                "fsm-remote-ref requires remote_transport configured on FsmHostContext",
+            )
+        })?;
         let (endpoint_uri, resolved_machine) = match machine_id {
             Some(m) => (uri.to_owned(), m.to_owned()),
             None => {
@@ -475,7 +473,9 @@ fn build_library_inner(
             "fsm-deterministic?".into(),
             NativeFunction::new(1, 1, move |ctx, args| {
                 let eng = resolve_arg_engine(&h, ctx, &args[0])?;
-                Ok(vec![ctx.import(&Datum::Boolean(eng.is_purely_deterministic()))?])
+                Ok(vec![
+                    ctx.import(&Datum::Boolean(eng.is_purely_deterministic()))?,
+                ])
             })?,
         );
     }
@@ -497,7 +497,9 @@ fn build_library_inner(
                     ContextMap::new()
                 };
                 dispatch_op(ctx, &tx, move || {
-                    let snap = eng.create_json(&inst_id, None, map).map_err(|e| e.to_string())?;
+                    let snap = eng
+                        .create_json(&inst_id, None, map)
+                        .map_err(|e| e.to_string())?;
                     Ok(json_to_kebab_datum(&snap))
                 })
             })?,
@@ -542,9 +544,11 @@ fn build_library_inner(
                 let eng = resolve_arg_engine(&h, ctx, &args[0])?;
                 let inst_id = datum_to_symbol_or_string(&ctx.export(&args[1])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                dispatch_op(ctx, &tx, move || match eng.get_json(&inst_id).map_err(|e| e.to_string())? {
-                    Some(v) => Ok(json_to_kebab_datum(&v)),
-                    None => Ok(Datum::Boolean(false)),
+                dispatch_op(ctx, &tx, move || {
+                    match eng.get_json(&inst_id).map_err(|e| e.to_string())? {
+                        Some(v) => Ok(json_to_kebab_datum(&v)),
+                        None => Ok(Datum::Boolean(false)),
+                    }
                 })
             })?,
         );
@@ -600,7 +604,16 @@ fn build_library_inner(
                 };
                 dispatch_op(ctx, &tx, move || {
                     let res = eng
-                        .fire_json(&inst_id, Some(&event_id), &event, input, None, None, None, None)
+                        .fire_json(
+                            &inst_id,
+                            Some(&event_id),
+                            &event,
+                            input,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
                         .map_err(|e| e.to_string())?;
                     Ok(json_to_kebab_datum(&res))
                 })
@@ -621,7 +634,8 @@ fn build_library_inner(
                 let event = datum_to_symbol_or_string(&ctx.export(&args[2])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
                 let seed = datum_to_i64(&ctx.export(&args[3])?)
-                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))? as u64;
+                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
+                    as u64;
                 let input = if args.len() >= 5 {
                     datum_to_context_map(&ctx.export(&args[4])?)
                         .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
@@ -630,7 +644,16 @@ fn build_library_inner(
                 };
                 dispatch_op(ctx, &tx, move || {
                     let res = eng
-                        .fire_json(&inst_id, None, &event, input, Some("seeded"), Some(seed), None, None)
+                        .fire_json(
+                            &inst_id,
+                            None,
+                            &event,
+                            input,
+                            Some("seeded"),
+                            Some(seed),
+                            None,
+                            None,
+                        )
                         .map_err(|e| e.to_string())?;
                     Ok(json_to_kebab_datum(&res))
                 })
@@ -675,7 +698,8 @@ fn build_library_inner(
                 let inst_id = datum_to_symbol_or_string(&ctx.export(&args[1])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
                 let ver = datum_to_i64(&ctx.export(&args[2])?)
-                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))? as u64;
+                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
+                    as u64;
                 let st = datum_to_symbol_or_string(&ctx.export(&args[3])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
                 dispatch_op(ctx, &tx, move || {
@@ -714,9 +738,11 @@ fn build_library_inner(
                 let eng = resolve_arg_engine(&h, ctx, &args[0])?;
                 let inst_id = datum_to_symbol_or_string(&ctx.export(&args[1])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                dispatch_op(ctx, &tx, move || match eng.restore_json(&inst_id).map_err(|e| e.to_string())? {
-                    Some(v) => Ok(json_to_kebab_datum(&v)),
-                    None => Ok(Datum::Boolean(false)),
+                dispatch_op(ctx, &tx, move || {
+                    match eng.restore_json(&inst_id).map_err(|e| e.to_string())? {
+                        Some(v) => Ok(json_to_kebab_datum(&v)),
+                        None => Ok(Datum::Boolean(false)),
+                    }
                 })
             })?,
         );
@@ -831,7 +857,9 @@ fn build_library_inner(
                     ContextMap::new()
                 };
                 let mut cfg = SimulationConfig::default();
-                let mut plan = SimulationPlan::Sequence { steps: steps.clone() };
+                let mut plan = SimulationPlan::Sequence {
+                    steps: steps.clone(),
+                };
                 if args.len() >= 5 {
                     let opts_val = datum_to_json(&ctx.export(&args[4])?)
                         .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
@@ -841,15 +869,19 @@ fn build_library_inner(
                     if let Some(s) = opts_val.get("seed").and_then(Value::as_u64) {
                         cfg.seed = s;
                     }
-                    if opts_val.get("action-mode").and_then(Value::as_str) == Some("pure-context-actions") {
+                    if opts_val.get("action-mode").and_then(Value::as_str)
+                        == Some("pure-context-actions")
+                    {
                         cfg.action_mode = SimActionMode::PureContextActions;
                     }
-                    if opts_val.get("mode").and_then(Value::as_str) == Some("repeat-until-terminal") {
+                    if opts_val.get("mode").and_then(Value::as_str) == Some("repeat-until-terminal")
+                    {
                         if let Some(ev) = steps.first().cloned() {
                             let max_steps = opts_val
                                 .get("max-steps")
                                 .and_then(Value::as_u64)
-                                .unwrap_or(100) as usize;
+                                .unwrap_or(100)
+                                as usize;
                             plan = SimulationPlan::RepeatUntilTerminal {
                                 event: ev,
                                 max_steps,
@@ -989,9 +1021,9 @@ impl SchemeFsmHost {
                         .map_err(|e| FsmError::Internal(format!("join error: {}", e)))?;
                     match outcome {
                         Ok(datum) => {
-                            let _ = token
-                                .succeed(vec![datum])
-                                .map_err(|e| FsmError::Internal(format!("complete pending: {:?}", e)))?;
+                            let _ = token.succeed(vec![datum]).map_err(|e| {
+                                FsmError::Internal(format!("complete pending: {:?}", e))
+                            })?;
                         }
                         Err(msg) => {
                             let _ = token.fail(VmError::new(ErrorKind::Host, msg));
@@ -1066,7 +1098,10 @@ fn exact_step_dist_json_to_datum(val: &Value) -> Datum {
     let probs_alist = probs_obj_to_exact_alist(val.get("probabilities"));
     Datum::List(
         vec![
-            Datum::List(vec![Datum::Symbol("exact".into())], Some(Box::new(Datum::Boolean(exact)))),
+            Datum::List(
+                vec![Datum::Symbol("exact".into())],
+                Some(Box::new(Datum::Boolean(exact))),
+            ),
             Datum::List(
                 vec![Datum::Symbol("joint-states-evaluated".into())],
                 Some(Box::new(Datum::Number(Number::integer(evaluated)))),
@@ -1085,7 +1120,10 @@ fn exact_belief_json_to_datum(val: &Value) -> Datum {
     let dist_alist = probs_obj_to_exact_alist(val.get("distribution"));
     Datum::List(
         vec![
-            Datum::List(vec![Datum::Symbol("exact".into())], Some(Box::new(Datum::Boolean(exact)))),
+            Datum::List(
+                vec![Datum::Symbol("exact".into())],
+                Some(Box::new(Datum::Boolean(exact))),
+            ),
             Datum::List(
                 vec![Datum::Symbol("distribution".into())],
                 Some(Box::new(dist_alist)),

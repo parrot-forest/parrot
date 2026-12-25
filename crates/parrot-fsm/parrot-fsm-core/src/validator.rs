@@ -1,6 +1,4 @@
-use crate::definition::{
-    BranchWeight, RemainderPolicy, StateMachineDefinition, Trigger,
-};
+use crate::definition::{BranchWeight, RemainderPolicy, StateMachineDefinition, Trigger};
 use crate::error::ValidationReport;
 use crate::guard::GuardExpr;
 use crate::types::{Rational, RvKind, StateKey, VarId};
@@ -21,7 +19,11 @@ pub(crate) fn validate_definition<S: StateKey>(
     let mut report = ValidationReport::default();
 
     if def.machine_id.trim().is_empty() {
-        report.push_error("EMPTY_MACHINE_ID", "machine_id", "machine_id cannot be empty");
+        report.push_error(
+            "EMPTY_MACHINE_ID",
+            "machine_id",
+            "machine_id cannot be empty",
+        );
     }
 
     if def.states.is_empty() {
@@ -57,7 +59,10 @@ pub(crate) fn validate_definition<S: StateKey>(
         report.push_error(
             "MISSING_INITIAL_STATE",
             "initial_state",
-            format!("initial_state {:?} is not declared in states", def.initial_state),
+            format!(
+                "initial_state {:?} is not declared in states",
+                def.initial_state
+            ),
         );
     }
 
@@ -110,7 +115,10 @@ pub(crate) fn validate_definition<S: StateKey>(
                 report.push_error(
                     "UNDECLARED_RV_DEP",
                     format!("random_vars.{}", id),
-                    format!("random variable '{}' depends on undeclared RV '{}'", id, dep),
+                    format!(
+                        "random variable '{}' depends on undeclared RV '{}'",
+                        id, dep
+                    ),
                 );
             } else if unique_deps.insert(dep.clone()) {
                 adj.entry(dep.clone()).or_default().push(id.clone());
@@ -147,22 +155,33 @@ pub(crate) fn validate_definition<S: StateKey>(
         report.push_error(
             "RV_DEPENDENCY_CYCLE",
             "random_vars",
-            format!("cyclic random variable dependency detected involving: {}", cyclic.join(", ")),
+            format!(
+                "cyclic random variable dependency detected involving: {}",
+                cyclic.join(", ")
+            ),
         );
     }
 
     // 2b. Collect and validate Group-Scoped RVs per `(from, trigger)` bucket (Fail-Fast on shadowing)
     let mut bucket_local_kinds: BTreeMap<(S, Trigger), BTreeMap<VarId, RvKind>> = BTreeMap::new();
-    let mut bucket_local_deps: BTreeMap<(S, Trigger), BTreeMap<VarId, Vec<VarId>>> = BTreeMap::new();
+    let mut bucket_local_deps: BTreeMap<(S, Trigger), BTreeMap<VarId, Vec<VarId>>> =
+        BTreeMap::new();
     let mut register_local_rvs =
-        |from: &S, trigger: &Trigger, owner_path: &str, locals: &[crate::definition::RandomVarSpec]| {
+        |from: &S,
+         trigger: &Trigger,
+         owner_path: &str,
+         locals: &[crate::definition::RandomVarSpec]| {
             let key = (from.clone(), trigger.clone());
             let kinds_map = bucket_local_kinds.entry(key.clone()).or_default();
             let deps_map = bucket_local_deps.entry(key).or_default();
             for rv in locals {
                 let rv_path = format!("{}.local_random_vars.{}", owner_path, rv.id);
                 if rv.id.trim().is_empty() {
-                    report.push_error("EMPTY_RV_ID", &rv_path, "local random variable id cannot be empty");
+                    report.push_error(
+                        "EMPTY_RV_ID",
+                        &rv_path,
+                        "local random variable id cannot be empty",
+                    );
                     continue;
                 }
                 if rv_kinds.contains_key(&rv.id) {
@@ -228,8 +247,12 @@ pub(crate) fn validate_definition<S: StateKey>(
             combined_deps.extend(ld.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
 
-        let mut b_indeg: BTreeMap<VarId, usize> = combined_kinds.keys().map(|k| (k.clone(), 0)).collect();
-        let mut b_adj: BTreeMap<VarId, Vec<VarId>> = combined_kinds.keys().map(|k| (k.clone(), Vec::new())).collect();
+        let mut b_indeg: BTreeMap<VarId, usize> =
+            combined_kinds.keys().map(|k| (k.clone(), 0)).collect();
+        let mut b_adj: BTreeMap<VarId, Vec<VarId>> = combined_kinds
+            .keys()
+            .map(|k| (k.clone(), Vec::new()))
+            .collect();
         for (id, deps) in &combined_deps {
             let mut uniq = BTreeSet::new();
             for dep in deps {
@@ -237,7 +260,10 @@ pub(crate) fn validate_definition<S: StateKey>(
                     if local_kinds.contains_key(id) {
                         report.push_error(
                             "UNDECLARED_RV_DEP",
-                            format!("bucket({:?}, {:?}).local_rv.{}", bucket_key.0, bucket_key.1, id),
+                            format!(
+                                "bucket({:?}, {:?}).local_rv.{}",
+                                bucket_key.0, bucket_key.1, id
+                            ),
                             format!("local RV '{}' depends on undeclared RV '{}'", id, dep),
                         );
                     }
@@ -285,7 +311,11 @@ pub(crate) fn validate_definition<S: StateKey>(
     for t in &def.transitions {
         let path = format!("transitions.{}", t.id);
         if t.id.trim().is_empty() {
-            report.push_error("EMPTY_TRANSITION_ID", &path, "transition id cannot be empty");
+            report.push_error(
+                "EMPTY_TRANSITION_ID",
+                &path,
+                "transition id cannot be empty",
+            );
         } else if !rule_ids.insert(t.id.clone()) {
             report.push_error(
                 "DUPLICATE_TRANSITION_ID",
@@ -336,7 +366,10 @@ pub(crate) fn validate_definition<S: StateKey>(
             .or_default()
             .push((t.priority, t.guard.is_always(), t.id.clone()));
 
-        reach_adj.entry(t.from.clone()).or_default().push(t.to.clone());
+        reach_adj
+            .entry(t.from.clone())
+            .or_default()
+            .push(t.to.clone());
         if t.trigger == Trigger::Auto && t.guard.is_always() {
             auto_unconditional_adj
                 .entry(t.from.clone())
@@ -348,7 +381,11 @@ pub(crate) fn validate_definition<S: StateKey>(
     for g in &def.stochastic_groups {
         let path = format!("stochastic_groups.{}", g.id);
         if g.id.trim().is_empty() {
-            report.push_error("EMPTY_GROUP_ID", &path, "stochastic group id cannot be empty");
+            report.push_error(
+                "EMPTY_GROUP_ID",
+                &path,
+                "stochastic group id cannot be empty",
+            );
         } else if !rule_ids.insert(g.id.clone()) {
             report.push_error(
                 "DUPLICATE_TRANSITION_ID",
@@ -376,7 +413,10 @@ pub(crate) fn validate_definition<S: StateKey>(
                     format!("fallback state {:?} is not declared", fb),
                 );
             } else {
-                reach_adj.entry(g.from.clone()).or_default().push(fb.clone());
+                reach_adj
+                    .entry(g.from.clone())
+                    .or_default()
+                    .push(fb.clone());
             }
         }
         if g.branches.is_empty() {
@@ -421,7 +461,10 @@ pub(crate) fn validate_definition<S: StateKey>(
                     format!("target state {:?} is not declared", b.to),
                 );
             } else {
-                reach_adj.entry(g.from.clone()).or_default().push(b.to.clone());
+                reach_adj
+                    .entry(g.from.clone())
+                    .or_default()
+                    .push(b.to.clone());
             }
             validate_guard(&b.guard, &eff_kinds, max_expr_depth, &bpath, &mut report);
             b.guard.collect_vars(&mut vars);
@@ -476,12 +519,16 @@ pub(crate) fn validate_definition<S: StateKey>(
         let all_unconditional_branches = g.branches.iter().all(|b| b.guard.is_always());
         if all_explicit_prob && !g.branches.is_empty() {
             let exceeds_one = if all_rational_prob {
-                prob_sum_rat.map(|r| r > Rational::ONE).unwrap_or(prob_sum_f64 > 1.0 + 1e-9)
+                prob_sum_rat
+                    .map(|r| r > Rational::ONE)
+                    .unwrap_or(prob_sum_f64 > 1.0 + 1e-9)
             } else {
                 prob_sum_f64 > 1.0 + 1e-9
             };
             let below_one = if all_rational_prob {
-                prob_sum_rat.map(|r| r < Rational::ONE).unwrap_or(prob_sum_f64 < 1.0 - 1e-9)
+                prob_sum_rat
+                    .map(|r| r < Rational::ONE)
+                    .unwrap_or(prob_sum_f64 < 1.0 - 1e-9)
             } else {
                 prob_sum_f64 < 1.0 - 1e-9
             };
@@ -569,14 +616,17 @@ pub(crate) fn validate_definition<S: StateKey>(
     }
 
     for ((from, trigger), mut rules) in bucket_rules {
-        rules.sort_by(|a, b| b.0.cmp(&a.0));
+        rules.sort_by_key(|a| std::cmp::Reverse(a.0));
         let mut seen_unconditional: Option<String> = None;
         for (_prio, is_always, id) in rules {
             if let Some(shadowed_by) = &seen_unconditional {
                 report.push_warning(
                     "SHADOWED_RULE",
                     format!("bucket({:?}, {:?}).{}", from, trigger, id),
-                    format!("rule '{}' is shadowed by unconditional higher/equal-priority rule '{}'", id, shadowed_by),
+                    format!(
+                        "rule '{}' is shadowed by unconditional higher/equal-priority rule '{}'",
+                        id, shadowed_by
+                    ),
                 );
             } else if is_always {
                 seen_unconditional = Some(id);
@@ -604,7 +654,10 @@ pub(crate) fn validate_definition<S: StateKey>(
                 report.push_warning(
                     "UNREACHABLE_STATE",
                     format!("states.{:?}", st),
-                    format!("state {:?} is unreachable from initial state {:?}", st, def.initial_state),
+                    format!(
+                        "state {:?} is unreachable from initial state {:?}",
+                        st, def.initial_state
+                    ),
                 );
             }
         }
@@ -634,7 +687,10 @@ fn validate_guard(
         report.push_error(
             "GUARD_DEPTH_EXCEEDED",
             path,
-            format!("guard expression depth {} exceeds limit {}", depth, max_expr_depth),
+            format!(
+                "guard expression depth {} exceeds limit {}",
+                depth, max_expr_depth
+            ),
         );
     }
     if let Err(msg) = guard.validate(rv_kinds) {
@@ -644,17 +700,17 @@ fn validate_guard(
 
 fn has_cycle<S: Ord + Clone>(adj: &BTreeMap<S, Vec<S>>) -> bool {
     let mut state: BTreeMap<S, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
-    fn dfs<S: Ord + Clone>(node: &S, adj: &BTreeMap<S, Vec<S>>, state: &mut BTreeMap<S, u8>) -> bool {
+    fn dfs<S: Ord + Clone>(
+        node: &S,
+        adj: &BTreeMap<S, Vec<S>>,
+        state: &mut BTreeMap<S, u8>,
+    ) -> bool {
         state.insert(node.clone(), 1);
         if let Some(nexts) = adj.get(node) {
             for n in nexts {
                 match state.get(n).copied().unwrap_or(0) {
                     1 => return true,
-                    0 => {
-                        if dfs(n, adj, state) {
-                            return true;
-                        }
-                    }
+                    0 if dfs(n, adj, state) => return true,
                     _ => {}
                 }
             }

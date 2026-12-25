@@ -1,5 +1,5 @@
-use parrot_fsm_core::prelude::*;
 use parking_lot::RwLock;
+use parrot_fsm_core::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -133,9 +133,9 @@ impl<S: StateKey, C: FsmContext> DynFsmEngine for TypedEngineAdapter<S, C> {
 
     fn get_json(&self, instance_id: &str) -> Result<Option<Value>, FsmError> {
         match self.engine.get_instance(instance_id)? {
-            Some(snap) => {
-                Ok(Some(serde_json::to_value(snap).map_err(|e| FsmError::Internal(e.to_string()))?))
-            }
+            Some(snap) => Ok(Some(
+                serde_json::to_value(snap).map_err(|e| FsmError::Internal(e.to_string()))?,
+            )),
             None => Ok(None),
         }
     }
@@ -213,9 +213,9 @@ impl<S: StateKey, C: FsmContext> DynFsmEngine for TypedEngineAdapter<S, C> {
 
     fn restore_json(&self, instance_id: &str) -> Result<Option<Value>, FsmError> {
         match self.engine.restore(instance_id)? {
-            Some(snap) => {
-                Ok(Some(serde_json::to_value(snap).map_err(|e| FsmError::Internal(e.to_string()))?))
-            }
+            Some(snap) => Ok(Some(
+                serde_json::to_value(snap).map_err(|e| FsmError::Internal(e.to_string()))?,
+            )),
             None => Ok(None),
         }
     }
@@ -256,12 +256,9 @@ impl<S: StateKey, C: FsmContext> DynFsmEngine for TypedEngineAdapter<S, C> {
     ) -> Result<Value, FsmError> {
         let st = S::from_wire_str(initial_state)?;
         let typed_ctx = C::from_map(ctx)?;
-        let belief = self.engine.evolve_belief(
-            &BeliefState::point(st),
-            &events,
-            &typed_ctx,
-            budget,
-        )?;
+        let belief =
+            self.engine
+                .evolve_belief(&BeliefState::point(st), &events, &typed_ctx, budget)?;
         serde_json::to_value(belief).map_err(|e| FsmError::Internal(e.to_string()))
     }
 

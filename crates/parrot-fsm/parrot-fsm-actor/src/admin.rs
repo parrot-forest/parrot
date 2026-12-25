@@ -7,9 +7,9 @@
 
 use crate::actor::DrainGate;
 use crate::registry::{DynFsmEngine, FsmEngineRegistry};
+use parking_lot::RwLock;
 use parrot_fsm_core::prelude::*;
 use parrot_remote::admin_v2::AdminArtifactRef;
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -74,17 +74,17 @@ impl FsmAdminController {
         let json_src = spec.definition_json.as_deref().ok_or_else(|| {
             FsmError::InvalidArgument("deploy_json_machine requires definition_json".into())
         })?;
-        let def: StateMachineDefinition<String> = serde_json::from_str(json_src)
-            .map_err(|e| FsmError::InvalidArgument(format!("invalid FSM definition JSON: {}", e)))?;
+        let def: StateMachineDefinition<String> = serde_json::from_str(json_src).map_err(|e| {
+            FsmError::InvalidArgument(format!("invalid FSM definition JSON: {}", e))
+        })?;
         if def.machine_id != spec.machine_id {
             return Err(FsmError::InvalidArgument(format!(
                 "spec.machine_id '{}' mismatches definition.machine_id '{}'",
                 spec.machine_id, def.machine_id
             )));
         }
-        let engine = Arc::new(
-            StateMachine::from_definition::<String, ContextMap>(def).build_engine()?,
-        );
+        let engine =
+            Arc::new(StateMachine::from_definition::<String, ContextMap>(def).build_engine()?);
         let dyn_eng = self.registry.register(engine);
         Ok(self.record_deployed(spec.component_id, dyn_eng))
     }
@@ -116,7 +116,10 @@ impl FsmAdminController {
     }
 
     /// Gracefully drain in-flight requests for this FSM host and mark component `Draining`.
-    pub async fn drain_component(&self, component_id: &str) -> Result<FsmComponentStatus, FsmError> {
+    pub async fn drain_component(
+        &self,
+        component_id: &str,
+    ) -> Result<FsmComponentStatus, FsmError> {
         {
             let mut guard = self.components.write();
             let entry = guard.get_mut(component_id).ok_or_else(|| {

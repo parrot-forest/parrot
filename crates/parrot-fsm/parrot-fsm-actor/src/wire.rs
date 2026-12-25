@@ -110,7 +110,12 @@ impl WireError {
                 Self::new(CODE_CONFLICT, "fsm.invalid-status", false, err.to_string())
             }
             FsmError::InferenceBudgetExceeded(_) | FsmError::MaxAutoStepsExceeded { .. } => {
-                Self::new(CODE_CONFLICT, "fsm.capacity-exceeded", true, err.to_string())
+                Self::new(
+                    CODE_CONFLICT,
+                    "fsm.capacity-exceeded",
+                    true,
+                    err.to_string(),
+                )
             }
             FsmError::InferenceUnsupported(m) | FsmError::ReplayMismatch(m) => {
                 Self::new(CODE_BAD_REQUEST, "fsm.bad-request", false, m)
@@ -280,7 +285,12 @@ impl FsmWireCodec {
         trace_parent: Option<&str>,
     ) -> Result<(&'static str, Value), WireError> {
         let machine_id = get_str(body, "machineId").ok_or_else(|| {
-            WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, "machineId is required")
+            WireError::new(
+                CODE_BAD_REQUEST,
+                "fsm.bad-request",
+                false,
+                "machineId is required",
+            )
         })?;
         if let Some(allowed) = allowed_machines {
             if !allowed.contains(&machine_id) {
@@ -431,7 +441,8 @@ impl FsmWireCodec {
                         } else {
                             let mut ev_norm = ev.clone();
                             if let Some(obj) = ev_norm.as_object_mut() {
-                                if matches!(obj.get("input"), Some(Value::Array(a)) if a.is_empty()) {
+                                if matches!(obj.get("input"), Some(Value::Array(a)) if a.is_empty())
+                                {
                                     obj.insert("input".into(), Value::Object(Map::new()));
                                 }
                             }
@@ -462,10 +473,7 @@ impl FsmWireCodec {
             TYPE_SIMULATE => {
                 let state = require_str(body, "state")?;
                 let ctx = get_map(body, "context");
-                let trials = body
-                    .get("trials")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1_000) as usize;
+                let trials = body.get("trials").and_then(Value::as_u64).unwrap_or(1_000) as usize;
                 if trials == 0 || trials > quotas.max_sim_trials {
                     return Err(WireError::new(
                         CODE_CONFLICT,
@@ -476,11 +484,17 @@ impl FsmWireCodec {
                 }
                 let seed = body.get("seed").and_then(Value::as_u64).unwrap_or(42);
                 let plan_val = body.get("plan").ok_or_else(|| {
-                    WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, "plan is required")
+                    WireError::new(
+                        CODE_BAD_REQUEST,
+                        "fsm.bad-request",
+                        false,
+                        "plan is required",
+                    )
                 })?;
-                let plan: SimulationPlan = serde_json::from_value(plan_val.clone()).map_err(|e| {
-                    WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, e.to_string())
-                })?;
+                let plan: SimulationPlan =
+                    serde_json::from_value(plan_val.clone()).map_err(|e| {
+                        WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, e.to_string())
+                    })?;
                 let cfg = SimulationConfig {
                     trials,
                     seed,
@@ -499,12 +513,22 @@ impl FsmWireCodec {
             }
             TYPE_REPLAY => {
                 let snap = body.get("snapshot").cloned().ok_or_else(|| {
-                    WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, "snapshot is required")
+                    WireError::new(
+                        CODE_BAD_REQUEST,
+                        "fsm.bad-request",
+                        false,
+                        "snapshot is required",
+                    )
                 })?;
                 let event = require_str(body, "event")?;
                 let input = get_map(body, "input");
                 let dec_val = body.get("decision").cloned().ok_or_else(|| {
-                    WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, "decision is required")
+                    WireError::new(
+                        CODE_BAD_REQUEST,
+                        "fsm.bad-request",
+                        false,
+                        "decision is required",
+                    )
                 })?;
                 let decision: DecisionRecord = serde_json::from_value(dec_val).map_err(|e| {
                     WireError::new(CODE_BAD_REQUEST, "fsm.bad-request", false, e.to_string())
@@ -525,9 +549,7 @@ impl FsmWireCodec {
 }
 
 fn get_str(val: &Value, key: &str) -> Option<String> {
-    val.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    val.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
 fn require_str(val: &Value, key: &str) -> Result<String, WireError> {
@@ -629,7 +651,9 @@ pub fn json_to_sexpr(val: &Value) -> SExpr {
         Value::Object(map) => {
             let pairs = map
                 .iter()
-                .map(|(k, v)| SExpr::Pair(Box::new(SExpr::Sym(k.clone())), Box::new(json_to_sexpr(v))))
+                .map(|(k, v)| {
+                    SExpr::Pair(Box::new(SExpr::Sym(k.clone())), Box::new(json_to_sexpr(v)))
+                })
                 .collect();
             SExpr::List(pairs)
         }

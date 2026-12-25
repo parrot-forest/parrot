@@ -41,7 +41,10 @@ pub struct FailureDiagnostics {
 
 /// Record of one micro-step (event transition, AUTO step, or timeout transition).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StepRecord<S: StateKey> {
     pub step_index: u32,
     pub from_state: S,
@@ -56,7 +59,10 @@ pub struct StepRecord<S: StateKey> {
 /// Bounded idempotency entry storing the exact committed `TransitionResult` (including its
 /// `DecisionRecord`) so retries never re-roll RNG or re-execute actions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct DedupEntry<S: StateKey> {
     pub event_id: String,
     pub result: TransitionResult<S>,
@@ -106,7 +112,10 @@ impl<S: StateKey, C: FsmContext> InstanceSnapshot<S, C> {
 
 /// Result returned from `fire`, `evaluate`, `handle_timeout`, and `replay_step`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct TransitionResult<S: StateKey> {
     pub execution_id: String,
     pub transitioned: bool,

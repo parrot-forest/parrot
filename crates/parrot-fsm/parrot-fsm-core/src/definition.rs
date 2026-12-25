@@ -20,7 +20,10 @@ pub enum Trigger {
 
 /// Declaration of a single state in the FSM.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StateDefinition<S: StateKey> {
     pub state: S,
     #[serde(default)]
@@ -61,7 +64,10 @@ pub struct RandomVarSpec {
 
 /// Standard transition rule (deterministic by default, or governed by a multi-RV `GuardExpr`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct TransitionDefinition<S: StateKey> {
     pub id: String,
     pub from: S,
@@ -98,7 +104,10 @@ pub enum BranchWeight {
 /// Explicit policy for handling remaining probability mass when `sum(p_i) < 1` or some guards fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "policy", content = "fallback", rename_all = "snake_case")]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub enum RemainderPolicy<S: StateKey> {
     /// Normalize eligible branches so their weights sum to 1 (stay if 0 branches eligible).
     Renormalize,
@@ -112,7 +121,10 @@ pub enum RemainderPolicy<S: StateKey> {
 
 /// One outcome branch inside a `StochasticBranchGroup`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StochasticBranch<S: StateKey> {
     pub id: String,
     pub to: S,
@@ -125,7 +137,10 @@ pub struct StochasticBranch<S: StateKey> {
 
 /// Direct stochastic fan-out group (Form A sugar over an implicit conditional Categorical RV).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StochasticBranchGroup<S: StateKey> {
     pub id: String,
     pub from: S,
@@ -144,7 +159,10 @@ pub struct StochasticBranchGroup<S: StateKey> {
 
 /// Serializable, declarative state machine definition (before compilation/freezing).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StateMachineDefinition<S: StateKey> {
     pub machine_id: String,
     #[serde(default)]
@@ -249,7 +267,8 @@ impl<S: StateKey> CompiledMachine<S> {
 
         let mut bucket_local_rvs: BTreeMap<(S, Trigger), BTreeMap<VarId, RandomVarSpec>> =
             BTreeMap::new();
-        let mut raw_buckets: BTreeMap<(S, Trigger), Vec<(usize, CompiledRule<S>)>> = BTreeMap::new();
+        type RawBucketMap<T> = BTreeMap<(T, Trigger), Vec<(usize, CompiledRule<T>)>>;
+        let mut raw_buckets: RawBucketMap<S> = BTreeMap::new();
         let mut seq = 0usize;
         for t in &definition.transitions {
             if !t.local_random_vars.is_empty() {
@@ -291,7 +310,9 @@ impl<S: StateKey> CompiledMachine<S> {
         for (key, mut entries) in raw_buckets {
             // Higher priority wins; ties break deterministically by declaration order.
             entries.sort_by(|(seq_a, a), (seq_b, b)| {
-                b.priority().cmp(&a.priority()).then_with(|| seq_a.cmp(seq_b))
+                b.priority()
+                    .cmp(&a.priority())
+                    .then_with(|| seq_a.cmp(seq_b))
             });
             let rules: Vec<CompiledRule<S>> = entries.into_iter().map(|(_, r)| r).collect();
             let is_stoch = rules.iter().any(CompiledRule::is_stochastic);
@@ -407,7 +428,7 @@ impl<S: StateKey> CompiledMachine<S> {
             }
             // Keep unified descending priority across exact event + AnyEvent
             if out.len() > 1 {
-                out.sort_by(|a, b| b.priority().cmp(&a.priority()));
+                out.sort_by_key(|a| std::cmp::Reverse(a.priority()));
             }
         }
         out

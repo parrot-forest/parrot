@@ -77,14 +77,23 @@ fn main() -> Result<(), FsmError> {
     engine.create("order-1001", ctx)?;
 
     let r1 = engine.fire_with_id("order-1001", "evt-pay-1", "pay", InputMap::new())?;
-    println!("After pay: {:?} -> {:?}, outputs={:?}", r1.from_state, r1.to_state, r1.outputs);
+    println!(
+        "After pay: {:?} -> {:?}, outputs={:?}",
+        r1.from_state, r1.to_state, r1.outputs
+    );
 
     let r1_dup = engine.fire_with_id("order-1001", "evt-pay-1", "pay", InputMap::new())?;
-    println!("Retry pay: duplicate={}, to_state={:?}", r1_dup.duplicate, r1_dup.to_state);
+    println!(
+        "Retry pay: duplicate={}, to_state={:?}",
+        r1_dup.duplicate, r1_dup.to_state
+    );
 
     let r2 = engine.fire("order-1001", "ship", InputMap::new())?;
     let r3 = engine.fire("order-1001", "confirm", InputMap::new())?;
-    println!("Final state: {:?} -> {:?}, completed={}", r2.to_state, r3.to_state, r3.completed);
+    println!(
+        "Final state: {:?} -> {:?}, completed={}",
+        r2.to_state, r3.to_state, r3.completed
+    );
 
     Ok(())
 }

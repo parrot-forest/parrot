@@ -1,4 +1,6 @@
-use crate::definition::{BranchWeight, CompiledRule, RemainderPolicy, StochasticBranchGroup, Trigger};
+use crate::definition::{
+    BranchWeight, CompiledRule, RemainderPolicy, StochasticBranchGroup, Trigger,
+};
 use crate::engine::StateMachineEngine;
 use crate::error::FsmError;
 use crate::rng::{DecisionRecord, SeededSource};
@@ -34,7 +36,10 @@ impl Default for ExactInferenceBudget {
 
 /// Exact probability distribution over next states for a single `(state, event)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct StepDistribution<S: StateKey> {
     pub from_state: S,
     pub event: String,
@@ -61,7 +66,10 @@ impl<S: StateKey> StepDistribution<S> {
 
 /// Belief state: probability distribution vector over states `S`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct BeliefState<S: StateKey> {
     pub exact: bool,
     pub distribution: BTreeMap<S, ExactProb>,
@@ -182,7 +190,10 @@ pub struct StateEstimate {
 
 /// Sampled trace captured during simulation for visual inspection/debugging.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct SimulatedTrace<S: StateKey> {
     pub trial_index: usize,
     pub states: Vec<S>,
@@ -191,7 +202,10 @@ pub struct SimulatedTrace<S: StateKey> {
 
 /// Aggregated statistical report from Monte Carlo simulation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: serde::de::DeserializeOwned"))]
+#[serde(bound(
+    serialize = "S: Serialize",
+    deserialize = "S: serde::de::DeserializeOwned"
+))]
 pub struct SimulationReport<S: StateKey> {
     pub trials: usize,
     pub seed: u64,
@@ -275,8 +289,7 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     add_mass(&mut next_dist, state.clone(), *state_prob);
                     continue;
                 }
-                let step =
-                    self.step_distribution(state, &ev.event, ctx, &ev.input, budget)?;
+                let step = self.step_distribution(state, &ev.event, ctx, &ev.input, budget)?;
                 all_exact &= step.exact;
                 for (to_state, trans_prob) in step.probabilities {
                     let prod = state_prob.mul(trans_prob);
@@ -744,12 +757,12 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     params: &empty_params,
                     realized_rvs: assignment,
                 };
-                owned_dynamic = ev.distribution(&eval_ctx).map_err(|msg| {
-                    FsmError::DistributionFailed {
-                        evaluator: evaluator.clone(),
-                        message: msg,
-                    }
-                })?;
+                owned_dynamic =
+                    ev.distribution(&eval_ctx)
+                        .map_err(|msg| FsmError::DistributionFailed {
+                            evaluator: evaluator.clone(),
+                            message: msg,
+                        })?;
                 &owned_dynamic
             }
             other => other,
@@ -917,9 +930,9 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         let total_f: f64 = eligible_rat.iter().map(|(_, _, f)| *f).sum();
         let all_rational = eligible_rat.iter().all(|(_, r, _)| r.is_some());
         let total_rat: Option<Rational> = if all_rational {
-            eligible_rat.iter().try_fold(Rational::ZERO, |acc, (_, r, _)| {
-                acc.checked_add(r.unwrap())
-            })
+            eligible_rat
+                .iter()
+                .try_fold(Rational::ZERO, |acc, (_, r, _)| acc.checked_add(r.unwrap()))
         } else {
             None
         };
@@ -1074,12 +1087,30 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         let is_self_loop = from == to;
         if !is_self_loop {
             if let Some(fdef) = self.compiled.state_def(from) {
-                self.run_sim_actions(snap, &fdef.exit_actions, "exit", event_label, input, realized_rvs)?;
+                self.run_sim_actions(
+                    snap,
+                    &fdef.exit_actions,
+                    "exit",
+                    event_label,
+                    input,
+                    realized_rvs,
+                )?;
             }
         }
-        self.run_sim_actions(snap, transition_actions, "transition", event_label, input, realized_rvs)?;
+        self.run_sim_actions(
+            snap,
+            transition_actions,
+            "transition",
+            event_label,
+            input,
+            realized_rvs,
+        )?;
         if let Some(tdef) = self.compiled.state_def(to) {
-            let post = if is_self_loop { &tdef.during_actions } else { &tdef.entry_actions };
+            let post = if is_self_loop {
+                &tdef.during_actions
+            } else {
+                &tdef.entry_actions
+            };
             let phase = if is_self_loop { "during" } else { "entry" };
             self.run_sim_actions(snap, post, phase, event_label, input, realized_rvs)?;
         }

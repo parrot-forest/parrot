@@ -19,11 +19,19 @@ enum RiskState {
 fn main() -> Result<(), FsmError> {
     let engine = StateMachine::builder::<RiskState>("risk-review")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::AutoApproved).final_state().done()
-        .state(RiskState::Challenge).done()
-        .state(RiskState::ManualAudit).final_state().done()
-        .state(RiskState::Rejected).final_state().done()
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
+        .state(RiskState::Challenge)
+        .done()
+        .state(RiskState::ManualAudit)
+        .final_state()
+        .done()
+        .state(RiskState::Rejected)
+        .final_state()
+        .done()
         // Named RVs forming an acyclic Bayesian DAG
         .random_var(
             "risk_tier",
@@ -80,8 +88,12 @@ fn main() -> Result<(), FsmError> {
         .id("challenge-retry")
         .on("retry")
         .remainder(RemainderPolicy::Stay)
-        .branch(RiskState::AutoApproved, Prob::rational(7, 10)).id("pass").done()
-        .branch(RiskState::ManualAudit, Prob::rational(2, 10)).id("escalate").done()
+        .branch(RiskState::AutoApproved, Prob::rational(7, 10))
+        .id("pass")
+        .done()
+        .branch(RiskState::ManualAudit, Prob::rational(2, 10))
+        .id("escalate")
+        .done()
         .done()
         .random_source(Arc::new(DerivedDeterministicSource::new(b"demo-salt")))
         .build_engine()?;
@@ -105,7 +117,10 @@ fn main() -> Result<(), FsmError> {
         &ContextMap::new(),
         ExactInferenceBudget::default(),
     )?;
-    println!("=== Exact 2-step belief distribution (exact={}) ===", belief2.exact);
+    println!(
+        "=== Exact 2-step belief distribution (exact={}) ===",
+        belief2.exact
+    );
     for (st, p) in &belief2.distribution {
         println!("  {:?}: {:?} ({:.4})", st, p, p.to_f64());
     }
@@ -125,7 +140,10 @@ fn main() -> Result<(), FsmError> {
             action_mode: SimActionMode::DryRunNoActions,
         },
     )?;
-    println!("=== Monte Carlo ({} trials in {} ms) ===", sim.trials, sim.elapsed_ms);
+    println!(
+        "=== Monte Carlo ({} trials in {} ms) ===",
+        sim.trials, sim.elapsed_ms
+    );
     for (st, est) in &sim.final_distribution {
         println!(
             "  {:?}: {:.4} (95% CI [{:.4}, {:.4}])",

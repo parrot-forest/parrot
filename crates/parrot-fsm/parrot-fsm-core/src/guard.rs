@@ -264,16 +264,16 @@ impl GuardExpr {
                 }
                 None => Err(format!("undeclared random variable '{}'", var)),
             },
-            Self::RvCmp { var, .. }
-            | Self::RvBetween { var, .. }
-            | Self::RvCmpCtx { var, .. } => match rv_kinds.get(var) {
-                Some(RvKind::Int | RvKind::Float) => Ok(()),
-                Some(other) => Err(format!(
-                    "numeric comparison requires Int/Float RV '{}', found {:?}",
-                    var, other
-                )),
-                None => Err(format!("undeclared random variable '{}'", var)),
-            },
+            Self::RvCmp { var, .. } | Self::RvBetween { var, .. } | Self::RvCmpCtx { var, .. } => {
+                match rv_kinds.get(var) {
+                    Some(RvKind::Int | RvKind::Float) => Ok(()),
+                    Some(other) => Err(format!(
+                        "numeric comparison requires Int/Float RV '{}', found {:?}",
+                        var, other
+                    )),
+                    None => Err(format!("undeclared random variable '{}'", var)),
+                }
+            }
             Self::RvCmpRv { left, right, .. } => {
                 for var in [left, right] {
                     match rv_kinds.get(var) {
@@ -429,7 +429,10 @@ impl Guard {
         }
     }
 
-    pub fn custom_with_params(name: impl Into<String>, params: BTreeMap<String, Value>) -> GuardExpr {
+    pub fn custom_with_params(
+        name: impl Into<String>,
+        params: BTreeMap<String, Value>,
+    ) -> GuardExpr {
         GuardExpr::Custom {
             name: name.into(),
             params,

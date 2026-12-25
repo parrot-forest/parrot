@@ -94,7 +94,10 @@ fn deterministic_order_flow_happy_path_and_fast_path() {
     assert!(!r1.duplicate);
     assert_eq!(r1.to_state, OrderState::Paid);
     assert_eq!(r1.outputs, vec!["charged", "reserved"]);
-    assert!(r1.decisions.is_empty(), "deterministic fast path emits no DecisionRecord");
+    assert!(
+        r1.decisions.is_empty(),
+        "deterministic fast path emits no DecisionRecord"
+    );
     assert_eq!(charged.load(Ordering::SeqCst), 1);
 
     // Retry with same event_id -> idempotent, zero re-execution
@@ -107,7 +110,10 @@ fn deterministic_order_flow_happy_path_and_fast_path() {
 
     // Ship -> Confirm -> Completed (terminal state)
     assert_eq!(
-        engine.fire("ord-1", "ship", InputMap::new()).unwrap().to_state,
+        engine
+            .fire("ord-1", "ship", InputMap::new())
+            .unwrap()
+            .to_state,
         OrderState::Shipped
     );
     let done = engine.fire("ord-1", "confirm", InputMap::new()).unwrap();
@@ -119,7 +125,9 @@ fn deterministic_order_flow_happy_path_and_fast_path() {
     assert!(matches!(err, FsmError::TerminalState { .. }));
 
     // Reopen works
-    let reopened = engine.reopen("ord-1", OrderState::Paid, "manual-reship").unwrap();
+    let reopened = engine
+        .reopen("ord-1", OrderState::Paid, "manual-reship")
+        .unwrap();
     assert_eq!(reopened.status, InstanceStatus::Running);
     assert_eq!(reopened.current_state, OrderState::Paid);
 }
@@ -184,7 +192,10 @@ fn deterministic_pause_restore_timeout_stale_guard_and_fail_stop() {
     engine.create("ord-fail", ContextMap::new()).unwrap();
     let fail_res = engine.fire("ord-fail", "pay", InputMap::new()).unwrap();
     assert_eq!(fail_res.failed_phase, Some(FailurePhase::Entry));
-    assert!(fail_res.error_message.unwrap().contains("inventory unavailable"));
+    assert!(fail_res
+        .error_message
+        .unwrap()
+        .contains("inventory unavailable"));
     let snap = engine.get_instance("ord-fail").unwrap().unwrap();
     assert_eq!(snap.status, InstanceStatus::Failed);
     let diag = snap.last_failure.unwrap();
@@ -203,11 +214,20 @@ fn multi_rv_shared_trial_scope_kolmogorov_consistency_and_exact_inference() {
     // with exact rationals: ManualAudit = 1/6, Challenge = 1/3, AutoApproved = 1/2!
     let engine = StateMachine::builder::<RiskState>("kolmogorov-check")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::ManualAudit).final_state().done()
-        .state(RiskState::Challenge).final_state().done()
-        .state(RiskState::AutoApproved).final_state().done()
-        .state(RiskState::Rejected).final_state().done()
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::ManualAudit)
+        .final_state()
+        .done()
+        .state(RiskState::Challenge)
+        .final_state()
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
+        .state(RiskState::Rejected)
+        .final_state()
+        .done()
         .random_var("a", Distribution::bernoulli_rational(1, 2))
         .random_var("b", Distribution::bernoulli_rational(1, 3))
         .transition(RiskState::Submitted, RiskState::ManualAudit)
@@ -289,11 +309,19 @@ fn multi_rv_quorum_conditional_dag_idempotency_and_bit_exact_replay() {
     // 3-of-3 quorum AtLeast(2, [m1, m2, m3]) + conditional RV DAG + StochasticBranchGroup
     let engine = StateMachine::builder::<RiskState>("risk-dag")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::ManualAudit).final_state().done()
-        .state(RiskState::Challenge).done()
-        .state(RiskState::AutoApproved).final_state().done()
-        .state(RiskState::Rejected).final_state().done()
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::ManualAudit)
+        .final_state()
+        .done()
+        .state(RiskState::Challenge)
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
+        .state(RiskState::Rejected)
+        .final_state()
+        .done()
         .random_var(
             "tier",
             Distribution::categorical_rational([("low", (1, 2)), ("high", (1, 2))]),
@@ -313,7 +341,11 @@ fn multi_rv_quorum_conditional_dag_idempotency_and_bit_exact_replay() {
         .priority(50)
         .guard(Guard::at_least(
             2,
-            [Guard::rv_bool("m1"), Guard::rv_bool("m2"), Guard::rv_bool("m3")],
+            [
+                Guard::rv_bool("m1"),
+                Guard::rv_bool("m2"),
+                Guard::rv_bool("m3"),
+            ],
         ))
         .done()
         .transition(RiskState::Submitted, RiskState::Challenge)
@@ -423,7 +455,8 @@ fn validation_rejects_rv_cycle_bad_kinds_and_probability_overflow() {
     // 1. Cyclic RV dependency
     let err = StateMachine::builder::<RiskState>("bad-cycle")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
+        .state(RiskState::Submitted)
+        .done()
         .random_var(
             "x",
             Distribution::conditional("y")
@@ -444,9 +477,14 @@ fn validation_rejects_rv_cycle_bad_kinds_and_probability_overflow() {
     // 2. Probability sum > 1 under RemainderPolicy::Stay
     let err2 = StateMachine::builder::<RiskState>("bad-prob")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::AutoApproved).final_state().done()
-        .state(RiskState::Rejected).final_state().done()
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
+        .state(RiskState::Rejected)
+        .final_state()
+        .done()
         .probabilistic_transition(RiskState::Submitted)
         .on("go")
         .remainder(RemainderPolicy::Stay)
@@ -463,9 +501,15 @@ fn validation_rejects_rv_cycle_bad_kinds_and_probability_overflow() {
     // 3. Kind mismatch: RvBool on Categorical (Symbol) RV
     let err3 = StateMachine::builder::<RiskState>("bad-kind")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::AutoApproved).final_state().done()
-        .random_var("tier", Distribution::categorical([("a", 1u64), ("b", 1u64)]))
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
+        .random_var(
+            "tier",
+            Distribution::categorical([("a", 1u64), ("b", 1u64)]),
+        )
         .transition(RiskState::Submitted, RiskState::AutoApproved)
         .on("go")
         .guard(Guard::rv_bool("tier"))
@@ -480,19 +524,21 @@ fn validation_rejects_rv_cycle_bad_kinds_and_probability_overflow() {
 fn continuous_rv_with_ctx_threshold_and_simulation() {
     let engine = StateMachine::builder::<RiskState>("continuous-sla")
         .initial_state(RiskState::Submitted)
-        .state(RiskState::Submitted).done()
-        .state(RiskState::ManualAudit).final_state().done()
-        .state(RiskState::AutoApproved).final_state().done()
+        .state(RiskState::Submitted)
+        .done()
+        .state(RiskState::ManualAudit)
+        .final_state()
+        .done()
+        .state(RiskState::AutoApproved)
+        .final_state()
+        .done()
         .random_var("latency", Distribution::normal(100.0, 20.0))
         .random_var("beta_score", Distribution::beta(2.0, 5.0))
         .transition(RiskState::Submitted, RiskState::ManualAudit)
         .id("slow-or-high-score")
         .on("check")
         .priority(10)
-        .guard(
-            Guard::rv_gt_ctx("latency", "sla_ms")
-                .or(Guard::rv_gt("beta_score", 0.6)),
-        )
+        .guard(Guard::rv_gt_ctx("latency", "sla_ms").or(Guard::rv_gt("beta_score", 0.6)))
         .done()
         .transition(RiskState::Submitted, RiskState::AutoApproved)
         .id("ok")
@@ -535,7 +581,11 @@ fn continuous_rv_with_ctx_threshold_and_simulation() {
         )
         .unwrap();
     let p_audit = sim.prob_of(&RiskState::ManualAudit);
-    assert!(p_audit > 0.48 && p_audit < 0.60, "unexpected p_audit={}", p_audit);
+    assert!(
+        p_audit > 0.48 && p_audit < 0.60,
+        "unexpected p_audit={}",
+        p_audit
+    );
 
     // Unused BTreeMap import check
     let _ = BTreeMap::<String, serde_json::Value>::new();

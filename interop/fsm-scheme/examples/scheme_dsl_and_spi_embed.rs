@@ -68,7 +68,10 @@ fn main() {
             ExactInferenceBudget::default(),
         )
         .unwrap();
-    println!("Exact distribution for amount=800: {:?}", dist.probabilities);
+    println!(
+        "Exact distribution for amount=800: {:?}",
+        dist.probabilities
+    );
 
     engine.create("case-800", ctx).unwrap();
     let res = engine

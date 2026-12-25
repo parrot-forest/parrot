@@ -199,13 +199,11 @@ fn sec01_to_sec06_security_negative_hardening_suite() {
     assert!(SchemeFsmLoader::load_l1_scheme(macro_smuggle).is_err());
 
     // SEC-03: Infinite recursion DoS tripped by instruction budget
-    let dos_action = SchemeActionHandler::new(
-        r#"(lambda (ctx input rvs) (let loop () (loop)))"#,
-    )
-    .with_limits(Limits {
-        instructions: 5_000,
-        ..Default::default()
-    });
+    let dos_action = SchemeActionHandler::new(r#"(lambda (ctx input rvs) (let loop () (loop)))"#)
+        .with_limits(Limits {
+            instructions: 5_000,
+            ..Default::default()
+        });
     let mut ctx = ContextMap::new();
     let input = InputMap::new();
     let rvs = BTreeMap::new();
@@ -292,7 +290,10 @@ fn perf_scheme_shared_template_vs_isolated_vm_comparison() {
         iso_avg_ms,
         iso_avg_ms / shared_avg_ms.max(0.001)
     );
-    assert!(shared_avg_ms < iso_avg_ms, "SharedTemplate should beat cold isolated Vm::new");
+    assert!(
+        shared_avg_ms < iso_avg_ms,
+        "SharedTemplate should beat cold isolated Vm::new"
+    );
 }
 
 // =========================================================================
@@ -361,9 +362,8 @@ async fn s04_joint_actor_and_fsm_orchestration_and_remaining_scheme_edges() {
     assert_eq!(host.eval_program(edge_prog).unwrap(), Datum::Boolean(true));
 
     // Verify `SchemeActionHandler` returning `'((error . "boom"))` fails-stop cleanly
-    let err_action = SchemeActionHandler::new(
-        r#"(lambda (ctx input rvs) '((error . "scheme-action-boom")))"#,
-    );
+    let err_action =
+        SchemeActionHandler::new(r#"(lambda (ctx input rvs) '((error . "scheme-action-boom")))"#);
     let mut ctx = ContextMap::new();
     let input = InputMap::new();
     let rvs = BTreeMap::new();
@@ -378,7 +378,10 @@ async fn s04_joint_actor_and_fsm_orchestration_and_remaining_scheme_edges() {
         realized_rvs: &rvs,
         trace_parent: None,
     };
-    assert_eq!(err_action.execute(&mut act_ctx).unwrap_err(), "scheme-action-boom");
+    assert_eq!(
+        err_action.execute(&mut act_ctx).unwrap_err(),
+        "scheme-action-boom"
+    );
 
     // Verify `revoke_all_handles()` invalidates live handles cleanly
     host_ctx.revoke_all_handles();

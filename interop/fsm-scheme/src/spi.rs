@@ -1,6 +1,4 @@
-use crate::codec::{
-    context_map_to_datum, datum_to_f64, datum_to_json, rv_map_to_datum,
-};
+use crate::codec::{context_map_to_datum, datum_to_f64, datum_to_json, rv_map_to_datum};
 use crate::dsl::parse_distribution_datum;
 use parrot_fsm_core::prelude::*;
 use parrot_scheme::{
@@ -84,7 +82,13 @@ fn eval_scheme_proc(
     rvs_datum: &Datum,
     limits: Limits,
 ) -> Result<Datum, String> {
-    match eval_scheme_proc_once(proc_source, ctx_datum, input_datum, rvs_datum, limits.clone()) {
+    match eval_scheme_proc_once(
+        proc_source,
+        ctx_datum,
+        input_datum,
+        rvs_datum,
+        limits.clone(),
+    ) {
         Ok(d) => Ok(d),
         Err(e) if e.kind == parrot_scheme_rust::ErrorKind::State => {
             // Outer Scheme VM is active on this thread (e.g. synchronous `(fsm-fire ...)` or
@@ -130,7 +134,13 @@ impl ConditionEvaluator<ContextMap> for SchemeConditionEvaluator {
         let ctx_d = context_map_to_datum(ctx.context);
         let in_d = context_map_to_datum(ctx.input);
         let rvs_d = rv_map_to_datum(ctx.realized_rvs);
-        let out = eval_scheme_proc(&self.proc_source, &ctx_d, &in_d, &rvs_d, self.limits.clone())?;
+        let out = eval_scheme_proc(
+            &self.proc_source,
+            &ctx_d,
+            &in_d,
+            &rvs_d,
+            self.limits.clone(),
+        )?;
         match out {
             Datum::Boolean(b) => Ok(ConditionOutcome::matched(b)),
             Datum::List(items, None) if items.len() == 2 => {
@@ -178,9 +188,17 @@ impl ActionHandler<ContextMap> for SchemeActionHandler {
         let ctx_d = context_map_to_datum(ctx.context);
         let in_d = context_map_to_datum(ctx.input);
         let rvs_d = rv_map_to_datum(ctx.realized_rvs);
-        let out = eval_scheme_proc(&self.proc_source, &ctx_d, &in_d, &rvs_d, self.limits.clone())?;
+        let out = eval_scheme_proc(
+            &self.proc_source,
+            &ctx_d,
+            &in_d,
+            &rvs_d,
+            self.limits.clone(),
+        )?;
 
-        if matches!(out, Datum::Boolean(true)) || matches!(&out, Datum::List(v, None) if v.is_empty()) {
+        if matches!(out, Datum::Boolean(true))
+            || matches!(&out, Datum::List(v, None) if v.is_empty())
+        {
             return Ok(ActionOutput::ok());
         }
         let val = datum_to_json(&out).map_err(|e| e.to_string())?;
@@ -242,7 +260,13 @@ impl DistributionEvaluator<ContextMap> for SchemeDistributionEvaluator {
         let ctx_d = context_map_to_datum(ctx.context);
         let in_d = context_map_to_datum(ctx.input);
         let rvs_d = rv_map_to_datum(ctx.realized_rvs);
-        let out = eval_scheme_proc(&self.proc_source, &ctx_d, &in_d, &rvs_d, self.limits.clone())?;
+        let out = eval_scheme_proc(
+            &self.proc_source,
+            &ctx_d,
+            &in_d,
+            &rvs_d,
+            self.limits.clone(),
+        )?;
         parse_distribution_datum(&out).map_err(|e| e.to_string())
     }
 
@@ -250,10 +274,19 @@ impl DistributionEvaluator<ContextMap> for SchemeDistributionEvaluator {
         let ctx_d = context_map_to_datum(ctx.context);
         let in_d = context_map_to_datum(ctx.input);
         let rvs_d = rv_map_to_datum(ctx.realized_rvs);
-        let out = eval_scheme_proc(&self.proc_source, &ctx_d, &in_d, &rvs_d, self.limits.clone())?;
+        let out = eval_scheme_proc(
+            &self.proc_source,
+            &ctx_d,
+            &in_d,
+            &rvs_d,
+            self.limits.clone(),
+        )?;
         let w = datum_to_f64(&out).map_err(|e| e.to_string())?;
         if w < 0.0 {
-            return Err(format!("Scheme dynamic branch weight must be >= 0, got {}", w));
+            return Err(format!(
+                "Scheme dynamic branch weight must be >= 0, got {}",
+                w
+            ));
         }
         Ok(w)
     }

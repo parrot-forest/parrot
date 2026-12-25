@@ -44,9 +44,8 @@ where
         if let Ok(v) = serde_json::from_value(Value::String(s.to_owned())) {
             return Ok(v);
         }
-        serde_json::from_str(s).map_err(|e| {
-            FsmError::StateNotFound(format!("cannot decode state '{}': {}", s, e))
-        })
+        serde_json::from_str(s)
+            .map_err(|e| FsmError::StateNotFound(format!("cannot decode state '{}': {}", s, e)))
     }
 }
 
@@ -313,9 +312,7 @@ impl Prob {
 
     pub fn complement(&self) -> Self {
         match *self {
-            Self::Rational { num, den } if den > 0 && num <= den => {
-                Self::rational(den - num, den)
-            }
+            Self::Rational { num, den } if den > 0 && num <= den => Self::rational(den - num, den),
             other => Self::Float {
                 value: (1.0 - other.to_f64()).clamp(0.0, 1.0),
             },
@@ -454,7 +451,9 @@ impl ExactProb {
 
     pub fn from_prob(p: Prob) -> Self {
         match p {
-            Prob::Rational { num, den } if den > 0 => Self::from_rational(Rational::reduced(num, den)),
+            Prob::Rational { num, den } if den > 0 => {
+                Self::from_rational(Rational::reduced(num, den))
+            }
             other => Self::Approx {
                 value: other.to_f64(),
             },
@@ -479,6 +478,7 @@ impl ExactProb {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         match (self, rhs) {
             (Self::Exact { num: n1, den: d1 }, Self::Exact { num: n2, den: d2 }) => {
@@ -517,6 +517,7 @@ impl ExactProb {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         match (self, rhs) {
             (Self::Exact { num: n1, den: d1 }, Self::Exact { num: n2, den: d2 }) => {

@@ -95,7 +95,9 @@ fn u02_all_ten_distributions_statistical_mean_variance_bounds() {
         let d = Distribution::discrete_uniform(1, 6);
         let mut sum = 0.0;
         for _ in 0..N {
-            let RvValue::Int(v) = d.sample_concrete(&mut rng).unwrap().0 else { panic!() };
+            let RvValue::Int(v) = d.sample_concrete(&mut rng).unwrap().0 else {
+                panic!()
+            };
             assert!((1..=6).contains(&v));
             sum += v as f64;
         }
@@ -181,9 +183,14 @@ fn u05_group_scoped_random_vars_and_shadowing_rejection() {
     // 1. Valid group-scoped RV depending on machine-level RV + exact inference
     let engine = StateMachine::builder::<TestState>("group-scoped-rv")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::BranchA).final_state().done()
-        .state(TestState::BranchB).final_state().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::BranchA)
+        .final_state()
+        .done()
+        .state(TestState::BranchB)
+        .final_state()
+        .done()
         .random_var("global_flag", Distribution::bernoulli_rational(1, 2))
         .transition(TestState::Start, TestState::BranchA)
         .id("local-cond")
@@ -235,8 +242,11 @@ fn u05_group_scoped_random_vars_and_shadowing_rejection() {
     // 2. Shadowing machine-level RV must fail-fast at `.build_engine()`
     let shadow_err = StateMachine::builder::<TestState>("shadow-fail")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Done).final_state().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
         .random_var("dup_var", Distribution::bernoulli(0.5))
         .transition(TestState::Start, TestState::Done)
         .on("go")
@@ -341,8 +351,12 @@ fn u06_u07_u08_lifecycle_order_during_any_event_typed_context_and_metrics() {
                 .with_output("exit")
                 .with_context("last_trace", tp))
         })
-        .action_handler("trans_act", |_ctx| Ok(ActionOutput::ok().with_output("trans")))
-        .action_handler("entry_mid", |_ctx| Ok(ActionOutput::ok().with_output("entry")))
+        .action_handler("trans_act", |_ctx| {
+            Ok(ActionOutput::ok().with_output("trans"))
+        })
+        .action_handler("entry_mid", |_ctx| {
+            Ok(ActionOutput::ok().with_output("entry"))
+        })
         .execution_listener(metrics.clone())
         .build_engine()
         .unwrap();
@@ -362,7 +376,15 @@ fn u06_u07_u08_lifecycle_order_during_any_event_typed_context_and_metrics() {
     let stay = engine.fire("t-1", "advance", InputMap::new()).unwrap();
     assert!(!stay.transitioned);
     assert_eq!(stay.outputs, vec!["during"]);
-    assert_eq!(engine.get_instance("t-1").unwrap().unwrap().context.attempts, 1);
+    assert_eq!(
+        engine
+            .get_instance("t-1")
+            .unwrap()
+            .unwrap()
+            .context
+            .attempts,
+        1
+    );
 
     // Create valid instance and verify strict exit -> transition -> entry order + trace_parent
     engine
@@ -378,17 +400,25 @@ fn u06_u07_u08_lifecycle_order_during_any_event_typed_context_and_metrics() {
     let res = engine
         .fire_with_options(
             "t-2",
-            FireRequest::new("advance").with_trace_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            FireRequest::new("advance")
+                .with_trace_parent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
         )
         .unwrap();
     assert_eq!(res.outputs, vec!["exit", "trans", "entry"]);
     assert_eq!(
-        engine.get_instance("t-2").unwrap().unwrap().context.last_trace,
+        engine
+            .get_instance("t-2")
+            .unwrap()
+            .unwrap()
+            .context
+            .last_trace,
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
     );
 
     // Trigger::AnyEvent matches arbitrary event name on Mid
-    let done = engine.fire("t-2", "any-random-event", InputMap::new()).unwrap();
+    let done = engine
+        .fire("t-2", "any-random-event", InputMap::new())
+        .unwrap();
     assert_eq!(done.to_state, TestState::Done);
     assert!(done.completed);
 
@@ -404,9 +434,14 @@ fn u06_u07_u08_lifecycle_order_during_any_event_typed_context_and_metrics() {
 fn u06b_fail_stop_in_exit_and_transition_phases() {
     let eng = StateMachine::builder::<TestState>("fail-phases")
         .initial_state(TestState::Start)
-        .state(TestState::Start).on_exit("maybe_fail_exit").done()
-        .state(TestState::Mid).done()
-        .state(TestState::Done).final_state().done()
+        .state(TestState::Start)
+        .on_exit("maybe_fail_exit")
+        .done()
+        .state(TestState::Mid)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
         .transition(TestState::Start, TestState::Mid)
         .on("go")
         .action("fail_trans")
@@ -428,14 +463,25 @@ fn u06b_fail_stop_in_exit_and_transition_phases() {
     eng.create("f-exit", c1).unwrap();
     let r1 = eng.fire("f-exit", "go", InputMap::new()).unwrap();
     assert_eq!(r1.failed_phase, Some(FailurePhase::Exit));
-    assert_eq!(eng.get_instance("f-exit").unwrap().unwrap().status, InstanceStatus::Failed);
-    assert!(matches!(eng.fire("f-exit", "go", InputMap::new()), Err(FsmError::InstanceFailed { .. })));
+    assert_eq!(
+        eng.get_instance("f-exit").unwrap().unwrap().status,
+        InstanceStatus::Failed
+    );
+    assert!(matches!(
+        eng.fire("f-exit", "go", InputMap::new()),
+        Err(FsmError::InstanceFailed { .. })
+    ));
 
     // Fail in transition phase -> exit succeeded, transition halted
     eng.create("f-trans", ContextMap::new()).unwrap();
     let r2 = eng.fire("f-trans", "go", InputMap::new()).unwrap();
     assert_eq!(r2.failed_phase, Some(FailurePhase::Transition));
-    let diag = eng.get_instance("f-trans").unwrap().unwrap().last_failure.unwrap();
+    let diag = eng
+        .get_instance("f-trans")
+        .unwrap()
+        .unwrap()
+        .last_failure
+        .unwrap();
     assert_eq!(diag.completed_actions, vec!["maybe_fail_exit"]);
     assert_eq!(diag.partial_outputs, vec!["exit-ok"]);
 }
@@ -448,10 +494,16 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     // 1. AUTO_CYCLE rejection
     let cyc = StateMachine::builder::<TestState>("auto-cyc")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Mid).done()
-        .transition(TestState::Start, TestState::Mid).on_auto().done()
-        .transition(TestState::Mid, TestState::Start).on_auto().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Mid)
+        .done()
+        .transition(TestState::Start, TestState::Mid)
+        .on_auto()
+        .done()
+        .transition(TestState::Mid, TestState::Start)
+        .on_auto()
+        .done()
         .build_engine()
         .err()
         .unwrap();
@@ -460,14 +512,30 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     // 2. SHADOWED_RULE + UNREACHABLE_STATE warnings
     let warn_eng = StateMachine::builder::<TestState>("warn-check")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Done).final_state().done()
-        .state(TestState::Unreachable).done()
-        .transition(TestState::Start, TestState::Done).id("always-high").on("go").priority(10).done()
-        .transition(TestState::Start, TestState::Done).id("shadowed-low").on("go").priority(1).done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
+        .state(TestState::Unreachable)
+        .done()
+        .transition(TestState::Start, TestState::Done)
+        .id("always-high")
+        .on("go")
+        .priority(10)
+        .done()
+        .transition(TestState::Start, TestState::Done)
+        .id("shadowed-low")
+        .on("go")
+        .priority(1)
+        .done()
         .build_engine()
         .unwrap();
-    let codes: Vec<&str> = warn_eng.validation_warnings().iter().map(|w| w.code.as_str()).collect();
+    let codes: Vec<&str> = warn_eng
+        .validation_warnings()
+        .iter()
+        .map(|w| w.code.as_str())
+        .collect();
     assert!(codes.contains(&"SHADOWED_RULE"));
     assert!(codes.contains(&"UNREACHABLE_STATE"));
 
@@ -478,9 +546,15 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     }
     let deep_err = StateMachine::builder::<TestState>("deep-guard")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Done).final_state().done()
-        .transition(TestState::Start, TestState::Done).on("go").guard(deep).done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
+        .transition(TestState::Start, TestState::Done)
+        .on("go")
+        .guard(deep)
+        .done()
         .build_engine()
         .err()
         .unwrap();
@@ -488,8 +562,11 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
 
     let bad_k = StateMachine::builder::<TestState>("bad-k")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Done).final_state().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
         .transition(TestState::Start, TestState::Done)
         .on("go")
         .guard(Guard::at_least(3, [Guard::always(), Guard::always()]))
@@ -503,8 +580,10 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     let bounded_persist = Arc::new(InMemoryPersistence::<TestState, ContextMap>::new());
     let bounded = StateMachine::builder::<TestState>("bounded-mem")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Mid).done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Mid)
+        .done()
         .transition(TestState::Start, TestState::Start)
         .on("tick")
         .action("emit")
@@ -543,8 +622,10 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     // 5. Conditional AUTO loop hits MaxAutoStepsExceeded
     let loop_eng = StateMachine::builder::<TestState>("auto-loop")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Mid).done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Mid)
+        .done()
         .transition(TestState::Start, TestState::Mid)
         .on_auto()
         .guard(Guard::ctx_eq("spin", true))
@@ -562,7 +643,10 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     let mut spin_ctx = ContextMap::new();
     spin_ctx.insert("spin".into(), json!(true));
     let loop_err = loop_eng.create("spin-1", spin_ctx).unwrap_err();
-    assert!(matches!(loop_err, FsmError::MaxAutoStepsExceeded { limit: 5, .. }));
+    assert!(matches!(
+        loop_err,
+        FsmError::MaxAutoStepsExceeded { limit: 5, .. }
+    ));
 
     // 6. CAS VersionConflict via custom failing persistence wrapper
     struct ConflictOncePersistence {
@@ -570,13 +654,23 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
         fail_next_cas: AtomicBool,
     }
     impl PersistenceProvider<TestState, ContextMap> for ConflictOncePersistence {
-        fn load(&self, id: &str) -> Result<Option<InstanceSnapshot<TestState, ContextMap>>, FsmError> {
+        fn load(
+            &self,
+            id: &str,
+        ) -> Result<Option<InstanceSnapshot<TestState, ContextMap>>, FsmError> {
             self.inner.load(id)
         }
-        fn create_if_absent(&self, s: InstanceSnapshot<TestState, ContextMap>) -> Result<bool, FsmError> {
+        fn create_if_absent(
+            &self,
+            s: InstanceSnapshot<TestState, ContextMap>,
+        ) -> Result<bool, FsmError> {
             self.inner.create_if_absent(s)
         }
-        fn compare_and_set(&self, v: u64, s: InstanceSnapshot<TestState, ContextMap>) -> Result<bool, FsmError> {
+        fn compare_and_set(
+            &self,
+            v: u64,
+            s: InstanceSnapshot<TestState, ContextMap>,
+        ) -> Result<bool, FsmError> {
             if self.fail_next_cas.swap(false, Ordering::SeqCst) {
                 return Ok(false);
             }
@@ -585,10 +679,18 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
         fn delete(&self, id: &str) -> Result<bool, FsmError> {
             self.inner.delete(id)
         }
-        fn find_by_machine_and_status(&self, m: &str, st: InstanceStatus) -> Result<Vec<InstanceSnapshot<TestState, ContextMap>>, FsmError> {
+        fn find_by_machine_and_status(
+            &self,
+            m: &str,
+            st: InstanceStatus,
+        ) -> Result<Vec<InstanceSnapshot<TestState, ContextMap>>, FsmError> {
             self.inner.find_by_machine_and_status(m, st)
         }
-        fn with_instance_lock(&self, id: &str, f: &mut dyn FnMut() -> Result<(), FsmError>) -> Result<(), FsmError> {
+        fn with_instance_lock(
+            &self,
+            id: &str,
+            f: &mut dyn FnMut() -> Result<(), FsmError>,
+        ) -> Result<(), FsmError> {
             self.inner.with_instance_lock(id, f)
         }
     }
@@ -599,9 +701,14 @@ fn b01_b02_b03_b04_validation_bounds_and_persistence_errors() {
     });
     let cas_eng = StateMachine::builder::<TestState>("cas-test")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::Done).final_state().done()
-        .transition(TestState::Start, TestState::Done).on("go").done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
+        .transition(TestState::Start, TestState::Done)
+        .on("go")
+        .done()
         .persistence(conflict_p)
         .build_engine()
         .unwrap();
@@ -621,9 +728,14 @@ fn b05_s03_repeat_until_terminal_and_pure_context_actions_simulation() {
     // increments `retries`; if `retries >= 3`, deterministic circuit breaker -> Failed!
     let engine = StateMachine::builder::<TestState>("retry-backoff")
         .initial_state(TestState::Retry)
-        .state(TestState::Retry).done()
-        .state(TestState::Done).final_state().done()
-        .state(TestState::Failed).final_state().done()
+        .state(TestState::Retry)
+        .done()
+        .state(TestState::Done)
+        .final_state()
+        .done()
+        .state(TestState::Failed)
+        .final_state()
+        .done()
         .random_var("succeed", Distribution::bernoulli_rational(1, 2))
         // Hard limit after 3 retries (context-driven!)
         .transition(TestState::Retry, TestState::Failed)
@@ -645,7 +757,11 @@ fn b05_s03_repeat_until_terminal_and_pure_context_actions_simulation() {
         .action("inc_retries")
         .done()
         .action_handler("inc_retries", |ctx| {
-            let cur = ctx.context.get("retries").and_then(Value::as_i64).unwrap_or(0);
+            let cur = ctx
+                .context
+                .get("retries")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             Ok(ActionOutput::ok().with_context("retries", cur + 1))
         })
         .build_engine()
@@ -688,9 +804,14 @@ fn b05_s03_repeat_until_terminal_and_pure_context_actions_simulation() {
 fn b03b_replay_mismatch_rejected() {
     let eng = StateMachine::builder::<TestState>("replay-mismatch")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::BranchA).final_state().done()
-        .state(TestState::BranchB).final_state().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::BranchA)
+        .final_state()
+        .done()
+        .state(TestState::BranchB)
+        .final_state()
+        .done()
         .random_var("coin", Distribution::bernoulli_rational(1, 2))
         .transition(TestState::Start, TestState::BranchA)
         .id("heads")
@@ -727,9 +848,14 @@ fn b06_parallel_multi_instance_stress_and_clock_check() {
     let eng = Arc::new(
         StateMachine::builder::<TestState>("multi-inst-stress")
             .initial_state(TestState::Start)
-            .state(TestState::Start).done()
-            .state(TestState::Done).final_state().done()
-            .transition(TestState::Start, TestState::Done).on("go").done()
+            .state(TestState::Start)
+            .done()
+            .state(TestState::Done)
+            .final_state()
+            .done()
+            .transition(TestState::Start, TestState::Done)
+            .on("go")
+            .done()
             .clock(clock)
             .build_engine()
             .unwrap(),
@@ -763,7 +889,8 @@ fn u03_full_guard_expr_predicates_and_completion_delay() {
 
     let engine = StateMachine::builder::<TestState>("guard-all")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
+        .state(TestState::Start)
+        .done()
         .state(TestState::Done)
         .final_state()
         .completion_delay(Duration::from_millis(250))
@@ -780,7 +907,11 @@ fn u03_full_guard_expr_predicates_and_completion_delay() {
         )
         .done()
         .condition_evaluator("score_check", |ctx| {
-            let min = ctx.params.get("min_score").and_then(Value::as_i64).unwrap_or(0);
+            let min = ctx
+                .params
+                .get("min_score")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let score = ctx.input.get("score").and_then(Value::as_i64).unwrap_or(0);
             Ok(ConditionOutcome::matched(score >= min))
         })
@@ -826,9 +957,14 @@ fn u04_trial_scope_short_circuit_substream_isolation() {
     // across 100 instances regardless of whether `a` was sampled before `b`!
     let engine = StateMachine::builder::<TestState>("substream-iso")
         .initial_state(TestState::Start)
-        .state(TestState::Start).done()
-        .state(TestState::BranchA).final_state().done()
-        .state(TestState::BranchB).final_state().done()
+        .state(TestState::Start)
+        .done()
+        .state(TestState::BranchA)
+        .final_state()
+        .done()
+        .state(TestState::BranchB)
+        .final_state()
+        .done()
         .random_var("a", Distribution::normal(0.0, 1.0))
         .random_var("b", Distribution::normal(0.0, 1.0))
         // When check_a=true: evaluates `a > -1e9` (forces sampling `a`) AND `b > 0.0`
@@ -864,7 +1000,9 @@ fn u04_trial_scope_short_circuit_substream_isolation() {
         let mut c1 = ContextMap::new();
         c1.insert("check_a".into(), json!(true));
         engine.create(&inst_id, c1).unwrap();
-        let r1 = engine.fire_with_id(&inst_id, "ev-iso", "go", InputMap::new()).unwrap();
+        let r1 = engine
+            .fire_with_id(&inst_id, "ev-iso", "go", InputMap::new())
+            .unwrap();
         let b1 = r1.decisions[0]
             .realizations
             .iter()
@@ -879,7 +1017,9 @@ fn u04_trial_scope_short_circuit_substream_isolation() {
         let mut c2 = ContextMap::new();
         c2.insert("check_a".into(), json!(false));
         engine.create(&inst_id, c2).unwrap();
-        let r2 = engine.fire_with_id(&inst_id, "ev-iso", "go", InputMap::new()).unwrap();
+        let r2 = engine
+            .fire_with_id(&inst_id, "ev-iso", "go", InputMap::new())
+            .unwrap();
         let b2 = r2.decisions[0]
             .realizations
             .iter()
@@ -888,7 +1028,10 @@ fn u04_trial_scope_short_circuit_substream_isolation() {
             .value
             .clone();
         assert!(!r2.decisions[0].realizations.iter().any(|d| d.var_id == "a"));
-        assert_eq!(b1, b2, "short-circuiting `a` MUST NOT perturb realized value of `b`");
+        assert_eq!(
+            b1, b2,
+            "short-circuiting `a` MUST NOT perturb realized value of `b`"
+        );
         assert_eq!(r1.to_state, r2.to_state);
     }
 }

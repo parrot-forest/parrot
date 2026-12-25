@@ -3,7 +3,9 @@ use crate::codec::{
     datum_to_rv_value, datum_to_symbol_or_string, datum_to_weight,
 };
 use parrot_fsm_core::prelude::*;
-use parrot_scheme::{Datum, EngineSecurityPolicy, Limits, VmTemplate, VmTemplateConfig, parse_portable_sexpr};
+use parrot_scheme::{
+    Datum, EngineSecurityPolicy, Limits, VmTemplate, VmTemplateConfig, parse_portable_sexpr,
+};
 use parrot_scheme_rust::Vm;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -50,10 +52,15 @@ fn eval_l1_datum_isolated(source: &str) -> Result<Datum, FsmError> {
                 s.spawn(|| eval_l1_datum_once(source))
                     .join()
                     .map_err(|_| FsmError::Internal("L1 DSL worker thread panicked".into()))?
-                    .map_err(|err| FsmError::InvalidArgument(format!("L1 DSL eval failed: {:?}", err)))
+                    .map_err(|err| {
+                        FsmError::InvalidArgument(format!("L1 DSL eval failed: {:?}", err))
+                    })
             })
         }
-        Err(e) => Err(FsmError::InvalidArgument(format!("L1 DSL eval failed: {:?}", e))),
+        Err(e) => Err(FsmError::InvalidArgument(format!(
+            "L1 DSL eval failed: {:?}",
+            e
+        ))),
     }
 }
 
@@ -148,7 +155,8 @@ pub fn parse_machine_datum(datum: &Datum) -> Result<StateMachineDefinition<Strin
                         }
                         "probabilistic-transition" | "stochastic-transition" => {
                             auto_g_seq += 1;
-                            stochastic_groups.push(parse_stochastic_group_datum(t_parts, auto_g_seq)?);
+                            stochastic_groups
+                                .push(parse_stochastic_group_datum(t_parts, auto_g_seq)?);
                         }
                         other => {
                             return Err(FsmError::InvalidArgument(format!(
@@ -168,8 +176,9 @@ pub fn parse_machine_datum(datum: &Datum) -> Result<StateMachineDefinition<Strin
         }
     }
 
-    let machine_id = machine_id
-        .ok_or_else(|| FsmError::InvalidArgument("(id ...) is required in fsm-definition".into()))?;
+    let machine_id = machine_id.ok_or_else(|| {
+        FsmError::InvalidArgument("(id ...) is required in fsm-definition".into())
+    })?;
     let initial_state = initial_state
         .or_else(|| states.first().map(|s| s.state.clone()))
         .ok_or_else(|| {
@@ -383,7 +392,9 @@ pub fn parse_distribution_datum(datum: &Datum) -> Result<DistributionSpec, FsmEr
                 }
             }
             let default = default_dist.ok_or_else(|| {
-                FsmError::InvalidArgument("conditional distribution requires an (else ...) branch".into())
+                FsmError::InvalidArgument(
+                    "conditional distribution requires an (else ...) branch".into(),
+                )
             })?;
             Ok(DistributionSpec::Conditional {
                 given,
@@ -435,7 +446,9 @@ pub fn parse_distribution_datum(datum: &Datum) -> Result<DistributionSpec, FsmEr
 fn parse_rv_matcher(datum: &Datum) -> Result<RvBranchMatcher, FsmError> {
     let parts = as_proper_list(datum, "conditional matcher")?;
     if parts.is_empty() {
-        return Err(FsmError::InvalidArgument("empty conditional matcher".into()));
+        return Err(FsmError::InvalidArgument(
+            "empty conditional matcher".into(),
+        ));
     }
     let op = datum_to_symbol_or_string(&parts[0])?;
     match op.as_str() {
@@ -546,7 +559,8 @@ fn parse_transition_datum(
 
     Ok(TransitionDefinition {
         id,
-        from: from.ok_or_else(|| FsmError::InvalidArgument("transition missing (from ...)".into()))?,
+        from: from
+            .ok_or_else(|| FsmError::InvalidArgument("transition missing (from ...)".into()))?,
         to: to.ok_or_else(|| FsmError::InvalidArgument("transition missing (to ...)".into()))?,
         trigger,
         priority,
@@ -656,7 +670,9 @@ fn parse_remainder_policy(datum: &Datum) -> Result<RemainderPolicy<String>, FsmE
     }
     let parts = as_proper_list(datum, "remainder policy")?;
     if parts.len() == 2 && is_sym(&parts[0], "fallback") {
-        return Ok(RemainderPolicy::Fallback(datum_to_symbol_or_string(&parts[1])?));
+        return Ok(RemainderPolicy::Fallback(datum_to_symbol_or_string(
+            &parts[1],
+        )?));
     }
     Err(FsmError::InvalidArgument(format!(
         "invalid remainder policy: {:?}",
@@ -732,7 +748,11 @@ fn parse_branch_datum(parts: &[Datum], seq: usize) -> Result<StochasticBranch<St
 /// Parse an S-Expr guard (deterministic, RV predicate, or multi-RV logical combinator).
 pub fn parse_guard_datum(datum: &Datum) -> Result<GuardExpr, FsmError> {
     if let Datum::Boolean(b) = datum {
-        return Ok(if *b { GuardExpr::Always } else { GuardExpr::Never });
+        return Ok(if *b {
+            GuardExpr::Always
+        } else {
+            GuardExpr::Never
+        });
     }
     let parts = as_proper_list(datum, "guard")?;
     if parts.is_empty() {
@@ -806,7 +826,9 @@ pub fn parse_guard_datum(datum: &Datum) -> Result<GuardExpr, FsmError> {
         }
         "custom" => {
             if parts.len() < 2 {
-                return Err(FsmError::InvalidArgument("custom requires evaluator name".into()));
+                return Err(FsmError::InvalidArgument(
+                    "custom requires evaluator name".into(),
+                ));
             }
             let name = datum_to_symbol_or_string(&parts[1])?;
             let params = if parts.len() >= 3 {

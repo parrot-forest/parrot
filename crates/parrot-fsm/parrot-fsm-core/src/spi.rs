@@ -144,15 +144,24 @@ where
     fn distribution(&self, ctx: &EvalContext<'_, C>) -> Result<DistributionSpec, String> {
         let w = (self.0)(ctx)?;
         if !w.is_finite() || w < 0.0 {
-            return Err(format!("dynamic branch weight must be finite >= 0, got {}", w));
+            return Err(format!(
+                "dynamic branch weight must be finite >= 0, got {}",
+                w
+            ));
         }
-        Ok(DistributionSpec::Uniform { min: 0.0, max: w.max(1e-9) })
+        Ok(DistributionSpec::Uniform {
+            min: 0.0,
+            max: w.max(1e-9),
+        })
     }
 
     fn branch_weight(&self, ctx: &EvalContext<'_, C>) -> Result<f64, String> {
         let w = (self.0)(ctx)?;
         if !w.is_finite() || w < 0.0 {
-            return Err(format!("dynamic branch weight must be finite >= 0, got {}", w));
+            return Err(format!(
+                "dynamic branch weight must be finite >= 0, got {}",
+                w
+            ));
         }
         Ok(w)
     }
@@ -331,7 +340,11 @@ impl MetricsExecutionListener {
         if total == 0 {
             return 0.0;
         }
-        let hits = g.transition_id_counts.get(transition_id).copied().unwrap_or(0);
+        let hits = g
+            .transition_id_counts
+            .get(transition_id)
+            .copied()
+            .unwrap_or(0);
         (hits as f64) / (total as f64)
     }
 }
@@ -424,6 +437,7 @@ pub trait PersistenceProvider<S: StateKey, C: FsmContext>: Send + Sync {
     /// Providers that own snapshots in-process (like `InMemoryPersistence`) can temporarily move
     /// the snapshot out under `with_instance_lock` to avoid O(history) cloning on every `fire`,
     /// restoring on error or committing via `compare_and_set`.
+    #[allow(clippy::type_complexity)]
     fn take_for_update(
         &self,
         instance_id: &str,
@@ -533,6 +547,7 @@ impl<S: StateKey, C: FsmContext> PersistenceProvider<S, C> for InMemoryPersisten
         f()
     }
 
+    #[allow(clippy::type_complexity)]
     fn take_for_update(
         &self,
         instance_id: &str,
@@ -542,7 +557,9 @@ impl<S: StateKey, C: FsmContext> PersistenceProvider<S, C> for InMemoryPersisten
     }
 
     fn restore_untouched(&self, snapshot: InstanceSnapshot<S, C>) -> Result<(), FsmError> {
-        self.store.write().insert(snapshot.instance_id.clone(), snapshot);
+        self.store
+            .write()
+            .insert(snapshot.instance_id.clone(), snapshot);
         Ok(())
     }
 
@@ -554,7 +571,9 @@ impl<S: StateKey, C: FsmContext> PersistenceProvider<S, C> for InMemoryPersisten
         if snapshot.version != expected_version + 1 {
             return Ok(false);
         }
-        self.store.write().insert(snapshot.instance_id.clone(), snapshot);
+        self.store
+            .write()
+            .insert(snapshot.instance_id.clone(), snapshot);
         Ok(true)
     }
 }

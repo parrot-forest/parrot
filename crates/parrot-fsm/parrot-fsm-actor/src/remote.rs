@@ -52,7 +52,12 @@ impl RemoteFsmClient {
         &self.uri
     }
 
-    fn call(&self, base_type: &str, body: Value, trace_parent: Option<&str>) -> Result<Value, FsmError> {
+    fn call(
+        &self,
+        base_type: &str,
+        body: Value,
+        trace_parent: Option<&str>,
+    ) -> Result<Value, FsmError> {
         let (type_key, payload) = if self.use_datum {
             let expr = json_to_sexpr(&body);
             (

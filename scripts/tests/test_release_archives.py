@@ -38,13 +38,15 @@ class ArchiveTests(unittest.TestCase):
 
     def test_complete_plan_excludes_private_runtime_and_demos(self):
         names = list(archives.release_plan())
-        self.assertEqual(len(names), 33)
+        self.assertEqual(len(names), 36)
         self.assertTrue(all(name.startswith('parrot-') for name in names))
         self.assertLess(names.index('parrot-actor'), names.index('parrot-app'))
         self.assertLess(names.index('parrot-scheme-derive'), names.index('parrot-scheme'))
         self.assertLess(names.index('parrot-scheme'), names.index('parrot-app'))
+        self.assertLess(names.index('parrot-fsm-core'), names.index('parrot-fsm-actor'))
+        self.assertLess(names.index('parrot-fsm-actor'), names.index('parrot-fsm'))
         self.assertEqual(names[13], 'parrot-node')
-        self.assertEqual(names[-1], 'parrot-orchestration-agent-adapter')
+        self.assertEqual(names[-1], 'parrot-fsm')
 
     def test_unexpected_archive_members_are_not_written(self):
         with tempfile.TemporaryDirectory() as td:

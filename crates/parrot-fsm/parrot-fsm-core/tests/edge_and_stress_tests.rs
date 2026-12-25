@@ -18,11 +18,20 @@ fn xor_implies_rv_cmp_rv_between_and_bind_to_context() {
     // Test Xor, Implies, RvCmpRv, RvBetween, and bind_to_context together
     let engine = StateMachine::builder::<EdgeState>("logic-algebra")
         .initial_state(EdgeState::S0)
-        .state(EdgeState::S0).done()
-        .state(EdgeState::S1).final_state().done()
-        .state(EdgeState::S2).final_state().done()
-        .state(EdgeState::Fallback).final_state().done()
-        .state(EdgeState::Done).final_state().done()
+        .state(EdgeState::S0)
+        .done()
+        .state(EdgeState::S1)
+        .final_state()
+        .done()
+        .state(EdgeState::S2)
+        .final_state()
+        .done()
+        .state(EdgeState::Fallback)
+        .final_state()
+        .done()
+        .state(EdgeState::Done)
+        .final_state()
+        .done()
         .random_var_bound("x", Distribution::discrete_uniform(1, 4), "drawn_x")
         .random_var("y", Distribution::discrete_uniform(1, 4))
         .random_var("p", Distribution::bernoulli_rational(1, 2))
@@ -87,7 +96,11 @@ fn xor_implies_rv_cmp_rv_between_and_bind_to_context() {
         .fire_with_options("logic-1", FireRequest::new("go").with_seed(55))
         .unwrap();
     let snap = engine.get_instance("logic-1").unwrap().unwrap();
-    let drawn = snap.context.get("drawn_x").and_then(|v| v.as_i64()).unwrap();
+    let drawn = snap
+        .context
+        .get("drawn_x")
+        .and_then(|v| v.as_i64())
+        .unwrap();
     assert!((1..=4).contains(&drawn));
 }
 
@@ -96,10 +109,17 @@ fn stochastic_branch_group_all_remainder_policies_and_dynamic_weights() {
     // 1. RemainderPolicy::Fallback + guarded branch + exact inference
     let eng_fb = StateMachine::builder::<EdgeState>("fb-group")
         .initial_state(EdgeState::S0)
-        .state(EdgeState::S0).done()
-        .state(EdgeState::S1).final_state().done()
-        .state(EdgeState::S2).final_state().done()
-        .state(EdgeState::Fallback).final_state().done()
+        .state(EdgeState::S0)
+        .done()
+        .state(EdgeState::S1)
+        .final_state()
+        .done()
+        .state(EdgeState::S2)
+        .final_state()
+        .done()
+        .state(EdgeState::Fallback)
+        .final_state()
+        .done()
         .probabilistic_transition(EdgeState::S0)
         .id("split")
         .on("go")
@@ -138,18 +158,31 @@ fn stochastic_branch_group_all_remainder_policies_and_dynamic_weights() {
     // 2. RemainderPolicy::Renormalize with dynamic branch weight evaluator
     let eng_renorm = StateMachine::builder::<EdgeState>("renorm-dyn")
         .initial_state(EdgeState::S0)
-        .state(EdgeState::S0).done()
-        .state(EdgeState::S1).final_state().done()
-        .state(EdgeState::S2).final_state().done()
+        .state(EdgeState::S0)
+        .done()
+        .state(EdgeState::S1)
+        .final_state()
+        .done()
+        .state(EdgeState::S2)
+        .final_state()
+        .done()
         .probabilistic_transition(EdgeState::S0)
         .id("dyn-split")
         .on("go")
         .remainder(RemainderPolicy::Renormalize)
-        .dynamic_branch(EdgeState::S1, "w_s1").id("b1").done()
-        .weighted_branch(EdgeState::S2, 1u64).id("b2").done()
+        .dynamic_branch(EdgeState::S1, "w_s1")
+        .id("b1")
+        .done()
+        .weighted_branch(EdgeState::S2, 1u64)
+        .id("b2")
+        .done()
         .done()
         .branch_weight_evaluator("w_s1", |ctx| {
-            Ok(ctx.context.get("boost").and_then(|v| v.as_f64()).unwrap_or(1.0))
+            Ok(ctx
+                .context
+                .get("boost")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0))
         })
         .build_engine()
         .unwrap();
@@ -185,13 +218,24 @@ fn auto_chain_steps_and_reentrancy_guard() {
     // 1. AUTO chain S0 --go--> S1 --AUTO--> S2 --AUTO--> Done
     let auto_eng = StateMachine::builder::<EdgeState>("auto-chain")
         .initial_state(EdgeState::S0)
-        .state(EdgeState::S0).done()
-        .state(EdgeState::S1).done()
-        .state(EdgeState::S2).done()
-        .state(EdgeState::Done).final_state().done()
-        .transition(EdgeState::S0, EdgeState::S1).on("go").done()
-        .transition(EdgeState::S1, EdgeState::S2).on_auto().done()
-        .transition(EdgeState::S2, EdgeState::Done).on_auto().done()
+        .state(EdgeState::S0)
+        .done()
+        .state(EdgeState::S1)
+        .done()
+        .state(EdgeState::S2)
+        .done()
+        .state(EdgeState::Done)
+        .final_state()
+        .done()
+        .transition(EdgeState::S0, EdgeState::S1)
+        .on("go")
+        .done()
+        .transition(EdgeState::S1, EdgeState::S2)
+        .on_auto()
+        .done()
+        .transition(EdgeState::S2, EdgeState::Done)
+        .on_auto()
+        .done()
         .build_engine()
         .unwrap();
 
@@ -221,9 +265,13 @@ fn auto_chain_steps_and_reentrancy_guard() {
     let eng = Arc::new(
         StateMachine::builder::<EdgeState>("reentrant-test")
             .initial_state(EdgeState::S0)
-            .state(EdgeState::S0).done()
-            .state(EdgeState::S1).done()
-            .state(EdgeState::Done).final_state().done()
+            .state(EdgeState::S0)
+            .done()
+            .state(EdgeState::S1)
+            .done()
+            .state(EdgeState::Done)
+            .final_state()
+            .done()
             .transition(EdgeState::S0, EdgeState::S1)
             .on("go")
             .action("try_reenter")
@@ -237,7 +285,9 @@ fn auto_chain_steps_and_reentrancy_guard() {
                         Err(FsmError::ReentrantMutation { .. }) => {
                             return Ok(ActionOutput::ok().with_output("reentrancy-blocked"));
                         }
-                        other => return Err(format!("expected ReentrantMutation, got {:?}", other)),
+                        other => {
+                            return Err(format!("expected ReentrantMutation, got {:?}", other))
+                        }
                     }
                 }
                 Ok(ActionOutput::ok())
@@ -257,14 +307,21 @@ fn concurrent_threads_same_event_id_never_double_roll_rng() {
     let engine = Arc::new(
         StateMachine::builder::<EdgeState>("concurrent-idemp")
             .initial_state(EdgeState::S0)
-            .state(EdgeState::S0).done()
-            .state(EdgeState::S1).final_state().done()
-            .state(EdgeState::S2).final_state().done()
+            .state(EdgeState::S0)
+            .done()
+            .state(EdgeState::S1)
+            .final_state()
+            .done()
+            .state(EdgeState::S2)
+            .final_state()
+            .done()
             .probabilistic_transition(EdgeState::S0)
             .on("roll")
             .remainder(RemainderPolicy::Renormalize)
-            .weighted_branch(EdgeState::S1, 1u64).done()
-            .weighted_branch(EdgeState::S2, 1u64).done()
+            .weighted_branch(EdgeState::S1, 1u64)
+            .done()
+            .weighted_branch(EdgeState::S2, 1u64)
+            .done()
             .done()
             .build_engine()
             .unwrap(),
@@ -274,7 +331,10 @@ fn concurrent_threads_same_event_id_never_double_roll_rng() {
     let handles: Vec<_> = (0..16)
         .map(|_| {
             let e = engine.clone();
-            thread::spawn(move || e.fire_with_id("c-1", "same-evt-id", "roll", InputMap::new()).unwrap())
+            thread::spawn(move || {
+                e.fire_with_id("c-1", "same-evt-id", "roll", InputMap::new())
+                    .unwrap()
+            })
         })
         .collect();
 
@@ -282,7 +342,10 @@ fn concurrent_threads_same_event_id_never_double_roll_rng() {
     let first_target = results[0].to_state;
     let first_decisions = &results[0].decisions;
     let non_dup_count = results.iter().filter(|r| !r.duplicate).count();
-    assert_eq!(non_dup_count, 1, "exactly one thread must roll RNG and commit");
+    assert_eq!(
+        non_dup_count, 1,
+        "exactly one thread must roll RNG and commit"
+    );
     for r in &results {
         assert_eq!(r.to_state, first_target);
         assert_eq!(&r.decisions, first_decisions);

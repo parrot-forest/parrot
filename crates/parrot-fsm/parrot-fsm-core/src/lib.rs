@@ -22,7 +22,9 @@ pub use definition::{
     BranchWeight, CompiledMachine, RandomVarSpec, RemainderPolicy, StateDefinition,
     StateMachineDefinition, StochasticBranch, StochasticBranchGroup, TransitionDefinition, Trigger,
 };
-pub use distribution::{CmpOp, ConditionalDistBuilder, Distribution, DistributionSpec, RvBranchMatcher};
+pub use distribution::{
+    CmpOp, ConditionalDistBuilder, Distribution, DistributionSpec, RvBranchMatcher,
+};
 pub use engine::{FireRequest, StateMachineEngine};
 pub use error::{FsmError, ValidationIssue, ValidationReport};
 pub use guard::{Guard, GuardExpr};
