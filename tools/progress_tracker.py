@@ -11,7 +11,7 @@ import re
 import shutil
 import sys
 import threading
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 STATES = ("未开始", "进行中", "已实现待验证", "已验证", "受外部条件阻塞", "延期", "不支持")
@@ -454,6 +454,30 @@ def export(root, output, agent_only=False):
     return destination
 
 
+PAGE_BATCH_WINDOW = 80
+PAGE_BATCH_INDEX_FIELDS = ("id", "title", "outcome", "passed", "document", "report_exists")
+
+
+def page_view(state):
+    """Project the status fields needed by the interactive page.
+
+    The complete API keeps every evidence receipt and diagnostic field. The page
+    only renders the newest window, while task details still need a title and
+    outcome for older receipts. Keeping older entries as small indexes avoids
+    transferring historical failure diagnostics on every refresh.
+    """
+    notes = dict(state["notes"])
+    batches = notes.get("batches", [])
+    if len(batches) > PAGE_BATCH_WINDOW:
+        notes["batches"] = [
+            {key: batch[key] for key in PAGE_BATCH_INDEX_FIELDS if key in batch}
+            for batch in batches[:-PAGE_BATCH_WINDOW]
+        ] + batches[-PAGE_BATCH_WINDOW:]
+    page = dict(state)
+    page["notes"] = notes
+    return page
+
+
 def agent_view(state):
     """Whitelist only Agent tasks, summaries and receipts for the LAN view."""
     tasks = [t for t in state["tasks"] if t["id"].startswith("T36-")]
@@ -503,10 +527,15 @@ def agent_documents(root, state):
     return docs
 
 
-def make_server(root, port=None, strict_port=False, agent_lan=None):
+def make_server(root, port=None, strict_port=False, agent_lan=None, lan=None):
     root = Path(root).resolve()
     config, _, _ = settings(root)
     host = "127.0.0.1"
+    if lan:
+        host = str(ipaddress.IPv4Address(lan))
+        networks = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        if not any(ipaddress.ip_address(host) in net for net in networks):
+            raise ValueError("LAN requires a private IPv4 interface")
     initial = load_state(root)
     networks = [ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
     if agent_lan:
@@ -541,15 +570,32 @@ def make_server(root, port=None, strict_port=False, agent_lan=None):
             self.respond(head=True)
 
         def respond(self, head=False):
-            route = unquote(urlsplit(self.path).path)
+            request = urlsplit(self.path)
+            route = unquote(request.path)
+            query = parse_qs(request.query)
             if agent_lan and not any(ipaddress.ip_address(self.client_address[0]) in net for net in networks):
                 return self.send_error(403)
             try:
                 if route in ("/", "/PROJECT_TODO.html"):
                     body = read_text(within(root, "docs/progress/PROJECT_TODO.html")).encode("utf-8")
                     kind = "text/html; charset=utf-8"
+                elif route == "/healthz":
+                    # Keep this endpoint independent from the multi-megabyte status
+                    # payload so LAN probes can distinguish a live server quickly.
+                    state = snapshot()[0] if agent_lan else load_state(root)
+                    body = json.dumps({
+                        "ok": not bool(state["warnings"]),
+                        "project_name": state["project_name"],
+                        "generated_at": state["generated_at"],
+                        "total": state["total"],
+                        "states": state["states"],
+                        "warnings": state["warnings"],
+                    }, ensure_ascii=False).encode("utf-8")
+                    kind = "application/json; charset=utf-8"
                 elif route == "/api/status":
                     state = snapshot()[0] if agent_lan else load_state(root)
+                    if query.get("view") == ["page"]:
+                        state = page_view(state)
                     body = json.dumps(state, ensure_ascii=False).encode("utf-8")
                     kind = "application/json; charset=utf-8"
                 elif agent_lan and route.startswith("/documents/"):
@@ -610,6 +656,7 @@ def main():
     serve.add_argument("--port", type=int)
     serve.add_argument("--strict-port", action="store_true")
     serve.add_argument("--agent-lan", metavar="PRIVATE_IPV4")
+    serve.add_argument("--lan", metavar="PRIVATE_IPV4", help="serve the complete project on a private LAN interface")
     saved = commands.add_parser("checkpoint")
     saved.add_argument("--note", required=True)
     offline = commands.add_parser("export")
@@ -618,8 +665,11 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            with make_server(args.root, args.port, args.strict_port, args.agent_lan) as server:
-                print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/PROJECT_TODO.html"), ensure_ascii=False), flush=True)
+            if args.agent_lan and args.lan:
+                raise ValueError("--agent-lan and --lan are mutually exclusive")
+            with make_server(args.root, args.port, args.strict_port, args.agent_lan, args.lan) as server:
+                print(json.dumps(dict(url="http://" + server.server_address[0] + ":" + str(server.server_port) + "/",
+                                      health="http://" + server.server_address[0] + ":" + str(server.server_port) + "/healthz"), ensure_ascii=False), flush=True)
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:

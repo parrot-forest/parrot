@@ -1,0 +1,23 @@
+[package]
+name = "parrot-orchestration-agent-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Agent application adapter for Parrot orchestration"
+
+[dependencies]
+async-trait = { workspace = true }
+parrot-agent-core = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-core" }
+parrot-agent-runtime = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-runtime" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
+serde_json = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+parrot-decision-core = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-core" }
+parrot-decision-runtime = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-runtime" }
+parrot-workflow-core = { version = "0.1.0", path = "../../parrot-workflow/parrot-workflow-core" }
+parrot-workflow-runtime = { version = "0.1.0", path = "../../parrot-workflow/parrot-workflow-runtime" }
