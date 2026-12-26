@@ -375,19 +375,9 @@ impl FileDecisionAuditPublisher {
                     return Ok(FileAuditLock { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::read(&path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
-                        .map(|record| lock_is_stale(&record, now_unix_ms(), self.stale_lock_after))
-                        .unwrap_or_else(|| {
-                            fs::metadata(&path)
-                                .and_then(|metadata| metadata.modified())
-                                .ok()
-                                .and_then(|modified| {
-                                    SystemTime::now().duration_since(modified).ok()
-                                })
-                                .is_some_and(|age| age >= self.stale_lock_after)
-                        });
+                    let stale = read_lock_record(&path).is_some_and(|record| {
+                        lock_is_stale(&record, now_unix_ms(), self.stale_lock_after)
+                    });
                     if stale {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -512,6 +502,26 @@ fn lock_is_stale(record: &FileLockRecord, now_unix_ms: u64, stale_after: Duratio
         .created_unix_ms
         .saturating_add(stale_after.as_millis() as u64)
         <= now_unix_ms
+}
+
+fn read_lock_record(path: &Path) -> Option<FileLockRecord> {
+    let bytes = fs::read(path).ok()?;
+    if let Ok(record) = serde_json::from_slice(&bytes) {
+        return Some(record);
+    }
+    let owner_pid = std::str::from_utf8(&bytes).ok()?.trim().parse().ok()?;
+    let created_unix_ms = fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some(FileLockRecord {
+        owner_pid,
+        token: format!("legacy-{owner_pid}"),
+        created_unix_ms,
+    })
 }
 
 #[async_trait]
@@ -760,19 +770,9 @@ impl FileDecisionAuditCursorStore {
                     return Ok(FileCursorLock { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::read(&path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
-                        .map(|record| lock_is_stale(&record, now_unix_ms(), self.stale_lock_after))
-                        .unwrap_or_else(|| {
-                            fs::metadata(&path)
-                                .and_then(|metadata| metadata.modified())
-                                .ok()
-                                .and_then(|modified| {
-                                    SystemTime::now().duration_since(modified).ok()
-                                })
-                                .is_some_and(|age| age >= self.stale_lock_after)
-                        });
+                    let stale = read_lock_record(&path).is_some_and(|record| {
+                        lock_is_stale(&record, now_unix_ms(), self.stale_lock_after)
+                    });
                     if stale {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -2097,6 +2097,9 @@ mod tests {
             .unwrap()
             .with_lock_policy(Duration::from_millis(20), Duration::from_millis(1));
         let lock_path = publisher.lock_path("event-lock").unwrap();
+        fs::write(&lock_path, b"corrupt-lock").unwrap();
+        assert!(publisher.acquire_lock("event-lock").is_err());
+        assert_eq!(fs::read(&lock_path).unwrap(), b"corrupt-lock");
         fs::write(
             &lock_path,
             serde_json::to_vec(&FileLockRecord {
