@@ -334,6 +334,16 @@ impl FsmProbabilityBackend {
                 request.policy_id, request.policy_version, request.seed
             )
         });
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Err(parrot_decision_core::DecisionError::OutcomeUnknown {
+                reason: "FSM probability parent deadline expired before backend admission".into(),
+                retryable: false,
+                operation_id: Some(operation_id),
+            });
+        }
         let mut budget = context.budget;
         let sample_budget = request.max_samples;
         let remaining_steps = budget.steps_remaining();
@@ -1612,6 +1622,58 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn probability_backend_rejects_expired_parent_deadline_before_admission() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_backend = calls.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |_request: FsmRequest| {
+            let calls = calls_for_backend.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"null"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: Some(1),
+                    replay_digest: Some("unused".into()),
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let probability = FsmProbabilityBackend::new(backend, "orders", "v1");
+        let error = probability
+            .evaluate_probability_with_context(
+                parrot_decision_core::ProbabilityRequest {
+                    policy_id: "policy".into(),
+                    policy_version: "v1".into(),
+                    input: OrchestrationValue::Null,
+                    seed: Some(7),
+                    max_samples: 1,
+                },
+                parrot_decision_core::ProbabilityRequestContext {
+                    tenant_id: "tenant".into(),
+                    request_id: "request".into(),
+                    trace_id: "trace".into(),
+                    span_id: "span".into(),
+                    deadline_unix_ms: Some(now_unix_ms().saturating_sub(1)),
+                    budget: BudgetSnapshot::new(1, 100),
+                    idempotency_key: Some("expired-operation".into()),
+                    replay_digest: Some("replay".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            parrot_decision_core::DecisionError::OutcomeUnknown {
+                retryable: false,
+                operation_id: Some(operation_id),
+                ..
+            } if operation_id == "expired-operation"
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio_orchestration::test]
     async fn probability_backend_propagates_request_context_and_bounds_budget() {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let seen_clone = seen.clone();
@@ -1635,7 +1697,7 @@ mod tests {
             request_id: "run-1:probability".into(),
             trace_id: "trace-1".into(),
             span_id: "span-2".into(),
-            deadline_unix_ms: Some(1234),
+            deadline_unix_ms: Some(now_unix_ms().saturating_add(60_000)),
             budget: BudgetSnapshot::new(5, 250),
             idempotency_key: Some("run-1:probability:v3".into()),
             replay_digest: Some("replay-digest-v3".into()),
@@ -1659,7 +1721,9 @@ mod tests {
         assert_eq!(request.instance_id, "run-1:probability");
         assert_eq!(request.trace_id, "trace-1");
         assert_eq!(request.span_id, "span-2");
-        assert_eq!(request.deadline_unix_ms, Some(1234));
+        assert!(request
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline > now_unix_ms()));
         assert_eq!(request.budget.max_steps, 5);
         assert_eq!(request.idempotency_key, "run-1:probability:v3");
         assert_eq!(request.metadata["replay_digest"], "replay-digest-v3");
