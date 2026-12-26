@@ -21,3 +21,6 @@ parrot-scheme-rust = "0.4.0"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
+[dev-dependencies]
+tempfile = "3"
+

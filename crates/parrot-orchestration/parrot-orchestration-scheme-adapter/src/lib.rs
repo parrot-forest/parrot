@@ -1076,12 +1076,14 @@ impl SchemeContinuationRecord {
         Ok(record)
     }
 
-    fn resolved(&self, state: SchemeContinuationState) -> Self {
+    fn resolved(&self, state: SchemeContinuationState) -> Result<Self, SchemeContinuationError> {
         let mut next = self.clone();
-        next.version = self.version.saturating_add(1);
+        next.version = self.version.checked_add(1).ok_or_else(|| {
+            SchemeContinuationError::Invalid("continuation version exhausted".into())
+        })?;
         next.state = state;
         next.updated_at_unix_ms = now_unix_ms();
-        next
+        Ok(next)
     }
 }
 
@@ -1202,7 +1204,7 @@ impl SchemeContinuationStore for InMemorySchemeContinuationStore {
                 actual: current.version,
             });
         }
-        let next = current.resolved(state);
+        let next = current.resolved(state)?;
         records.insert(continuation_id.into(), next.clone());
         Ok(next)
     }
@@ -1256,6 +1258,11 @@ impl FileSchemeContinuationStore {
         let record: SchemeContinuationRecord = serde_json::from_slice(&bytes)
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
         record.validate()?;
+        if record.continuation_id != id {
+            return Err(SchemeContinuationError::Invalid(
+                "continuation record does not match lookup key".into(),
+            ));
+        }
         Ok(Some(record))
     }
 
@@ -1453,7 +1460,7 @@ impl SchemeContinuationStore for FileSchemeContinuationStore {
                 actual: current.version,
             });
         }
-        let next = current.resolved(state);
+        let next = current.resolved(state)?;
         self.write(&next)?;
         Ok(next)
     }
@@ -1922,6 +1929,26 @@ mod tests {
             .await
             .unwrap();
         let reopened = FileSchemeContinuationStore::new_in_namespace(&root, "tenant");
+        fs::copy(
+            reopened.path_for(&record.continuation_id),
+            reopened.path_for("wrong-key"),
+        )
+        .unwrap();
+        assert!(matches!(
+            reopened.load("wrong-key").await,
+            Err(SchemeContinuationError::Invalid(_))
+        ));
+        let mut exhausted = record.clone();
+        exhausted.continuation_id = "exhausted".into();
+        exhausted.version = u64::MAX;
+        reopened.create(exhausted.clone()).await.unwrap();
+        assert!(matches!(
+            reopened
+                .resolve("exhausted", u64::MAX, SchemeContinuationState::Cancelled)
+                .await,
+            Err(SchemeContinuationError::Invalid(_))
+        ));
+        assert_eq!(reopened.load("exhausted").await.unwrap(), Some(exhausted));
         assert_eq!(
             reopened.load(&record.continuation_id).await.unwrap(),
             Some(resolved.clone())

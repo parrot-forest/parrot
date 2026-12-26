@@ -1026,6 +1026,7 @@ dependencies = [
  "parrot-scheme",
  "parrot-scheme-rust",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

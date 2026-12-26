@@ -212,8 +212,8 @@ fn vm_exact_numbers_survive_the_explicit_portable_projection() {
     }
 }
 
-#[test]
-fn canonical_pending_token_completes_through_orchestration_projection() {
+#[cfg(test)]
+fn suspended_vm() -> Vm {
     let mut vm = Vm::default();
     let operation = NativeFunction::asynchronous(0, 0, |ctx, _| {
         Ok(HostOutcome::Pending(ctx.pending(
@@ -231,6 +231,12 @@ fn canonical_pending_token_completes_through_orchestration_projection() {
     vm.start_named("pending", "(import (rnrs) (test pending)) (get)")
         .expect("start pending program");
     assert!(matches!(drive_pending(&mut vm), RunState::Waiting { .. }));
+    vm
+}
+
+#[test]
+fn canonical_pending_token_completes_through_orchestration_projection() {
+    let mut vm = suspended_vm();
     let token = vm.pending_operation().expect("canonical pending token");
     let value = OrchestrationValue::Map(BTreeMap::from([
         ("status".into(), OrchestrationValue::text("accepted")),
@@ -248,10 +254,9 @@ fn canonical_pending_token_completes_through_orchestration_projection() {
     vm.close_interaction().expect("close pending interaction");
 }
 
-#[tokio::test]
-async fn continuation_record_is_vm_neutral_and_cas_recoverable() {
-    let store = InMemorySchemeContinuationStore::default();
-    let record = parrot_orchestration_scheme_adapter::SchemeContinuationRecord::pending(
+#[cfg(test)]
+fn pending_record() -> parrot_orchestration_scheme_adapter::SchemeContinuationRecord {
+    parrot_orchestration_scheme_adapter::SchemeContinuationRecord::pending(
         SchemeContinuationRequest {
             continuation_id: "external-continuation".into(),
             application_id: "scheme-consumer".into(),
@@ -266,7 +271,78 @@ async fn continuation_record_is_vm_neutral_and_cas_recoverable() {
             deadline_unix_ms: None,
         },
     )
-    .expect("continuation record");
+    .expect("continuation record")
+}
+
+#[tokio::test]
+async fn terminal_record_survives_exit_before_token_completion() {
+    use parrot_orchestration_scheme_adapter::{
+        replay_continuation, FileSchemeContinuationStore, SchemeContinuationError,
+    };
+    const ROOT: &str = "PARROT_SCHEME_RESTART_TEST_ROOT";
+    let record = pending_record();
+    let id = &record.continuation_id;
+    let output = OrchestrationValue::text("durable result");
+    if let Some(root) = std::env::var_os(ROOT) {
+        let vm = suspended_vm();
+        let _old_token = vm.pending_operation().unwrap();
+        let store = FileSchemeContinuationStore::new_in_namespace(root, "tenant-a");
+        store.create(record.clone()).await.unwrap();
+        store
+            .resolve(
+                id,
+                record.version,
+                SchemeContinuationState::Completed { output },
+            )
+            .await
+            .unwrap();
+        // Exit after durable CAS and before completing the VM-owned token.
+        std::process::exit(0);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "terminal_record_survives_exit_before_token_completion",
+        ])
+        .env(ROOT, root.path())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let other = FileSchemeContinuationStore::new_in_namespace(root.path(), "tenant-b");
+    assert!(other.load(id).await.unwrap().is_none());
+    let store = FileSchemeContinuationStore::new_in_namespace(root.path(), "tenant-a");
+    let completed = store.load(id).await.unwrap().unwrap();
+    assert_eq!(completed.version, 2);
+    assert_eq!(completed.operation_id, record.operation_id);
+    assert_eq!(completed.payload_digest, record.payload_digest);
+    assert!(matches!(
+        store
+            .resolve(id, 1, SchemeContinuationState::Cancelled)
+            .await,
+        Err(SchemeContinuationError::Conflict { .. })
+    ));
+    let mut vm = suspended_vm();
+    let token = vm.pending_operation().unwrap();
+    assert!(!replay_continuation(&record, &token).unwrap());
+    assert!(replay_continuation(&completed, &token).unwrap());
+    assert!(!replay_continuation(&completed, &token).unwrap());
+    let RunState::Complete(done) = drive_pending(&mut vm) else {
+        panic!("new VM did not consume recovered projection");
+    };
+    assert_eq!(
+        from_datum(&vm.export_value(&done.objects[0]).unwrap()).unwrap(),
+        output
+    );
+    vm.close_interaction().unwrap();
+}
+
+#[tokio::test]
+async fn continuation_record_is_vm_neutral_and_cas_recoverable() {
+    let store = InMemorySchemeContinuationStore::default();
+    let record = pending_record();
     store.create(record.clone()).await.expect("create record");
     let completed = store
         .resolve(
