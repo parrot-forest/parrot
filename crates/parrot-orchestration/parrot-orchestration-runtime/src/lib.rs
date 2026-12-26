@@ -904,6 +904,40 @@ pub struct DurableCommitRequest {
     pub fencing_token: u64,
 }
 
+impl DurableCommitRequest {
+    /// Validate the request after checking the persisted fence and version.
+    /// A zero checkpoint fence is the legacy placeholder for the outer token.
+    pub fn prepare(mut self) -> Result<Self, DurableError> {
+        if self.checkpoint.fencing_token != 0 && self.checkpoint.fencing_token != self.fencing_token
+        {
+            return Err(DurableError::Fenced);
+        }
+        let run_id = self.checkpoint.run_id.clone();
+        if run_id.trim().is_empty()
+            || self
+                .events
+                .iter()
+                .chain(&self.checkpoint.events)
+                .any(|event| event.run_id != run_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.checkpoint = self
+            .checkpoint
+            .for_cas(&run_id, self.expected_checkpoint_version)?;
+        self.checkpoint.fencing_token = self.fencing_token;
+        let mut identities = BTreeMap::new();
+        for effect in &self.effects {
+            if let Some(previous) = identities.insert(&effect.outbox_id, effect) {
+                if previous != effect {
+                    return Err(DurableError::Conflict);
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[async_trait]
 pub trait AtomicDurableStore: Send + Sync {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError>;
@@ -941,6 +975,7 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
         {
             return Err(DurableError::Conflict);
         }
+        let request = request.prepare()?;
         let existing_events = state.events.get(&run_id).map(Vec::len).unwrap_or(0) as u64;
         let mut new_events = Vec::new();
         let mut seen_events = BTreeMap::new();
@@ -972,17 +1007,15 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
         }
         for effect in &request.effects {
             if let Some(existing) = state.effects.get(&effect.outbox_id) {
-                if existing.payload != effect.payload
+                if existing.tenant_id != effect.tenant_id
+                    || existing.payload != effect.payload
                     || existing.operation_id != effect.operation_id
                 {
                     return Err(DurableError::Conflict);
                 }
             }
         }
-        let mut checkpoint = request.checkpoint;
-        checkpoint.checkpoint_version = request.expected_checkpoint_version.saturating_add(1);
-        checkpoint.fencing_token = request.fencing_token;
-        state.checkpoints.insert(run_id.clone(), checkpoint);
+        state.checkpoints.insert(run_id.clone(), request.checkpoint);
         state.events.entry(run_id).or_default().extend(new_events);
         for effect in request.effects {
             state

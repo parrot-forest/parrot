@@ -362,6 +362,7 @@ impl AtomicDurableStore for FileAtomicDurableStore {
         {
             return Err(DurableError::Conflict);
         }
+        let request = request.prepare()?;
         let mut new_events = Vec::new();
         let mut seen_events = std::collections::BTreeMap::new();
         for event in &request.events {
@@ -392,17 +393,15 @@ impl AtomicDurableStore for FileAtomicDurableStore {
         }
         for effect in &request.effects {
             if let Some(existing) = record.effects.get(&effect.outbox_id) {
-                if existing.payload != effect.payload
+                if existing.tenant_id != effect.tenant_id
+                    || existing.payload != effect.payload
                     || existing.operation_id != effect.operation_id
                 {
                     return Err(DurableError::Conflict);
                 }
             }
         }
-        let mut checkpoint = request.checkpoint;
-        checkpoint.checkpoint_version = request.expected_checkpoint_version.saturating_add(1);
-        checkpoint.fencing_token = request.fencing_token;
-        record.checkpoint = Some(checkpoint);
+        record.checkpoint = Some(request.checkpoint);
         record.events.extend(new_events);
         for effect in request.effects {
             record
@@ -3435,6 +3434,114 @@ mod tests {
         assert_eq!(recovered.event.event_id, "claim-event");
         assert_eq!(recovered.event.tenant_id, "tenant");
         inbox.ack(&recovered).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_admission_is_all_or_nothing_for_memory_and_file() {
+        use parrot_orchestration_runtime::MemoryAtomicDurableStore;
+        async fn check(
+            store: impl AtomicDurableStore + CheckpointStore + EventStore + OutboxStore,
+        ) {
+            let run = "atomic-run";
+            let checkpoint = RunCheckpoint {
+                run_id: run.into(),
+                flow_id: "flow".into(),
+                flow_version: 1,
+                state: RunState::new(OrchestrationValue::Null),
+                checkpoint_version: 0,
+                fencing_token: 0,
+                output: None,
+                steps: 0,
+                completed: false,
+                input: None,
+                pending: Default::default(),
+                completed_nodes: Default::default(),
+                terminal: vec![],
+                events: vec![],
+                active_nodes: vec![],
+                status: CheckpointStatus::InProgress,
+            };
+            let effect = OutboxRecord {
+                outbox_id: "out".into(),
+                tenant_id: "t".into(),
+                operation_id: "op".into(),
+                payload: OrchestrationValue::Null,
+                attempts: 0,
+                delivered: false,
+            };
+            let request = DurableCommitRequest {
+                checkpoint,
+                expected_checkpoint_version: 0,
+                expected_event_sequence: 0,
+                events: vec![OrchestrationEvent {
+                    event_id: "event".into(),
+                    run_id: run.into(),
+                    step_id: None,
+                    node_id: None,
+                    kind: parrot_orchestration_core::EventKind::RunCreated,
+                    payload: None,
+                }],
+                effects: vec![effect.clone()],
+                fencing_token: 7,
+            };
+            let mut wrong_revision = request.clone();
+            wrong_revision.checkpoint.checkpoint_version = 4;
+            let mut wrong_run = request.clone();
+            let mut event = wrong_run.events[0].clone();
+            event.run_id = "other".into();
+            wrong_run.checkpoint.events.push(event);
+            let mut collision = request.clone();
+            collision.effects.push(OutboxRecord {
+                operation_id: "other".into(),
+                ..effect.clone()
+            });
+            for invalid in [wrong_revision, wrong_run, collision] {
+                assert!(matches!(
+                    store.commit(invalid).await,
+                    Err(DurableError::Conflict)
+                ));
+            }
+            let mut wrong_fence = request.clone();
+            wrong_fence.checkpoint.fencing_token = 6;
+            assert!(matches!(
+                store.commit(wrong_fence).await,
+                Err(DurableError::Fenced)
+            ));
+            assert!(store.load(run).await.unwrap().is_none());
+            assert!(store.read(run).await.unwrap().is_empty());
+            assert!(store.pending("t", 10).await.unwrap().is_empty());
+
+            let mut valid = request.clone();
+            valid.effects.push(effect.clone());
+            store.commit(valid).await.unwrap();
+            let mut last = store.load(run).await.unwrap().unwrap();
+            assert_eq!((last.checkpoint_version, last.fencing_token), (1, 7));
+            let mut takeover = request.clone();
+            takeover.expected_checkpoint_version = 1;
+            takeover.checkpoint = last.clone();
+            takeover.effects[0].tenant_id = "other".into();
+            assert!(matches!(
+                store.commit(takeover).await,
+                Err(DurableError::Conflict)
+            ));
+            last.checkpoint_version = u64::MAX;
+            store.save(last.clone()).await.unwrap();
+            let exhausted = DurableCommitRequest {
+                checkpoint: last.clone(),
+                expected_checkpoint_version: u64::MAX,
+                ..request
+            };
+            assert!(matches!(
+                store.commit(exhausted).await,
+                Err(DurableError::Conflict)
+            ));
+            assert_eq!(store.load(run).await.unwrap(), Some(last));
+            assert_eq!(store.pending("t", 10).await.unwrap(), vec![effect]);
+            assert_eq!(store.read(run).await.unwrap().len(), 1);
+        }
+        check(MemoryAtomicDurableStore::default()).await;
+        let root = tempdir().unwrap();
+        check(FileAtomicDurableStore::new(root.path())).await;
     }
 
     #[tokio::test]

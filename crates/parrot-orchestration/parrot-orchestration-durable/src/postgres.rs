@@ -324,6 +324,11 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
 
+        let request = request.prepare()?;
+        let run_id = request.checkpoint.run_id.as_str();
+        let revision = i64::try_from(request.checkpoint.checkpoint_version)
+            .map_err(|_| DurableError::Conflict)?;
+        let fence = i64::try_from(request.fencing_token).map_err(|_| DurableError::Conflict)?;
         let event_count = sqlx::query(
             "select count(*)::bigint as count from orchestration_events
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4",
@@ -391,8 +396,8 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(run_id)
-        .bind((request.expected_checkpoint_version.saturating_add(1)) as i64)
-        .bind(request.fencing_token as i64)
+        .bind(revision)
+        .bind(fence)
         .bind(checkpoint_value)
         .execute(&mut *tx)
         .await
@@ -485,6 +490,9 @@ impl CheckpointStore for PostgresAtomicDurableStore {
 
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
         self.check_run(&checkpoint.run_id)?;
+        let revision =
+            i64::try_from(checkpoint.checkpoint_version).map_err(|_| DurableError::Conflict)?;
+        let fence = i64::try_from(checkpoint.fencing_token).map_err(|_| DurableError::Conflict)?;
         let run_id = checkpoint.run_id.clone();
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, &run_id).await?;
@@ -519,8 +527,8 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(&run_id)
-        .bind(checkpoint.checkpoint_version as i64)
-        .bind(checkpoint.fencing_token as i64)
+        .bind(revision)
+        .bind(fence)
         .bind(serde_json::to_value(checkpoint).map_err(json_error)?)
         .execute(&mut *tx)
         .await

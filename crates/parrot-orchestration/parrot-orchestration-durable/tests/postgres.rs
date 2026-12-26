@@ -72,6 +72,65 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
 }
 
 #[tokio::test]
+async fn postgres_keeps_checkpoint_json_in_sync_and_rejects_unrepresentable_revisions() {
+    let Some(store) = store().await else { return };
+    let run = "run-1";
+    let request = DurableCommitRequest {
+        checkpoint: checkpoint(run, 0, 0),
+        expected_checkpoint_version: 0,
+        expected_event_sequence: 0,
+        events: vec![],
+        effects: vec![],
+        fencing_token: 9,
+    };
+    let overflow = i64::MAX as u64 + 1;
+    let mut invalid = request.clone();
+    invalid.fencing_token = overflow;
+    assert!(matches!(
+        store.commit(invalid).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        store.save(checkpoint(run, overflow, 0)).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        store.save(checkpoint(run, 1, overflow)).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(store.load(run).await.unwrap().is_none());
+    store.commit(request.clone()).await.unwrap();
+    let (revision, fence, json): (i64, i64, serde_json::Value) = sqlx::query_as(
+        "select checkpoint_version, fencing_token, checkpoint from orchestration_runs
+         where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4",
+    )
+    .bind(&store.namespace().application_id)
+    .bind(&store.namespace().runtime_id)
+    .bind(&store.namespace().tenant_id)
+    .bind(run)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!((revision, fence), (1, 9));
+    assert_eq!(
+        serde_json::from_value::<RunCheckpoint>(json).unwrap(),
+        checkpoint(run, 1, 9)
+    );
+    let last = checkpoint(run, i64::MAX as u64, 9);
+    store.save(last.clone()).await.unwrap();
+    let exhausted = DurableCommitRequest {
+        checkpoint: last.clone(),
+        expected_checkpoint_version: last.checkpoint_version,
+        ..request
+    };
+    assert!(matches!(
+        store.commit(exhausted).await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(store.load(run).await.unwrap(), Some(last));
+}
+
+#[tokio::test]
 async fn postgres_atomic_commit_cas_cursor_and_namespace_are_consistent() {
     let Some(store) = store().await else {
         eprintln!("skipping PostgreSQL integration test because PARROT_ORCHESTRATION_DATABASE_URL is unset");
