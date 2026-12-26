@@ -126,6 +126,14 @@ impl CheckpointStore for FileDurableServiceStore {
         self.atomic.save(checkpoint).await
     }
 
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        self.atomic.bind_run_tenant(run_id, tenant_id).await
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        self.atomic.run_tenant(run_id).await
+    }
+
     async fn compare_and_set(
         &self,
         run_id: &str,

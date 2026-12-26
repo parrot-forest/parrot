@@ -49,6 +49,17 @@ pub enum DurableServiceOperation {
     CheckpointLoad {
         run_id: String,
     },
+    /// Persist the admission tenant for a run.  This is separate from the
+    /// checkpoint payload so a restarted control plane can enforce tenant
+    /// isolation before it accepts a command.
+    CheckpointBindTenant {
+        run_id: String,
+        tenant_id: String,
+    },
+    /// Recover the admission tenant associated with a run.
+    CheckpointTenant {
+        run_id: String,
+    },
     CheckpointSave {
         checkpoint: RunCheckpoint,
     },
@@ -163,6 +174,7 @@ pub enum DurableServiceOperation {
 pub enum DurableServiceValue {
     Unit,
     Checkpoint(Box<Option<RunCheckpoint>>),
+    Tenant(Option<String>),
     Events(Vec<OrchestrationEvent>),
     EventPage(EventPage),
     OutboxRecords(Vec<OutboxRecord>),
@@ -300,6 +312,31 @@ where
         {
             DurableServiceValue::Checkpoint(checkpoint) => Ok(*checkpoint),
             _ => Err(Self::wrong_value("checkpoint load")),
+        }
+    }
+
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        match self
+            .request(DurableServiceOperation::CheckpointBindTenant {
+                run_id: run_id.to_owned(),
+                tenant_id: tenant_id.to_owned(),
+            })
+            .await?
+        {
+            DurableServiceValue::Unit => Ok(()),
+            _ => Err(Self::wrong_value("checkpoint tenant binding")),
+        }
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        match self
+            .request(DurableServiceOperation::CheckpointTenant {
+                run_id: run_id.to_owned(),
+            })
+            .await?
+        {
+            DurableServiceValue::Tenant(tenant) => Ok(tenant),
+            _ => Err(Self::wrong_value("checkpoint tenant lookup")),
         }
     }
 
@@ -831,6 +868,7 @@ impl<S> StoreBackedDurableService<S> {
                 }
             }
             DurableServiceOperation::CheckpointLoad { run_id }
+            | DurableServiceOperation::CheckpointTenant { run_id }
             | DurableServiceOperation::CheckpointCompareAndSet { run_id, .. }
             | DurableServiceOperation::CheckpointCompareAndSetFenced { run_id, .. }
             | DurableServiceOperation::EventRead { run_id }
@@ -838,6 +876,10 @@ impl<S> StoreBackedDurableService<S> {
             | DurableServiceOperation::EventReadFrom { run_id, .. } => check_run(run_id)?,
             DurableServiceOperation::CheckpointSave { checkpoint } => {
                 check_run(&checkpoint.run_id)?;
+            }
+            DurableServiceOperation::CheckpointBindTenant { run_id, tenant_id } => {
+                check_run(run_id)?;
+                check_tenant(tenant_id)?;
             }
             DurableServiceOperation::EventAppend { event } => check_run(&event.run_id)?,
             DurableServiceOperation::EventAppendBatch { events } => {
@@ -933,6 +975,13 @@ where
                 }
                 DurableServiceOperation::CheckpointLoad { run_id } => Ok(
                     DurableServiceValue::Checkpoint(Box::new(self.store.load(&run_id).await?)),
+                ),
+                DurableServiceOperation::CheckpointBindTenant { run_id, tenant_id } => {
+                    self.store.bind_run_tenant(&run_id, &tenant_id).await?;
+                    Ok(DurableServiceValue::Unit)
+                }
+                DurableServiceOperation::CheckpointTenant { run_id } => Ok(
+                    DurableServiceValue::Tenant(self.store.run_tenant(&run_id).await?),
                 ),
                 DurableServiceOperation::CheckpointSave { checkpoint } => {
                     self.store.save(checkpoint).await?;
@@ -1298,5 +1347,50 @@ mod tests {
             }))
             .await;
         assert!(matches!(batch.result, Err(DurableServiceError::Conflict)));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_tenant_binding_is_persisted_and_admitted_by_run_and_namespace() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service(root.path());
+
+        let bound = service
+            .handle(request(DurableServiceOperation::CheckpointBindTenant {
+                run_id: "run-a".into(),
+                tenant_id: "tenant-a".into(),
+            }))
+            .await;
+        assert!(matches!(bound.result, Ok(DurableServiceValue::Unit)));
+
+        let lookup = service
+            .handle(request(DurableServiceOperation::CheckpointTenant {
+                run_id: "run-a".into(),
+            }))
+            .await;
+        assert!(matches!(
+            lookup.result,
+            Ok(DurableServiceValue::Tenant(Some(ref tenant))) if tenant == "tenant-a"
+        ));
+
+        let conflicting_tenant = service
+            .handle(request(DurableServiceOperation::CheckpointBindTenant {
+                run_id: "run-a".into(),
+                tenant_id: "tenant-b".into(),
+            }))
+            .await;
+        assert!(matches!(
+            conflicting_tenant.result,
+            Err(DurableServiceError::Conflict)
+        ));
+
+        let conflicting_run = service
+            .handle(request(DurableServiceOperation::CheckpointTenant {
+                run_id: "run-b".into(),
+            }))
+            .await;
+        assert!(matches!(
+            conflicting_run.result,
+            Err(DurableServiceError::Conflict)
+        ));
     }
 }

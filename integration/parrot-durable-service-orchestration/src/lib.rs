@@ -117,6 +117,15 @@ mod tests {
         let root = tempfile::tempdir().expect("durable service root");
         let (mut server, endpoint) = spawn_service(&root).await;
         let store = client(&endpoint).await;
+        assert_eq!(store.run_tenant(RUN).await.expect("tenant before bind"), None);
+        store
+            .bind_run_tenant(RUN, TENANT)
+            .await
+            .expect("bind admission tenant");
+        assert_eq!(
+            store.run_tenant(RUN).await.expect("tenant after bind"),
+            Some(TENANT.into())
+        );
         let first_event = event("event-1");
         let effect = OutboxRecord {
             outbox_id: "effect-1".into(),
@@ -183,6 +192,10 @@ mod tests {
             DurableNamespace::new(APP, RUNTIME, "tenant-b", RUN),
         );
         assert!(matches!(other.read(RUN).await, Err(DurableError::Conflict)));
+        assert!(matches!(
+            store.bind_run_tenant(RUN, "tenant-b").await,
+            Err(DurableError::Conflict)
+        ));
         stop(&mut server).await;
     }
 
@@ -191,6 +204,10 @@ mod tests {
         let root = tempfile::tempdir().expect("durable service root");
         let (mut server, endpoint) = spawn_service(&root).await;
         let store = client(&endpoint).await;
+        store
+            .bind_run_tenant(RUN, TENANT)
+            .await
+            .expect("bind admission tenant before restart");
         store
             .append(event("event-restart"))
             .await
@@ -229,6 +246,10 @@ mod tests {
 
         let (mut restarted, endpoint) = spawn_service(&root).await;
         let recovered = client(&endpoint).await;
+        assert_eq!(
+            recovered.run_tenant(RUN).await.unwrap(),
+            Some(TENANT.into())
+        );
         assert_eq!(recovered.read(RUN).await.unwrap().len(), 1);
         assert!(recovered.get("operation-restart").await.unwrap().is_some());
         assert!(recovered
