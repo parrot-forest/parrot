@@ -2251,6 +2251,7 @@ name = "parrot-agent-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "parrot-actor",
  "parrot-agent-core",
  "parrot-agent-provider-api",
@@ -2556,8 +2557,10 @@ dependencies = [
  "parrot-workflow-runtime",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2596,10 +2599,12 @@ dependencies = [
  "parrot-fsm-actor",
  "parrot-fsm-core",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2643,6 +2648,7 @@ dependencies = [
  "futures",
  "libc",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
  "parrot-scheme",
  "parrot-scheme-rust",
