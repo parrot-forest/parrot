@@ -6,6 +6,9 @@
 //! through JSON or creates an OS thread per call.
 
 #[cfg(test)]
+mod durable;
+
+#[cfg(test)]
 use parrot_orchestration_core::{
     CapabilitySet, ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec,
     OrchestrationValue, SchemaDescriptor, SchemaKind, SchemaSource,

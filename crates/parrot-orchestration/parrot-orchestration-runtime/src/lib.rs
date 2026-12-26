@@ -796,6 +796,15 @@ impl DurableNamespace {
     }
 }
 
+/// Opt-in for stores that atomically test the stream length and append a batch.
+/// Implementors must override `append_batch_if`: the default read-then-write
+/// implementation cannot arbitrate concurrent writers. Identical event replays
+/// may succeed, but a stale batch with any new event must fail with Conflict.
+pub trait AtomicEventStore: EventStore {}
+
+impl AtomicEventStore for MemoryEventStore {}
+impl AtomicEventStore for MemoryAtomicDurableStore {}
+
 #[async_trait]
 pub trait EventStore: Send + Sync {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError>;

@@ -593,6 +593,8 @@ impl CheckpointStore for PostgresAtomicDurableStore {
     }
 }
 
+impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableStore {}
+
 #[async_trait]
 impl EventStore for PostgresAtomicDurableStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {

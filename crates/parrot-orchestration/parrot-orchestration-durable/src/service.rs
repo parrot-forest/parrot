@@ -415,6 +415,11 @@ where
     }
 }
 
+impl<T: DurableServiceTransport + 'static> parrot_orchestration_runtime::AtomicEventStore
+    for DurableServiceClient<T>
+{
+}
+
 #[async_trait]
 impl<T> EventStore for DurableServiceClient<T>
 where
@@ -991,7 +996,7 @@ impl<S> DurableServiceHandler for StoreBackedDurableService<S>
 where
     S: AtomicDurableStore
         + CheckpointStore
-        + EventStore
+        + parrot_orchestration_runtime::AtomicEventStore
         + OutboxStore
         + IdempotencyStore
         + LeaseStore

@@ -30,6 +30,9 @@ pub use parrot_scheme::{
 };
 pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
 
+mod durable_continuation;
+pub use durable_continuation::DurableSchemeContinuationStore;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SchemeAdapterError {
     #[error("scheme datum conversion failed: {0}")]
@@ -1118,6 +1121,12 @@ pub enum SchemeContinuationError {
     },
     #[error("continuation store failed: {0}")]
     Store(String),
+    #[error("continuation outcome unknown for {id} (request {request_id}): {reason}")]
+    Unknown {
+        id: String,
+        request_id: String,
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -1475,19 +1484,30 @@ pub async fn resolve_pending_with_store(
     token: &PendingToken,
     state: SchemeContinuationState,
 ) -> Result<bool, SchemeContinuationError> {
+    record.validate()?;
+    let pending = store
+        .load(&record.continuation_id)
+        .await?
+        .ok_or_else(|| SchemeContinuationError::NotFound(record.continuation_id.clone()))?;
+    if pending.version != record.version
+        || !matches!(pending.state, SchemeContinuationState::Pending)
+    {
+        return Err(SchemeContinuationError::Conflict {
+            id: record.continuation_id.clone(),
+            expected: record.version,
+            actual: pending.version,
+        });
+    }
+    if &pending != record {
+        return Err(SchemeContinuationError::Invalid(
+            "pending continuation identity mismatch".into(),
+        ));
+    }
     let resolved = store
-        .resolve(&record.continuation_id, record.version, state.clone())
+        .resolve(&record.continuation_id, record.version, state)
         .await?;
-    let published = match state {
-        SchemeContinuationState::Completed { output } => complete_pending(token, &output)
-            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?,
-        SchemeContinuationState::Failed { message, .. } => fail_pending(token, message),
-        SchemeContinuationState::Cancelled => fail_pending(token, "Scheme continuation cancelled"),
-        SchemeContinuationState::Unknown { reason, .. } => fail_pending(token, reason),
-        SchemeContinuationState::Pending => false,
-    };
-    let _ = resolved;
-    Ok(published)
+    replay_continuation(&resolved, token)
+        .map_err(|error| SchemeContinuationError::Store(error.to_string()))
 }
 
 /// Replay a persisted terminal projection into a token created by a restarted

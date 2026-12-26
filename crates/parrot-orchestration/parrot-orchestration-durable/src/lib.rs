@@ -158,6 +158,10 @@ impl CheckpointStore for FileDurableServiceStore {
     }
 }
 
+impl parrot_orchestration_runtime::AtomicEventStore for FileDurableServiceStore {}
+impl parrot_orchestration_runtime::AtomicEventStore for FileAtomicDurableStore {}
+impl parrot_orchestration_runtime::AtomicEventStore for FileEventStore {}
+
 #[async_trait]
 impl EventStore for FileDurableServiceStore {
     async fn append(
