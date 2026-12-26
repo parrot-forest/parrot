@@ -938,6 +938,17 @@ impl EventStoreDecisionAuditExporter {
         cursor: Option<&EventCursor>,
         limit: usize,
     ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
+        self.export_with_position(run_id, cursor, limit)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    async fn export_with_position(
+        &self,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<(DecisionAuditExportPage, Option<EventCursor>), DecisionAuditError> {
         if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
             return Err(DecisionAuditError::Store(
                 "audit cursor belongs to another run".into(),
@@ -948,7 +959,31 @@ impl EventStoreDecisionAuditExporter {
             .read_from(run_id, cursor, limit)
             .await
             .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
-        self.publish_page(page).await
+        let offset = cursor
+            .map_or(0, |c| c.offset)
+            .checked_add(page.events.len())
+            .ok_or_else(|| DecisionAuditError::Store("audit cursor overflow".into()))?;
+        if page.events.len() > limit
+            || page.events.iter().any(|event| event.run_id != run_id)
+            || page
+                .next
+                .as_ref()
+                .is_some_and(|next| next.run_id != run_id || next.offset != offset)
+            || (limit != 0 && page.events.is_empty() && page.next.is_some())
+        {
+            return Err(DecisionAuditError::Store("invalid audit event page".into()));
+        }
+        // None in page.next means EOF for this snapshot. Keep the consumed
+        // position, including skipped events, for the next polling cycle.
+        let position = if page.events.is_empty() {
+            cursor.cloned()
+        } else {
+            Some(EventCursor {
+                run_id: run_id.into(),
+                offset,
+            })
+        };
+        Ok((self.publish_page(page).await?, position))
     }
 
     /// Loads and advances a durable cursor only after every audit event in the
@@ -962,10 +997,14 @@ impl EventStoreDecisionAuditExporter {
         limit: usize,
     ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
         let cursor = cursor_store.load(run_id).await?;
-        let page = self.export_page(run_id, cursor.as_ref(), limit).await?;
-        cursor_store
-            .compare_and_set(run_id, cursor, page.next.clone())
+        let (page, position) = self
+            .export_with_position(run_id, cursor.as_ref(), limit)
             .await?;
+        if position != cursor {
+            cursor_store
+                .compare_and_set(run_id, cursor, position)
+                .await?;
+        }
         Ok(page)
     }
 
@@ -1769,7 +1808,7 @@ mod tests {
             fail_once: AtomicBool::new(true),
             published: std::sync::Mutex::new(Vec::new()),
         });
-        let exporter = EventStoreDecisionAuditExporter::new(event_store, publisher.clone());
+        let exporter = EventStoreDecisionAuditExporter::new(event_store.clone(), publisher.clone());
         let cursors = MemoryDecisionAuditCursorStore::default();
         assert!(exporter
             .export_page_with_cursor_store("run-cursor", &cursors, 10)
@@ -1788,10 +1827,36 @@ mod tests {
             run_id: "run-cursor".into(),
             offset: 1,
         };
-        cursors
-            .compare_and_set("run-cursor", None, Some(next.clone()))
+        assert!(page.next.is_none());
+        assert_eq!(
+            cursors.load("run-cursor").await.unwrap(),
+            Some(next.clone())
+        );
+        for limit in [0, 10] {
+            let empty = exporter
+                .export_page_with_cursor_store("run-cursor", &cursors, limit)
+                .await
+                .unwrap();
+            assert_eq!(empty.exported, 0);
+            assert_eq!(
+                cursors.load("run-cursor").await.unwrap(),
+                Some(next.clone())
+            );
+        }
+        let mut later = event_store.read("run-cursor").await.unwrap().pop().unwrap();
+        let mut skipped = later.clone();
+        skipped.event_id = "non-audit".into();
+        skipped.kind = EventKind::RunCompleted;
+        event_store.append(skipped).await.unwrap();
+        later.event_id = "later".into();
+        event_store.append(later).await.unwrap();
+        let page = exporter
+            .export_page_with_cursor_store("run-cursor", &cursors, 10)
             .await
             .unwrap();
+        assert_eq!(page.exported, 1);
+        assert_eq!(publisher.published.lock().unwrap().len(), 2);
+        assert_eq!(cursors.load("run-cursor").await.unwrap().unwrap().offset, 3);
         assert!(cursors
             .compare_and_set("run-cursor", None, Some(next))
             .await
