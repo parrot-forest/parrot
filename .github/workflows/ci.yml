@@ -851,6 +851,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: parrot -> target
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare the gateway processes exercised by workspace tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erlang-nox erlang-dev clang unzip
+          npm ci --prefix interop/typescript-lite
+          sh deploy/images/install-ray.sh
+          python3 -m pip install --no-deps -e './interop/python'
+          make build-crawler-components build-ts
       - name: Build the crawler test artifacts for this source revision
         env:
           CARGO_INCREMENTAL: '0'
