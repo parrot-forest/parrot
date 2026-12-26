@@ -445,6 +445,7 @@
 644 crates/parrot-node/src/singleton/journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/mcp_fact.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-core/src/event.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/graph.rs
@@ -453,10 +454,16 @@
 644 crates/parrot-orchestration/parrot-orchestration-core/src/value.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/service.rs
+644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/src/lib.rs
 644 crates/parrot-remote/Cargo.toml
