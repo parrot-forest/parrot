@@ -494,41 +494,53 @@ impl DurableFsmBackend {
         self
     }
 
-    fn start_lease_renewal(&self, lease: &IdempotencyLease) -> Option<CancellationHandle> {
-        let ttl_ms = self.lease_ttl_ms?;
-        let stop = CancellationHandle::new();
-        let worker_stop = stop.clone();
-        let store = self.idempotency.clone();
-        let lease = lease.clone();
-        tokio::spawn(async move {
-            let interval = Duration::from_millis((ttl_ms / 2).max(1));
+    // Poll renewal in the caller's future so dropping execution or reconciliation
+    // cannot leave a detached task extending the abandoned worker's lease.
+    async fn with_renewal<T>(
+        &self,
+        lease: &IdempotencyLease,
+        call: impl std::future::Future<Output = T>,
+    ) -> Result<T, DurableError> {
+        let Some(ttl_ms) = self.lease_ttl_ms else {
+            return Ok(call.await);
+        };
+        let renew = async {
+            let interval = Duration::from_millis(ttl_ms / 2);
             loop {
-                tokio::select! {
-                    _ = worker_stop.cancelled() => break,
-                    _ = tokio::time::sleep(interval) => {
-                        if store.renew_lease(&lease, ttl_ms).await.is_err() {
-                            break;
-                        }
-                    }
+                tokio::time::sleep(interval).await;
+                if let Err(error) = self.idempotency.renew_lease(lease, ttl_ms).await {
+                    return error;
                 }
             }
-        });
-        Some(stop)
+        };
+        tokio::select! {
+            result = call => Ok(result),
+            error = renew => Err(error),
+        }
     }
 
-    async fn stop_lease_renewal(
+    async fn persist_terminal(
         &self,
-        stop: Option<CancellationHandle>,
+        request: &FsmRequest,
         lease: &IdempotencyLease,
-    ) -> Result<(), DurableError> {
-        let Some(stop) = stop else {
-            return Ok(());
-        };
-        stop.cancel();
-        self.idempotency
-            .renew_lease(lease, self.lease_ttl_ms.unwrap_or(1))
-            .await
-            .map(|_| ())
+        response: FsmResponse,
+    ) -> Result<FsmResponse, FsmAdapterError> {
+        let result = Self::encode_response(&response)?;
+        if let Some(ttl_ms) = self.lease_ttl_ms {
+            if self.idempotency.renew_lease(lease, ttl_ms).await.is_err() {
+                return Ok(Self::unknown(
+                    request,
+                    "FSM completion lease could not be confirmed",
+                ));
+            }
+        }
+        match self.idempotency.put_lease(lease, result).await {
+            Ok(()) => Ok(response),
+            Err(_) => Ok(Self::unknown(
+                request,
+                "FSM terminal write could not be confirmed",
+            )),
+        }
     }
 
     fn key(&self, request: &FsmRequest) -> String {
@@ -614,52 +626,20 @@ impl DurableFsmBackend {
                 "the original FSM worker still owns the operation lease",
             ));
         };
-        let renewal_stop = self.start_lease_renewal(&lease);
-        let response = match self.inner.reconcile(request).await {
-            Ok(Some(response)) => response,
-            Ok(None) => {
-                if let Some(stop) = renewal_stop.as_ref() {
-                    stop.cancel();
-                }
+        let result = self
+            .with_renewal(&lease, self.inner.reconcile(request))
+            .await;
+        match result {
+            Ok(Ok(Some(response))) if !response.unknown => {
+                self.persist_terminal(request, &lease, response).await
+            }
+            Err(_) => Ok(Self::unknown(request, "FSM reconciliation lost its lease")),
+            Ok(other) => {
+                // Reconciliation only reads the ledger. An inconclusive lookup
+                // can safely release its own lease for the next pass.
                 let _ = self.idempotency.release_lease(&lease).await;
-                return Ok(Self::unknown(
-                    request,
-                    "FSM backend has no terminal result for the operation",
-                ));
+                Ok(other?.unwrap_or_else(|| Self::unknown(request, "no terminal FSM result")))
             }
-            Err(error) => {
-                if let Some(stop) = renewal_stop.as_ref() {
-                    stop.cancel();
-                }
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
-            }
-        };
-        if response.unknown {
-            // Reconciliation did not prove a terminal result. Release the
-            // recovery lease so a later pass can retry immediately instead of
-            // waiting for the fencing TTL to expire.
-            if let Some(stop) = renewal_stop.as_ref() {
-                stop.cancel();
-            }
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Ok(response);
-        }
-        if let Err(error) = self.stop_lease_renewal(renewal_stop, &lease).await {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Ok(Self::unknown(
-                request,
-                format!("FSM reconciliation completed but lease renewal failed: {error}"),
-            ));
-        }
-        let result = Self::encode_response(&response)?;
-        match self.idempotency.put_lease(&lease, result).await {
-            Ok(()) => Ok(response),
-            Err(DurableError::Fenced) => Ok(Self::unknown(
-                request,
-                "FSM reconciliation completed but the durable lease was fenced",
-            )),
-            Err(error) => Err(FsmAdapterError::Backend(error.to_string())),
         }
     }
 }
@@ -700,39 +680,25 @@ impl FsmBackend for DurableFsmBackend {
                 "another worker currently owns the FSM operation lease",
             ));
         };
-        let renewal_stop = self.start_lease_renewal(&lease);
-        let response = match self.inner.execute(request.clone()).await {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(stop) = renewal_stop.as_ref() {
-                    stop.cancel();
-                }
+        match self
+            .with_renewal(&lease, self.inner.execute(request.clone()))
+            .await
+        {
+            Err(_) => Ok(Self::unknown(&request, "FSM execution lost its lease")),
+            Ok(Err(error)) => {
                 let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
+                Err(error)
             }
-        };
-        if response.unknown {
-            if let Some(stop) = renewal_stop.as_ref() {
-                stop.cancel();
-            }
-            return Ok(response);
+            Ok(Ok(response)) if response.unknown => Ok(response),
+            Ok(Ok(response)) => self.persist_terminal(&request, &lease, response).await,
         }
-        if let Err(error) = self.stop_lease_renewal(renewal_stop, &lease).await {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Ok(Self::unknown(
-                &request,
-                format!("FSM operation completed but lease renewal failed: {error}"),
-            ));
-        }
-        let result = Self::encode_response(&response)?;
-        match self.idempotency.put_lease(&lease, result).await {
-            Ok(()) => Ok(response),
-            Err(DurableError::Fenced) => Ok(Self::unknown(
-                &request,
-                "FSM operation completed but durable lease was fenced",
-            )),
-            Err(error) => Err(FsmAdapterError::Backend(error.to_string())),
-        }
+    }
+
+    async fn reconcile(
+        &self,
+        request: &FsmRequest,
+    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+        DurableFsmBackend::reconcile(self, request).await.map(Some)
     }
 }
 
@@ -2056,6 +2022,50 @@ mod tests {
                 replay_digest: Some("retry-recovered".into()),
             }))
         }
+    }
+
+    #[tokio_orchestration::test]
+    async fn dropping_fsm_execution_stops_renewal_and_allows_ledger_recovery() {
+        let store = Arc::new(
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(80),
+        );
+        let admitted = Arc::new(tokio::sync::Notify::new());
+        let started = admitted.clone();
+        let slow = Arc::new(FnFsmBackend::new(move |_: FsmRequest| {
+            started.notify_one();
+            std::future::pending::<Result<FsmResponse, FsmAdapterError>>()
+        }));
+        let active = DurableFsmBackend::new(slow, store.clone(), "decision").with_lease_ttl_ms(80);
+        let recovery: Arc<dyn FsmBackend> = Arc::new(
+            DurableFsmBackend::new(Arc::new(ReconciliationBackend), store, "decision")
+                .with_lease_ttl_ms(80),
+        );
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-drop".into(),
+            metadata: serde_json::json!({}),
+        };
+        let run = request.clone();
+        let task = tokio::spawn(async move { active.execute(run).await });
+        tokio::time::timeout(Duration::from_secs(2), admitted.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(recovery.reconcile(&request).await.unwrap().unwrap().unknown);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let recovered = recovery.reconcile(&request).await.unwrap().unwrap();
+        assert_eq!(recovered.output["value"], "recovered");
+        assert_eq!(recovery.execute(request).await.unwrap(), recovered);
     }
 
     #[tokio_orchestration::test]
