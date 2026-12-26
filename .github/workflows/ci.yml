@@ -865,11 +865,46 @@ jobs:
           CARGO_BUILD_JOBS: '2'
           RUSTFLAGS: '-C debuginfo=0 -C strip=symbols'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Check format, diff and progress contracts
+      - name: Check format and diff
         run: |
           cargo fmt --all -- --check
           git diff --check
-          python3 tools/progress_tracker.py --root . check
+
+  orchestration-pinned-progress:
+    name: Orchestration pinned progress contracts
+    # Private progress reports must never be exposed to pull request code.
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve the pinned documentation revision
+        id: docs
+        shell: bash
+        run: |
+          read -r mode type oid path < <(git ls-tree HEAD -- docs)
+          [[ "$mode" == 160000 && "$type" == commit && "$oid" =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$oid" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: zshuo336/parrot_docs
+          ref: ${{ steps.docs.outputs.revision }}
+          token: ${{ secrets.PARROT_DOCS_READ_TOKEN || github.token }}
+          path: docs
+          persist-credentials: false
+      - name: Validate pinned progress and evidence without logging private content
+        env:
+          EXPECTED_DOCS: ${{ steps.docs.outputs.revision }}
+        run: |
+          test "$(git -C docs rev-parse HEAD)" = "$EXPECTED_DOCS"
+          if ! python3 tools/progress_tracker.py --root . check > "$RUNNER_TEMP/progress-check.log" 2>&1; then
+            echo "::error::Pinned progress validation failed. Run tools/progress_tracker.py --root . check with the pinned docs checkout."
+            exit 1
+          fi
 
   orchestration-postgres-durable:
     name: Orchestration PostgreSQL durable contracts
