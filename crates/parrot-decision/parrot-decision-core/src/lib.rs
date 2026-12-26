@@ -1039,7 +1039,7 @@ pub struct FactResponse {
 }
 
 /// Cache boundary for external facts. The key is derived from the request's
-/// tenant, provider, fact name and idempotency key. Implementations must not
+/// tenant, provider, fact name, capability and idempotency key. Implementations must not
 /// reuse a response across those dimensions.
 pub trait FactCache: Send + Sync {
     fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse>;
@@ -1132,8 +1132,10 @@ impl FactCache for FileFactCache {
     fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse> {
         let path = self.path_for(request);
         let entry = read_json_record::<FactCacheEntry>(&path).ok().flatten()?;
-        if entry.expires_at_unix_ms <= now_unix_ms {
-            let _ = fs::remove_file(path);
+        // An unlocked reader must not unlink a replacement written after its read.
+        if entry.expires_at_unix_ms <= now_unix_ms
+            || fact_cache_key(&entry.request) != fact_cache_key(request)
+        {
             return None;
         }
         Some(entry.response)
@@ -1167,6 +1169,12 @@ impl FactCache for FileFactCache {
 
 #[async_trait::async_trait]
 pub trait ExternalFactProvider: Send + Sync {
+    /// Providers backed by an authoritative operation journal must recheck
+    /// admission and consult that journal even if a gateway cache is warm.
+    fn allows_gateway_cache(&self) -> bool {
+        true
+    }
+
     async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError>;
 }
 
@@ -1211,6 +1219,7 @@ fn fact_cache_key(request: &FactRequest) -> String {
         component(&request.tenant_id),
         component(&request.provider),
         component(&request.fact_name),
+        component(&request.required_capability),
         component(&request.idempotency_key),
     ]
     .join("|")
@@ -1231,7 +1240,9 @@ where
                 snapshot_id: None,
             })
         };
-        if request.tenant_id.trim().is_empty()
+        if request.provider.trim().is_empty()
+            || request.fact_name.trim().is_empty()
+            || request.tenant_id.trim().is_empty()
             || request.request_id.trim().is_empty()
             || request.idempotency_key.trim().is_empty()
         {
@@ -1257,7 +1268,11 @@ where
                 "fact request deadline has elapsed".into(),
             );
         }
-        if let Some(response) = self.cache.get(&request, request.now_unix_ms) {
+        let use_cache = self.provider.allows_gateway_cache() && self.cache_ttl_ms > 0;
+        if let Some(response) = use_cache
+            .then(|| self.cache.get(&request, request.now_unix_ms))
+            .flatten()
+        {
             return match response.unknown {
                 Some(unknown) => DecisionOutcome::Unknown(unknown),
                 None => response.value.as_ref().map_or_else(
@@ -1286,11 +1301,13 @@ where
         }
         match self.provider.fetch(request.clone()).await {
             Ok(response) => {
-                let _ = self.cache.put(
-                    &request,
-                    response.clone(),
-                    request.now_unix_ms.saturating_add(self.cache_ttl_ms),
-                );
+                if use_cache {
+                    let _ = self.cache.put(
+                        &request,
+                        response.clone(),
+                        request.now_unix_ms.saturating_add(self.cache_ttl_ms),
+                    );
+                }
                 if let Some(unknown) = response.unknown {
                     DecisionOutcome::Unknown(unknown)
                 } else if let Some(value) = response.value {
@@ -3625,6 +3642,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn fact_cache_checks_capability_and_rejects_misfiled_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = FileFactCache::new(directory.path());
+        let memory = InMemoryFactCache::default();
+        let request = FactRequest {
+            tenant_id: "a".into(),
+            provider: "risk".into(),
+            fact_name: "score".into(),
+            request_id: "attempt-1".into(),
+            idempotency_key: "operation".into(),
+            required_capability: "private".into(),
+            now_unix_ms: 1,
+            deadline: 50,
+        };
+        let public = FactRequest {
+            required_capability: "public".into(),
+            ..request.clone()
+        };
+        let response = FactResponse {
+            value: Some(OrchestrationValue::Integer(8)),
+            source_version: "v1".into(),
+            unknown: None,
+        };
+        for cache in [&memory as &dyn FactCache, &file] {
+            cache.put(&request, response.clone(), 20).unwrap();
+            assert_eq!(cache.get(&request, 2), Some(response.clone()));
+            assert!(cache.get(&public, 2).is_none());
+        }
+        fs::copy(file.path_for(&request), file.path_for(&public)).unwrap();
+        assert!(file.get(&public, 2).is_none());
+        assert!(file.get(&request, 20).is_none());
     }
 
     #[test]
