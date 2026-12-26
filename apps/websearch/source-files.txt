@@ -186,6 +186,7 @@
 644 crates/parrot-agent/parrot-agent-mcp/src/streamable/codec.rs
 644 crates/parrot-agent/parrot-agent-mcp/src/streamable/rpc.rs
 644 crates/parrot-agent/parrot-agent-mcp/src/streamable/sse.rs
+644 crates/parrot-agent/parrot-agent-mcp/src/streamable/stdio.rs
 644 crates/parrot-agent/parrot-agent-provider-api/Cargo.toml
 644 crates/parrot-agent/parrot-agent-provider-api/src/lib.rs
 644 crates/parrot-agent/parrot-agent-providers/Cargo.toml

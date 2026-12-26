@@ -2,6 +2,8 @@
 mod codec;
 mod rpc;
 mod sse;
+mod stdio;
+pub use stdio::JsonRpcStdioTransport;
 
 use crate::{
     HttpTransport, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse,

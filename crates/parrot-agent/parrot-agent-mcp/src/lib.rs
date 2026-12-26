@@ -20,7 +20,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, Duration};
 
 mod streamable;
-pub use streamable::{McpPeerHandler, StreamableHttpTransport};
+pub use streamable::{JsonRpcStdioTransport, McpPeerHandler, StreamableHttpTransport};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCapabilities {
@@ -204,7 +204,7 @@ pub trait McpTransport: Send + Sync {
     async fn close(&self) -> Result<(), McpError>;
 }
 
-/// Newline-delimited MCP JSON transport for a child process.
+/// Legacy Parrot enum lines. Use [`JsonRpcStdioTransport`] for MCP JSON-RPC.
 pub struct StdioTransport {
     child: AsyncMutex<Child>,
     stdin: AsyncMutex<ChildStdin>,
@@ -220,6 +220,7 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| McpError::Protocol(e.to_string()))?;
         let stdin = child
