@@ -67,15 +67,49 @@ fn classify_scheme_error(error: parrot_scheme::Error) -> SchemeAdapterError {
     }
 }
 
+/// Native uses orchestration values. PortableDatum explicitly transports
+/// Scheme data including exact rationals as canonical +datum bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SchemeProjection {
+    #[default]
+    Native,
+    PortableDatum,
+}
+
+impl SchemeProjection {
+    fn input(self, value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError> {
+        match self {
+            Self::Native => to_datum(value),
+            Self::PortableDatum => decode_portable_datum(value),
+        }
+    }
+
+    fn output(self, value: &Datum) -> Result<OrchestrationValue, SchemeAdapterError> {
+        match self {
+            Self::Native => from_datum(value),
+            Self::PortableDatum => encode_portable_datum(value),
+        }
+    }
+}
+
 /// A node backed by a procedure evaluated by the resident canonical Scheme
 /// host. `source` receives one datum and must return one datum.
 pub struct SchemeNode {
     context: parrot_scheme::Context,
     source: Arc<str>,
     source_name: Arc<str>,
+    input_projection: SchemeProjection,
+    output_projection: SchemeProjection,
 }
 
 impl SchemeNode {
+    /// Select the input and output projections independently.
+    pub fn with_projection(mut self, input: SchemeProjection, output: SchemeProjection) -> Self {
+        self.input_projection = input;
+        self.output_projection = output;
+        self
+    }
+
     pub fn new(
         context: parrot_scheme::Context,
         source_name: impl Into<String>,
@@ -85,6 +119,8 @@ impl SchemeNode {
             context,
             source_name: Arc::from(source_name.into()),
             source: Arc::from(source.into()),
+            input_projection: SchemeProjection::Native,
+            output_projection: SchemeProjection::Native,
         }
     }
 
@@ -110,8 +146,10 @@ impl NodeExecutor for SchemeNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        let input =
-            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let input = self
+            .input_projection
+            .input(&context.input)
+            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
         let scheme = self.context.clone();
         let name = self.source_name.clone();
         let source = self.source.clone();
@@ -153,8 +191,10 @@ impl NodeExecutor for SchemeNode {
                 },
                 futures::future::Either::Right((_, _)) => return Err(NodeError::Cancelled),
             };
-        let output =
-            from_datum(&output).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let output = self
+            .output_projection
+            .output(&output)
+            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
         Ok(NodeOutcome::Completed {
             output,
             state_patch: None,
@@ -171,6 +211,8 @@ impl NodeExecutor for SchemeNode {
 pub struct ResidentSchemeNode {
     actor: Arc<tokio::sync::Mutex<SchemeActor>>,
     next_generation: Arc<AtomicU64>,
+    input_projection: SchemeProjection,
+    output_projection: SchemeProjection,
 }
 
 /// A resident Scheme node with an explicit VM restart boundary.
@@ -188,9 +230,18 @@ pub struct RestartableSchemeNode {
     script_source: Arc<str>,
     actor: Arc<tokio::sync::Mutex<Option<SchemeActor>>>,
     next_generation: Arc<AtomicU64>,
+    input_projection: SchemeProjection,
+    output_projection: SchemeProjection,
 }
 
 impl RestartableSchemeNode {
+    /// Select the input and output projections independently.
+    pub fn with_projection(mut self, input: SchemeProjection, output: SchemeProjection) -> Self {
+        self.input_projection = input;
+        self.output_projection = output;
+        self
+    }
+
     pub async fn start(
         config: SchemeActorConfig,
         backend: Arc<dyn ActorHostBackend>,
@@ -214,6 +265,8 @@ impl RestartableSchemeNode {
             script_source,
             actor: Arc::new(tokio::sync::Mutex::new(Some(actor))),
             next_generation: Arc::new(AtomicU64::new(1)),
+            input_projection: SchemeProjection::Native,
+            output_projection: SchemeProjection::Native,
         })
     }
 
@@ -289,8 +342,10 @@ impl NodeExecutor for RestartableSchemeNode {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let message =
-            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let message = self
+            .input_projection
+            .input(&context.input)
+            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
         let run_id = context.run_id.clone();
         let step_id = context.step_id.clone();
         let operation_id = format!("{run_id}:{step_id}:{generation}");
@@ -365,7 +420,7 @@ impl NodeExecutor for RestartableSchemeNode {
             (Status::Succeeded, datum, _) => {
                 let output = datum
                     .as_ref()
-                    .map(from_datum)
+                    .map(|value| self.output_projection.output(value))
                     .transpose()
                     .map_err(|error| NodeError::NonRetryable(error.to_string()))?
                     .unwrap_or(OrchestrationValue::Null);
@@ -406,10 +461,19 @@ impl NodeExecutor for RestartableSchemeNode {
 }
 
 impl ResidentSchemeNode {
+    /// Select the input and output projections independently.
+    pub fn with_projection(mut self, input: SchemeProjection, output: SchemeProjection) -> Self {
+        self.input_projection = input;
+        self.output_projection = output;
+        self
+    }
+
     pub fn new(actor: SchemeActor) -> Self {
         Self {
             actor: Arc::new(tokio::sync::Mutex::new(actor)),
             next_generation: Arc::new(AtomicU64::new(1)),
+            input_projection: SchemeProjection::Native,
+            output_projection: SchemeProjection::Native,
         }
     }
 
@@ -417,6 +481,8 @@ impl ResidentSchemeNode {
         Self {
             actor,
             next_generation: Arc::new(AtomicU64::new(1)),
+            input_projection: SchemeProjection::Native,
+            output_projection: SchemeProjection::Native,
         }
     }
 
@@ -448,8 +514,10 @@ impl NodeExecutor for ResidentSchemeNode {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let message =
-            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let message = self
+            .input_projection
+            .input(&context.input)
+            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
         let run_id = context.run_id.clone();
         let step_id = context.step_id.clone();
         if context
@@ -512,7 +580,7 @@ impl NodeExecutor for ResidentSchemeNode {
                 let output = reply
                     .datum
                     .as_ref()
-                    .map(from_datum)
+                    .map(|value| self.output_projection.output(value))
                     .transpose()
                     .map_err(|error| NodeError::NonRetryable(error.to_string()))?
                     .unwrap_or(OrchestrationValue::Null);
@@ -649,15 +717,50 @@ fn media_to_datum(media: &MediaValue) -> Result<Datum, SchemeAdapterError> {
     Ok(Datum::List(fields, None))
 }
 
+/// Opt in to the canonical +datum wire representation for a field whose
+/// schema requires Scheme data, including exact rationals and large integers.
+pub fn encode_portable_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterError> {
+    let text = parrot_scheme::render_portable_sexpr(value)
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
+    let encoded = OrchestrationValue::Bytes(text.into_bytes());
+    // The portable reader has its own number-bit and syntax limits.
+    if decode_portable_datum(&encoded)? != *value {
+        return Err(SchemeAdapterError::Conversion(
+            "lossy +datum projection".into(),
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Decode only explicitly declared +datum bytes, without evaluating code.
+pub fn decode_portable_datum(value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError> {
+    let OrchestrationValue::Bytes(bytes) = value else {
+        return Err(SchemeAdapterError::Conversion(
+            "expected +datum bytes".into(),
+        ));
+    };
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
+    parrot_scheme::parse_portable_sexpr(text)
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))
+}
+
+/// Project to native orchestration values without approximating exact numbers.
 pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterError> {
     match value {
         Datum::Boolean(value) => Ok(OrchestrationValue::Bool(*value)),
-        Datum::Number(number) => match number.as_integer() {
-            Ok(value) => i64::try_from(value)
-                .map(OrchestrationValue::Integer)
-                .map_err(|_| SchemeAdapterError::Conversion("integer outside i64".into())),
-            Err(_) => Ok(OrchestrationValue::Number(number.as_f64())),
-        },
+        Datum::Number(Number::Exact(value)) if value.is_integer() => i64::try_from(value.numer())
+            .map(OrchestrationValue::Integer)
+            .map_err(|_| SchemeAdapterError::Conversion("integer outside i64".into())),
+        Datum::Number(Number::Inexact(value)) if value.is_finite() => {
+            Ok(OrchestrationValue::Number(*value))
+        }
+        Datum::Number(Number::Inexact(_)) => {
+            Err(SchemeAdapterError::Conversion("non-finite number".into()))
+        }
+        Datum::Number(_) => Err(SchemeAdapterError::Conversion(
+            "number requires an explicit Scheme datum projection".into(),
+        )),
         Datum::String(value) => Ok(OrchestrationValue::Text(value.clone())),
         Datum::Bytevector(value) => Ok(OrchestrationValue::Bytes(value.clone())),
         Datum::Symbol(value) if value == "null" => Ok(OrchestrationValue::Null),

@@ -14,8 +14,9 @@ use parrot_orchestration_core::{
 use parrot_orchestration_runtime::{CancellationHandle, InlineRuntime, NodeExecutor, NodeRegistry};
 #[cfg(test)]
 use parrot_orchestration_scheme_adapter::{
-    complete_pending, from_datum, to_datum, InMemorySchemeContinuationStore,
-    SchemeContinuationRequest, SchemeContinuationState, SchemeContinuationStore, SchemeNode,
+    complete_pending, decode_portable_datum, encode_portable_datum, from_datum, to_datum,
+    InMemorySchemeContinuationStore, SchemeContinuationRequest, SchemeContinuationState,
+    SchemeContinuationStore, SchemeNode,
 };
 #[cfg(test)]
 use parrot_scheme::{Datum, Registry};
@@ -55,8 +56,7 @@ fn node(id: &str) -> NodeSpec {
 }
 
 #[cfg(test)]
-fn context() -> parrot_scheme::Context {
-    let host: &'static parrot_scheme::Host = Box::leak(Box::new(Registry::new().build()));
+fn context(host: &parrot_scheme::Host) -> parrot_scheme::Context {
     host.scope(&[], Instant::now() + Duration::from_secs(10))
         .expect("host context")
 }
@@ -91,9 +91,40 @@ fn canonical_datum_roundtrip_preserves_tagged_values() {
 }
 
 #[tokio::test]
+async fn exact_rational_crosses_the_runtime_node_in_both_directions() {
+    use parrot_orchestration_scheme_adapter::SchemeProjection::PortableDatum;
+    use parrot_scheme::{HostOptions, ProtocolProfile};
+    let host = Registry::new()
+        .build_with_options(
+            HostOptions::default().with_protocol_profile(ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let context = host
+        .scope(&[], Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    let node = SchemeNode::new(
+        context,
+        "exact.ss",
+        "(import (rnrs) (parrot actor)) (+ (request) 1/3)",
+    )
+    .with_projection(PortableDatum, PortableDatum);
+    let exact = parrot_scheme::parse_portable_sexpr("1/3").unwrap();
+    let input = encode_portable_datum(&exact).unwrap();
+    let result = runtime(Arc::new(node))
+        .run("exact-run", input)
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_portable_datum(&result.output).unwrap(),
+        parrot_scheme::parse_portable_sexpr("2/3").unwrap()
+    );
+}
+
+#[tokio::test]
 async fn rust_runtime_executes_a_scheme_node_through_shared_host() {
+    let host = Registry::new().build();
     let executor: Arc<dyn NodeExecutor> = Arc::new(SchemeNode::new(
-        context(),
+        context(&host),
         "identity.ss",
         "(import (rnrs) (parrot actor)) (request)",
     ));
@@ -106,8 +137,9 @@ async fn rust_runtime_executes_a_scheme_node_through_shared_host() {
 
 #[tokio::test]
 async fn scheme_node_propagates_cancellation_without_replaying_side_effects() {
+    let host = Registry::new().build();
     let executor: Arc<dyn NodeExecutor> = Arc::new(SchemeNode::new(
-        context(),
+        context(&host),
         "slow.ss",
         "(import (rnrs)) (let loop () (loop))",
     ));
@@ -144,6 +176,43 @@ fn drive_pending(vm: &mut Vm) -> RunState {
 }
 
 #[test]
+fn vm_exact_numbers_survive_the_explicit_portable_projection() {
+    for literal in [
+        "1/3",
+        "-7/11",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        let mut vm = Vm::default();
+        vm.start_named("exact", &format!("(import (rnrs)) {literal}"))
+            .unwrap();
+        let RunState::Complete(done) = drive_pending(&mut vm) else {
+            panic!("exact value did not complete");
+        };
+        let datum = vm.export_value(&done.objects[0]).unwrap();
+        assert!(from_datum(&datum).is_err());
+        let encoded = encode_portable_datum(&datum).unwrap();
+        assert_eq!(
+            encoded,
+            OrchestrationValue::Bytes(literal.as_bytes().to_vec())
+        );
+        assert_eq!(decode_portable_datum(&encoded).unwrap(), datum);
+        assert!(matches!(to_datum(&encoded).unwrap(), Datum::Bytevector(_)));
+        vm.close_interaction().unwrap();
+    }
+    for n in [i64::MIN, i64::MAX] {
+        let value = OrchestrationValue::Integer(n);
+        assert_eq!(from_datum(&to_datum(&value).unwrap()).unwrap(), value);
+    }
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(from_datum(&Datum::Number(parrot_scheme::Number::Inexact(n))).is_err());
+    }
+    for bytes in [vec![0xff], b"1 2".to_vec(), b"(".to_vec()] {
+        assert!(decode_portable_datum(&OrchestrationValue::Bytes(bytes)).is_err());
+    }
+}
+
+#[test]
 fn canonical_pending_token_completes_through_orchestration_projection() {
     let mut vm = Vm::default();
     let operation = NativeFunction::asynchronous(0, 0, |ctx, _| {
@@ -172,7 +241,9 @@ fn canonical_pending_token_completes_through_orchestration_projection() {
     let RunState::Complete(done) = drive_pending(&mut vm) else {
         panic!("pending completion did not resume Scheme VM");
     };
-    let datum = vm.export_value(&done.objects[0]).expect("export completion");
+    let datum = vm
+        .export_value(&done.objects[0])
+        .expect("export completion");
     assert_eq!(from_datum(&datum).expect("decode completion"), value);
     vm.close_interaction().expect("close pending interaction");
 }
