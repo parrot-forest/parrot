@@ -1655,21 +1655,16 @@ impl DecisionPolicyRegistry {
     }
 
     pub fn active(&self, policy_id: &str) -> Option<RegisteredPolicy> {
-        if self
-            .kill_switches
-            .read()
-            .ok()
-            .is_some_and(|switches| switches.contains(policy_id))
-        {
+        let switches = self.kill_switches.read().ok()?;
+        if switches.contains(policy_id) {
             return None;
         }
         self.policies.read().ok().and_then(|policies| {
             policies
                 .values()
-                .filter(|policy| {
+                .find(|policy| {
                     policy.rules.id == policy_id && policy.status == PolicyStatus::Active
                 })
-                .max_by(|left, right| left.rules.version.cmp(&right.rules.version))
                 .cloned()
         })
     }
@@ -1684,11 +1679,23 @@ impl DecisionPolicyRegistry {
             .policies
             .write()
             .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
-        let policy = policies
-            .get_mut(&(policy_id.into(), version.into()))
+        let key = (policy_id.to_owned(), version.to_owned());
+        let target = policies
+            .get_mut(&key)
             .ok_or_else(|| DecisionError::PolicyNotFound(format!("{policy_id}@{version}")))?;
-        policy.status = status;
-        Ok(policy.clone())
+        target.status = status;
+        let updated = target.clone();
+        if status == PolicyStatus::Active {
+            for policy in policies.values_mut() {
+                if policy.rules.id == policy_id
+                    && policy.rules.version != version
+                    && policy.status == PolicyStatus::Active
+                {
+                    policy.status = PolicyStatus::Retired;
+                }
+            }
+        }
+        Ok(updated)
     }
 
     pub fn rollback(
@@ -1696,30 +1703,7 @@ impl DecisionPolicyRegistry {
         policy_id: &str,
         version: &str,
     ) -> Result<RegisteredPolicy, DecisionError> {
-        let mut policies = self
-            .policies
-            .write()
-            .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
-        let target = policies
-            .get(&(policy_id.into(), version.into()))
-            .cloned()
-            .ok_or_else(|| DecisionError::PolicyNotFound(format!("{policy_id}@{version}")))?;
-        for policy in policies
-            .values_mut()
-            .filter(|policy| policy.rules.id == policy_id)
-        {
-            policy.status = if policy.rules.version == version {
-                PolicyStatus::Active
-            } else if policy.status == PolicyStatus::Active {
-                PolicyStatus::Retired
-            } else {
-                policy.status
-            };
-        }
-        Ok(policies
-            .get(&(policy_id.into(), version.into()))
-            .cloned()
-            .unwrap_or(target))
+        self.set_status(policy_id, version, PolicyStatus::Active)
     }
 
     pub fn set_kill_switch(&self, policy_id: &str, enabled: bool) -> Result<(), DecisionError> {
@@ -2925,6 +2909,113 @@ mod tests {
                 expected: 2,
             })
         );
+    }
+
+    #[test]
+    fn activating_a_policy_retires_the_previous_version_even_across_v9_and_v10() {
+        let registry = DecisionPolicyRegistry::default();
+        let rule_set = |version: &str| RuleSet {
+            id: "rollout".into(),
+            version: version.into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![],
+            default_output: OrchestrationValue::text(version),
+        };
+        let old = registry
+            .register(rule_set("v9"), PolicyStatus::Active)
+            .unwrap();
+        let before = old
+            .rules
+            .record(&OrchestrationValue::Null, ConflictStrategy::FirstMatch)
+            .unwrap();
+        registry
+            .register(rule_set("v10"), PolicyStatus::Canary)
+            .unwrap();
+        assert!(registry
+            .set_status("rollout", "missing", PolicyStatus::Active)
+            .is_err());
+        assert_eq!(registry.active("rollout").unwrap(), old);
+        let active = registry
+            .set_status("rollout", "v10", PolicyStatus::Active)
+            .unwrap();
+        assert_eq!(registry.active("rollout").unwrap().rules.version, "v10");
+        assert_eq!(
+            registry.get("rollout", "v9").unwrap().status,
+            PolicyStatus::Retired
+        );
+        assert!(active
+            .rules
+            .replay(&before, ConflictStrategy::FirstMatch)
+            .is_err());
+        assert_eq!(registry.rollback("rollout", "v9").unwrap(), old);
+        assert_eq!(
+            registry.get("rollout", "v10").unwrap().status,
+            PolicyStatus::Retired
+        );
+        assert_eq!(
+            old.rules
+                .replay(&before, ConflictStrategy::FirstMatch)
+                .unwrap(),
+            before.result
+        );
+    }
+
+    #[test]
+    fn policy_switch_keeps_consistent_snapshots_under_concurrent_reads() {
+        let registry = DecisionPolicyRegistry::default();
+        let mut published = Vec::new();
+        for version in ["v9", "v10"] {
+            let policy = RuleSet {
+                id: "rollout".into(),
+                version: version.into(),
+                input_schema: any("input"),
+                output_schema: any("output"),
+                rules: vec![Rule {
+                    id: format!("rule-{version}"),
+                    priority: 1,
+                    predicate: Predicate::Always,
+                    output: OrchestrationValue::text(version),
+                }],
+                default_output: OrchestrationValue::Null,
+            };
+            let record = policy
+                .record(&OrchestrationValue::Null, ConflictStrategy::FirstMatch)
+                .unwrap();
+            let entry = registry.register(policy, PolicyStatus::Active).unwrap();
+            published.push((entry, record));
+        }
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..512 {
+                        let current = registry.active("rollout").unwrap();
+                        let (expected, record) = published
+                            .iter()
+                            .find(|(entry, _)| entry.rules.version == current.rules.version)
+                            .unwrap();
+                        assert_eq!(&current, expected);
+                        assert_eq!(
+                            current
+                                .rules
+                                .replay(record, ConflictStrategy::FirstMatch)
+                                .unwrap(),
+                            record.result
+                        );
+                    }
+                });
+            }
+            start.wait();
+            for index in 0..512 {
+                let version = &published[index % 2].0.rules.version;
+                registry
+                    .set_status("rollout", version, PolicyStatus::Active)
+                    .unwrap();
+                assert_eq!(&registry.active("rollout").unwrap().rules.version, version);
+            }
+        });
     }
 
     #[test]
