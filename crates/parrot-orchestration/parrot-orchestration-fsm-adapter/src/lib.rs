@@ -21,6 +21,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_orchestration as tokio;
 
+mod effects;
+pub use effects::{
+    recover_fsm_transition, stage_fsm_transition, FsmEffectIntent, FsmEffectPublisher,
+    FsmTransitionReceipt,
+};
+
 /// Decision's one-shot probabilistic policy backend. It delegates all random
 /// sampling and replay material to the same FSM backend used by stateful FSM
 /// nodes, so Decision does not maintain a second probability engine.
@@ -468,6 +474,7 @@ pub struct DurableFsmBackend {
     inner: Arc<dyn FsmBackend>,
     idempotency: Arc<dyn IdempotencyStore>,
     key_prefix: String,
+    effect_keys: bool,
     lease_ttl_ms: Option<u64>,
 }
 
@@ -481,6 +488,7 @@ impl DurableFsmBackend {
             inner,
             idempotency,
             key_prefix: namespace.into(),
+            effect_keys: false,
             lease_ttl_ms: None,
         }
     }
@@ -544,6 +552,15 @@ impl DurableFsmBackend {
     }
 
     fn key(&self, request: &FsmRequest) -> String {
+        if self.effect_keys {
+            use sha2::{Digest, Sha256};
+            // The effect operation id already binds the tenant, machine and
+            // transition. Bound file-backed keys without changing legacy keys.
+            return format!(
+                "fsm-result:v1:{:x}",
+                Sha256::digest(request.idempotency_key.as_bytes())
+            );
+        }
         format!(
             "{}:{}:{}:{}:{:?}:{}:{}",
             self.key_prefix,
@@ -1501,7 +1518,7 @@ mod tests {
             metadata: BTreeMap::new(),
         }
     }
-    fn context() -> NodeContext {
+    pub(super) fn context() -> NodeContext {
         NodeContext {
             application_id: "test".into(),
             runtime_id: "inline".into(),

@@ -2485,10 +2485,12 @@ dependencies = [
  "parrot-fsm-actor",
  "parrot-fsm-core",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
