@@ -653,21 +653,24 @@ impl IdempotencyStore for MemoryIdempotencyStore {
     }
 
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError> {
+        let mut claims = self.claims.write().await;
         self.entries
             .write()
             .await
             .entry(key.clone())
             .or_insert(result);
-        self.claims.write().await.remove(&key);
+        claims.remove(&key);
         Ok(())
     }
 
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+        // Match put_lease's lock order. A claim queued behind a commit must
+        // observe its result before allocating another fencing token.
+        let mut claims = self.claims.write().await;
         if self.entries.read().await.contains_key(key) {
             return Ok(None);
         }
         let now = now_unix_ms();
-        let mut claims = self.claims.write().await;
         claims.retain(|_, lease| lease.expires_unix_ms > now);
         if claims.contains_key(key) {
             return Ok(None);
@@ -7462,6 +7465,27 @@ mod tests {
         ));
         let recovered = timers.claim_due(0, "new-owner".into(), 100).await.unwrap();
         assert_eq!(recovered.len(), 1);
+    }
+
+    #[tokio_orchestration::test]
+    async fn claim_queued_behind_commit_cannot_reacquire_completed_key() {
+        let store = MemoryIdempotencyStore::default();
+        let lease = store.claim_lease("done").await.unwrap().unwrap();
+        let guard = store.claims.write().await;
+        let result = RunResult {
+            run_id: "run".into(),
+            output: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: vec![],
+        };
+        let mut commit = Box::pin(store.put_lease(&lease, result));
+        let mut retry = Box::pin(store.claim_lease("done"));
+        assert!(futures::poll!(&mut commit).is_pending());
+        assert!(futures::poll!(&mut retry).is_pending());
+        drop(guard);
+        commit.await.unwrap();
+        assert!(retry.await.unwrap().is_none());
     }
 
     #[tokio_orchestration::test]

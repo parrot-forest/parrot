@@ -571,6 +571,84 @@ impl DurableFsmBackend {
         })
     }
 
+    // The result lease alone does not distinguish a crashed worker from an
+    // operation that was never dispatched. Keep an immutable admission record
+    // for the lifetime of the result, including after lease expiration.
+    fn admission(&self, request: &FsmRequest) -> Result<(String, RunResult), FsmAdapterError> {
+        use sha2::{Digest, Sha256};
+        let key = self.key(request);
+        let intent_key = format!("fsm-intent:v1:{:x}", Sha256::digest(key.as_bytes()));
+        let bytes = serde_json::to_vec(&(
+            &self.key_prefix,
+            &request.tenant_id,
+            &request.machine_id,
+            &request.definition_version,
+            &request.operation,
+            &request.instance_id,
+            &request.idempotency_key,
+            &request.input,
+            &request.metadata,
+        ))
+        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
+        let intent = RunResult {
+            run_id: intent_key.clone(),
+            output: OrchestrationValue::Bytes(Sha256::digest(bytes).to_vec()),
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            steps: 0,
+            events: Vec::new(),
+        };
+        Ok((intent_key, intent))
+    }
+
+    async fn admitted(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
+        let (key, expected) = self.admission(request)?;
+        match self
+            .idempotency
+            .get(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        {
+            None => Ok(false),
+            Some(actual) if actual == expected => Ok(true),
+            Some(_) => Err(FsmAdapterError::Configuration(
+                "FSM idempotency key reused for a different request".into(),
+            )),
+        }
+    }
+
+    async fn replay(
+        &self,
+        request: &FsmRequest,
+        result: RunResult,
+    ) -> Result<FsmResponse, FsmAdapterError> {
+        if !self.admitted(request).await? {
+            return Ok(Self::unknown(
+                request,
+                "legacy result without a request digest requires reconciliation",
+            ));
+        }
+        Self::decode_response(result)
+    }
+
+    async fn record_dispatch(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
+        let (key, intent) = self.admission(request)?;
+        let Some(lease) = self
+            .idempotency
+            .claim_lease(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        else {
+            self.admitted(request).await?;
+            return Ok(false);
+        };
+        if lease.token.is_empty() {
+            return Err(FsmAdapterError::Configuration(
+                "FSM dispatch requires fenced idempotency leases".into(),
+            ));
+        }
+        Ok(self.idempotency.put_lease(&lease, intent).await.is_ok())
+    }
+
     fn decode_response(result: RunResult) -> Result<FsmResponse, FsmAdapterError> {
         let OrchestrationValue::Bytes(bytes) = result.output else {
             return Err(FsmAdapterError::Conversion(
@@ -613,7 +691,13 @@ impl DurableFsmBackend {
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         {
-            return Self::decode_response(result);
+            return self.replay(request, result).await;
+        }
+        if !self.admitted(request).await? {
+            return Ok(Self::unknown(
+                request,
+                "no confirmed FSM dispatch to reconcile",
+            ));
         }
         let Some(lease) = self
             .idempotency
@@ -659,7 +743,7 @@ impl FsmBackend for DurableFsmBackend {
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         {
-            return Self::decode_response(result);
+            return self.replay(&request, result).await;
         }
         let Some(lease) = self
             .idempotency
@@ -673,13 +757,24 @@ impl FsmBackend for DurableFsmBackend {
                 .await
                 .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
             {
-                return Self::decode_response(result);
+                return self.replay(&request, result).await;
             }
             return Ok(Self::unknown(
                 &request,
                 "another worker currently owns the FSM operation lease",
             ));
         };
+        match self.record_dispatch(&request).await {
+            Ok(true) => {}
+            other => {
+                let _ = self.idempotency.release_lease(&lease).await;
+                other?;
+                return Ok(Self::unknown(
+                    &request,
+                    "FSM dispatch may already have occurred; reconcile before retry",
+                ));
+            }
+        }
         match self
             .with_renewal(&lease, self.inner.execute(request.clone()))
             .await
@@ -1857,6 +1952,18 @@ mod tests {
             metadata: serde_json::json!({}),
         };
         let first = backend.execute(request.clone()).await.unwrap();
+        let mut changed = request.clone();
+        changed.input = serde_json::json!({"different": true});
+        assert!(matches!(
+            backend.execute(changed.clone()).await,
+            Err(FsmAdapterError::Configuration(_))
+        ));
+        assert!(matches!(
+            backend.reconcile(&changed).await,
+            Err(FsmAdapterError::Configuration(_))
+        ));
+        let mut request = request;
+        request.trace_id = "new-trace".into();
         let second = backend.execute(request).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2036,6 +2143,13 @@ mod tests {
             std::future::pending::<Result<FsmResponse, FsmAdapterError>>()
         }));
         let active = DurableFsmBackend::new(slow, store.clone(), "decision").with_lease_ttl_ms(80);
+        let retry = DurableFsmBackend::new(
+            Arc::new(FnFsmBackend::new(|_: FsmRequest| async {
+                panic!("an expired dispatch lease must not allow the external effect to run again")
+            })),
+            store.clone(),
+            "decision",
+        );
         let recovery: Arc<dyn FsmBackend> = Arc::new(
             DurableFsmBackend::new(Arc::new(ReconciliationBackend), store, "decision")
                 .with_lease_ttl_ms(80),
@@ -2063,6 +2177,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(recovery.reconcile(&request).await.unwrap().unwrap().unknown);
         tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(retry.execute(request.clone()).await.unwrap().unknown);
         let recovered = recovery.reconcile(&request).await.unwrap().unwrap();
         assert_eq!(recovered.output["value"], "recovered");
         assert_eq!(recovery.execute(request).await.unwrap(), recovered);
