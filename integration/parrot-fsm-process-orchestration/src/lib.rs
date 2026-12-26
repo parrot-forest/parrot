@@ -44,7 +44,7 @@ mod tests {
         Approved,
     }
 
-    fn engine() -> Arc<StateMachineEngine<State>> {
+    fn engine(state_root: &Path) -> Arc<StateMachineEngine<State>> {
         Arc::new(
             StateMachine::builder::<State>("orders")
                 .initial_state(State::Pending)
@@ -57,6 +57,9 @@ mod tests {
                 .id("approve")
                 .on("approve")
                 .done()
+                .persistence(Arc::new(FilePersistence::<State, ContextMap>::new(
+                    state_root,
+                )))
                 .build_engine()
                 .expect("fixture FSM definition"),
         )
@@ -286,6 +289,7 @@ mod tests {
             TARGET_ID,
             "parrot-fsm-process-source-1",
             "parrot-fsm-process-source-2",
+            "parrot-fsm-process-source-3",
         ] {
             let mut params = rcgen::CertificateParams::new(vec![name.into()])
                 .expect("create FSM certificate parameters");
@@ -305,6 +309,7 @@ mod tests {
     fn spawn_target(root: &Path, generation: usize) -> (Child, std::net::SocketAddr) {
         let (ready, ledger) = paths(root, generation);
         let (cert, key, ca) = tls_paths(root, TARGET_ID);
+        let state_root = root.join("fsm-state");
         let child = Command::new(std::env::current_exe().expect("test executable"))
             .arg("--exact")
             .arg("tests::fsm_process_child")
@@ -315,6 +320,7 @@ mod tests {
             .env("PARROT_FSM_PROCESS_CERT", &cert)
             .env("PARROT_FSM_PROCESS_KEY", &key)
             .env("PARROT_FSM_PROCESS_CA", &ca)
+            .env("PARROT_FSM_PROCESS_STATE_ROOT", &state_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -447,11 +453,14 @@ mod tests {
         let _ = child_one.wait();
 
         let (child_two, address_two) = spawn_target(root.path(), 2);
-        let source_two = source(2, address_two, root.path()).await;
+        // The second source uses a newly issued client certificate signed by the
+        // same CA. This models a rolling client certificate rotation while the
+        // durable target restarts behind the same endpoint contract.
+        let source_two = source(3, address_two, root.path()).await;
         let remote_two = source_two
             .remote_ref(&format!("parrot://{TARGET_ID}/user/parrot-fsm"))
             .expect("reconnected FSM actor ref");
-        let client_two = RemoteFsmClient::new(
+        let client_two = Arc::new(RemoteFsmClient::new(
             format!("parrot://{TARGET_ID}/user/parrot-fsm"),
             "orders",
             false,
@@ -459,14 +468,23 @@ mod tests {
                 remote: remote_two,
                 runtime: tokio::runtime::Handle::current(),
             }),
-        );
-        let backend_two = Arc::new(DynEngineBackend::new(Arc::new(client_two))) as Arc<_>;
+        ));
+        let backend_two = Arc::new(DynEngineBackend::new(client_two.clone())) as Arc<_>;
         let replay = FsmNode::new(backend_two)
             .execute(&node("instance", "event-1"), context("run-1"))
             .await
             .expect("replayed FSM orchestration operation");
         assert!(matches!(replay, NodeOutcome::Completed { .. }));
         assert_eq!(fs::read_to_string(root.path().join("fsm-ledger")).unwrap().lines().count(), 2);
+        let restored = client_two
+            .get_json("instance")
+            .expect("read restored FSM snapshot")
+            .expect("restored FSM instance");
+        assert_eq!(
+            restored.get("current_state").and_then(Value::as_str),
+            Some("Approved")
+        );
+        assert_eq!(restored.get("version").and_then(Value::as_u64), Some(2));
         source_two.shutdown().await.expect("shutdown source two");
         let mut child_two = child_two;
         let _ = child_two.kill();
@@ -482,7 +500,10 @@ mod tests {
             return;
         };
         let registry = FsmEngineRegistry::new();
-        registry.register(engine());
+        let state_root = PathBuf::from(
+            std::env::var_os("PARROT_FSM_PROCESS_STATE_ROOT").expect("FSM state root"),
+        );
+        registry.register(engine(&state_root));
         let thread_system = ThreadActorSystem::shared(Default::default());
         let actor = thread_system
             .spawn_at(
