@@ -439,6 +439,28 @@ impl CheckpointStore for MemoryCheckpointStore {
         entries.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
     }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        // Keep fencing validation and the version CAS under one write lock.
+        // The trait default performs these as separate operations, which lets
+        // a stale worker pass the fencing check before a newer owner commits.
+        let mut entries = self.entries.write().await;
+        let current = entries.get(run_id);
+        if current.is_some_and(|value| value.fencing_token > fencing_token) {
+            return Err(DurableError::Fenced);
+        }
+        if current.map(|value| value.checkpoint_version).unwrap_or(0) != expected_version {
+            return Err(DurableError::Conflict);
+        }
+        entries.insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -6114,6 +6136,80 @@ mod tests {
             store.compare_and_set_fenced("cas-run", 2, 6, fenced).await,
             Err(DurableError::Fenced)
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_checkpoint_store_fenced_cas_is_atomic_under_contention() {
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let initial = RunCheckpoint {
+            run_id: "contended-run".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::text("initial")),
+            checkpoint_version: 0,
+            fencing_token: 0,
+            output: None,
+            steps: 0,
+            completed: false,
+            input: Some(OrchestrationValue::text("input")),
+            pending: BTreeMap::new(),
+            completed_nodes: BTreeSet::new(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        store.save(initial.clone()).await.unwrap();
+
+        let attempts = (1..=32)
+            .map(|token| {
+                let store = store.clone();
+                let mut checkpoint = initial.clone();
+                checkpoint.checkpoint_version = 1;
+                checkpoint.fencing_token = token;
+                tokio_orchestration::spawn(async move {
+                    store
+                        .compare_and_set_fenced("contended-run", 0, token, checkpoint)
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = join_all(attempts).await;
+        let successes = results
+            .iter()
+            .filter(|result| matches!(result, Ok(Ok(()))))
+            .count();
+        assert_eq!(successes, 1, "exactly one version-0 CAS may commit");
+
+        let committed = store.load("contended-run").await.unwrap().unwrap();
+        assert_eq!(committed.checkpoint_version, 1);
+
+        let mut newer = committed.clone();
+        newer.checkpoint_version = 2;
+        newer.fencing_token = 100;
+        store
+            .compare_and_set_fenced("contended-run", 1, 100, newer)
+            .await
+            .unwrap();
+
+        let mut stale = committed;
+        stale.checkpoint_version = 2;
+        stale.fencing_token = 99;
+        assert!(matches!(
+            store
+                .compare_and_set_fenced("contended-run", 2, 99, stale)
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert_eq!(
+            store
+                .load("contended-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .fencing_token,
+            100
+        );
     }
 
     #[tokio_orchestration::test]
