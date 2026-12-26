@@ -11,7 +11,8 @@ use parrot_orchestration_core::{
     SchemaKind, SchemaSource,
 };
 use parrot_orchestration_parrot_adapter::{
-    ActorCancelRequest, ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
+    ActorCancelRequest, ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
+    ActorStreamItem, ActorStreamServer, ChannelStreamSink,
 };
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use parrot_remote::{LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
@@ -23,9 +24,27 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::Notify;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Service {
     calls: Arc<AtomicUsize>,
+    polls: Arc<AtomicUsize>,
+    streams: ActorStreamServer,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Service")
+    }
+}
+
+impl Service {
+    fn new(calls: Arc<AtomicUsize>, polls: Arc<AtomicUsize>) -> Self {
+        Self {
+            calls,
+            polls,
+            streams: ActorStreamServer::new(std::num::NonZeroUsize::MIN, Duration::from_secs(2)),
+        }
+    }
 }
 
 struct Pki {
@@ -77,10 +96,32 @@ impl LocalLookup for Service {
 impl ActorRef for Service {
     fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if message.is::<ActorStreamCommand>() {
+                let command = *message.downcast::<ActorStreamCommand>().unwrap();
+                let polls = self.polls.clone();
+                let frame = self
+                    .streams
+                    .handle(command, move |request| {
+                        futures::stream::iter((0..4).map(move |index| {
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            if index == 3 {
+                                ActorStreamItem::Complete(request.input.clone())
+                            } else {
+                                ActorStreamItem::Chunk(OrchestrationValue::Bytes(vec![
+                                    0, index, 255,
+                                ]))
+                            }
+                        }))
+                    })
+                    .await;
+                return Ok(Box::new(frame) as BoxedMessage);
+            }
             let request = message.downcast::<ActorNodeRequest>().map_err(|_| {
                 ActorError::MessageHandlingError("unexpected remote message".into())
             })?;
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            if request.step_id != "ask-step" {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(Box::new(ActorNodeResponse {
                 output: request.input,
             }) as BoxedMessage)
@@ -241,7 +282,70 @@ fn context() -> NodeContext {
     }
 }
 
+async fn verify_incremental(remote: parrot_remote::RemoteActorRef, polls: Arc<AtomicUsize>) {
+    let mut ask = context();
+    ask.step_id = "ask-step".into();
+    ask.input = OrchestrationValue::List(vec![
+        OrchestrationValue::Bytes(vec![0, 255]),
+        OrchestrationValue::text("sample"),
+    ]);
+    let expected = ask.input.clone();
+    let result = ActorNodeAdapter::new(Box::new(remote.clone()))
+        .execute(&node(), ask)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result,parrot_orchestration_core::NodeOutcome::Completed{output,..} if output == expected)
+    );
+    let (sink, mut receiver) = ChannelStreamSink::channel(std::num::NonZeroUsize::MIN);
+    let adapter =
+        ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |_| sink.clone());
+    let operation = tokio::spawn(async move { adapter.execute(&node(), context()).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while polls.load(Ordering::SeqCst) < 2 {
+            assert!(
+                !operation.is_finished(),
+                "producer exited before the second pull"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // One admitted chunk and one blocked send. No third pull yet.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert!(!operation.is_finished());
+    for sequence in 0..4 {
+        let frame = receiver.recv().await.unwrap();
+        assert_eq!(frame.sequence, sequence);
+        assert_eq!(frame.is_final, sequence == 3);
+        assert_eq!(frame.request_id, "run:step");
+        if sequence == 3 {
+            assert_eq!(frame.content, OrchestrationValue::text("payload"));
+        } else {
+            assert_eq!(
+                frame.content,
+                OrchestrationValue::Bytes(vec![0, sequence as u8, 255])
+            );
+        }
+    }
+    assert!(receiver.recv().await.is_none());
+    let parrot_orchestration_core::NodeOutcome::Completed {
+        output: OrchestrationValue::Map(summary),
+        ..
+    } = operation.await.unwrap()
+    else {
+        panic!("missing terminal summary")
+    };
+    assert_eq!(summary.len(), 2);
+    assert_eq!(summary["summary"], OrchestrationValue::text("payload"));
+    assert_eq!(summary["last_sequence"], OrchestrationValue::Integer(3));
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+}
+
 async fn run_remote_tell(kind: &str, sequence: usize) {
+    let polls = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let source_id = format!("orchestration-source-{kind}-{sequence}");
     let target_id = format!("orchestration-target-{kind}-{sequence}");
@@ -261,16 +365,12 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
     .with_insecure_development();
     let source = RemoteActorSystem::new(
         source_config,
-        Arc::new(Service {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
+        Arc::new(Service::new(Default::default(), Default::default())),
     )
     .expect("source system");
     let target = RemoteActorSystem::new(
         target_config,
-        Arc::new(Service {
-            calls: calls.clone(),
-        }),
+        Arc::new(Service::new(calls.clone(), polls.clone())),
     )
     .expect("target system");
     source.start().await.expect("start source");
@@ -300,6 +400,7 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
     let remote = source
         .remote_ref(&format!("parrot://{target_id}/target"))
         .expect("remote actor ref");
+    verify_incremental(remote.clone(), polls).await;
     let adapter = ActorNodeAdapter::remote_tell(remote);
     let outcome = adapter
         .execute(&node(), context())
@@ -316,6 +417,7 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
 }
 
 async fn run_remote_tell_mtls(sequence: usize) {
+    let polls = Arc::new(AtomicUsize::new(0));
     let pki = Pki::new();
     let source_id = format!("orchestration-mtls-source-{sequence}.test");
     let target_id = format!("orchestration-mtls-target-{sequence}.test");
@@ -323,17 +425,13 @@ async fn run_remote_tell_mtls(sequence: usize) {
     let source = RemoteActorSystem::new(
         RemoteConfig::tcp(&source_id, Some("127.0.0.1:0".parse().unwrap()))
             .with_mtls(pki.node(&source_id), Vec::<String>::new()),
-        Arc::new(Service {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
+        Arc::new(Service::new(Default::default(), Default::default())),
     )
     .expect("mTLS source system");
     let target = RemoteActorSystem::new(
         RemoteConfig::tcp(&target_id, Some("127.0.0.1:0".parse().unwrap()))
             .with_mtls(pki.node(&target_id), Vec::<String>::new()),
-        Arc::new(Service {
-            calls: calls.clone(),
-        }),
+        Arc::new(Service::new(calls.clone(), polls.clone())),
     )
     .expect("mTLS target system");
     source.start().await.expect("start mTLS source");
@@ -348,6 +446,7 @@ async fn run_remote_tell_mtls(sequence: usize) {
     let remote = source
         .remote_ref(&format!("parrot://{target_id}/target"))
         .expect("mTLS remote actor ref");
+    verify_incremental(remote.clone(), polls).await;
     let outcome = ActorNodeAdapter::remote_tell(remote)
         .execute(&node(), context())
         .await
@@ -445,9 +544,7 @@ async fn remote_cancellation_delivers_operation_cancel_to_the_handler() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let source = RemoteActorSystem::new(
         RemoteConfig::mem("orchestration-cancel-source").with_insecure_development(),
-        Arc::new(Service {
-            calls: Arc::new(AtomicUsize::new(0)),
-        }),
+        Arc::new(Service::new(Default::default(), Default::default())),
     )
     .expect("cancellation source system");
     let target = RemoteActorSystem::new(

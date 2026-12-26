@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod stream;
+pub use stream::{
+    ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamServer,
+    ChannelStreamSink,
+};
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "remote",
@@ -239,8 +245,43 @@ impl<'de> Deserialize<'de> for ActorNodeRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "remote",
+    derive(parrot_api_derive::RemoteMessage),
+    remote(key = "bin:parrot_orchestration::ActorNodeResponse#v1")
+)]
 pub struct ActorNodeResponse {
+    #[serde(with = "reply_value")]
     pub output: OrchestrationValue,
+}
+
+impl parrot_api::Message for ActorNodeResponse {
+    type Result = ();
+}
+
+mod reply_value {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &OrchestrationValue,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            RemoteValue::from(value).serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OrchestrationValue, D::Error> {
+        if deserializer.is_human_readable() {
+            OrchestrationValue::deserialize(deserializer)
+        } else {
+            RemoteValue::deserialize(deserializer).map(Into::into)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -462,6 +503,7 @@ pub struct ActorNodeAdapter {
     mode: ActorCallMode,
     receipt_provider: Option<Arc<dyn DeliveryReceiptProvider>>,
     stream_sink: Option<Arc<dyn StreamSink>>,
+    incremental: Option<Arc<stream::SinkFactory>>,
 }
 
 impl Clone for ActorNodeAdapter {
@@ -472,6 +514,7 @@ impl Clone for ActorNodeAdapter {
             mode: self.mode,
             receipt_provider: self.receipt_provider.clone(),
             stream_sink: self.stream_sink.clone(),
+            incremental: self.incremental.clone(),
         }
     }
 }
@@ -484,6 +527,7 @@ impl ActorNodeAdapter {
             mode: ActorCallMode::Ask,
             receipt_provider: None,
             stream_sink: None,
+            incremental: None,
         }
     }
 
@@ -497,11 +541,13 @@ impl ActorNodeAdapter {
     }
 
     pub fn with_tell(mut self) -> Self {
+        self.incremental = None;
         self.mode = ActorCallMode::Tell;
         self
     }
 
     pub fn with_stream(mut self) -> Self {
+        self.incremental = None;
         self.mode = ActorCallMode::Stream;
         self
     }
@@ -516,6 +562,7 @@ impl ActorNodeAdapter {
     /// backpressure to the adapter. Without a sink, stream output retains the
     /// existing aggregate `List`/`final_output` behavior.
     pub fn with_stream_sink(mut self, sink: Arc<dyn StreamSink>) -> Self {
+        self.incremental = None;
         self.stream_sink = Some(sink);
         self
     }
@@ -599,8 +646,13 @@ impl NodeExecutor for ActorNodeAdapter {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.execute_inner(node, context, &AtomicBool::new(false))
-            .await
+        self.execute_inner(
+            node,
+            context,
+            &AtomicBool::new(false),
+            &CancellationHandle::new(),
+        )
+        .await
     }
 
     async fn execute_with_cancel(
@@ -614,7 +666,10 @@ impl NodeExecutor for ActorNodeAdapter {
         }
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let replied = AtomicBool::new(false);
-        let call = self.execute_inner(node, context, &replied);
+        let call = self.execute_inner(node, context, &replied, cancellation);
+        if self.incremental.is_some() {
+            return call.await;
+        }
         let selected =
             futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await;
         match selected {
@@ -666,6 +721,7 @@ impl ActorNodeAdapter {
         node: &NodeSpec,
         context: NodeContext,
         replied: &AtomicBool,
+        cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let now = now_unix_ms();
         let timeout = [
@@ -677,7 +733,8 @@ impl ActorNodeAdapter {
         ]
         .into_iter()
         .flatten()
-        .min();
+        .min()
+        .or_else(|| self.incremental.as_ref().map(|_| Duration::from_secs(30)));
         let deadline_unix_ms = timeout
             .map(|limit| now.saturating_add(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)));
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
@@ -710,6 +767,11 @@ impl ActorNodeAdapter {
             budget: context.budget,
             input: context.input,
         };
+        if let Some(factory) = &self.incremental {
+            return self
+                .run_stream(request, factory.as_ref(), cancellation)
+                .await;
+        }
         let exchange = self.exchange(request, timeout, replied);
         let Some(limit) = timeout else {
             return exchange.await;

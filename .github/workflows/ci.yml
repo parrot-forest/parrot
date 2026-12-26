@@ -764,6 +764,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Check Actor ask, incremental streaming and backpressure across transports
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: |
+          cargo test --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets --no-fail-fast
+          cargo clippy --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets -- -D warnings
       - name: Run the external Actor orchestration process fixture
         env:
           CARGO_INCREMENTAL: '0'

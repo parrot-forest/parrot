@@ -997,6 +997,7 @@ name = "parrot-actor-orchestration-integration"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parrot-api",
  "parrot-orchestration-core",
  "parrot-orchestration-parrot-adapter",

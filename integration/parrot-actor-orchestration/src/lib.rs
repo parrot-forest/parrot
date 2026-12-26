@@ -12,8 +12,11 @@ mod tests {
         ExecutionProfile, NodeContext, NodeSpec, OrchestrationValue, RunState, SchemaDescriptor,
         SchemaKind, SchemaSource,
     };
-    use parrot_orchestration_parrot_adapter::{ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse};
-    use parrot_orchestration_runtime::NodeExecutor;
+    use parrot_orchestration_parrot_adapter::{
+        ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
+        ActorStreamFrame, ActorStreamItem, ActorStreamServer, ChannelStreamSink,
+    };
+    use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
     use parrot_remote::{LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
     use std::any::Any;
     use std::fs::{self, OpenOptions};
@@ -25,9 +28,52 @@ mod tests {
 
     const TARGET_ID: &str = "parrot-actor-federation-target";
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     struct DurableService {
         ledger: PathBuf,
+        streams: ActorStreamServer,
+    }
+
+    impl std::fmt::Debug for DurableService {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DurableService")
+        }
+    }
+
+    struct ProducerGuard(PathBuf);
+    impl Drop for ProducerGuard {
+        fn drop(&mut self) {
+            fs::write(&self.0, b"dropped").unwrap();
+        }
+    }
+
+    impl DurableService {
+        async fn stream(&self, command: ActorStreamCommand) -> ActorStreamFrame {
+            let ledger = self.ledger.clone();
+            self.streams
+                .handle(command, move |request| {
+                    let guard = ProducerGuard(ledger.with_extension("released"));
+                    futures::stream::unfold(
+                        (0, request, ledger, guard),
+                        |(index, request, ledger, guard)| async move {
+                            if index == 0 {
+                                fs::write(
+                                    ledger.with_extension("opened"),
+                                    request.operation_id.as_bytes(),
+                                )
+                                .unwrap();
+                                return Some((
+                                    ActorStreamItem::Chunk(request.input.clone()),
+                                    (1, request, ledger, guard),
+                                ));
+                            }
+                            fs::write(ledger.with_extension("pull"), b"waiting").unwrap();
+                            std::future::pending().await
+                        },
+                    )
+                })
+                .await
+        }
     }
 
     impl DurableService {
@@ -49,7 +95,9 @@ mod tests {
             self.record(&request.operation_id).map_err(|error| {
                 ActorError::MessageHandlingError(format!("operation ledger: {error}"))
             })?;
-            Ok(ActorNodeResponse { output: request.input })
+            Ok(ActorNodeResponse {
+                output: request.input,
+            })
         }
     }
 
@@ -63,6 +111,11 @@ mod tests {
     impl ActorRef for DurableService {
         fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
             Box::pin(async move {
+                if message.is::<ActorStreamCommand>() {
+                    return Ok(
+                        Box::new(self.stream(*message.downcast().unwrap()).await) as BoxedMessage
+                    );
+                }
                 let request = message.downcast::<ActorNodeRequest>().map_err(|_| {
                     ActorError::MessageHandlingError("unexpected ActorNodeRequest".into())
                 })?;
@@ -80,6 +133,10 @@ mod tests {
 
         fn deliver<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
             Box::pin(async move {
+                if message.is::<ActorStreamCommand>() {
+                    self.stream(*message.downcast().unwrap()).await;
+                    return Ok(());
+                }
                 let request = message.downcast::<ActorNodeRequest>().map_err(|_| {
                     ActorError::MessageHandlingError("unexpected ActorNodeRequest".into())
                 })?;
@@ -163,7 +220,16 @@ mod tests {
         )
     }
 
-    fn spawn_target(root: &Path, generation: usize) -> (Child, std::net::SocketAddr) {
+    struct Target(Child);
+
+    impl Drop for Target {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_target(root: &Path, generation: usize) -> (Target, std::net::SocketAddr) {
         let (ready, ledger) = child_paths(root, generation);
         let executable = std::env::current_exe().expect("test executable");
         let child = Command::new(executable)
@@ -177,6 +243,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn target process");
+        let child = Target(child);
         for _ in 0..500 {
             if let Ok(contents) = fs::read_to_string(&ready) {
                 let address = contents.trim().parse().expect("target address");
@@ -184,9 +251,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let mut child = child;
-        let _ = child.kill();
-        let _ = child.wait();
         panic!("target process did not publish its address: {ready:?}");
     }
 
@@ -201,6 +265,10 @@ mod tests {
                 .with_insecure_development(),
             Arc::new(DurableService {
                 ledger: root.join(format!("source-ledger-{generation}")),
+                streams: ActorStreamServer::new(
+                    std::num::NonZeroUsize::MIN,
+                    Duration::from_secs(20),
+                ),
             }),
         )
         .expect("source system");
@@ -212,9 +280,81 @@ mod tests {
         source
     }
 
-    fn stop_target(mut child: Child) {
-        let _ = child.kill();
-        let _ = child.wait();
+    async fn wait_for(path: &Path) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child did not reach expected stream phase");
+    }
+
+    async fn interrupt_stream(action: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let (child, addr) = spawn_target(root.path(), 3);
+        let source = source_for(3, addr, root.path()).await;
+        let remote = source
+            .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+            .unwrap();
+        let (sink, mut chunks) = ChannelStreamSink::channel(std::num::NonZeroUsize::MIN);
+        let adapter =
+            ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |_| sink.clone());
+        let token = CancellationHandle::new();
+        let cancellation = token.clone();
+        let task = tokio::spawn(async move {
+            let mut spec = node();
+            spec.timeout_ms = Some(15_000);
+            adapter.execute_with_cancel(&spec, context(), &token).await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(3), chunks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.sequence, 0);
+        assert!(!first.is_final);
+        assert_eq!(first.content, context().input);
+        let (_, ledger) = child_paths(root.path(), 3);
+        wait_for(&ledger.with_extension("pull")).await;
+        assert!(!task.is_finished());
+        if action == "crash" {
+            drop(child);
+            let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(outcome, parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. }
+                if operation_id == first.request_id)
+            );
+        } else {
+            if action == "drop" {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                cancellation.cancel();
+                assert!(matches!(task.await.unwrap(), Err(NodeError::Cancelled)));
+            }
+            wait_for(&ledger.with_extension("released")).await;
+            drop(child);
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(2), chunks.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            fs::read_to_string(ledger.with_extension("opened")).unwrap(),
+            first.request_id
+        );
+        source.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incremental_stream_interruptions_preserve_partial_outcome_and_release_producer() {
+        for action in ["crash", "cancel", "drop"] {
+            interrupt_stream(action).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -240,7 +380,7 @@ mod tests {
             1
         );
         source_one.shutdown().await.expect("shutdown first source");
-        stop_target(child_one);
+        drop(child_one);
 
         let (child_two, address_two) = spawn_target(root.path(), 2);
         let source_two = source_for(2, address_two, root.path()).await;
@@ -260,7 +400,7 @@ mod tests {
             "same operation id must not create a second business effect"
         );
         source_two.shutdown().await.expect("shutdown second source");
-        stop_target(child_two);
+        drop(child_two);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -276,12 +416,22 @@ mod tests {
                 .with_insecure_development(),
             Arc::new(DurableService {
                 ledger: PathBuf::from(ledger),
+                streams: ActorStreamServer::new(
+                    std::num::NonZeroUsize::MIN,
+                    Duration::from_secs(20),
+                ),
             }),
         )
         .expect("target system");
         system.start().await.expect("start target");
-        fs::write(ready, system.local_addr().expect("target address").to_string())
-            .expect("publish target address");
+        let ready = PathBuf::from(ready);
+        let staging = ready.with_extension("tmp");
+        fs::write(
+            &staging,
+            system.local_addr().expect("target address").to_string(),
+        )
+        .unwrap();
+        fs::rename(staging, ready).expect("publish target address");
         loop {
             if std::env::var_os("PARROT_ACTOR_FEDERATION_STOP").is_some() {
                 break;
