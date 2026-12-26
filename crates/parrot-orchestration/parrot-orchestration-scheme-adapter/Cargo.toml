@@ -8,6 +8,7 @@ description = "Canonical parrot-scheme host adapter for orchestration nodes"
 [dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
+libc = "0.2"
 parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
 parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 parrot-scheme = { package = "parrot-scheme", version = "0.1.2", path = "../../../interop/scheme" }

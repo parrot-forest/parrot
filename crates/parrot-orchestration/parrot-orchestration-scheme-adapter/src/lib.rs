@@ -1191,18 +1191,47 @@ impl FileSchemeContinuationStore {
         for _ in 0..500 {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
-                    writeln!(file, "pid={}", std::process::id())
+                    let token = format!(
+                        "{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                    );
+                    let record = ContinuationLockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now_unix_ms(),
+                    };
+                    let bytes = serde_json::to_vec(&record)
+                        .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+                    file.write_all(&bytes)
                         .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
                     file.sync_all()
                         .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
-                    return Ok(FileContinuationLock { path });
+                    return Ok(FileContinuationLock { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
+                    let stale = fs::read(&path)
                         .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > self.stale_lock_after);
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<ContinuationLockRecord>(&bytes).ok()
+                        })
+                        .map(|record| {
+                            continuation_lock_is_stale(
+                                &record,
+                                now_unix_ms(),
+                                self.stale_lock_after,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            fs::metadata(&path)
+                                .and_then(|metadata| metadata.modified())
+                                .ok()
+                                .and_then(|modified| modified.elapsed().ok())
+                                .is_some_and(|age| age > self.stale_lock_after)
+                        });
                     if stale {
                         let _ = fs::remove_file(&path);
                     } else {
@@ -1220,12 +1249,58 @@ impl FileSchemeContinuationStore {
 
 struct FileContinuationLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for FileContinuationLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let owned = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ContinuationLockRecord>(&bytes).ok())
+            .is_some_and(|record| record.token == self.token);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ContinuationLockRecord {
+    owner_pid: u32,
+    token: String,
+    created_unix_ms: u64,
+}
+
+fn process_exists(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // kill(pid, 0) probes existence without sending a signal. EPERM still
+        // means that the process exists but is not inspectable by this user.
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn continuation_lock_is_stale(
+    record: &ContinuationLockRecord,
+    now_unix_ms: u64,
+    stale_after: Duration,
+) -> bool {
+    if process_exists(record.owner_pid) {
+        return false;
+    }
+    record
+        .created_unix_ms
+        .saturating_add(stale_after.as_millis() as u64)
+        <= now_unix_ms
 }
 
 #[async_trait]
@@ -1760,6 +1835,64 @@ mod tests {
                 .await,
             Err(SchemeContinuationError::Conflict { .. })
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn continuation_lock_probe_preserves_live_owner_and_reclaims_dead_owner() {
+        let live = ContinuationLockRecord {
+            owner_pid: std::process::id(),
+            token: "live".into(),
+            created_unix_ms: 0,
+        };
+        assert!(!continuation_lock_is_stale(
+            &live,
+            u64::MAX,
+            Duration::from_millis(1),
+        ));
+
+        let dead = ContinuationLockRecord {
+            owner_pid: std::process::id().saturating_add(1_000_000),
+            token: "dead".into(),
+            created_unix_ms: 10,
+        };
+        assert!(continuation_lock_is_stale(
+            &dead,
+            20,
+            Duration::from_millis(5),
+        ));
+        assert!(!continuation_lock_is_stale(
+            &dead,
+            12,
+            Duration::from_millis(5),
+        ));
+    }
+
+    #[test]
+    fn continuation_lock_drop_does_not_remove_a_replacement_owner() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-scheme-lock-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("continuation.lock");
+        fs::write(
+            &path,
+            serde_json::to_vec(&ContinuationLockRecord {
+                owner_pid: std::process::id(),
+                token: "replacement".into(),
+                created_unix_ms: now_unix_ms(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let guard = FileContinuationLock {
+            path: path.clone(),
+            token: "old-owner".into(),
+        };
+        drop(guard);
+        assert!(path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
