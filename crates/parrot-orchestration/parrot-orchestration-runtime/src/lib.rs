@@ -42,6 +42,8 @@ pub enum RuntimeError {
     InvalidOutput { node: String, reason: String },
     #[error("run cancelled: {0}")]
     Cancelled(String),
+    #[error("run paused: {0}")]
+    Paused(String),
     #[error("run wall-time budget exceeded")]
     WallTimeExceeded,
     #[error(
@@ -316,6 +318,7 @@ pub enum CheckpointStatus {
         operation_id: String,
         reason: String,
     },
+    Paused,
     Completed,
 }
 
@@ -1774,6 +1777,7 @@ where
                     operation_id,
                     reason,
                 }),
+                CheckpointStatus::Paused => Err(RuntimeError::Paused(run_id.clone())),
                 CheckpointStatus::InFlight { node_ids } => Err(RuntimeError::Unknown {
                     node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
                     operation_id: format!("{run_id}:in-flight"),
@@ -2089,6 +2093,7 @@ impl NodeRegistry {
 #[derive(Clone)]
 pub struct CancellationHandle {
     sender: watch::Sender<bool>,
+    pause_sender: watch::Sender<bool>,
 }
 
 impl Default for CancellationHandle {
@@ -2101,15 +2106,34 @@ impl CancellationHandle {
     pub fn new() -> Self {
         Self {
             sender: watch::channel(false).0,
+            pause_sender: watch::channel(false).0,
         }
     }
 
     pub fn cancel(&self) {
         self.sender.send_replace(true);
+        self.pause_sender.send_replace(false);
     }
 
     pub fn is_cancelled(&self) -> bool {
         *self.sender.borrow()
+    }
+
+    /// Requests a cooperative pause at the next runtime scheduling boundary.
+    /// The current node is allowed to finish so an in-flight side effect is
+    /// never silently converted into a resumable checkpoint.
+    pub fn pause(&self) {
+        if !self.is_cancelled() {
+            self.pause_sender.send_replace(true);
+        }
+    }
+
+    pub fn resume(&self) {
+        self.pause_sender.send_replace(false);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        *self.pause_sender.borrow()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {
@@ -2121,6 +2145,13 @@ impl CancellationHandle {
     pub async fn cancelled(&self) {
         let mut receiver = self.sender.subscribe();
         let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+
+    /// Wait until a pause request is cleared. A caller should also select on
+    /// `cancelled()` so a cancelled paused run does not remain suspended.
+    pub async fn resumed(&self) {
+        let mut receiver = self.pause_sender.subscribe();
+        let _ = receiver.wait_for(|paused| !*paused).await;
     }
 }
 
@@ -2973,6 +3004,14 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             }
             RunCommand::Pause { run_id, .. } => {
                 self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                let handle = self
+                    .cancellations
+                    .lock()
+                    .await
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                handle.pause();
                 CommandResult {
                     command_id: envelope.command_id.clone(),
                     run_id,
@@ -2983,6 +3022,16 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             }
             RunCommand::Resume { run_id } => {
                 self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                if let Some(handle) = self.cancellations.lock().await.get(&run_id).cloned() {
+                    handle.resume();
+                    return Ok(CommandResult {
+                        command_id: envelope.command_id.clone(),
+                        run_id,
+                        status: RunStatus::Accepted,
+                        checkpoint_version: 0,
+                        event_sequence: 0,
+                    });
+                }
                 let checkpoint = self
                     .checkpoints
                     .load(&run_id)
@@ -3540,6 +3589,9 @@ impl InlineRuntime {
                         reason: reason.clone(),
                     });
                 }
+                CheckpointStatus::Paused if resolution.is_none() && cancellation.is_paused() => {
+                    return Err(RuntimeError::Paused(run_id.clone()));
+                }
                 CheckpointStatus::InFlight { node_ids } if resolution.is_none() => {
                     return Err(RuntimeError::Unknown {
                         node: node_ids.first().cloned().unwrap_or_else(|| run_id.clone()),
@@ -3551,6 +3603,7 @@ impl InlineRuntime {
                 CheckpointStatus::InFlight { .. }
                 | CheckpointStatus::Waiting { .. }
                 | CheckpointStatus::Unknown { .. } => {}
+                CheckpointStatus::Paused => {}
                 CheckpointStatus::Completed => {
                     return checkpoint_result(checkpoint.clone()).ok_or_else(|| {
                         RuntimeError::NodeFailed {
@@ -3658,6 +3711,9 @@ impl InlineRuntime {
             .map(|checkpoint| checkpoint.steps)
             .unwrap_or(0)
             .max(consumed_steps);
+        let resuming_from_paused = initial_checkpoint.as_ref().is_some_and(|checkpoint| {
+            matches!(checkpoint.status, CheckpointStatus::Paused) && !cancellation.is_paused()
+        });
         if initial_checkpoint.is_none() {
             self.record(
                 &mut events,
@@ -3668,6 +3724,20 @@ impl InlineRuntime {
                     node_id: None,
                     kind: EventKind::RunCreated,
                     payload: Some(state.value.clone()),
+                },
+            )
+            .await?;
+        }
+        if resuming_from_paused {
+            self.record(
+                &mut events,
+                OrchestrationEvent {
+                    event_id: format!("{run_id}:resumed:{}", checkpoint_revision.saturating_add(1)),
+                    run_id: run_id.clone(),
+                    step_id: None,
+                    node_id: None,
+                    kind: EventKind::RunResumed,
+                    payload: None,
                 },
             )
             .await?;
@@ -3837,6 +3907,89 @@ impl InlineRuntime {
         } else {
             completed_nodes.len() < self.flow.nodes.len()
         } {
+            if cancellation.is_paused() {
+                self.record(
+                    &mut events,
+                    OrchestrationEvent {
+                        event_id: format!(
+                            "{run_id}:paused:{}",
+                            checkpoint_revision.saturating_add(1)
+                        ),
+                        run_id: run_id.clone(),
+                        step_id: None,
+                        node_id: None,
+                        kind: EventKind::RunPaused,
+                        payload: None,
+                    },
+                )
+                .await?;
+                if let Some(store) = &checkpoint_store {
+                    persist_checkpoint(
+                        store,
+                        make_checkpoint(
+                            &run_id,
+                            &self.flow,
+                            &input,
+                            &state,
+                            &pending,
+                            &completed_nodes,
+                            &terminal,
+                            &events,
+                            steps,
+                            fencing_token,
+                            Vec::new(),
+                            CheckpointStatus::Paused,
+                            None,
+                        ),
+                        &mut checkpoint_revision,
+                    )
+                    .await?;
+                }
+                tokio_orchestration::select! {
+                    _ = cancellation.resumed() => {},
+                    _ = cancellation.cancelled() => {},
+                }
+                if cancellation.is_cancelled() {
+                    continue;
+                }
+                self.record(
+                    &mut events,
+                    OrchestrationEvent {
+                        event_id: format!(
+                            "{run_id}:resumed:{}",
+                            checkpoint_revision.saturating_add(1)
+                        ),
+                        run_id: run_id.clone(),
+                        step_id: None,
+                        node_id: None,
+                        kind: EventKind::RunResumed,
+                        payload: None,
+                    },
+                )
+                .await?;
+                if let Some(store) = &checkpoint_store {
+                    persist_checkpoint(
+                        store,
+                        make_checkpoint(
+                            &run_id,
+                            &self.flow,
+                            &input,
+                            &state,
+                            &pending,
+                            &completed_nodes,
+                            &terminal,
+                            &events,
+                            steps,
+                            fencing_token,
+                            Vec::new(),
+                            CheckpointStatus::InProgress,
+                            None,
+                        ),
+                        &mut checkpoint_revision,
+                    )
+                    .await?;
+                }
+            }
             if let Err(error) = self.check_limits(&run_id, cancellation, deadline, steps, max_steps)
             {
                 if matches!(error, RuntimeError::Cancelled(_)) {
@@ -6609,6 +6762,149 @@ mod tests {
         assert!(!trace.span_id.is_empty());
         assert_ne!(trace.span_id, "child-span");
         assert!(deadline.is_some_and(|value| value <= command_deadline));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_pause_persists_boundary_and_resume_continues() {
+        struct PausableNode {
+            first_started: Arc<tokio::sync::Notify>,
+            calls: Arc<AtomicU64>,
+        }
+
+        #[async_trait]
+        impl NodeExecutor for PausableNode {
+            async fn execute(
+                &self,
+                _node: &NodeSpec,
+                context: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if context.node_id == "one" {
+                    self.first_started.notify_one();
+                    tokio_orchestration::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(NodeOutcome::Completed {
+                    output: context.input.clone(),
+                    state_patch: Some(StatePatch {
+                        value: context.input,
+                    }),
+                })
+            }
+        }
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicU64::new(0));
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(
+                vec![node("one"), node("two")],
+                vec![TransitionSpec {
+                    from: "one".into(),
+                    to: "two".into(),
+                    condition: TransitionCondition::Always,
+                }],
+            ),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(PausableNode {
+                    first_started: first_started.clone(),
+                    calls: calls.clone(),
+                }),
+            ),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        control
+            .submit(CommandEnvelope {
+                command_id: "pause-start".into(),
+                tenant_id: "tenant".into(),
+                actor_id: "test".into(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                command: RunCommand::Start(RunRequest {
+                    request_id: "pause-request".into(),
+                    tenant_id: "tenant".into(),
+                    application_id: "app".into(),
+                    runtime_id: "runtime".into(),
+                    flow_id: "test".into(),
+                    flow_version: 1,
+                    run_id: Some("pause-run".into()),
+                    input: OrchestrationValue::text("hello"),
+                    metadata: BTreeMap::new(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    budget: BudgetSnapshot::new(10, 10_000),
+                    capabilities: CapabilitySet::default(),
+                    priority: 0,
+                    idempotency_key: Some("pause-idem".into()),
+                }),
+            })
+            .await
+            .unwrap();
+        first_started.notified().await;
+        control
+            .submit(CommandEnvelope {
+                command_id: "pause-command".into(),
+                tenant_id: "tenant".into(),
+                actor_id: "test".into(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                command: RunCommand::Pause {
+                    run_id: "pause-run".into(),
+                    reason: "operator review".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let mut paused = false;
+        for _ in 0..100 {
+            if let Ok(inspection) = control.inspect("tenant", "pause-run").await {
+                if inspection.checkpoint.status == CheckpointStatus::Paused {
+                    paused = true;
+                    assert!(inspection.checkpoint.completed_nodes.contains("one"));
+                    assert!(!inspection.checkpoint.completed_nodes.contains("two"));
+                    break;
+                }
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(paused, "pause checkpoint was not persisted");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        control
+            .submit(CommandEnvelope {
+                command_id: "resume-command".into(),
+                tenant_id: "tenant".into(),
+                actor_id: "test".into(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                command: RunCommand::Resume {
+                    run_id: "pause-run".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let mut completed = false;
+        for _ in 0..100 {
+            if let Ok(inspection) = control.inspect("tenant", "pause-run").await {
+                if inspection.checkpoint.status == CheckpointStatus::Completed {
+                    completed = true;
+                    assert!(inspection
+                        .recent_events
+                        .iter()
+                        .any(|event| event.kind == EventKind::RunPaused));
+                    assert!(inspection
+                        .recent_events
+                        .iter()
+                        .any(|event| event.kind == EventKind::RunResumed));
+                    break;
+                }
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(completed, "resume did not complete the run");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio_orchestration::test]
