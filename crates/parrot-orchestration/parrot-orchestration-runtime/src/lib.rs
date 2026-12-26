@@ -457,6 +457,12 @@ impl CheckpointStore for MemoryCheckpointStore {
         fencing_token: u64,
         checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
+        if checkpoint.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
         // Keep fencing validation and the version CAS under one write lock.
         // The trait default performs these as separate operations, which lets
         // a stale worker pass the fencing check before a newer owner commits.
@@ -982,6 +988,12 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         fencing_token: u64,
         checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
+        if checkpoint.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
         let mut state = self.state.write().await;
         let current = state.checkpoints.get(run_id);
         if current.is_some_and(|value| value.fencing_token > fencing_token) {
@@ -4841,6 +4853,13 @@ mod tests {
                 .await,
             Err(DurableError::Fenced)
         ));
+        let mut mismatched = store.checkpoint("run").await.unwrap();
+        mismatched.fencing_token = 6;
+        mismatched.checkpoint_version = 2;
+        assert!(matches!(
+            store.compare_and_set_fenced("run", 1, 7, mismatched).await,
+            Err(DurableError::Fenced)
+        ));
     }
 
     #[tokio_orchestration::test]
@@ -6141,6 +6160,15 @@ mod tests {
             .compare_and_set_fenced("cas-run", 1, 7, fenced.clone())
             .await
             .unwrap();
+        let mut mismatched_token = fenced.clone();
+        mismatched_token.checkpoint_version = 3;
+        mismatched_token.fencing_token = 6;
+        assert!(matches!(
+            store
+                .compare_and_set_fenced("cas-run", 2, 7, mismatched_token)
+                .await,
+            Err(DurableError::Fenced)
+        ));
         fenced.checkpoint_version = 3;
         assert!(matches!(
             store.compare_and_set_fenced("cas-run", 2, 6, fenced).await,
