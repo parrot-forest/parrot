@@ -827,6 +827,9 @@ pub trait EventStore: Send + Sync {
         cursor: Option<&EventCursor>,
         limit: usize,
     ) -> Result<EventPage, DurableError> {
+        if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
+            return Err(DurableError::Conflict);
+        }
         let events = self.read(run_id).await?;
         let offset = cursor
             .map(|cursor| cursor.offset)
@@ -5295,6 +5298,10 @@ mod tests {
                 .unwrap();
         }
         let page = events.read_from("limit-run", None, 0).await.unwrap();
+        assert!(matches!(
+            events.read_from("other-run", page.next.as_ref(), 1).await,
+            Err(DurableError::Conflict)
+        ));
         assert!(page.events.is_empty());
         assert_eq!(
             page.next,

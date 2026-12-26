@@ -848,7 +848,7 @@ impl<S> StoreBackedDurableService<S> {
             None
         };
         let check_run = |run_id: &str| -> Result<(), DurableError> {
-            if run_id.is_empty() {
+            if run_id.trim().is_empty() {
                 return Err(DurableError::Store(
                     "durable service run_id is empty".into(),
                 ));
@@ -893,11 +893,33 @@ impl<S> StoreBackedDurableService<S> {
             }
             DurableServiceOperation::CheckpointLoad { run_id }
             | DurableServiceOperation::CheckpointTenant { run_id }
-            | DurableServiceOperation::CheckpointCompareAndSet { run_id, .. }
-            | DurableServiceOperation::CheckpointCompareAndSetFenced { run_id, .. }
-            | DurableServiceOperation::EventRead { run_id }
-            | DurableServiceOperation::EventAppendBatchIf { run_id, .. }
-            | DurableServiceOperation::EventReadFrom { run_id, .. } => check_run(run_id)?,
+            | DurableServiceOperation::EventRead { run_id } => check_run(run_id)?,
+            DurableServiceOperation::CheckpointCompareAndSet {
+                run_id, checkpoint, ..
+            }
+            | DurableServiceOperation::CheckpointCompareAndSetFenced {
+                run_id, checkpoint, ..
+            } => {
+                check_run(run_id)?;
+                if &checkpoint.run_id != run_id {
+                    return Err(DurableError::Conflict);
+                }
+            }
+            DurableServiceOperation::EventAppendBatchIf { run_id, events, .. } => {
+                check_run(run_id)?;
+                if events.iter().any(|event| &event.run_id != run_id) {
+                    return Err(DurableError::Conflict);
+                }
+            }
+            DurableServiceOperation::EventReadFrom { run_id, cursor, .. } => {
+                check_run(run_id)?;
+                if cursor
+                    .as_ref()
+                    .is_some_and(|cursor| &cursor.run_id != run_id)
+                {
+                    return Err(DurableError::Conflict);
+                }
+            }
             DurableServiceOperation::CheckpointSave { checkpoint } => {
                 check_run(&checkpoint.run_id)?;
             }
@@ -1471,6 +1493,26 @@ mod tests {
         let mut event_b = event_a.clone();
         event_b.event_id = "b".into();
         event_b.run_id = "run-b".into();
+        for operation in [
+            DurableServiceOperation::EventAppendBatchIf {
+                run_id: "run-a".into(),
+                expected_sequence: 0,
+                events: vec![event_a.clone(), event_b.clone()],
+            },
+            DurableServiceOperation::EventReadFrom {
+                run_id: "run-a".into(),
+                cursor: Some(EventCursor {
+                    run_id: "run-b".into(),
+                    offset: 0,
+                }),
+                limit: 1,
+            },
+        ] {
+            assert!(matches!(
+                service.validate_operation(&service.namespace, &operation),
+                Err(DurableError::Conflict)
+            ));
+        }
         let batch = service
             .handle(request(DurableServiceOperation::EventAppendBatch {
                 events: vec![event_a, event_b],
