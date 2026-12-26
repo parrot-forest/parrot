@@ -461,16 +461,16 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         self.load_checkpoint(run_id).await
     }
 
-    async fn bind_run_tenant(&self, _run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
-        self.check_namespace()?;
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        self.check_run(run_id)?;
         if self.namespace.tenant_id != tenant_id {
             return Err(DurableError::Conflict);
         }
         Ok(())
     }
 
-    async fn run_tenant(&self, _run_id: &str) -> Result<Option<String>, DurableError> {
-        self.check_namespace()?;
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        self.check_run(run_id)?;
         Ok(Some(self.namespace.tenant_id.clone()))
     }
 
@@ -1460,6 +1460,7 @@ fn json_error(error: serde_json::Error) -> DurableError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::postgres::PgPoolOptions;
 
     #[test]
     fn schema_contains_namespace_and_transaction_tables() {
@@ -1486,5 +1487,28 @@ mod tests {
     fn namespace_rejects_empty_and_cross_run_identity() {
         let namespace = DurableNamespace::new("app", "runtime", "tenant", "run-a");
         assert!(!namespace.key().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_binding_obeys_namespace_run_guard_without_connecting() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/orchestration")
+            .unwrap();
+        let store = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
+        );
+        assert_eq!(
+            store.run_tenant("run-a").await.unwrap().as_deref(),
+            Some("tenant-a")
+        );
+        assert!(matches!(
+            store.run_tenant("run-b").await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            store.bind_run_tenant("run-a", "tenant-b").await,
+            Err(DurableError::Conflict)
+        ));
     }
 }
