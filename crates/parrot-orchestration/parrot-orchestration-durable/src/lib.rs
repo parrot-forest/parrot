@@ -1634,11 +1634,18 @@ impl CheckpointStore for FileCheckpointStore {
             .acquire_file_lock("checkpoints", &checkpoint.run_id)
             .await
             .map_err(DurableError::from)?;
+        let path = self.store.path("checkpoints", &checkpoint.run_id);
+        if self
+            .store
+            .read::<RunCheckpoint>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
         self.store
-            .write(
-                &self.store.path("checkpoints", &checkpoint.run_id),
-                &checkpoint,
-            )
+            .write(&path, &checkpoint)
             .await
             .map_err(Into::into)
     }
@@ -1662,6 +1669,61 @@ impl CheckpointStore for FileCheckpointStore {
             .read::<RunCheckpoint>(&path)
             .await
             .map_err(DurableError::from)?;
+        if checkpoint.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if current
+            .as_ref()
+            .map(|value| value.checkpoint_version)
+            .unwrap_or(0)
+            != expected_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        if current
+            .as_ref()
+            .is_some_and(|value| value.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        self.store
+            .write(&path, &checkpoint)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        if checkpoint.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("checkpoints", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("checkpoints", run_id);
+        let current = self
+            .store
+            .read::<RunCheckpoint>(&path)
+            .await
+            .map_err(DurableError::from)?;
+        if current
+            .as_ref()
+            .is_some_and(|value| value.fencing_token > fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
         if current
             .as_ref()
             .map(|value| value.checkpoint_version)
@@ -2595,6 +2657,26 @@ mod tests {
                 + usize::from(matches!(right, Err(DurableError::Conflict))),
             1
         );
+
+        let mut new_owner = make_next();
+        new_owner.checkpoint_version = 2;
+        new_owner.fencing_token = 7;
+        first
+            .compare_and_set_fenced("cas", 1, 7, new_owner)
+            .await
+            .unwrap();
+
+        let mut stale_save = make_next();
+        stale_save.checkpoint_version = 3;
+        stale_save.fencing_token = 6;
+        assert!(matches!(
+            second.save(stale_save.clone()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            second.compare_and_set("cas", 2, stale_save).await,
+            Err(DurableError::Fenced)
+        ));
     }
 
     #[tokio::test]
