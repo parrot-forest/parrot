@@ -342,9 +342,8 @@ impl FsmProbabilityBackend {
                 "FSM probability budget exhausted".into(),
             ));
         }
-        budget.max_steps = budget
-            .consumed_steps
-            .saturating_add(remaining_steps.min(sample_budget));
+        let admitted_samples = remaining_steps.min(sample_budget);
+        budget.max_steps = budget.consumed_steps.saturating_add(admitted_samples);
         let response = self
             .backend
             .execute(FsmRequest {
@@ -391,10 +390,15 @@ impl FsmProbabilityBackend {
                 parrot_decision_core::DecisionError::Probability(error.to_string())
             })?,
             seed: response.seed.or(request.seed),
-            samples: response.samples.unwrap_or(request.max_samples),
+            samples: response.samples.unwrap_or(admitted_samples),
             replay_digest,
         };
         result.validate_for(&request)?;
+        if result.samples > admitted_samples {
+            return Err(parrot_decision_core::DecisionError::Probability(
+                "probability response exceeds the outer orchestration budget".into(),
+            ));
+        }
         Ok(result)
     }
 }
@@ -1636,7 +1640,7 @@ mod tests {
             idempotency_key: Some("run-1:probability:v3".into()),
             replay_digest: Some("replay-digest-v3".into()),
         };
-        probability
+        let result = probability
             .evaluate_probability_with_context(
                 parrot_decision_core::ProbabilityRequest {
                     policy_id: "policy".into(),
@@ -1649,6 +1653,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(result.samples, 5);
         let request = seen.lock().unwrap().clone().unwrap();
         assert_eq!(request.tenant_id, "tenant-a");
         assert_eq!(request.instance_id, "run-1:probability");
