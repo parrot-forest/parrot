@@ -2939,6 +2939,18 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             RunCommand::Start(mut request) => {
                 request.request_id = envelope.command_id.clone();
                 request.tenant_id = envelope.tenant_id.clone();
+                // The command envelope is the parent admission boundary. A
+                // child request may narrow its own deadline, but it must not
+                // outlive the transport command. The envelope trace is also
+                // the authoritative ingress trace for the admitted run.
+                request.deadline_unix_ms =
+                    match (request.deadline_unix_ms, envelope.deadline_unix_ms) {
+                        (Some(request_deadline), Some(command_deadline)) => {
+                            Some(request_deadline.min(command_deadline))
+                        }
+                        (deadline, None) | (None, deadline) => deadline,
+                    };
+                request.trace = envelope.trace.clone();
                 self.run_start(request).await?
             }
             RunCommand::Cancel { run_id, .. } => {
@@ -6526,6 +6538,77 @@ mod tests {
             Err(ControlPlaneError::Rejected(message))
                 if message.contains("orders.read")
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_propagates_parent_trace_and_narrows_deadline() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let captured_for_node = captured.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |context| {
+                    *captured_for_node.lock().unwrap() =
+                        Some((context.trace, context.deadline_unix_ms));
+                    Ok(context.input)
+                })),
+            ),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        let command_deadline = now_unix_ms().saturating_add(5_000);
+        let command_trace = TraceContext {
+            trace_id: "parent-trace".into(),
+            span_id: "parent-span".into(),
+            parent_span_id: Some("root-span".into()),
+        };
+        let request = RunRequest {
+            request_id: "child-request".into(),
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            run_id: Some("parent-boundary-run".into()),
+            input: OrchestrationValue::Null,
+            metadata: BTreeMap::new(),
+            trace: TraceContext {
+                trace_id: "child-trace".into(),
+                span_id: "child-span".into(),
+                parent_span_id: None,
+            },
+            deadline_unix_ms: Some(command_deadline.saturating_add(10_000)),
+            budget: BudgetSnapshot::new(10, 60_000),
+            capabilities: CapabilitySet::default(),
+            priority: 0,
+            idempotency_key: Some("parent-boundary-idem".into()),
+        };
+        control
+            .submit(CommandEnvelope {
+                command_id: "parent-boundary-command".into(),
+                tenant_id: "tenant".into(),
+                actor_id: "test".into(),
+                trace: command_trace.clone(),
+                deadline_unix_ms: Some(command_deadline),
+                command: RunCommand::Start(request),
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if captured.lock().unwrap().is_some() {
+                break;
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        let (trace, deadline) = captured.lock().unwrap().clone().expect("node ran");
+        assert_eq!(trace.trace_id, command_trace.trace_id);
+        assert_eq!(trace.parent_span_id, command_trace.parent_span_id);
+        assert!(!trace.span_id.is_empty());
+        assert_ne!(trace.span_id, "child-span");
+        assert!(deadline.is_some_and(|value| value <= command_deadline));
     }
 
     #[tokio_orchestration::test]
