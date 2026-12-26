@@ -25,6 +25,7 @@ use tokio::sync::Mutex;
 
 static FILE_AUDIT_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_CURSOR_NONCE: AtomicU64 = AtomicU64::new(0);
+static FILE_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecisionAuditError {
@@ -361,16 +362,32 @@ impl FileDecisionAuditPublisher {
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut lock) => {
-                    let _ = writeln!(lock, "{}", std::process::id());
+                    let token = lock_token();
+                    let record = FileLockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now_unix_ms(),
+                    };
+                    let bytes = serde_json::to_vec(&record)
+                        .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+                    lock.write_all(&bytes).map_err(file_error)?;
                     lock.sync_all().map_err(file_error)?;
-                    return Ok(FileAuditLock { path });
+                    return Ok(FileAuditLock { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
+                    let stale = fs::read(&path)
                         .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                        .is_some_and(|age| age >= self.stale_lock_after);
+                        .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
+                        .map(|record| lock_is_stale(&record, now_unix_ms(), self.stale_lock_after))
+                        .unwrap_or_else(|| {
+                            fs::metadata(&path)
+                                .and_then(|metadata| metadata.modified())
+                                .ok()
+                                .and_then(|modified| {
+                                    SystemTime::now().duration_since(modified).ok()
+                                })
+                                .is_some_and(|age| age >= self.stale_lock_after)
+                        });
                     if stale {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -423,11 +440,18 @@ impl FileDecisionAuditPublisher {
 
 struct FileAuditLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for FileAuditLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let owned = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
+            .is_some_and(|record| record.token == self.token);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -446,6 +470,48 @@ fn sync_directory(path: &Path) -> Result<(), DecisionAuditError> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct FileLockRecord {
+    owner_pid: u32,
+    token: String,
+    created_unix_ms: u64,
+}
+
+fn lock_token() -> String {
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        now_unix_ms(),
+        FILE_LOCK_NONCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn process_exists(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn lock_is_stale(record: &FileLockRecord, now_unix_ms: u64, stale_after: Duration) -> bool {
+    if process_exists(record.owner_pid) {
+        return false;
+    }
+    record
+        .created_unix_ms
+        .saturating_add(stale_after.as_millis() as u64)
+        <= now_unix_ms
 }
 
 #[async_trait]
@@ -681,16 +747,32 @@ impl FileDecisionAuditCursorStore {
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut lock) => {
-                    let _ = writeln!(lock, "{}", std::process::id());
+                    let token = lock_token();
+                    let record = FileLockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now_unix_ms(),
+                    };
+                    let bytes = serde_json::to_vec(&record)
+                        .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+                    lock.write_all(&bytes).map_err(file_error)?;
                     lock.sync_all().map_err(file_error)?;
-                    return Ok(FileCursorLock { path });
+                    return Ok(FileCursorLock { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
+                    let stale = fs::read(&path)
                         .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                        .is_some_and(|age| age >= self.stale_lock_after);
+                        .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
+                        .map(|record| lock_is_stale(&record, now_unix_ms(), self.stale_lock_after))
+                        .unwrap_or_else(|| {
+                            fs::metadata(&path)
+                                .and_then(|metadata| metadata.modified())
+                                .ok()
+                                .and_then(|modified| {
+                                    SystemTime::now().duration_since(modified).ok()
+                                })
+                                .is_some_and(|age| age >= self.stale_lock_after)
+                        });
                     if stale {
                         let _ = fs::remove_file(&path);
                         continue;
@@ -785,11 +867,18 @@ impl FileDecisionAuditCursorStore {
 
 struct FileCursorLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for FileCursorLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let owned = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FileLockRecord>(&bytes).ok())
+            .is_some_and(|record| record.token == self.token);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1995,5 +2084,105 @@ mod tests {
         std::fs::write(publisher.record_path("event-corrupt").unwrap(), b"not-json").unwrap();
         assert!(publisher.load("event-corrupt").is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_audit_lock_keeps_live_owner_and_fences_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-lock-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let publisher = FileDecisionAuditPublisher::new(&root)
+            .unwrap()
+            .with_lock_policy(Duration::from_millis(20), Duration::from_millis(1));
+        let lock_path = publisher.lock_path("event-lock").unwrap();
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&FileLockRecord {
+                owner_pid: std::process::id(),
+                token: "live-owner".into(),
+                created_unix_ms: now_unix_ms().saturating_sub(60_000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(publisher.acquire_lock("event-lock").is_err());
+
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&FileLockRecord {
+                owner_pid: std::process::id().saturating_add(1_000_000),
+                token: "dead-owner".into(),
+                created_unix_ms: now_unix_ms().saturating_sub(60_000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let guard = publisher.acquire_lock("event-lock").unwrap();
+        let replacement = FileLockRecord {
+            owner_pid: std::process::id(),
+            token: "replacement-owner".into(),
+            created_unix_ms: now_unix_ms(),
+        };
+        fs::write(&lock_path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+        drop(guard);
+        assert_eq!(
+            serde_json::from_slice::<FileLockRecord>(&fs::read(&lock_path).unwrap())
+                .unwrap()
+                .token,
+            "replacement-owner"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_cursor_lock_keeps_live_owner_and_fences_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-cursor-lock-{}-{}",
+            std::process::id(),
+            FILE_CURSOR_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = FileDecisionAuditCursorStore::new(&root)
+            .unwrap()
+            .with_lock_policy(Duration::from_millis(20), Duration::from_millis(1));
+        let lock_path = store.lock_path("run-lock").unwrap();
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&FileLockRecord {
+                owner_pid: std::process::id(),
+                token: "live-owner".into(),
+                created_unix_ms: now_unix_ms().saturating_sub(60_000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(store.acquire_lock("run-lock").is_err());
+
+        fs::write(
+            &lock_path,
+            serde_json::to_vec(&FileLockRecord {
+                owner_pid: std::process::id().saturating_add(1_000_000),
+                token: "dead-owner".into(),
+                created_unix_ms: now_unix_ms().saturating_sub(60_000),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let guard = store.acquire_lock("run-lock").unwrap();
+        let replacement = FileLockRecord {
+            owner_pid: std::process::id(),
+            token: "replacement-owner".into(),
+            created_unix_ms: now_unix_ms(),
+        };
+        fs::write(&lock_path, serde_json::to_vec(&replacement).unwrap()).unwrap();
+        drop(guard);
+        assert_eq!(
+            serde_json::from_slice::<FileLockRecord>(&fs::read(&lock_path).unwrap())
+                .unwrap()
+                .token,
+            "replacement-owner"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -11,6 +11,7 @@ parrot-decision-core = { version = "0.1.0", path = "../parrot-decision-core" }
 parrot-orchestration-core = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-core" }
 parrot-orchestration-runtime = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-runtime" }
 ring = "0.17.14"
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
