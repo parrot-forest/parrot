@@ -49,6 +49,34 @@ mod upgrade;
 #[path = "support/cluster.rs"]
 mod cluster;
 use cluster::{automatic_port_ranges, launch_command};
+
+// Recursive test processes need an unbuffered control channel. Rust's test
+// harness can retain println! output until the child test exits, while the
+// parent must receive readiness and command replies during the run.
+fn child_line(line: impl AsRef<str>) {
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+
+    if let Some(path) = std::env::var_os("PARROT_TEST_RESPONSE_FILE") {
+        if let Ok(mut output) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(output, "{}", line.as_ref());
+            let _ = output.flush();
+        }
+        return;
+    }
+    let fd = unsafe { libc::dup(1) };
+    if fd < 0 {
+        return;
+    }
+    let mut output = unsafe { std::fs::File::from_raw_fd(fd) };
+    let _ = writeln!(output, "{}", line.as_ref());
+    let _ = output.flush();
+}
+
 fn cluster_ports() -> Vec<Option<cluster::PortReservation>> {
     cluster::reserve_ports(3)
 }

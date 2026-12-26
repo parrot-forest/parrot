@@ -8,7 +8,10 @@ description = "Agent application adapter for Parrot orchestration"
 [dependencies]
 async-trait = { workspace = true }
 parrot-agent-core = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-core" }
+parrot-agent-durable = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-durable" }
+parrot-agent-mcp = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-mcp" }
 parrot-agent-runtime = { version = "0.1.0", path = "../../parrot-agent/parrot-agent-runtime" }
+parrot-decision-core = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-core" }
 parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
 parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde_json = { workspace = true }

@@ -279,6 +279,47 @@ async fn runner_enforces_node_timeout_and_cancellation_flag() {
     ));
 }
 
+#[tokio::test]
+async fn journal_persists_cancelled_terminal_state_after_inflight_node() {
+    use parrot_agent_durable::{FileStore, JournalStatus, RunJournal};
+    let root = std::env::temp_dir().join(format!(
+        "agent-cancel-journal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = Arc::new(FileStore::open(&root).unwrap());
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_executor("a", Arc::new(Slow))
+        .with_executor("b", Arc::new(Increment))
+        .with_journal(store.clone());
+    let cancellation = CancellationFlag::new();
+    let task = {
+        let runner = runner.clone();
+        let cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            runner
+                .run_with_cancel("cancelled-journal", AgentValue::Integer(0), &cancellation)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    cancellation.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(RuntimeError::Cancelled(_))
+    ));
+    let snapshot = store.restore("cancelled-journal").await.unwrap();
+    assert_eq!(snapshot.status, JournalStatus::Cancelled);
+    assert!(snapshot.events.iter().any(|event| {
+        matches!(event, parrot_agent_core::AgentEvent::Interrupt { reason, .. } if reason.contains("cancelled"))
+    }));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 struct Worker;
 impl Actor for Worker {
     type Config = EmptyConfig;

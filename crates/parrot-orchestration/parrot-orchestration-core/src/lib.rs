@@ -15,7 +15,9 @@ pub use graph::{
     NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
 };
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
-pub use value::{MediaValue, Metadata, OrchestrationValue, ValueError, ValueLimits};
+pub use value::{
+    MediaReference, MediaValue, Metadata, OrchestrationValue, ValueError, ValueLimits,
+};
 
 pub type RunId = String;
 pub type NodeId = String;
@@ -50,6 +52,22 @@ pub struct BudgetSnapshot {
     pub consumed_steps: u32,
     pub max_wall_time_ms: u64,
     pub consumed_wall_time_ms: u64,
+    #[serde(default)]
+    pub max_concurrency: u32,
+    #[serde(default)]
+    pub active_concurrency: u32,
+    #[serde(default)]
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub consumed_bytes: u64,
+    #[serde(default)]
+    pub max_external_calls: u32,
+    #[serde(default)]
+    pub consumed_external_calls: u32,
+    #[serde(default)]
+    pub max_cost_micros: u64,
+    #[serde(default)]
+    pub consumed_cost_micros: u64,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -64,6 +82,14 @@ pub enum BudgetError {
     StepsExhausted,
     #[error("wall-time budget exhausted")]
     WallTimeExhausted,
+    #[error("concurrency budget exhausted")]
+    ConcurrencyExhausted,
+    #[error("byte budget exhausted")]
+    BytesExhausted,
+    #[error("external call budget exhausted")]
+    ExternalCallsExhausted,
+    #[error("cost budget exhausted")]
+    CostExhausted,
 }
 
 impl BudgetSnapshot {
@@ -73,6 +99,14 @@ impl BudgetSnapshot {
             consumed_steps: 0,
             max_wall_time_ms,
             consumed_wall_time_ms: 0,
+            max_concurrency: 1,
+            active_concurrency: 0,
+            max_bytes: u64::MAX,
+            consumed_bytes: 0,
+            max_external_calls: u32::MAX,
+            consumed_external_calls: 0,
+            max_cost_micros: u64::MAX,
+            consumed_cost_micros: 0,
         }
     }
 
@@ -95,6 +129,44 @@ impl BudgetSnapshot {
 
     pub fn steps_remaining(&self) -> u32 {
         self.max_steps.saturating_sub(self.consumed_steps)
+    }
+
+    pub fn reserve_concurrency(&mut self) -> Result<(), BudgetError> {
+        if self.max_concurrency == 0 || self.active_concurrency >= self.max_concurrency {
+            return Err(BudgetError::ConcurrencyExhausted);
+        }
+        self.active_concurrency = self.active_concurrency.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn release_concurrency(&mut self) {
+        self.active_concurrency = self.active_concurrency.saturating_sub(1);
+    }
+
+    pub fn consume_bytes(&mut self, bytes: u64) -> Result<(), BudgetError> {
+        self.consumed_bytes = self.consumed_bytes.saturating_add(bytes);
+        if self.consumed_bytes > self.max_bytes {
+            Err(BudgetError::BytesExhausted)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn consume_external_call(&mut self) -> Result<(), BudgetError> {
+        if self.consumed_external_calls >= self.max_external_calls {
+            return Err(BudgetError::ExternalCallsExhausted);
+        }
+        self.consumed_external_calls = self.consumed_external_calls.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn consume_cost(&mut self, micros: u64) -> Result<(), BudgetError> {
+        self.consumed_cost_micros = self.consumed_cost_micros.saturating_add(micros);
+        if self.consumed_cost_micros > self.max_cost_micros {
+            Err(BudgetError::CostExhausted)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -161,6 +233,7 @@ pub struct NodeFailure {
     pub retryable: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NodeOutcome {
     Completed {

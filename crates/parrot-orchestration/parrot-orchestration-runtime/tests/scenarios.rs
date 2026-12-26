@@ -84,6 +84,7 @@ async fn scenario_matrix_covers_join_media_event_ledger_and_replay(
         media_type: "audio/wav".into(),
         uri: None,
         bytes: Some(vec![1, 2, 3]),
+        reference: None,
         metadata: BTreeMap::new(),
     });
     let first = runtime

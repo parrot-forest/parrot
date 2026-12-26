@@ -137,6 +137,20 @@ pub trait MediaStore: Send + Sync {
     async fn put(&self, media_type: &str, data: Vec<u8>) -> Result<MediaRef, MediaError>;
     async fn open(&self, media: &MediaRef) -> Result<MediaReader, MediaError>;
     async fn delete(&self, media: &MediaRef) -> Result<(), MediaError>;
+
+    /// Resolve and authorize an external URI in an authenticated tenant
+    /// context. Providers must use the returned `MediaRef` instead of
+    /// downloading arbitrary user supplied URLs. Stores that do not expose a
+    /// URI gateway keep the conservative default and reject the request.
+    async fn authorize_uri(
+        &self,
+        _tenant_id: &str,
+        _uri: &str,
+        _media_type: &str,
+        _metadata: &BTreeMap<String, String>,
+    ) -> Result<MediaRef, MediaError> {
+        Err(MediaError::Unavailable)
+    }
 }
 
 type MediaKey = (String, String);

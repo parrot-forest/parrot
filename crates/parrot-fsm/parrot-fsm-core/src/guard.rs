@@ -282,7 +282,7 @@ impl GuardExpr {
                             return Err(format!(
                                 "RvCmpRv requires Int/Float RV '{}', found {:?}",
                                 var, other
-                            ))
+                            ));
                         }
                         None => return Err(format!("undeclared random variable '{}'", var)),
                     }

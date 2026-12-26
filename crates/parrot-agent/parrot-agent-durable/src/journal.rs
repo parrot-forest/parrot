@@ -1,5 +1,5 @@
 use super::*;
-use parrot_agent_core::GraphDefinition;
+use parrot_agent_core::{GraphDefinition, Metadata};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JournalStatus {
@@ -25,6 +25,15 @@ impl Journal {
         id: String,
         input: AgentValue,
     ) -> Result<Self, StoreError> {
+        Self::create_with_metadata(graph, id, input, Default::default())
+    }
+
+    pub fn create_with_metadata(
+        graph: GraphDefinition,
+        id: String,
+        input: AgentValue,
+        metadata: Metadata,
+    ) -> Result<Self, StoreError> {
         graph
             .validate()
             .map_err(|e| StoreError::Failure(e.to_string()))?;
@@ -37,7 +46,7 @@ impl Journal {
             event_id: format!("{id}:start"),
             run_id: id.clone(),
             input: input.clone(),
-            metadata: Default::default(),
+            metadata,
         };
         Ok(Self {
             next: Some(entry),

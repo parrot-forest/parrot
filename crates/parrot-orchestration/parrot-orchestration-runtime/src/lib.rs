@@ -6,15 +6,17 @@ extern crate tokio_orchestration as tokio;
 use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, FlowError, Metadata, NodeContext,
-    NodeFailure, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState,
-    StatePatch, TraceContext, TransitionCondition, ValueLimits, WaitHandle,
+    BudgetSnapshot, CapabilitySet, EventKind, ExecutionProfile, FlowDefinition, FlowError,
+    Metadata, NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationEvent,
+    OrchestrationValue, RunState, StatePatch, TraceContext, TransitionCondition, ValueLimits,
+    WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio_orchestration::sync::{broadcast, watch, RwLock};
+use tokio_orchestration::sync::{broadcast, watch, Mutex, RwLock};
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -42,6 +44,15 @@ pub enum RuntimeError {
     Cancelled(String),
     #[error("run wall-time budget exceeded")]
     WallTimeExceeded,
+    #[error(
+        "checkpoint flow mismatch: expected {expected_id}@{expected_version}, got {actual_id}@{actual_version}"
+    )]
+    CheckpointFlowMismatch {
+        expected_id: String,
+        expected_version: u64,
+        actual_id: String,
+        actual_version: u64,
+    },
     #[error("run step budget exceeded")]
     StepBudgetExceeded,
     #[error("node {node} timed out")]
@@ -81,6 +92,99 @@ pub trait NodeExecutor: Send + Sync {
     ) -> Result<NodeOutcome, NodeError> {
         self.execute(node, context).await
     }
+
+    /// Runs after a completed node outcome has been durably recorded. Adapters
+    /// use this hook for acknowledgements whose visibility must follow the
+    /// checkpoint commit, such as an external workflow-event claim.
+    async fn on_commit(
+        &self,
+        _node: &NodeSpec,
+        _context: &NodeContext,
+        _output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        Ok(())
+    }
+
+    /// Runs when a completed node could not be durably recorded. Adapters can
+    /// return an external reservation to its source while the claim is still
+    /// owned by this process. Durable stores also recover abandoned claims by
+    /// expiry when the process itself is gone.
+    async fn on_abort(
+        &self,
+        _node: &NodeSpec,
+        _context: &NodeContext,
+        _output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+/// Dispatch boundary for node execution profiles. Applications can provide a
+/// dispatcher that resolves shared or dedicated Actor runtimes, worker pools,
+/// or admission controls while the graph runtime keeps one execution contract.
+#[async_trait]
+pub trait ExecutionDispatcher: Send + Sync {
+    async fn dispatch(
+        &self,
+        profile: &ExecutionProfile,
+        executor: Arc<dyn NodeExecutor>,
+        node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError>;
+}
+
+#[derive(Default)]
+pub struct DefaultExecutionDispatcher;
+
+#[async_trait]
+impl ExecutionDispatcher for DefaultExecutionDispatcher {
+    async fn dispatch(
+        &self,
+        profile: &ExecutionProfile,
+        executor: Arc<dyn NodeExecutor>,
+        node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        match profile {
+            ExecutionProfile::Inline => {
+                executor
+                    .execute_with_cancel(node, context, cancellation)
+                    .await
+            }
+            ExecutionProfile::TokioTask { pool } => {
+                if pool.trim().is_empty() {
+                    return Err(NodeError::NonRetryable(
+                        "TokioTask execution profile requires a pool name".into(),
+                    ));
+                }
+                let node = node.clone();
+                let context = context.clone();
+                let cancellation = cancellation.clone();
+                tokio_orchestration::spawn(async move {
+                    executor
+                        .execute_with_cancel(&node, context, &cancellation)
+                        .await
+                })
+                .await
+                .map_err(|error| {
+                    NodeError::Failed(format!("execution task join failed: {error}"))
+                })?
+            }
+            ExecutionProfile::ParrotActor { runtime_id }
+            | ExecutionProfile::DedicatedActorRuntime { runtime_id } => {
+                if runtime_id.trim().is_empty() {
+                    return Err(NodeError::NonRetryable(
+                        "Actor execution profile requires a runtime id".into(),
+                    ));
+                }
+                executor
+                    .execute_with_cancel(node, context, cancellation)
+                    .await
+            }
+        }
+    }
 }
 
 /// Per-run metadata supplied by an embedding host such as Scheme or an HTTP
@@ -90,6 +194,17 @@ pub struct RunContextOverrides {
     pub tenant_id: String,
     pub trace: TraceContext,
     pub deadline_unix_ms: Option<u64>,
+    /// Optional per-run capability narrowing. `None` preserves the runtime's
+    /// full admitted set for direct API callers. Control-plane requests set
+    /// this explicitly so a request cannot gain capabilities at node time.
+    #[serde(default)]
+    pub capabilities: Option<CapabilitySet>,
+    /// Optional worker fencing token propagated to every checkpoint write.
+    /// Zero keeps the in-memory/local compatibility mode.
+    #[serde(default)]
+    pub fencing_token: u64,
+    #[serde(default)]
+    pub initial_state: Option<OrchestrationValue>,
     #[serde(default)]
     pub metadata: Metadata,
 }
@@ -137,6 +252,14 @@ pub struct RunCheckpoint {
     pub flow_id: String,
     pub flow_version: u64,
     pub state: RunState,
+    /// Monotonic durable revision independent from the business state version.
+    /// Older checkpoints deserialize as revision zero.
+    #[serde(default)]
+    pub checkpoint_version: u64,
+    /// Fencing token issued by the worker lease. A stale worker cannot commit
+    /// a checkpoint with a lower token.
+    #[serde(default)]
+    pub fencing_token: u64,
     pub output: Option<OrchestrationValue>,
     pub steps: u32,
     pub completed: bool,
@@ -160,6 +283,21 @@ pub struct RunCheckpoint {
 pub struct ActiveNode {
     pub node: NodeSpec,
     pub context: NodeContext,
+    #[serde(default)]
+    pub outcome: ActiveNodeOutcome,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ActiveNodeOutcome {
+    #[default]
+    InFlight,
+    Waiting {
+        wait: WaitHandle,
+    },
+    Unknown {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -194,13 +332,33 @@ pub trait CheckpointStore: Send + Sync {
         let current = self.load(run_id).await?;
         if current
             .as_ref()
-            .map(|value| value.state.version)
+            .map(|value| value.checkpoint_version)
             .unwrap_or(0)
             != expected_version
         {
             return Err(DurableError::Conflict);
         }
         self.save(checkpoint).await
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let current = self.load(run_id).await?;
+        if current
+            .as_ref()
+            .map(|value| value.fencing_token)
+            .unwrap_or(0)
+            > fencing_token
+        {
+            return Err(DurableError::Fenced);
+        }
+        self.compare_and_set(run_id, expected_version, checkpoint)
+            .await
     }
 }
 
@@ -272,7 +430,7 @@ impl CheckpointStore for MemoryCheckpointStore {
         let mut entries = self.entries.write().await;
         if entries
             .get(run_id)
-            .map(|value| value.state.version)
+            .map(|value| value.checkpoint_version)
             .unwrap_or(0)
             != expected_version
         {
@@ -287,6 +445,50 @@ impl CheckpointStore for MemoryCheckpointStore {
 pub trait IdempotencyStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError>;
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError>;
+
+    /// Acquires a fenced lease for a side effect. Implementations with a
+    /// durable token must override this method. The default keeps old stores
+    /// source-compatible while exposing the same shape to new runtimes.
+    async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+        if self.claim(key).await? {
+            Ok(Some(IdempotencyLease::legacy(key)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Commits a result only while the caller still owns the lease. Legacy
+    /// stores fall back to their original put contract.
+    async fn put_lease(
+        &self,
+        lease: &IdempotencyLease,
+        result: RunResult,
+    ) -> Result<(), DurableError> {
+        self.put(lease.key.clone(), result).await
+    }
+
+    /// Extends an active fencing lease without changing its token. Durable
+    /// implementations must reject an expired or superseded owner.
+    async fn renew_lease(
+        &self,
+        lease: &IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Result<IdempotencyLease, DurableError> {
+        if lease.token.is_empty() {
+            return Ok(lease.clone());
+        }
+        let _ = ttl_ms;
+        Err(DurableError::Store(
+            "idempotency lease renewal is not supported".into(),
+        ))
+    }
+
+    /// Releases a lease only when its fencing token is still current. Legacy
+    /// stores fall back to key-based release for compatibility.
+    async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+        self.release(&lease.key).await
+    }
+
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
         Ok(self.get(key).await?.is_none())
     }
@@ -295,10 +497,48 @@ pub trait IdempotencyStore: Send + Sync {
     }
 }
 
-#[derive(Clone, Default)]
+/// Fencing identity returned by `IdempotencyStore::claim_lease`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdempotencyLease {
+    pub key: String,
+    pub token: String,
+    pub expires_unix_ms: u64,
+}
+
+impl IdempotencyLease {
+    fn legacy(key: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            token: String::new(),
+            expires_unix_ms: u64::MAX,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct MemoryIdempotencyStore {
     entries: Arc<RwLock<HashMap<String, RunResult>>>,
-    claims: Arc<RwLock<std::collections::BTreeSet<String>>>,
+    claims: Arc<RwLock<BTreeMap<String, IdempotencyLease>>>,
+    lease_ttl_ms: u64,
+    next_token: Arc<AtomicU64>,
+}
+
+impl Default for MemoryIdempotencyStore {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            claims: Arc::new(RwLock::new(BTreeMap::new())),
+            lease_ttl_ms: 60_000,
+            next_token: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl MemoryIdempotencyStore {
+    pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = ttl_ms.max(2);
+        self
+    }
 }
 
 #[async_trait]
@@ -317,11 +557,80 @@ impl IdempotencyStore for MemoryIdempotencyStore {
         Ok(())
     }
 
-    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+    async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
         if self.entries.read().await.contains_key(key) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(self.claims.write().await.insert(key.to_owned()))
+        let now = now_unix_ms();
+        let mut claims = self.claims.write().await;
+        claims.retain(|_, lease| lease.expires_unix_ms > now);
+        if claims.contains_key(key) {
+            return Ok(None);
+        }
+        let lease = IdempotencyLease {
+            key: key.to_owned(),
+            token: format!(
+                "memory-{}-{}-{}",
+                std::process::id(),
+                now,
+                self.next_token.fetch_add(1, Ordering::Relaxed)
+            ),
+            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
+        };
+        claims.insert(key.to_owned(), lease.clone());
+        Ok(Some(lease))
+    }
+
+    async fn put_lease(
+        &self,
+        lease: &IdempotencyLease,
+        result: RunResult,
+    ) -> Result<(), DurableError> {
+        let mut claims = self.claims.write().await;
+        let current = claims.get(&lease.key).ok_or(DurableError::Fenced)?;
+        if current.token != lease.token || current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        let mut entries = self.entries.write().await;
+        if let Some(existing) = entries.get(&lease.key) {
+            if existing != &result {
+                return Err(DurableError::Conflict);
+            }
+        } else {
+            entries.insert(lease.key.clone(), result);
+        }
+        claims.remove(&lease.key);
+        Ok(())
+    }
+
+    async fn renew_lease(
+        &self,
+        lease: &IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Result<IdempotencyLease, DurableError> {
+        let mut claims = self.claims.write().await;
+        let current = claims.get_mut(&lease.key).ok_or(DurableError::Fenced)?;
+        if current.token != lease.token || current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        current.expires_unix_ms = now_unix_ms().saturating_add(ttl_ms.max(1));
+        Ok(current.clone())
+    }
+
+    async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+        let mut claims = self.claims.write().await;
+        let Some(current) = claims.get(&lease.key) else {
+            return Ok(());
+        };
+        if current.token != lease.token || current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        claims.remove(&lease.key);
+        Ok(())
+    }
+
+    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+        Ok(self.claim_lease(key).await?.is_some())
     }
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
@@ -336,12 +645,530 @@ pub enum DurableError {
     Store(String),
     #[error("checkpoint compare-and-set conflict")]
     Conflict,
+    #[error("stale fencing token")]
+    Fenced,
+}
+
+/// Stable storage namespace shared by all durable records. Backends may map
+/// this to a SQL composite key or a filesystem directory, but must not fall
+/// back to a bare run id when a namespace is supplied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DurableNamespace {
+    pub application_id: String,
+    pub runtime_id: String,
+    pub tenant_id: String,
+    pub run_id: String,
+}
+
+impl DurableNamespace {
+    pub fn new(
+        application_id: impl Into<String>,
+        runtime_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+        run_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            application_id: application_id.into(),
+            runtime_id: runtime_id.into(),
+            tenant_id: tenant_id.into(),
+            run_id: run_id.into(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        [
+            self.application_id.as_str(),
+            self.runtime_id.as_str(),
+            self.tenant_id.as_str(),
+            self.run_id.as_str(),
+        ]
+        .join("/")
+    }
 }
 
 #[async_trait]
 pub trait EventStore: Send + Sync {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError>;
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError>;
+
+    async fn append_batch(&self, events: Vec<OrchestrationEvent>) -> Result<(), DurableError> {
+        for event in events {
+            self.append(event).await?;
+        }
+        Ok(())
+    }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let current = self.read(run_id).await?;
+        if current.len() as u64 != expected_sequence {
+            return Err(DurableError::Conflict);
+        }
+        self.append_batch(events).await
+    }
+
+    async fn read_from(
+        &self,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<EventPage, DurableError> {
+        let events = self.read(run_id).await?;
+        let offset = cursor
+            .map(|cursor| cursor.offset)
+            .unwrap_or(0)
+            .min(events.len());
+        // A zero-sized page is a valid non-consuming query. Preserve the
+        // cursor position so callers can retry with a positive page size.
+        let end = offset.saturating_add(limit).min(events.len());
+        Ok(EventPage {
+            events: events[offset..end].to_vec(),
+            next: (end < events.len()).then(|| EventCursor {
+                run_id: run_id.to_owned(),
+                offset: end,
+            }),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EventCursor {
+    pub run_id: String,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EventPage {
+    pub events: Vec<OrchestrationEvent>,
+    pub next: Option<EventCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OutboxRecord {
+    pub outbox_id: String,
+    pub tenant_id: String,
+    pub operation_id: String,
+    pub payload: OrchestrationValue,
+    pub attempts: u32,
+    pub delivered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ConsistencyLevel {
+    Memory,
+    LocalAtomic,
+    DurableSingleWriter,
+    DurableMultiWriter,
+}
+
+/// A single atomic commit boundary for checkpoint, event and effect intent.
+/// Database/company-service implementations should map this request to one
+/// transaction. The in-memory implementation below is useful for deterministic
+/// tests and makes the CAS/fencing invariants executable without a database.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DurableCommitRequest {
+    pub checkpoint: RunCheckpoint,
+    pub expected_checkpoint_version: u64,
+    pub expected_event_sequence: u64,
+    pub events: Vec<OrchestrationEvent>,
+    pub effects: Vec<OutboxRecord>,
+    pub fencing_token: u64,
+}
+
+#[async_trait]
+pub trait AtomicDurableStore: Send + Sync {
+    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError>;
+}
+
+#[derive(Default, Clone)]
+pub struct MemoryAtomicDurableStore {
+    state: Arc<RwLock<MemoryAtomicState>>,
+}
+
+#[derive(Default)]
+struct MemoryAtomicState {
+    checkpoints: HashMap<String, RunCheckpoint>,
+    events: HashMap<String, Vec<OrchestrationEvent>>,
+    effects: BTreeMap<String, OutboxRecord>,
+}
+
+#[async_trait]
+impl AtomicDurableStore for MemoryAtomicDurableStore {
+    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let run_id = request.checkpoint.run_id.clone();
+        let current = state.checkpoints.get(&run_id);
+        if current
+            .map(|checkpoint| checkpoint.fencing_token > request.fencing_token)
+            .unwrap_or(false)
+        {
+            return Err(DurableError::Fenced);
+        }
+        if current
+            .map(|checkpoint| checkpoint.checkpoint_version)
+            .unwrap_or(0)
+            != request.expected_checkpoint_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        let existing_events = state.events.get(&run_id).map(Vec::len).unwrap_or(0) as u64;
+        let mut new_events = Vec::new();
+        let mut seen_events = BTreeMap::new();
+        for event in &request.events {
+            if event.run_id != run_id {
+                return Err(DurableError::Conflict);
+            }
+            if let Some(existing) = state
+                .events
+                .get(&run_id)
+                .and_then(|events| events.iter().find(|value| value.event_id == event.event_id))
+            {
+                if existing != event {
+                    return Err(DurableError::Conflict);
+                }
+                continue;
+            }
+            if let Some(existing) = seen_events.get(&event.event_id) {
+                if existing != event {
+                    return Err(DurableError::Conflict);
+                }
+            } else {
+                seen_events.insert(event.event_id.clone(), event.clone());
+                new_events.push(event.clone());
+            }
+        }
+        if existing_events != request.expected_event_sequence && !new_events.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        for effect in &request.effects {
+            if let Some(existing) = state.effects.get(&effect.outbox_id) {
+                if existing.payload != effect.payload
+                    || existing.operation_id != effect.operation_id
+                {
+                    return Err(DurableError::Conflict);
+                }
+            }
+        }
+        let mut checkpoint = request.checkpoint;
+        checkpoint.checkpoint_version = request.expected_checkpoint_version.saturating_add(1);
+        checkpoint.fencing_token = request.fencing_token;
+        state.checkpoints.insert(run_id.clone(), checkpoint);
+        state.events.entry(run_id).or_default().extend(new_events);
+        for effect in request.effects {
+            state
+                .effects
+                .entry(effect.outbox_id.clone())
+                .or_insert(effect);
+        }
+        Ok(())
+    }
+}
+
+impl MemoryAtomicDurableStore {
+    pub async fn checkpoint(&self, run_id: &str) -> Option<RunCheckpoint> {
+        self.state.read().await.checkpoints.get(run_id).cloned()
+    }
+
+    pub async fn events(&self, run_id: &str) -> Vec<OrchestrationEvent> {
+        self.state
+            .read()
+            .await
+            .events
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn pending_effects(&self) -> Vec<OutboxRecord> {
+        self.state
+            .read()
+            .await
+            .effects
+            .values()
+            .filter(|effect| !effect.delivered)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for MemoryAtomicDurableStore {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        Ok(self.checkpoint(run_id).await)
+    }
+
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        if state
+            .checkpoints
+            .get(&checkpoint.run_id)
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        state
+            .checkpoints
+            .insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        if state
+            .checkpoints
+            .get(run_id)
+            .is_some_and(|current| current.checkpoint_version != expected_version)
+        {
+            return Err(DurableError::Conflict);
+        }
+        if state
+            .checkpoints
+            .get(run_id)
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        state
+            .checkpoints
+            .insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let current = state.checkpoints.get(run_id);
+        if current.is_some_and(|value| value.fencing_token > fencing_token) {
+            return Err(DurableError::Fenced);
+        }
+        if current.map(|value| value.checkpoint_version).unwrap_or(0) != expected_version {
+            return Err(DurableError::Conflict);
+        }
+        state
+            .checkpoints
+            .insert(checkpoint.run_id.clone(), checkpoint);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EventStore for MemoryAtomicDurableStore {
+    async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let events = state.events.entry(event.run_id.clone()).or_default();
+        append_event_checked(events, event)
+    }
+
+    async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+        Ok(self.events(run_id).await)
+    }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let current = state.events.entry(run_id.to_owned()).or_default();
+        validate_event_batch(run_id, current, &events)?;
+        let replay = events.iter().all(|event| {
+            current
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+                .is_some_and(|existing| existing == event)
+        });
+        if current.len() as u64 != expected_sequence && !replay {
+            return Err(DurableError::Conflict);
+        }
+        for event in events {
+            if !current
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                current.push(event);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl OutboxStore for MemoryAtomicDurableStore {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        if let Some(existing) = state.effects.get(&record.outbox_id) {
+            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        state.effects.insert(record.outbox_id.clone(), record);
+        Ok(())
+    }
+
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .state
+            .read()
+            .await
+            .effects
+            .values()
+            .filter(|record| record.tenant_id == tenant_id && !record.delivered)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let record = state
+            .effects
+            .get_mut(outbox_id)
+            .ok_or(DurableError::Conflict)?;
+        record.delivered = true;
+        Ok(())
+    }
+
+    async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let record = state
+            .effects
+            .get_mut(outbox_id)
+            .ok_or(DurableError::Conflict)?;
+        if !record.delivered {
+            record.attempts = record.attempts.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+pub trait OutboxStore: Send + Sync {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError>;
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError>;
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError>;
+
+    /// Records a failed delivery attempt while keeping the effect pending.
+    /// Durable implementations must update this under the same record lock as
+    /// `ack` so a restart cannot lose retry accounting.
+    async fn nack(&self, _outbox_id: &str) -> Result<(), DurableError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+pub trait OutboxPublisher: Send + Sync {
+    async fn publish(&self, record: &OutboxRecord) -> Result<(), DurableError>;
+}
+
+/// Bounded, restart-safe publisher loop. It never deletes a pending record on
+/// delivery failure and therefore preserves at-least-once semantics. The
+/// operation id is the consumer's idempotency key.
+pub struct OutboxDrainer<S, P> {
+    store: Arc<S>,
+    publisher: Arc<P>,
+}
+
+impl<S, P> OutboxDrainer<S, P>
+where
+    S: OutboxStore + 'static,
+    P: OutboxPublisher + 'static,
+{
+    pub fn new(store: Arc<S>, publisher: Arc<P>) -> Self {
+        Self { store, publisher }
+    }
+
+    pub async fn drain_once(&self, tenant_id: &str, limit: usize) -> Result<usize, DurableError> {
+        let records = self.store.pending(tenant_id, limit).await?;
+        let mut delivered = 0;
+        for record in records {
+            if let Err(error) = self.publisher.publish(&record).await {
+                self.store.nack(&record.outbox_id).await?;
+                return Err(error);
+            }
+            self.store.ack(&record.outbox_id).await?;
+            delivered += 1;
+        }
+        Ok(delivered)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryOutboxStore {
+    records: Arc<RwLock<BTreeMap<String, OutboxRecord>>>,
+}
+
+#[async_trait]
+impl OutboxStore for MemoryOutboxStore {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        let mut records = self.records.write().await;
+        if let Some(existing) = records.get(&record.outbox_id) {
+            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        records.insert(record.outbox_id.clone(), record);
+        Ok(())
+    }
+
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError> {
+        Ok(self
+            .records
+            .read()
+            .await
+            .values()
+            .filter(|record| record.tenant_id == tenant_id && !record.delivered)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let mut records = self.records.write().await;
+        let record = records.get_mut(outbox_id).ok_or(DurableError::Conflict)?;
+        record.delivered = true;
+        Ok(())
+    }
+
+    async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let mut records = self.records.write().await;
+        let record = records.get_mut(outbox_id).ok_or(DurableError::Conflict)?;
+        if !record.delivered {
+            record.attempts = record.attempts.saturating_add(1);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -354,13 +1181,7 @@ impl EventStore for MemoryEventStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         let mut events = self.events.write().await;
         let run_events = events.entry(event.run_id.clone()).or_default();
-        if !run_events
-            .iter()
-            .any(|existing| existing.event_id == event.event_id)
-        {
-            run_events.push(event);
-        }
-        Ok(())
+        append_event_checked(run_events, event)
     }
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
         Ok(self
@@ -371,6 +1192,76 @@ impl EventStore for MemoryEventStore {
             .cloned()
             .unwrap_or_default())
     }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let mut all = self.events.write().await;
+        let current = all.entry(run_id.to_owned()).or_default();
+        validate_event_batch(run_id, current, &events)?;
+        let replay = events.iter().all(|event| {
+            current
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+                .is_some_and(|existing| existing == event)
+        });
+        if current.len() as u64 != expected_sequence && !replay {
+            return Err(DurableError::Conflict);
+        }
+        for event in events {
+            if !current
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                current.push(event);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_event_batch(
+    run_id: &str,
+    current: &[OrchestrationEvent],
+    batch: &[OrchestrationEvent],
+) -> Result<(), DurableError> {
+    for event in batch {
+        if event.run_id != run_id {
+            return Err(DurableError::Store(
+                "event run id does not match batch".into(),
+            ));
+        }
+        if let Some(existing) = current
+            .iter()
+            .find(|existing| existing.event_id == event.event_id)
+        {
+            if existing != event {
+                return Err(DurableError::Conflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_event_checked(
+    current: &mut Vec<OrchestrationEvent>,
+    event: OrchestrationEvent,
+) -> Result<(), DurableError> {
+    if let Some(existing) = current
+        .iter()
+        .find(|existing| existing.event_id == event.event_id)
+    {
+        return if existing == &event {
+            Ok(())
+        } else {
+            Err(DurableError::Conflict)
+        };
+    }
+    current.push(event);
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -378,6 +1269,8 @@ pub struct Lease {
     pub key: String,
     pub owner: String,
     pub expires_unix_ms: u64,
+    #[serde(default)]
+    pub fencing_token: u64,
 }
 
 #[async_trait]
@@ -389,12 +1282,27 @@ pub trait LeaseStore: Send + Sync {
         now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError>;
+    /// Renews an active lease without changing its fencing token. Expired or
+    /// superseded owners must be rejected so a stale worker cannot extend its
+    /// authority after another worker has taken over.
+    async fn renew(
+        &self,
+        key: &str,
+        owner: &str,
+        fencing_token: u64,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        let _ = (key, owner, fencing_token, now_unix_ms, ttl_ms);
+        Err(DurableError::Store("lease renewal is not supported".into()))
+    }
     async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError>;
 }
 
 #[derive(Clone, Default)]
 pub struct MemoryLeaseStore {
     leases: Arc<RwLock<HashMap<String, Lease>>>,
+    generations: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 #[async_trait]
@@ -412,14 +1320,41 @@ impl LeaseStore for MemoryLeaseStore {
                 return Err(DurableError::Conflict);
             }
         }
+        let mut generations = self.generations.write().await;
+        let fencing_token = generations
+            .entry(key.clone())
+            .and_modify(|token| *token = token.saturating_add(1))
+            .or_insert(1);
         let lease = Lease {
             key: key.clone(),
             owner,
             expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+            fencing_token: *fencing_token,
         };
         leases.insert(key, lease.clone());
         Ok(lease)
     }
+
+    async fn renew(
+        &self,
+        key: &str,
+        owner: &str,
+        fencing_token: u64,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        let mut leases = self.leases.write().await;
+        let lease = leases.get_mut(key).ok_or(DurableError::Fenced)?;
+        if lease.owner != owner
+            || lease.fencing_token != fencing_token
+            || lease.expires_unix_ms <= now_unix_ms
+        {
+            return Err(DurableError::Fenced);
+        }
+        lease.expires_unix_ms = now_unix_ms.saturating_add(ttl_ms);
+        Ok(lease.clone())
+    }
+
     async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
         let mut leases = self.leases.write().await;
         if leases.get(key).is_some_and(|lease| lease.owner == owner) {
@@ -436,38 +1371,167 @@ pub struct TimerRecord {
     pub due_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimerClaim {
+    pub timer: TimerRecord,
+    pub claim_id: String,
+    pub owner: String,
+    pub expires_unix_ms: u64,
+    #[serde(default)]
+    pub fencing_token: u64,
+}
+
 #[async_trait]
 pub trait TimerStore: Send + Sync {
     async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError>;
+    /// Legacy destructive read. New schedulers must use claim_due followed by
+    /// ack or nack so a worker crash cannot lose a timer.
+    #[deprecated(note = "use claim_due followed by ack or nack")]
     async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError>;
+    async fn claim_due(
+        &self,
+        now_unix_ms: u64,
+        owner: String,
+        ttl_ms: u64,
+    ) -> Result<Vec<TimerClaim>, DurableError> {
+        // The default is a compatibility fallback for external stores. Native
+        // implementations should override this method so a crash does not
+        // lose a due timer between read and acknowledgement.
+        #[allow(deprecated)]
+        let timers = self.due(now_unix_ms).await?;
+        Ok(timers
+            .into_iter()
+            .map(|timer| TimerClaim {
+                claim_id: format!("{}:{owner}", timer.timer_id),
+                timer,
+                owner: owner.clone(),
+                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                fencing_token: unique_timer_nonce() as u64,
+            })
+            .collect())
+    }
+    async fn ack(&self, _claim: &TimerClaim) -> Result<(), DurableError> {
+        Ok(())
+    }
+    async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
+        let mut timer = claim.timer.clone();
+        timer.due_unix_ms = retry_at_unix_ms;
+        self.schedule(timer).await
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct MemoryTimerStore {
-    timers: Arc<RwLock<Vec<TimerRecord>>>,
+    timers: Arc<RwLock<MemoryTimerState>>,
+}
+
+#[derive(Default)]
+struct MemoryTimerState {
+    timers: BTreeMap<String, TimerRecord>,
+    claims: BTreeMap<String, TimerClaim>,
 }
 
 #[async_trait]
 impl TimerStore for MemoryTimerStore {
     async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
         let mut timers = self.timers.write().await;
-        if timers
-            .iter()
-            .any(|existing| existing.timer_id == timer.timer_id)
-        {
+        if timers.timers.contains_key(&timer.timer_id) {
             return Err(DurableError::Conflict);
         }
-        timers.push(timer);
+        timers.timers.insert(timer.timer_id.clone(), timer);
         Ok(())
     }
     async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
         let mut timers = self.timers.write().await;
-        let (due, remaining): (Vec<_>, Vec<_>) = timers
-            .drain(..)
-            .partition(|timer| timer.due_unix_ms <= now_unix_ms);
-        *timers = remaining;
+        let due_ids = timers
+            .timers
+            .values()
+            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+            .map(|timer| timer.timer_id.clone())
+            .collect::<Vec<_>>();
+        let due = due_ids
+            .into_iter()
+            .filter_map(|id| timers.timers.remove(&id))
+            .collect();
         Ok(due)
     }
+
+    async fn claim_due(
+        &self,
+        now_unix_ms: u64,
+        owner: String,
+        ttl_ms: u64,
+    ) -> Result<Vec<TimerClaim>, DurableError> {
+        let mut state = self.timers.write().await;
+        state
+            .claims
+            .retain(|_, claim| claim.expires_unix_ms > now_unix_ms);
+        let due = state
+            .timers
+            .values()
+            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+            .filter(|timer| !state.claims.contains_key(&timer.timer_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut claims = Vec::with_capacity(due.len());
+        for timer in due {
+            let claim = TimerClaim {
+                claim_id: format!("{}-{now_unix_ms}-{}", timer.timer_id, unique_timer_nonce()),
+                timer: timer.clone(),
+                owner: owner.clone(),
+                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                fencing_token: unique_timer_nonce() as u64,
+            };
+            state.claims.insert(timer.timer_id, claim.clone());
+            claims.push(claim);
+        }
+        Ok(claims)
+    }
+
+    async fn ack(&self, claim: &TimerClaim) -> Result<(), DurableError> {
+        let mut state = self.timers.write().await;
+        let current = state
+            .claims
+            .get(&claim.timer.timer_id)
+            .ok_or(DurableError::Conflict)?;
+        if current.claim_id != claim.claim_id || current.owner != claim.owner {
+            return Err(DurableError::Conflict);
+        }
+        if current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        state.claims.remove(&claim.timer.timer_id);
+        state.timers.remove(&claim.timer.timer_id);
+        Ok(())
+    }
+
+    async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
+        let mut state = self.timers.write().await;
+        let current = state
+            .claims
+            .get(&claim.timer.timer_id)
+            .ok_or(DurableError::Conflict)?;
+        if current.claim_id != claim.claim_id || current.owner != claim.owner {
+            return Err(DurableError::Conflict);
+        }
+        if current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        let timer = state
+            .timers
+            .get_mut(&claim.timer.timer_id)
+            .ok_or(DurableError::Conflict)?;
+        timer.due_unix_ms = retry_at_unix_ms;
+        state.claims.remove(&claim.timer.timer_id);
+        Ok(())
+    }
+}
+
+fn unique_timer_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
 }
 
 /// A process-local registry that makes the shared-versus-dedicated choice
@@ -520,7 +1584,7 @@ pub struct DurableRuntime<S, I> {
     runtime: InlineRuntime,
     checkpoints: Arc<S>,
     idempotency: Arc<I>,
-    event_store: Option<Arc<dyn EventStore>>,
+    idempotency_lease_ttl_ms: Option<u64>,
 }
 
 impl<S, I> DurableRuntime<S, I>
@@ -533,13 +1597,60 @@ where
             runtime,
             checkpoints,
             idempotency,
-            event_store: None,
+            idempotency_lease_ttl_ms: None,
         }
+    }
+
+    /// Enables automatic renewal for long-running idempotent work. Renewal is
+    /// attempted at half the configured TTL and the lease is fenced once more
+    /// immediately before a result is committed.
+    pub fn with_idempotency_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.idempotency_lease_ttl_ms = Some(ttl_ms.max(2));
+        self
+    }
+
+    fn start_idempotency_lease_renewal(
+        &self,
+        lease: &IdempotencyLease,
+    ) -> Option<CancellationHandle> {
+        let ttl_ms = self.idempotency_lease_ttl_ms?;
+        let stop = CancellationHandle::new();
+        let worker_stop = stop.clone();
+        let store = self.idempotency.clone();
+        let lease = lease.clone();
+        tokio_orchestration::spawn(async move {
+            let interval = Duration::from_millis((ttl_ms / 2).max(1));
+            loop {
+                tokio_orchestration::select! {
+                    _ = worker_stop.cancelled() => break,
+                    _ = tokio_orchestration::time::sleep(interval) => {
+                        if store.renew_lease(&lease, ttl_ms).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Some(stop)
+    }
+
+    async fn stop_idempotency_lease_renewal(
+        &self,
+        stop: Option<CancellationHandle>,
+        lease: &IdempotencyLease,
+    ) -> Result<(), DurableError> {
+        let Some(stop) = stop else {
+            return Ok(());
+        };
+        stop.cancel();
+        self.idempotency
+            .renew_lease(lease, self.idempotency_lease_ttl_ms.unwrap_or(1))
+            .await
+            .map(|_| ())
     }
 
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
         self.runtime = self.runtime.clone().with_event_store(event_store.clone());
-        self.event_store = Some(event_store);
         self
     }
 
@@ -562,15 +1673,15 @@ where
         {
             return Ok(result);
         }
-        if !self
-            .idempotency
-            .claim(&key)
-            .await
-            .map_err(|e| RuntimeError::NodeFailed {
-                node: run_id.clone(),
-                message: e.to_string(),
-            })?
-        {
+        let Some(lease) =
+            self.idempotency
+                .claim_lease(&key)
+                .await
+                .map_err(|e| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: e.to_string(),
+                })?
+        else {
             if let Some(result) =
                 self.idempotency
                     .get(&key)
@@ -586,17 +1697,18 @@ where
                 node: run_id,
                 message: "idempotency key is already in flight".into(),
             });
-        }
+        };
         let checkpoint = match self.checkpoints.load(&run_id).await {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
-                let _ = self.idempotency.release(&key).await;
+                let _ = self.idempotency.release_lease(&lease).await;
                 return Err(RuntimeError::NodeFailed {
                     node: run_id.clone(),
                     message: error.to_string(),
                 });
             }
         };
+        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let result = match checkpoint {
             Some(checkpoint) if checkpoint.completed => {
                 checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
@@ -655,23 +1767,25 @@ where
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                let _ = self.idempotency.release(&key).await;
+                if let Some(stop) = renewal_stop.as_ref() {
+                    stop.cancel();
+                }
+                let _ = self.idempotency.release_lease(&lease).await;
                 return Err(error);
             }
         };
-        if let Some(store) = &self.event_store {
-            for event in &result.events {
-                if let Err(error) = store.append(event.clone()).await {
-                    let _ = self.idempotency.release(&key).await;
-                    return Err(RuntimeError::NodeFailed {
-                        node: run_id.clone(),
-                        message: error.to_string(),
-                    });
-                }
-            }
+        if let Err(error) = self
+            .stop_idempotency_lease_renewal(renewal_stop, &lease)
+            .await
+        {
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(RuntimeError::NodeFailed {
+                node: run_id,
+                message: error.to_string(),
+            });
         }
-        if let Err(error) = self.idempotency.put(key.clone(), result.clone()).await {
-            let _ = self.idempotency.release(&key).await;
+        if let Err(error) = self.idempotency.put_lease(&lease, result.clone()).await {
+            let _ = self.idempotency.release_lease(&lease).await;
             return Err(RuntimeError::NodeFailed {
                 node: run_id,
                 message: error.to_string(),
@@ -696,6 +1810,7 @@ where
     ) -> Result<RunResult, RuntimeError> {
         let idempotency_key = idempotency_key.into();
         let run_id = run_id.into();
+        let operation_id = operation_id.into();
         if let Some(result) = self
             .idempotency
             .get(&idempotency_key)
@@ -707,15 +1822,15 @@ where
         {
             return Ok(result);
         }
-        if !self
+        let Some(lease) = self
             .idempotency
-            .claim(&idempotency_key)
+            .claim_lease(&idempotency_key)
             .await
             .map_err(|error| RuntimeError::NodeFailed {
                 node: run_id.clone(),
                 message: error.to_string(),
             })?
-        {
+        else {
             return self
                 .idempotency
                 .get(&idempotency_key)
@@ -728,7 +1843,7 @@ where
                     node: run_id.clone(),
                     message: "resolution key is already in flight".into(),
                 });
-        }
+        };
         let checkpoint =
             self.checkpoints
                 .load(&run_id)
@@ -740,40 +1855,47 @@ where
         let checkpoint = match checkpoint {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => {
-                let _ = self.idempotency.release(&idempotency_key).await;
+                let _ = self.idempotency.release_lease(&lease).await;
                 return Err(RuntimeError::NodeFailed {
                     node: run_id.clone(),
                     message: "no checkpoint exists for resolution".into(),
                 });
             }
             Err(error) => {
-                let _ = self.idempotency.release(&idempotency_key).await;
+                let _ = self.idempotency.release_lease(&lease).await;
                 return Err(error);
             }
         };
         let expected = match &checkpoint.status {
-            CheckpointStatus::Unknown { operation_id, .. } => operation_id.clone(),
-            CheckpointStatus::InFlight { .. } => format!("{run_id}:in-flight"),
-            CheckpointStatus::Waiting { wait, .. } => wait.key.clone(),
-            _ => {
-                let _ = self.idempotency.release(&idempotency_key).await;
-                return Err(RuntimeError::NodeFailed {
-                    node: run_id,
-                    message: "checkpoint is not waiting for a resolution".into(),
-                });
-            }
+            CheckpointStatus::Unknown { operation_id, .. } => Some(operation_id.clone()),
+            CheckpointStatus::Waiting { wait, .. } => Some(wait.key.clone()),
+            CheckpointStatus::InFlight { .. } => None,
+            _ => None,
         };
-        if expected != operation_id.into() {
-            let _ = self.idempotency.release(&idempotency_key).await;
+        let active_match = checkpoint
+            .active_nodes
+            .iter()
+            .any(|active| match &active.outcome {
+                ActiveNodeOutcome::Waiting { wait } => wait.key == operation_id,
+                ActiveNodeOutcome::Unknown {
+                    operation_id: active_operation,
+                    ..
+                } => active_operation == &operation_id,
+                ActiveNodeOutcome::InFlight => false,
+            });
+        if expected.as_deref() != Some(operation_id.as_str()) && !active_match {
+            let _ = self.idempotency.release_lease(&lease).await;
             return Err(RuntimeError::NodeFailed {
                 node: checkpoint.run_id,
                 message: "resolution operation id does not match checkpoint".into(),
             });
         }
+        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let result = match self
             .runtime
             .resume_from_checkpoint_with_resolution(
                 checkpoint,
+                operation_id.clone(),
                 output,
                 &CancellationHandle::new(),
                 false,
@@ -783,27 +1905,25 @@ where
         {
             Ok(result) => result,
             Err(error) => {
-                let _ = self.idempotency.release(&idempotency_key).await;
+                if let Some(stop) = renewal_stop.as_ref() {
+                    stop.cancel();
+                }
+                let _ = self.idempotency.release_lease(&lease).await;
                 return Err(error);
             }
         };
-        if let Some(store) = &self.event_store {
-            for event in &result.events {
-                if let Err(error) = store.append(event.clone()).await {
-                    let _ = self.idempotency.release(&idempotency_key).await;
-                    return Err(RuntimeError::NodeFailed {
-                        node: result.run_id.clone(),
-                        message: error.to_string(),
-                    });
-                }
-            }
-        }
         if let Err(error) = self
-            .idempotency
-            .put(idempotency_key.clone(), result.clone())
+            .stop_idempotency_lease_renewal(renewal_stop, &lease)
             .await
         {
-            let _ = self.idempotency.release(&idempotency_key).await;
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(RuntimeError::NodeFailed {
+                node: result.run_id.clone(),
+                message: error.to_string(),
+            });
+        }
+        if let Err(error) = self.idempotency.put_lease(&lease, result.clone()).await {
+            let _ = self.idempotency.release_lease(&lease).await;
             return Err(RuntimeError::NodeFailed {
                 node: result.run_id.clone(),
                 message: error.to_string(),
@@ -834,6 +1954,7 @@ fn make_checkpoint(
     terminal: &[(String, OrchestrationValue)],
     events: &[OrchestrationEvent],
     steps: u32,
+    fencing_token: u64,
     active_nodes: Vec<ActiveNode>,
     status: CheckpointStatus,
     output: Option<OrchestrationValue>,
@@ -843,6 +1964,8 @@ fn make_checkpoint(
         flow_id: flow.id.clone(),
         flow_version: flow.version,
         state: state.clone(),
+        checkpoint_version: 0,
+        fencing_token,
         output,
         steps,
         completed: matches!(status, CheckpointStatus::Completed),
@@ -858,15 +1981,22 @@ fn make_checkpoint(
 
 async fn persist_checkpoint(
     store: &Arc<dyn CheckpointStore>,
-    checkpoint: RunCheckpoint,
+    mut checkpoint: RunCheckpoint,
+    revision: &mut u64,
 ) -> Result<(), RuntimeError> {
+    let expected = *revision;
+    checkpoint.checkpoint_version = expected.saturating_add(1);
+    let run_id = checkpoint.run_id.clone();
+    let fencing_token = checkpoint.fencing_token;
     store
-        .save(checkpoint)
+        .compare_and_set_fenced(&run_id, expected, fencing_token, checkpoint)
         .await
         .map_err(|error| RuntimeError::NodeFailed {
             node: "durable-checkpoint".into(),
             message: error.to_string(),
-        })
+        })?;
+    *revision = expected.saturating_add(1);
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -941,6 +2071,13 @@ impl CancellationHandle {
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.sender.subscribe()
     }
+
+    /// Wait until cancellation is true without missing a cancellation that
+    /// happened before the receiver was created.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
 }
 
 #[derive(Clone)]
@@ -983,6 +2120,971 @@ pub struct RunResult {
     pub events: Vec<OrchestrationEvent>,
 }
 
+/// Public control-plane identifiers.  They are aliases on purpose so HTTP,
+/// Actor, Scheme and Rust frontends can share one wire shape without pulling
+/// a transport crate into the runtime.
+pub type TenantId = String;
+pub type RuntimeId = String;
+pub type RunId = String;
+pub type IdempotencyKey = String;
+pub type OperationId = String;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RunStatus {
+    #[default]
+    Accepted,
+    Running,
+    Waiting,
+    Unknown,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunRequest {
+    pub request_id: String,
+    pub tenant_id: TenantId,
+    pub application_id: String,
+    pub runtime_id: RuntimeId,
+    pub flow_id: String,
+    pub flow_version: u64,
+    pub run_id: Option<RunId>,
+    pub input: OrchestrationValue,
+    pub metadata: Metadata,
+    pub trace: TraceContext,
+    pub deadline_unix_ms: Option<u64>,
+    pub budget: BudgetSnapshot,
+    pub capabilities: CapabilitySet,
+    pub priority: i32,
+    pub idempotency_key: Option<IdempotencyKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunAccepted {
+    pub run_id: RunId,
+    pub status: RunStatus,
+    pub checkpoint_version: u64,
+    pub event_sequence: u64,
+    pub deduplicated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalEvent {
+    pub event_id: String,
+    pub tenant_id: TenantId,
+    pub event_type: String,
+    pub correlation_key: String,
+    pub payload: OrchestrationValue,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum HumanTaskDecision {
+    Approve { output: OrchestrationValue },
+    Reject { output: OrchestrationValue },
+    Cancel,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum RunCommand {
+    Start(RunRequest),
+    Cancel {
+        run_id: RunId,
+        reason: String,
+    },
+    Pause {
+        run_id: RunId,
+        reason: String,
+    },
+    Resume {
+        run_id: RunId,
+    },
+    Resolve {
+        run_id: RunId,
+        operation_id: OperationId,
+        output: OrchestrationValue,
+        idempotency_key: IdempotencyKey,
+    },
+    AcceptExternalEvent {
+        run_id: RunId,
+        event: ExternalEvent,
+    },
+    CompleteHumanTask {
+        task_id: String,
+        decision: HumanTaskDecision,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CommandEnvelope {
+    pub command_id: String,
+    pub tenant_id: TenantId,
+    pub actor_id: String,
+    pub trace: TraceContext,
+    pub deadline_unix_ms: Option<u64>,
+    pub command: RunCommand,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CommandResult {
+    pub command_id: String,
+    pub run_id: RunId,
+    pub status: RunStatus,
+    pub checkpoint_version: u64,
+    pub event_sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StructuredError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveNodeInspection {
+    pub node_id: String,
+    pub step_id: String,
+    pub outcome: ActiveNodeOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeaseSnapshot {
+    pub owner: String,
+    pub fencing_token: u64,
+    pub expires_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunInspection {
+    pub checkpoint: RunCheckpoint,
+    pub active_nodes: Vec<ActiveNodeInspection>,
+    pub recent_events: Vec<OrchestrationEvent>,
+    pub queue_position: Option<u64>,
+    pub lease: Option<LeaseSnapshot>,
+    pub last_error: Option<StructuredError>,
+}
+
+#[derive(Debug, Error)]
+pub enum ControlPlaneError {
+    #[error("control-plane command rejected: {0}")]
+    Rejected(String),
+    #[error("control-plane command timed out")]
+    DeadlineExceeded,
+    #[error("control-plane run not found: {0}")]
+    RunNotFound(String),
+    #[error("control-plane idempotency conflict: {0}")]
+    IdempotencyConflict(String),
+    #[error("control-plane durable error: {0}")]
+    Durable(String),
+}
+
+/// Transport-neutral command and inspection boundary.  Implementations must
+/// use durable state as the source of truth for inspection and command
+/// deduplication.
+#[async_trait]
+pub trait OrchestrationControlPlane: Send + Sync {
+    async fn submit(&self, command: CommandEnvelope) -> Result<CommandResult, ControlPlaneError>;
+    async fn inspect(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunInspection, ControlPlaneError>;
+    async fn events(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<OrchestrationEvent>, ControlPlaneError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerDescriptor {
+    pub worker_id: String,
+    pub runtime_ids: BTreeSet<String>,
+    pub node_kinds: BTreeSet<String>,
+    pub resource_classes: BTreeSet<String>,
+    pub max_concurrency: u32,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkItem {
+    pub work_id: String,
+    pub tenant_id: TenantId,
+    pub run_id: RunId,
+    pub checkpoint_version: u64,
+    pub node: NodeSpec,
+    pub context: NodeContext,
+    pub fencing_token: u64,
+    pub lease_expires_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WorkResult {
+    pub work_id: String,
+    pub run_id: RunId,
+    pub expected_checkpoint_version: u64,
+    pub fencing_token: u64,
+    pub outcome: NodeOutcome,
+    pub events: Vec<OrchestrationEvent>,
+    pub usage: BudgetDelta,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BudgetDelta {
+    pub steps: u32,
+    pub wall_time_ms: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error("worker queue rejected request: {0}")]
+    Rejected(String),
+    #[error("worker item is not owned by this lease")]
+    StaleWorker,
+    #[error("worker queue store failed: {0}")]
+    Store(String),
+}
+
+#[async_trait]
+pub trait WorkerQueue: Send + Sync {
+    async fn poll(
+        &self,
+        descriptor: &WorkerDescriptor,
+        limit: usize,
+    ) -> Result<Vec<WorkItem>, WorkerError>;
+    async fn ack(&self, work_id: &str, fencing_token: u64) -> Result<(), WorkerError>;
+    async fn nack(
+        &self,
+        work_id: &str,
+        fencing_token: u64,
+        reason: String,
+    ) -> Result<(), WorkerError>;
+
+    /// Extends an active worker lease and returns the updated work item.
+    /// Implementations must reject expired or superseded fencing tokens.
+    async fn renew(
+        &self,
+        work_id: &str,
+        fencing_token: u64,
+        ttl_ms: u64,
+    ) -> Result<WorkItem, WorkerError> {
+        let _ = (work_id, fencing_token, ttl_ms);
+        Err(WorkerError::Rejected(
+            "worker queue does not support lease renewal".into(),
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetentionPolicy {
+    pub event_days: u32,
+    pub checkpoint_days: u32,
+    pub outbox_days: u32,
+    pub unknown_days: u32,
+    pub audit_days: u32,
+    pub archive_uri: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedWork {
+    item: WorkItem,
+    claimed_by: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ClaimedWork {
+    worker_id: String,
+    fencing_token: u64,
+    expires_unix_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct MemoryWorkerQueue {
+    queue: Arc<Mutex<Vec<QueuedWork>>>,
+    claims: Arc<Mutex<HashMap<String, ClaimedWork>>>,
+    next_fencing_token: Arc<AtomicU64>,
+    lease_ttl_ms: u64,
+}
+
+impl Default for MemoryWorkerQueue {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(Vec::new())),
+            claims: Arc::new(Mutex::new(HashMap::new())),
+            next_fencing_token: Arc::new(AtomicU64::new(0)),
+            lease_ttl_ms: 30_000,
+        }
+    }
+}
+
+impl MemoryWorkerQueue {
+    /// Configures the default lease duration used by `poll`.
+    pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = ttl_ms.max(1);
+        self
+    }
+}
+
+impl MemoryWorkerQueue {
+    pub async fn enqueue(&self, item: WorkItem) -> Result<(), WorkerError> {
+        let claims = self.claims.lock().await;
+        if claims.contains_key(&item.work_id) {
+            return Err(WorkerError::Rejected("work id already exists".into()));
+        }
+        drop(claims);
+        let mut queue = self.queue.lock().await;
+        if queue.iter().any(|entry| entry.item.work_id == item.work_id) {
+            return Err(WorkerError::Rejected("work id already exists".into()));
+        }
+        queue.push(QueuedWork {
+            item,
+            claimed_by: None,
+        });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WorkerQueue for MemoryWorkerQueue {
+    async fn poll(
+        &self,
+        descriptor: &WorkerDescriptor,
+        limit: usize,
+    ) -> Result<Vec<WorkItem>, WorkerError> {
+        if descriptor.worker_id.trim().is_empty() || descriptor.max_concurrency == 0 {
+            return Err(WorkerError::Rejected(
+                "worker id and max_concurrency are required".into(),
+            ));
+        }
+        let now = now_unix_ms();
+        let mut claims = self.claims.lock().await;
+        let expired = claims
+            .iter()
+            .filter(|(_, claim)| claim.expires_unix_ms <= now)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for work_id in &expired {
+            claims.remove(work_id);
+        }
+        if !expired.is_empty() {
+            let mut queue = self.queue.lock().await;
+            for queued in queue.iter_mut() {
+                if expired
+                    .iter()
+                    .any(|work_id| work_id == &queued.item.work_id)
+                {
+                    queued.claimed_by = None;
+                }
+            }
+        }
+        let active = claims
+            .values()
+            .filter(|claim| claim.worker_id == descriptor.worker_id)
+            .count();
+        let capacity = (descriptor.max_concurrency as usize)
+            .saturating_sub(active)
+            .min(limit);
+        if capacity == 0 {
+            return Ok(Vec::new());
+        }
+        let mut queue = self.queue.lock().await;
+        let mut result = Vec::new();
+        for queued in queue.iter_mut() {
+            if result.len() >= capacity || queued.claimed_by.is_some() {
+                continue;
+            }
+            let matches_runtime = descriptor.runtime_ids.is_empty()
+                || descriptor
+                    .runtime_ids
+                    .contains(&queued.item.context.runtime_id);
+            let matches_node = descriptor.node_kinds.is_empty()
+                || descriptor.node_kinds.contains(&queued.item.node.kind);
+            if !matches_runtime || !matches_node {
+                continue;
+            }
+            let token = self.next_fencing_token.fetch_add(1, Ordering::Relaxed) + 1;
+            let expires = now.saturating_add(self.lease_ttl_ms);
+            queued.claimed_by = Some(descriptor.worker_id.clone());
+            queued.item.fencing_token = token;
+            queued.item.lease_expires_unix_ms = expires;
+            claims.insert(
+                queued.item.work_id.clone(),
+                ClaimedWork {
+                    worker_id: descriptor.worker_id.clone(),
+                    fencing_token: token,
+                    expires_unix_ms: expires,
+                },
+            );
+            result.push(queued.item.clone());
+        }
+        Ok(result)
+    }
+
+    async fn ack(&self, work_id: &str, fencing_token: u64) -> Result<(), WorkerError> {
+        let mut claims = self.claims.lock().await;
+        let expired = claims
+            .get(work_id)
+            .map(|claim| claim.expires_unix_ms <= now_unix_ms())
+            .ok_or(WorkerError::StaleWorker)?;
+        let token_matches = claims
+            .get(work_id)
+            .is_some_and(|claim| claim.fencing_token == fencing_token);
+        if !token_matches || expired {
+            if expired {
+                claims.remove(work_id);
+                drop(claims);
+                if let Some(entry) = self
+                    .queue
+                    .lock()
+                    .await
+                    .iter_mut()
+                    .find(|entry| entry.item.work_id == work_id)
+                {
+                    entry.claimed_by = None;
+                }
+            }
+            return Err(WorkerError::StaleWorker);
+        }
+        claims.remove(work_id);
+        drop(claims);
+        self.queue
+            .lock()
+            .await
+            .retain(|entry| entry.item.work_id != work_id);
+        Ok(())
+    }
+
+    async fn nack(
+        &self,
+        work_id: &str,
+        fencing_token: u64,
+        _reason: String,
+    ) -> Result<(), WorkerError> {
+        let mut claims = self.claims.lock().await;
+        let expired = claims
+            .get(work_id)
+            .map(|claim| claim.expires_unix_ms <= now_unix_ms())
+            .ok_or(WorkerError::StaleWorker)?;
+        let token_matches = claims
+            .get(work_id)
+            .is_some_and(|claim| claim.fencing_token == fencing_token);
+        if !token_matches || expired {
+            if expired {
+                claims.remove(work_id);
+                drop(claims);
+                if let Some(entry) = self
+                    .queue
+                    .lock()
+                    .await
+                    .iter_mut()
+                    .find(|entry| entry.item.work_id == work_id)
+                {
+                    entry.claimed_by = None;
+                }
+            }
+            return Err(WorkerError::StaleWorker);
+        }
+        claims.remove(work_id);
+        drop(claims);
+        if let Some(entry) = self
+            .queue
+            .lock()
+            .await
+            .iter_mut()
+            .find(|entry| entry.item.work_id == work_id)
+        {
+            entry.claimed_by = None;
+        }
+        Ok(())
+    }
+
+    async fn renew(
+        &self,
+        work_id: &str,
+        fencing_token: u64,
+        ttl_ms: u64,
+    ) -> Result<WorkItem, WorkerError> {
+        let now = now_unix_ms();
+        let expires = now.saturating_add(ttl_ms.max(1));
+        let mut claims = self.claims.lock().await;
+        let expired = claims
+            .get(work_id)
+            .map(|claim| claim.expires_unix_ms <= now)
+            .ok_or(WorkerError::StaleWorker)?;
+        let token_matches = claims
+            .get(work_id)
+            .is_some_and(|claim| claim.fencing_token == fencing_token);
+        if !token_matches || expired {
+            if expired {
+                claims.remove(work_id);
+                if let Some(entry) = self
+                    .queue
+                    .lock()
+                    .await
+                    .iter_mut()
+                    .find(|entry| entry.item.work_id == work_id)
+                {
+                    entry.claimed_by = None;
+                }
+            }
+            return Err(WorkerError::StaleWorker);
+        }
+        claims
+            .get_mut(work_id)
+            .expect("claim checked above")
+            .expires_unix_ms = expires;
+        let mut queue = self.queue.lock().await;
+        let entry = queue
+            .iter_mut()
+            .find(|entry| entry.item.work_id == work_id)
+            .ok_or_else(|| WorkerError::Store("claimed work item is missing".into()))?;
+        entry.item.lease_expires_unix_ms = expires;
+        Ok(entry.item.clone())
+    }
+}
+
+/// Deterministic in-process control plane used by examples, conformance tests
+/// and embedded deployments. It follows the same command ledger, idempotency,
+/// cancellation and checkpoint semantics as a service-backed control plane.
+/// A production deployment should replace the stores with a DurableMultiWriter
+/// implementation while retaining this trait boundary.
+#[derive(Clone)]
+pub struct MemoryControlPlane {
+    runtime: Arc<InlineRuntime>,
+    checkpoints: Arc<MemoryCheckpointStore>,
+    idempotency: Arc<MemoryIdempotencyStore>,
+    idempotency_lease_ttl_ms: u64,
+    commands: Arc<Mutex<HashMap<String, (TenantId, CommandResult)>>>,
+    cancellations: Arc<Mutex<HashMap<RunId, CancellationHandle>>>,
+    tenants: Arc<Mutex<HashMap<RunId, TenantId>>>,
+    external_events: Arc<Mutex<Vec<(RunId, ExternalEvent)>>>,
+    human_decisions: Arc<Mutex<HashMap<String, HumanTaskDecision>>>,
+}
+
+impl MemoryControlPlane {
+    pub fn new(runtime: InlineRuntime) -> Self {
+        Self {
+            runtime: Arc::new(runtime),
+            checkpoints: Arc::new(MemoryCheckpointStore::default()),
+            idempotency: Arc::new(MemoryIdempotencyStore::default()),
+            idempotency_lease_ttl_ms: 60_000,
+            commands: Arc::new(Mutex::new(HashMap::new())),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            tenants: Arc::new(Mutex::new(HashMap::new())),
+            external_events: Arc::new(Mutex::new(Vec::new())),
+            human_decisions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn runtime(&self) -> &Arc<InlineRuntime> {
+        &self.runtime
+    }
+
+    /// Configures the lease TTL used while an admitted Start command runs.
+    /// The control plane renews the lease at half this interval, so a long
+    /// workflow cannot be admitted a second time merely because it exceeded
+    /// the default in-memory TTL.
+    pub fn with_idempotency_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.idempotency_lease_ttl_ms = ttl_ms.max(2);
+        self.idempotency = Arc::new(
+            (*self.idempotency)
+                .clone()
+                .with_lease_ttl_ms(self.idempotency_lease_ttl_ms),
+        );
+        self
+    }
+
+    async fn remember_command(&self, tenant_id: &str, result: CommandResult) {
+        self.commands
+            .lock()
+            .await
+            .insert(result.command_id.clone(), (tenant_id.to_owned(), result));
+    }
+
+    async fn ensure_run_tenant(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<(), ControlPlaneError> {
+        if self.tenants.lock().await.get(run_id).map(String::as_str) == Some(tenant_id) {
+            Ok(())
+        } else {
+            Err(ControlPlaneError::RunNotFound(run_id.to_owned()))
+        }
+    }
+
+    async fn run_start(&self, request: RunRequest) -> Result<CommandResult, ControlPlaneError> {
+        if request.application_id != self.runtime.application_id()
+            || request.runtime_id != self.runtime.runtime_id()
+            || request.flow_id != self.runtime.flow().id
+            || request.flow_version != self.runtime.flow().version
+        {
+            return Err(ControlPlaneError::Rejected(
+                "run request does not match the admitted runtime/flow version".into(),
+            ));
+        }
+        if let Some(capability) = request
+            .capabilities
+            .names
+            .iter()
+            .find(|capability| !self.runtime.capabilities().allows(capability))
+        {
+            return Err(ControlPlaneError::Rejected(format!(
+                "run request capability is not granted by runtime: {capability}"
+            )));
+        }
+        if request.budget.max_steps == 0 || request.budget.max_wall_time_ms == 0 {
+            return Err(ControlPlaneError::Rejected(
+                "run request budget must have non-zero limits".into(),
+            ));
+        }
+        if let Some(deadline) = request.deadline_unix_ms {
+            if deadline <= now_unix_ms() {
+                return Err(ControlPlaneError::DeadlineExceeded);
+            }
+        }
+        let run_id = request
+            .run_id
+            .clone()
+            .unwrap_or_else(|| request.request_id.clone());
+        let key = request
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| request.request_id.clone());
+        let key = scoped_idempotency_key(&request.tenant_id, &key);
+        if let Some(existing) = self
+            .idempotency
+            .get(&key)
+            .await
+            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+        {
+            if existing.run_id != run_id {
+                return Err(ControlPlaneError::IdempotencyConflict(key));
+            }
+            let checkpoint_version = self
+                .checkpoints
+                .load(&run_id)
+                .await
+                .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+                .map(|checkpoint| checkpoint.checkpoint_version)
+                .unwrap_or(0);
+            return Ok(CommandResult {
+                command_id: request.request_id,
+                run_id,
+                status: RunStatus::Completed,
+                checkpoint_version,
+                event_sequence: existing.events.len() as u64,
+            });
+        }
+        let Some(lease) = self
+            .idempotency
+            .claim_lease(&key)
+            .await
+            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+        else {
+            return Err(ControlPlaneError::Rejected(
+                "idempotency key is already in flight".into(),
+            ));
+        };
+        let cancellation = CancellationHandle::new();
+        self.cancellations
+            .lock()
+            .await
+            .insert(run_id.clone(), cancellation.clone());
+        self.tenants
+            .lock()
+            .await
+            .insert(run_id.clone(), request.tenant_id.clone());
+        let runtime = self.runtime.clone();
+        let checkpoints = self.checkpoints.clone();
+        let idempotency = self.idempotency.clone();
+        let cancellations = self.cancellations.clone();
+        let idempotency_lease_ttl_ms = self.idempotency_lease_ttl_ms;
+        let run_id_for_task = run_id.clone();
+        let request_id_for_task = request.request_id.clone();
+        let context = RunContextOverrides {
+            tenant_id: request.tenant_id,
+            trace: request.trace,
+            deadline_unix_ms: request.deadline_unix_ms,
+            capabilities: Some(request.capabilities.clone()),
+            fencing_token: 0,
+            initial_state: None,
+            metadata: request.metadata,
+        };
+        let renewal_stop = CancellationHandle::new();
+        let renewal_stop_for_worker = renewal_stop.clone();
+        let renewal_store = idempotency.clone();
+        let renewal_lease = lease.clone();
+        let lease_for_task = lease.clone();
+        tokio_orchestration::spawn(async move {
+            let interval = Duration::from_millis((idempotency_lease_ttl_ms / 2).max(1));
+            loop {
+                tokio_orchestration::select! {
+                    _ = renewal_stop_for_worker.cancelled() => break,
+                    _ = tokio_orchestration::time::sleep(interval) => {
+                        if renewal_store.renew_lease(&renewal_lease, idempotency_lease_ttl_ms).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio_orchestration::spawn(async move {
+            let result = runtime
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    run_id_for_task.clone(),
+                    request.input,
+                    &cancellation,
+                    true,
+                    request.budget,
+                    context,
+                    checkpoints,
+                )
+                .await;
+            renewal_stop.cancel();
+            if let Ok(result) = result {
+                let _ = idempotency.put_lease(&lease_for_task, result).await;
+            } else {
+                let _ = idempotency.release_lease(&lease_for_task).await;
+            }
+            cancellations.lock().await.remove(&run_id_for_task);
+        });
+        Ok(CommandResult {
+            command_id: request_id_for_task,
+            run_id,
+            status: RunStatus::Accepted,
+            checkpoint_version: 0,
+            event_sequence: 0,
+        })
+    }
+}
+
+#[async_trait]
+impl OrchestrationControlPlane for MemoryControlPlane {
+    async fn submit(&self, envelope: CommandEnvelope) -> Result<CommandResult, ControlPlaneError> {
+        if envelope.command_id.trim().is_empty() || envelope.tenant_id.trim().is_empty() {
+            return Err(ControlPlaneError::Rejected(
+                "command_id and tenant_id are required".into(),
+            ));
+        }
+        if let Some((owner_tenant, result)) = self
+            .commands
+            .lock()
+            .await
+            .get(&envelope.command_id)
+            .cloned()
+        {
+            if owner_tenant != envelope.tenant_id {
+                return Err(ControlPlaneError::Rejected(
+                    "command id is already owned by another tenant".into(),
+                ));
+            }
+            return Ok(result);
+        }
+        if let Some(deadline) = envelope.deadline_unix_ms {
+            if deadline <= now_unix_ms() {
+                return Err(ControlPlaneError::DeadlineExceeded);
+            }
+        }
+        let result = match envelope.command {
+            RunCommand::Start(mut request) => {
+                request.request_id = envelope.command_id.clone();
+                request.tenant_id = envelope.tenant_id.clone();
+                self.run_start(request).await?
+            }
+            RunCommand::Cancel { run_id, .. } => {
+                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                let handle = self
+                    .cancellations
+                    .lock()
+                    .await
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                handle.cancel();
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id,
+                    status: RunStatus::Cancelled,
+                    checkpoint_version: 0,
+                    event_sequence: 0,
+                }
+            }
+            RunCommand::Pause { run_id, .. } => {
+                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id,
+                    status: RunStatus::Paused,
+                    checkpoint_version: 0,
+                    event_sequence: 0,
+                }
+            }
+            RunCommand::Resume { run_id } => {
+                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                let checkpoint = self
+                    .checkpoints
+                    .load(&run_id)
+                    .await
+                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+                    .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                let cancellation = CancellationHandle::new();
+                self.cancellations
+                    .lock()
+                    .await
+                    .insert(run_id.clone(), cancellation.clone());
+                let runtime = self.runtime.clone();
+                let checkpoints = self.checkpoints.clone();
+                let cancellations = self.cancellations.clone();
+                let task_run_id = run_id.clone();
+                tokio_orchestration::spawn(async move {
+                    let _ = runtime
+                        .resume_from_checkpoint(checkpoint, &cancellation, true, checkpoints)
+                        .await;
+                    cancellations.lock().await.remove(&task_run_id);
+                });
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id,
+                    status: RunStatus::Accepted,
+                    checkpoint_version: 0,
+                    event_sequence: 0,
+                }
+            }
+            RunCommand::Resolve {
+                run_id,
+                operation_id,
+                output,
+                idempotency_key,
+            } => {
+                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                let checkpoint = self
+                    .checkpoints
+                    .load(&run_id)
+                    .await
+                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+                    .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                let result = self
+                    .runtime
+                    .resume_from_checkpoint_with_resolution(
+                        checkpoint,
+                        operation_id,
+                        output,
+                        &CancellationHandle::new(),
+                        true,
+                        self.checkpoints.clone(),
+                    )
+                    .await
+                    .map_err(|error| ControlPlaneError::Rejected(error.to_string()))?;
+                self.idempotency
+                    .put(idempotency_key, result.clone())
+                    .await
+                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id,
+                    status: RunStatus::Completed,
+                    checkpoint_version: self
+                        .checkpoints
+                        .load(&result.run_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|checkpoint| checkpoint.checkpoint_version)
+                        .unwrap_or(0),
+                    event_sequence: result.events.len() as u64,
+                }
+            }
+            RunCommand::AcceptExternalEvent { run_id, event } => {
+                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                if event.tenant_id != envelope.tenant_id {
+                    return Err(ControlPlaneError::Rejected(
+                        "external event tenant does not match command tenant".into(),
+                    ));
+                }
+                self.external_events
+                    .lock()
+                    .await
+                    .push((run_id.clone(), event));
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id,
+                    status: RunStatus::Waiting,
+                    checkpoint_version: 0,
+                    event_sequence: 0,
+                }
+            }
+            RunCommand::CompleteHumanTask { task_id, decision } => {
+                self.human_decisions.lock().await.insert(task_id, decision);
+                CommandResult {
+                    command_id: envelope.command_id.clone(),
+                    run_id: String::new(),
+                    status: RunStatus::Accepted,
+                    checkpoint_version: 0,
+                    event_sequence: 0,
+                }
+            }
+        };
+        let mut result = result;
+        result.command_id = envelope.command_id;
+        self.remember_command(&envelope.tenant_id, result.clone())
+            .await;
+        Ok(result)
+    }
+
+    async fn inspect(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunInspection, ControlPlaneError> {
+        self.ensure_run_tenant(tenant_id, run_id).await?;
+        let checkpoint = self
+            .checkpoints
+            .load(run_id)
+            .await
+            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.into()))?;
+        let active_nodes = checkpoint
+            .active_nodes
+            .iter()
+            .map(|active| ActiveNodeInspection {
+                node_id: active.node.id.clone(),
+                step_id: active.context.step_id.clone(),
+                outcome: active.outcome.clone(),
+            })
+            .collect();
+        Ok(RunInspection {
+            recent_events: checkpoint.events.clone(),
+            checkpoint,
+            active_nodes,
+            queue_position: None,
+            lease: None,
+            last_error: None,
+        })
+    }
+
+    async fn events(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<OrchestrationEvent>, ControlPlaneError> {
+        let inspection = self.inspect(tenant_id, run_id).await?;
+        Ok(inspection
+            .recent_events
+            .into_iter()
+            .skip(after_sequence as usize)
+            .take(limit)
+            .collect())
+    }
+}
+
 #[derive(Clone)]
 pub struct InlineRuntime {
     application_id: String,
@@ -993,6 +3095,7 @@ pub struct InlineRuntime {
     event_store: Option<Arc<dyn EventStore>>,
     value_limits: ValueLimits,
     capabilities: CapabilitySet,
+    dispatcher: Arc<dyn ExecutionDispatcher>,
 }
 
 impl InlineRuntime {
@@ -1015,6 +3118,7 @@ impl InlineRuntime {
             event_store: None,
             value_limits: ValueLimits::default(),
             capabilities: CapabilitySet::default(),
+            dispatcher: Arc::new(DefaultExecutionDispatcher),
         })
     }
 
@@ -1043,6 +3147,11 @@ impl InlineRuntime {
         self
     }
 
+    pub fn with_dispatcher(mut self, dispatcher: Arc<dyn ExecutionDispatcher>) -> Self {
+        self.dispatcher = dispatcher;
+        self
+    }
+
     pub fn flow(&self) -> &FlowDefinition {
         &self.flow
     }
@@ -1053,6 +3162,11 @@ impl InlineRuntime {
 
     pub fn application_id(&self) -> &str {
         &self.application_id
+    }
+
+    /// Returns the capabilities admitted for this runtime instance.
+    pub fn capabilities(&self) -> &CapabilitySet {
+        &self.capabilities
     }
 
     pub async fn run(
@@ -1193,6 +3307,48 @@ impl InlineRuntime {
         .await
     }
 
+    /// Context-aware run admission with a checkpoint store. This is the
+    /// service/control-plane entry point because it preserves tenant, trace,
+    /// deadline and metadata while making the first state transition durable.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_cancel_and_budget_context_and_checkpoint(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        budget: BudgetSnapshot,
+        context: RunContextOverrides,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Result<RunResult, RuntimeError> {
+        if budget.max_steps == 0 || budget.max_wall_time_ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "run budget max_steps and max_wall_time_ms must be non-zero".into(),
+            ));
+        }
+        if budget.max_steps > self.flow.policies.max_steps
+            || budget.max_wall_time_ms > self.flow.policies.max_wall_time_ms
+            || budget.consumed_steps > budget.max_steps
+            || budget.consumed_wall_time_ms > budget.max_wall_time_ms
+        {
+            return Err(RuntimeError::InvalidInput(
+                "run budget exceeds flow policy or has invalid consumption".into(),
+            ));
+        }
+        self.run_internal(
+            run_id.into(),
+            input,
+            cancellation,
+            parallel,
+            None,
+            Some(store),
+            None,
+            Some(budget),
+            Some(context),
+        )
+        .await
+    }
+
     pub async fn run_with_checkpoint_store(
         &self,
         run_id: impl Into<String>,
@@ -1226,6 +3382,7 @@ impl InlineRuntime {
             .input
             .clone()
             .unwrap_or_else(|| checkpoint.state.value.clone());
+        let context = context_from_checkpoint(&checkpoint);
         self.run_internal(
             checkpoint.run_id.clone(),
             input,
@@ -1235,7 +3392,7 @@ impl InlineRuntime {
             Some(store),
             None,
             None,
-            None,
+            Some(context),
         )
         .await
     }
@@ -1246,6 +3403,7 @@ impl InlineRuntime {
     pub async fn resume_from_checkpoint_with_resolution(
         &self,
         checkpoint: RunCheckpoint,
+        operation_id: impl Into<String>,
         resolved_output: OrchestrationValue,
         cancellation: &CancellationHandle,
         parallel: bool,
@@ -1255,6 +3413,7 @@ impl InlineRuntime {
             .input
             .clone()
             .unwrap_or_else(|| checkpoint.state.value.clone());
+        let context = context_from_checkpoint(&checkpoint);
         self.run_internal(
             checkpoint.run_id.clone(),
             input,
@@ -1262,9 +3421,9 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
-            Some(resolved_output),
+            Some((operation_id.into(), resolved_output)),
             None,
-            None,
+            Some(context),
         )
         .await
     }
@@ -1278,7 +3437,7 @@ impl InlineRuntime {
         parallel: bool,
         initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
-        resolution: Option<OrchestrationValue>,
+        resolution: Option<(String, OrchestrationValue)>,
         budget_override: Option<BudgetSnapshot>,
         context_overrides: Option<RunContextOverrides>,
     ) -> Result<RunResult, RuntimeError> {
@@ -1299,6 +3458,14 @@ impl InlineRuntime {
             .map(|budget| budget.consumed_wall_time_ms)
             .unwrap_or(0);
         if let Some(checkpoint) = &initial_checkpoint {
+            if checkpoint.flow_id != self.flow.id || checkpoint.flow_version != self.flow.version {
+                return Err(RuntimeError::CheckpointFlowMismatch {
+                    expected_id: self.flow.id.clone(),
+                    expected_version: self.flow.version,
+                    actual_id: checkpoint.flow_id.clone(),
+                    actual_version: checkpoint.flow_version,
+                });
+            }
             match &checkpoint.status {
                 CheckpointStatus::Waiting { node_id, wait } if resolution.is_none() => {
                     return Err(RuntimeError::Waiting {
@@ -1346,15 +3513,37 @@ impl InlineRuntime {
             .input_schema
             .validate(&input)
             .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        self.flow
-            .state_schema
-            .validate(&input)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
 
         let started_at = Instant::now();
         let budget_remaining_ms = max_wall_time_ms.saturating_sub(consumed_wall_time_ms);
         let now_ms = now_unix_ms();
         let context_overrides = context_overrides.unwrap_or_default();
+        if let Some(capability) = context_overrides
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| {
+                capabilities
+                    .names
+                    .iter()
+                    .find(|capability| !self.capabilities.allows(capability))
+            })
+        {
+            return Err(RuntimeError::InvalidInput(format!(
+                "run capability is not granted by runtime: {capability}"
+            )));
+        }
+        let run_capabilities = context_overrides
+            .capabilities
+            .clone()
+            .unwrap_or_else(|| self.capabilities.clone());
+        let fencing_token = if context_overrides.fencing_token != 0 {
+            context_overrides.fencing_token
+        } else {
+            initial_checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.fencing_token)
+                .unwrap_or(0)
+        };
         let effective_remaining_ms = context_overrides
             .deadline_unix_ms
             .map(|deadline| budget_remaining_ms.min(deadline.saturating_sub(now_ms)))
@@ -1376,7 +3565,18 @@ impl InlineRuntime {
         let mut state = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.state.clone())
-            .unwrap_or_else(|| RunState::new(input.clone()));
+            .unwrap_or_else(|| {
+                RunState::new(
+                    context_overrides
+                        .initial_state
+                        .clone()
+                        .unwrap_or_else(|| input.clone()),
+                )
+            });
+        self.flow
+            .state_schema
+            .validate(&state.value)
+            .map_err(|error| RuntimeError::InvalidInput(format!("initial state: {error}")))?;
         let mut terminal = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.terminal.clone())
@@ -1389,6 +3589,14 @@ impl InlineRuntime {
             .as_ref()
             .map(|checkpoint| checkpoint.completed_nodes.clone())
             .unwrap_or_default();
+        let mut active_nodes = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.active_nodes.clone())
+            .unwrap_or_default();
+        let mut checkpoint_revision = initial_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.checkpoint_version)
+            .unwrap_or(0);
         let mut steps = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.steps)
@@ -1408,15 +3616,35 @@ impl InlineRuntime {
             )
             .await?;
         }
-        if let Some(resolved_output) = resolution {
-            let active = initial_checkpoint
-                .as_ref()
-                .and_then(|checkpoint| checkpoint.active_nodes.first())
-                .cloned()
+        let has_resolution = resolution.is_some();
+        if let Some((operation_id, resolved_output)) = resolution {
+            let active_index = active_nodes
+                .iter()
+                .position(|active| match &active.outcome {
+                    ActiveNodeOutcome::Waiting { wait } => wait.key == operation_id,
+                    ActiveNodeOutcome::Unknown {
+                        operation_id: active_operation,
+                        ..
+                    } => active_operation == &operation_id,
+                    ActiveNodeOutcome::InFlight => {
+                        initial_checkpoint.as_ref().is_some_and(|checkpoint| {
+                            matches!(
+                                &checkpoint.status,
+                                CheckpointStatus::Waiting { ref wait, .. }
+                                    if wait.key == operation_id
+                            ) || matches!(
+                                checkpoint.status,
+                                CheckpointStatus::Unknown { operation_id: ref active_operation, .. }
+                                    if active_operation == &operation_id
+                            )
+                        })
+                    }
+                })
                 .ok_or_else(|| RuntimeError::NodeFailed {
                     node: run_id.clone(),
-                    message: "resolution requires an active checkpoint node".into(),
+                    message: "resolution operation id does not match active checkpoint node".into(),
                 })?;
+            let active = active_nodes.remove(active_index);
             active
                 .node
                 .output_schema
@@ -1466,6 +3694,65 @@ impl InlineRuntime {
                 terminal.push((active.node.id, resolved_output));
             }
         }
+        if has_resolution && !active_nodes.is_empty() {
+            let (status, error) = active_nodes
+                .iter()
+                .find_map(|active| match &active.outcome {
+                    ActiveNodeOutcome::Waiting { wait } => Some((
+                        CheckpointStatus::Waiting {
+                            node_id: active.node.id.clone(),
+                            wait: wait.clone(),
+                        },
+                        RuntimeError::Waiting {
+                            node: active.node.id.clone(),
+                            wait: wait.clone(),
+                        },
+                    )),
+                    ActiveNodeOutcome::Unknown {
+                        operation_id,
+                        reason,
+                    } => Some((
+                        CheckpointStatus::Unknown {
+                            node_id: active.node.id.clone(),
+                            operation_id: operation_id.clone(),
+                            reason: reason.clone(),
+                        },
+                        RuntimeError::Unknown {
+                            node: active.node.id.clone(),
+                            operation_id: operation_id.clone(),
+                            reason: reason.clone(),
+                        },
+                    )),
+                    ActiveNodeOutcome::InFlight => None,
+                })
+                .ok_or_else(|| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "active checkpoint has no resolvable outcome".into(),
+                })?;
+            if let Some(store) = &checkpoint_store {
+                persist_checkpoint(
+                    store,
+                    make_checkpoint(
+                        &run_id,
+                        &self.flow,
+                        &input,
+                        &state,
+                        &pending,
+                        &completed_nodes,
+                        &terminal,
+                        &events,
+                        steps,
+                        fencing_token,
+                        active_nodes,
+                        status,
+                        None,
+                    ),
+                    &mut checkpoint_revision,
+                )
+                .await?;
+            }
+            return Err(error);
+        }
         if let Some(store) = &checkpoint_store {
             persist_checkpoint(
                 store,
@@ -1479,10 +3766,12 @@ impl InlineRuntime {
                     &terminal,
                     &events,
                     steps,
+                    fencing_token,
                     Vec::new(),
                     CheckpointStatus::InProgress,
                     None,
                 ),
+                &mut checkpoint_revision,
             )
             .await?;
         }
@@ -1555,7 +3844,7 @@ impl InlineRuntime {
                     .required_capabilities
                     .names
                     .iter()
-                    .find(|capability| !self.capabilities.allows(capability))
+                    .find(|capability| !run_capabilities.allows(capability))
                 {
                     return Err(RuntimeError::CapabilityDenied {
                         node: node.id.clone(),
@@ -1587,13 +3876,21 @@ impl InlineRuntime {
                         metadata.extend(node.metadata.clone());
                         metadata
                     },
-                    capabilities: self.capabilities.clone(),
+                    capabilities: run_capabilities.clone(),
                     budget: BudgetSnapshot {
                         max_steps,
                         consumed_steps: steps,
                         max_wall_time_ms,
                         consumed_wall_time_ms: consumed_wall_time_ms
                             .saturating_add(started_at.elapsed().as_millis() as u64),
+                        max_concurrency: if parallel { max_steps } else { 1 },
+                        active_concurrency: if parallel { 1 } else { 0 },
+                        max_bytes: u64::MAX,
+                        consumed_bytes: 0,
+                        max_external_calls: u32::MAX,
+                        consumed_external_calls: 0,
+                        max_cost_micros: u64::MAX,
+                        consumed_cost_micros: 0,
                     },
                     trace: TraceContext {
                         trace_id: if context_overrides.trace.trace_id.is_empty() {
@@ -1645,6 +3942,7 @@ impl InlineRuntime {
                         .map(|(node, _, context)| ActiveNode {
                             node: node.clone(),
                             context: context.clone(),
+                            outcome: ActiveNodeOutcome::InFlight,
                         })
                         .collect();
                     persist_checkpoint(
@@ -1659,12 +3957,14 @@ impl InlineRuntime {
                             &terminal,
                             &events,
                             steps,
+                            fencing_token,
                             active_nodes,
                             CheckpointStatus::InFlight {
                                 node_ids: jobs.iter().map(|(node, _, _)| node.id.clone()).collect(),
                             },
                             None,
                         ),
+                        &mut checkpoint_revision,
                     )
                     .await?;
                 }
@@ -1685,6 +3985,7 @@ impl InlineRuntime {
                         .map(|(node, _, context)| ActiveNode {
                             node: node.clone(),
                             context: context.clone(),
+                            outcome: ActiveNodeOutcome::InFlight,
                         })
                         .collect();
                     persist_checkpoint(
@@ -1699,12 +4000,14 @@ impl InlineRuntime {
                             &terminal,
                             &events,
                             steps,
+                            fencing_token,
                             active_nodes,
                             CheckpointStatus::InFlight {
                                 node_ids: jobs.iter().map(|(node, _, _)| node.id.clone()).collect(),
                             },
                             None,
                         ),
+                        &mut checkpoint_revision,
                     )
                     .await?;
                 }
@@ -1715,8 +4018,47 @@ impl InlineRuntime {
                 ]
             };
 
+            let mut outcomes = outcomes;
+            outcomes.sort_by_key(|outcome| match outcome {
+                Ok((_, _, NodeOutcome::Completed { .. }, _)) => 0,
+                Ok((_, _, NodeOutcome::Waiting(_), _))
+                | Ok((_, _, NodeOutcome::Unknown { .. }, _)) => 1,
+                _ => 2,
+            });
+            let mut blocked_nodes = Vec::new();
+            let mut blocked_status = None;
+            let mut blocked_error = None;
             for outcome in outcomes {
-                let (node, context, outcome) = outcome?;
+                let (node, context, outcome, executor) = match outcome {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let (kind, node_id, event_id) = match &error {
+                            RuntimeError::Cancelled(_) => {
+                                (EventKind::RunCancelled, None, format!("{run_id}:cancelled"))
+                            }
+                            RuntimeError::NodeFailed { node, .. }
+                            | RuntimeError::NodeTimeout { node } => (
+                                EventKind::NodeFailed,
+                                Some(node.clone()),
+                                format!("{run_id}:{}:failed", node),
+                            ),
+                            _ => (EventKind::NodeFailed, None, format!("{run_id}:failed")),
+                        };
+                        self.record(
+                            &mut events,
+                            OrchestrationEvent {
+                                event_id,
+                                run_id: run_id.clone(),
+                                step_id: None,
+                                node_id,
+                                kind,
+                                payload: Some(OrchestrationValue::text(error.to_string())),
+                            },
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                };
                 steps = steps.saturating_add(1);
                 match outcome {
                     NodeOutcome::Completed {
@@ -1732,6 +4074,13 @@ impl InlineRuntime {
                         let next_state = state_patch
                             .map(|patch| patch.value)
                             .unwrap_or_else(|| output.clone());
+                        self.flow
+                            .state_schema
+                            .validate(&next_state)
+                            .map_err(|error| RuntimeError::InvalidOutput {
+                                node: node.id.clone(),
+                                reason: format!("state patch: {error}"),
+                            })?;
                         state = RunState {
                             value: next_state,
                             version: state.version.saturating_add(1),
@@ -1770,10 +4119,10 @@ impl InlineRuntime {
                             }
                         }
                         if !traversed {
-                            terminal.push((node.id.clone(), output));
+                            terminal.push((node.id.clone(), output.clone()));
                         }
                         if let Some(store) = &checkpoint_store {
-                            persist_checkpoint(
+                            if let Err(error) = persist_checkpoint(
                                 store,
                                 make_checkpoint(
                                     &run_id,
@@ -1785,12 +4134,24 @@ impl InlineRuntime {
                                     &terminal,
                                     &events,
                                     steps,
+                                    fencing_token,
                                     Vec::new(),
                                     CheckpointStatus::InProgress,
                                     None,
                                 ),
+                                &mut checkpoint_revision,
                             )
-                            .await?;
+                            .await
+                            {
+                                let _ = executor.on_abort(&node, &context, &output).await;
+                                return Err(error);
+                            }
+                        }
+                        if let Err(error) = executor.on_commit(&node, &context, &output).await {
+                            return Err(RuntimeError::NodeFailed {
+                                node: node.id.clone(),
+                                message: format!("post-commit hook failed: {error}"),
+                            });
                         }
                     }
                     NodeOutcome::Waiting(wait) => {
@@ -1810,36 +4171,22 @@ impl InlineRuntime {
                             },
                         )
                         .await?;
-                        if let Some(store) = &checkpoint_store {
-                            persist_checkpoint(
-                                store,
-                                make_checkpoint(
-                                    &run_id,
-                                    &self.flow,
-                                    &input,
-                                    &state,
-                                    &pending,
-                                    &completed_nodes,
-                                    &terminal,
-                                    &events,
-                                    steps,
-                                    vec![ActiveNode {
-                                        node: node.clone(),
-                                        context: context.clone(),
-                                    }],
-                                    CheckpointStatus::Waiting {
-                                        node_id: node.id.clone(),
-                                        wait: wait.clone(),
-                                    },
-                                    None,
-                                ),
-                            )
-                            .await?;
-                        }
-                        return Err(RuntimeError::Waiting {
-                            node: node.id,
-                            wait,
+                        let status = CheckpointStatus::Waiting {
+                            node_id: node.id.clone(),
+                            wait: wait.clone(),
+                        };
+                        blocked_nodes.push(ActiveNode {
+                            node: node.clone(),
+                            context: context.clone(),
+                            outcome: ActiveNodeOutcome::Waiting { wait: wait.clone() },
                         });
+                        if blocked_status.is_none() {
+                            blocked_status = Some(status);
+                            blocked_error = Some(RuntimeError::Waiting {
+                                node: node.id,
+                                wait,
+                            });
+                        }
                     }
                     NodeOutcome::Suspended(reason) => {
                         self.record(
@@ -1905,43 +4252,69 @@ impl InlineRuntime {
                             },
                         )
                         .await?;
-                        if let Some(store) = &checkpoint_store {
-                            persist_checkpoint(
-                                store,
-                                make_checkpoint(
-                                    &run_id,
-                                    &self.flow,
-                                    &input,
-                                    &state,
-                                    &pending,
-                                    &completed_nodes,
-                                    &terminal,
-                                    &events,
-                                    steps,
-                                    vec![ActiveNode {
-                                        node: node.clone(),
-                                        context: context.clone(),
-                                    }],
-                                    CheckpointStatus::Unknown {
-                                        node_id: node.id.clone(),
-                                        operation_id: operation_id.clone(),
-                                        reason: reason.clone(),
-                                    },
-                                    None,
-                                ),
-                            )
-                            .await?;
-                        }
-                        return Err(RuntimeError::Unknown {
-                            node: node.id,
-                            operation_id,
-                            reason,
+                        let status = CheckpointStatus::Unknown {
+                            node_id: node.id.clone(),
+                            operation_id: operation_id.clone(),
+                            reason: reason.clone(),
+                        };
+                        blocked_nodes.push(ActiveNode {
+                            node: node.clone(),
+                            context: context.clone(),
+                            outcome: ActiveNodeOutcome::Unknown {
+                                operation_id: operation_id.clone(),
+                                reason: reason.clone(),
+                            },
                         });
+                        if blocked_status.is_none() {
+                            blocked_status = Some(status);
+                            blocked_error = Some(RuntimeError::Unknown {
+                                node: node.id,
+                                operation_id,
+                                reason,
+                            });
+                        }
                     }
                     NodeOutcome::Cancelled => {
+                        self.record(
+                            &mut events,
+                            OrchestrationEvent {
+                                event_id: format!("{run_id}:cancelled"),
+                                run_id: run_id.clone(),
+                                step_id: Some(context.step_id),
+                                node_id: Some(node.id),
+                                kind: EventKind::RunCancelled,
+                                payload: None,
+                            },
+                        )
+                        .await?;
                         return Err(RuntimeError::Cancelled(run_id.clone()));
                     }
                 }
+            }
+            if let Some(status) = blocked_status {
+                if let Some(store) = &checkpoint_store {
+                    persist_checkpoint(
+                        store,
+                        make_checkpoint(
+                            &run_id,
+                            &self.flow,
+                            &input,
+                            &state,
+                            &pending,
+                            &completed_nodes,
+                            &terminal,
+                            &events,
+                            steps,
+                            fencing_token,
+                            blocked_nodes,
+                            status,
+                            None,
+                        ),
+                        &mut checkpoint_revision,
+                    )
+                    .await?;
+                }
+                return Err(blocked_error.expect("blocked outcome has an error"));
             }
         }
 
@@ -1978,10 +4351,12 @@ impl InlineRuntime {
                     &terminal,
                     &events,
                     steps,
+                    fencing_token,
                     Vec::new(),
                     CheckpointStatus::Completed,
                     Some(output.clone()),
                 ),
+                &mut checkpoint_revision,
             )
             .await?;
         }
@@ -2001,14 +4376,19 @@ impl InlineRuntime {
         context: NodeContext,
         cancellation: CancellationHandle,
         deadline: Instant,
-    ) -> Result<(NodeSpec, NodeContext, NodeOutcome), RuntimeError> {
+    ) -> Result<(NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>), RuntimeError> {
         let attempts = node.max_attempts.max(1);
         let mut last_failure = None;
         for attempt in 1..=attempts {
             let mut context = context.clone();
             context.attempt = attempt;
-            let mut cancelled = cancellation.subscribe();
-            let execute = executor.execute_with_cancel(node, context.clone(), &cancellation);
+            let execute = self.dispatcher.dispatch(
+                &node.execution,
+                executor.clone(),
+                node,
+                context.clone(),
+                &cancellation,
+            );
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RuntimeError::WallTimeExceeded);
@@ -2018,7 +4398,7 @@ impl InlineRuntime {
             let result = match tokio_orchestration::time::timeout(timeout_duration, async {
                 tokio_orchestration::select! {
                     result = execute => result,
-                    _ = cancelled.changed() => Err(NodeError::Cancelled),
+                    _ = cancellation.cancelled() => Err(NodeError::Cancelled),
                 }
             })
             .await
@@ -2045,7 +4425,7 @@ impl InlineRuntime {
                 Ok(NodeOutcome::Failed(failure)) if failure.retryable && attempt < attempts => {
                     last_failure = Some(failure);
                 }
-                Ok(outcome) => return Ok((node.clone(), context, outcome)),
+                Ok(outcome) => return Ok((node.clone(), context, outcome, executor.clone())),
                 Err(NodeError::Cancelled) => {
                     return Err(RuntimeError::Cancelled(context.run_id));
                 }
@@ -2078,6 +4458,7 @@ impl InlineRuntime {
                 message: "node failed".into(),
                 retryable: false,
             })),
+            executor,
         ))
     }
 
@@ -2204,6 +4585,32 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn scoped_idempotency_key(tenant_id: &str, key: &str) -> String {
+    format!("{}:{tenant_id}:{key}", tenant_id.len())
+}
+
+fn context_from_checkpoint(checkpoint: &RunCheckpoint) -> RunContextOverrides {
+    let active_context = checkpoint
+        .active_nodes
+        .first()
+        .map(|active| &active.context);
+    RunContextOverrides {
+        tenant_id: active_context
+            .map(|context| context.tenant_id.clone())
+            .unwrap_or_default(),
+        trace: active_context
+            .map(|context| context.trace.clone())
+            .unwrap_or_default(),
+        deadline_unix_ms: active_context.and_then(|context| context.deadline_unix_ms),
+        capabilities: active_context.map(|context| context.capabilities.clone()),
+        fencing_token: checkpoint.fencing_token,
+        initial_state: None,
+        metadata: active_context
+            .map(|context| context.metadata.clone())
+            .unwrap_or_default(),
+    }
+}
+
 fn node_event_id(step_id: &str, attempt: u32, suffix: &str) -> String {
     format!("{step_id}:attempt:{attempt}:{suffix}")
 }
@@ -2285,6 +4692,15 @@ mod tests {
         }
     }
 
+    struct FailingOutboxPublisher;
+
+    #[async_trait]
+    impl OutboxPublisher for FailingOutboxPublisher {
+        async fn publish(&self, _record: &OutboxRecord) -> Result<(), DurableError> {
+            Err(DurableError::Store("publisher unavailable".into()))
+        }
+    }
+
     #[tokio_orchestration::test]
     async fn inline_runtime_executes_and_emits_events() {
         let runtime = InlineRuntime::new(
@@ -2311,6 +4727,229 @@ mod tests {
             .events
             .iter()
             .any(|event| event.kind == EventKind::RunCompleted));
+    }
+
+    #[tokio_orchestration::test]
+    async fn atomic_durable_store_commits_checkpoint_events_and_effects_together() {
+        let store = MemoryAtomicDurableStore::default();
+        let event = OrchestrationEvent {
+            event_id: "event-1".into(),
+            run_id: "run".into(),
+            step_id: Some("step".into()),
+            node_id: Some("node".into()),
+            kind: EventKind::NodeCompleted,
+            payload: None,
+        };
+        let checkpoint = RunCheckpoint {
+            run_id: "run".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::text("state")),
+            checkpoint_version: 0,
+            fencing_token: 7,
+            output: None,
+            steps: 1,
+            completed: false,
+            input: Some(OrchestrationValue::text("input")),
+            pending: BTreeMap::new(),
+            completed_nodes: BTreeSet::new(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        store
+            .commit(DurableCommitRequest {
+                checkpoint,
+                expected_checkpoint_version: 0,
+                expected_event_sequence: 0,
+                events: vec![event.clone(), event],
+                effects: vec![OutboxRecord {
+                    outbox_id: "effect-1".into(),
+                    tenant_id: "tenant".into(),
+                    operation_id: "operation-1".into(),
+                    payload: OrchestrationValue::text("effect"),
+                    attempts: 0,
+                    delivered: false,
+                }],
+                fencing_token: 7,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.events("run").await.len(), 1);
+        assert_eq!(store.pending_effects().await.len(), 1);
+        assert_eq!(store.checkpoint("run").await.unwrap().checkpoint_version, 1);
+        assert!(matches!(
+            store
+                .commit(DurableCommitRequest {
+                    checkpoint: RunCheckpoint {
+                        run_id: "run".into(),
+                        flow_id: "flow".into(),
+                        flow_version: 1,
+                        state: RunState::new(OrchestrationValue::Null),
+                        checkpoint_version: 0,
+                        fencing_token: 6,
+                        output: None,
+                        steps: 1,
+                        completed: false,
+                        input: None,
+                        pending: BTreeMap::new(),
+                        completed_nodes: BTreeSet::new(),
+                        terminal: Vec::new(),
+                        events: Vec::new(),
+                        active_nodes: Vec::new(),
+                        status: CheckpointStatus::InProgress,
+                    },
+                    expected_checkpoint_version: 1,
+                    expected_event_sequence: 1,
+                    events: Vec::new(),
+                    effects: Vec::new(),
+                    fencing_token: 6,
+                })
+                .await,
+            Err(DurableError::Fenced)
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn outbox_drainer_records_failed_delivery_attempt_without_ack() {
+        let store = Arc::new(MemoryOutboxStore::default());
+        store
+            .enqueue(OutboxRecord {
+                outbox_id: "outbox-retry".into(),
+                tenant_id: "tenant".into(),
+                operation_id: "operation".into(),
+                payload: OrchestrationValue::text("payload"),
+                attempts: 0,
+                delivered: false,
+            })
+            .await
+            .unwrap();
+        let drainer = OutboxDrainer::new(store.clone(), Arc::new(FailingOutboxPublisher));
+        assert!(matches!(
+            drainer.drain_once("tenant", 10).await,
+            Err(DurableError::Store(message)) if message == "publisher unavailable"
+        ));
+        let pending = store.pending("tenant", 10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].attempts, 1);
+        assert!(!pending[0].delivered);
+    }
+
+    #[tokio_orchestration::test]
+    async fn zero_limits_are_non_consuming_for_event_outbox_and_worker_queries() {
+        let events = MemoryEventStore::default();
+        for event_id in ["event-1", "event-2"] {
+            events
+                .append(OrchestrationEvent {
+                    event_id: event_id.into(),
+                    run_id: "limit-run".into(),
+                    step_id: None,
+                    node_id: None,
+                    kind: EventKind::RunCreated,
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        let page = events.read_from("limit-run", None, 0).await.unwrap();
+        assert!(page.events.is_empty());
+        assert_eq!(
+            page.next,
+            Some(EventCursor {
+                run_id: "limit-run".into(),
+                offset: 0
+            })
+        );
+
+        let outbox = MemoryOutboxStore::default();
+        outbox
+            .enqueue(OutboxRecord {
+                outbox_id: "limit-effect".into(),
+                tenant_id: "limit-tenant".into(),
+                operation_id: "limit-operation".into(),
+                payload: OrchestrationValue::Null,
+                attempts: 0,
+                delivered: false,
+            })
+            .await
+            .unwrap();
+        assert!(outbox.pending("limit-tenant", 0).await.unwrap().is_empty());
+
+        let queue = MemoryWorkerQueue::default();
+        queue
+            .enqueue(WorkItem {
+                work_id: "limit-work".into(),
+                tenant_id: "limit-tenant".into(),
+                run_id: "limit-run".into(),
+                checkpoint_version: 0,
+                node: node("limit-node"),
+                context: NodeContext {
+                    application_id: "app".into(),
+                    runtime_id: "runtime".into(),
+                    flow_version: 1,
+                    tenant_id: "limit-tenant".into(),
+                    run_id: "limit-run".into(),
+                    node_id: "limit-node".into(),
+                    step_id: "limit-step".into(),
+                    attempt: 1,
+                    input: OrchestrationValue::Null,
+                    state: RunState::new(OrchestrationValue::Null),
+                    metadata: BTreeMap::new(),
+                    capabilities: CapabilitySet::default(),
+                    budget: BudgetSnapshot::new(10, 1_000),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                },
+                fencing_token: 0,
+                lease_expires_unix_ms: 0,
+            })
+            .await
+            .unwrap();
+        let descriptor = WorkerDescriptor {
+            worker_id: "limit-worker".into(),
+            runtime_ids: BTreeSet::from(["runtime".into()]),
+            node_kinds: BTreeSet::from(["replace".into()]),
+            resource_classes: BTreeSet::new(),
+            max_concurrency: 1,
+            version: "test".into(),
+        };
+        assert!(queue.poll(&descriptor, 0).await.unwrap().is_empty());
+        assert_eq!(queue.poll(&descriptor, 1).await.unwrap().len(), 1);
+    }
+
+    #[tokio_orchestration::test]
+    async fn event_batch_retry_is_idempotent_but_conflicting_replay_is_rejected() {
+        let store = MemoryEventStore::default();
+        let event = OrchestrationEvent {
+            event_id: "batch-event-1".into(),
+            run_id: "batch-run".into(),
+            step_id: Some("step-1".into()),
+            node_id: Some("node-1".into()),
+            kind: EventKind::NodeCompleted,
+            payload: Some(OrchestrationValue::text("ok")),
+        };
+        store
+            .append_batch_if("batch-run", 0, vec![event.clone()])
+            .await
+            .unwrap();
+        store
+            .append_batch_if("batch-run", 0, vec![event.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.read("batch-run").await.unwrap().len(), 1);
+        let mut conflicting = event;
+        conflicting.payload = Some(OrchestrationValue::text("different"));
+        assert!(matches!(
+            store.append(conflicting.clone()).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            store
+                .append_batch_if("batch-run", 0, vec![conflicting])
+                .await,
+            Err(DurableError::Conflict)
+        ));
     }
 
     #[tokio_orchestration::test]
@@ -2397,6 +5036,9 @@ mod tests {
                     tenant_id: "tenant-1".into(),
                     trace,
                     deadline_unix_ms: Some(now_unix_ms().saturating_add(60_000)),
+                    capabilities: None,
+                    fencing_token: 0,
+                    initial_state: None,
                     metadata: BTreeMap::new(),
                 },
             )
@@ -2406,6 +5048,102 @@ mod tests {
         assert_eq!(context.tenant_id, "tenant-1");
         assert_eq!(context.trace.trace_id, "trace-from-host");
         assert_eq!(context.trace.parent_span_id, Some("parent-span".into()));
+    }
+
+    #[tokio_orchestration::test]
+    async fn direct_context_capabilities_cannot_exceed_runtime_admission() {
+        let runtime = InlineRuntime::new(
+            "test-app",
+            "inline",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap()
+        .with_capabilities(CapabilitySet::default().grant("orders.read"));
+        let result = runtime
+            .run_with_cancel_and_budget_context(
+                "capability-context-run",
+                OrchestrationValue::Null,
+                &CancellationHandle::new(),
+                false,
+                BudgetSnapshot::new(10, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant".into(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    capabilities: Some(CapabilitySet::default().grant("orders.write")),
+                    fencing_token: 0,
+                    initial_state: None,
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RuntimeError::InvalidInput(message))
+                if message.contains("orders.write")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn checkpoint_resume_rehydrates_active_context_scope() {
+        let checkpoint = RunCheckpoint {
+            run_id: "resume-context-run".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::Null),
+            checkpoint_version: 4,
+            fencing_token: 9,
+            output: None,
+            steps: 1,
+            completed: false,
+            input: Some(OrchestrationValue::Null),
+            pending: BTreeMap::new(),
+            completed_nodes: BTreeSet::new(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: vec![ActiveNode {
+                node: node("active"),
+                context: NodeContext {
+                    application_id: "app".into(),
+                    runtime_id: "runtime".into(),
+                    flow_version: 1,
+                    tenant_id: "tenant-a".into(),
+                    run_id: "resume-context-run".into(),
+                    node_id: "active".into(),
+                    step_id: "step-1".into(),
+                    attempt: 1,
+                    input: OrchestrationValue::Null,
+                    state: RunState::new(OrchestrationValue::Null),
+                    metadata: BTreeMap::from([("source".into(), OrchestrationValue::text("host"))]),
+                    capabilities: CapabilitySet::default().grant("orders.read"),
+                    budget: BudgetSnapshot::new(10, 1_000),
+                    trace: TraceContext {
+                        trace_id: "trace".into(),
+                        span_id: "span".into(),
+                        parent_span_id: None,
+                    },
+                    deadline_unix_ms: Some(123_456),
+                },
+                outcome: ActiveNodeOutcome::InFlight,
+            }],
+            status: CheckpointStatus::InFlight {
+                node_ids: vec!["active".into()],
+            },
+        };
+        let context = context_from_checkpoint(&checkpoint);
+        assert_eq!(context.tenant_id, "tenant-a");
+        assert_eq!(context.trace.trace_id, "trace");
+        assert_eq!(context.deadline_unix_ms, Some(123_456));
+        assert_eq!(context.fencing_token, 9);
+        assert_eq!(
+            context.metadata.get("source"),
+            Some(&OrchestrationValue::text("host"))
+        );
+        assert!(context
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.allows("orders.read")));
     }
 
     #[tokio_orchestration::test]
@@ -2486,6 +5224,193 @@ mod tests {
                 OrchestrationValue::Integer(7),
             ])
         );
+    }
+
+    struct WaitOnLeftNode;
+
+    struct WaitOnBothNode;
+
+    #[async_trait]
+    impl NodeExecutor for WaitOnLeftNode {
+        async fn execute(
+            &self,
+            node: &NodeSpec,
+            context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            if node.id == "left" {
+                Ok(NodeOutcome::Waiting(WaitHandle {
+                    key: "left-wait".into(),
+                    reason: "external approval".into(),
+                }))
+            } else {
+                Ok(NodeOutcome::Completed {
+                    output: context.input,
+                    state_patch: None,
+                })
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NodeExecutor for WaitOnBothNode {
+        async fn execute(
+            &self,
+            node: &NodeSpec,
+            _context: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            Ok(NodeOutcome::Waiting(WaitHandle {
+                key: format!("{}-wait", node.id),
+                reason: "external resolution".into(),
+            }))
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn parallel_wait_checkpoint_keeps_completed_siblings() {
+        let mut left = node("left");
+        left.kind = "wait-or-complete".into();
+        let mut right = node("right");
+        right.kind = "wait-or-complete".into();
+        let runtime = InlineRuntime::new(
+            "test-app",
+            "durable",
+            flow(
+                vec![node("start"), left, right],
+                vec![
+                    TransitionSpec {
+                        from: "start".into(),
+                        to: "left".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                    TransitionSpec {
+                        from: "start".into(),
+                        to: "right".into(),
+                        condition: TransitionCondition::Always,
+                    },
+                ],
+            ),
+            NodeRegistry::default()
+                .with_executor("replace", Arc::new(ReplaceNode))
+                .with_executor("wait-or-complete", Arc::new(WaitOnLeftNode)),
+        )
+        .unwrap();
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let error = runtime
+            .run_with_checkpoint_store(
+                "parallel-wait",
+                OrchestrationValue::text("input"),
+                &CancellationHandle::new(),
+                true,
+                checkpoints.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::Waiting { node, .. } if node == "left"));
+        let checkpoint = checkpoints
+            .load("parallel-wait")
+            .await
+            .unwrap()
+            .expect("waiting checkpoint");
+        assert_eq!(checkpoint.active_nodes.len(), 1);
+        assert_eq!(checkpoint.active_nodes[0].node.id, "left");
+        assert!(checkpoint
+            .terminal
+            .iter()
+            .any(|(node, output)| node == "right" && output == &OrchestrationValue::text("input")));
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_resolution_selects_the_requested_active_wait() {
+        let runtime = InlineRuntime::new(
+            "test-app",
+            "durable",
+            flow(vec![node("left"), node("right")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(WaitOnBothNode)),
+        )
+        .unwrap();
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let idempotency = Arc::new(MemoryIdempotencyStore::default());
+        let first = runtime
+            .run_with_checkpoint_store(
+                "multi-wait",
+                OrchestrationValue::text("input"),
+                &CancellationHandle::new(),
+                true,
+                checkpoints.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(first, RuntimeError::Waiting { .. }));
+        let checkpoint = checkpoints.load("multi-wait").await.unwrap().unwrap();
+        assert_eq!(checkpoint.active_nodes.len(), 2);
+
+        let durable = DurableRuntime::new(runtime, checkpoints.clone(), idempotency);
+        let second = durable
+            .resolve(
+                "resolve-right",
+                "multi-wait",
+                "right-wait",
+                OrchestrationValue::text("right"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(second, RuntimeError::Waiting { node, .. } if node == "left"));
+        let checkpoint = checkpoints.load("multi-wait").await.unwrap().unwrap();
+        assert_eq!(checkpoint.active_nodes.len(), 1);
+        assert_eq!(checkpoint.active_nodes[0].node.id, "left");
+    }
+
+    #[tokio_orchestration::test]
+    async fn input_and_state_schema_are_validated_at_separate_boundaries() {
+        let text_schema = SchemaDescriptor {
+            id: "text".into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Text,
+        };
+        let integer_schema = SchemaDescriptor {
+            id: "integer".into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Integer,
+        };
+        let mut typed_node = node("typed");
+        typed_node.input_schema = text_schema.clone();
+        typed_node.output_schema = integer_schema.clone();
+        let mut definition = flow(vec![typed_node], vec![]);
+        definition.input_schema = text_schema;
+        definition.state_schema = integer_schema.clone();
+        definition.output_schema = integer_schema;
+        let runtime = InlineRuntime::new(
+            "test-app",
+            "inline",
+            definition,
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(|_| Ok(OrchestrationValue::Integer(1)))),
+            ),
+        )
+        .unwrap();
+        let result = runtime
+            .run_with_cancel_and_budget_context(
+                "typed-run",
+                OrchestrationValue::text("input"),
+                &CancellationHandle::new(),
+                false,
+                BudgetSnapshot::new(10, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant".into(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    capabilities: None,
+                    fencing_token: 0,
+                    initial_state: Some(OrchestrationValue::Integer(0)),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.state.value, OrchestrationValue::Integer(1));
     }
 
     #[tokio_orchestration::test]
@@ -2614,6 +5539,8 @@ mod tests {
             flow_id: "f".into(),
             flow_version: 1,
             state: RunState::new(OrchestrationValue::Null),
+            checkpoint_version: 0,
+            fencing_token: 0,
             output: None,
             steps: 0,
             completed: false,
@@ -2628,6 +5555,7 @@ mod tests {
         checkpoints.save(checkpoint.clone()).await.unwrap();
         let mut next = checkpoint.clone();
         next.state.version = 1;
+        next.checkpoint_version = 1;
         assert!(checkpoints
             .compare_and_set("r", 0, next.clone())
             .await
@@ -2637,25 +5565,61 @@ mod tests {
             Err(DurableError::Conflict)
         ));
         let leases = MemoryLeaseStore::default();
-        leases
+        let lease = leases
             .acquire("worker".into(), "a".into(), 10, 100)
             .await
             .unwrap();
+        let renewed = leases
+            .renew("worker", "a", lease.fencing_token, 20, 200)
+            .await
+            .unwrap();
+        assert_eq!(renewed.fencing_token, lease.fencing_token);
+        assert_eq!(renewed.expires_unix_ms, 220);
+        assert!(matches!(
+            leases
+                .renew("worker", "stale", lease.fencing_token, 30, 200)
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            leases
+                .renew("worker", "a", lease.fencing_token, 221, 200)
+                .await,
+            Err(DurableError::Fenced)
+        ));
         assert!(matches!(
             leases.acquire("worker".into(), "b".into(), 20, 100).await,
             Err(DurableError::Conflict)
         ));
         let timers = MemoryTimerStore::default();
+        let timer_now = now_unix_ms();
         timers
             .schedule(TimerRecord {
                 timer_id: "timer".into(),
                 run_id: "r".into(),
-                due_unix_ms: 50,
+                due_unix_ms: timer_now,
             })
             .await
             .unwrap();
-        assert_eq!(timers.due(49).await.unwrap().len(), 0);
-        assert_eq!(timers.due(50).await.unwrap().len(), 1);
+        assert_eq!(
+            timers
+                .claim_due(timer_now.saturating_sub(1), "worker".into(), 60_000)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        let claims = timers
+            .claim_due(timer_now, "worker".into(), 60_000)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        timers.ack(&claims[0]).await.unwrap();
+        assert!(timers
+            .claim_due(timer_now, "worker".into(), 60_000)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio_orchestration::test]
@@ -2683,6 +5647,43 @@ mod tests {
                 .output,
             OrchestrationValue::Integer(2)
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn execution_profile_dispatcher_runs_tokio_task_and_rejects_invalid_actor_profile() {
+        let mut task_node = node("task");
+        task_node.execution = ExecutionProfile::TokioTask {
+            pool: "default".into(),
+        };
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![task_node], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let result = runtime
+            .run("profile-task", OrchestrationValue::text("ok"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("ok"));
+
+        let mut invalid = node("invalid");
+        invalid.execution = ExecutionProfile::ParrotActor {
+            runtime_id: String::new(),
+        };
+        let admission = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![invalid], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        );
+        assert!(matches!(
+            admission,
+            Err(RuntimeError::Flow(
+                FlowError::InvalidExecutionProfile { .. }
+            ))
+        ));
     }
 
     #[tokio_orchestration::test]
@@ -2991,6 +5992,8 @@ mod tests {
                 flow_id: "test".into(),
                 flow_version: 1,
                 state: RunState::new(OrchestrationValue::text("before")),
+                checkpoint_version: 0,
+                fencing_token: 0,
                 output: None,
                 steps: 0,
                 completed: false,
@@ -3072,6 +6075,8 @@ mod tests {
             flow_id: "flow".into(),
             flow_version: 1,
             state: RunState::new(OrchestrationValue::text("before")),
+            checkpoint_version: 0,
+            fencing_token: 0,
             output: None,
             steps: 0,
             completed: false,
@@ -3088,13 +6093,622 @@ mod tests {
         assert_eq!(loaded.state.version, 0);
         let mut next = checkpoint;
         next.state.version = 1;
+        next.checkpoint_version = 1;
         store
             .compare_and_set_cas("cas-run", 0, next.clone())
             .await
             .unwrap();
         assert!(matches!(
-            store.compare_and_set_cas("cas-run", 0, next).await,
+            store.compare_and_set_cas("cas-run", 0, next.clone()).await,
             Err(DurableError::Conflict)
         ));
+        let mut fenced = next.clone();
+        fenced.checkpoint_version = 2;
+        fenced.fencing_token = 7;
+        store
+            .compare_and_set_fenced("cas-run", 1, 7, fenced.clone())
+            .await
+            .unwrap();
+        fenced.checkpoint_version = 3;
+        assert!(matches!(
+            store.compare_and_set_fenced("cas-run", 2, 6, fenced).await,
+            Err(DurableError::Fenced)
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_enforces_fencing_and_requeues_nacked_work() {
+        let queue = MemoryWorkerQueue::default();
+        let item = WorkItem {
+            work_id: "work-1".into(),
+            tenant_id: "tenant-a".into(),
+            run_id: "run-1".into(),
+            checkpoint_version: 3,
+            node: node("worker-node"),
+            context: NodeContext {
+                application_id: "app".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "run-1".into(),
+                node_id: "worker-node".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::text("input"),
+                state: RunState::new(OrchestrationValue::text("state")),
+                metadata: BTreeMap::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 1_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+            fencing_token: 0,
+            lease_expires_unix_ms: 0,
+        };
+        queue.enqueue(item).await.unwrap();
+        let descriptor = WorkerDescriptor {
+            worker_id: "worker-a".into(),
+            runtime_ids: BTreeSet::from(["runtime".into()]),
+            node_kinds: BTreeSet::from(["replace".into()]),
+            resource_classes: BTreeSet::new(),
+            max_concurrency: 1,
+            version: "test".into(),
+        };
+        let claimed = queue.poll(&descriptor, 1).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let token = claimed[0].fencing_token;
+        assert!(matches!(
+            queue.ack("work-1", token.saturating_sub(1)).await,
+            Err(WorkerError::StaleWorker)
+        ));
+        queue.nack("work-1", token, "retry".into()).await.unwrap();
+        let reclaimed = queue.poll(&descriptor, 1).await.unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert!(reclaimed[0].fencing_token > token);
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_renews_active_lease_and_rejects_expired_owner() {
+        let queue = MemoryWorkerQueue::default().with_lease_ttl_ms(5);
+        let item = WorkItem {
+            work_id: "renew-work".into(),
+            tenant_id: "tenant-a".into(),
+            run_id: "run-renew".into(),
+            checkpoint_version: 1,
+            node: node("renew-node"),
+            context: NodeContext {
+                application_id: "app".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "run-renew".into(),
+                node_id: "renew-node".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::Null,
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: BTreeMap::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 1_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+            fencing_token: 0,
+            lease_expires_unix_ms: 0,
+        };
+        queue.enqueue(item).await.unwrap();
+        let descriptor = WorkerDescriptor {
+            worker_id: "renew-worker".into(),
+            runtime_ids: BTreeSet::from(["runtime".into()]),
+            node_kinds: BTreeSet::from(["replace".into()]),
+            resource_classes: BTreeSet::new(),
+            max_concurrency: 1,
+            version: "test".into(),
+        };
+        let claimed = queue.poll(&descriptor, 1).await.unwrap().pop().unwrap();
+        let renewed = queue
+            .renew(&claimed.work_id, claimed.fencing_token, 50)
+            .await
+            .unwrap();
+        assert!(renewed.lease_expires_unix_ms > claimed.lease_expires_unix_ms);
+        queue
+            .ack(&claimed.work_id, claimed.fencing_token)
+            .await
+            .unwrap();
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_fences_ack_nack_and_renew_after_expiry() {
+        let queue = MemoryWorkerQueue::default().with_lease_ttl_ms(5);
+        let item = WorkItem {
+            work_id: "expired-work".into(),
+            tenant_id: "tenant-a".into(),
+            run_id: "run-expired".into(),
+            checkpoint_version: 1,
+            node: node("expired-node"),
+            context: NodeContext {
+                application_id: "app".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "run-expired".into(),
+                node_id: "expired-node".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::Null,
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: BTreeMap::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 1_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+            fencing_token: 0,
+            lease_expires_unix_ms: 0,
+        };
+        queue.enqueue(item).await.unwrap();
+        let descriptor = WorkerDescriptor {
+            worker_id: "expired-worker".into(),
+            runtime_ids: BTreeSet::from(["runtime".into()]),
+            node_kinds: BTreeSet::from(["replace".into()]),
+            resource_classes: BTreeSet::new(),
+            max_concurrency: 1,
+            version: "test".into(),
+        };
+        let claimed = queue.poll(&descriptor, 1).await.unwrap().pop().unwrap();
+        tokio_orchestration::time::sleep(Duration::from_millis(10)).await;
+        assert!(matches!(
+            queue
+                .renew(&claimed.work_id, claimed.fencing_token, 50)
+                .await,
+            Err(WorkerError::StaleWorker)
+        ));
+        assert!(matches!(
+            queue.ack(&claimed.work_id, claimed.fencing_token).await,
+            Err(WorkerError::StaleWorker)
+        ));
+        assert!(matches!(
+            queue
+                .nack(&claimed.work_id, claimed.fencing_token, "late".into())
+                .await,
+            Err(WorkerError::StaleWorker)
+        ));
+        let reclaimed = queue.poll(&descriptor, 1).await.unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert!(reclaimed[0].fencing_token > claimed.fencing_token);
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_deduplicates_commands_and_inspects_checkpoint() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        let request = RunRequest {
+            request_id: "request-1".into(),
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            run_id: Some("control-run".into()),
+            input: OrchestrationValue::text("hello"),
+            metadata: BTreeMap::new(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1_000),
+            capabilities: CapabilitySet::default(),
+            priority: 0,
+            idempotency_key: Some("idem-1".into()),
+        };
+        let command = CommandEnvelope {
+            command_id: "command-1".into(),
+            tenant_id: "tenant".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Start(request),
+        };
+        let first = control.submit(command.clone()).await.unwrap();
+        let duplicate = control.submit(command).await.unwrap();
+        assert_eq!(first, duplicate);
+        for _ in 0..20 {
+            if control.inspect("tenant", "control-run").await.is_ok() {
+                break;
+            }
+            tokio_orchestration::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let inspection = control.inspect("tenant", "control-run").await.unwrap();
+        assert_eq!(inspection.checkpoint.flow_id, "test");
+        assert!(!control
+            .events("tenant", "control-run", 0, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(control
+            .events("tenant", "control-run", 0, 0)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_rejects_capabilities_outside_runtime_admission() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        let request = RunRequest {
+            request_id: "capability-request".into(),
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            run_id: Some("capability-run".into()),
+            input: OrchestrationValue::Null,
+            metadata: BTreeMap::new(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1_000),
+            capabilities: CapabilitySet::default().grant("orders.read"),
+            priority: 0,
+            idempotency_key: Some("capability-idem".into()),
+        };
+        let envelope = CommandEnvelope {
+            command_id: "capability-command".into(),
+            tenant_id: "tenant".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Start(request),
+        };
+        assert!(matches!(
+            control.submit(envelope).await,
+            Err(ControlPlaneError::Rejected(message))
+                if message.contains("orders.read")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_narrows_node_capabilities_to_request_scope() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let captured_for_node = captured.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |context| {
+                    *captured_for_node.lock().unwrap() = Some(context.capabilities);
+                    Ok(OrchestrationValue::Null)
+                })),
+            ),
+        )
+        .unwrap()
+        .with_capabilities(
+            CapabilitySet::default()
+                .grant("orders.read")
+                .grant("orders.write"),
+        );
+        let control = MemoryControlPlane::new(runtime);
+        let request = RunRequest {
+            request_id: "narrow-request".into(),
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            run_id: Some("narrow-run".into()),
+            input: OrchestrationValue::Null,
+            metadata: BTreeMap::new(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1_000),
+            capabilities: CapabilitySet::default().grant("orders.read"),
+            priority: 0,
+            idempotency_key: Some("narrow-idem".into()),
+        };
+        let envelope = CommandEnvelope {
+            command_id: "narrow-command".into(),
+            tenant_id: "tenant".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Start(request),
+        };
+        control.submit(envelope).await.unwrap();
+        for _ in 0..20 {
+            if captured.lock().unwrap().is_some() {
+                break;
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        let capabilities = captured.lock().unwrap().clone().expect("node ran");
+        assert!(capabilities.allows("orders.read"));
+        assert!(!capabilities.allows("orders.write"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_enforces_tenant_scope_for_commands_and_deduplication() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        let start = CommandEnvelope {
+            command_id: "shared-command-id".into(),
+            tenant_id: "tenant-a".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Start(RunRequest {
+                request_id: "ignored-by-envelope".into(),
+                tenant_id: "ignored-by-envelope".into(),
+                application_id: "app".into(),
+                runtime_id: "runtime".into(),
+                flow_id: "test".into(),
+                flow_version: 1,
+                run_id: Some("tenant-run".into()),
+                input: OrchestrationValue::Null,
+                metadata: BTreeMap::new(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                budget: BudgetSnapshot::new(10, 1_000),
+                capabilities: CapabilitySet::default(),
+                priority: 0,
+                idempotency_key: Some("tenant-idem".into()),
+            }),
+        };
+        control.submit(start.clone()).await.unwrap();
+
+        let mut other_tenant_start = start.clone();
+        other_tenant_start.command_id = "tenant-b-start".into();
+        other_tenant_start.tenant_id = "tenant-b".into();
+        if let RunCommand::Start(request) = &mut other_tenant_start.command {
+            request.run_id = Some("tenant-b-run".into());
+            request.idempotency_key = Some("tenant-idem".into());
+        }
+        control.submit(other_tenant_start).await.unwrap();
+
+        let mut cross_tenant_duplicate = start;
+        cross_tenant_duplicate.tenant_id = "tenant-b".into();
+        assert!(matches!(
+            control.submit(cross_tenant_duplicate).await,
+            Err(ControlPlaneError::Rejected(message))
+                if message.contains("another tenant")
+        ));
+
+        let cross_tenant_cancel = CommandEnvelope {
+            command_id: "tenant-b-cancel".into(),
+            tenant_id: "tenant-b".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Cancel {
+                run_id: "tenant-run".into(),
+                reason: "unauthorized".into(),
+            },
+        };
+        assert!(matches!(
+            control.submit(cross_tenant_cancel).await,
+            Err(ControlPlaneError::RunNotFound(run_id)) if run_id == "tenant-run"
+        ));
+
+        let mismatched_event = CommandEnvelope {
+            command_id: "tenant-a-event".into(),
+            tenant_id: "tenant-a".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::AcceptExternalEvent {
+                run_id: "tenant-run".into(),
+                event: ExternalEvent {
+                    event_id: "foreign-event".into(),
+                    tenant_id: "tenant-b".into(),
+                    event_type: "order.updated".into(),
+                    correlation_key: "tenant-run".into(),
+                    payload: OrchestrationValue::Null,
+                },
+            },
+        };
+        assert!(matches!(
+            control.submit(mismatched_event).await,
+            Err(ControlPlaneError::Rejected(message))
+                if message.contains("event tenant")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_claims_idempotency_before_concurrent_start() {
+        struct AdmissionBarrierNode {
+            started: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl NodeExecutor for AdmissionBarrierNode {
+            async fn execute(
+                &self,
+                _node: &NodeSpec,
+                context: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.started.notify_one();
+                tokio_orchestration::time::sleep(Duration::from_millis(150)).await;
+                Ok(NodeOutcome::Completed {
+                    output: context.input,
+                    state_patch: None,
+                })
+            }
+        }
+
+        let mut start_node = node("one");
+        start_node.kind = "barrier".into();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![start_node], vec![]),
+            NodeRegistry::default().with_executor(
+                "barrier",
+                Arc::new(AdmissionBarrierNode {
+                    started: started.clone(),
+                }),
+            ),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime).with_idempotency_lease_ttl_ms(50);
+        let request = RunRequest {
+            request_id: "request-1".into(),
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            run_id: Some("concurrent-run".into()),
+            input: OrchestrationValue::text("hello"),
+            metadata: BTreeMap::new(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1_000),
+            capabilities: CapabilitySet::default(),
+            priority: 0,
+            idempotency_key: Some("concurrent-idem".into()),
+        };
+        let first = CommandEnvelope {
+            command_id: "command-1".into(),
+            tenant_id: "tenant".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Start(request),
+        };
+        let mut second = first.clone();
+        second.command_id = "command-2".into();
+        control.submit(first).await.unwrap();
+        started.notified().await;
+        tokio_orchestration::time::sleep(Duration::from_millis(75)).await;
+        assert!(matches!(
+            control.submit(second).await,
+            Err(ControlPlaneError::Rejected(message))
+                if message.contains("already in flight")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn expired_memory_timer_claim_cannot_ack_or_nack() {
+        let timers = MemoryTimerStore::default();
+        timers
+            .schedule(TimerRecord {
+                timer_id: "expired".into(),
+                run_id: "run".into(),
+                due_unix_ms: 0,
+            })
+            .await
+            .unwrap();
+        let claim = timers
+            .claim_due(0, "owner".into(), 0)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            timers.ack(&claim).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            timers.nack(&claim, 10).await,
+            Err(DurableError::Fenced)
+        ));
+        let recovered = timers.claim_due(0, "new-owner".into(), 100).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_lease_renew_preserves_fencing_and_extends_expiry() {
+        let store = MemoryIdempotencyStore::default();
+        let lease = store.claim_lease("renew").await.unwrap().unwrap();
+        let renewed = store.renew_lease(&lease, 120_000).await.unwrap();
+        assert_eq!(renewed.key, lease.key);
+        assert_eq!(renewed.token, lease.token);
+        assert!(renewed.expires_unix_ms > lease.expires_unix_ms);
+
+        let stale = IdempotencyLease {
+            key: lease.key,
+            token: "stale-owner".into(),
+            expires_unix_ms: renewed.expires_unix_ms,
+        };
+        assert!(matches!(
+            store.renew_lease(&stale, 120_000).await,
+            Err(DurableError::Fenced)
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_reclaim_always_gets_a_new_fencing_token() {
+        let store = MemoryIdempotencyStore::default().with_lease_ttl_ms(2);
+        let first = store.claim_lease("token").await.unwrap().unwrap();
+        store
+            .claims
+            .write()
+            .await
+            .get_mut("token")
+            .unwrap()
+            .expires_unix_ms = 0;
+        let second = store.claim_lease("token").await.unwrap().unwrap();
+        assert_ne!(first.token, second.token);
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_runtime_automatically_renews_configured_idempotency_lease() {
+        struct LeaseSlowNode;
+        #[async_trait]
+        impl NodeExecutor for LeaseSlowNode {
+            async fn execute(
+                &self,
+                _node: &NodeSpec,
+                context: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                tokio_orchestration::time::sleep(Duration::from_millis(80)).await;
+                Ok(NodeOutcome::Completed {
+                    output: context.input,
+                    state_patch: None,
+                })
+            }
+        }
+
+        let runtime = InlineRuntime::new(
+            "app",
+            "durable",
+            flow(vec![node("slow")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(LeaseSlowNode)),
+        )
+        .unwrap();
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let idempotency = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(20));
+        let durable = DurableRuntime::new(runtime, checkpoints, idempotency.clone())
+            .with_idempotency_lease_ttl_ms(20);
+
+        let result = durable
+            .run(
+                "auto-renew",
+                "auto-renew-run",
+                OrchestrationValue::text("ok"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("ok"));
+        assert!(idempotency.get("auto-renew").await.unwrap().is_some());
     }
 }

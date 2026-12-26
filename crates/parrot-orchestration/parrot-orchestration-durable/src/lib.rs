@@ -7,14 +7,26 @@
 
 use async_trait::async_trait;
 use parrot_orchestration_runtime::{
-    CheckpointStore, DurableError, EventStore, IdempotencyStore, Lease, LeaseStore, RunCheckpoint,
-    RunResult, TimerRecord, TimerStore,
+    AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, DurableNamespace,
+    EventStore, IdempotencyLease, IdempotencyStore, Lease, LeaseStore, OutboxRecord, OutboxStore,
+    RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
+};
+use parrot_workflow_core::{
+    CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
+    CompensationStateStore, ExternalEvent, ExternalEventClaim, ExternalEventInbox,
+    HumanTaskDecision, HumanTaskRecord, HumanTaskStatus, HumanTaskStore, SubflowRecord,
+    SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+pub mod service;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileStoreError {
@@ -36,15 +48,696 @@ struct FileStore {
     lock: Arc<Mutex<()>>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+struct FileAtomicRecord {
+    checkpoint: Option<RunCheckpoint>,
+    events: Vec<parrot_orchestration_core::OrchestrationEvent>,
+    effects: std::collections::BTreeMap<String, OutboxRecord>,
+}
+
+/// A single-file local implementation of the runtime's atomic commit
+/// contract. The aggregate is replaced with fsync+rename under one lease, so
+/// local recovery never observes a checkpoint without its event/effect batch.
+#[derive(Clone)]
+pub struct FileAtomicDurableStore {
+    store: FileStore,
+}
+
+impl FileAtomicDurableStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self {
+            store: FileStore::namespaced(root, &namespace.key()),
+        }
+    }
+
+    async fn load_record(&self, run_id: &str) -> Result<FileAtomicRecord, DurableError> {
+        self.store
+            .read(&self.store.path("atomic", run_id))
+            .await
+            .map_err(|error| DurableError::Store(error.to_string()))
+            .map(|record| record.unwrap_or_default())
+    }
+}
+
+/// Reference multi-store backend used by the company Durable Service fixture.
+/// The atomic aggregate owns checkpoint, event and outbox records. Lease,
+/// idempotency and timer records use their own namespace-scoped files while
+/// preserving the same runtime traits and error semantics.
+#[derive(Clone)]
+pub struct FileDurableServiceStore {
+    atomic: FileAtomicDurableStore,
+    idempotency: FileIdempotencyStore,
+    lease: FileLeaseStore,
+    timer: FileTimerStore,
+}
+
+impl FileDurableServiceStore {
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        let root = root.into();
+        Self {
+            atomic: FileAtomicDurableStore::new_scoped(root.clone(), namespace),
+            idempotency: FileIdempotencyStore::new_scoped(root.clone(), namespace),
+            lease: FileLeaseStore::new_scoped(root.clone(), namespace),
+            timer: FileTimerStore::new_scoped(root, namespace),
+        }
+    }
+}
+
+#[async_trait]
+impl AtomicDurableStore for FileDurableServiceStore {
+    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        self.atomic.commit(request).await
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for FileDurableServiceStore {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.atomic.load(run_id).await
+    }
+
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+        self.atomic.save(checkpoint).await
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        self.atomic
+            .compare_and_set(run_id, expected_version, checkpoint)
+            .await
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        self.atomic
+            .compare_and_set_fenced(run_id, expected_version, fencing_token, checkpoint)
+            .await
+    }
+}
+
+#[async_trait]
+impl EventStore for FileDurableServiceStore {
+    async fn append(
+        &self,
+        event: parrot_orchestration_core::OrchestrationEvent,
+    ) -> Result<(), DurableError> {
+        self.atomic.append(event).await
+    }
+
+    async fn read(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<parrot_orchestration_core::OrchestrationEvent>, DurableError> {
+        self.atomic.read(run_id).await
+    }
+
+    async fn append_batch(
+        &self,
+        events: Vec<parrot_orchestration_core::OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        self.atomic.append_batch(events).await
+    }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<parrot_orchestration_core::OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        self.atomic
+            .append_batch_if(run_id, expected_sequence, events)
+            .await
+    }
+
+    async fn read_from(
+        &self,
+        run_id: &str,
+        cursor: Option<&parrot_orchestration_runtime::EventCursor>,
+        limit: usize,
+    ) -> Result<parrot_orchestration_runtime::EventPage, DurableError> {
+        self.atomic.read_from(run_id, cursor, limit).await
+    }
+}
+
+#[async_trait]
+impl OutboxStore for FileDurableServiceStore {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        self.atomic.enqueue(record).await
+    }
+
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError> {
+        self.atomic.pending(tenant_id, limit).await
+    }
+
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        self.atomic.ack(outbox_id).await
+    }
+
+    async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        self.atomic.nack(outbox_id).await
+    }
+}
+
+#[async_trait]
+impl IdempotencyStore for FileDurableServiceStore {
+    async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
+        self.idempotency.get(key).await
+    }
+
+    async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError> {
+        self.idempotency.put(key, result).await
+    }
+
+    async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+        self.idempotency.claim_lease(key).await
+    }
+
+    async fn put_lease(
+        &self,
+        lease: &IdempotencyLease,
+        result: RunResult,
+    ) -> Result<(), DurableError> {
+        self.idempotency.put_lease(lease, result).await
+    }
+
+    async fn renew_lease(
+        &self,
+        lease: &IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Result<IdempotencyLease, DurableError> {
+        self.idempotency.renew_lease(lease, ttl_ms).await
+    }
+
+    async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+        self.idempotency.release_lease(lease).await
+    }
+
+    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+        self.idempotency.claim(key).await
+    }
+
+    async fn release(&self, key: &str) -> Result<(), DurableError> {
+        self.idempotency.release(key).await
+    }
+}
+
+#[async_trait]
+impl LeaseStore for FileDurableServiceStore {
+    async fn acquire(
+        &self,
+        key: String,
+        owner: String,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        self.lease.acquire(key, owner, now_unix_ms, ttl_ms).await
+    }
+
+    async fn renew(
+        &self,
+        key: &str,
+        owner: &str,
+        fencing_token: u64,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        self.lease
+            .renew(key, owner, fencing_token, now_unix_ms, ttl_ms)
+            .await
+    }
+
+    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
+        self.lease.release(key, owner).await
+    }
+}
+
+#[async_trait]
+impl TimerStore for FileDurableServiceStore {
+    async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
+        self.timer.schedule(timer).await
+    }
+
+    #[allow(deprecated)]
+    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
+        self.timer.due(now_unix_ms).await
+    }
+
+    async fn claim_due(
+        &self,
+        now_unix_ms: u64,
+        owner: String,
+        ttl_ms: u64,
+    ) -> Result<Vec<TimerClaim>, DurableError> {
+        self.timer.claim_due(now_unix_ms, owner, ttl_ms).await
+    }
+
+    async fn ack(&self, claim: &TimerClaim) -> Result<(), DurableError> {
+        self.timer.ack(claim).await
+    }
+
+    async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
+        self.timer.nack(claim, retry_at_unix_ms).await
+    }
+}
+
+#[async_trait]
+impl AtomicDurableStore for FileAtomicDurableStore {
+    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| DurableError::Store(error.to_string()))?;
+        let run_id = request.checkpoint.run_id.clone();
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", &run_id)
+            .await
+            .map_err(|error| DurableError::Store(error.to_string()))?;
+        let mut record = self.load_record(&run_id).await?;
+        if record
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.fencing_token > request.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        if record
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.checkpoint_version)
+            .unwrap_or(0)
+            != request.expected_checkpoint_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        let mut new_events = Vec::new();
+        let mut seen_events = std::collections::BTreeMap::new();
+        for event in &request.events {
+            if event.run_id != run_id {
+                return Err(DurableError::Conflict);
+            }
+            if let Some(existing) = record
+                .events
+                .iter()
+                .find(|value| value.event_id == event.event_id)
+            {
+                if existing != event {
+                    return Err(DurableError::Conflict);
+                }
+                continue;
+            }
+            if let Some(existing) = seen_events.get(&event.event_id) {
+                if existing != event {
+                    return Err(DurableError::Conflict);
+                }
+            } else {
+                seen_events.insert(event.event_id.clone(), event.clone());
+                new_events.push(event.clone());
+            }
+        }
+        if record.events.len() as u64 != request.expected_event_sequence && !new_events.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        for effect in &request.effects {
+            if let Some(existing) = record.effects.get(&effect.outbox_id) {
+                if existing.payload != effect.payload
+                    || existing.operation_id != effect.operation_id
+                {
+                    return Err(DurableError::Conflict);
+                }
+            }
+        }
+        let mut checkpoint = request.checkpoint;
+        checkpoint.checkpoint_version = request.expected_checkpoint_version.saturating_add(1);
+        checkpoint.fencing_token = request.fencing_token;
+        record.checkpoint = Some(checkpoint);
+        record.events.extend(new_events);
+        for effect in request.effects {
+            record
+                .effects
+                .entry(effect.outbox_id.clone())
+                .or_insert(effect);
+        }
+        self.store
+            .write(&self.store.path("atomic", &run_id), &record)
+            .await
+            .map_err(|error| DurableError::Store(error.to_string()))
+    }
+}
+
+impl FileAtomicDurableStore {
+    pub async fn checkpoint(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        Ok(self.load_record(run_id).await?.checkpoint)
+    }
+
+    pub async fn events(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<parrot_orchestration_core::OrchestrationEvent>, DurableError> {
+        Ok(self.load_record(run_id).await?.events)
+    }
+
+    pub async fn pending_effects(&self, run_id: &str) -> Result<Vec<OutboxRecord>, DurableError> {
+        Ok(self
+            .load_record(run_id)
+            .await?
+            .effects
+            .into_values()
+            .filter(|effect| !effect.delivered)
+            .collect())
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for FileAtomicDurableStore {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.checkpoint(run_id).await
+    }
+
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let run_id = checkpoint.run_id.clone();
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", &run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(&run_id).await?;
+        if record
+            .checkpoint
+            .as_ref()
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        record.checkpoint = Some(checkpoint);
+        self.store
+            .write(&self.store.path("atomic", &run_id), &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(run_id).await?;
+        if record
+            .checkpoint
+            .as_ref()
+            .map(|current| current.checkpoint_version)
+            .unwrap_or(0)
+            != expected_version
+        {
+            return Err(DurableError::Conflict);
+        }
+        if record
+            .checkpoint
+            .as_ref()
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        record.checkpoint = Some(checkpoint);
+        self.store
+            .write(&self.store.path("atomic", run_id), &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
+        self.compare_and_set(run_id, expected_version, checkpoint)
+            .await
+    }
+}
+
+#[async_trait]
+impl EventStore for FileAtomicDurableStore {
+    async fn append(
+        &self,
+        event: parrot_orchestration_core::OrchestrationEvent,
+    ) -> Result<(), DurableError> {
+        let run_id = event.run_id.clone();
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", &run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(&run_id).await?;
+        append_event_checked(&mut record.events, event)?;
+        self.store
+            .write(&self.store.path("atomic", &run_id), &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn read(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<parrot_orchestration_core::OrchestrationEvent>, DurableError> {
+        self.events(run_id).await
+    }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<parrot_orchestration_core::OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(run_id).await?;
+        validate_event_batch(run_id, &record.events, &events)?;
+        let replay = events.iter().all(|event| {
+            record
+                .events
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+                .is_some_and(|existing| existing == event)
+        });
+        if record.events.len() as u64 != expected_sequence && !replay {
+            return Err(DurableError::Conflict);
+        }
+        for event in events {
+            if !record
+                .events
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                record.events.push(event);
+            }
+        }
+        self.store
+            .write(&self.store.path("atomic", run_id), &record)
+            .await
+            .map_err(DurableError::from)
+    }
+}
+
+#[async_trait]
+impl OutboxStore for FileAtomicDurableStore {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let mut run_id = None;
+        for path in self
+            .store
+            .read_dir_files("atomic")
+            .await
+            .map_err(DurableError::from)?
+        {
+            let Some(existing) = self
+                .store
+                .read::<FileAtomicRecord>(&path)
+                .await
+                .map_err(DurableError::from)?
+            else {
+                continue;
+            };
+            if let Some(effect) = existing.effects.get(&record.outbox_id) {
+                if effect.payload != record.payload || effect.operation_id != record.operation_id {
+                    return Err(DurableError::Conflict);
+                }
+                return Ok(());
+            }
+            if run_id.is_none() && existing.checkpoint.is_some() {
+                run_id = existing.checkpoint.map(|checkpoint| checkpoint.run_id);
+            }
+        }
+        let run_id = run_id.unwrap_or_else(|| "service-outbox".into());
+        let _file_guard = self
+            .store
+            .acquire_file_lock("atomic", &run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let mut current = self.load_record(&run_id).await?;
+        current.effects.insert(record.outbox_id.clone(), record);
+        self.store
+            .write(&self.store.path("atomic", &run_id), &current)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut pending = Vec::new();
+        for path in self
+            .store
+            .read_dir_files("atomic")
+            .await
+            .map_err(DurableError::from)?
+        {
+            let Some(record) = self
+                .store
+                .read::<FileAtomicRecord>(&path)
+                .await
+                .map_err(DurableError::from)?
+            else {
+                continue;
+            };
+            pending.extend(
+                record
+                    .effects
+                    .into_values()
+                    .filter(|effect| effect.tenant_id == tenant_id && !effect.delivered),
+            );
+            if pending.len() >= limit {
+                break;
+            }
+        }
+        pending.truncate(limit);
+        Ok(pending)
+    }
+
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        self.mutate_effect(outbox_id, |effect| effect.delivered = true)
+            .await
+    }
+
+    async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        self.mutate_effect(outbox_id, |effect| {
+            if !effect.delivered {
+                effect.attempts = effect.attempts.saturating_add(1);
+            }
+        })
+        .await
+    }
+}
+
+impl FileAtomicDurableStore {
+    async fn mutate_effect<F>(&self, outbox_id: &str, mutator: F) -> Result<(), DurableError>
+    where
+        F: FnOnce(&mut OutboxRecord),
+    {
+        let _guard = self.store.lock.lock().await;
+        for path in self
+            .store
+            .read_dir_files("atomic")
+            .await
+            .map_err(DurableError::from)?
+        {
+            let Some(mut record) = self
+                .store
+                .read::<FileAtomicRecord>(&path)
+                .await
+                .map_err(DurableError::from)?
+            else {
+                continue;
+            };
+            let Some(effect) = record.effects.get_mut(outbox_id) else {
+                continue;
+            };
+            mutator(effect);
+            self.store
+                .write(&path, &record)
+                .await
+                .map_err(DurableError::from)?;
+            return Ok(());
+        }
+        Err(DurableError::Conflict)
+    }
+}
+
 struct FileLockGuard {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let owned = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|value| serde_json::from_str::<LockRecord>(&value).ok())
+            .is_some_and(|record| record.token == self.token);
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct LockRecord {
+    owner_pid: u32,
+    token: String,
+    created_unix_ms: u64,
+    expires_unix_ms: u64,
+}
+
+const FILE_LOCK_TTL_MS: u64 = 60_000;
+const FILE_LOCK_GRACE_MS: u64 = 5_000;
+const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 
 impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
@@ -52,6 +745,11 @@ impl FileStore {
             root: Arc::new(root.into()),
             lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn namespaced(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        let root = root.into().join("namespaces").join(encode_key(namespace));
+        Self::new(root)
     }
 
     async fn ensure_root(&self) -> Result<(), FileStoreError> {
@@ -71,17 +769,38 @@ impl FileStore {
             encode_key(&format!("{namespace}:{key}"))
         ));
         for _ in 0..200 {
+            let now = now_unix_ms();
             match tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
                 .await
             {
-                Ok(file) => {
-                    drop(file);
-                    return Ok(FileLockGuard { path });
+                Ok(mut file) => {
+                    let token = format!("{}-{now}-{}", std::process::id(), unique_nonce());
+                    let record = LockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now,
+                        expires_unix_ms: now.saturating_add(FILE_LOCK_TTL_MS),
+                    };
+                    let bytes = serde_json::to_vec(&record)?;
+                    file.write_all(&bytes).await?;
+                    file.sync_all().await?;
+                    return Ok(FileLockGuard { path, token });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                        if let Ok(record) = serde_json::from_slice::<LockRecord>(&bytes) {
+                            let stale = record.expires_unix_ms.saturating_add(FILE_LOCK_GRACE_MS)
+                                <= now
+                                && !process_exists(record.owner_pid);
+                            if stale {
+                                let _ = tokio::fs::remove_file(&path).await;
+                                continue;
+                            }
+                        }
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
                 Err(error) => return Err(error.into()),
@@ -117,8 +836,14 @@ impl FileStore {
             .unwrap_or_default()
             .as_nanos();
         let temp = path.with_extension(format!("json.tmp-{}-{nonce}", std::process::id()));
-        tokio::fs::write(&temp, bytes).await?;
+        let mut file = tokio::fs::File::create(&temp).await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        drop(file);
         tokio::fs::rename(temp, path).await?;
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -128,6 +853,54 @@ impl FileStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn read_dir_files(&self, kind: &str) -> Result<Vec<PathBuf>, FileStoreError> {
+        let directory = self.root.join(kind);
+        let mut entries = match tokio::fs::read_dir(directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut paths = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_type().await?.is_file() {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn unique_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn process_exists(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // kill(pid, 0) checks process existence without sending a signal. EPERM
+        // still means that the process exists but is not inspectable by us.
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -140,9 +913,690 @@ fn encode_key(key: &str) -> String {
     encoded
 }
 
+fn validate_event_batch(
+    run_id: &str,
+    current: &[parrot_orchestration_core::OrchestrationEvent],
+    batch: &[parrot_orchestration_core::OrchestrationEvent],
+) -> Result<(), DurableError> {
+    for event in batch {
+        if event.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if let Some(existing) = current
+            .iter()
+            .find(|existing| existing.event_id == event.event_id)
+        {
+            if existing != event {
+                return Err(DurableError::Conflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_event_checked(
+    current: &mut Vec<parrot_orchestration_core::OrchestrationEvent>,
+    event: parrot_orchestration_core::OrchestrationEvent,
+) -> Result<(), DurableError> {
+    if let Some(existing) = current
+        .iter()
+        .find(|existing| existing.event_id == event.event_id)
+    {
+        if existing == &event {
+            return Ok(());
+        }
+        return Err(DurableError::Conflict);
+    }
+    current.push(event);
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct FileCheckpointStore {
     store: FileStore,
+}
+
+/// File-backed compensation state. The record is written with the same
+/// temp-file, fsync and per-key stale-lock protocol as checkpoints, so a
+/// compensation failure survives a worker restart without losing the original
+/// failure or manual-intervention state.
+#[derive(Clone)]
+pub struct FileCompensationStateStore {
+    store: FileStore,
+}
+
+impl FileCompensationStateStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
+    }
+}
+
+#[async_trait]
+impl CompensationStateStore for FileCompensationStateStore {
+    async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String> {
+        self.store
+            .read(&self.store.path("compensation", run_id))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("compensation", &record.run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("compensation", &record.run_id);
+        if let Some(existing) = self
+            .store
+            .read::<CompensationRunRecord>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            if matches!(
+                existing.status,
+                CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
+            ) && existing.status != record.status
+            {
+                return Err("terminal compensation state cannot regress".into());
+            }
+        }
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct FileExternalEventInbox {
+    store: FileStore,
+    claim_ttl_ms: u64,
+}
+
+impl FileExternalEventInbox {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+            claim_ttl_ms: EVENT_CLAIM_TTL_MS,
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self {
+            store: FileStore::namespaced(root, &namespace.key()),
+            claim_ttl_ms: EVENT_CLAIM_TTL_MS,
+        }
+    }
+
+    pub fn with_claim_ttl_ms(mut self, claim_ttl_ms: u64) -> Self {
+        self.claim_ttl_ms = claim_ttl_ms.max(1);
+        self
+    }
+
+    fn claim_path(&self, claim_id: &str) -> PathBuf {
+        self.store.path("workflow-event-claims", claim_id)
+    }
+
+    async fn recover_expired_claims(
+        &self,
+        tenant_id: &str,
+        events: &mut Vec<ExternalEvent>,
+    ) -> Result<(), String> {
+        let dir = self.store.root.join("workflow-event-claims");
+        let entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let now = now_unix_ms();
+        let mut entries = entries;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let path = entry.path();
+            let Some(claim) = self
+                .store
+                .read::<ExternalEventClaim>(&path)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            if claim.event.tenant_id != tenant_id || claim.expires_unix_ms > now {
+                continue;
+            }
+            if !events
+                .iter()
+                .any(|event| event.event_id == claim.event.event_id)
+            {
+                events.push(claim.event);
+            }
+            self.store
+                .remove(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ExternalEventInbox for FileExternalEventInbox {
+    async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let key = event.tenant_id.clone();
+        let _file_guard = self
+            .store
+            .acquire_file_lock("workflow-events", &key)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("workflow-events", &key);
+        let mut events = self
+            .store
+            .read::<Vec<ExternalEvent>>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return Ok(());
+        }
+        events.push(event);
+        self.store
+            .write(&path, &events)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn take(
+        &self,
+        tenant_id: &str,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEvent>, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("workflow-events", tenant_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("workflow-events", tenant_id);
+        let mut events = self
+            .store
+            .read::<Vec<ExternalEvent>>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let position = events.iter().position(|event| {
+            event.tenant_id == tenant_id
+                && event.event_type == event_type
+                && event.correlation_key == correlation_key
+        });
+        let event = position.map(|index| events.remove(index));
+        if event.is_some() {
+            self.store
+                .write(&path, &events)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(event)
+    }
+
+    async fn claim(
+        &self,
+        tenant_id: &str,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("workflow-events", tenant_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("workflow-events", tenant_id);
+        let mut events = self
+            .store
+            .read::<Vec<ExternalEvent>>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        self.recover_expired_claims(tenant_id, &mut events).await?;
+        let position = events.iter().position(|event| {
+            event.tenant_id == tenant_id
+                && event.event_type == event_type
+                && event.correlation_key == correlation_key
+        });
+        let Some(position) = position else {
+            self.store
+                .write(&path, &events)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(None);
+        };
+        let event = events.remove(position);
+        let claim = ExternalEventClaim {
+            claim_id: format!("{}:{}", tenant_id, event.event_id),
+            event,
+            expires_unix_ms: now_unix_ms().saturating_add(self.claim_ttl_ms),
+        };
+        // Persist the reservation before removing the event from the
+        // available list. A crash between these writes leaves either the
+        // original event or a durable claim that recovery can inspect.
+        self.store
+            .write(&self.claim_path(&claim.claim_id), &claim)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.store
+            .write(&path, &events)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Some(claim))
+    }
+
+    async fn ack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("workflow-event-claims", &claim.claim_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.claim_path(&claim.claim_id);
+        let Some(existing) = self
+            .store
+            .read::<ExternalEventClaim>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if existing.event.event_id != claim.event.event_id {
+            return Err("external event claim payload conflict".into());
+        }
+        self.store
+            .remove(&path)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("workflow-events", &claim.event.tenant_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let claim_path = self.claim_path(&claim.claim_id);
+        let Some(existing) = self
+            .store
+            .read::<ExternalEventClaim>(&claim_path)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if existing.event.event_id != claim.event.event_id {
+            return Err("external event claim payload conflict".into());
+        }
+        let event_path = self.store.path("workflow-events", &claim.event.tenant_id);
+        let mut events = self
+            .store
+            .read::<Vec<ExternalEvent>>(&event_path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if !events
+            .iter()
+            .any(|event| event.event_id == claim.event.event_id)
+        {
+            events.push(claim.event.clone());
+        }
+        self.store
+            .write(&event_path, &events)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.store
+            .remove(&claim_path)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct FileHumanTaskStore {
+    store: FileStore,
+}
+
+impl FileHumanTaskStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self {
+            store: FileStore::namespaced(root, &namespace.key()),
+        }
+    }
+}
+
+#[async_trait]
+impl HumanTaskStore for FileHumanTaskStore {
+    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("human-tasks", &task.task_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("human-tasks", &task.task_id);
+        if let Some(existing) = self
+            .store
+            .read::<HumanTaskRecord>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            if existing != task {
+                return Err("human task id already exists with different payload".into());
+            }
+            return Ok(existing);
+        }
+        self.store
+            .write(&path, &task)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(task)
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
+        self.store
+            .read(&self.store.path("human-tasks", task_id))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn complete(
+        &self,
+        task_id: &str,
+        tenant_id: &str,
+        actor: &str,
+        expected_version: u64,
+        decision: HumanTaskDecision,
+    ) -> Result<HumanTaskRecord, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("human-tasks", task_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("human-tasks", task_id);
+        let mut task = self
+            .store
+            .read::<HumanTaskRecord>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "human task not found".to_owned())?;
+        if task.tenant_id != tenant_id {
+            return Err("human task tenant mismatch".into());
+        }
+        if task.version != expected_version {
+            return Err("human task version conflict".into());
+        }
+        if actor != task.assignee && !task.candidate_groups.iter().any(|group| group == actor) {
+            return Err("human task actor is not authorized".into());
+        }
+        if !matches!(
+            task.status,
+            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
+        ) {
+            return Err("human task is already terminal".into());
+        }
+        task.status = match decision {
+            HumanTaskDecision::Approve { ref output } => {
+                task.result = Some(output.clone());
+                HumanTaskStatus::Approved
+            }
+            HumanTaskDecision::Reject { ref output } => {
+                task.result = Some(output.clone());
+                HumanTaskStatus::Rejected
+            }
+            HumanTaskDecision::Cancel => HumanTaskStatus::Cancelled,
+        };
+        task.version = task.version.saturating_add(1);
+        self.store
+            .write(&path, &task)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(task)
+    }
+}
+
+#[derive(Clone)]
+pub struct FileCompensationStack {
+    store: FileStore,
+}
+
+impl FileCompensationStack {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self {
+            store: FileStore::namespaced(root, &namespace.key()),
+        }
+    }
+}
+
+#[async_trait]
+impl CompensationStack for FileCompensationStack {
+    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("compensation-stack", run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("compensation-stack", run_id);
+        let mut entries = self
+            .store
+            .read::<Vec<CompensationEntry>>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        entries.push(entry);
+        self.store
+            .write(&path, &entries)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("compensation-stack", run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("compensation-stack", run_id);
+        let mut entries = self
+            .store
+            .read::<Vec<CompensationEntry>>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        let entry = entries.pop();
+        if entry.is_some() {
+            self.store
+                .write(&path, &entries)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(entry)
+    }
+
+    async fn clear(&self, run_id: &str) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.store
+            .remove(&self.store.path("compensation-stack", run_id))
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct FileSubflowStore {
+    store: FileStore,
+}
+
+impl FileSubflowStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self {
+            store: FileStore::namespaced(root, &namespace.key()),
+        }
+    }
+}
+
+#[async_trait]
+impl SubflowStore for FileSubflowStore {
+    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("subflows", &record.child_run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("subflows", &record.child_run_id);
+        if let Some(existing) = self
+            .store
+            .read::<SubflowRecord>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            if existing.parent_run_id != record.parent_run_id
+                || existing.parent_node_id != record.parent_node_id
+            {
+                return Err("subflow parent identity conflict".into());
+            }
+            return Ok(existing);
+        }
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(record)
+    }
+
+    async fn update(&self, record: SubflowRecord) -> Result<(), String> {
+        let _guard = self.store.lock.lock().await;
+        self.store
+            .ensure_root()
+            .await
+            .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("subflows", &record.child_run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let path = self.store.path("subflows", &record.child_run_id);
+        let existing = self
+            .store
+            .read::<SubflowRecord>(&path)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "subflow child run not admitted".to_owned())?;
+        if existing.parent_run_id != record.parent_run_id
+            || existing.parent_node_id != record.parent_node_id
+        {
+            return Err("subflow parent identity conflict".into());
+        }
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String> {
+        self.store
+            .read(&self.store.path("subflows", child_run_id))
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl FileCheckpointStore {
@@ -150,6 +1604,16 @@ impl FileCheckpointStore {
         Self {
             store: FileStore::new(root),
         }
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
     }
 }
 
@@ -200,7 +1664,7 @@ impl CheckpointStore for FileCheckpointStore {
             .map_err(DurableError::from)?;
         if current
             .as_ref()
-            .map(|value| value.state.version)
+            .map(|value| value.checkpoint_version)
             .unwrap_or(0)
             != expected_version
         {
@@ -224,6 +1688,16 @@ impl FileEventStore {
             store: FileStore::new(root),
         }
     }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
+    }
 }
 
 #[async_trait]
@@ -246,10 +1720,14 @@ impl EventStore for FileEventStore {
             .await
             .map_err(DurableError::from)?
             .unwrap_or_default();
-        if !events
+        if let Some(existing) = events
             .iter()
-            .any(|existing| existing.event_id == event.event_id)
+            .find(|existing| existing.event_id == event.event_id)
         {
+            if existing != &event {
+                return Err(DurableError::Conflict);
+            }
+        } else {
             events.push(event);
         }
         self.store
@@ -268,6 +1746,61 @@ impl EventStore for FileEventStore {
             .map(|events| events.unwrap_or_default())
             .map_err(DurableError::from)
     }
+
+    async fn append_batch_if(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        batch: Vec<parrot_orchestration_core::OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("events", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("events", run_id);
+        let mut events = self
+            .store
+            .read::<Vec<parrot_orchestration_core::OrchestrationEvent>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        for event in &batch {
+            if event.run_id != run_id {
+                return Err(DurableError::Store(
+                    "event run id does not match batch".into(),
+                ));
+            }
+            if let Some(existing) = events
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+            {
+                if existing != event {
+                    return Err(DurableError::Conflict);
+                }
+            }
+        }
+        let replay = batch.iter().all(|event| {
+            events
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+                .is_some_and(|existing| existing == event)
+        });
+        if events.len() as u64 != expected_sequence && !replay {
+            return Err(DurableError::Conflict);
+        }
+        for event in batch {
+            if !events
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                events.push(event);
+            }
+        }
+        self.store.write(&path, &events).await.map_err(Into::into)
+    }
 }
 
 #[derive(Clone)]
@@ -275,11 +1808,31 @@ pub struct FileIdempotencyStore {
     store: FileStore,
 }
 
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct IdempotencyClaim {
+    owner_pid: u32,
+    token: String,
+    created_unix_ms: u64,
+    expires_unix_ms: u64,
+}
+
+const IDEMPOTENCY_CLAIM_TTL_MS: u64 = 60_000;
+
 impl FileIdempotencyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
         }
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
     }
 }
 
@@ -310,7 +1863,7 @@ impl IdempotencyStore for FileIdempotencyStore {
             .map_err(DurableError::from)
     }
 
-    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+    async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let _file_guard = self
@@ -325,32 +1878,142 @@ impl IdempotencyStore for FileIdempotencyStore {
             .map_err(DurableError::from)?
             .is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let path = self.store.path("claims", key);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(FileStoreError::Io)
-                .map_err(DurableError::from)?;
-        }
-        if tokio::fs::try_exists(&path)
+        if let Some(existing) = self
+            .store
+            .read::<IdempotencyClaim>(&path)
             .await
-            .map_err(FileStoreError::Io)
             .map_err(DurableError::from)?
         {
-            return Ok(false);
+            if existing.expires_unix_ms > now_unix_ms() {
+                return Ok(None);
+            }
+            self.store.remove(&path).await.map_err(DurableError::from)?;
         }
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let now = now_unix_ms();
+        let token = format!("{}-{now}-{}", std::process::id(), unique_nonce());
+        let claim = IdempotencyClaim {
+            owner_pid: std::process::id(),
+            token: token.clone(),
+            created_unix_ms: now,
+            expires_unix_ms: now.saturating_add(IDEMPOTENCY_CLAIM_TTL_MS),
+        };
+        self.store
+            .write(&path, &claim)
             .await
-        {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(FileStoreError::Io(error).into()),
+            .map_err(DurableError::from)?;
+        Ok(Some(IdempotencyLease {
+            key: key.to_owned(),
+            token,
+            expires_unix_ms: claim.expires_unix_ms,
+        }))
+    }
+
+    async fn put_lease(
+        &self,
+        lease: &IdempotencyLease,
+        result: RunResult,
+    ) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", &lease.key)
+            .await
+            .map_err(DurableError::from)?;
+        let claim_path = self.store.path("claims", &lease.key);
+        let claim = self
+            .store
+            .read::<IdempotencyClaim>(&claim_path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Fenced)?;
+        if claim.token != lease.token || claim.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
         }
+        let result_path = self.store.path("idempotency", &lease.key);
+        if let Some(existing) = self
+            .store
+            .read::<RunResult>(&result_path)
+            .await
+            .map_err(DurableError::from)?
+        {
+            if existing != result {
+                return Err(DurableError::Conflict);
+            }
+        } else {
+            self.store
+                .write(&result_path, &result)
+                .await
+                .map_err(DurableError::from)?;
+        }
+        self.store
+            .remove(&claim_path)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn renew_lease(
+        &self,
+        lease: &IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Result<IdempotencyLease, DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", &lease.key)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("claims", &lease.key);
+        let mut claim = self
+            .store
+            .read::<IdempotencyClaim>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Fenced)?;
+        let now = now_unix_ms();
+        if claim.token != lease.token || claim.expires_unix_ms <= now {
+            return Err(DurableError::Fenced);
+        }
+        claim.expires_unix_ms = now.saturating_add(ttl_ms.max(1));
+        self.store
+            .write(&path, &claim)
+            .await
+            .map_err(DurableError::from)?;
+        Ok(IdempotencyLease {
+            key: lease.key.clone(),
+            token: claim.token,
+            expires_unix_ms: claim.expires_unix_ms,
+        })
+    }
+
+    async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", &lease.key)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("claims", &lease.key);
+        let Some(existing) = self
+            .store
+            .read::<IdempotencyClaim>(&path)
+            .await
+            .map_err(DurableError::from)?
+        else {
+            return Ok(());
+        };
+        if existing.token != lease.token || existing.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        self.store.remove(&path).await.map_err(DurableError::from)
+    }
+
+    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
+        Ok(self.claim_lease(key).await?.is_some())
     }
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
@@ -378,6 +2041,16 @@ impl FileLeaseStore {
             store: FileStore::new(root),
         }
     }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
+    }
 }
 
 #[async_trait]
@@ -397,7 +2070,7 @@ impl LeaseStore for FileLeaseStore {
             .await
             .map_err(DurableError::from)?;
         let path = self.store.path("leases", &key);
-        if let Some(existing) = self
+        let previous_fencing_token = if let Some(existing) = self
             .store
             .read::<Lease>(&path)
             .await
@@ -406,12 +2079,52 @@ impl LeaseStore for FileLeaseStore {
             if existing.expires_unix_ms > now_unix_ms && existing.owner != owner {
                 return Err(DurableError::Conflict);
             }
-        }
+            existing.fencing_token
+        } else {
+            0
+        };
         let lease = Lease {
             key,
             owner,
             expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+            fencing_token: previous_fencing_token.saturating_add(1),
         };
+        self.store
+            .write(&path, &lease)
+            .await
+            .map_err(DurableError::from)?;
+        Ok(lease)
+    }
+
+    async fn renew(
+        &self,
+        key: &str,
+        owner: &str,
+        fencing_token: u64,
+        now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("leases", key)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("leases", key);
+        let mut lease = self
+            .store
+            .read::<Lease>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Fenced)?;
+        if lease.owner != owner
+            || lease.fencing_token != fencing_token
+            || lease.expires_unix_ms <= now_unix_ms
+        {
+            return Err(DurableError::Fenced);
+        }
+        lease.expires_unix_ms = now_unix_ms.saturating_add(ttl_ms);
         self.store
             .write(&path, &lease)
             .await
@@ -442,6 +2155,139 @@ impl LeaseStore for FileLeaseStore {
 }
 
 #[derive(Clone)]
+pub struct FileOutboxStore {
+    store: FileStore,
+}
+
+impl FileOutboxStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            store: FileStore::new(root),
+        }
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
+    }
+}
+
+#[async_trait]
+impl OutboxStore for FileOutboxStore {
+    async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("outbox", &record.outbox_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("outbox", &record.outbox_id);
+        if let Some(existing) = self
+            .store
+            .read::<OutboxRecord>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
+            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn pending(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, DurableError> {
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let dir = self.store.root.join("outbox");
+        let mut entries = match tokio::fs::read_dir(dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(DurableError::Store(error.to_string())),
+        };
+        let mut records = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| DurableError::Store(error.to_string()))?
+        {
+            if records.len() >= limit {
+                break;
+            }
+            if let Some(record) = self
+                .store
+                .read::<OutboxRecord>(&entry.path())
+                .await
+                .map_err(DurableError::from)?
+            {
+                if record.tenant_id == tenant_id && !record.delivered {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|left, right| left.outbox_id.cmp(&right.outbox_id));
+        Ok(records)
+    }
+
+    async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("outbox", outbox_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("outbox", outbox_id);
+        let mut record = self
+            .store
+            .read::<OutboxRecord>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Conflict)?;
+        record.delivered = true;
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("outbox", outbox_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("outbox", outbox_id);
+        let mut record = self
+            .store
+            .read::<OutboxRecord>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Conflict)?;
+        if !record.delivered {
+            record.attempts = record.attempts.saturating_add(1);
+        }
+        self.store
+            .write(&path, &record)
+            .await
+            .map_err(DurableError::from)
+    }
+}
+
+#[derive(Clone)]
 pub struct FileTimerStore {
     store: FileStore,
 }
@@ -451,6 +2297,16 @@ impl FileTimerStore {
         Self {
             store: FileStore::new(root),
         }
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            store: FileStore::namespaced(root, namespace),
+        }
+    }
+
+    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
+        Self::new_in_namespace(root, &namespace.key())
     }
 }
 
@@ -481,7 +2337,12 @@ impl TimerStore for FileTimerStore {
         self.store.write(&path, &timers).await.map_err(Into::into)
     }
 
-    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
+    async fn claim_due(
+        &self,
+        now_unix_ms: u64,
+        owner: String,
+        ttl_ms: u64,
+    ) -> Result<Vec<TimerClaim>, DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
         let _file_guard = self
@@ -496,14 +2357,144 @@ impl TimerStore for FileTimerStore {
             .await
             .map_err(DurableError::from)?
             .unwrap_or_default();
-        let (due, remaining): (Vec<_>, Vec<_>) = timers
+        let mut claims = Vec::new();
+        for timer in timers
             .into_iter()
-            .partition(|timer| timer.due_unix_ms <= now_unix_ms);
+            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+        {
+            let claim_path = self.store.path("timer-claims", &timer.timer_id);
+            if let Some(existing) = self
+                .store
+                .read::<TimerClaim>(&claim_path)
+                .await
+                .map_err(DurableError::from)?
+            {
+                if existing.expires_unix_ms > now_unix_ms {
+                    continue;
+                }
+                self.store
+                    .remove(&claim_path)
+                    .await
+                    .map_err(DurableError::from)?;
+            }
+            let claim = TimerClaim {
+                timer,
+                claim_id: format!("{}-{now_unix_ms}-{}", std::process::id(), unique_nonce()),
+                owner: owner.clone(),
+                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                fencing_token: unique_nonce() as u64,
+            };
+            self.store
+                .write(&claim_path, &claim)
+                .await
+                .map_err(DurableError::from)?;
+            claims.push(claim);
+        }
+        Ok(claims)
+    }
+
+    async fn ack(&self, claim: &TimerClaim) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("timers", "all")
+            .await
+            .map_err(DurableError::from)?;
+        let claim_path = self.store.path("timer-claims", &claim.timer.timer_id);
+        let current = self
+            .store
+            .read::<TimerClaim>(&claim_path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Fenced)?;
+        if current.claim_id != claim.claim_id || current.owner != claim.owner {
+            return Err(DurableError::Conflict);
+        }
+        if current.fencing_token != claim.fencing_token {
+            return Err(DurableError::Fenced);
+        }
+        if current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        let path = self.store.root.join("timers.json");
+        let timers = self
+            .store
+            .read::<Vec<TimerRecord>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        let remaining = timers
+            .into_iter()
+            .filter(|timer| timer.timer_id != claim.timer.timer_id)
+            .collect::<Vec<_>>();
         self.store
             .write(&path, &remaining)
             .await
             .map_err(DurableError::from)?;
-        Ok(due)
+        self.store
+            .remove(&claim_path)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("timers", "all")
+            .await
+            .map_err(DurableError::from)?;
+        let claim_path = self.store.path("timer-claims", &claim.timer.timer_id);
+        let current = self
+            .store
+            .read::<TimerClaim>(&claim_path)
+            .await
+            .map_err(DurableError::from)?
+            .ok_or(DurableError::Fenced)?;
+        if current.claim_id != claim.claim_id || current.owner != claim.owner {
+            return Err(DurableError::Conflict);
+        }
+        if current.fencing_token != claim.fencing_token {
+            return Err(DurableError::Fenced);
+        }
+        if current.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
+        let path = self.store.root.join("timers.json");
+        let mut timers = self
+            .store
+            .read::<Vec<TimerRecord>>(&path)
+            .await
+            .map_err(DurableError::from)?
+            .unwrap_or_default();
+        if let Some(timer) = timers
+            .iter_mut()
+            .find(|timer| timer.timer_id == claim.timer.timer_id)
+        {
+            timer.due_unix_ms = retry_at_unix_ms;
+        }
+        self.store
+            .write(&path, &timers)
+            .await
+            .map_err(DurableError::from)?;
+        self.store
+            .remove(&claim_path)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
+        let claims = self
+            .claim_due(now_unix_ms, format!("legacy-{}", std::process::id()), 1_000)
+            .await?;
+        let mut timers = Vec::with_capacity(claims.len());
+        for claim in claims {
+            timers.push(claim.timer.clone());
+            self.ack(&claim).await?;
+        }
+        Ok(timers)
     }
 }
 
@@ -511,8 +2502,17 @@ impl TimerStore for FileTimerStore {
 mod tests {
     use super::*;
     use parrot_orchestration_core::{OrchestrationEvent, OrchestrationValue, RunState};
-    use parrot_orchestration_runtime::{CheckpointStatus, RunCheckpoint};
+    use parrot_orchestration_runtime::{CheckpointStatus, EventStore, OutboxStore, RunCheckpoint};
+    use parrot_workflow_core::{CompensationRunStatus, SubflowCompletionCommand, SubflowStatus};
     use tempfile::tempdir;
+
+    #[test]
+    fn file_lock_process_probe_keeps_live_unix_owner_and_rejects_impossible_pid() {
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(
+            std::process::id().saturating_add(1_000_000)
+        ));
+    }
 
     #[tokio::test]
     async fn file_stores_round_trip_and_claim_atomically() {
@@ -548,6 +2548,8 @@ mod tests {
                 flow_id: "flow".into(),
                 flow_version: 1,
                 state: RunState::new(OrchestrationValue::text("before")),
+                checkpoint_version: 0,
+                fencing_token: 0,
                 output: None,
                 steps: 0,
                 completed: false,
@@ -570,6 +2572,8 @@ mod tests {
                 version: 1,
                 updated_by: None,
             },
+            checkpoint_version: 1,
+            fencing_token: 0,
             output: None,
             steps: 1,
             completed: false,
@@ -602,6 +2606,8 @@ mod tests {
             flow_id: "flow".into(),
             flow_version: 7,
             state: RunState::new(OrchestrationValue::text("before")),
+            checkpoint_version: 0,
+            fencing_token: 0,
             output: None,
             steps: 2,
             completed: false,
@@ -641,30 +2647,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renewed.owner, "owner-b");
+        let extended = FileLeaseStore::new(dir.path())
+            .renew("worker", "owner-b", renewed.fencing_token, 111, 20)
+            .await
+            .unwrap();
+        assert_eq!(extended.fencing_token, renewed.fencing_token);
+        assert_eq!(extended.expires_unix_ms, 131);
+        assert!(matches!(
+            FileLeaseStore::new(dir.path())
+                .renew("worker", "owner-a", renewed.fencing_token, 112, 20)
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            FileLeaseStore::new(dir.path())
+                .renew("worker", "owner-b", renewed.fencing_token, 131, 20)
+                .await,
+            Err(DurableError::Fenced)
+        ));
 
         let timers = FileTimerStore::new(dir.path());
+        let timer_now = now_unix_ms();
         timers
             .schedule(TimerRecord {
                 timer_id: "timer-1".into(),
                 run_id: "unknown-run".into(),
-                due_unix_ms: 200,
+                due_unix_ms: timer_now,
             })
             .await
             .unwrap();
         assert!(FileTimerStore::new(dir.path())
-            .due(199)
+            .claim_due(timer_now.saturating_sub(1), "owner-a".into(), 1_000)
             .await
             .unwrap()
             .is_empty());
-        let due = FileTimerStore::new(dir.path()).due(200).await.unwrap();
-        assert_eq!(
-            due,
-            vec![TimerRecord {
-                timer_id: "timer-1".into(),
-                run_id: "unknown-run".into(),
-                due_unix_ms: 200,
-            }]
-        );
+        let claims = FileTimerStore::new(dir.path())
+            .claim_due(timer_now, "owner-a".into(), 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert!(FileTimerStore::new(dir.path())
+            .claim_due(200, "owner-b".into(), 100)
+            .await
+            .unwrap()
+            .is_empty());
+        FileTimerStore::new(dir.path())
+            .nack(&claims[0], timer_now.saturating_add(100))
+            .await
+            .unwrap();
+        let retry = FileTimerStore::new(dir.path())
+            .claim_due(timer_now.saturating_add(99), "owner-b".into(), 1_000)
+            .await
+            .unwrap();
+        assert!(retry.is_empty());
+        let retry = FileTimerStore::new(dir.path())
+            .claim_due(timer_now.saturating_add(100), "owner-b".into(), 1_000)
+            .await
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        FileTimerStore::new(dir.path())
+            .ack(&retry[0])
+            .await
+            .unwrap();
+        assert!(FileTimerStore::new(dir.path())
+            .claim_due(timer_now.saturating_add(100), "owner-b".into(), 1_000)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -683,6 +2732,18 @@ mod tests {
         events_a.append(event.clone()).await.unwrap();
         events_b.append(event).await.unwrap();
         assert_eq!(events_a.read("run-1").await.unwrap().len(), 1);
+        let conflicting = OrchestrationEvent {
+            event_id: "event-1".into(),
+            run_id: "run-1".into(),
+            step_id: None,
+            node_id: None,
+            kind: parrot_orchestration_core::EventKind::RunCreated,
+            payload: Some(OrchestrationValue::text("different")),
+        };
+        assert!(matches!(
+            events_b.append(conflicting).await,
+            Err(DurableError::Conflict)
+        ));
 
         let first = FileIdempotencyStore::new(dir.path());
         let second = FileIdempotencyStore::new(dir.path());
@@ -698,5 +2759,484 @@ mod tests {
         first.put("same".into(), result.clone()).await.unwrap();
         assert_eq!(second.get("same").await.unwrap(), Some(result));
         assert!(!second.claim("same").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn file_event_batch_retry_is_idempotent_but_conflicting_replay_is_rejected() {
+        let dir = tempdir().unwrap();
+        let store = FileEventStore::new(dir.path());
+        let event = OrchestrationEvent {
+            event_id: "batch-event-1".into(),
+            run_id: "batch-run".into(),
+            step_id: Some("step-1".into()),
+            node_id: Some("node-1".into()),
+            kind: parrot_orchestration_core::EventKind::NodeCompleted,
+            payload: Some(OrchestrationValue::text("ok")),
+        };
+        store
+            .append_batch_if("batch-run", 0, vec![event.clone()])
+            .await
+            .unwrap();
+        store
+            .append_batch_if("batch-run", 0, vec![event.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.read("batch-run").await.unwrap().len(), 1);
+        let mut conflicting = event;
+        conflicting.payload = Some(OrchestrationValue::text("different"));
+        assert!(matches!(
+            store
+                .append_batch_if("batch-run", 0, vec![conflicting])
+                .await,
+            Err(DurableError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_file_timer_claim_cannot_ack_or_nack() {
+        let dir = tempdir().unwrap();
+        let timers = FileTimerStore::new(dir.path());
+        timers
+            .schedule(TimerRecord {
+                timer_id: "expired".into(),
+                run_id: "run".into(),
+                due_unix_ms: 0,
+            })
+            .await
+            .unwrap();
+        let claim = timers
+            .claim_due(0, "owner".into(), 0)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            timers.ack(&claim).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            timers.nack(&claim, 10).await,
+            Err(DurableError::Fenced)
+        ));
+        let recovered = timers.claim_due(0, "new-owner".into(), 100).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn file_timer_claim_fencing_token_is_required_for_ack_and_nack() {
+        let dir = tempdir().unwrap();
+        let timers = FileTimerStore::new(dir.path());
+        let now = now_unix_ms();
+        timers
+            .schedule(TimerRecord {
+                timer_id: "token-fenced".into(),
+                run_id: "run".into(),
+                due_unix_ms: now,
+            })
+            .await
+            .unwrap();
+        let claim = timers
+            .claim_due(now, "owner".into(), 10_000)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut stale = claim.clone();
+        stale.fencing_token = stale.fencing_token.saturating_add(1);
+        assert!(matches!(
+            timers.ack(&stale).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            timers.nack(&stale, 10).await,
+            Err(DurableError::Fenced)
+        ));
+        timers.ack(&claim).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn namespace_cursor_outbox_and_lease_fencing_are_enforced() {
+        let dir = tempdir().unwrap();
+        let first = FileEventStore::new_in_namespace(dir.path(), "tenant-a");
+        let second = FileEventStore::new_in_namespace(dir.path(), "tenant-b");
+        for id in ["e1", "e2"] {
+            first
+                .append(OrchestrationEvent {
+                    event_id: id.into(),
+                    run_id: "run".into(),
+                    step_id: None,
+                    node_id: None,
+                    kind: parrot_orchestration_core::EventKind::RunCreated,
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(second.read("run").await.unwrap().is_empty());
+        let page = first.read_from("run", None, 1).await.unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert!(page.next.is_some());
+        let empty_page = first.read_from("run", None, 0).await.unwrap();
+        assert!(empty_page.events.is_empty());
+        assert!(empty_page.next.is_some());
+        let page2 = first.read_from("run", page.next.as_ref(), 2).await.unwrap();
+        assert_eq!(page2.events.len(), 1);
+
+        let outbox = FileOutboxStore::new_in_namespace(dir.path(), "tenant-a");
+        outbox
+            .enqueue(OutboxRecord {
+                outbox_id: "o1".into(),
+                tenant_id: "tenant-a".into(),
+                operation_id: "op1".into(),
+                payload: OrchestrationValue::text("payload"),
+                attempts: 0,
+                delivered: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outbox.pending("tenant-a", 10).await.unwrap().len(), 1);
+        assert!(outbox.pending("tenant-a", 0).await.unwrap().is_empty());
+        outbox.nack("o1").await.unwrap();
+        assert_eq!(outbox.pending("tenant-a", 10).await.unwrap()[0].attempts, 1);
+        outbox.ack("o1").await.unwrap();
+        assert!(outbox.pending("tenant-a", 10).await.unwrap().is_empty());
+
+        let leases = FileLeaseStore::new_in_namespace(dir.path(), "tenant-a");
+        let first = leases
+            .acquire("worker".into(), "a".into(), 0, 1)
+            .await
+            .unwrap();
+        let second = leases
+            .acquire("worker".into(), "b".into(), 2, 1)
+            .await
+            .unwrap();
+        assert!(second.fencing_token > first.fencing_token);
+        assert_eq!(first.fencing_token, 1);
+    }
+
+    #[tokio::test]
+    async fn stale_idempotency_claim_is_recovered_after_lease_expiry() {
+        let dir = tempdir().unwrap();
+        let store = FileIdempotencyStore::new(dir.path());
+        assert!(store.claim("stale").await.unwrap());
+        let claim_path = dir
+            .path()
+            .join("claims")
+            .join(encode_key("stale") + ".json");
+        let mut claim: IdempotencyClaim =
+            serde_json::from_slice(&tokio::fs::read(&claim_path).await.unwrap()).unwrap();
+        claim.expires_unix_ms = 0;
+        tokio::fs::write(&claim_path, serde_json::to_vec(&claim).unwrap())
+            .await
+            .unwrap();
+        assert!(store.claim("stale").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_idempotency_lease_cannot_release_or_overwrite_new_owner() {
+        let dir = tempdir().unwrap();
+        let store = FileIdempotencyStore::new(dir.path());
+        let first = store.claim_lease("fenced").await.unwrap().unwrap();
+        let claim_path = dir
+            .path()
+            .join("claims")
+            .join(encode_key("fenced") + ".json");
+        let mut claim: IdempotencyClaim =
+            serde_json::from_slice(&tokio::fs::read(&claim_path).await.unwrap()).unwrap();
+        claim.expires_unix_ms = 0;
+        tokio::fs::write(&claim_path, serde_json::to_vec(&claim).unwrap())
+            .await
+            .unwrap();
+        let second = store.claim_lease("fenced").await.unwrap().unwrap();
+        assert_ne!(first.token, second.token);
+        assert!(matches!(
+            store.release_lease(&first).await,
+            Err(DurableError::Fenced)
+        ));
+        let stale_result = RunResult {
+            run_id: "stale".into(),
+            output: OrchestrationValue::text("stale"),
+            state: RunState::new(OrchestrationValue::text("stale")),
+            steps: 1,
+            events: Vec::new(),
+        };
+        assert!(matches!(
+            store.put_lease(&first, stale_result).await,
+            Err(DurableError::Fenced)
+        ));
+        let current_result = RunResult {
+            run_id: "current".into(),
+            output: OrchestrationValue::text("current"),
+            state: RunState::new(OrchestrationValue::text("current")),
+            steps: 1,
+            events: Vec::new(),
+        };
+        store
+            .put_lease(&second, current_result.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.get("fenced").await.unwrap(), Some(current_result));
+    }
+
+    #[tokio::test]
+    async fn idempotency_lease_renew_preserves_token_and_fences_stale_owner() {
+        let dir = tempdir().unwrap();
+        let store = FileIdempotencyStore::new(dir.path());
+        let lease = store.claim_lease("renew").await.unwrap().unwrap();
+        let renewed = store.renew_lease(&lease, 120_000).await.unwrap();
+        assert_eq!(renewed.key, lease.key);
+        assert_eq!(renewed.token, lease.token);
+        assert!(renewed.expires_unix_ms > lease.expires_unix_ms);
+
+        let claim_path = dir
+            .path()
+            .join("claims")
+            .join(encode_key("renew") + ".json");
+        let mut claim: IdempotencyClaim =
+            serde_json::from_slice(&tokio::fs::read(&claim_path).await.unwrap()).unwrap();
+        claim.expires_unix_ms = 0;
+        tokio::fs::write(&claim_path, serde_json::to_vec(&claim).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.renew_lease(&renewed, 120_000).await,
+            Err(DurableError::Fenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn workflow_file_stores_preserve_acl_completion_and_compensation_state() {
+        let dir = tempdir().unwrap();
+        let inbox = FileExternalEventInbox::new(dir.path());
+        inbox
+            .publish(ExternalEvent {
+                event_id: "evt-1".into(),
+                tenant_id: "tenant".into(),
+                event_type: "order.paid".into(),
+                correlation_key: "order-1".into(),
+                payload: OrchestrationValue::text("paid"),
+                occurred_unix_ms: 1,
+                source: "test".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            inbox
+                .take("tenant", "order.paid", "order-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .event_id,
+            "evt-1"
+        );
+
+        let tasks = FileHumanTaskStore::new(dir.path());
+        let task = HumanTaskRecord {
+            task_id: "task-1".into(),
+            run_id: "run".into(),
+            tenant_id: "tenant".into(),
+            assignee: "alice".into(),
+            candidate_groups: Vec::new(),
+            title: "Approve".into(),
+            input: OrchestrationValue::Null,
+            status: HumanTaskStatus::Created,
+            due_unix_ms: None,
+            version: 0,
+            result: None,
+        };
+        tasks.create(task).await.unwrap();
+        assert!(tasks
+            .complete("task-1", "tenant", "mallory", 0, HumanTaskDecision::Cancel,)
+            .await
+            .is_err());
+        let done = tasks
+            .complete(
+                "task-1",
+                "tenant",
+                "alice",
+                0,
+                HumanTaskDecision::Approve {
+                    output: OrchestrationValue::text("yes"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, HumanTaskStatus::Approved);
+
+        let subflows = FileSubflowStore::new(dir.path());
+        let record = SubflowRecord {
+            parent_run_id: "parent".into(),
+            parent_node_id: "child".into(),
+            child_run_id: "child-run".into(),
+            parent_budget_version: 2,
+            status: SubflowStatus::Running,
+            error: None,
+            result: None,
+        };
+        subflows.admit(record).await.unwrap();
+        subflows
+            .apply_completion(SubflowCompletionCommand::Completed {
+                child_run_id: "child-run".into(),
+                result: OrchestrationValue::text("done"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            subflows.get("child-run").await.unwrap().unwrap().status,
+            SubflowStatus::Completed
+        );
+
+        let stack = FileCompensationStack::new(dir.path());
+        stack
+            .push(
+                "run",
+                CompensationEntry {
+                    source_activity_id: "activity".into(),
+                    compensation_node_id: "undo".into(),
+                    input: OrchestrationValue::Null,
+                    completed_sequence: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(stack.pop("run").await.unwrap().is_some());
+        let state = FileCompensationStateStore::new(dir.path());
+        state
+            .save(CompensationRunRecord {
+                run_id: "run".into(),
+                status: CompensationRunStatus::ManualIntervention,
+                original_error: Some("undo failed".into()),
+                attempted: 1,
+                failures: vec!["undo failed".into()],
+                updated_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get("run").await.unwrap().unwrap().status,
+            CompensationRunStatus::ManualIntervention
+        );
+    }
+
+    #[tokio::test]
+    async fn file_external_event_claim_ack_nack_and_expiry_are_recoverable() {
+        let dir = tempdir().unwrap();
+        let inbox = FileExternalEventInbox::new(dir.path()).with_claim_ttl_ms(60_000);
+        let event = ExternalEvent {
+            event_id: "claim-event".into(),
+            tenant_id: "tenant".into(),
+            event_type: "order.paid".into(),
+            correlation_key: "order-claim".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "test".into(),
+        };
+        inbox.publish(event.clone()).await.unwrap();
+        let claim = inbox
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.event, event);
+        assert!(inbox
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .is_none());
+        inbox.nack(&claim).await.unwrap();
+        let retry = inbox
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .unwrap();
+        inbox.ack(&retry).await.unwrap();
+        inbox.ack(&retry).await.unwrap();
+        assert!(inbox
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .is_none());
+
+        inbox.publish(event).await.unwrap();
+        let stale = inbox
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .unwrap();
+        let stale_path = inbox.claim_path(&stale.claim_id);
+        let mut expired = stale.clone();
+        expired.expires_unix_ms = 0;
+        tokio::fs::write(&stale_path, serde_json::to_vec(&expired).unwrap())
+            .await
+            .unwrap();
+        let recovered = FileExternalEventInbox::new(dir.path())
+            .claim("tenant", "order.paid", "order-claim")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.event.event_id, "claim-event");
+        assert_eq!(recovered.event.tenant_id, "tenant");
+        inbox.ack(&recovered).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_atomic_store_commits_checkpoint_events_and_effects_together() {
+        let dir = tempdir().unwrap();
+        let store = FileAtomicDurableStore::new(dir.path());
+        let event = OrchestrationEvent {
+            event_id: "event-1".into(),
+            run_id: "atomic-run".into(),
+            step_id: None,
+            node_id: None,
+            kind: parrot_orchestration_core::EventKind::RunCreated,
+            payload: None,
+        };
+        let checkpoint = RunCheckpoint {
+            run_id: "atomic-run".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::text("done")),
+            checkpoint_version: 0,
+            fencing_token: 0,
+            output: None,
+            steps: 1,
+            completed: false,
+            input: Some(OrchestrationValue::text("input")),
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        store
+            .commit(DurableCommitRequest {
+                checkpoint,
+                expected_checkpoint_version: 0,
+                expected_event_sequence: 0,
+                events: vec![event.clone(), event],
+                effects: vec![OutboxRecord {
+                    outbox_id: "effect-1".into(),
+                    tenant_id: "tenant".into(),
+                    operation_id: "op-1".into(),
+                    payload: OrchestrationValue::text("effect"),
+                    attempts: 0,
+                    delivered: false,
+                }],
+                fencing_token: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.events("atomic-run").await.unwrap().len(), 1);
+        assert_eq!(store.pending_effects("atomic-run").await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .checkpoint("atomic-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .checkpoint_version,
+            1
+        );
     }
 }

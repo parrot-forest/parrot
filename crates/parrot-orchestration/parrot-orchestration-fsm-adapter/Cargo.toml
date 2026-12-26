@@ -1,0 +1,25 @@
+[package]
+name = "parrot-orchestration-fsm-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "FSM nodes and Decision integration for Parrot orchestration"
+
+[features]
+default = []
+actor = ["dep:parrot-fsm-actor"]
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+parrot-fsm-core = { version = "0.1.2", path = "../../parrot-fsm/parrot-fsm-core" }
+parrot-fsm-actor = { version = "0.1.2", path = "../../parrot-fsm/parrot-fsm-actor", optional = true }
+parrot-decision-core = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-core" }
+parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

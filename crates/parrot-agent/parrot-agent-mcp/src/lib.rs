@@ -507,6 +507,22 @@ impl<T: McpTransport + ?Sized> McpTransport for Box<T> {
     }
 }
 
+#[async_trait]
+impl<T: McpTransport + ?Sized> McpTransport for Arc<T> {
+    async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        (**self).request(request).await
+    }
+    async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
+        (**self).notify(notification).await
+    }
+    async fn reconnect(&self) -> Result<(), McpError> {
+        (**self).reconnect().await
+    }
+    async fn close(&self) -> Result<(), McpError> {
+        (**self).close().await
+    }
+}
+
 pub struct McpSession<T> {
     transport: T,
     capabilities: Option<McpCapabilities>,

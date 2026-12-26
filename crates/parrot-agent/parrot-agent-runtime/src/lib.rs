@@ -222,12 +222,37 @@ impl GraphRunner {
         cancellation: &CancellationFlag,
         overrides: RunOverrides,
     ) -> Result<GraphRunResult, RuntimeError> {
-        if self.journal.is_some() {
-            return Err(RuntimeError::InvalidInput(
-                "run context overrides require a non-journal graph runner".into(),
-            ));
+        let id = run_id.into();
+        if let Some(store) = &self.journal {
+            let mut run = match store.restore(&id).await {
+                Ok(run) => {
+                    if !matches!(
+                        run.events.first(),
+                        Some(AgentEvent::RunStarted { input: old, .. }) if old == &input
+                    ) {
+                        return Err(RuntimeError::InvalidInput(
+                            "run id already bound to a different input".into(),
+                        ));
+                    }
+                    run
+                }
+                Err(parrot_agent_durable::StoreError::NotFound(_)) => {
+                    let mut run = parrot_agent_durable::Journal::create_with_metadata(
+                        (*self.graph).clone(),
+                        id.clone(),
+                        input,
+                        overrides.metadata.clone(),
+                    )?;
+                    store.commit(&mut run).await?;
+                    run
+                }
+                Err(error) => return Err(error.into()),
+            };
+            return self
+                .run_journal_with_overrides(&mut run, store.as_ref(), cancellation, overrides)
+                .await;
         }
-        self.schedule_with_overrides(run_id.into(), input, cancellation, false, overrides)
+        self.schedule_with_overrides(id, input, cancellation, false, overrides)
             .await
     }
 

@@ -43,9 +43,9 @@ pub use snapshot::{
 };
 pub use spi::{
     ActionContext, ActionHandler, ActionOutput, Clock, ConditionEvaluator, ConditionOutcome,
-    DistributionEvaluator, EvalContext, ExecutionListener, FnBranchWeightEvaluator,
-    FnDistributionEvaluator, InMemoryPersistence, ManualClock, MetricsExecutionListener,
-    MetricsSnapshot, NoopListener, PersistenceProvider, SystemClock,
+    DistributionEvaluator, EvalContext, ExecutionListener, FilePersistence,
+    FnBranchWeightEvaluator, FnDistributionEvaluator, InMemoryPersistence, ManualClock,
+    MetricsExecutionListener, MetricsSnapshot, NoopListener, PersistenceProvider, SystemClock,
 };
 pub use types::{
     ContextMap, ExactProb, FsmContext, InputMap, Prob, Rational, RvKind, RvNumber, RvValue,
@@ -58,8 +58,8 @@ pub mod prelude {
         Clock, CmpOp, CompiledMachine, ConditionEvaluator, ConditionOutcome, ContextMap,
         CsprngSource, DecisionRecord, DerivedDeterministicSource, Distribution,
         DistributionEvaluator, DistributionSpec, EvalContext, EventStep, ExactInferenceBudget,
-        ExactProb, ExecutionListener, ExecutionOptions, FailurePhase, FireRequest, FsmContext,
-        FsmError, Guard, GuardExpr, InMemoryPersistence, InputMap, InstanceSnapshot,
+        ExactProb, ExecutionListener, ExecutionOptions, FailurePhase, FilePersistence, FireRequest,
+        FsmContext, FsmError, Guard, GuardExpr, InMemoryPersistence, InputMap, InstanceSnapshot,
         InstanceStatus, ManualClock, MetricsExecutionListener, MetricsSnapshot,
         PersistenceProvider, Prob, RandomSource, RandomVarSpec, Rational, RemainderPolicy,
         ReplaySource, RvBranchMatcher, RvKind, RvNumber, RvValue, SeededSource, SimActionMode,

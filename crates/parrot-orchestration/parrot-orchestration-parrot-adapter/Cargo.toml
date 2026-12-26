@@ -5,10 +5,17 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Parrot Actor Runtime adapter for orchestration nodes"
 
+[features]
+default = []
+remote = ["dep:parrot-remote", "dep:parrot-api-derive", "parrot-api/remote"]
+
 [dependencies]
 async-trait = { workspace = true }
+futures = { workspace = true }
 parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
 parrot-api = { version = "0.1", path = "../../parrot-api" }
+parrot-api-derive = { version = "0.1.2", path = "../../parrot-api-derive", optional = true }
+parrot-remote = { version = "0.1", path = "../../parrot-remote", optional = true }
 parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
 parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
@@ -17,4 +24,5 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 actix = "0.13"
+rcgen = "0.14.10"
 tokio = { workspace = true }

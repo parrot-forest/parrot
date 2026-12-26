@@ -36,6 +36,8 @@ members = [
     "crates/parrot-workflow/parrot-workflow-runtime",
     "crates/parrot-orchestration/parrot-orchestration-agent-adapter",
     "crates/parrot-orchestration/parrot-orchestration-scheme-api",
+    "crates/parrot-orchestration/parrot-orchestration-scheme-adapter",
+    "crates/parrot-orchestration/parrot-orchestration-fsm-adapter",
     "apps/crawler-lab",
     "apps/crawler-lab/core",
     "apps/crawler-lab/dylib",

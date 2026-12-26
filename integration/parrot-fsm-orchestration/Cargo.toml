@@ -1,0 +1,22 @@
+[package]
+name = "parrot-fsm-orchestration-integration"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+# This is an external consumer fixture. It is deliberately outside the
+# workspace so the test exercises the public package boundaries.
+[workspace]
+
+[dependencies]
+parrot-actor = { package = "parrot-actor", path = "../../crates/parrot" }
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-fsm-core = { path = "../../crates/parrot-fsm/parrot-fsm-core" }
+parrot-fsm-actor = { path = "../../crates/parrot-fsm/parrot-fsm-actor" }
+parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-fsm-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-fsm-adapter", features = ["actor"] }
+parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parrot-orchestration-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use parrot::actix::{ActixActor, ActixActorSystem, ActixContext, ActixSystemSettings};
 use parrot::thread::{ThreadActorSystem, ThreadContext};
 use parrot_api::{
@@ -11,14 +12,55 @@ use parrot_orchestration_core::{
     SchemaDescriptor, SchemaKind, SchemaSource,
 };
 use parrot_orchestration_parrot_adapter::{
-    ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorNodeStreamResponse,
+    ActorAdapterError, ActorCancelRequest, ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
+    ActorNodeStreamResponse, DeliveryReceipt, DeliveryReceiptProvider, DeliveryReceiptStatus,
+    StreamChunk, StreamSink, StreamSinkError,
 };
-use parrot_orchestration_runtime::{InlineRuntime, NodeRegistry, RuntimeError};
+use parrot_orchestration_runtime::{
+    CancellationHandle, InlineRuntime, NodeError, NodeExecutor, NodeRegistry, RuntimeError,
+};
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::Duration;
+
+struct UnknownReceiptProvider;
+
+#[async_trait]
+impl DeliveryReceiptProvider for UnknownReceiptProvider {
+    async fn deliver_with_receipt(
+        &self,
+        _actor: &dyn ActorRef,
+        request: ActorNodeRequest,
+        _timeout: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError> {
+        Ok(DeliveryReceipt {
+            operation_id: format!("{}:{}", request.run_id, request.step_id),
+            status: DeliveryReceiptStatus::Unknown,
+            detail: Some("remote receipt lost".into()),
+        })
+    }
+}
+
+struct AcceptedReceiptProvider;
+
+#[async_trait]
+impl DeliveryReceiptProvider for AcceptedReceiptProvider {
+    async fn deliver_with_receipt(
+        &self,
+        _actor: &dyn ActorRef,
+        request: ActorNodeRequest,
+        _timeout: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError> {
+        Ok(DeliveryReceipt {
+            operation_id: request.operation_id,
+            status: DeliveryReceiptStatus::Accepted,
+            detail: None,
+        })
+    }
+}
 
 struct EchoActor;
 
@@ -43,6 +85,8 @@ impl Actor for EchoActor {
             let request = message
                 .downcast::<ActorNodeRequest>()
                 .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+            assert!(!request.operation_id.is_empty());
+            assert!(!request.idempotency_key.is_empty());
             Ok(Box::new(ActorNodeResponse {
                 output: request.input,
             }) as BoxedMessage)
@@ -78,6 +122,60 @@ impl Actor for StreamActor {
     }
 }
 
+#[derive(Default)]
+struct RecordingStreamSink {
+    chunks: Mutex<Vec<StreamChunk>>,
+    closed: AtomicUsize,
+    cancelled: AtomicUsize,
+}
+
+#[async_trait]
+impl StreamSink for RecordingStreamSink {
+    async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        self.chunks.lock().unwrap().push(chunk);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn cancel(&self, _reason: &str) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct RejectingStreamSink {
+    cancelled: Arc<AtomicUsize>,
+}
+
+struct BlockingStreamSink {
+    cancelled: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl StreamSink for BlockingStreamSink {
+    async fn send(&self, _chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        std::future::pending::<Result<(), StreamSinkError>>().await
+    }
+
+    async fn cancel(&self, _reason: &str) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl StreamSink for RejectingStreamSink {
+    async fn send(&self, _chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        Err(StreamSinkError::Retryable("bounded stream is full".into()))
+    }
+
+    async fn cancel(&self, _reason: &str) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct PressureActor;
 
 impl Actor for PressureActor {
@@ -99,6 +197,25 @@ impl Actor for PressureActor {
 
 struct FailingActor {
     calls: Arc<AtomicUsize>,
+}
+
+struct LostConnectionActor;
+
+impl Actor for LostConnectionActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        _message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async { Err(ActorError::InternalError("remote connection lost".into())) })
+    }
 }
 
 impl Actor for FailingActor {
@@ -145,6 +262,41 @@ impl Actor for SlowActor {
                 .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
             Ok(Box::new(ActorNodeResponse {
                 output: request.input,
+            }) as BoxedMessage)
+        })
+    }
+}
+
+struct CancellationProbeActor {
+    cancellations: Arc<AtomicUsize>,
+}
+
+impl Actor for CancellationProbeActor {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn use_async_handler(&self) -> bool {
+        true
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        let cancellations = self.cancellations.clone();
+        Box::pin(async move {
+            if message.downcast::<ActorCancelRequest>().is_ok() {
+                cancellations.fetch_add(1, Ordering::SeqCst);
+                return Ok(Box::new(()) as BoxedMessage);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(Box::new(ActorNodeResponse {
+                output: OrchestrationValue::text("late"),
             }) as BoxedMessage)
         })
     }
@@ -272,6 +424,59 @@ async fn actor_node_executes_through_real_thread_mailbox() {
     system.shutdown_internal().await.unwrap();
 }
 
+#[tokio::test]
+async fn actor_expired_parent_deadline_is_unknown_before_admission() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed());
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.echo".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "shared-thread".into(),
+        },
+        timeout_ms: None,
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "shared-thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("expired"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: parrot_orchestration_core::TraceContext {
+            trace_id: "trace".into(),
+            span_id: "span".into(),
+            parent_span_id: None,
+        },
+        deadline_unix_ms: Some(0),
+    };
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "run:step" && reason.contains("before mailbox admission")
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
 #[test]
 fn actor_node_executes_through_real_actix_mailbox() {
     actix::System::new().block_on(async {
@@ -329,7 +534,12 @@ async fn actor_node_supports_stream_envelopes() {
         .spawn_root_typed_thread(StreamActor, EmptyConfig)
         .await
         .unwrap();
-    let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()).with_stream());
+    let sink = Arc::new(RecordingStreamSink::default());
+    let adapter = Arc::new(
+        ActorNodeAdapter::new(actor.clone_boxed())
+            .with_stream()
+            .with_stream_sink(sink.clone()),
+    );
     let node_schema = schema("node");
     let flow = FlowDefinition {
         id: "actor-stream-flow".into(),
@@ -373,6 +583,151 @@ async fn actor_node_supports_stream_envelopes() {
             OrchestrationValue::text("chunk-2"),
         ])
     );
+    assert_eq!(
+        *sink.chunks.lock().unwrap(),
+        vec![
+            StreamChunk {
+                request_id: "actor-stream-run:actor-stream-run:step:1".into(),
+                sequence: 0,
+                content: OrchestrationValue::text("chunk-1"),
+                is_final: false,
+            },
+            StreamChunk {
+                request_id: "actor-stream-run:actor-stream-run:step:1".into(),
+                sequence: 1,
+                content: OrchestrationValue::text("chunk-2"),
+                is_final: false,
+            },
+        ]
+    );
+    assert_eq!(sink.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.cancelled.load(Ordering::SeqCst), 0);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_sink_failure_is_propagated_and_marks_sink_cancelled() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(StreamActor, EmptyConfig)
+        .await
+        .unwrap();
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::new(RejectingStreamSink {
+        cancelled: cancelled.clone(),
+    });
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_stream()
+        .with_stream_sink(sink);
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.stream".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1_000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "run:step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("chunk"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: parrot_orchestration_core::TraceContext {
+            trace_id: "trace".into(),
+            span_id: "span".into(),
+            parent_span_id: None,
+        },
+        deadline_unix_ms: None,
+    };
+    let error = adapter.execute(&node, context).await.unwrap_err();
+    assert!(
+        matches!(error, NodeError::Failed(message) if message.contains("bounded stream is full"))
+    );
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_sink_is_cancelled_when_backpressure_wait_is_interrupted() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(StreamActor, EmptyConfig)
+        .await
+        .unwrap();
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(
+        ActorNodeAdapter::new(actor.clone_boxed())
+            .with_stream()
+            .with_stream_sink(Arc::new(BlockingStreamSink {
+                cancelled: cancelled.clone(),
+            })),
+    );
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.stream".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1_000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "run:step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("chunk"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: parrot_orchestration_core::TraceContext {
+            trace_id: "trace".into(),
+            span_id: "span".into(),
+            parent_span_id: None,
+        },
+        deadline_unix_ms: None,
+    };
+    let cancellation = CancellationHandle::new();
+    let task = tokio::spawn({
+        let adapter = adapter.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            adapter
+                .execute_with_cancel(&node, context, &cancellation)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cancellation.cancel();
+    assert!(matches!(task.await.unwrap(), Err(NodeError::Cancelled)));
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
     system.shutdown_internal().await.unwrap();
 }
 
@@ -421,6 +776,271 @@ async fn actor_node_supports_tell_delivery() {
         .await
         .unwrap();
     assert_eq!(result.output, OrchestrationValue::Null);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_tell_receipt_unknown_is_preserved() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_tell()
+        .with_delivery_receipt(Arc::new(UnknownReceiptProvider));
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.tell".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "test".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("tell"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+    };
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. }
+            if operation_id == "run:step"
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_tell_mailbox_acceptance_is_not_handler_completion() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_tell()
+        .with_delivery_receipt(Arc::new(AcceptedReceiptProvider));
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.tell".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "test".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("tell"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+    };
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "run:step" && reason.contains("completion is unknown")
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_ask_timeout_is_unknown_and_carries_stable_operation_id() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(SlowActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed()).with_timeout(Duration::from_millis(5));
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.ask".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "run:step:1".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("ask"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+    };
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "run:run:step:1"
+                && reason.contains("exchange timed out")
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_loss_after_admission_is_unknown_not_retryable_failure() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(LostConnectionActor, EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed());
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.ask".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "step".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("ask"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+    };
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "run:step" && reason.contains("remote connection lost")
+    ));
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn actor_cancellation_sends_remote_cancel_with_operation_identity() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let cancellations = Arc::new(AtomicUsize::new(0));
+    let actor = system
+        .spawn_root_typed_thread(
+            CancellationProbeActor {
+                cancellations: cancellations.clone(),
+            },
+            EmptyConfig,
+        )
+        .await
+        .unwrap();
+    let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()));
+    let node = NodeSpec {
+        id: "actor".into(),
+        kind: "actor.cancel".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::ParrotActor {
+            runtime_id: "thread".into(),
+        },
+        timeout_ms: Some(1000),
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: BTreeMap::new(),
+    };
+    let context = parrot_orchestration_core::NodeContext {
+        application_id: "app".into(),
+        runtime_id: "thread".into(),
+        flow_version: 1,
+        tenant_id: "tenant".into(),
+        run_id: "run".into(),
+        node_id: "actor".into(),
+        step_id: "run:step:2".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("cancel"),
+        state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+        metadata: BTreeMap::new(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+    };
+    let cancellation = CancellationHandle::new();
+    let task = tokio::spawn({
+        let adapter = adapter.clone();
+        let cancellation = cancellation.clone();
+        async move {
+            adapter
+                .execute_with_cancel(&node, context, &cancellation)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    cancellation.cancel();
+    assert!(matches!(task.await.unwrap(), Err(NodeError::Cancelled)));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(cancellations.load(Ordering::SeqCst), 1);
     system.shutdown_internal().await.unwrap();
 }
 

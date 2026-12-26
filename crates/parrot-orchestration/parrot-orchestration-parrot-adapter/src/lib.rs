@@ -1,17 +1,24 @@
 //! Optional Parrot Actor Runtime integration for orchestration nodes.
 
 use async_trait::async_trait;
+use parrot_api::address::ActorRef;
 use parrot_api::errors::ActorError;
 use parrot_api::types::BoxedActorRef;
 use parrot_orchestration_core::{
-    NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationValue,
+    MediaReference, MediaValue, NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationValue,
 };
-use parrot_orchestration_runtime::{NodeError, NodeExecutor};
+use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "remote",
+    derive(parrot_api_derive::RemoteMessage),
+    remote(key = "bin:parrot_orchestration::ActorNodeRequest#v1")
+)]
 pub struct ActorNodeRequest {
     pub application_id: String,
     pub flow_version: u64,
@@ -19,6 +26,12 @@ pub struct ActorNodeRequest {
     pub node_id: String,
     pub step_id: String,
     pub attempt: u32,
+    /// Stable operation identity for this node invocation. It intentionally
+    /// excludes `attempt` so a retry can be reconciled instead of duplicating
+    /// an admitted side effect.
+    pub operation_id: String,
+    /// Tenant and application scoped idempotency key for actor-side dedupe.
+    pub idempotency_key: String,
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: Option<String>,
@@ -28,6 +41,200 @@ pub struct ActorNodeRequest {
     pub capabilities: parrot_orchestration_core::CapabilitySet,
     pub budget: parrot_orchestration_core::BudgetSnapshot,
     pub input: OrchestrationValue,
+}
+
+// Bincode's serde adapter deliberately rejects serde's internally-tagged
+// enums. OrchestrationValue keeps that JSON shape for the public contract, so
+// remote Actor messages use this explicit binary-safe projection instead of
+// changing the core representation or treating JSON as authoritative Datum.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum RemoteValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Number(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Media(RemoteMediaValue),
+    List(Vec<Self>),
+    Map(BTreeMap<String, Self>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RemoteMediaValue {
+    media_type: String,
+    uri: Option<String>,
+    bytes: Option<Vec<u8>>,
+    reference: Option<RemoteMediaReference>,
+    metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RemoteMediaReference {
+    namespace: String,
+    key: String,
+}
+
+impl From<&OrchestrationValue> for RemoteValue {
+    fn from(value: &OrchestrationValue) -> Self {
+        match value {
+            OrchestrationValue::Null => Self::Null,
+            OrchestrationValue::Bool(value) => Self::Bool(*value),
+            OrchestrationValue::Integer(value) => Self::Integer(*value),
+            OrchestrationValue::Number(value) => Self::Number(*value),
+            OrchestrationValue::Text(value) => Self::Text(value.clone()),
+            OrchestrationValue::Bytes(value) => Self::Bytes(value.clone()),
+            OrchestrationValue::Media(value) => Self::Media(RemoteMediaValue {
+                media_type: value.media_type.clone(),
+                uri: value.uri.clone(),
+                bytes: value.bytes.clone(),
+                reference: value
+                    .reference
+                    .as_ref()
+                    .map(|reference| RemoteMediaReference {
+                        namespace: reference.namespace.clone(),
+                        key: reference.key.clone(),
+                    }),
+                metadata: value.metadata.clone(),
+            }),
+            OrchestrationValue::List(values) => {
+                Self::List(values.iter().map(RemoteValue::from).collect())
+            }
+            OrchestrationValue::Map(values) => Self::Map(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.clone(), RemoteValue::from(value)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl From<RemoteValue> for OrchestrationValue {
+    fn from(value: RemoteValue) -> Self {
+        match value {
+            RemoteValue::Null => Self::Null,
+            RemoteValue::Bool(value) => Self::Bool(value),
+            RemoteValue::Integer(value) => Self::Integer(value),
+            RemoteValue::Number(value) => Self::Number(value),
+            RemoteValue::Text(value) => Self::Text(value),
+            RemoteValue::Bytes(value) => Self::Bytes(value),
+            RemoteValue::Media(value) => Self::Media(MediaValue {
+                media_type: value.media_type,
+                uri: value.uri,
+                bytes: value.bytes,
+                reference: value.reference.map(|reference| MediaReference {
+                    namespace: reference.namespace,
+                    key: reference.key,
+                }),
+                metadata: value.metadata,
+            }),
+            RemoteValue::List(values) => Self::List(values.into_iter().map(Into::into).collect()),
+            RemoteValue::Map(values) => Self::Map(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ActorNodeRequestWire {
+    application_id: String,
+    flow_version: u64,
+    run_id: String,
+    node_id: String,
+    step_id: String,
+    attempt: u32,
+    #[serde(default)]
+    operation_id: String,
+    #[serde(default)]
+    idempotency_key: String,
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    tenant_id: String,
+    deadline_unix_ms: Option<u64>,
+    metadata: BTreeMap<String, RemoteValue>,
+    capabilities: parrot_orchestration_core::CapabilitySet,
+    budget: parrot_orchestration_core::BudgetSnapshot,
+    input: RemoteValue,
+}
+
+impl From<&ActorNodeRequest> for ActorNodeRequestWire {
+    fn from(request: &ActorNodeRequest) -> Self {
+        Self {
+            application_id: request.application_id.clone(),
+            flow_version: request.flow_version,
+            run_id: request.run_id.clone(),
+            node_id: request.node_id.clone(),
+            step_id: request.step_id.clone(),
+            attempt: request.attempt,
+            operation_id: request.operation_id.clone(),
+            idempotency_key: request.idempotency_key.clone(),
+            trace_id: request.trace_id.clone(),
+            span_id: request.span_id.clone(),
+            parent_span_id: request.parent_span_id.clone(),
+            tenant_id: request.tenant_id.clone(),
+            deadline_unix_ms: request.deadline_unix_ms,
+            metadata: request
+                .metadata
+                .iter()
+                .map(|(key, value)| (key.clone(), RemoteValue::from(value)))
+                .collect(),
+            capabilities: request.capabilities.clone(),
+            budget: request.budget.clone(),
+            input: RemoteValue::from(&request.input),
+        }
+    }
+}
+
+impl From<ActorNodeRequestWire> for ActorNodeRequest {
+    fn from(request: ActorNodeRequestWire) -> Self {
+        Self {
+            application_id: request.application_id,
+            flow_version: request.flow_version,
+            run_id: request.run_id,
+            node_id: request.node_id,
+            step_id: request.step_id,
+            attempt: request.attempt,
+            operation_id: request.operation_id,
+            idempotency_key: request.idempotency_key,
+            trace_id: request.trace_id,
+            span_id: request.span_id,
+            parent_span_id: request.parent_span_id,
+            tenant_id: request.tenant_id,
+            deadline_unix_ms: request.deadline_unix_ms,
+            metadata: request
+                .metadata
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+            capabilities: request.capabilities,
+            budget: request.budget,
+            input: request.input.into(),
+        }
+    }
+}
+
+impl Serialize for ActorNodeRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        ActorNodeRequestWire::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActorNodeRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ActorNodeRequestWire::deserialize(deserializer).map(Into::into)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +248,163 @@ pub struct ActorNodeStreamResponse {
     pub final_output: Option<OrchestrationValue>,
 }
 
+/// Backpressure-aware sink for stream node output.
+///
+/// Actor replies are still carried by the Parrot message contract. When a
+/// stream response is received, the adapter forwards each chunk through this
+/// sink in order and awaits every call before accepting the next chunk. This
+/// keeps the orchestration boundary independent from a particular transport
+/// while allowing hosts to connect a bounded channel, websocket, or durable
+/// stream writer. A sink must treat `cancel` as terminal for the operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StreamChunk {
+    pub request_id: String,
+    pub sequence: u64,
+    pub content: OrchestrationValue,
+    pub is_final: bool,
+}
+
+#[async_trait]
+pub trait StreamSink: Send + Sync {
+    async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError>;
+
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        Ok(())
+    }
+
+    async fn cancel(&self, _reason: &str) {}
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StreamSinkError {
+    #[error("stream sink rejected output: {0}")]
+    Rejected(String),
+    #[error("stream sink failed transiently: {0}")]
+    Retryable(String),
+}
+
+/// Optional cooperative cancellation command. Actors that support remote
+/// cancellation can handle this message and stop the admitted operation. A
+/// caller cancellation still returns immediately even when the remote actor
+/// does not implement the command, preserving the explicit Unknown boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "remote",
+    derive(parrot_api_derive::RemoteMessage),
+    remote(key = "bin:parrot_orchestration::ActorCancelRequest#v1")
+)]
+pub struct ActorCancelRequest {
+    pub operation_id: String,
+    pub reason: String,
+}
+
+impl parrot_api::Message for ActorNodeRequest {
+    type Result = ActorNodeResponse;
+}
+
+impl parrot_api::Message for ActorCancelRequest {
+    type Result = ();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceiptStatus {
+    Accepted,
+    Completed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReceipt {
+    pub operation_id: String,
+    pub status: DeliveryReceiptStatus,
+    pub detail: Option<String>,
+}
+
+/// A host-provided tell completion path. The core ActorRef `deliver` contract
+/// only confirms mailbox admission. Remote adapters can implement this trait
+/// with a protocol receipt that confirms handler completion. A missing or
+/// timed-out receipt must be returned as `Unknown`, never guessed as success.
+#[async_trait]
+pub trait DeliveryReceiptProvider: Send + Sync {
+    async fn deliver_with_receipt(
+        &self,
+        actor: &dyn ActorRef,
+        request: ActorNodeRequest,
+        timeout: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError>;
+}
+
+/// Completion-receipt provider for the repository's remote wire actor.
+///
+/// This is deliberately feature-gated because the generic actor adapter must
+/// remain usable without pulling the remote transport into every embedding
+/// application. `RemoteActorRef::deliver_with_ack` only returns success after
+/// the peer handler has emitted the negotiated completion receipt. A timeout
+/// or connection loss is therefore surfaced as an uncertain delivery and is
+/// never converted into a successful tell.
+#[cfg(feature = "remote")]
+pub struct RemoteDeliveryReceiptProvider {
+    remote: parrot_remote::RemoteActorRef,
+}
+
+#[cfg(feature = "remote")]
+impl RemoteDeliveryReceiptProvider {
+    pub fn new(remote: parrot_remote::RemoteActorRef) -> Self {
+        Self { remote }
+    }
+
+    pub fn remote(&self) -> &parrot_remote::RemoteActorRef {
+        &self.remote
+    }
+}
+
+#[cfg(feature = "remote")]
+#[async_trait]
+impl DeliveryReceiptProvider for RemoteDeliveryReceiptProvider {
+    async fn deliver_with_receipt(
+        &self,
+        actor: &dyn ActorRef,
+        request: ActorNodeRequest,
+        timeout: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError> {
+        if actor.path() != self.remote.path() {
+            return Err(ActorAdapterError::Request(
+                "remote receipt provider was used with a different actor path".into(),
+            ));
+        }
+        let timeout = timeout.unwrap_or(Duration::from_secs(30));
+        if timeout.is_zero() {
+            return Err(ActorAdapterError::Timeout);
+        }
+        let operation_id = request.operation_id.clone();
+        match self
+            .remote
+            .deliver_with_ack(Box::new(request), timeout)
+            .await
+        {
+            Ok(()) => Ok(DeliveryReceipt {
+                operation_id,
+                status: DeliveryReceiptStatus::Completed,
+                detail: Some("remote completion receipt received".into()),
+            }),
+            Err(ActorError::Timeout | ActorError::TimeoutDetail(_)) => {
+                Err(ActorAdapterError::Timeout)
+            }
+            Err(error) => match classify_actor_error(&error) {
+                ActorFailureCode::MailboxFull => {
+                    Err(ActorAdapterError::MailboxFull(error.to_string()))
+                }
+                ActorFailureCode::MailboxClosed => {
+                    Err(ActorAdapterError::MailboxClosed(error.to_string()))
+                }
+                ActorFailureCode::Timeout => Err(ActorAdapterError::Timeout),
+                ActorFailureCode::Unknown => Err(ActorAdapterError::Unknown(error.to_string())),
+                ActorFailureCode::Request => Err(ActorAdapterError::Request(error.to_string())),
+            },
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ActorAdapterError {
     #[error("actor request failed: {0}")]
@@ -51,6 +415,8 @@ pub enum ActorAdapterError {
     MailboxClosed(String),
     #[error("actor request timed out")]
     Timeout,
+    #[error("actor request completion is unknown: {0}")]
+    Unknown(String),
     #[error("actor request was cancelled")]
     Cancelled,
     #[error("actor response type mismatch")]
@@ -64,10 +430,37 @@ pub enum ActorCallMode {
     Stream,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorFailureCode {
+    MailboxFull,
+    MailboxClosed,
+    Timeout,
+    Unknown,
+    Request,
+}
+
+fn is_ambiguous_actor_error(error: &ActorError) -> bool {
+    match error {
+        ActorError::InternalError(message) => {
+            let message = message.to_ascii_lowercase();
+            message.contains("remote connection lost")
+                || message.contains("connection lost")
+                || message.contains("remote link") && message.contains("unavailable")
+        }
+        ActorError::Other(error) => {
+            let message = error.to_string().to_ascii_lowercase();
+            message.contains("connection lost") || message.contains("remote link")
+        }
+        _ => false,
+    }
+}
+
 pub struct ActorNodeAdapter {
     actor: BoxedActorRef,
     timeout: Option<Duration>,
     mode: ActorCallMode,
+    receipt_provider: Option<Arc<dyn DeliveryReceiptProvider>>,
+    stream_sink: Option<Arc<dyn StreamSink>>,
 }
 
 impl Clone for ActorNodeAdapter {
@@ -76,6 +469,8 @@ impl Clone for ActorNodeAdapter {
             actor: self.actor.clone_boxed(),
             timeout: self.timeout,
             mode: self.mode,
+            receipt_provider: self.receipt_provider.clone(),
+            stream_sink: self.stream_sink.clone(),
         }
     }
 }
@@ -86,6 +481,8 @@ impl ActorNodeAdapter {
             actor,
             timeout: None,
             mode: ActorCallMode::Ask,
+            receipt_provider: None,
+            stream_sink: None,
         }
     }
 
@@ -107,29 +504,49 @@ impl ActorNodeAdapter {
         self.mode = ActorCallMode::Stream;
         self
     }
+
+    pub fn with_delivery_receipt(mut self, provider: Arc<dyn DeliveryReceiptProvider>) -> Self {
+        self.receipt_provider = Some(provider);
+        self
+    }
+
+    /// Attaches a host-owned sink for `with_stream()` responses. The sink is
+    /// awaited for every chunk, so a bounded implementation naturally applies
+    /// backpressure to the adapter. Without a sink, stream output retains the
+    /// existing aggregate `List`/`final_output` behavior.
+    pub fn with_stream_sink(mut self, sink: Arc<dyn StreamSink>) -> Self {
+        self.stream_sink = Some(sink);
+        self
+    }
+
+    /// Builds a tell adapter backed by the repository remote wire actor. The
+    /// completion receipt is required, so an accepted mailbox delivery is not
+    /// reported as a completed orchestration node.
+    #[cfg(feature = "remote")]
+    pub fn remote_tell(remote: parrot_remote::RemoteActorRef) -> Self {
+        Self::new(Box::new(remote.clone()))
+            .with_tell()
+            .with_delivery_receipt(Arc::new(RemoteDeliveryReceiptProvider::new(remote)))
+    }
 }
 
-fn map_actor_error(error: ActorError) -> NodeError {
-    let raw = error.to_string();
+pub fn classify_actor_error(error: &ActorError) -> ActorFailureCode {
     // Only classify the engine's documented admission error as transient.
     // Application handler text is otherwise terminal and must not silently
     // turn into a workflow retry because it happens to mention "full".
     if matches!(
-        &error,
+        error,
         ActorError::MessageHandlingError(message)
             if message.eq_ignore_ascii_case("Actix mailbox is full")
                 || message.eq_ignore_ascii_case("mailbox is full")
                 || message.eq_ignore_ascii_case("mailbox capacity exhausted")
     ) {
-        return NodeError::Failed(ActorAdapterError::MailboxFull(raw).to_string());
+        return ActorFailureCode::MailboxFull;
     }
     match error {
-        ActorError::Timeout | ActorError::TimeoutDetail(_) => {
-            NodeError::Failed(ActorAdapterError::Timeout.to_string())
-        }
-        ActorError::Stopped => {
-            NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string())
-        }
+        ActorError::Timeout | ActorError::TimeoutDetail(_) => ActorFailureCode::Timeout,
+        error if is_ambiguous_actor_error(error) => ActorFailureCode::Unknown,
+        ActorError::Stopped => ActorFailureCode::MailboxClosed,
         ActorError::ActorNotFound(_)
         | ActorError::MessageHandlingError(_)
         | ActorError::Panic(_)
@@ -137,7 +554,24 @@ fn map_actor_error(error: ActorError) -> NodeError {
         | ActorError::InternalError(_)
         | ActorError::ProcessMessageError(_)
         | ActorError::ReplyChannelError(_)
-        | ActorError::Other(_) => {
+        | ActorError::Other(_) => ActorFailureCode::Request,
+    }
+}
+
+fn map_actor_error(error: ActorError) -> NodeError {
+    let raw = error.to_string();
+    match classify_actor_error(&error) {
+        ActorFailureCode::MailboxFull => {
+            NodeError::Failed(ActorAdapterError::MailboxFull(raw).to_string())
+        }
+        ActorFailureCode::Timeout => NodeError::Failed(ActorAdapterError::Timeout.to_string()),
+        ActorFailureCode::Unknown => {
+            NodeError::Failed(ActorAdapterError::Unknown(error.to_string()).to_string())
+        }
+        ActorFailureCode::MailboxClosed => {
+            NodeError::NonRetryable(ActorAdapterError::MailboxClosed(raw).to_string())
+        }
+        ActorFailureCode::Request => {
             NodeError::NonRetryable(ActorAdapterError::Request(raw).to_string())
         }
     }
@@ -150,7 +584,54 @@ impl NodeExecutor for ActorNodeAdapter {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
+        self.execute_inner(node, context).await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        let call = self.execute_inner(node, context);
+        match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right((_, _)) => {
+                if let Some(sink) = &self.stream_sink {
+                    sink.cancel("orchestration cancellation").await;
+                }
+                let _ = self
+                    .actor
+                    .deliver(Box::new(ActorCancelRequest {
+                        operation_id,
+                        reason: "orchestration cancellation".into(),
+                    }))
+                    .await;
+                Err(NodeError::Cancelled)
+            }
+        }
+    }
+}
+
+impl ActorNodeAdapter {
+    async fn execute_inner(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
         let deadline_unix_ms = context.deadline_unix_ms;
+        let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        let idempotency_key = format!(
+            "{}:{}:{}",
+            context.tenant_id, context.application_id, operation_id
+        );
+        if deadline_unix_ms.is_some_and(|deadline| deadline <= now_unix_ms()) {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "actor request deadline expired before mailbox admission".into(),
+            });
+        }
         let request = ActorNodeRequest {
             application_id: context.application_id,
             flow_version: context.flow_version,
@@ -158,6 +639,8 @@ impl NodeExecutor for ActorNodeAdapter {
             node_id: node.id.clone(),
             step_id: context.step_id,
             attempt: context.attempt,
+            operation_id: operation_id.clone(),
+            idempotency_key,
             trace_id: context.trace.trace_id,
             span_id: context.trace.span_id,
             parent_span_id: context.trace.parent_span_id,
@@ -168,17 +651,67 @@ impl NodeExecutor for ActorNodeAdapter {
             budget: context.budget,
             input: context.input,
         };
-        let timeout = self.timeout.or_else(|| {
-            deadline_unix_ms
-                .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())))
-        });
+        let deadline_timeout = deadline_unix_ms
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())));
+        let timeout = match (self.timeout, deadline_timeout) {
+            (Some(configured), Some(deadline)) => Some(configured.min(deadline)),
+            (Some(configured), None) => Some(configured),
+            (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        };
         if self.mode == ActorCallMode::Tell {
+            if let Some(provider) = &self.receipt_provider {
+                let receipt = match provider
+                    .deliver_with_receipt(self.actor.as_ref(), request, timeout)
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(ActorAdapterError::Timeout) => {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: "actor tell delivery receipt timed out; completion is unknown"
+                                .into(),
+                        });
+                    }
+                    Err(ActorAdapterError::Unknown(reason)) => {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason,
+                        });
+                    }
+                    Err(error) => return Err(NodeError::Failed(error.to_string())),
+                };
+                return match receipt.status {
+                    DeliveryReceiptStatus::Unknown => Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: receipt
+                            .detail
+                            .unwrap_or_else(|| "actor tell delivery receipt is unknown".into()),
+                    }),
+                    DeliveryReceiptStatus::Accepted => Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: receipt.detail.unwrap_or_else(|| {
+                            "actor tell delivery was accepted but handler completion is unknown"
+                                .into()
+                        }),
+                    }),
+                    DeliveryReceiptStatus::Completed => Ok(NodeOutcome::Completed {
+                        output: OrchestrationValue::Null,
+                        state_patch: None,
+                    }),
+                };
+            }
             let delivery = self.actor.deliver(Box::new(request));
             if let Some(timeout) = timeout {
-                tokio::time::timeout(timeout, delivery)
-                    .await
-                    .map_err(|_| NodeError::Failed("actor tell timed out".into()))?
-                    .map_err(map_actor_error)?;
+                match tokio::time::timeout(timeout, delivery).await {
+                    Ok(result) => result.map_err(map_actor_error)?,
+                    Err(_) => {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: "actor tell delivery outcome is unknown after timeout".into(),
+                        });
+                    }
+                }
             } else {
                 delivery.await.map_err(map_actor_error)?;
             }
@@ -187,11 +720,27 @@ impl NodeExecutor for ActorNodeAdapter {
                 state_patch: None,
             });
         }
-        let reply = self
+        let reply = match self
             .actor
             .send_with_timeout(Box::new(request), timeout)
             .await
-            .map_err(map_actor_error)?;
+        {
+            Ok(reply) => reply,
+            Err(ActorError::Timeout | ActorError::TimeoutDetail(_)) => {
+                return Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: "actor ask/stream exchange timed out after admission became ambiguous"
+                        .into(),
+                });
+            }
+            Err(error) if is_ambiguous_actor_error(&error) => {
+                return Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: error.to_string(),
+                });
+            }
+            Err(error) => return Err(map_actor_error(error)),
+        };
         if self.mode == ActorCallMode::Stream {
             let response = reply.downcast::<ActorNodeStreamResponse>().map_err(|_| {
                 NodeError::NonRetryable(ActorAdapterError::ResponseType.to_string())
@@ -200,6 +749,49 @@ impl NodeExecutor for ActorNodeAdapter {
                 chunks,
                 final_output,
             } = *response;
+            if let Some(sink) = &self.stream_sink {
+                for (sequence, chunk) in chunks.iter().enumerate() {
+                    if let Err(error) = sink
+                        .send(StreamChunk {
+                            request_id: operation_id.clone(),
+                            sequence: sequence as u64,
+                            content: chunk.clone(),
+                            is_final: false,
+                        })
+                        .await
+                    {
+                        sink.cancel("stream sink rejected output").await;
+                        return Err(match error {
+                            StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
+                            StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                        });
+                    }
+                }
+                if let Some(final_output) = &final_output {
+                    if let Err(error) = sink
+                        .send(StreamChunk {
+                            request_id: operation_id.clone(),
+                            sequence: chunks.len() as u64,
+                            content: final_output.clone(),
+                            is_final: true,
+                        })
+                        .await
+                    {
+                        sink.cancel("stream sink rejected final output").await;
+                        return Err(match error {
+                            StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
+                            StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                        });
+                    }
+                }
+                if let Err(error) = sink.close().await {
+                    sink.cancel("stream sink failed during finish").await;
+                    return Err(match error {
+                        StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
+                        StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                    });
+                }
+            }
             let output = final_output.unwrap_or(OrchestrationValue::List(chunks));
             return Ok(NodeOutcome::Completed {
                 output,
@@ -251,6 +843,18 @@ pub fn failed_outcome(code: impl Into<String>, message: impl Into<String>) -> No
 mod tests {
     use super::*;
 
+    #[cfg(feature = "remote")]
+    #[test]
+    fn remote_message_codecs_are_registered() {
+        let registry = parrot_remote::codec_registry::CodecRegistry::global();
+        assert!(registry
+            .get("bin:parrot_orchestration::ActorNodeRequest#v1")
+            .is_some());
+        assert!(registry
+            .get("bin:parrot_orchestration::ActorCancelRequest#v1")
+            .is_some());
+    }
+
     #[test]
     fn application_handler_failure_is_not_retryable() {
         let error = map_actor_error(ActorError::MessageHandlingError(
@@ -265,6 +869,10 @@ mod tests {
             "Actix mailbox is full".into(),
         ));
         assert!(matches!(error, NodeError::Failed(message) if message.contains("mailbox is full")));
+        assert_eq!(
+            classify_actor_error(&ActorError::MessageHandlingError("mailbox is full".into())),
+            ActorFailureCode::MailboxFull
+        );
     }
 
     #[test]

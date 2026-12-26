@@ -3,10 +3,21 @@
 //! lifecycle boundary, so Provider, MCP, media and Agent budgets stay in the
 //! Agent crates.
 
+pub mod mcp_fact;
+
+pub use mcp_fact::McpFactProvider;
+
 use async_trait::async_trait;
-use parrot_agent_core::{AgentValue, Metadata as AgentMetadata, TraceContext as AgentTraceContext};
+use parrot_agent_core::{
+    AgentValue, MediaRef, MediaStore, Metadata as AgentMetadata, TraceContext as AgentTraceContext,
+};
+use parrot_agent_durable::{
+    ChildRunAdmission, ChildRunRecord, ChildRunStatus, ChildRunStore, RunJournal,
+};
 use parrot_agent_runtime::{CancellationFlag as AgentCancellationFlag, GraphRunner, RunOverrides};
-use parrot_orchestration_core::{NodeContext, NodeOutcome, NodeSpec, OrchestrationValue};
+use parrot_orchestration_core::{
+    MediaReference, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue,
+};
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,10 +37,13 @@ pub enum AgentActivityError {
     RunAlreadyActive(String),
 }
 
+type MediaUriPolicy = dyn Fn(&str, &str) -> bool + Send + Sync;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentActivityStatus {
     Running,
     Paused,
+    Unknown,
     Completed,
     Failed,
     Cancelled,
@@ -45,11 +59,75 @@ pub struct AgentActivityInspection {
 struct AgentActivityControl {
     cancellation: AgentCancellationFlag,
     inspection: AgentActivityInspection,
+    active: bool,
 }
 
 pub struct AgentActivity {
     runner: Arc<GraphRunner>,
     controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
+    media_uri_policy: Option<Arc<MediaUriPolicy>>,
+    media_store: Option<Arc<dyn MediaStore>>,
+    child_runs: Option<Arc<dyn ChildRunStore>>,
+}
+
+struct ActivityGuard {
+    controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
+    key: String,
+    cancellation: AgentCancellationFlag,
+    child_store: Option<Arc<dyn ChildRunStore>>,
+    child_record: Option<ChildRunRecord>,
+    child_revision: u64,
+    finished: bool,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        // A dropped orchestration future must stop the child Agent run as
+        // well. The control record remains as an audit record, while the
+        // active slot is released by this guard.
+        self.cancellation.cancel();
+        let mut controls = self.controls.lock().expect("agent activity control lock");
+        if let Some(control) = controls.get_mut(&self.key) {
+            if control.active {
+                control.active = false;
+                control.inspection.status = AgentActivityStatus::Failed;
+                control.inspection.last_error = Some("agent activity future dropped".into());
+            }
+        }
+        if !self.finished {
+            if let (Some(store), Some(mut record)) =
+                (self.child_store.clone(), self.child_record.clone())
+            {
+                record.status = ChildRunStatus::Cancelled;
+                record.error = Some("agent activity future dropped".into());
+                let expected_revision = self.child_revision;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.update_if_revision(record, expected_revision).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl ActivityGuard {
+    async fn mark(
+        &mut self,
+        status: ChildRunStatus,
+        result: Option<AgentValue>,
+        error: Option<String>,
+    ) {
+        self.finished = true;
+        if let (Some(store), Some(mut record)) =
+            (self.child_store.clone(), self.child_record.clone())
+        {
+            record.status = status;
+            record.result = result;
+            record.error = error;
+            let _ = store.update_if_revision(record, self.child_revision).await;
+        }
+    }
 }
 
 impl AgentActivity {
@@ -57,7 +135,42 @@ impl AgentActivity {
         Self {
             runner,
             controls: Arc::new(Mutex::new(BTreeMap::new())),
+            media_uri_policy: None,
+            media_store: None,
+            child_runs: None,
         }
+    }
+
+    pub fn with_media_uri_policy(
+        mut self,
+        policy: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.media_uri_policy = Some(Arc::new(policy));
+        self
+    }
+
+    /// Binds the tenant-aware MediaStore gateway. URI values are authorized
+    /// asynchronously before Agent execution and converted using the store's
+    /// canonical `MediaRef`, including checksum and size metadata.
+    pub fn with_media_store(mut self, store: Arc<dyn MediaStore>) -> Self {
+        self.media_store = Some(store);
+        self
+    }
+
+    /// Routes child Agent graph execution through the same durable Journal
+    /// backend used by the Agent runner. This keeps a retry or process restart
+    /// attached to the existing child run id instead of creating a new run.
+    pub fn with_journal(mut self, journal: Arc<dyn RunJournal>) -> Self {
+        self.runner = Arc::new((*self.runner).clone().with_journal(journal));
+        self
+    }
+
+    /// Adds a durable parent/child relationship ledger. The ledger is
+    /// independent of the Journal itself so orchestration inspection can find
+    /// child status without replaying the whole Agent event log.
+    pub fn with_child_run_store(mut self, store: Arc<dyn ChildRunStore>) -> Self {
+        self.child_runs = Some(store);
+        self
     }
     pub fn runner(&self) -> &Arc<GraphRunner> {
         &self.runner
@@ -65,9 +178,12 @@ impl AgentActivity {
 
     /// Pauses an in-flight child run at the next Agent node boundary.
     pub fn pause(&self, run_id: &str, reason: impl Into<String>) -> Result<(), AgentActivityError> {
+        let key = self
+            .lookup_key(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         let mut controls = self.controls.lock().expect("agent activity control lock");
         let control = controls
-            .get_mut(run_id)
+            .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         control.cancellation.pause();
         control.inspection.status = AgentActivityStatus::Paused;
@@ -77,9 +193,12 @@ impl AgentActivity {
 
     /// Resumes a child run paused by [`Self::pause`].
     pub fn resume(&self, run_id: &str) -> Result<(), AgentActivityError> {
+        let key = self
+            .lookup_key(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         let mut controls = self.controls.lock().expect("agent activity control lock");
         let control = controls
-            .get_mut(run_id)
+            .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         control.cancellation.resume();
         if control.inspection.status == AgentActivityStatus::Paused {
@@ -96,9 +215,12 @@ impl AgentActivity {
         run_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), AgentActivityError> {
+        let key = self
+            .lookup_key(run_id)
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         let mut controls = self.controls.lock().expect("agent activity control lock");
         let control = controls
-            .get_mut(run_id)
+            .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
         control.cancellation.cancel();
         control.inspection.status = AgentActivityStatus::Cancelled;
@@ -108,31 +230,34 @@ impl AgentActivity {
 
     /// Returns the last observed lifecycle state for a child run.
     pub fn inspect(&self, run_id: &str) -> Option<AgentActivityInspection> {
+        let key = self.lookup_key(run_id)?;
         self.controls
             .lock()
             .expect("agent activity control lock")
-            .get(run_id)
+            .get(&key)
             .map(|control| control.inspection.clone())
     }
 
     fn register_run(
         &self,
+        control_key: &str,
         run_id: &str,
         cancellation: AgentCancellationFlag,
     ) -> Result<(), NodeError> {
         let mut controls = self.controls.lock().expect("agent activity control lock");
-        if controls.get(run_id).is_some_and(|control| {
-            matches!(
-                control.inspection.status,
-                AgentActivityStatus::Running | AgentActivityStatus::Paused
-            )
-        }) {
+        if controls
+            .get(control_key)
+            .is_some_and(|control| control.active)
+        {
             return Err(NodeError::NonRetryable(
                 AgentActivityError::RunAlreadyActive(run_id.into()).to_string(),
             ));
         }
+        if controls.len() >= 1024 {
+            controls.retain(|_, control| control.active);
+        }
         controls.insert(
-            run_id.into(),
+            control_key.into(),
             AgentActivityControl {
                 cancellation,
                 inspection: AgentActivityInspection {
@@ -140,21 +265,40 @@ impl AgentActivity {
                     status: AgentActivityStatus::Running,
                     last_error: None,
                 },
+                active: true,
             },
         );
         Ok(())
     }
 
-    fn finish_run(&self, run_id: &str, status: AgentActivityStatus, last_error: Option<String>) {
+    fn finish_run(
+        &self,
+        control_key: &str,
+        status: AgentActivityStatus,
+        last_error: Option<String>,
+    ) {
         if let Some(control) = self
             .controls
             .lock()
             .expect("agent activity control lock")
-            .get_mut(run_id)
+            .get_mut(control_key)
         {
             control.inspection.status = status;
             control.inspection.last_error = last_error;
+            control.active = false;
         }
+    }
+
+    fn control_key(context: &NodeContext) -> String {
+        format!("{}:{}:{}", context.run_id, context.node_id, context.step_id)
+    }
+
+    fn lookup_key(&self, run_id: &str) -> Option<String> {
+        let controls = self.controls.lock().expect("agent activity control lock");
+        controls
+            .keys()
+            .find(|key| *key == run_id || key.starts_with(&format!("{run_id}:")))
+            .cloned()
     }
 }
 
@@ -175,11 +319,49 @@ impl NodeExecutor for AgentActivity {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        let input = to_agent_value(context.input).map_err(|e| NodeError::Failed(e.to_string()))?;
+        let control_key = Self::control_key(&context);
+        let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        let now_ms = now_unix_ms();
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_ms)
+        {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "AgentActivity parent deadline expired before child admission".into(),
+            });
+        }
+        let mut authorized_media = BTreeMap::new();
+        if let Some(store) = &self.media_store {
+            authorize_media_values(
+                &context.input,
+                &context.tenant_id,
+                store.as_ref(),
+                &mut authorized_media,
+            )
+            .await
+            .map_err(|e| NodeError::Failed(e.to_string()))?;
+            for value in context.metadata.values() {
+                authorize_media_values(
+                    value,
+                    &context.tenant_id,
+                    store.as_ref(),
+                    &mut authorized_media,
+                )
+                .await
+                .map_err(|e| NodeError::Failed(e.to_string()))?;
+            }
+        }
+        let policy = self.media_uri_policy.as_deref();
+        let input = to_agent_value(context.input, &context.tenant_id, policy, &authorized_media)
+            .map_err(|e| NodeError::Failed(e.to_string()))?;
         let mut metadata = context
             .metadata
             .into_iter()
-            .map(|(key, value)| to_agent_value(value).map(|value| (key, value)))
+            .map(|(key, value)| {
+                to_agent_value(value, &context.tenant_id, policy, &authorized_media)
+                    .map(|value| (key, value))
+            })
             .collect::<Result<AgentMetadata, _>>()
             .map_err(|error| NodeError::Failed(error.to_string()))?;
         metadata.insert(
@@ -194,18 +376,34 @@ impl NodeExecutor for AgentActivity {
             "parrot.tenant_id".into(),
             AgentValue::Text(context.tenant_id),
         );
-        metadata.insert("parrot.node_id".into(), AgentValue::Text(context.node_id));
-        metadata.insert("parrot.step_id".into(), AgentValue::Text(context.step_id));
+        metadata.insert(
+            "parrot.node_id".into(),
+            AgentValue::Text(context.node_id.clone()),
+        );
+        metadata.insert(
+            "parrot.step_id".into(),
+            AgentValue::Text(context.step_id.clone()),
+        );
 
-        let now_ms = now_unix_ms();
-        let remaining_steps = context
-            .budget
-            .max_steps
-            .checked_sub(context.budget.consumed_steps);
-        let remaining_budget_ms = context
-            .budget
-            .max_wall_time_ms
-            .checked_sub(context.budget.consumed_wall_time_ms);
+        if context.budget.consumed_steps > context.budget.max_steps
+            || context.budget.consumed_wall_time_ms > context.budget.max_wall_time_ms
+        {
+            return Err(NodeError::NonRetryable(
+                AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
+            ));
+        }
+        let remaining_steps = Some(
+            context
+                .budget
+                .max_steps
+                .saturating_sub(context.budget.consumed_steps),
+        );
+        let remaining_budget_ms = Some(
+            context
+                .budget
+                .max_wall_time_ms
+                .saturating_sub(context.budget.consumed_wall_time_ms),
+        );
         let remaining_deadline_ms = context
             .deadline_unix_ms
             .map(|deadline| deadline.saturating_sub(now_ms));
@@ -221,6 +419,21 @@ impl NodeExecutor for AgentActivity {
             ));
         }
 
+        // Media authorization and policy conversion can perform blocking or
+        // remote work. Re-check the absolute parent deadline immediately
+        // before creating the child control/relationship record so that this
+        // work cannot move an already-expired request into Agent execution.
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Ok(NodeOutcome::Unknown {
+                operation_id: format!("{}:{}", context.run_id, context.step_id),
+                reason: "AgentActivity parent deadline expired during admission".into(),
+            });
+        }
+
+        let parent_span_id = Some(context.trace.span_id.clone());
         let overrides = RunOverrides {
             trace: Some(AgentTraceContext {
                 trace_id: context.trace.trace_id,
@@ -228,52 +441,226 @@ impl NodeExecutor for AgentActivity {
                 // The Agent graph is a child of the current orchestration
                 // node. GraphRunner will use this span as the child node's
                 // parent, preserving the full application trace hierarchy.
-                parent_span_id: None,
+                parent_span_id,
             }),
             metadata,
             max_steps: remaining_steps,
             max_wall_time_ms: remaining_wall_time_ms,
         };
         let agent_cancellation = AgentCancellationFlag::new();
-        self.register_run(&context.run_id, agent_cancellation.clone())?;
-        let run = self.runner.run_with_context(
-            context.run_id.clone(),
-            input,
-            &agent_cancellation,
-            overrides,
+        self.register_run(&control_key, &context.run_id, agent_cancellation.clone())?;
+        let mut guard = ActivityGuard {
+            controls: self.controls.clone(),
+            key: control_key.clone(),
+            cancellation: agent_cancellation.clone(),
+            child_store: self.child_runs.clone(),
+            child_record: None,
+            child_revision: 0,
+            finished: false,
+        };
+        let child_run_id = format!(
+            "{}/agent/{}/{}",
+            context.run_id, context.node_id, context.step_id
         );
+        let mut child_record = ChildRunRecord {
+            child_run_id: child_run_id.clone(),
+            parent_run_id: context.run_id.clone(),
+            node_id: context.node_id.clone(),
+            step_id: context.step_id.clone(),
+            status: ChildRunStatus::Running,
+            error: None,
+            result: None,
+        };
+        if let Some(store) = &self.child_runs {
+            let admission = store
+                .admit_with_status(child_record)
+                .await
+                .map_err(|error| NodeError::Failed(error.to_string()))?;
+            match admission {
+                ChildRunAdmission::Created(record) => child_record = record,
+                ChildRunAdmission::Existing(record) => match record.status {
+                    ChildRunStatus::Running => {
+                        let reason = "Agent child run is already admitted; completion must be reconciled before retry";
+                        self.finish_run(
+                            &control_key,
+                            AgentActivityStatus::Unknown,
+                            Some(reason.into()),
+                        );
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: reason.into(),
+                        });
+                    }
+                    ChildRunStatus::Completed => {
+                        let Some(output) = record.result.as_ref() else {
+                            let reason = "persisted Agent child run completed without a result";
+                            self.finish_run(
+                                &control_key,
+                                AgentActivityStatus::Failed,
+                                Some(reason.into()),
+                            );
+                            return Err(NodeError::Failed(reason.into()));
+                        };
+                        let output = match from_agent_value(output.clone()) {
+                            Ok(output) => output,
+                            Err(error) => {
+                                let message = error.to_string();
+                                let mut failed = record.clone();
+                                failed.status = ChildRunStatus::Failed;
+                                failed.result = None;
+                                failed.error = Some(message.clone());
+                                if let Some(store) = &self.child_runs {
+                                    let revision = store
+                                        .revision(&failed.child_run_id)
+                                        .await
+                                        .map_err(|store_error| {
+                                            NodeError::Failed(store_error.to_string())
+                                        })?;
+                                    store
+                                        .quarantine_completed_if_revision(failed, revision)
+                                        .await
+                                        .map_err(|store_error| {
+                                            NodeError::Failed(store_error.to_string())
+                                        })?;
+                                }
+                                self.finish_run(
+                                    &control_key,
+                                    AgentActivityStatus::Failed,
+                                    Some(message.clone()),
+                                );
+                                return Err(NodeError::Failed(message));
+                            }
+                        };
+                        self.finish_run(&control_key, AgentActivityStatus::Completed, None);
+                        return Ok(NodeOutcome::Completed {
+                            output,
+                            state_patch: None,
+                        });
+                    }
+                    ChildRunStatus::Failed => {
+                        let reason = record
+                            .error
+                            .unwrap_or_else(|| "persisted Agent child run failed".into());
+                        self.finish_run(
+                            &control_key,
+                            AgentActivityStatus::Failed,
+                            Some(reason.clone()),
+                        );
+                        return Err(NodeError::Failed(reason));
+                    }
+                    ChildRunStatus::Cancelled => {
+                        let reason = record
+                            .error
+                            .unwrap_or_else(|| "persisted Agent child run was cancelled".into());
+                        self.finish_run(&control_key, AgentActivityStatus::Cancelled, Some(reason));
+                        return Err(NodeError::Cancelled);
+                    }
+                },
+            }
+        }
+        let child_revision = if let Some(store) = &self.child_runs {
+            store
+                .revision(&child_record.child_run_id)
+                .await
+                .map_err(|error| NodeError::Failed(error.to_string()))?
+        } else {
+            0
+        };
+        guard.child_record = Some(child_record.clone());
+        guard.child_revision = child_revision;
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            guard
+                .mark(
+                    ChildRunStatus::Cancelled,
+                    None,
+                    Some("parent deadline expired before Agent start".into()),
+                )
+                .await;
+            self.finish_run(
+                &control_key,
+                AgentActivityStatus::Cancelled,
+                Some("parent deadline expired before Agent start".into()),
+            );
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "AgentActivity parent deadline expired before Agent start".into(),
+            });
+        }
+        let run = self
+            .runner
+            .run_with_context(child_run_id, input, &agent_cancellation, overrides);
         tokio::pin!(run);
-        let mut cancellation_signal = cancellation.subscribe();
         let result = tokio::select! {
             result = &mut run => result,
-            _ = cancellation_signal.wait_for(|cancelled| *cancelled) => {
+            _ = cancellation.cancelled() => {
                 agent_cancellation.cancel();
+                guard
+                    .mark(
+                        ChildRunStatus::Cancelled,
+                        None,
+                        Some("orchestration cancellation".into()),
+                    )
+                    .await;
                 self.finish_run(
-                    &context.run_id,
+                    &control_key,
                     AgentActivityStatus::Cancelled,
                     Some("orchestration cancellation".into()),
                 );
                 return Err(NodeError::Cancelled);
             }
         };
-        let result = match result {
+        let output = match result {
             Ok(result) => {
-                self.finish_run(&context.run_id, AgentActivityStatus::Completed, None);
-                result
+                // Convert before persisting Completed. A malformed AgentValue
+                // must leave a Failed child record, otherwise recovery would
+                // replay a terminal child whose orchestration output was never
+                // accepted by the adapter.
+                let output = match from_agent_value(result.output.clone()) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let message = error.to_string();
+                        guard
+                            .mark(ChildRunStatus::Failed, None, Some(message.clone()))
+                            .await;
+                        self.finish_run(
+                            &control_key,
+                            AgentActivityStatus::Failed,
+                            Some(message.clone()),
+                        );
+                        return Err(NodeError::Failed(message));
+                    }
+                };
+                guard
+                    .mark(ChildRunStatus::Completed, Some(result.output), None)
+                    .await;
+                self.finish_run(&control_key, AgentActivityStatus::Completed, None);
+                output
             }
             Err(error) => {
                 let node_error = map_agent_error(error);
+                guard
+                    .mark(
+                        if matches!(node_error, NodeError::Cancelled) {
+                            ChildRunStatus::Cancelled
+                        } else {
+                            ChildRunStatus::Failed
+                        },
+                        None,
+                        Some(node_error.to_string()),
+                    )
+                    .await;
                 let status = if matches!(node_error, NodeError::Cancelled) {
                     AgentActivityStatus::Cancelled
                 } else {
                     AgentActivityStatus::Failed
                 };
-                self.finish_run(&context.run_id, status, Some(node_error.to_string()));
+                self.finish_run(&control_key, status, Some(node_error.to_string()));
                 return Err(node_error);
             }
         };
-        let output =
-            from_agent_value(result.output).map_err(|e| NodeError::Failed(e.to_string()))?;
         Ok(NodeOutcome::Completed {
             output,
             state_patch: None,
@@ -301,7 +688,12 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn to_agent_value(value: OrchestrationValue) -> Result<AgentValue, AgentActivityError> {
+fn to_agent_value(
+    value: OrchestrationValue,
+    tenant_id: &str,
+    media_uri_policy: Option<&MediaUriPolicy>,
+    authorized_media: &BTreeMap<String, MediaRef>,
+) -> Result<AgentValue, AgentActivityError> {
     Ok(match value {
         OrchestrationValue::Null => AgentValue::Null,
         OrchestrationValue::Bool(v) => AgentValue::Bool(v),
@@ -312,37 +704,127 @@ fn to_agent_value(value: OrchestrationValue) -> Result<AgentValue, AgentActivity
         }
         OrchestrationValue::Text(v) => AgentValue::Text(v),
         OrchestrationValue::Bytes(v) => AgentValue::Bytes(v),
-        OrchestrationValue::Media(v) => AgentValue::Media(parrot_agent_core::MediaRef {
-            source: match (v.uri, v.bytes) {
-                (Some(uri), _) => parrot_agent_core::MediaSource::Uri {
-                    value: uri,
-                    allowlisted: true,
+        OrchestrationValue::Media(v) => {
+            let media_type = v.media_type.clone();
+            let media = match (v.uri, v.bytes, v.reference) {
+                (_, _, Some(reference)) => parrot_agent_core::MediaRef {
+                    source: parrot_agent_core::MediaSource::Reference {
+                        namespace: reference.namespace,
+                        key: reference.key,
+                    },
+                    media_type,
+                    size_bytes: metadata_u64(&v.metadata, "size_bytes"),
+                    duration_ms: metadata_u64(&v.metadata, "duration_ms"),
+                    width: metadata_u64(&v.metadata, "width")
+                        .and_then(|value| u32::try_from(value).ok()),
+                    height: metadata_u64(&v.metadata, "height")
+                        .and_then(|value| u32::try_from(value).ok()),
+                    checksum: metadata_checksum(&v.metadata),
                 },
-                (None, Some(bytes)) => parrot_agent_core::MediaSource::Inline(bytes),
-                (None, None) => {
+                (Some(uri), _, None) => {
+                    if let Some(authorized) = authorized_media.get(&uri) {
+                        return Ok(AgentValue::Media(authorized.clone()));
+                    }
+                    let allowed = media_uri_policy
+                        .map(|policy| policy(tenant_id, &uri))
+                        .unwrap_or(false);
+                    if !allowed {
+                        return Err(AgentActivityError::Conversion(
+                            "media URI is not validated by the tenant MediaStore policy".into(),
+                        ));
+                    }
+                    parrot_agent_core::MediaRef {
+                        source: parrot_agent_core::MediaSource::Uri {
+                            value: uri,
+                            allowlisted: true,
+                        },
+                        media_type,
+                        size_bytes: metadata_u64(&v.metadata, "size_bytes"),
+                        duration_ms: metadata_u64(&v.metadata, "duration_ms"),
+                        width: metadata_u64(&v.metadata, "width")
+                            .and_then(|value| u32::try_from(value).ok()),
+                        height: metadata_u64(&v.metadata, "height")
+                            .and_then(|value| u32::try_from(value).ok()),
+                        checksum: None,
+                    }
+                }
+                (None, Some(bytes), None) => parrot_agent_core::MediaRef::inline(media_type, bytes),
+                (None, None, None) => {
                     return Err(AgentActivityError::Conversion(
                         "media has neither uri nor bytes".into(),
                     ))
                 }
-            },
-            media_type: v.media_type,
-            size_bytes: None,
-            duration_ms: None,
-            width: None,
-            height: None,
-            checksum: None,
-        }),
+            };
+            media
+                .validate(parrot_agent_core::MediaLimits::default())
+                .map_err(|error| AgentActivityError::Conversion(error.to_string()))?;
+            AgentValue::Media(media)
+        }
         OrchestrationValue::List(v) => AgentValue::List(
             v.into_iter()
-                .map(to_agent_value)
+                .map(|value| to_agent_value(value, tenant_id, media_uri_policy, authorized_media))
                 .collect::<Result<_, _>>()?,
         ),
         OrchestrationValue::Map(v) => AgentValue::Map(
             v.into_iter()
-                .map(|(key, value)| Ok((key, to_agent_value(value)?)))
+                .map(|(key, value)| {
+                    Ok((
+                        key,
+                        to_agent_value(value, tenant_id, media_uri_policy, authorized_media)?,
+                    ))
+                })
                 .collect::<Result<_, AgentActivityError>>()?,
         ),
     })
+}
+
+async fn authorize_media_values(
+    value: &OrchestrationValue,
+    tenant_id: &str,
+    store: &dyn MediaStore,
+    authorized: &mut BTreeMap<String, MediaRef>,
+) -> Result<(), AgentActivityError> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            OrchestrationValue::Media(media) => {
+                if let Some(uri) = &media.uri {
+                    let resolved = store
+                        .authorize_uri(tenant_id, uri, &media.media_type, &media.metadata)
+                        .await
+                        .map_err(|error| AgentActivityError::Conversion(error.to_string()))?;
+                    resolved
+                        .validate(parrot_agent_core::MediaLimits::default())
+                        .map_err(|error| AgentActivityError::Conversion(error.to_string()))?;
+                    authorized.insert(uri.clone(), resolved);
+                }
+            }
+            OrchestrationValue::List(values) => pending.extend(values),
+            OrchestrationValue::Map(values) => pending.extend(values.values()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn metadata_u64(metadata: &BTreeMap<String, String>, key: &str) -> Option<u64> {
+    metadata.get(key).and_then(|value| value.parse().ok())
+}
+
+fn metadata_checksum(metadata: &BTreeMap<String, String>) -> Option<[u8; 32]> {
+    let value = metadata.get("sha256")?;
+    if value.len() != 64 {
+        return None;
+    }
+    let mut checksum = [0u8; 32];
+    let (chunks, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    for (index, chunk) in chunks.iter().enumerate() {
+        checksum[index] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+    }
+    Some(checksum)
 }
 
 fn from_agent_value(value: AgentValue) -> Result<OrchestrationValue, AgentActivityError> {
@@ -354,20 +836,50 @@ fn from_agent_value(value: AgentValue) -> Result<OrchestrationValue, AgentActivi
         AgentValue::Float(_) => Err(AgentActivityError::Conversion("non-finite float".into())),
         AgentValue::Text(v) | AgentValue::Symbol(v) => Ok(OrchestrationValue::Text(v)),
         AgentValue::Bytes(v) => Ok(OrchestrationValue::Bytes(v)),
-        AgentValue::Media(v) => Ok(OrchestrationValue::Media(
-            parrot_orchestration_core::MediaValue {
-                media_type: v.media_type,
-                uri: match &v.source {
-                    parrot_agent_core::MediaSource::Uri { value, .. } => Some(value.clone()),
-                    _ => None,
+        AgentValue::Media(v) => {
+            let mut metadata = BTreeMap::new();
+            if let Some(value) = v.size_bytes {
+                metadata.insert("size_bytes".into(), value.to_string());
+            }
+            if let Some(value) = v.duration_ms {
+                metadata.insert("duration_ms".into(), value.to_string());
+            }
+            if let Some(value) = v.width {
+                metadata.insert("width".into(), value.to_string());
+            }
+            if let Some(value) = v.height {
+                metadata.insert("height".into(), value.to_string());
+            }
+            if let Some(value) = v.checksum {
+                metadata.insert(
+                    "sha256".into(),
+                    value.iter().map(|byte| format!("{byte:02x}")).collect(),
+                );
+            }
+            Ok(OrchestrationValue::Media(
+                parrot_orchestration_core::MediaValue {
+                    media_type: v.media_type,
+                    uri: match &v.source {
+                        parrot_agent_core::MediaSource::Uri { value, .. } => Some(value.clone()),
+                        _ => None,
+                    },
+                    bytes: match &v.source {
+                        parrot_agent_core::MediaSource::Inline(data) => Some(data.clone()),
+                        _ => None,
+                    },
+                    reference: match &v.source {
+                        parrot_agent_core::MediaSource::Reference { namespace, key } => {
+                            Some(MediaReference {
+                                namespace: namespace.clone(),
+                                key: key.clone(),
+                            })
+                        }
+                        _ => None,
+                    },
+                    metadata,
                 },
-                bytes: match v.source {
-                    parrot_agent_core::MediaSource::Inline(data) => Some(data),
-                    _ => None,
-                },
-                metadata: Default::default(),
-            },
-        )),
+            ))
+        }
         AgentValue::Reference { namespace, key } => Ok(OrchestrationValue::Map(
             [
                 (
@@ -397,6 +909,8 @@ fn from_agent_value(value: AgentValue) -> Result<OrchestrationValue, AgentActivi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use parrot_agent_core::{MediaError, MediaReader, MediaSource, MemoryMediaStore};
     use parrot_orchestration_core::MediaValue;
 
     #[test]
@@ -405,10 +919,105 @@ mod tests {
             media_type: "audio/wav".into(),
             uri: None,
             bytes: Some(vec![1, 2, 3]),
+            reference: None,
             metadata: Default::default(),
         });
-        let agent = to_agent_value(value.clone()).unwrap();
+        let agent = to_agent_value(value.clone(), "tenant", None, &BTreeMap::new()).unwrap();
         assert!(matches!(agent, AgentValue::Media(_)));
-        assert_eq!(from_agent_value(agent).unwrap(), value);
+        let round_trip = from_agent_value(agent).unwrap();
+        let OrchestrationValue::Media(media) = round_trip else {
+            panic!("expected media output");
+        };
+        assert_eq!(media.media_type, "audio/wav");
+        assert_eq!(media.bytes, Some(vec![1, 2, 3]));
+        assert_eq!(media.metadata.get("size_bytes"), Some(&"3".to_owned()));
+        assert!(media.metadata.contains_key("sha256"));
+    }
+
+    #[test]
+    fn media_reference_round_trips_without_uri_coercion() {
+        let value = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: None,
+            bytes: None,
+            reference: Some(MediaReference {
+                namespace: "tenant-a".into(),
+                key: "sha256:abc".into(),
+            }),
+            metadata: Default::default(),
+        });
+        let agent = to_agent_value(value.clone(), "tenant-a", None, &BTreeMap::new()).unwrap();
+        let round_trip = from_agent_value(agent).unwrap();
+        assert_eq!(round_trip, value);
+    }
+
+    struct AuthorizedStore {
+        inner: MemoryMediaStore,
+    }
+
+    #[async_trait]
+    impl MediaStore for AuthorizedStore {
+        async fn put(&self, media_type: &str, data: Vec<u8>) -> Result<MediaRef, MediaError> {
+            self.inner.put(media_type, data).await
+        }
+
+        async fn open(&self, media: &MediaRef) -> Result<MediaReader, MediaError> {
+            self.inner.open(media).await
+        }
+
+        async fn delete(&self, media: &MediaRef) -> Result<(), MediaError> {
+            self.inner.delete(media).await
+        }
+
+        async fn authorize_uri(
+            &self,
+            tenant_id: &str,
+            uri: &str,
+            media_type: &str,
+            _metadata: &BTreeMap<String, String>,
+        ) -> Result<MediaRef, MediaError> {
+            if tenant_id != "tenant" || uri != "media://allowed" {
+                return Err(MediaError::Unavailable);
+            }
+            Ok(MediaRef {
+                source: MediaSource::Reference {
+                    namespace: "tenant".into(),
+                    key: "sha256:allowed".into(),
+                },
+                media_type: media_type.into(),
+                size_bytes: Some(7),
+                duration_ms: None,
+                width: None,
+                height: None,
+                checksum: Some([7; 32]),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn media_store_authorization_is_required_for_uri_values() {
+        let store = AuthorizedStore {
+            inner: MemoryMediaStore::default(),
+        };
+        let value = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: Some("media://allowed".into()),
+            bytes: None,
+            reference: None,
+            metadata: Default::default(),
+        });
+        let mut authorized = BTreeMap::new();
+        authorize_media_values(&value, "tenant", &store, &mut authorized)
+            .await
+            .unwrap();
+        let converted = to_agent_value(value, "tenant", None, &authorized).unwrap();
+        assert!(matches!(
+            converted,
+            AgentValue::Media(MediaRef {
+                source: MediaSource::Reference { .. },
+                checksum: Some(checksum),
+                ..
+            }) if checksum == [7; 32]
+        ));
     }
 }

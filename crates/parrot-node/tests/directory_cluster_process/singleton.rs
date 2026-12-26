@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use parrot_remote::singleton::SingletonElection;
-use tokio::{
-    io::{AsyncWriteExt, Lines},
-    process::ChildStdout,
-    time::Instant,
-};
+use tokio::{io::AsyncWriteExt, time::Instant};
 
 const GROUP: &str = "singleton-process";
 const RESOURCE: &str = "/singletons/timer";
@@ -38,7 +34,11 @@ async fn candidate() {
         .collect();
     let remote = transport(Path::new(&root), &name);
     remote.start().await.unwrap();
-    println!("ELECTION_READY");
+    if let Some(path) = std::env::var_os("ELECTION_READY_FILE") {
+        std::fs::write(path, b"ready").unwrap();
+    } else {
+        child_line("ELECTION_READY");
+    }
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     assert_eq!(input.next_line().await.unwrap().as_deref(), Some("start"));
     let election =
@@ -54,10 +54,10 @@ async fn candidate() {
                 matches!(result, OwnershipStatus::Retired | OwnershipStatus::Conflict),
                 "{result:?}"
             );
-            println!("REPLAY_REJECTED");
+            child_line("REPLAY_REJECTED");
         } else if line == "sample" {
             let (epoch, revision) = election.current().map_or((0, 0), |g| (g.epoch, g.revision));
-            println!("SAMPLE {epoch} {revision}");
+            child_line(format!("SAMPLE {epoch} {revision}"));
         } else {
             assert_eq!(line, "stop");
             break;
@@ -69,10 +69,13 @@ async fn candidate() {
 
 struct Probe {
     child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
+    response: std::path::PathBuf,
+    response_offset: usize,
 }
 impl Probe {
     async fn open(root: &Path, name: &str, routes: &[String]) -> Self {
+        let response = root.join(format!("{name}.candidate-responses"));
+        let _ = std::fs::remove_file(&response);
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -83,14 +86,36 @@ impl Probe {
             .env("ELECTION_ROOT", root)
             .env("ELECTION_NODE", name)
             .env("ELECTION_ROUTES", routes.join(","))
+            .env(
+                "ELECTION_READY_FILE",
+                root.join(format!("{name}.candidate-ready")),
+            )
+            .env("PARROT_TEST_RESPONSE_FILE", &response)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut probe = Self { child, lines };
-        probe.read("ELECTION_READY").await;
+        let mut probe = Self {
+            child,
+            response,
+            response_offset: 0,
+        };
+        let ready = root.join(format!("{name}.candidate-ready"));
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if std::fs::metadata(&ready).is_ok() {
+                    break;
+                }
+                assert!(
+                    probe.child.try_wait().unwrap().is_none(),
+                    "candidate exited"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("candidate did not become ready");
         probe
     }
     async fn send(&mut self, cmd: &str) {
@@ -105,15 +130,24 @@ impl Probe {
     async fn read(&mut self, prefix: &str) -> String {
         tokio::time::timeout(WAIT, async {
             loop {
-                let line = self
-                    .lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("candidate exited");
-                if line.starts_with(prefix) {
-                    return line;
+                if let Ok(output) = tokio::fs::read_to_string(&self.response).await {
+                    let start = self.response_offset.min(output.len());
+                    let mut cursor = start;
+                    for segment in output[start..].split_inclusive('\n') {
+                        if !segment.ends_with('\n') {
+                            break;
+                        }
+                        cursor += segment.len();
+                        let line = segment.trim_end_matches(['\r', '\n']);
+                        if line.starts_with(prefix) {
+                            self.response_offset = cursor;
+                            return line.to_owned();
+                        }
+                        self.response_offset = cursor;
+                    }
                 }
+                assert!(self.child.try_wait().unwrap().is_none(), "candidate exited");
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

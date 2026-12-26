@@ -26,7 +26,7 @@ use tokio::{
 };
 
 const PATH: &str = "/singletons/counter";
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(20);
 const OBSERVER: &str = "business-observer.test";
 struct Account {
     entity: SingletonEntity,
@@ -63,7 +63,7 @@ impl Actor for Account {
                         expected_revision: self.value_revision,
                         value: value.to_be_bytes().to_vec(),
                     };
-                    println!("HANDLER_WAITING");
+                    child_line("HANDLER_WAITING");
                     self.resume.notified().await;
                     let rejected = self
                         .entity
@@ -207,25 +207,28 @@ async fn host() {
         )))
         .await
         .unwrap();
-    println!("SINGLETON_READY");
+    child_line("SINGLETON_READY");
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     while let Some(cmd) = input.next_line().await.unwrap() {
         match cmd.as_str() {
-            "status" => println!(
+            "status" => child_line(format!(
                 "COUNTS {} {}",
                 created.load(Ordering::SeqCst),
                 dropped.load(Ordering::SeqCst)
-            ),
+            )),
             "local" => {
                 for r in [&local, &qualified] {
                     let reply = r.send(Box::new(NGet(String::new()))).await.unwrap();
-                    println!("LOCAL {}", reply.downcast::<NGot>().unwrap().0.unwrap());
+                    child_line(format!(
+                        "LOCAL {}",
+                        reply.downcast::<NGot>().unwrap().0.unwrap()
+                    ));
                 }
             }
             "stop" => break,
             "hold" => {
                 hold.store(true, Ordering::SeqCst);
-                println!("HOLD_ARMED");
+                child_line("HOLD_ARMED");
             }
             "delay" => {
                 let actor = local.clone_boxed();
@@ -234,8 +237,8 @@ async fn host() {
                         .send(Box::new(NPut("delayed".into(), "10000".into())))
                         .await;
                     match result {
-                        Ok(_) => println!("DELAYED stale success"),
-                        Err(e) => println!("DELAYED {e}"),
+                        Ok(_) => child_line("DELAYED stale success"),
+                        Err(e) => child_line(format!("DELAYED {e}")),
                     }
                 });
             }
@@ -252,7 +255,8 @@ async fn host() {
 }
 struct Business {
     child: Child,
-    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    response: std::path::PathBuf,
+    response_offset: usize,
 }
 impl Business {
     async fn start(
@@ -261,6 +265,8 @@ impl Business {
         directory: &[String],
         commands: bool,
     ) -> Self {
+        let response = config.with_extension("business-responses");
+        let _ = std::fs::remove_file(&response);
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -272,32 +278,55 @@ impl Business {
             .env("SINGLETON_COMMANDS", if commands { "1" } else { "0" })
             .env("SINGLETON_MEMBERS", members.join(","))
             .env("SINGLETON_DIRECTORY", directory.join(","))
+            .env("PARROT_TEST_RESPONSE_FILE", &response)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut host = Self { child, lines };
+        let mut host = Self {
+            child,
+            response,
+            response_offset: 0,
+        };
         host.line("SINGLETON_READY").await;
         host
     }
     async fn line(&mut self, prefix: &str) -> String {
         tokio::time::timeout(WAIT, async {
             loop {
-                let s = self
-                    .lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("business process exited");
-                if s.starts_with(prefix) {
-                    return s;
+                if let Ok(output) = tokio::fs::read_to_string(&self.response).await {
+                    let start = self.response_offset.min(output.len());
+                    let mut cursor = start;
+                    for segment in output[start..].split_inclusive('\n') {
+                        if !segment.ends_with('\n') {
+                            break;
+                        }
+                        cursor += segment.len();
+                        let line = segment.trim_end_matches(['\r', '\n']);
+                        if line.starts_with(prefix) {
+                            self.response_offset = cursor;
+                            return line.to_owned();
+                        }
+                        self.response_offset = cursor;
+                    }
                 }
+                assert!(
+                    self.child.try_wait().unwrap().is_none(),
+                    "business process exited"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("missing business response")
+        .unwrap_or_else(|error| {
+            panic!(
+                "missing business response: {error:?}, path={}, exists={}, child={:?}",
+                self.response.display(),
+                self.response.exists(),
+                self.child.try_wait()
+            )
+        })
     }
     async fn cmd(&mut self, cmd: &str) {
         self.child

@@ -3,6 +3,8 @@
 //! The Scheme VM remains an external host. This crate defines the bytes,
 //! lifecycle, cancellation and capability semantics that both hosts share.
 
+#![allow(deprecated)]
+
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;
 
@@ -21,6 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEME_PROTOCOL_VERSION: u16 = 1;
 
+/// Opaque migration envelope for legacy transports. New code must use
+/// `parrot-orchestration-scheme-adapter` with canonical `parrot_scheme::Datum`.
+#[deprecated(note = "use parrot_scheme::Datum through parrot-orchestration-scheme-adapter")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeDatum {
     pub encoding: String,
@@ -264,6 +269,7 @@ struct SchemeRunEntry {
 /// implementation. This host supplies run lifecycle, cancellation, event
 /// observation, capability checks and registered Rust procedures so a VM
 /// binding can remain a thin transport adapter.
+#[deprecated(note = "use parrot-orchestration-scheme-adapter and the canonical parrot_scheme host")]
 #[derive(Clone)]
 pub struct InlineSchemeHost {
     runtime: Arc<InlineRuntime>,
@@ -274,6 +280,7 @@ pub struct InlineSchemeHost {
     events: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<SchemeHostEvent>>>>,
 }
 
+#[allow(deprecated)]
 impl InlineSchemeHost {
     pub fn new(runtime: InlineRuntime, allowed_capabilities: CapabilitySet) -> Self {
         let event_bus = EventBus::new(1024);
@@ -368,10 +375,12 @@ fn runtime_error_code(error: &RuntimeError) -> &'static str {
         RuntimeError::NoEntry => "no-entry",
         RuntimeError::Suspended { .. } => "suspended",
         RuntimeError::Flow(_) => "flow-invalid",
+        RuntimeError::CheckpointFlowMismatch { .. } => "checkpoint-flow-mismatch",
     }
 }
 
 #[async_trait]
+#[allow(deprecated)]
 impl SchemeHost for InlineSchemeHost {
     async fn invoke(&self, call: SchemeCall) -> Result<SchemeReply, SchemeApiError> {
         if call.call_id.trim().is_empty() || call.procedure.trim().is_empty() {
@@ -596,6 +605,9 @@ impl SchemeHost for InlineSchemeHost {
             tenant_id: request.tenant_id.clone(),
             trace: request.trace.clone(),
             deadline_unix_ms: request.deadline_unix_ms,
+            capabilities: Some(request.capabilities.clone()),
+            fencing_token: 0,
+            initial_state: None,
             metadata: Default::default(),
         };
         let mut runs = self.runs.write().await;
@@ -828,6 +840,7 @@ impl NodeExecutor for SchemeNode {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use async_trait::async_trait;

@@ -1,0 +1,19 @@
+[package]
+name = "parrot-mcp-orchestration-integration"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+# This is an external consumer/conformance fixture, not a workspace member.
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+parrot-agent-core = { path = "../../crates/parrot-agent/parrot-agent-core" }
+parrot-agent-mcp = { path = "../../crates/parrot-agent/parrot-agent-mcp" }
+parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
+parrot-orchestration-agent-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-agent-adapter" }
+parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

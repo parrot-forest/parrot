@@ -1,14 +1,974 @@
 //! Decision application adapters for the orchestration runtime.
 
 use async_trait::async_trait;
-use parrot_decision_core::{ConflictStrategy, DecisionResult, RuleSet};
-use parrot_orchestration_core::{NodeOutcome, NodeSpec};
-use parrot_orchestration_runtime::{NodeError, NodeExecutor};
+use parrot_decision_core::{
+    CachedDecision, ConflictStrategy, DecisionAuditRecord, DecisionCache, DecisionCacheKey,
+    DecisionInput, DecisionInputAdapter, DecisionOutcome, DecisionProbabilityBackend,
+    DecisionResult, DecisionTable, FactSnapshot, InputAdaptationContext, ProbabilityRequest,
+    ProbabilityRequestContext, ProbabilityResult, RuleSet, UnknownOutcome, UnknownReason,
+};
+use parrot_orchestration_core::{
+    EventKind, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue,
+};
+use parrot_orchestration_runtime::{
+    CancellationHandle, DurableError, EventCursor, EventPage, EventStore, NodeError, NodeExecutor,
+};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
+
+static FILE_AUDIT_NONCE: AtomicU64 = AtomicU64::new(0);
+static FILE_CURSOR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecisionAuditError {
+    #[error("decision audit event store failed: {0}")]
+    Store(String),
+    #[error("decision audit event payload is invalid: {0}")]
+    Decode(String),
+}
+
+#[async_trait]
+pub trait DecisionAuditSink: Send + Sync {
+    async fn append(&self, record: DecisionAuditRecord) -> Result<(), DecisionAuditError>;
+}
+
+/// Writes the redacted Decision audit contract into the existing orchestration
+/// EventStore. The event id is deterministic for a run/step/trace/logical-time
+/// tuple, so retries are idempotent under stores that deduplicate event ids.
+pub struct EventStoreDecisionAuditSink {
+    event_store: Arc<dyn EventStore>,
+    run_id: String,
+    node_id: Option<String>,
+    step_id: Option<String>,
+}
+
+impl EventStoreDecisionAuditSink {
+    pub fn new(
+        event_store: Arc<dyn EventStore>,
+        run_id: impl Into<String>,
+        node_id: Option<String>,
+        step_id: Option<String>,
+    ) -> Self {
+        Self {
+            event_store,
+            run_id: run_id.into(),
+            node_id,
+            step_id,
+        }
+    }
+
+    fn event(
+        record: &DecisionAuditRecord,
+        run_id: &str,
+        node_id: &Option<String>,
+        step_id: &Option<String>,
+    ) -> OrchestrationEvent {
+        let event_id = format!(
+            "decision-evaluated:{run_id}:{}:{}:{}:{}:{}:{}:{}",
+            step_id.as_deref().unwrap_or("-"),
+            record.trace_id,
+            record.policy_id,
+            record.policy_version,
+            record.input_digest,
+            record.output_digest,
+            record.logical_time
+        );
+        let payload = OrchestrationValue::Map(BTreeMap::from([
+            (
+                "event_type".into(),
+                OrchestrationValue::text("decision_audit"),
+            ),
+            (
+                "tenant_id".into(),
+                OrchestrationValue::text(record.tenant_id.clone()),
+            ),
+            (
+                "trace_id".into(),
+                OrchestrationValue::text(record.trace_id.clone()),
+            ),
+            (
+                "policy_id".into(),
+                OrchestrationValue::text(record.policy_id.clone()),
+            ),
+            (
+                "policy_version".into(),
+                OrchestrationValue::text(record.policy_version.clone()),
+            ),
+            (
+                "policy_digest".into(),
+                OrchestrationValue::text(record.policy_digest.clone()),
+            ),
+            (
+                "input_digest".into(),
+                OrchestrationValue::text(record.input_digest.clone()),
+            ),
+            (
+                "snapshot_digest".into(),
+                record
+                    .snapshot_digest
+                    .clone()
+                    .map_or(OrchestrationValue::Null, OrchestrationValue::text),
+            ),
+            (
+                "output_digest".into(),
+                OrchestrationValue::text(record.output_digest.clone()),
+            ),
+            (
+                "redacted_fields".into(),
+                OrchestrationValue::List(
+                    record
+                        .redacted_fields
+                        .iter()
+                        .cloned()
+                        .map(OrchestrationValue::text)
+                        .collect(),
+                ),
+            ),
+            (
+                "logical_time".into(),
+                OrchestrationValue::Integer(record.logical_time as i64),
+            ),
+        ]));
+        OrchestrationEvent {
+            event_id,
+            run_id: run_id.into(),
+            step_id: step_id.clone(),
+            node_id: node_id.clone(),
+            kind: EventKind::DecisionEvaluated,
+            payload: Some(payload),
+        }
+    }
+}
+
+#[async_trait]
+impl DecisionAuditSink for EventStoreDecisionAuditSink {
+    async fn append(&self, record: DecisionAuditRecord) -> Result<(), DecisionAuditError> {
+        self.event_store
+            .append(Self::event(
+                &record,
+                &self.run_id,
+                &self.node_id,
+                &self.step_id,
+            ))
+            .await
+            .map_err(|error: DurableError| DecisionAuditError::Store(error.to_string()))
+    }
+}
+
+#[async_trait]
+pub trait DecisionAuditPublisher: Send + Sync {
+    async fn publish(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+    ) -> Result<(), DecisionAuditError>;
+}
+
+/// An integrity signature attached to an audit publication. The signed input
+/// is the event id followed by the canonical JSON encoding of the redacted
+/// `DecisionAuditRecord`, so retries and verification use the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionAuditSignature {
+    pub key_id: String,
+    pub algorithm: String,
+    pub value: Vec<u8>,
+}
+
+/// Signs redacted audit records before they leave the orchestration boundary.
+/// Implementations can delegate to a KMS or company signing service. The
+/// default HMAC signer below is useful for a service-local trust domain.
+pub trait DecisionAuditSigner: Send + Sync {
+    fn sign(
+        &self,
+        event_id: &str,
+        record: &DecisionAuditRecord,
+    ) -> Result<DecisionAuditSignature, DecisionAuditError>;
+}
+
+/// HMAC-SHA256 signer for service-local audit publication. The secret must be
+/// provisioned by the host and is never serialized into the signature.
+pub struct HmacSha256DecisionAuditSigner {
+    key_id: String,
+    key: ring::hmac::Key,
+}
+
+impl HmacSha256DecisionAuditSigner {
+    pub fn new(key_id: impl Into<String>, secret: &[u8]) -> Result<Self, DecisionAuditError> {
+        let key_id = key_id.into();
+        if key_id.trim().is_empty() || secret.is_empty() {
+            return Err(DecisionAuditError::Store(
+                "audit signing key id and secret must be non-empty".into(),
+            ));
+        }
+        Ok(Self {
+            key_id,
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret),
+        })
+    }
+
+    fn message(
+        event_id: &str,
+        record: &DecisionAuditRecord,
+    ) -> Result<Vec<u8>, DecisionAuditError> {
+        let mut message = event_id.as_bytes().to_vec();
+        message.push(0);
+        message.extend(
+            serde_json::to_vec(record)
+                .map_err(|error| DecisionAuditError::Store(error.to_string()))?,
+        );
+        Ok(message)
+    }
+
+    pub fn verify(
+        &self,
+        event_id: &str,
+        record: &DecisionAuditRecord,
+        signature: &DecisionAuditSignature,
+    ) -> Result<bool, DecisionAuditError> {
+        if signature.key_id != self.key_id || signature.algorithm != "HMAC-SHA256" {
+            return Ok(false);
+        }
+        let message = Self::message(event_id, record)?;
+        Ok(ring::hmac::verify(&self.key, &message, &signature.value).is_ok())
+    }
+}
+
+impl DecisionAuditSigner for HmacSha256DecisionAuditSigner {
+    fn sign(
+        &self,
+        event_id: &str,
+        record: &DecisionAuditRecord,
+    ) -> Result<DecisionAuditSignature, DecisionAuditError> {
+        let message = Self::message(event_id, record)?;
+        Ok(DecisionAuditSignature {
+            key_id: self.key_id.clone(),
+            algorithm: "HMAC-SHA256".into(),
+            value: ring::hmac::sign(&self.key, &message).as_ref().to_vec(),
+        })
+    }
+}
+
+/// Publisher contract for audit sinks that persist and verify signatures.
+#[async_trait]
+pub trait SignedDecisionAuditPublisher: Send + Sync {
+    async fn publish_signed(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+        signature: DecisionAuditSignature,
+    ) -> Result<(), DecisionAuditError>;
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct FileAuditRecord {
+    event_id: String,
+    record: DecisionAuditRecord,
+    signature: DecisionAuditSignature,
+}
+
+/// A durable local audit publisher with atomic event-id admission.
+///
+/// Each event is stored as one fsync'ed JSON record and installed with an
+/// atomic rename while a per-event create-new lock is held. A second process
+/// publishing the same event and identical record is idempotent. A different
+/// record or signature is rejected, which prevents a retry or key-rotation
+/// race from silently replacing an accepted audit fact.
+#[derive(Clone)]
+pub struct FileDecisionAuditPublisher {
+    root: Arc<PathBuf>,
+    lock_wait: Duration,
+    stale_lock_after: Duration,
+}
+
+impl FileDecisionAuditPublisher {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, DecisionAuditError> {
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(file_error)?;
+        Ok(Self {
+            root: Arc::new(root),
+            lock_wait: Duration::from_secs(5),
+            stale_lock_after: Duration::from_secs(30),
+        })
+    }
+
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self.stale_lock_after = stale_lock_after;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.as_ref()
+    }
+
+    pub fn load(
+        &self,
+        event_id: &str,
+    ) -> Result<Option<(DecisionAuditRecord, DecisionAuditSignature)>, DecisionAuditError> {
+        let path = self.record_path(event_id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .map_err(file_error)?;
+        let stored: FileAuditRecord = serde_json::from_slice(&bytes)
+            .map_err(|error| DecisionAuditError::Store(format!("invalid audit record: {error}")))?;
+        if stored.event_id != event_id {
+            return Err(DecisionAuditError::Store(
+                "audit record event id does not match its path".into(),
+            ));
+        }
+        Ok(Some((stored.record, stored.signature)))
+    }
+
+    fn record_path(&self, event_id: &str) -> Result<PathBuf, DecisionAuditError> {
+        if event_id.is_empty()
+            || event_id.len() > 512
+            || event_id == "."
+            || event_id == ".."
+            || event_id.contains('/')
+            || event_id.contains('\\')
+            || event_id.bytes().any(|byte| byte < 0x20)
+        {
+            return Err(DecisionAuditError::Store(
+                "audit event id contains an unsafe path component".into(),
+            ));
+        }
+        let encoded = event_id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(self.root.join(format!("{encoded}.json")))
+    }
+
+    fn lock_path(&self, event_id: &str) -> Result<PathBuf, DecisionAuditError> {
+        Ok(self.record_path(event_id)?.with_extension("lock"))
+    }
+
+    fn acquire_lock(&self, event_id: &str) -> Result<FileAuditLock, DecisionAuditError> {
+        let path = self.lock_path(event_id)?;
+        let started = std::time::Instant::now();
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut lock) => {
+                    let _ = writeln!(lock, "{}", std::process::id());
+                    lock.sync_all().map_err(file_error)?;
+                    return Ok(FileAuditLock { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                        .is_some_and(|age| age >= self.stale_lock_after);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if started.elapsed() >= self.lock_wait {
+                        return Err(DecisionAuditError::Store(format!(
+                            "timed out waiting for audit event lock {event_id}"
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(file_error(error)),
+            }
+        }
+    }
+
+    fn install(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+        signature: DecisionAuditSignature,
+    ) -> Result<(), DecisionAuditError> {
+        let path = self.record_path(event_id)?;
+        let stored = FileAuditRecord {
+            event_id: event_id.to_owned(),
+            record,
+            signature,
+        };
+        let bytes = serde_json::to_vec(&stored)
+            .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+        let nonce = FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| DecisionAuditError::Store("audit path has no valid stem".into()))?;
+        let temporary = self
+            .root
+            .join(format!(".{stem}.{}.{}.tmp", std::process::id(), nonce));
+        let result = (|| {
+            let mut file = File::create(&temporary).map_err(file_error)?;
+            file.write_all(&bytes).map_err(file_error)?;
+            file.sync_all().map_err(file_error)?;
+            fs::rename(&temporary, &path).map_err(file_error)?;
+            sync_directory(&self.root)
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+}
+
+struct FileAuditLock {
+    path: PathBuf,
+}
+
+impl Drop for FileAuditLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn file_error(error: std::io::Error) -> DecisionAuditError {
+    DecisionAuditError::Store(error.to_string())
+}
+
+fn sync_directory(path: &Path) -> Result<(), DecisionAuditError> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .map_err(file_error)?
+            .sync_all()
+            .map_err(file_error)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[async_trait]
+impl SignedDecisionAuditPublisher for FileDecisionAuditPublisher {
+    async fn publish_signed(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+        signature: DecisionAuditSignature,
+    ) -> Result<(), DecisionAuditError> {
+        let this = self.clone();
+        let event_id = event_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _lock = this.acquire_lock(&event_id)?;
+            if let Some((stored_record, stored_signature)) = this.load(&event_id)? {
+                if stored_record == record && stored_signature == signature {
+                    return Ok(());
+                }
+                return Err(DecisionAuditError::Store(format!(
+                    "audit event {event_id} was published with conflicting content"
+                )));
+            }
+            this.install(&event_id, record, signature)
+        })
+        .await
+        .map_err(|error| DecisionAuditError::Store(format!("audit worker failed: {error}")))?
+    }
+}
+
+/// Adapts a signer and a signature-aware publisher to the exporter’s ordinary
+/// `DecisionAuditPublisher` interface.
+pub struct SigningDecisionAuditPublisher {
+    inner: Arc<dyn SignedDecisionAuditPublisher>,
+    signer: Arc<dyn DecisionAuditSigner>,
+}
+
+impl SigningDecisionAuditPublisher {
+    pub fn new(
+        inner: Arc<dyn SignedDecisionAuditPublisher>,
+        signer: Arc<dyn DecisionAuditSigner>,
+    ) -> Self {
+        Self { inner, signer }
+    }
+}
+
+#[async_trait]
+impl DecisionAuditPublisher for SigningDecisionAuditPublisher {
+    async fn publish(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+    ) -> Result<(), DecisionAuditError> {
+        let signature = self.signer.sign(event_id, &record)?;
+        self.inner.publish_signed(event_id, record, signature).await
+    }
+}
+
+/// Deduplicates successful audit publications by event id before forwarding
+/// them to an external publisher. A conflicting record for an already
+/// accepted event is rejected. Failed publishes are deliberately not cached,
+/// so callers can retry after the external service recovers.
+#[derive(Clone)]
+pub struct IdempotentDecisionAuditPublisher {
+    inner: Arc<dyn DecisionAuditPublisher>,
+    accepted: Arc<Mutex<BTreeMap<String, DecisionAuditRecord>>>,
+}
+
+impl IdempotentDecisionAuditPublisher {
+    pub fn new(inner: Arc<dyn DecisionAuditPublisher>) -> Self {
+        Self {
+            inner,
+            accepted: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub async fn accepted_len(&self) -> usize {
+        self.accepted.lock().await.len()
+    }
+}
+
+#[async_trait]
+impl DecisionAuditPublisher for IdempotentDecisionAuditPublisher {
+    async fn publish(
+        &self,
+        event_id: &str,
+        record: DecisionAuditRecord,
+    ) -> Result<(), DecisionAuditError> {
+        let mut accepted = self.accepted.lock().await;
+        if let Some(previous) = accepted.get(event_id) {
+            if previous == &record {
+                return Ok(());
+            }
+            return Err(DecisionAuditError::Store(format!(
+                "audit event {event_id} was published with conflicting content"
+            )));
+        }
+        self.inner.publish(event_id, record.clone()).await?;
+        accepted.insert(event_id.to_owned(), record);
+        Ok(())
+    }
+}
+
+/// Durable cursor contract for an audit exporter. Implementations must compare
+/// the complete cursor atomically so two workers cannot both acknowledge the
+/// same page. A database/company service can implement this with a row CAS.
+#[async_trait]
+pub trait DecisionAuditCursorStore: Send + Sync {
+    async fn load(&self, run_id: &str) -> Result<Option<EventCursor>, DecisionAuditError>;
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        next: Option<EventCursor>,
+    ) -> Result<(), DecisionAuditError>;
+}
+
+/// In-memory cursor store for local embedding and conformance tests. It is not
+/// a cross-process durability implementation.
+#[derive(Clone, Default)]
+pub struct MemoryDecisionAuditCursorStore {
+    cursors: Arc<Mutex<BTreeMap<String, EventCursor>>>,
+}
+
+#[async_trait]
+impl DecisionAuditCursorStore for MemoryDecisionAuditCursorStore {
+    async fn load(&self, run_id: &str) -> Result<Option<EventCursor>, DecisionAuditError> {
+        Ok(self.cursors.lock().await.get(run_id).cloned())
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        next: Option<EventCursor>,
+    ) -> Result<(), DecisionAuditError> {
+        if expected
+            .as_ref()
+            .is_some_and(|cursor| cursor.run_id != run_id)
+            || next.as_ref().is_some_and(|cursor| cursor.run_id != run_id)
+        {
+            return Err(DecisionAuditError::Store(
+                "audit cursor belongs to another run".into(),
+            ));
+        }
+        let mut cursors = self.cursors.lock().await;
+        let current = cursors.get(run_id).cloned();
+        if current != expected {
+            return Err(DecisionAuditError::Store(
+                "audit cursor compare-and-set conflict".into(),
+            ));
+        }
+        match next {
+            Some(cursor) => {
+                cursors.insert(run_id.to_owned(), cursor);
+            }
+            None => {
+                cursors.remove(run_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A restart-safe cursor store for a single host or a shared filesystem.
+///
+/// Each run has one JSON cursor record. Compare-and-set is serialized by a
+/// create-new lock and the new cursor is installed with fsync+rename, so a
+/// process crash cannot publish a partially written cursor. This remains a
+/// local-filesystem adapter. Multi-host deployments should use the company
+/// Durable Service or a database implementation of `DecisionAuditCursorStore`.
+#[derive(Clone)]
+pub struct FileDecisionAuditCursorStore {
+    root: Arc<PathBuf>,
+    lock_wait: Duration,
+    stale_lock_after: Duration,
+}
+
+impl FileDecisionAuditCursorStore {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, DecisionAuditError> {
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(file_error)?;
+        Ok(Self {
+            root: Arc::new(root),
+            lock_wait: Duration::from_secs(5),
+            stale_lock_after: Duration::from_secs(30),
+        })
+    }
+
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self.stale_lock_after = stale_lock_after;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.as_ref()
+    }
+
+    fn validate_run_id(run_id: &str) -> Result<(), DecisionAuditError> {
+        if run_id.is_empty()
+            || run_id.len() > 512
+            || run_id == "."
+            || run_id == ".."
+            || run_id.contains('/')
+            || run_id.contains('\\')
+            || run_id.bytes().any(|byte| byte < 0x20)
+        {
+            return Err(DecisionAuditError::Store(
+                "audit cursor run id contains an unsafe path component".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn path(&self, run_id: &str) -> Result<PathBuf, DecisionAuditError> {
+        Self::validate_run_id(run_id)?;
+        let encoded = run_id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(self.root.join(format!("{encoded}.cursor.json")))
+    }
+
+    fn lock_path(&self, run_id: &str) -> Result<PathBuf, DecisionAuditError> {
+        Ok(self.path(run_id)?.with_extension("cursor.lock"))
+    }
+
+    fn acquire_lock(&self, run_id: &str) -> Result<FileCursorLock, DecisionAuditError> {
+        let path = self.lock_path(run_id)?;
+        let started = std::time::Instant::now();
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut lock) => {
+                    let _ = writeln!(lock, "{}", std::process::id());
+                    lock.sync_all().map_err(file_error)?;
+                    return Ok(FileCursorLock { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                        .is_some_and(|age| age >= self.stale_lock_after);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if started.elapsed() >= self.lock_wait {
+                        return Err(DecisionAuditError::Store(format!(
+                            "timed out waiting for audit cursor lock {run_id}"
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(file_error(error)),
+            }
+        }
+    }
+
+    fn load_sync(&self, run_id: &str) -> Result<Option<EventCursor>, DecisionAuditError> {
+        let path = self.path(run_id)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .map_err(file_error)?;
+        let cursor: EventCursor = serde_json::from_slice(&bytes).map_err(|error| {
+            DecisionAuditError::Store(format!("invalid audit cursor record: {error}"))
+        })?;
+        if cursor.run_id != run_id {
+            return Err(DecisionAuditError::Store(
+                "audit cursor record run id does not match its path".into(),
+            ));
+        }
+        Ok(Some(cursor))
+    }
+
+    fn compare_and_set_sync(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        next: Option<EventCursor>,
+    ) -> Result<(), DecisionAuditError> {
+        Self::validate_run_id(run_id)?;
+        if expected
+            .as_ref()
+            .is_some_and(|cursor| cursor.run_id != run_id)
+            || next.as_ref().is_some_and(|cursor| cursor.run_id != run_id)
+        {
+            return Err(DecisionAuditError::Store(
+                "audit cursor belongs to another run".into(),
+            ));
+        }
+        let _lock = self.acquire_lock(run_id)?;
+        let current = self.load_sync(run_id)?;
+        if current != expected {
+            return Err(DecisionAuditError::Store(
+                "audit cursor compare-and-set conflict".into(),
+            ));
+        }
+        let path = self.path(run_id)?;
+        match next {
+            Some(cursor) => {
+                let bytes = serde_json::to_vec(&cursor)
+                    .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+                let nonce = FILE_CURSOR_NONCE.fetch_add(1, Ordering::Relaxed);
+                let temporary = self.root.join(format!(
+                    ".{}.{}.{}.tmp",
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("cursor"),
+                    std::process::id(),
+                    nonce
+                ));
+                let result = (|| {
+                    let mut file = File::create(&temporary).map_err(file_error)?;
+                    file.write_all(&bytes).map_err(file_error)?;
+                    file.sync_all().map_err(file_error)?;
+                    fs::rename(&temporary, &path).map_err(file_error)?;
+                    sync_directory(&self.root)
+                })();
+                let _ = fs::remove_file(&temporary);
+                result
+            }
+            None => match fs::remove_file(&path) {
+                Ok(()) => sync_directory(&self.root),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(file_error(error)),
+            },
+        }
+    }
+}
+
+struct FileCursorLock {
+    path: PathBuf,
+}
+
+impl Drop for FileCursorLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[async_trait]
+impl DecisionAuditCursorStore for FileDecisionAuditCursorStore {
+    async fn load(&self, run_id: &str) -> Result<Option<EventCursor>, DecisionAuditError> {
+        let this = self.clone();
+        let run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || this.load_sync(&run_id))
+            .await
+            .map_err(|error| DecisionAuditError::Store(format!("cursor worker failed: {error}")))?
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        next: Option<EventCursor>,
+    ) -> Result<(), DecisionAuditError> {
+        let this = self.clone();
+        let run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || this.compare_and_set_sync(&run_id, expected, next))
+            .await
+            .map_err(|error| DecisionAuditError::Store(format!("cursor worker failed: {error}")))?
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionAuditExportPage {
+    pub next: Option<EventCursor>,
+    pub exported: usize,
+}
+
+/// Pages DecisionEvaluated events from the shared EventStore and hands them to
+/// an external audit publisher. The publisher must deduplicate by event id.
+/// When publication fails, callers retry with the original cursor so no event
+/// is acknowledged before the external side effect succeeds.
+pub struct EventStoreDecisionAuditExporter {
+    event_store: Arc<dyn EventStore>,
+    publisher: Arc<dyn DecisionAuditPublisher>,
+}
+
+impl EventStoreDecisionAuditExporter {
+    pub fn new(
+        event_store: Arc<dyn EventStore>,
+        publisher: Arc<dyn DecisionAuditPublisher>,
+    ) -> Self {
+        Self {
+            event_store,
+            publisher,
+        }
+    }
+
+    pub async fn export_page(
+        &self,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
+        if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
+            return Err(DecisionAuditError::Store(
+                "audit cursor belongs to another run".into(),
+            ));
+        }
+        let page = self
+            .event_store
+            .read_from(run_id, cursor, limit)
+            .await
+            .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+        self.publish_page(page).await
+    }
+
+    /// Loads and advances a durable cursor only after every audit event in the
+    /// page has been accepted by the publisher. A publisher error leaves the
+    /// cursor unchanged. A CAS conflict means another worker published or is
+    /// publishing the same page, so callers should reload the cursor and retry.
+    pub async fn export_page_with_cursor_store(
+        &self,
+        run_id: &str,
+        cursor_store: &dyn DecisionAuditCursorStore,
+        limit: usize,
+    ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
+        let cursor = cursor_store.load(run_id).await?;
+        let page = self.export_page(run_id, cursor.as_ref(), limit).await?;
+        cursor_store
+            .compare_and_set(run_id, cursor, page.next.clone())
+            .await?;
+        Ok(page)
+    }
+
+    async fn publish_page(
+        &self,
+        page: EventPage,
+    ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
+        let next = page.next;
+        let mut exported = 0;
+        for event in page.events {
+            if event.kind != EventKind::DecisionEvaluated {
+                continue;
+            }
+            let payload = event.payload.ok_or_else(|| {
+                DecisionAuditError::Decode("DecisionEvaluated event has no payload".into())
+            })?;
+            let record = audit_record_from_payload(&payload)?;
+            self.publisher.publish(&event.event_id, record).await?;
+            exported += 1;
+        }
+        Ok(DecisionAuditExportPage { next, exported })
+    }
+}
+
+fn audit_record_from_payload(
+    payload: &OrchestrationValue,
+) -> Result<DecisionAuditRecord, DecisionAuditError> {
+    let OrchestrationValue::Map(values) = payload else {
+        return Err(DecisionAuditError::Decode(
+            "audit payload must be a map".into(),
+        ));
+    };
+    let text = |key: &str| -> Result<String, DecisionAuditError> {
+        match values.get(key) {
+            Some(OrchestrationValue::Text(value)) if !value.is_empty() => Ok(value.clone()),
+            _ => Err(DecisionAuditError::Decode(format!(
+                "audit field {key} must be non-empty text"
+            ))),
+        }
+    };
+    let optional_text = |key: &str| -> Result<Option<String>, DecisionAuditError> {
+        match values.get(key) {
+            Some(OrchestrationValue::Null) | None => Ok(None),
+            Some(OrchestrationValue::Text(value)) => Ok(Some(value.clone())),
+            _ => Err(DecisionAuditError::Decode(format!(
+                "audit field {key} must be text or null"
+            ))),
+        }
+    };
+    let logical_time = match values.get("logical_time") {
+        Some(OrchestrationValue::Integer(value)) if *value >= 0 => *value as u64,
+        _ => {
+            return Err(DecisionAuditError::Decode(
+                "audit logical_time must be a non-negative integer".into(),
+            ))
+        }
+    };
+    let redacted_fields = match values.get("redacted_fields") {
+        Some(OrchestrationValue::List(fields)) => fields
+            .iter()
+            .map(|field| match field {
+                OrchestrationValue::Text(value) => Ok(value.clone()),
+                _ => Err(DecisionAuditError::Decode(
+                    "audit redacted_fields must contain text".into(),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => {
+            return Err(DecisionAuditError::Decode(
+                "audit redacted_fields must be a list".into(),
+            ))
+        }
+    };
+    Ok(DecisionAuditRecord {
+        tenant_id: text("tenant_id")?,
+        trace_id: text("trace_id")?,
+        policy_id: text("policy_id")?,
+        policy_version: text("policy_version")?,
+        policy_digest: text("policy_digest")?,
+        input_digest: text("input_digest")?,
+        snapshot_digest: optional_text("snapshot_digest")?,
+        output_digest: text("output_digest")?,
+        redacted_fields,
+        logical_time,
+    })
+}
 
 pub struct DecisionNodeExecutor {
     rules: Arc<RuleSet>,
     strategy: ConflictStrategy,
+    include_explanation: bool,
+    probability_backend: Option<Arc<dyn DecisionProbabilityBackend>>,
 }
 
 impl DecisionNodeExecutor {
@@ -17,7 +977,17 @@ impl DecisionNodeExecutor {
         Ok(Self {
             rules: Arc::new(rules),
             strategy: ConflictStrategy::HighestPriority,
+            include_explanation: false,
+            probability_backend: None,
         })
+    }
+
+    /// Constructs an application node from a declarative decision table. The
+    /// table is lowered once into the canonical RuleSet representation so all
+    /// existing conflict, budget, explanation and replay semantics remain
+    /// shared.
+    pub fn from_table(table: DecisionTable) -> Result<Self, parrot_decision_core::DecisionError> {
+        Self::new(table.to_ruleset()?)
     }
 
     pub fn with_strategy(mut self, strategy: ConflictStrategy) -> Self {
@@ -29,6 +999,11 @@ impl DecisionNodeExecutor {
         self.strategy
     }
 
+    pub fn with_explanation_output(mut self, enabled: bool) -> Self {
+        self.include_explanation = enabled;
+        self
+    }
+
     pub fn evaluate(
         &self,
         input: &parrot_orchestration_core::OrchestrationValue,
@@ -36,8 +1011,136 @@ impl DecisionNodeExecutor {
         self.rules.evaluate_with(input, self.strategy)
     }
 
+    /// Adapts an ingress value through the configured schema and returns a
+    /// replayable input record. The core evaluator remains usable directly for
+    /// callers that already have a validated orchestration value.
+    pub fn adapt_input<A: DecisionInputAdapter>(
+        &self,
+        adapter: &A,
+        value: parrot_orchestration_core::OrchestrationValue,
+        context: InputAdaptationContext,
+    ) -> Result<DecisionInput, parrot_decision_core::DecisionError> {
+        adapter.adapt(value, self.rules.input_schema.clone(), context)
+    }
+
+    pub fn evaluate_outcome(
+        &self,
+        input: &parrot_orchestration_core::OrchestrationValue,
+    ) -> DecisionOutcome {
+        match self.evaluate(input) {
+            Ok(result) => DecisionOutcome::Decided {
+                result,
+                actions: Vec::new(),
+            },
+            Err(error) => DecisionOutcome::Unknown(UnknownOutcome {
+                reason: match error {
+                    parrot_decision_core::DecisionError::PredicateBudgetExceeded => {
+                        UnknownReason::BudgetExceeded
+                    }
+                    parrot_decision_core::DecisionError::InvalidInput(_)
+                    | parrot_decision_core::DecisionError::InvalidOutput(_) => {
+                        UnknownReason::SchemaMismatch
+                    }
+                    parrot_decision_core::DecisionError::Conflict(_) => UnknownReason::Conflict,
+                    _ => UnknownReason::Other(error.to_string()),
+                },
+                retryable: false,
+                explanation: error.to_string(),
+                input_digest: None,
+                snapshot_id: None,
+            }),
+        }
+    }
+
+    pub fn evaluate_input(&self, input: &DecisionInput) -> DecisionOutcome {
+        self.evaluate_outcome(&input.value)
+    }
+
+    /// Evaluates a pure decision through a caller-provided cache. The cache
+    /// key includes tenant, policy version, input digest and optional feature
+    /// snapshot digest. Unknown outcomes are cacheable because their retryable
+    /// classification is part of the durable decision contract.
+    pub fn evaluate_cached(
+        &self,
+        input: &DecisionInput,
+        snapshot: Option<&FactSnapshot>,
+        cache: &dyn DecisionCache,
+        now: u64,
+        ttl_ms: u64,
+    ) -> DecisionOutcome {
+        let key = DecisionCacheKey {
+            tenant_id: input.context.tenant_id.clone(),
+            policy_id: self.rules.id.clone(),
+            policy_version: self.rules.version.clone(),
+            input_digest: input.digest.clone(),
+            snapshot_digest: snapshot.map(|snapshot| snapshot.digest.clone()),
+        };
+        if let Some(cached) = cache.get(&key, now) {
+            return cached.outcome;
+        }
+        let outcome = self.evaluate_input(input);
+        if ttl_ms > 0 {
+            let _ = cache.put(
+                key,
+                CachedDecision {
+                    outcome: outcome.clone(),
+                    expires_at: now.saturating_add(ttl_ms),
+                },
+            );
+        }
+        outcome
+    }
+
     pub fn rules(&self) -> &RuleSet {
         &self.rules
+    }
+
+    pub fn with_probability_backend(
+        mut self,
+        backend: Arc<dyn DecisionProbabilityBackend>,
+    ) -> Self {
+        self.probability_backend = Some(backend);
+        self
+    }
+
+    pub async fn evaluate_probability(
+        &self,
+        input: parrot_orchestration_core::OrchestrationValue,
+        seed: Option<u64>,
+        max_samples: u32,
+    ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+        let context = ProbabilityRequestContext::for_policy(
+            &self.rules.id,
+            &self.rules.version,
+            seed,
+            max_samples,
+        );
+        self.evaluate_probability_with_context(input, seed, max_samples, context)
+            .await
+    }
+
+    pub async fn evaluate_probability_with_context(
+        &self,
+        input: parrot_orchestration_core::OrchestrationValue,
+        seed: Option<u64>,
+        max_samples: u32,
+        context: ProbabilityRequestContext,
+    ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+        let backend = self.probability_backend.as_ref().ok_or_else(|| {
+            parrot_decision_core::DecisionError::Probability(
+                "no FSM probability backend configured".into(),
+            )
+        })?;
+        let request = ProbabilityRequest {
+            policy_id: self.rules.id.clone(),
+            policy_version: self.rules.version.clone(),
+            input,
+            seed,
+            max_samples,
+        };
+        backend
+            .evaluate_probability_with_context(request, context)
+            .await
     }
 }
 
@@ -45,24 +1148,113 @@ impl DecisionNodeExecutor {
 impl NodeExecutor for DecisionNodeExecutor {
     async fn execute(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: parrot_orchestration_core::NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        let result = self
-            .evaluate(&context.input)
-            .map_err(|error| NodeError::Failed(error.to_string()))?;
+        self.execute_with_cancel(node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: parrot_orchestration_core::NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "decision parent deadline expired before evaluation".into(),
+            });
+        }
+        let outcome = self.evaluate_outcome(&context.input);
+        let result = match outcome {
+            DecisionOutcome::Decided { result, .. } => result,
+            DecisionOutcome::Unknown(unknown) => {
+                return Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: format!("decision:{:?}:{}", unknown.reason, unknown.explanation),
+                })
+            }
+        };
+        let output = if self.include_explanation {
+            let matched = result
+                .explanation
+                .matched
+                .iter()
+                .map(|entry| {
+                    parrot_orchestration_core::OrchestrationValue::Map(BTreeMap::from([
+                        (
+                            "rule_id".into(),
+                            parrot_orchestration_core::OrchestrationValue::text(
+                                entry.rule_id.clone(),
+                            ),
+                        ),
+                        (
+                            "priority".into(),
+                            parrot_orchestration_core::OrchestrationValue::Integer(
+                                entry.priority as i64,
+                            ),
+                        ),
+                    ]))
+                })
+                .collect();
+            parrot_orchestration_core::OrchestrationValue::Map(BTreeMap::from([
+                ("value".into(), result.output),
+                (
+                    "matched".into(),
+                    parrot_orchestration_core::OrchestrationValue::List(matched),
+                ),
+                (
+                    "evaluated_rules".into(),
+                    parrot_orchestration_core::OrchestrationValue::List(
+                        result
+                            .explanation
+                            .evaluated_rules
+                            .into_iter()
+                            .map(parrot_orchestration_core::OrchestrationValue::text)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "policy_version".into(),
+                    parrot_orchestration_core::OrchestrationValue::text(
+                        result.explanation.policy_version,
+                    ),
+                ),
+            ]))
+        } else {
+            result.output
+        };
         Ok(NodeOutcome::Completed {
-            output: result.output,
+            output,
             state_patch: None,
         })
     }
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parrot_decision_core::{Predicate, Rule, RuleSet};
-    use parrot_orchestration_core::{SchemaDescriptor, SchemaKind, SchemaSource};
+    use parrot_decision_core::{DecisionTableRow, DefaultInputAdapter, Predicate, Rule, RuleSet};
+    use parrot_orchestration_core::{
+        BudgetSnapshot, CapabilitySet, ExecutionProfile, Metadata, NodeContext, NodeSpec, RunState,
+        SchemaDescriptor, SchemaKind, SchemaSource, TraceContext,
+    };
 
     fn any_schema(id: &str) -> SchemaDescriptor {
         SchemaDescriptor {
@@ -106,5 +1298,702 @@ mod tests {
         assert!(executor
             .evaluate(&parrot_orchestration_core::OrchestrationValue::Null)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn node_executor_preserves_unknown_as_a_checkpoint() {
+        let executor = DecisionNodeExecutor::new(rules())
+            .unwrap()
+            .with_strategy(ConflictStrategy::ErrorOnTie);
+        let schema = any_schema("any");
+        let node = NodeSpec {
+            id: "decision".into(),
+            kind: "decision.rule".into(),
+            version: "v1".into(),
+            input_schema: schema.clone(),
+            output_schema: schema,
+            config: parrot_orchestration_core::OrchestrationValue::Null,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
+            metadata: BTreeMap::new(),
+        };
+        let context = NodeContext {
+            application_id: "decision-test".into(),
+            runtime_id: "inline".into(),
+            flow_version: 1,
+            tenant_id: "tenant-a".into(),
+            run_id: "run-1".into(),
+            node_id: "decision".into(),
+            step_id: "step-1".into(),
+            attempt: 1,
+            input: parrot_orchestration_core::OrchestrationValue::Null,
+            state: RunState::new(parrot_orchestration_core::OrchestrationValue::Null),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(10, 1_000),
+            trace: TraceContext {
+                trace_id: "trace-1".into(),
+                span_id: "span-1".into(),
+                parent_span_id: None,
+            },
+            deadline_unix_ms: None,
+        };
+        let outcome = executor.execute(&node, context).await.unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, reason }
+                if operation_id == "run-1:step-1" && reason.contains("Conflict")
+        ));
+    }
+
+    #[tokio::test]
+    async fn node_executor_rejects_cancelled_decision_before_evaluation() {
+        let executor = DecisionNodeExecutor::new(rules()).unwrap();
+        let schema = any_schema("any");
+        let node = NodeSpec {
+            id: "decision".into(),
+            kind: "decision.rule".into(),
+            version: "v1".into(),
+            input_schema: schema.clone(),
+            output_schema: schema,
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
+            metadata: BTreeMap::new(),
+        };
+        let context = NodeContext {
+            application_id: "decision-test".into(),
+            runtime_id: "inline".into(),
+            flow_version: 1,
+            tenant_id: "tenant-a".into(),
+            run_id: "run-cancel".into(),
+            node_id: "decision".into(),
+            step_id: "step-cancel".into(),
+            attempt: 1,
+            input: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(10, 1_000),
+            trace: TraceContext {
+                trace_id: "trace-cancel".into(),
+                span_id: "span-cancel".into(),
+                parent_span_id: None,
+            },
+            deadline_unix_ms: None,
+        };
+        let cancellation = CancellationHandle::new();
+        cancellation.cancel();
+        let error = executor
+            .execute_with_cancel(&node, context, &cancellation)
+            .await
+            .expect_err("cancelled decisions must not evaluate");
+        assert!(matches!(error, NodeError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn node_executor_preserves_expired_parent_deadline_as_unknown() {
+        let executor = DecisionNodeExecutor::new(rules()).unwrap();
+        let schema = any_schema("any");
+        let node = NodeSpec {
+            id: "decision".into(),
+            kind: "decision.rule".into(),
+            version: "v1".into(),
+            input_schema: schema.clone(),
+            output_schema: schema,
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
+            metadata: BTreeMap::new(),
+        };
+        let context = NodeContext {
+            application_id: "decision-test".into(),
+            runtime_id: "inline".into(),
+            flow_version: 1,
+            tenant_id: "tenant-a".into(),
+            run_id: "run-deadline".into(),
+            node_id: "decision".into(),
+            step_id: "step-deadline".into(),
+            attempt: 1,
+            input: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(10, 1_000),
+            trace: TraceContext {
+                trace_id: "trace-deadline".into(),
+                span_id: "span-deadline".into(),
+                parent_span_id: None,
+            },
+            deadline_unix_ms: Some(1),
+        };
+        let outcome = executor.execute(&node, context).await.unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, reason }
+                if operation_id == "run-deadline:step-deadline"
+                    && reason.contains("deadline expired")
+        ));
+    }
+
+    #[test]
+    fn executor_can_be_constructed_from_decision_table() {
+        let table = DecisionTable {
+            id: "table-policy".into(),
+            version: "v1".into(),
+            input_schema: any_schema("input"),
+            output_schema: any_schema("output"),
+            columns: vec!["tier".into()],
+            rows: vec![DecisionTableRow {
+                id: "vip".into(),
+                priority: 1,
+                values: vec![parrot_orchestration_core::OrchestrationValue::text("vip")],
+                output: parrot_orchestration_core::OrchestrationValue::text("allow"),
+            }],
+            default_output: parrot_orchestration_core::OrchestrationValue::text("deny"),
+        };
+        let executor = DecisionNodeExecutor::from_table(table).unwrap();
+        assert_eq!(
+            executor
+                .evaluate(&parrot_orchestration_core::OrchestrationValue::Map(
+                    BTreeMap::from([(
+                        "tier".into(),
+                        parrot_orchestration_core::OrchestrationValue::text("vip")
+                    )])
+                ))
+                .unwrap()
+                .output,
+            parrot_orchestration_core::OrchestrationValue::text("allow")
+        );
+    }
+
+    #[test]
+    fn executor_cache_key_contains_input_tenant_and_snapshot() {
+        let executor = DecisionNodeExecutor::new(rules()).unwrap();
+        let input = executor
+            .adapt_input(
+                &DefaultInputAdapter,
+                parrot_orchestration_core::OrchestrationValue::Null,
+                parrot_decision_core::InputAdaptationContext {
+                    tenant_id: "tenant-a".into(),
+                    source: "test".into(),
+                    request_id: "request-1".into(),
+                    logical_time: 1,
+                },
+            )
+            .unwrap();
+        let snapshot = parrot_decision_core::FactSnapshot::new(
+            "snapshot-1",
+            "tenant-a",
+            1,
+            1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let cache = parrot_decision_core::InMemoryDecisionCache::default();
+        let first = executor.evaluate_cached(&input, Some(&snapshot), &cache, 1, 10);
+        let second = executor.evaluate_cached(&input, Some(&snapshot), &cache, 2, 10);
+        assert_eq!(first, second);
+        assert!(cache
+            .get(
+                &parrot_decision_core::DecisionCacheKey {
+                    tenant_id: "tenant-a".into(),
+                    policy_id: "policy".into(),
+                    policy_version: "v1".into(),
+                    input_digest: input.digest,
+                    snapshot_digest: Some(snapshot.digest),
+                },
+                2,
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn event_store_audit_sink_is_idempotent_and_redacts_payload_to_digests() {
+        futures::executor::block_on(async {
+            let store = Arc::new(parrot_orchestration_runtime::MemoryEventStore::default());
+            let sink = EventStoreDecisionAuditSink::new(
+                store.clone(),
+                "run-1",
+                Some("decision-node".into()),
+                Some("step-1".into()),
+            );
+            let record = DecisionAuditRecord {
+                tenant_id: "tenant-a".into(),
+                trace_id: "trace-1".into(),
+                policy_id: "policy".into(),
+                policy_version: "v1".into(),
+                policy_digest: "policy-digest".into(),
+                input_digest: "input-digest".into(),
+                snapshot_digest: Some("snapshot-digest".into()),
+                output_digest: "output-digest".into(),
+                redacted_fields: vec!["ssn".into()],
+                logical_time: 7,
+            };
+            sink.append(record.clone()).await.unwrap();
+            sink.append(record).await.unwrap();
+            let events = store.read("run-1").await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, EventKind::DecisionEvaluated);
+            let OrchestrationValue::Map(payload) = events[0].payload.clone().unwrap() else {
+                panic!("expected audit payload map");
+            };
+            assert_eq!(
+                payload["input_digest"],
+                OrchestrationValue::text("input-digest")
+            );
+            assert!(!payload.contains_key("input"));
+            assert_eq!(
+                payload["redacted_fields"],
+                OrchestrationValue::List(vec![OrchestrationValue::text("ssn")])
+            );
+        });
+    }
+
+    #[test]
+    fn audit_exporter_pages_events_and_reconstructs_only_redacted_records() {
+        futures::executor::block_on(async {
+            #[derive(Default)]
+            struct Publisher {
+                records: std::sync::Mutex<Vec<(String, DecisionAuditRecord)>>,
+            }
+            #[async_trait]
+            impl DecisionAuditPublisher for Publisher {
+                async fn publish(
+                    &self,
+                    event_id: &str,
+                    record: DecisionAuditRecord,
+                ) -> Result<(), DecisionAuditError> {
+                    self.records
+                        .lock()
+                        .expect("publisher lock")
+                        .push((event_id.into(), record));
+                    Ok(())
+                }
+            }
+
+            let store = Arc::new(parrot_orchestration_runtime::MemoryEventStore::default());
+            let sink = EventStoreDecisionAuditSink::new(
+                store.clone(),
+                "run-2",
+                Some("decision-node".into()),
+                Some("step-1".into()),
+            );
+            sink.append(DecisionAuditRecord {
+                tenant_id: "tenant-a".into(),
+                trace_id: "trace-2".into(),
+                policy_id: "policy".into(),
+                policy_version: "v1".into(),
+                policy_digest: "policy-digest".into(),
+                input_digest: "input-digest".into(),
+                snapshot_digest: None,
+                output_digest: "output-digest".into(),
+                redacted_fields: vec!["email".into()],
+                logical_time: 9,
+            })
+            .await
+            .unwrap();
+            store
+                .append(OrchestrationEvent {
+                    event_id: "other-event".into(),
+                    run_id: "run-2".into(),
+                    step_id: None,
+                    node_id: None,
+                    kind: EventKind::NodeStarted,
+                    payload: None,
+                })
+                .await
+                .unwrap();
+
+            let publisher = Arc::new(Publisher::default());
+            let exporter = EventStoreDecisionAuditExporter::new(store, publisher.clone());
+            let empty = exporter.export_page("run-2", None, 0).await.unwrap();
+            assert_eq!(empty.exported, 0);
+            assert!(empty.next.is_some());
+            let page = exporter.export_page("run-2", None, 10).await.unwrap();
+            assert_eq!(page.exported, 1);
+            assert!(page.next.is_none());
+            let records = publisher.records.lock().expect("publisher lock");
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].1.input_digest, "input-digest");
+            assert_eq!(records[0].1.redacted_fields, vec!["email"]);
+        });
+    }
+
+    #[tokio::test]
+    async fn audit_exporter_cursor_store_does_not_advance_on_publish_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailingOncePublisher {
+            fail_once: AtomicBool,
+            published: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl DecisionAuditPublisher for FailingOncePublisher {
+            async fn publish(
+                &self,
+                event_id: &str,
+                _record: DecisionAuditRecord,
+            ) -> Result<(), DecisionAuditError> {
+                if self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(DecisionAuditError::Store("publisher unavailable".into()));
+                }
+                self.published
+                    .lock()
+                    .expect("published lock")
+                    .push(event_id.into());
+                Ok(())
+            }
+        }
+
+        let event_store = Arc::new(parrot_orchestration_runtime::MemoryEventStore::default());
+        let sink = EventStoreDecisionAuditSink::new(
+            event_store.clone(),
+            "run-cursor",
+            Some("decision-node".into()),
+            Some("step-1".into()),
+        );
+        sink.append(DecisionAuditRecord {
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-cursor".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: None,
+            output_digest: "output-digest".into(),
+            redacted_fields: vec![],
+            logical_time: 1,
+        })
+        .await
+        .unwrap();
+
+        let publisher = Arc::new(FailingOncePublisher {
+            fail_once: AtomicBool::new(true),
+            published: std::sync::Mutex::new(Vec::new()),
+        });
+        let exporter = EventStoreDecisionAuditExporter::new(event_store, publisher.clone());
+        let cursors = MemoryDecisionAuditCursorStore::default();
+        assert!(exporter
+            .export_page_with_cursor_store("run-cursor", &cursors, 10)
+            .await
+            .is_err());
+        assert_eq!(cursors.load("run-cursor").await.unwrap(), None);
+
+        let page = exporter
+            .export_page_with_cursor_store("run-cursor", &cursors, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.exported, 1);
+        assert_eq!(publisher.published.lock().unwrap().len(), 1);
+
+        let next = EventCursor {
+            run_id: "run-cursor".into(),
+            offset: 1,
+        };
+        cursors
+            .compare_and_set("run-cursor", None, Some(next.clone()))
+            .await
+            .unwrap();
+        assert!(cursors
+            .compare_and_set("run-cursor", None, Some(next))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn file_audit_cursor_store_is_restart_safe_and_fenced() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-cursor-{}-{}",
+            std::process::id(),
+            FILE_CURSOR_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = FileDecisionAuditCursorStore::new(&root).unwrap();
+        let cursor = EventCursor {
+            run_id: "run-file-cursor".into(),
+            offset: 7,
+        };
+        store
+            .compare_and_set("run-file-cursor", None, Some(cursor.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load("run-file-cursor").await.unwrap(),
+            Some(cursor.clone())
+        );
+
+        let reopened = FileDecisionAuditCursorStore::new(&root).unwrap();
+        assert_eq!(
+            reopened.load("run-file-cursor").await.unwrap(),
+            Some(cursor.clone())
+        );
+        let advanced = EventCursor {
+            run_id: "run-file-cursor".into(),
+            offset: 8,
+        };
+        assert!(reopened
+            .compare_and_set("run-file-cursor", None, Some(advanced.clone()))
+            .await
+            .is_err());
+        reopened
+            .compare_and_set("run-file-cursor", Some(cursor), Some(advanced.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.load("run-file-cursor").await.unwrap(),
+            Some(advanced)
+        );
+        reopened
+            .compare_and_set(
+                "run-file-cursor",
+                Some(EventCursor {
+                    run_id: "run-file-cursor".into(),
+                    offset: 8,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened.load("run-file-cursor").await.unwrap(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_audit_cursor_store_serializes_concurrent_cas_and_rejects_corruption() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-cursor-concurrent-{}-{}",
+            std::process::id(),
+            FILE_CURSOR_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let first = FileDecisionAuditCursorStore::new(&root).unwrap();
+        let second = FileDecisionAuditCursorStore::new(&root).unwrap();
+        let left_cursor = EventCursor {
+            run_id: "run-race".into(),
+            offset: 1,
+        };
+        let right_cursor = EventCursor {
+            run_id: "run-race".into(),
+            offset: 2,
+        };
+        let left = first.compare_and_set("run-race", None, Some(left_cursor.clone()));
+        let right = second.compare_and_set("run-race", None, Some(right_cursor.clone()));
+        let (left, right) = tokio::join!(left, right);
+        assert_eq!(left.is_ok() as u8 + right.is_ok() as u8, 1);
+        let current = first.load("run-race").await.unwrap().unwrap();
+        assert!(current == left_cursor || current == right_cursor);
+
+        let path = first.path("run-corrupt").unwrap();
+        std::fs::write(path, b"not-json").unwrap();
+        assert!(first.load("run-corrupt").await.is_err());
+        assert!(first.load("../escape").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotent_audit_publisher_deduplicates_and_rejects_conflicts() {
+        struct CountingPublisher {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DecisionAuditPublisher for CountingPublisher {
+            async fn publish(
+                &self,
+                _event_id: &str,
+                _record: DecisionAuditRecord,
+            ) -> Result<(), DecisionAuditError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let inner = Arc::new(CountingPublisher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let publisher = IdempotentDecisionAuditPublisher::new(inner.clone());
+        let record = DecisionAuditRecord {
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-a".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: None,
+            output_digest: "output-digest".into(),
+            redacted_fields: vec![],
+            logical_time: 1,
+        };
+        publisher.publish("event-1", record.clone()).await.unwrap();
+        publisher.publish("event-1", record.clone()).await.unwrap();
+        assert_eq!(publisher.accepted_len().await, 1);
+        assert_eq!(inner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut conflicting = record;
+        conflicting.output_digest = "other-output".into();
+        assert!(publisher.publish("event-1", conflicting).await.is_err());
+        assert_eq!(inner.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn signing_audit_publisher_signs_canonical_record_and_rejects_tampering() {
+        struct SignedCollector {
+            received: std::sync::Mutex<Vec<(String, DecisionAuditRecord, DecisionAuditSignature)>>,
+        }
+
+        #[async_trait]
+        impl SignedDecisionAuditPublisher for SignedCollector {
+            async fn publish_signed(
+                &self,
+                event_id: &str,
+                record: DecisionAuditRecord,
+                signature: DecisionAuditSignature,
+            ) -> Result<(), DecisionAuditError> {
+                self.received.lock().expect("signed collector lock").push((
+                    event_id.into(),
+                    record,
+                    signature,
+                ));
+                Ok(())
+            }
+        }
+
+        let signer = Arc::new(
+            HmacSha256DecisionAuditSigner::new("audit-key-v1", b"local-test-secret")
+                .expect("signer"),
+        );
+        let collector = Arc::new(SignedCollector {
+            received: std::sync::Mutex::new(Vec::new()),
+        });
+        let publisher = SigningDecisionAuditPublisher::new(collector.clone(), signer.clone());
+        let record = DecisionAuditRecord {
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-signature".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: None,
+            output_digest: "output-digest".into(),
+            redacted_fields: vec!["email".into()],
+            logical_time: 42,
+        };
+        publisher
+            .publish("event-signature", record.clone())
+            .await
+            .expect("signed publish");
+        let received = collector.received.lock().expect("signed collector lock");
+        assert_eq!(received.len(), 1);
+        let (event_id, signed_record, signature) = &received[0];
+        assert_eq!(event_id, "event-signature");
+        assert_eq!(signed_record, &record);
+        assert!(signer
+            .verify(event_id, signed_record, signature)
+            .expect("verify signature"));
+        let mut tampered = signed_record.clone();
+        tampered.output_digest = "tampered".into();
+        assert!(!signer
+            .verify(event_id, &tampered, signature)
+            .expect("verify tampered signature"));
+    }
+
+    #[tokio::test]
+    async fn file_audit_publisher_is_restart_safe_and_rejects_conflicting_retries() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let publisher = FileDecisionAuditPublisher::new(&root).unwrap();
+        let signer = HmacSha256DecisionAuditSigner::new("key-v1", b"secret").unwrap();
+        let record = DecisionAuditRecord {
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-file".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: None,
+            output_digest: "output-digest".into(),
+            redacted_fields: vec!["email".into()],
+            logical_time: 4,
+        };
+        let signature = signer.sign("event-file", &record).unwrap();
+        publisher
+            .publish_signed("event-file", record.clone(), signature.clone())
+            .await
+            .unwrap();
+
+        let reopened = FileDecisionAuditPublisher::new(&root).unwrap();
+        assert_eq!(
+            reopened.load("event-file").unwrap(),
+            Some((record.clone(), signature.clone()))
+        );
+        reopened
+            .publish_signed("event-file", record.clone(), signature.clone())
+            .await
+            .unwrap();
+        let mut conflicting = record;
+        conflicting.output_digest = "different".into();
+        assert!(reopened
+            .publish_signed("event-file", conflicting, signature)
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_audit_publisher_serializes_concurrent_event_admission() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-concurrent-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let first = FileDecisionAuditPublisher::new(&root).unwrap();
+        let second = FileDecisionAuditPublisher::new(&root).unwrap();
+        let signer = HmacSha256DecisionAuditSigner::new("key-v1", b"secret").unwrap();
+        let record = DecisionAuditRecord {
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-concurrent".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: None,
+            output_digest: "output-digest".into(),
+            redacted_fields: vec![],
+            logical_time: 5,
+        };
+        let signature = signer.sign("event-concurrent", &record).unwrap();
+        let left = first.publish_signed("event-concurrent", record.clone(), signature.clone());
+        let right = second.publish_signed("event-concurrent", record.clone(), signature.clone());
+        let (left, right) = tokio::join!(left, right);
+        assert!(left.is_ok());
+        assert!(right.is_ok());
+        assert_eq!(
+            first.load("event-concurrent").unwrap(),
+            Some((record, signature))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_audit_publisher_reports_corrupt_records() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-corrupt-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let publisher = FileDecisionAuditPublisher::new(&root).unwrap();
+        std::fs::write(publisher.record_path("event-corrupt").unwrap(), b"not-json").unwrap();
+        assert!(publisher.load("event-corrupt").is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

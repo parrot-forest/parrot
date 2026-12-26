@@ -19,6 +19,7 @@ pub enum EventKind {
     NodeFailed,
     RunCancelled,
     RunCompleted,
+    DecisionEvaluated,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -2,6 +2,12 @@
 
 use parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+#[cfg(test)]
+extern crate tokio_orchestration as tokio;
 
 pub const ACTIVITY: &str = "workflow.activity";
 pub const TIMER: &str = "workflow.timer";
@@ -9,6 +15,439 @@ pub const WAIT_EVENT: &str = "workflow.wait_event";
 pub const HUMAN_TASK: &str = "workflow.human_task";
 pub const SUBFLOW: &str = "workflow.subflow";
 pub const COMPENSATION: &str = "workflow.compensation";
+
+/// An external event is durable input to a waiting workflow. `event_id` is
+/// the idempotency key and the tenant/type/correlation tuple is the matching
+/// index used by a wait node.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalEvent {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub event_type: String,
+    pub correlation_key: String,
+    pub payload: OrchestrationValue,
+    pub occurred_unix_ms: u64,
+    pub source: String,
+}
+
+/// A durable reservation for an external event. The event remains recoverable
+/// until the consumer acknowledges the claim. `claim_id` is stable for the
+/// event within a tenant and is safe to persist in a checkpoint or journal.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalEventClaim {
+    pub claim_id: String,
+    pub event: ExternalEvent,
+    pub expires_unix_ms: u64,
+}
+
+#[async_trait]
+pub trait ExternalEventInbox: Send + Sync {
+    async fn publish(&self, event: ExternalEvent) -> Result<(), String>;
+    async fn take(
+        &self,
+        tenant_id: &str,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEvent>, String>;
+
+    /// Atomically reserve a matching event. Legacy implementations inherit a
+    /// compatibility implementation backed by `take`, while durable stores
+    /// should persist the claim until `ack` or `nack`.
+    async fn claim(
+        &self,
+        tenant_id: &str,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        Ok(self
+            .take(tenant_id, event_type, correlation_key)
+            .await?
+            .map(|event| ExternalEventClaim {
+                claim_id: format!("{}:{}", event.tenant_id, event.event_id),
+                event,
+                expires_unix_ms: u64::MAX,
+            }))
+    }
+
+    /// Confirm a durable claim. The default is a no-op for legacy stores.
+    async fn ack(&self, _claim: &ExternalEventClaim) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Return a claim to the inbox after a failed or cancelled node attempt.
+    /// Legacy stores republish the event, preserving at-least-once delivery.
+    async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        self.publish(claim.event.clone()).await
+    }
+}
+
+/// A deterministic in-memory inbox used by tests and embedded deployments.
+/// Events remain pending until a matching wait claims them, and duplicate
+/// event ids are idempotent.
+#[derive(Clone, Default)]
+pub struct MemoryExternalEventInbox {
+    events: Arc<tokio_orchestration::sync::RwLock<Vec<ExternalEvent>>>,
+}
+
+#[async_trait]
+impl ExternalEventInbox for MemoryExternalEventInbox {
+    async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
+        let mut events = self.events.write().await;
+        if events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return Ok(());
+        }
+        events.push(event);
+        Ok(())
+    }
+
+    async fn take(
+        &self,
+        tenant_id: &str,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEvent>, String> {
+        let mut events = self.events.write().await;
+        let position = events.iter().position(|event| {
+            event.tenant_id == tenant_id
+                && event.event_type == event_type
+                && event.correlation_key == correlation_key
+        });
+        Ok(position.map(|index| events.remove(index)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HumanTaskStatus {
+    Created,
+    Assigned,
+    InProgress,
+    Approved,
+    Rejected,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HumanTaskRecord {
+    pub task_id: String,
+    pub run_id: String,
+    pub tenant_id: String,
+    pub assignee: String,
+    pub candidate_groups: Vec<String>,
+    pub title: String,
+    pub input: OrchestrationValue,
+    pub status: HumanTaskStatus,
+    pub due_unix_ms: Option<u64>,
+    pub version: u64,
+    #[serde(default)]
+    pub result: Option<OrchestrationValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum HumanTaskDecision {
+    Approve { output: OrchestrationValue },
+    Reject { output: OrchestrationValue },
+    Cancel,
+}
+
+#[async_trait]
+pub trait HumanTaskStore: Send + Sync {
+    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String>;
+    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String>;
+    async fn complete(
+        &self,
+        task_id: &str,
+        tenant_id: &str,
+        actor: &str,
+        expected_version: u64,
+        decision: HumanTaskDecision,
+    ) -> Result<HumanTaskRecord, String>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryHumanTaskStore {
+    tasks: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, HumanTaskRecord>>>,
+}
+
+#[async_trait]
+impl HumanTaskStore for MemoryHumanTaskStore {
+    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
+        let mut tasks = self.tasks.write().await;
+        if let Some(existing) = tasks.get(&task.task_id) {
+            if existing != &task {
+                return Err("human task id already exists with different payload".into());
+            }
+            return Ok(existing.clone());
+        }
+        tasks.insert(task.task_id.clone(), task.clone());
+        Ok(task)
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
+        Ok(self.tasks.read().await.get(task_id).cloned())
+    }
+
+    async fn complete(
+        &self,
+        task_id: &str,
+        tenant_id: &str,
+        actor: &str,
+        expected_version: u64,
+        decision: HumanTaskDecision,
+    ) -> Result<HumanTaskRecord, String> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks
+            .get_mut(task_id)
+            .ok_or_else(|| "human task not found".to_owned())?;
+        if task.tenant_id != tenant_id {
+            return Err("human task tenant mismatch".into());
+        }
+        if task.version != expected_version {
+            return Err("human task version conflict".into());
+        }
+        if actor != task.assignee && !task.candidate_groups.iter().any(|group| group == actor) {
+            return Err("human task actor is not authorized".into());
+        }
+        if !matches!(
+            task.status,
+            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
+        ) {
+            return Err("human task is already terminal".into());
+        }
+        task.status = match decision {
+            HumanTaskDecision::Approve { ref output } => {
+                task.result = Some(output.clone());
+                HumanTaskStatus::Approved
+            }
+            HumanTaskDecision::Reject { ref output } => {
+                task.result = Some(output.clone());
+                HumanTaskStatus::Rejected
+            }
+            HumanTaskDecision::Cancel => HumanTaskStatus::Cancelled,
+        };
+        task.version = task.version.saturating_add(1);
+        Ok(task.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompensationEntry {
+    pub source_activity_id: String,
+    pub compensation_node_id: String,
+    pub input: OrchestrationValue,
+    pub completed_sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SubflowStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubflowRecord {
+    pub parent_run_id: String,
+    pub parent_node_id: String,
+    pub child_run_id: String,
+    #[serde(default)]
+    pub parent_budget_version: u64,
+    pub status: SubflowStatus,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub result: Option<OrchestrationValue>,
+}
+
+/// A completion command is the durable hand-off from a child run to its
+/// parent relationship record. It is deliberately idempotent by child run id.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SubflowCompletionCommand {
+    Completed {
+        child_run_id: String,
+        result: OrchestrationValue,
+    },
+    Failed {
+        child_run_id: String,
+        error: String,
+    },
+    Cancelled {
+        child_run_id: String,
+        reason: String,
+    },
+}
+
+#[async_trait]
+pub trait SubflowStore: Send + Sync {
+    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String>;
+    async fn update(&self, record: SubflowRecord) -> Result<(), String>;
+    async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String>;
+
+    /// Apply a child completion exactly once. Durable implementations should
+    /// persist this command before publishing a parent wake-up event.
+    async fn apply_completion(&self, command: SubflowCompletionCommand) -> Result<(), String> {
+        let (child_run_id, status, result, error) = match command {
+            SubflowCompletionCommand::Completed {
+                child_run_id,
+                result,
+            } => (child_run_id, SubflowStatus::Completed, Some(result), None),
+            SubflowCompletionCommand::Failed {
+                child_run_id,
+                error,
+            } => (child_run_id, SubflowStatus::Failed, None, Some(error)),
+            SubflowCompletionCommand::Cancelled {
+                child_run_id,
+                reason,
+            } => (child_run_id, SubflowStatus::Cancelled, None, Some(reason)),
+        };
+        let mut record = self
+            .get(&child_run_id)
+            .await?
+            .ok_or_else(|| "subflow child run not admitted".to_owned())?;
+        if matches!(
+            record.status,
+            SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
+        ) {
+            return Ok(());
+        }
+        record.status = status;
+        record.result = result;
+        record.error = error;
+        self.update(record).await
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemorySubflowStore {
+    records: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, SubflowRecord>>>,
+}
+
+#[async_trait]
+impl SubflowStore for MemorySubflowStore {
+    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {
+        let mut records = self.records.write().await;
+        if let Some(existing) = records.get(&record.child_run_id) {
+            if existing.parent_run_id != record.parent_run_id
+                || existing.parent_node_id != record.parent_node_id
+            {
+                return Err("subflow parent identity conflict".into());
+            }
+            return Ok(existing.clone());
+        }
+        records.insert(record.child_run_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    async fn update(&self, record: SubflowRecord) -> Result<(), String> {
+        let mut records = self.records.write().await;
+        let existing = records
+            .get_mut(&record.child_run_id)
+            .ok_or_else(|| "subflow child run not admitted".to_owned())?;
+        if existing.parent_run_id != record.parent_run_id
+            || existing.parent_node_id != record.parent_node_id
+        {
+            return Err("subflow parent identity conflict".into());
+        }
+        *existing = record;
+        Ok(())
+    }
+
+    async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String> {
+        Ok(self.records.read().await.get(child_run_id).cloned())
+    }
+}
+
+#[async_trait]
+pub trait CompensationStack: Send + Sync {
+    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String>;
+    async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String>;
+    async fn clear(&self, run_id: &str) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CompensationRunStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    ManualIntervention,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompensationRunRecord {
+    pub run_id: String,
+    pub status: CompensationRunStatus,
+    pub original_error: Option<String>,
+    pub attempted: u32,
+    pub failures: Vec<String>,
+    pub updated_unix_ms: u64,
+}
+
+#[async_trait]
+pub trait CompensationStateStore: Send + Sync {
+    async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String>;
+    async fn save(&self, record: CompensationRunRecord) -> Result<(), String>;
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryCompensationStateStore {
+    records: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, CompensationRunRecord>>>,
+}
+
+#[async_trait]
+impl CompensationStateStore for MemoryCompensationStateStore {
+    async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String> {
+        Ok(self.records.read().await.get(run_id).cloned())
+    }
+
+    async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
+        let mut records = self.records.write().await;
+        if let Some(existing) = records.get(&record.run_id) {
+            if existing.status == CompensationRunStatus::Completed
+                && record.status != CompensationRunStatus::Completed
+            {
+                return Err("completed compensation record cannot regress".into());
+            }
+        }
+        records.insert(record.run_id.clone(), record);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryCompensationStack {
+    entries: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<CompensationEntry>>>>,
+}
+
+#[async_trait]
+impl CompensationStack for MemoryCompensationStack {
+    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
+        self.entries
+            .write()
+            .await
+            .entry(run_id.to_owned())
+            .or_default()
+            .push(entry);
+        Ok(())
+    }
+
+    async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
+        Ok(self
+            .entries
+            .write()
+            .await
+            .get_mut(run_id)
+            .and_then(Vec::pop))
+    }
+
+    async fn clear(&self, run_id: &str) -> Result<(), String> {
+        self.entries.write().await.remove(run_id);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ActivitySpec {
@@ -54,6 +493,17 @@ pub struct HumanTaskSpec {
     pub title: String,
 }
 
+/// A declared child workflow relationship. Lowering keeps the target identity
+/// in the node config so a runtime resolver can select the exact version.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubflowSpec {
+    pub id: String,
+    pub workflow_id: String,
+    pub workflow_version: u64,
+    #[serde(default)]
+    pub input: Option<OrchestrationValue>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowDefinition {
     pub id: String,
@@ -63,6 +513,8 @@ pub struct WorkflowDefinition {
     pub timers: Vec<TimerSpec>,
     pub wait_events: Vec<WaitEventSpec>,
     pub human_tasks: Vec<HumanTaskSpec>,
+    #[serde(default)]
+    pub subflows: Vec<SubflowSpec>,
     pub compensation: BTreeMap<String, String>,
 }
 
@@ -80,6 +532,8 @@ pub enum WorkflowError {
     Graph(String),
     #[error("workflow version {workflow} does not match graph version {graph}")]
     VersionMismatch { workflow: u64, graph: u64 },
+    #[error("subflow {id} must reference a non-empty workflow id and non-zero version")]
+    InvalidSubflow { id: String },
 }
 
 impl WorkflowDefinition {
@@ -107,6 +561,7 @@ impl WorkflowDefinition {
             .chain(self.timers.iter().map(|v| &v.id))
             .chain(self.wait_events.iter().map(|v| &v.id))
             .chain(self.human_tasks.iter().map(|v| &v.id))
+            .chain(self.subflows.iter().map(|v| &v.id))
         {
             if id.trim().is_empty() {
                 return Err(WorkflowError::EmptyResource);
@@ -114,6 +569,21 @@ impl WorkflowDefinition {
             if !ids.insert(id) {
                 return Err(WorkflowError::DuplicateResource(id.clone()));
             }
+        }
+        if self
+            .subflows
+            .iter()
+            .any(|subflow| subflow.workflow_id.trim().is_empty() || subflow.workflow_version == 0)
+        {
+            let id = self
+                .subflows
+                .iter()
+                .find(|subflow| {
+                    subflow.workflow_id.trim().is_empty() || subflow.workflow_version == 0
+                })
+                .map(|subflow| subflow.id.clone())
+                .unwrap_or_default();
+            return Err(WorkflowError::InvalidSubflow { id });
         }
         if self
             .compensation
@@ -127,5 +597,342 @@ impl WorkflowDefinition {
 
     pub fn node(&self, id: &str) -> Option<&NodeSpec> {
         self.flow.node(id)
+    }
+
+    /// Lowers workflow domain resources into ordinary orchestration nodes.
+    /// Existing graph nodes remain authoritative, while declarations that do
+    /// not yet have a graph node become deterministic resource nodes with
+    /// their retry and correlation configuration attached.
+    pub fn lower(&self) -> Result<FlowDefinition, WorkflowError> {
+        self.validate()?;
+        let mut flow = self.flow.clone();
+        let mut ids = flow
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let schema = flow.input_schema.clone();
+        let mut push = |id: String, kind: &str, config: OrchestrationValue, attempts: u32| {
+            if ids.insert(id.clone()) {
+                flow.nodes.push(NodeSpec {
+                    id,
+                    kind: kind.into(),
+                    version: "1".into(),
+                    input_schema: schema.clone(),
+                    output_schema: flow.output_schema.clone(),
+                    config,
+                    execution: parrot_orchestration_core::ExecutionProfile::Inline,
+                    timeout_ms: None,
+                    max_attempts: attempts.max(1),
+                    required_capabilities: Default::default(),
+                    metadata: BTreeMap::new(),
+                });
+            }
+        };
+        for activity in &self.activities {
+            push(
+                activity.id.clone(),
+                ACTIVITY,
+                OrchestrationValue::Map(BTreeMap::from([
+                    (
+                        "name".into(),
+                        OrchestrationValue::text(activity.name.clone()),
+                    ),
+                    ("input".into(), activity.input.clone()),
+                    (
+                        "compensation".into(),
+                        activity
+                            .compensation
+                            .clone()
+                            .map_or(OrchestrationValue::Null, OrchestrationValue::text),
+                    ),
+                ])),
+                activity.retry_policy.max_attempts,
+            );
+        }
+        for timer in &self.timers {
+            push(
+                timer.id.clone(),
+                TIMER,
+                OrchestrationValue::Map(BTreeMap::from([(
+                    "duration_ms".into(),
+                    OrchestrationValue::Integer(timer.duration_ms as i64),
+                )])),
+                1,
+            );
+        }
+        for wait in &self.wait_events {
+            push(
+                wait.id.clone(),
+                WAIT_EVENT,
+                OrchestrationValue::Map(BTreeMap::from([
+                    (
+                        "event_type".into(),
+                        OrchestrationValue::text(wait.event_type.clone()),
+                    ),
+                    (
+                        "correlation_key".into(),
+                        OrchestrationValue::text(wait.correlation_key.clone()),
+                    ),
+                ])),
+                1,
+            );
+        }
+        for task in &self.human_tasks {
+            push(
+                task.id.clone(),
+                HUMAN_TASK,
+                OrchestrationValue::Map(BTreeMap::from([
+                    ("task_id".into(), OrchestrationValue::text(task.id.clone())),
+                    (
+                        "assignee".into(),
+                        OrchestrationValue::text(task.assignee.clone()),
+                    ),
+                    ("title".into(), OrchestrationValue::text(task.title.clone())),
+                ])),
+                1,
+            );
+        }
+        for subflow in &self.subflows {
+            push(
+                subflow.id.clone(),
+                SUBFLOW,
+                OrchestrationValue::Map(BTreeMap::from([
+                    (
+                        "workflow_id".into(),
+                        OrchestrationValue::text(subflow.workflow_id.clone()),
+                    ),
+                    (
+                        "workflow_version".into(),
+                        OrchestrationValue::text(subflow.workflow_version.to_string()),
+                    ),
+                    (
+                        "input".into(),
+                        subflow.input.clone().unwrap_or(OrchestrationValue::Null),
+                    ),
+                ])),
+                1,
+            );
+        }
+        for (source, compensation) in &self.compensation {
+            push(
+                compensation.clone(),
+                COMPENSATION,
+                OrchestrationValue::Map(BTreeMap::from([(
+                    "source".into(),
+                    OrchestrationValue::text(source.clone()),
+                )])),
+                1,
+            );
+        }
+        flow.validate()
+            .map_err(|error| WorkflowError::Graph(error.to_string()))?;
+        Ok(flow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio_orchestration::test]
+    async fn external_event_inbox_deduplicates_and_claims_matching_event() {
+        let inbox = MemoryExternalEventInbox::default();
+        let event = ExternalEvent {
+            event_id: "e1".into(),
+            tenant_id: "tenant".into(),
+            event_type: "order.paid".into(),
+            correlation_key: "order-1".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "test".into(),
+        };
+        inbox.publish(event.clone()).await.unwrap();
+        inbox.publish(event).await.unwrap();
+        assert_eq!(
+            inbox
+                .take("tenant", "order.paid", "order-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            OrchestrationValue::text("paid")
+        );
+        assert!(inbox
+            .take("tenant", "order.paid", "order-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn human_task_store_enforces_tenant_acl_and_version() {
+        let store = MemoryHumanTaskStore::default();
+        store
+            .create(HumanTaskRecord {
+                task_id: "task-1".into(),
+                run_id: "run".into(),
+                tenant_id: "tenant".into(),
+                assignee: "alice".into(),
+                candidate_groups: vec!["approvers".into()],
+                title: "Approve".into(),
+                input: OrchestrationValue::Integer(1),
+                status: HumanTaskStatus::Created,
+                due_unix_ms: None,
+                version: 0,
+                result: None,
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .complete(
+                "task-1",
+                "wrong-tenant",
+                "alice",
+                0,
+                HumanTaskDecision::Approve {
+                    output: OrchestrationValue::Null,
+                },
+            )
+            .await
+            .is_err());
+        let completed = store
+            .complete(
+                "task-1",
+                "tenant",
+                "approvers",
+                0,
+                HumanTaskDecision::Approve {
+                    output: OrchestrationValue::text("approved"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, HumanTaskStatus::Approved);
+        assert_eq!(completed.result, Some(OrchestrationValue::text("approved")));
+        assert!(store
+            .complete(
+                "task-1",
+                "tenant",
+                "approvers",
+                0,
+                HumanTaskDecision::Cancel,
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio_orchestration::test]
+    async fn compensation_stack_is_lifo_and_id_scoped() {
+        let stack = MemoryCompensationStack::default();
+        stack
+            .push(
+                "run-a",
+                CompensationEntry {
+                    source_activity_id: "a".into(),
+                    compensation_node_id: "undo-a".into(),
+                    input: OrchestrationValue::Integer(1),
+                    completed_sequence: 1,
+                },
+            )
+            .await
+            .unwrap();
+        stack
+            .push(
+                "run-a",
+                CompensationEntry {
+                    source_activity_id: "b".into(),
+                    compensation_node_id: "undo-b".into(),
+                    input: OrchestrationValue::Integer(2),
+                    completed_sequence: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stack
+                .pop("run-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .source_activity_id,
+            "b"
+        );
+        assert!(stack.pop("run-b").await.unwrap().is_none());
+        assert_eq!(
+            stack
+                .pop("run-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .source_activity_id,
+            "a"
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn subflow_store_is_idempotent_and_updates_terminal_result() {
+        let store = MemorySubflowStore::default();
+        let record = SubflowRecord {
+            parent_run_id: "parent".into(),
+            parent_node_id: "child".into(),
+            child_run_id: "parent/subflow/child".into(),
+            parent_budget_version: 0,
+            status: SubflowStatus::Running,
+            error: None,
+            result: None,
+        };
+        assert_eq!(store.admit(record.clone()).await.unwrap(), record);
+        let mut completed = record.clone();
+        completed.status = SubflowStatus::Completed;
+        completed.result = Some(OrchestrationValue::text("done"));
+        store.update(completed.clone()).await.unwrap();
+        assert_eq!(
+            store.get(&completed.child_run_id).await.unwrap(),
+            Some(completed)
+        );
+        store
+            .apply_completion(SubflowCompletionCommand::Completed {
+                child_run_id: "parent/subflow/child".into(),
+                result: OrchestrationValue::text("ignored duplicate"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get("parent/subflow/child")
+                .await
+                .unwrap()
+                .unwrap()
+                .result,
+            Some(OrchestrationValue::text("done"))
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn compensation_state_store_keeps_terminal_state() {
+        let store = MemoryCompensationStateStore::default();
+        store
+            .save(CompensationRunRecord {
+                run_id: "run".into(),
+                status: CompensationRunStatus::Completed,
+                original_error: None,
+                attempted: 1,
+                failures: Vec::new(),
+                updated_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .save(CompensationRunRecord {
+                run_id: "run".into(),
+                status: CompensationRunStatus::Running,
+                original_error: None,
+                attempted: 1,
+                failures: Vec::new(),
+                updated_unix_ms: 2,
+            })
+            .await
+            .is_err());
     }
 }

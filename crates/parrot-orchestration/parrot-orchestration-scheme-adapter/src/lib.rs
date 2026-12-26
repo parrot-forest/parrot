@@ -1,0 +1,1765 @@
+//! Canonical Scheme adapter for orchestration.
+//!
+//! The VM and datum implementation live in `interop/scheme` and
+//! `parrot-scheme-rust`. This crate only maps orchestration node context to a
+//! trusted canonical `parrot_scheme::Context` and back. JSON is never used as
+//! the authoritative Scheme value representation.
+
+use async_trait::async_trait;
+use parrot_orchestration_core::{
+    MediaReference, MediaValue, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue,
+};
+use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
+use parrot_scheme::{
+    ActorHostBackend, CapabilityHandle, CapabilityRegistry, Command, Datum, HandleKind,
+    SchemeActor, SharedTemplate, Status,
+};
+use parrot_scheme_rust::{Error as VmError, ErrorKind, Number};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use parrot_scheme::{
+    CapabilityPayload, HostOptions, Registry as SchemeCapabilityRegistry, SchemeActorConfig,
+    VmExecutionMode,
+};
+pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemeAdapterError {
+    #[error("scheme datum conversion failed: {0}")]
+    Conversion(String),
+    #[error("scheme execution failed: {0}")]
+    Execution(String),
+    #[error("scheme execution has an unknown outcome: {0}")]
+    Unknown(String),
+    #[error("scheme execution exceeded its deadline")]
+    Deadline,
+    #[error("scheme execution was cancelled")]
+    Cancelled,
+    #[error("scheme host reference has the wrong capability kind")]
+    WrongCapability,
+}
+
+fn classify_scheme_error(error: parrot_scheme::Error) -> SchemeAdapterError {
+    match error {
+        parrot_scheme::Error::OutcomeUnknown => {
+            SchemeAdapterError::Unknown("canonical Scheme host reported outcome_unknown".into())
+        }
+        parrot_scheme::Error::Deadline => SchemeAdapterError::Deadline,
+        parrot_scheme::Error::Scheme(error)
+            if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Interrupted) =>
+        {
+            SchemeAdapterError::Cancelled
+        }
+        parrot_scheme::Error::Scheme(error) if error.kind == ErrorKind::HostTimeout => {
+            SchemeAdapterError::Deadline
+        }
+        parrot_scheme::Error::Revoked => {
+            SchemeAdapterError::Execution("canonical Scheme host was revoked".into())
+        }
+        error => SchemeAdapterError::Execution(error.to_string()),
+    }
+}
+
+/// A node backed by a procedure evaluated by the resident canonical Scheme
+/// host. `source` receives one datum and must return one datum.
+pub struct SchemeNode {
+    context: parrot_scheme::Context,
+    source: Arc<str>,
+    source_name: Arc<str>,
+}
+
+impl SchemeNode {
+    pub fn new(
+        context: parrot_scheme::Context,
+        source_name: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            context,
+            source_name: Arc::from(source_name.into()),
+            source: Arc::from(source.into()),
+        }
+    }
+
+    pub fn context(&self) -> &parrot_scheme::Context {
+        &self.context
+    }
+}
+
+#[async_trait]
+impl NodeExecutor for SchemeNode {
+    async fn execute(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(_node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let input =
+            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let scheme = self.context.clone();
+        let name = self.source_name.clone();
+        let source = self.source.clone();
+        let call = async move {
+            let scheme = if let Some(deadline) = context.deadline_unix_ms {
+                let now = now_unix_ms();
+                let remaining = Duration::from_millis(deadline.saturating_sub(now));
+                scheme
+                    .until(std::time::Instant::now() + remaining)
+                    .map_err(classify_scheme_error)?
+            } else {
+                scheme
+            };
+            scheme
+                .run(&name, &source, input)
+                .await
+                .map_err(classify_scheme_error)
+        };
+        let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        let output =
+            match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await
+            {
+                futures::future::Either::Left((result, _)) => match result {
+                    Ok(output) => output,
+                    Err(SchemeAdapterError::Unknown(reason)) => {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason,
+                        });
+                    }
+                    Err(SchemeAdapterError::Deadline) => {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: "canonical Scheme execution deadline expired".into(),
+                        });
+                    }
+                    Err(SchemeAdapterError::Cancelled) => return Err(NodeError::Cancelled),
+                    Err(error) => return Err(NodeError::NonRetryable(error.to_string())),
+                },
+                futures::future::Either::Right((_, _)) => return Err(NodeError::Cancelled),
+            };
+        let output =
+            from_datum(&output).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        Ok(NodeOutcome::Completed {
+            output,
+            state_patch: None,
+        })
+    }
+}
+
+/// A node backed by a resident canonical `parrot_scheme::SchemeActor`.
+///
+/// The actor owns one VM and is shared through an async mutex. Each delivery
+/// gets a monotonically increasing generation. Cancellation sends the actor's
+/// native `Command::Cancel` for the admitted generation before returning to the
+/// orchestration runtime, so the adapter never silently replays the input.
+pub struct ResidentSchemeNode {
+    actor: Arc<tokio::sync::Mutex<SchemeActor>>,
+    next_generation: Arc<AtomicU64>,
+}
+
+/// A resident Scheme node with an explicit VM restart boundary.
+///
+/// Restarting creates a fresh canonical `SchemeActor` from the original
+/// `SchemeActorConfig` and script.  It never retries an in-flight generation,
+/// so a delivery that crossed the old VM boundary remains `Unknown` until the
+/// application reconciles it.  This is the local restart primitive used by a
+/// durable host or a process supervisor.  Cross-process continuation records
+/// still belong to the host's Durable implementation.
+pub struct RestartableSchemeNode {
+    config: SchemeActorConfig,
+    backend: Arc<dyn ActorHostBackend>,
+    script_name: Arc<str>,
+    script_source: Arc<str>,
+    actor: Arc<tokio::sync::Mutex<Option<SchemeActor>>>,
+    next_generation: Arc<AtomicU64>,
+}
+
+impl RestartableSchemeNode {
+    pub async fn start(
+        config: SchemeActorConfig,
+        backend: Arc<dyn ActorHostBackend>,
+        script_name: impl Into<String>,
+        script_source: impl Into<String>,
+    ) -> Result<Self, SchemeAdapterError> {
+        let script_name = Arc::<str>::from(script_name.into());
+        let script_source = Arc::<str>::from(script_source.into());
+        let actor = SchemeActor::start(
+            config.clone(),
+            backend.clone(),
+            &script_name,
+            &script_source,
+        )
+        .await
+        .map_err(classify_scheme_error)?;
+        Ok(Self {
+            config,
+            backend,
+            script_name,
+            script_source,
+            actor: Arc::new(tokio::sync::Mutex::new(Some(actor))),
+            next_generation: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    pub async fn restart(&self) -> Result<(), SchemeAdapterError> {
+        let mut slot = self.actor.lock().await;
+        if let Some(mut actor) = slot.take() {
+            let reply = actor.stop().await;
+            if reply.status == Status::Failed {
+                return Err(SchemeAdapterError::Execution(
+                    reply
+                        .error
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "SchemeActor stop failed".into()),
+                ));
+            }
+        }
+        let actor = SchemeActor::start(
+            self.config.clone(),
+            self.backend.clone(),
+            &self.script_name,
+            &self.script_source,
+        )
+        .await
+        .map_err(classify_scheme_error)?;
+        *slot = Some(actor);
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<(), SchemeAdapterError> {
+        let mut slot = self.actor.lock().await;
+        let Some(mut actor) = slot.take() else {
+            return Ok(());
+        };
+        let reply = actor.stop().await;
+        if reply.status == Status::Failed {
+            return Err(SchemeAdapterError::Execution(
+                reply
+                    .error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "SchemeActor stop failed".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.actor.lock().await.is_some()
+    }
+
+    async fn cancel_generation(&self, generation: u64) {
+        let mut slot = self.actor.lock().await;
+        if let Some(actor) = slot.as_mut() {
+            let _ = actor.handle_command(Command::Cancel { generation }).await;
+        }
+    }
+}
+
+#[async_trait]
+impl NodeExecutor for RestartableSchemeNode {
+    async fn execute(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let message =
+            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let run_id = context.run_id.clone();
+        let step_id = context.step_id.clone();
+        let operation_id = format!("{run_id}:{step_id}:{generation}");
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            self.cancel_generation(generation).await;
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "restartable SchemeActor deadline expired before admission".into(),
+            });
+        }
+        let actor = self.actor.clone();
+        let sender = run_id.clone();
+        let reply_to = step_id.clone();
+        let trace_id = context.trace.trace_id.clone();
+        let delivery = async move {
+            let mut slot = actor.lock().await;
+            let Some(actor) = slot.as_mut() else {
+                return (Status::Stopped, None, None);
+            };
+            let reply = actor
+                .handle_command(Command::Deliver {
+                    generation,
+                    message,
+                    sender: Some(sender),
+                    reply_to: Some(reply_to),
+                    trace_id: Some(trace_id),
+                })
+                .await;
+            if reply.status == Status::Stopped {
+                let _ = slot.take();
+            }
+            (reply.status, reply.datum, reply.error)
+        };
+        let deadline = context
+            .deadline_unix_ms
+            .map(|value| Duration::from_millis(value.saturating_sub(now_unix_ms())));
+        let result = if let Some(deadline) = deadline {
+            match tokio::time::timeout(
+                deadline,
+                futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled())),
+            )
+            .await
+            {
+                Ok(futures::future::Either::Left((result, _))) => result,
+                Ok(futures::future::Either::Right((_, _))) => {
+                    self.cancel_generation(generation).await;
+                    return Err(NodeError::Cancelled);
+                }
+                Err(_) => {
+                    self.cancel_generation(generation).await;
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: "restartable SchemeActor execution deadline expired".into(),
+                    });
+                }
+            }
+        } else {
+            match futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled()))
+                .await
+            {
+                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Right((_, _)) => {
+                    self.cancel_generation(generation).await;
+                    return Err(NodeError::Cancelled);
+                }
+            }
+        };
+        match result {
+            (Status::Succeeded, datum, _) => {
+                let output = datum
+                    .as_ref()
+                    .map(from_datum)
+                    .transpose()
+                    .map_err(|error| NodeError::NonRetryable(error.to_string()))?
+                    .unwrap_or(OrchestrationValue::Null);
+                Ok(NodeOutcome::Completed {
+                    output,
+                    state_patch: None,
+                })
+            }
+            (Status::Cancelled, _, _) => Err(NodeError::Cancelled),
+            (Status::Stopped | Status::Busy | Status::Waiting, _, _) => Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason:
+                    "SchemeActor stopped or did not complete; explicit restart/reconcile required"
+                        .into(),
+            }),
+            (Status::Failed, _, Some(error)) if error.kind == ErrorKind::HostTimeout => {
+                Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: error.to_string(),
+                })
+            }
+            (Status::Failed, _, Some(error))
+                if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Interrupted) =>
+            {
+                Err(NodeError::Cancelled)
+            }
+            (Status::Failed, _, Some(error)) => Err(NodeError::NonRetryable(error.to_string())),
+            (Status::Failed, _, None) => Err(NodeError::NonRetryable(
+                "SchemeActor failed without a structured error".into(),
+            )),
+            (status, _, error) => Err(NodeError::NonRetryable(
+                error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| format!("SchemeActor returned {status:?}")),
+            )),
+        }
+    }
+}
+
+impl ResidentSchemeNode {
+    pub fn new(actor: SchemeActor) -> Self {
+        Self {
+            actor: Arc::new(tokio::sync::Mutex::new(actor)),
+            next_generation: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn from_shared_actor(actor: Arc<tokio::sync::Mutex<SchemeActor>>) -> Self {
+        Self {
+            actor,
+            next_generation: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn actor(&self) -> &Arc<tokio::sync::Mutex<SchemeActor>> {
+        &self.actor
+    }
+
+    async fn cancel_generation(&self, generation: u64) {
+        let mut actor = self.actor.lock().await;
+        let _ = actor.handle_command(Command::Cancel { generation }).await;
+    }
+}
+
+#[async_trait]
+impl NodeExecutor for ResidentSchemeNode {
+    async fn execute(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(_node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let message =
+            to_datum(&context.input).map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let run_id = context.run_id.clone();
+        let step_id = context.step_id.clone();
+        if context
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            self.cancel_generation(generation).await;
+            return Ok(NodeOutcome::Unknown {
+                operation_id: format!("{run_id}:{step_id}:{generation}"),
+                reason: "resident SchemeActor execution deadline expired".into(),
+            });
+        }
+        let deadline_duration = context
+            .deadline_unix_ms
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())));
+        let actor = self.actor.clone();
+        let delivery_run_id = run_id.clone();
+        let delivery_step_id = step_id.clone();
+        let delivery = async move {
+            let mut actor = actor.lock().await;
+            actor
+                .handle_command(Command::Deliver {
+                    generation,
+                    message,
+                    sender: Some(delivery_run_id),
+                    reply_to: Some(delivery_step_id),
+                    trace_id: Some(context.trace.trace_id.clone()),
+                })
+                .await
+        };
+        let wait_for_delivery = async {
+            futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled())).await
+        };
+        let reply = if let Some(deadline) = deadline_duration {
+            match tokio::time::timeout(deadline, wait_for_delivery).await {
+                Ok(futures::future::Either::Left((reply, _))) => reply,
+                Ok(futures::future::Either::Right((_, _))) => {
+                    self.cancel_generation(generation).await;
+                    return Err(NodeError::Cancelled);
+                }
+                Err(_) => {
+                    self.cancel_generation(generation).await;
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id: format!("{run_id}:{step_id}:{generation}"),
+                        reason: "resident SchemeActor execution deadline expired".into(),
+                    });
+                }
+            }
+        } else {
+            match wait_for_delivery.await {
+                futures::future::Either::Left((reply, _)) => reply,
+                futures::future::Either::Right((_, _)) => {
+                    self.cancel_generation(generation).await;
+                    return Err(NodeError::Cancelled);
+                }
+            }
+        };
+        match reply.status {
+            Status::Succeeded => {
+                let output = reply
+                    .datum
+                    .as_ref()
+                    .map(from_datum)
+                    .transpose()
+                    .map_err(|error| NodeError::NonRetryable(error.to_string()))?
+                    .unwrap_or(OrchestrationValue::Null);
+                Ok(NodeOutcome::Completed {
+                    output,
+                    state_patch: None,
+                })
+            }
+            Status::Cancelled => Err(NodeError::Cancelled),
+            Status::Busy | Status::Waiting => Ok(NodeOutcome::Unknown {
+                operation_id: format!("{run_id}:{step_id}:{generation}"),
+                reason: format!("resident SchemeActor returned {:?}", reply.status),
+            }),
+            Status::Failed => {
+                let Some(error) = reply.error else {
+                    return Err(NodeError::NonRetryable(
+                        "resident SchemeActor returned Failed without a structured error".into(),
+                    ));
+                };
+                match error.kind {
+                    ErrorKind::Cancelled | ErrorKind::Interrupted => Err(NodeError::Cancelled),
+                    ErrorKind::HostTimeout => Ok(NodeOutcome::Unknown {
+                        operation_id: format!("{run_id}:{step_id}:{generation}"),
+                        reason: error.to_string(),
+                    }),
+                    _ => Err(NodeError::NonRetryable(error.to_string())),
+                }
+            }
+            status => Err(NodeError::NonRetryable(
+                reply
+                    .error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| format!("resident SchemeActor returned {status:?}")),
+            )),
+        }
+    }
+}
+
+/// Explicit conversion between orchestration values and canonical Scheme
+/// data. Maps are represented as tagged `(map (key value) ...)` data and media
+/// values as `(media (type ...) (uri ...) (bytes ...) (metadata ...))` so no
+/// information is silently collapsed into a JSON string.
+pub fn to_datum(value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError> {
+    Ok(match value {
+        OrchestrationValue::Null => Datum::Symbol("null".into()),
+        OrchestrationValue::Bool(value) => Datum::Boolean(*value),
+        OrchestrationValue::Integer(value) => Datum::Number(Number::integer(*value)),
+        OrchestrationValue::Number(value) if value.is_finite() => {
+            Datum::Number(Number::Inexact(*value))
+        }
+        OrchestrationValue::Number(_) => {
+            return Err(SchemeAdapterError::Conversion("non-finite number".into()))
+        }
+        OrchestrationValue::Text(value) => Datum::String(value.clone()),
+        OrchestrationValue::Bytes(value) => Datum::Bytevector(value.clone()),
+        OrchestrationValue::List(values) => Datum::List(
+            values.iter().map(to_datum).collect::<Result<Vec<_>, _>>()?,
+            None,
+        ),
+        OrchestrationValue::Map(values) => {
+            let mut items = vec![Datum::Symbol("map".into())];
+            for (key, value) in values {
+                items.push(Datum::List(
+                    vec![Datum::String(key.clone()), to_datum(value)?],
+                    None,
+                ));
+            }
+            Datum::List(items, None)
+        }
+        OrchestrationValue::Media(media) => media_to_datum(media)?,
+    })
+}
+
+fn media_to_datum(media: &MediaValue) -> Result<Datum, SchemeAdapterError> {
+    let mut fields = vec![
+        Datum::Symbol("media".into()),
+        Datum::List(
+            vec![
+                Datum::Symbol("type".into()),
+                Datum::String(media.media_type.clone()),
+            ],
+            None,
+        ),
+    ];
+    if let Some(uri) = &media.uri {
+        fields.push(Datum::List(
+            vec![Datum::Symbol("uri".into()), Datum::String(uri.clone())],
+            None,
+        ));
+    }
+    if let Some(bytes) = &media.bytes {
+        fields.push(Datum::List(
+            vec![
+                Datum::Symbol("bytes".into()),
+                Datum::Bytevector(bytes.clone()),
+            ],
+            None,
+        ));
+    }
+    if let Some(reference) = &media.reference {
+        fields.push(Datum::List(
+            vec![
+                Datum::Symbol("reference".into()),
+                Datum::List(
+                    vec![
+                        Datum::String(reference.namespace.clone()),
+                        Datum::String(reference.key.clone()),
+                    ],
+                    None,
+                ),
+            ],
+            None,
+        ));
+    }
+    fields.push(Datum::List(
+        vec![
+            Datum::Symbol("metadata".into()),
+            Datum::List(
+                media
+                    .metadata
+                    .iter()
+                    .map(|(key, value)| {
+                        Datum::List(
+                            vec![Datum::String(key.clone()), Datum::String(value.clone())],
+                            None,
+                        )
+                    })
+                    .collect(),
+                None,
+            ),
+        ],
+        None,
+    ));
+    Ok(Datum::List(fields, None))
+}
+
+pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterError> {
+    match value {
+        Datum::Boolean(value) => Ok(OrchestrationValue::Bool(*value)),
+        Datum::Number(number) => match number.as_integer() {
+            Ok(value) => i64::try_from(value)
+                .map(OrchestrationValue::Integer)
+                .map_err(|_| SchemeAdapterError::Conversion("integer outside i64".into())),
+            Err(_) => Ok(OrchestrationValue::Number(number.as_f64())),
+        },
+        Datum::String(value) => Ok(OrchestrationValue::Text(value.clone())),
+        Datum::Bytevector(value) => Ok(OrchestrationValue::Bytes(value.clone())),
+        Datum::Symbol(value) if value == "null" => Ok(OrchestrationValue::Null),
+        Datum::List(values, None) if values.first() == Some(&Datum::Symbol("map".into())) => {
+            let mut map = BTreeMap::new();
+            for pair in &values[1..] {
+                let Datum::List(pair, None) = pair else {
+                    return Err(SchemeAdapterError::Conversion("invalid map pair".into()));
+                };
+                if pair.len() != 2 {
+                    return Err(SchemeAdapterError::Conversion(
+                        "invalid map pair length".into(),
+                    ));
+                }
+                let (Datum::String(key) | Datum::Symbol(key)) = &pair[0] else {
+                    return Err(SchemeAdapterError::Conversion(
+                        "map key must be text".into(),
+                    ));
+                };
+                map.insert(key.clone(), from_datum(&pair[1])?);
+            }
+            Ok(OrchestrationValue::Map(map))
+        }
+        Datum::List(values, None) if values.first() == Some(&Datum::Symbol("media".into())) => {
+            let mut media_type = None;
+            let mut uri = None;
+            let mut bytes = None;
+            let mut reference = None;
+            let mut metadata = BTreeMap::new();
+            for field in &values[1..] {
+                let Datum::List(pair, None) = field else {
+                    return Err(SchemeAdapterError::Conversion("invalid media field".into()));
+                };
+                if pair.len() != 2 {
+                    return Err(SchemeAdapterError::Conversion(
+                        "invalid media field length".into(),
+                    ));
+                }
+                let Datum::Symbol(name) = &pair[0] else {
+                    return Err(SchemeAdapterError::Conversion(
+                        "media field name must be a symbol".into(),
+                    ));
+                };
+                match name.as_str() {
+                    "type" => {
+                        if let Datum::String(value) = &pair[1] {
+                            media_type = Some(value.clone());
+                        } else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media type must be text".into(),
+                            ));
+                        }
+                    }
+                    "uri" => {
+                        if let Datum::String(value) = &pair[1] {
+                            uri = Some(value.clone());
+                        } else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media uri must be text".into(),
+                            ));
+                        }
+                    }
+                    "bytes" => {
+                        if let Datum::Bytevector(value) = &pair[1] {
+                            bytes = Some(value.clone());
+                        } else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media bytes must be a bytevector".into(),
+                            ));
+                        }
+                    }
+                    "reference" => {
+                        let Datum::List(values, None) = &pair[1] else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media reference must be a list".into(),
+                            ));
+                        };
+                        if values.len() != 2 {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media reference needs namespace and key".into(),
+                            ));
+                        }
+                        let Datum::String(namespace) = &values[0] else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media reference namespace must be text".into(),
+                            ));
+                        };
+                        let Datum::String(key) = &values[1] else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media reference key must be text".into(),
+                            ));
+                        };
+                        reference = Some(MediaReference {
+                            namespace: namespace.clone(),
+                            key: key.clone(),
+                        });
+                    }
+                    "metadata" => {
+                        let Datum::List(entries, None) = &pair[1] else {
+                            return Err(SchemeAdapterError::Conversion(
+                                "media metadata must be a list".into(),
+                            ));
+                        };
+                        for entry in entries {
+                            let Datum::List(entry, None) = entry else {
+                                return Err(SchemeAdapterError::Conversion(
+                                    "invalid media metadata".into(),
+                                ));
+                            };
+                            if entry.len() != 2 {
+                                return Err(SchemeAdapterError::Conversion(
+                                    "invalid media metadata pair".into(),
+                                ));
+                            }
+                            let Datum::String(key) = &entry[0] else {
+                                return Err(SchemeAdapterError::Conversion(
+                                    "media metadata key must be text".into(),
+                                ));
+                            };
+                            let Datum::String(value) = &entry[1] else {
+                                return Err(SchemeAdapterError::Conversion(
+                                    "media metadata value must be text".into(),
+                                ));
+                            };
+                            metadata.insert(key.clone(), value.clone());
+                        }
+                    }
+                    _ => return Err(SchemeAdapterError::Conversion("unknown media field".into())),
+                }
+            }
+            if [uri.is_some(), bytes.is_some(), reference.is_some()]
+                .into_iter()
+                .filter(|present| *present)
+                .count()
+                != 1
+            {
+                return Err(SchemeAdapterError::Conversion(
+                    "media needs exactly one source or reference".into(),
+                ));
+            }
+            Ok(OrchestrationValue::Media(MediaValue {
+                media_type: media_type
+                    .ok_or_else(|| SchemeAdapterError::Conversion("media type missing".into()))?,
+                uri,
+                bytes,
+                reference,
+                metadata,
+            }))
+        }
+        Datum::List(values, None) => Ok(OrchestrationValue::List(
+            values.iter().map(from_datum).collect::<Result<_, _>>()?,
+        )),
+        _ => Err(SchemeAdapterError::Conversion(
+            "unsupported Scheme datum".into(),
+        )),
+    }
+}
+
+/// Keep canonical capability types available at the orchestration boundary.
+pub fn capability_reference(
+    registry: &CapabilityRegistry,
+    handle: CapabilityHandle,
+    expected_kind: HandleKind,
+) -> Result<HostReference, SchemeAdapterError> {
+    registry
+        .resolve(handle, expected_kind)
+        .map_err(|_| SchemeAdapterError::WrongCapability)?;
+    handle
+        .into_host_reference()
+        .map_err(|_| SchemeAdapterError::WrongCapability)
+}
+
+/// Resolve a canonical opaque host reference back through the capability
+/// registry. Pointer identity and generation checks stay in `parrot_scheme`,
+/// so callers cannot forge an actor or timer capability by constructing text.
+pub fn capability_from_reference(
+    registry: &CapabilityRegistry,
+    reference: &HostReference,
+    expected_kind: HandleKind,
+) -> Result<CapabilityHandle, SchemeAdapterError> {
+    let handle = CapabilityHandle::from_host_reference(reference, expected_kind)
+        .map_err(|_| SchemeAdapterError::WrongCapability)?;
+    registry
+        .resolve(handle, expected_kind)
+        .map_err(|_| SchemeAdapterError::WrongCapability)?;
+    Ok(handle)
+}
+
+/// Complete a VM-owned asynchronous continuation with one orchestration value.
+/// The token remains authoritative for completion count, generation and result
+/// contract. A late completion is reported as `false` by `PendingToken`.
+pub fn complete_pending(
+    token: &PendingToken,
+    value: &OrchestrationValue,
+) -> Result<bool, SchemeAdapterError> {
+    let datum = to_datum(value)?;
+    token
+        .succeed(vec![datum])
+        .map_err(|error| SchemeAdapterError::Execution(error.to_string()))
+}
+
+/// Fail a VM-owned continuation while preserving the VM's structured error
+/// kind. This is the only adapter helper needed by an external worker callback
+/// to return an error without entering the VM thread itself.
+pub fn fail_pending(token: &PendingToken, message: impl Into<String>) -> bool {
+    token.fail(VmError::new(ErrorKind::Host, message.into()))
+}
+
+/// Stable VM-neutral state persisted for a Scheme host continuation.
+///
+/// `PendingToken` itself deliberately never crosses this boundary. It contains
+/// VM, fiber and generation identity and is therefore only valid in the
+/// resident VM that created it. A host persists this record before admitting an
+/// external operation, then resolves it with a version CAS. A new VM can load a
+/// terminal record and replay its explicit projection into a newly-created
+/// token. The projection is an orchestration value, not an authoritative Scheme
+/// datum.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SchemeContinuationRecord {
+    pub protocol_version: u16,
+    pub continuation_id: String,
+    pub application_id: String,
+    pub tenant_id: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub generation: u64,
+    pub operation_id: String,
+    pub procedure: String,
+    pub payload_digest: String,
+    pub deadline_unix_ms: Option<u64>,
+    pub version: u64,
+    pub state: SchemeContinuationState,
+    pub updated_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum SchemeContinuationState {
+    Pending,
+    Completed {
+        output: OrchestrationValue,
+    },
+    Failed {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    Cancelled,
+    Unknown {
+        reason: String,
+        retryable: bool,
+    },
+}
+
+impl SchemeContinuationRecord {
+    pub const PROTOCOL_VERSION: u16 = 1;
+
+    pub fn validate(&self) -> Result<(), SchemeContinuationError> {
+        if self.protocol_version != Self::PROTOCOL_VERSION {
+            return Err(SchemeContinuationError::Invalid(
+                "unsupported continuation protocol version".into(),
+            ));
+        }
+        for (name, value) in [
+            ("continuation_id", &self.continuation_id),
+            ("application_id", &self.application_id),
+            ("tenant_id", &self.tenant_id),
+            ("run_id", &self.run_id),
+            ("node_id", &self.node_id),
+            ("step_id", &self.step_id),
+            ("operation_id", &self.operation_id),
+            ("procedure", &self.procedure),
+            ("payload_digest", &self.payload_digest),
+        ] {
+            if value.trim().is_empty() {
+                return Err(SchemeContinuationError::Invalid(format!(
+                    "{name} must not be empty"
+                )));
+            }
+        }
+        if self.version == 0 {
+            return Err(SchemeContinuationError::Invalid(
+                "continuation version must be non-zero".into(),
+            ));
+        }
+        if self.generation == 0 {
+            return Err(SchemeContinuationError::Invalid(
+                "continuation generation must be non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn pending(request: SchemeContinuationRequest) -> Result<Self, SchemeContinuationError> {
+        let record = Self {
+            protocol_version: Self::PROTOCOL_VERSION,
+            continuation_id: request.continuation_id,
+            application_id: request.application_id,
+            tenant_id: request.tenant_id,
+            run_id: request.run_id,
+            node_id: request.node_id,
+            step_id: request.step_id,
+            generation: request.generation,
+            operation_id: request.operation_id,
+            procedure: request.procedure,
+            payload_digest: request.payload_digest,
+            deadline_unix_ms: request.deadline_unix_ms,
+            version: 1,
+            state: SchemeContinuationState::Pending,
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    fn resolved(&self, state: SchemeContinuationState) -> Self {
+        let mut next = self.clone();
+        next.version = self.version.saturating_add(1);
+        next.state = state;
+        next.updated_at_unix_ms = now_unix_ms();
+        next
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemeContinuationRequest {
+    pub continuation_id: String,
+    pub application_id: String,
+    pub tenant_id: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub generation: u64,
+    pub operation_id: String,
+    pub procedure: String,
+    pub payload_digest: String,
+    pub deadline_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SchemeContinuationError {
+    #[error("continuation is invalid: {0}")]
+    Invalid(String),
+    #[error("continuation was not found: {0}")]
+    NotFound(String),
+    #[error("continuation already exists: {0}")]
+    AlreadyExists(String),
+    #[error("continuation version conflict for {id}: expected {expected}, actual {actual}")]
+    Conflict {
+        id: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("continuation store failed: {0}")]
+    Store(String),
+}
+
+#[async_trait]
+pub trait SchemeContinuationStore: Send + Sync {
+    async fn load(
+        &self,
+        continuation_id: &str,
+    ) -> Result<Option<SchemeContinuationRecord>, SchemeContinuationError>;
+    async fn create(&self, record: SchemeContinuationRecord)
+        -> Result<(), SchemeContinuationError>;
+    async fn resolve(
+        &self,
+        continuation_id: &str,
+        expected_version: u64,
+        state: SchemeContinuationState,
+    ) -> Result<SchemeContinuationRecord, SchemeContinuationError>;
+}
+
+#[derive(Clone, Default)]
+pub struct InMemorySchemeContinuationStore {
+    records: Arc<std::sync::RwLock<BTreeMap<String, SchemeContinuationRecord>>>,
+}
+
+#[async_trait]
+impl SchemeContinuationStore for InMemorySchemeContinuationStore {
+    async fn load(
+        &self,
+        continuation_id: &str,
+    ) -> Result<Option<SchemeContinuationRecord>, SchemeContinuationError> {
+        self.records
+            .read()
+            .map_err(|_| SchemeContinuationError::Store("continuation lock poisoned".into()))
+            .map(|records| records.get(continuation_id).cloned())
+    }
+
+    async fn create(
+        &self,
+        record: SchemeContinuationRecord,
+    ) -> Result<(), SchemeContinuationError> {
+        record.validate()?;
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| SchemeContinuationError::Store("continuation lock poisoned".into()))?;
+        if records.contains_key(&record.continuation_id) {
+            return Err(SchemeContinuationError::AlreadyExists(
+                record.continuation_id,
+            ));
+        }
+        records.insert(record.continuation_id.clone(), record);
+        Ok(())
+    }
+
+    async fn resolve(
+        &self,
+        continuation_id: &str,
+        expected_version: u64,
+        state: SchemeContinuationState,
+    ) -> Result<SchemeContinuationRecord, SchemeContinuationError> {
+        if matches!(&state, SchemeContinuationState::Pending) {
+            return Err(SchemeContinuationError::Invalid(
+                "continuation resolution must be terminal".into(),
+            ));
+        }
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| SchemeContinuationError::Store("continuation lock poisoned".into()))?;
+        let current = records
+            .get(continuation_id)
+            .cloned()
+            .ok_or_else(|| SchemeContinuationError::NotFound(continuation_id.into()))?;
+        if current.version != expected_version {
+            return Err(SchemeContinuationError::Conflict {
+                id: continuation_id.into(),
+                expected: expected_version,
+                actual: current.version,
+            });
+        }
+        if !matches!(current.state, SchemeContinuationState::Pending) {
+            return Err(SchemeContinuationError::Conflict {
+                id: continuation_id.into(),
+                expected: expected_version,
+                actual: current.version,
+            });
+        }
+        let next = current.resolved(state);
+        records.insert(continuation_id.into(), next.clone());
+        Ok(next)
+    }
+}
+
+/// File-backed continuation store for single-host multi-process recovery.
+/// Records use a namespace-hashed directory, create-new lock files, synced
+/// temporary files and atomic rename. Cross-host deployments must provide the
+/// same CAS contract through the orchestration Durable Service.
+#[derive(Clone)]
+pub struct FileSchemeContinuationStore {
+    root: Arc<PathBuf>,
+    stale_lock_after: Duration,
+}
+
+impl FileSchemeContinuationStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::new_in_namespace(root, "default")
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            root: Arc::new(
+                root.into()
+                    .join("scheme-continuations")
+                    .join(hash_id(namespace)),
+            ),
+            stale_lock_after: Duration::from_secs(30),
+        }
+    }
+
+    pub fn with_stale_lock_after(mut self, duration: Duration) -> Self {
+        self.stale_lock_after = duration;
+        self
+    }
+
+    fn path_for(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{}.json", hash_id(id)))
+    }
+
+    fn read(&self, id: &str) -> Result<Option<SchemeContinuationRecord>, SchemeContinuationError> {
+        let path = self.path_for(id);
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(SchemeContinuationError::Store(error.to_string())),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        let record: SchemeContinuationRecord = serde_json::from_slice(&bytes)
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        record.validate()?;
+        Ok(Some(record))
+    }
+
+    fn write(&self, record: &SchemeContinuationRecord) -> Result<(), SchemeContinuationError> {
+        fs::create_dir_all(self.root.as_ref())
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        let path = self.path_for(&record.continuation_id);
+        let bytes = serde_json::to_vec(record)
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        let temporary = self.root.join(format!(
+            ".{}.{}.{}.tmp",
+            hash_id(&record.continuation_id),
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let result = (|| {
+            let mut file = File::create(&temporary)
+                .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+            file.write_all(&bytes)
+                .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+            fs::rename(&temporary, &path)
+                .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+            sync_directory(&self.root)
+                .map_err(|error| SchemeContinuationError::Store(error.to_string()))
+        })();
+        let _ = fs::remove_file(temporary);
+        result
+    }
+
+    fn lock(&self, id: &str) -> Result<FileContinuationLock, SchemeContinuationError> {
+        let path = self.path_for(id).with_extension("lock");
+        fs::create_dir_all(self.root.as_ref())
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        for _ in 0..500 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    writeln!(file, "pid={}", std::process::id())
+                        .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+                    file.sync_all()
+                        .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+                    return Ok(FileContinuationLock { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > self.stale_lock_after);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(error) => return Err(SchemeContinuationError::Store(error.to_string())),
+            }
+        }
+        Err(SchemeContinuationError::Store(
+            "timed out waiting for continuation lock".into(),
+        ))
+    }
+}
+
+struct FileContinuationLock {
+    path: PathBuf,
+}
+
+impl Drop for FileContinuationLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[async_trait]
+impl SchemeContinuationStore for FileSchemeContinuationStore {
+    async fn load(
+        &self,
+        continuation_id: &str,
+    ) -> Result<Option<SchemeContinuationRecord>, SchemeContinuationError> {
+        self.read(continuation_id)
+    }
+
+    async fn create(
+        &self,
+        record: SchemeContinuationRecord,
+    ) -> Result<(), SchemeContinuationError> {
+        record.validate()?;
+        let _lock = self.lock(&record.continuation_id)?;
+        if self.read(&record.continuation_id)?.is_some() {
+            return Err(SchemeContinuationError::AlreadyExists(
+                record.continuation_id,
+            ));
+        }
+        self.write(&record)
+    }
+
+    async fn resolve(
+        &self,
+        continuation_id: &str,
+        expected_version: u64,
+        state: SchemeContinuationState,
+    ) -> Result<SchemeContinuationRecord, SchemeContinuationError> {
+        if matches!(&state, SchemeContinuationState::Pending) {
+            return Err(SchemeContinuationError::Invalid(
+                "continuation resolution must be terminal".into(),
+            ));
+        }
+        let _lock = self.lock(continuation_id)?;
+        let current = self
+            .read(continuation_id)?
+            .ok_or_else(|| SchemeContinuationError::NotFound(continuation_id.into()))?;
+        if current.version != expected_version
+            || !matches!(current.state, SchemeContinuationState::Pending)
+        {
+            return Err(SchemeContinuationError::Conflict {
+                id: continuation_id.into(),
+                expected: expected_version,
+                actual: current.version,
+            });
+        }
+        let next = current.resolved(state);
+        self.write(&next)?;
+        Ok(next)
+    }
+}
+
+/// Persist a terminal state before publishing it to a resident token. If the
+/// token belongs to an old VM and rejects the late completion, the durable
+/// record remains authoritative and can be replayed into a fresh token.
+pub async fn resolve_pending_with_store(
+    store: &dyn SchemeContinuationStore,
+    record: &SchemeContinuationRecord,
+    token: &PendingToken,
+    state: SchemeContinuationState,
+) -> Result<bool, SchemeContinuationError> {
+    let resolved = store
+        .resolve(&record.continuation_id, record.version, state.clone())
+        .await?;
+    let published = match state {
+        SchemeContinuationState::Completed { output } => complete_pending(token, &output)
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?,
+        SchemeContinuationState::Failed { message, .. } => fail_pending(token, message),
+        SchemeContinuationState::Cancelled => fail_pending(token, "Scheme continuation cancelled"),
+        SchemeContinuationState::Unknown { reason, .. } => fail_pending(token, reason),
+        SchemeContinuationState::Pending => false,
+    };
+    let _ = resolved;
+    Ok(published)
+}
+
+/// Replay a persisted terminal projection into a token created by a restarted
+/// VM. Pending records are intentionally left untouched.
+pub fn replay_continuation(
+    record: &SchemeContinuationRecord,
+    token: &PendingToken,
+) -> Result<bool, SchemeAdapterError> {
+    record
+        .validate()
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
+    match &record.state {
+        SchemeContinuationState::Pending => Ok(false),
+        SchemeContinuationState::Completed { output } => complete_pending(token, output),
+        SchemeContinuationState::Failed { message, .. } => Ok(fail_pending(token, message.clone())),
+        SchemeContinuationState::Cancelled => {
+            Ok(fail_pending(token, "Scheme continuation cancelled"))
+        }
+        SchemeContinuationState::Unknown { reason, .. } => Ok(fail_pending(token, reason.clone())),
+    }
+}
+
+fn hash_id(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[allow(dead_code)]
+fn _canonical_types_are_linked(
+    _template: Option<SharedTemplate>,
+    _actor: Option<SchemeActor>,
+    _kind: HandleKind,
+) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parrot_orchestration_core::{
+        BudgetSnapshot, CapabilitySet, Metadata, RunState, TraceContext,
+    };
+    use parrot_scheme::CapabilityPayload;
+    use std::time::Instant;
+
+    fn node_spec() -> NodeSpec {
+        NodeSpec {
+            id: "scheme".into(),
+            kind: "scheme.node".into(),
+            version: "1".into(),
+            input_schema: parrot_orchestration_core::SchemaDescriptor::any("input").unwrap(),
+            output_schema: parrot_orchestration_core::SchemaDescriptor::any("output").unwrap(),
+            config: OrchestrationValue::Null,
+            execution: parrot_orchestration_core::ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn node_context() -> NodeContext {
+        NodeContext {
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "scheme".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::text("hello"),
+            state: RunState::new(OrchestrationValue::text("state")),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(5, 1_000),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+        }
+    }
+
+    #[test]
+    fn structured_scheme_errors_keep_unknown_deadline_and_cancelled_categories() {
+        assert!(matches!(
+            classify_scheme_error(parrot_scheme::Error::OutcomeUnknown),
+            SchemeAdapterError::Unknown(_)
+        ));
+        assert!(matches!(
+            classify_scheme_error(parrot_scheme::Error::Deadline),
+            SchemeAdapterError::Deadline
+        ));
+        assert!(matches!(
+            classify_scheme_error(parrot_scheme::Error::Scheme(VmError::new(
+                ErrorKind::Cancelled,
+                "cancelled"
+            ))),
+            SchemeAdapterError::Cancelled
+        ));
+        assert!(matches!(
+            classify_scheme_error(parrot_scheme::Error::Revoked),
+            SchemeAdapterError::Execution(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheme_node_maps_context_deadline_to_unknown() {
+        let host = parrot_scheme::Registry::new().build();
+        let context = host
+            .scope(&[], Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let node = SchemeNode::new(context, "deadline.ss", "(import (rnrs)) 1");
+        let mut node_context = node_context();
+        node_context.deadline_unix_ms = Some(now_unix_ms().saturating_sub(1));
+
+        let outcome = node.execute(&node_spec(), node_context).await.unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, reason }
+                if operation_id == "run:step"
+                    && reason.contains("deadline")
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheme_node_maps_host_shutdown_to_unknown() {
+        let mut registry = parrot_scheme::Registry::new();
+        registry
+            .service("wait.service/v1", |_, _| async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Datum::Boolean(true))
+            })
+            .unwrap();
+        let host = registry.build();
+        let context = host
+            .scope(
+                &["wait.service/v1"],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        let node = SchemeNode::new(
+            context,
+            "unknown.ss",
+            "(import (rnrs) (parrot component)) (component-call \"wait.service/v1\" 0)",
+        );
+        let task = tokio::spawn(async move { node.execute(&node_spec(), node_context()).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host.close();
+
+        let outcome = task.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, .. } if operation_id == "run:step"
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheme_node_maps_cancellation_to_cancelled_error() {
+        let mut registry = parrot_scheme::Registry::new();
+        registry
+            .service("wait.service/v1", |_, _| async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Datum::Boolean(true))
+            })
+            .unwrap();
+        let host = registry.build();
+        let context = host
+            .scope(
+                &["wait.service/v1"],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        let node = SchemeNode::new(
+            context,
+            "cancel.ss",
+            "(import (rnrs) (parrot component)) (component-call \"wait.service/v1\" 0)",
+        );
+        let cancellation = CancellationHandle::new();
+        let task = tokio::spawn({
+            let cancellation = cancellation.clone();
+            async move {
+                node.execute_with_cancel(&node_spec(), node_context(), &cancellation)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancellation.cancel();
+
+        let error = task.await.unwrap().unwrap_err();
+        assert!(matches!(error, NodeError::Cancelled));
+    }
+
+    #[test]
+    fn tagged_conversion_preserves_media_and_maps() {
+        let value = OrchestrationValue::Map(BTreeMap::from([(
+            "media".into(),
+            OrchestrationValue::Media(MediaValue {
+                media_type: "image/png".into(),
+                uri: None,
+                bytes: Some(vec![1, 2, 3]),
+                reference: None,
+                metadata: BTreeMap::from([("alt".into(), "icon".into())]),
+            }),
+        )]));
+        let round_trip = from_datum(&to_datum(&value).unwrap()).unwrap();
+        assert_eq!(round_trip, value);
+    }
+
+    #[test]
+    fn tagged_conversion_preserves_media_reference() {
+        let value = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: None,
+            bytes: None,
+            reference: Some(MediaReference {
+                namespace: "tenant-a".into(),
+                key: "sha256:abc".into(),
+            }),
+            metadata: BTreeMap::new(),
+        });
+        assert_eq!(from_datum(&to_datum(&value).unwrap()).unwrap(), value);
+    }
+
+    #[test]
+    fn host_reference_requires_live_owner_and_expected_kind() {
+        let mut registry = CapabilityRegistry::new(4);
+        let handle = registry
+            .register(
+                HandleKind::Actor,
+                CapabilityPayload::ActorPath("/user/orders".into()),
+            )
+            .unwrap();
+        let reference = capability_reference(&registry, handle, HandleKind::Actor).unwrap();
+        assert_eq!(
+            capability_from_reference(&registry, &reference, HandleKind::Actor).unwrap(),
+            handle
+        );
+        assert!(matches!(
+            capability_from_reference(&registry, &reference, HandleKind::Timer),
+            Err(SchemeAdapterError::WrongCapability)
+        ));
+        registry.revoke(handle).unwrap();
+        assert!(matches!(
+            capability_from_reference(&registry, &reference, HandleKind::Actor),
+            Err(SchemeAdapterError::WrongCapability)
+        ));
+    }
+
+    #[tokio::test]
+    async fn resident_scheme_actor_is_a_real_node_executor() {
+        let (actor, _backend) = SchemeActor::start_local(
+            Default::default(),
+            "resident.ss",
+            "(import (rnrs) (parrot actor)) (define (handle-message msg) msg)",
+        )
+        .await
+        .expect("resident Scheme actor");
+        let node = ResidentSchemeNode::new(actor);
+        let spec = node_spec();
+        let context = node_context();
+        let outcome = node
+            .execute(&spec, context)
+            .await
+            .expect("resident actor execution");
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Completed {
+                output: OrchestrationValue::Text(ref value),
+                ..
+            } if value == "hello"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resident_scheme_actor_honors_parent_deadline_as_unknown() {
+        let (actor, _backend) = SchemeActor::start_local(
+            Default::default(),
+            "resident-deadline.ss",
+            "(import (rnrs) (parrot actor)) (define (handle-message msg) msg)",
+        )
+        .await
+        .expect("resident Scheme actor");
+        let node = ResidentSchemeNode::new(actor);
+        let mut context = node_context();
+        context.deadline_unix_ms = Some(now_unix_ms().saturating_sub(1));
+        let outcome = node
+            .execute(&node_spec(), context)
+            .await
+            .expect("deadline should become an Unknown checkpoint");
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, reason }
+                if operation_id.ends_with(":1") && reason.contains("deadline")
+        ));
+    }
+
+    #[tokio::test]
+    async fn restartable_scheme_actor_rebuilds_vm_without_replaying_old_generation() {
+        let backend = parrot_scheme::LocalActorBackend::new();
+        let node = RestartableSchemeNode::start(
+            Default::default(),
+            backend,
+            "restartable.ss",
+            "(import (rnrs) (parrot actor)) (define (handle-message msg) msg)",
+        )
+        .await
+        .expect("restartable Scheme actor");
+        assert!(node.is_running().await);
+        node.stop().await.expect("stop old VM");
+        assert!(!node.is_running().await);
+
+        let stopped = node
+            .execute(&node_spec(), node_context())
+            .await
+            .expect("stopped actor is an Unknown checkpoint");
+        assert!(matches!(stopped, NodeOutcome::Unknown { .. }));
+
+        node.restart().await.expect("restart VM");
+        let outcome = node
+            .execute(&node_spec(), node_context())
+            .await
+            .expect("new VM execution");
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Completed {
+                output: OrchestrationValue::Text(ref value),
+                ..
+            } if value == "hello"
+        ));
+    }
+
+    #[tokio::test]
+    async fn continuation_store_uses_version_cas_and_recovers_terminal_projection() {
+        let store = InMemorySchemeContinuationStore::default();
+        let record = SchemeContinuationRecord::pending(SchemeContinuationRequest {
+            continuation_id: "continuation-1".into(),
+            application_id: "app".into(),
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "node".into(),
+            step_id: "step".into(),
+            generation: 7,
+            operation_id: "run:step:7".into(),
+            procedure: "lookup".into(),
+            payload_digest: "payload-digest".into(),
+            deadline_unix_ms: None,
+        })
+        .unwrap();
+        store.create(record.clone()).await.unwrap();
+        assert!(matches!(
+            store
+                .resolve(
+                    &record.continuation_id,
+                    record.version,
+                    SchemeContinuationState::Pending,
+                )
+                .await,
+            Err(SchemeContinuationError::Invalid(_))
+        ));
+        let resolved = store
+            .resolve(
+                &record.continuation_id,
+                record.version,
+                SchemeContinuationState::Completed {
+                    output: OrchestrationValue::text("done"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.version, 2);
+        assert!(matches!(
+            store
+                .resolve(
+                    &record.continuation_id,
+                    record.version,
+                    SchemeContinuationState::Cancelled,
+                )
+                .await,
+            Err(SchemeContinuationError::Conflict { .. })
+        ));
+        assert_eq!(
+            store.load(&record.continuation_id).await.unwrap().unwrap(),
+            resolved
+        );
+    }
+
+    #[tokio::test]
+    async fn file_continuation_store_recovers_and_rejects_terminal_regression() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-scheme-continuation-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let store = FileSchemeContinuationStore::new_in_namespace(&root, "tenant");
+        let record = SchemeContinuationRecord::pending(SchemeContinuationRequest {
+            continuation_id: "continuation-file".into(),
+            application_id: "app".into(),
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "node".into(),
+            step_id: "step".into(),
+            generation: 1,
+            operation_id: "run:step:1".into(),
+            procedure: "lookup".into(),
+            payload_digest: "digest".into(),
+            deadline_unix_ms: None,
+        })
+        .unwrap();
+        store.create(record.clone()).await.unwrap();
+        let resolved = store
+            .resolve(
+                &record.continuation_id,
+                1,
+                SchemeContinuationState::Unknown {
+                    reason: "worker disconnected".into(),
+                    retryable: true,
+                },
+            )
+            .await
+            .unwrap();
+        let reopened = FileSchemeContinuationStore::new_in_namespace(&root, "tenant");
+        assert_eq!(
+            reopened.load(&record.continuation_id).await.unwrap(),
+            Some(resolved.clone())
+        );
+        assert!(matches!(
+            reopened
+                .resolve(
+                    &record.continuation_id,
+                    resolved.version,
+                    SchemeContinuationState::Completed {
+                        output: OrchestrationValue::Null,
+                    },
+                )
+                .await,
+            Err(SchemeContinuationError::Conflict { .. })
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+}

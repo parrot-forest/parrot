@@ -90,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 media_type: "image/png".into(),
                 uri: Some("https://example.invalid/image.png".into()),
                 bytes: None,
+                reference: None,
                 metadata: BTreeMap::new(),
             }),
         ),

@@ -6,6 +6,13 @@ license = "AGPL-3.0-only"
 description = "Deterministic rules and decision tables for Parrot orchestration"
 
 [dependencies]
+async-trait = { workspace = true }
 parrot-orchestration-core = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-core" }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+tempfile = "3"

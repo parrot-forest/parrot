@@ -5,7 +5,8 @@ extern crate tokio_orchestration as tokio;
 
 use async_trait::async_trait;
 use parrot_orchestration_core::{
-    BudgetSnapshot, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue, WaitHandle,
+    BudgetSnapshot, ExecutionProfile, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue,
+    SchemaDescriptor, SchemaKind, SchemaSource, WaitHandle,
 };
 use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore, InlineRuntime,
@@ -13,19 +14,33 @@ use parrot_orchestration_runtime::{
     RuntimeError, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
-    WorkflowDefinition, ACTIVITY, COMPENSATION, HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT,
+    CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
+    CompensationStateStore, ExternalEventInbox, HumanTaskRecord, HumanTaskStatus, HumanTaskStore,
+    SubflowCompletionCommand, SubflowRecord, SubflowStatus, SubflowStore, WorkflowDefinition,
+    ACTIVITY, COMPENSATION, HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
-use tokio_orchestration::sync::RwLock;
+use tokio_orchestration::sync::{Mutex, RwLock};
 
 pub struct ActivityNode {
     executor: Arc<dyn NodeExecutor>,
+    compensation_stack: Option<Arc<dyn CompensationStack>>,
 }
 
 impl ActivityNode {
     pub fn new(executor: Arc<dyn NodeExecutor>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            compensation_stack: None,
+        }
+    }
+
+    pub fn with_compensation_stack(mut self, stack: Arc<dyn CompensationStack>) -> Self {
+        self.compensation_stack = Some(stack);
+        self
     }
 }
 
@@ -36,7 +51,9 @@ impl NodeExecutor for ActivityNode {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.executor.execute(node, context).await
+        let result = self.executor.execute(node, context.clone()).await?;
+        self.record_compensation(node, &context, &result).await?;
+        Ok(result)
     }
 
     async fn execute_with_cancel(
@@ -45,9 +62,54 @@ impl NodeExecutor for ActivityNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        self.executor
-            .execute_with_cancel(node, context, cancellation)
+        let result = self
+            .executor
+            .execute_with_cancel(node, context.clone(), cancellation)
+            .await?;
+        self.record_compensation(node, &context, &result).await?;
+        Ok(result)
+    }
+}
+
+impl ActivityNode {
+    async fn record_compensation(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        outcome: &NodeOutcome,
+    ) -> Result<(), NodeError> {
+        let Some(stack) = &self.compensation_stack else {
+            return Ok(());
+        };
+        let compensation_node_id = match &node.config {
+            OrchestrationValue::Map(map) => map.get("compensation").and_then(|value| match value {
+                OrchestrationValue::Text(value) if !value.is_empty() => Some(value.clone()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(compensation_node_id) = compensation_node_id else {
+            return Ok(());
+        };
+        if !matches!(outcome, NodeOutcome::Completed { .. }) {
+            return Ok(());
+        }
+        let input = match outcome {
+            NodeOutcome::Completed { output, .. } => output.clone(),
+            _ => unreachable!(),
+        };
+        stack
+            .push(
+                &context.run_id,
+                CompensationEntry {
+                    source_activity_id: node.id.clone(),
+                    compensation_node_id,
+                    input,
+                    completed_sequence: context.attempt as u64,
+                },
+            )
             .await
+            .map_err(NodeError::Failed)
     }
 }
 
@@ -104,6 +166,70 @@ impl NodeExecutor for TimerNode {
 pub struct WaitEventNode {
     pub event_type: String,
     pub correlation_key: String,
+    pub inbox: Option<Arc<dyn ExternalEventInbox>>,
+}
+
+#[derive(Clone)]
+struct PendingEventClaim {
+    inbox: Arc<dyn ExternalEventInbox>,
+    claim: parrot_workflow_core::ExternalEventClaim,
+}
+
+type PendingEventClaims = Arc<Mutex<BTreeMap<String, PendingEventClaim>>>;
+
+fn pending_event_claims() -> &'static PendingEventClaims {
+    static CLAIMS: OnceLock<PendingEventClaims> = OnceLock::new();
+    CLAIMS.get_or_init(|| Arc::new(Mutex::new(BTreeMap::new())))
+}
+
+impl WaitEventNode {
+    pub fn with_inbox(mut self, inbox: Arc<dyn ExternalEventInbox>) -> Self {
+        self.inbox = Some(inbox);
+        self
+    }
+
+    fn wait_key(node_id: &str, event_type: &str, correlation_key: &str) -> String {
+        format!("{node_id}:{event_type}:{correlation_key}")
+    }
+
+    fn claim_key(context: &NodeContext) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            context.tenant_id, context.run_id, context.node_id, context.step_id
+        )
+    }
+
+    async fn commit_claim(
+        &self,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        let key = Self::claim_key(context);
+        let Some(pending) = pending_event_claims().lock().await.remove(&key) else {
+            return Ok(());
+        };
+        if let Err(error) = pending.inbox.ack(&pending.claim).await {
+            pending_event_claims().lock().await.insert(key, pending);
+            return Err(NodeError::Failed(format!(
+                "external event acknowledgement failed after checkpoint commit: {error}; output={output:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn abort_claim(&self, context: &NodeContext) -> Result<(), NodeError> {
+        let key = Self::claim_key(context);
+        let Some(pending) = pending_event_claims().lock().await.remove(&key) else {
+            return Ok(());
+        };
+        if let Err(error) = pending.inbox.nack(&pending.claim).await {
+            pending_event_claims().lock().await.insert(key, pending);
+            return Err(NodeError::Failed(format!(
+                "external event claim release failed: {error}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -111,7 +237,7 @@ impl NodeExecutor for WaitEventNode {
     async fn execute(
         &self,
         node: &NodeSpec,
-        _context: NodeContext,
+        context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
         let (event_type, correlation_key) = match &node.config {
             OrchestrationValue::Map(map) => (
@@ -126,25 +252,85 @@ impl NodeExecutor for WaitEventNode {
             ),
             _ => (self.event_type.clone(), self.correlation_key.clone()),
         };
+        if let Some(inbox) = &self.inbox {
+            let claim_key = Self::claim_key(&context);
+            let pending = pending_event_claims().lock().await.get(&claim_key).cloned();
+            let claim = match pending {
+                Some(pending) => Some(pending.claim),
+                None => inbox
+                    .claim(&context.tenant_id, &event_type, &correlation_key)
+                    .await
+                    .map_err(NodeError::Failed)?,
+            };
+            if let Some(claim) = claim {
+                let event = claim.event.clone();
+                pending_event_claims().lock().await.insert(
+                    claim_key,
+                    PendingEventClaim {
+                        inbox: inbox.clone(),
+                        claim,
+                    },
+                );
+                return Ok(NodeOutcome::Completed {
+                    output: event.payload,
+                    state_patch: None,
+                });
+            }
+        }
         Ok(NodeOutcome::Waiting(WaitHandle {
-            key: correlation_key,
+            key: Self::wait_key(&node.id, &event_type, &correlation_key),
             reason: format!("waiting for {}", event_type),
         }))
+    }
+
+    async fn on_commit(
+        &self,
+        _node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.commit_claim(context, output).await
+    }
+
+    async fn on_abort(
+        &self,
+        _node: &NodeSpec,
+        context: &NodeContext,
+        _output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.abort_claim(context).await
     }
 }
 
 #[derive(Clone)]
 pub struct HumanTaskNode {
     pub task_id: String,
+    pub store: Option<Arc<dyn HumanTaskStore>>,
+}
+
+impl HumanTaskNode {
+    pub fn with_store(mut self, store: Arc<dyn HumanTaskStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
 }
 
 pub struct SubflowNode {
     runtime: Arc<WorkflowRuntime>,
+    relationships: Option<Arc<dyn SubflowStore>>,
 }
 
 impl SubflowNode {
     pub fn new(runtime: Arc<WorkflowRuntime>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            relationships: None,
+        }
+    }
+
+    pub fn with_relationship_store(mut self, store: Arc<dyn SubflowStore>) -> Self {
+        self.relationships = Some(store);
+        self
     }
 }
 
@@ -155,12 +341,89 @@ impl NodeExecutor for SubflowNode {
         _node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(_node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        _node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
         let child_run_id = format!("{}/subflow/{}", context.run_id, context.node_id);
+        let mut relationship = SubflowRecord {
+            parent_run_id: context.run_id.clone(),
+            parent_node_id: context.node_id.clone(),
+            child_run_id: child_run_id.clone(),
+            parent_budget_version: context.state.version,
+            status: SubflowStatus::Running,
+            error: None,
+            result: None,
+        };
+        if let Some(store) = &self.relationships {
+            relationship = store.admit(relationship).await.map_err(NodeError::Failed)?;
+            if relationship.status == SubflowStatus::Completed {
+                if let Some(output) = relationship.result.clone() {
+                    return Ok(NodeOutcome::Completed {
+                        output,
+                        state_patch: None,
+                    });
+                }
+            }
+        }
         let result = self
             .runtime
-            .run(child_run_id, context.input)
-            .await
-            .map_err(|e| NodeError::Failed(e.to_string()))?;
+            .run_with_cancel_and_context(
+                child_run_id.clone(),
+                context.input,
+                cancellation,
+                context.budget,
+                RunContextOverrides {
+                    tenant_id: context.tenant_id,
+                    trace: context.trace,
+                    deadline_unix_ms: context.deadline_unix_ms,
+                    capabilities: Some(context.capabilities.clone()),
+                    fencing_token: 0,
+                    initial_state: Some(context.state.value),
+                    metadata: context.metadata,
+                },
+            )
+            .await;
+        let result = match result {
+            Ok(result) => {
+                if let Some(store) = &self.relationships {
+                    let _ = store
+                        .apply_completion(SubflowCompletionCommand::Completed {
+                            child_run_id: child_run_id.clone(),
+                            result: result.output.clone(),
+                        })
+                        .await;
+                }
+                result
+            }
+            Err(error) => {
+                if let Some(store) = &self.relationships {
+                    let command = if matches!(error, RuntimeError::Cancelled(_)) {
+                        SubflowCompletionCommand::Cancelled {
+                            child_run_id: child_run_id.clone(),
+                            reason: error.to_string(),
+                        }
+                    } else {
+                        SubflowCompletionCommand::Failed {
+                            child_run_id: child_run_id.clone(),
+                            error: error.to_string(),
+                        }
+                    };
+                    let _ = store.apply_completion(command).await;
+                }
+                return if matches!(error, RuntimeError::Cancelled(_)) {
+                    Err(NodeError::Cancelled)
+                } else {
+                    Err(NodeError::Failed(error.to_string()))
+                };
+            }
+        };
         Ok(NodeOutcome::Completed {
             output: result.output,
             state_patch: None,
@@ -170,6 +433,225 @@ impl NodeExecutor for SubflowNode {
 
 pub struct CompensationNode {
     executor: ActivityNode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompensationFailurePolicy {
+    Stop,
+    Continue,
+    ManualIntervention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompensationFailure {
+    pub compensation_node_id: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompensationReport {
+    pub attempted: usize,
+    pub failures: Vec<CompensationFailure>,
+    pub manual_intervention_required: bool,
+}
+
+/// Executes a run's compensation stack in reverse completion order. Each
+/// entry gets its own deterministic step id and cancellation boundary. The
+/// stack entry is removed before execution, so a retried runner never repeats
+/// a successful compensation effect. An external durable stack should make
+/// pop-and-claim atomic when multiple workers are enabled.
+pub struct CompensationRunner {
+    stack: Arc<dyn CompensationStack>,
+    executor: Arc<dyn NodeExecutor>,
+    state_store: Option<Arc<dyn CompensationStateStore>>,
+}
+
+impl CompensationRunner {
+    pub fn new(stack: Arc<dyn CompensationStack>, executor: Arc<dyn NodeExecutor>) -> Self {
+        Self {
+            stack,
+            executor,
+            state_store: None,
+        }
+    }
+
+    pub fn with_state_store(mut self, store: Arc<dyn CompensationStateStore>) -> Self {
+        self.state_store = Some(store);
+        self
+    }
+
+    pub async fn run(
+        &self,
+        run_id: &str,
+        base_context: NodeContext,
+        cancellation: &CancellationHandle,
+        policy: CompensationFailurePolicy,
+    ) -> Result<CompensationReport, RuntimeError> {
+        if let Some(store) = &self.state_store {
+            if let Some(previous) =
+                store
+                    .get(run_id)
+                    .await
+                    .map_err(|reason| RuntimeError::NodeFailed {
+                        node: "workflow.compensation.state".into(),
+                        message: reason,
+                    })?
+            {
+                if previous.status == CompensationRunStatus::Completed {
+                    return Ok(CompensationReport {
+                        attempted: previous.attempted as usize,
+                        failures: previous
+                            .failures
+                            .into_iter()
+                            .map(|reason| CompensationFailure {
+                                compensation_node_id: "persisted".into(),
+                                reason,
+                            })
+                            .collect(),
+                        manual_intervention_required: false,
+                    });
+                }
+            }
+            self.persist_state(run_id, CompensationRunStatus::Running, None, 0, Vec::new())
+                .await?;
+        }
+        let schema = SchemaDescriptor {
+            id: "workflow.compensation.any".into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Any,
+        };
+        let mut report = CompensationReport::default();
+        while let Some(entry) =
+            self.stack
+                .pop(run_id)
+                .await
+                .map_err(|reason| RuntimeError::NodeFailed {
+                    node: "workflow.compensation.stack".into(),
+                    message: reason,
+                })?
+        {
+            if cancellation.is_cancelled() {
+                self.persist_state(
+                    run_id,
+                    CompensationRunStatus::Failed,
+                    Some("compensation cancelled".into()),
+                    report.attempted,
+                    report
+                        .failures
+                        .iter()
+                        .map(|failure| failure.reason.clone())
+                        .collect(),
+                )
+                .await?;
+                return Err(RuntimeError::Cancelled("compensation cancelled".into()));
+            }
+            report.attempted = report.attempted.saturating_add(1);
+            let node = NodeSpec {
+                id: entry.compensation_node_id.clone(),
+                kind: COMPENSATION.into(),
+                version: "1".into(),
+                input_schema: schema.clone(),
+                output_schema: schema.clone(),
+                config: OrchestrationValue::Null,
+                execution: ExecutionProfile::Inline,
+                timeout_ms: None,
+                max_attempts: 1,
+                required_capabilities: Default::default(),
+                metadata: Default::default(),
+            };
+            let mut context = base_context.clone();
+            context.node_id = entry.compensation_node_id.clone();
+            context.step_id = format!("{}:compensate:{}", run_id, report.attempted);
+            context.input = entry.input;
+            let result = self
+                .executor
+                .execute_with_cancel(&node, context, cancellation)
+                .await;
+            if let Err(error) = result {
+                let failure = CompensationFailure {
+                    compensation_node_id: entry.compensation_node_id,
+                    reason: error.to_string(),
+                };
+                report.failures.push(failure.clone());
+                self.persist_state(
+                    run_id,
+                    if matches!(policy, CompensationFailurePolicy::ManualIntervention) {
+                        CompensationRunStatus::ManualIntervention
+                    } else {
+                        CompensationRunStatus::Failed
+                    },
+                    Some(failure.reason.clone()),
+                    report.attempted,
+                    report
+                        .failures
+                        .iter()
+                        .map(|failure| failure.reason.clone())
+                        .collect(),
+                )
+                .await?;
+                match policy {
+                    CompensationFailurePolicy::Stop => {
+                        return Err(RuntimeError::NodeFailed {
+                            node: failure.compensation_node_id,
+                            message: format!("compensation failed: {}", failure.reason),
+                        });
+                    }
+                    CompensationFailurePolicy::Continue => {}
+                    CompensationFailurePolicy::ManualIntervention => {
+                        report.manual_intervention_required = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.persist_state(
+            run_id,
+            if report.manual_intervention_required {
+                CompensationRunStatus::ManualIntervention
+            } else if report.failures.is_empty() {
+                CompensationRunStatus::Completed
+            } else {
+                CompensationRunStatus::Failed
+            },
+            None,
+            report.attempted,
+            report
+                .failures
+                .iter()
+                .map(|failure| failure.reason.clone())
+                .collect(),
+        )
+        .await?;
+        Ok(report)
+    }
+
+    async fn persist_state(
+        &self,
+        run_id: &str,
+        status: CompensationRunStatus,
+        original_error: Option<String>,
+        attempted: usize,
+        failures: Vec<String>,
+    ) -> Result<(), RuntimeError> {
+        let Some(store) = &self.state_store else {
+            return Ok(());
+        };
+        store
+            .save(CompensationRunRecord {
+                run_id: run_id.into(),
+                status,
+                original_error,
+                attempted: attempted as u32,
+                failures,
+                updated_unix_ms: now_unix_ms(),
+            })
+            .await
+            .map_err(|reason| RuntimeError::NodeFailed {
+                node: "workflow.compensation.state".into(),
+                message: reason,
+            })
+    }
 }
 
 impl CompensationNode {
@@ -207,7 +689,7 @@ impl NodeExecutor for HumanTaskNode {
     async fn execute(
         &self,
         node: &NodeSpec,
-        _context: NodeContext,
+        context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
         let task_id = match &node.config {
             OrchestrationValue::Map(map) => match map.get("task_id") {
@@ -216,6 +698,55 @@ impl NodeExecutor for HumanTaskNode {
             },
             _ => self.task_id.clone(),
         };
+        if let Some(store) = &self.store {
+            let record = HumanTaskRecord {
+                task_id: task_id.clone(),
+                run_id: context.run_id.clone(),
+                tenant_id: context.tenant_id.clone(),
+                assignee: match &node.config {
+                    OrchestrationValue::Map(map) => match map.get("assignee") {
+                        Some(OrchestrationValue::Text(value)) => value.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                },
+                candidate_groups: Vec::new(),
+                title: match &node.config {
+                    OrchestrationValue::Map(map) => match map.get("title") {
+                        Some(OrchestrationValue::Text(value)) => value.clone(),
+                        _ => task_id.clone(),
+                    },
+                    _ => task_id.clone(),
+                },
+                input: context.input.clone(),
+                status: HumanTaskStatus::Created,
+                due_unix_ms: context.deadline_unix_ms,
+                version: 0,
+                result: None,
+            };
+            let record = match store.get(&task_id).await.map_err(NodeError::Failed)? {
+                Some(existing) => existing,
+                None => store.create(record).await.map_err(NodeError::Failed)?,
+            };
+            if record.status == HumanTaskStatus::Cancelled {
+                return Ok(NodeOutcome::Cancelled);
+            }
+            if record.status == HumanTaskStatus::Expired {
+                return Ok(NodeOutcome::Failed(
+                    parrot_orchestration_core::NodeFailure {
+                        code: "workflow.human_task.expired".into(),
+                        message: task_id,
+                        retryable: false,
+                    },
+                ));
+            }
+            if let Some(result) = record.result {
+                return Ok(NodeOutcome::Completed {
+                    output: result,
+                    state_patch: None,
+                });
+            }
+        }
         Ok(NodeOutcome::Waiting(WaitHandle {
             key: task_id,
             reason: "human task approval required".into(),
@@ -370,15 +901,16 @@ impl WorkflowVersionRegistry {
 
 impl WorkflowRuntime {
     pub fn new(
-        definition: WorkflowDefinition,
+        mut definition: WorkflowDefinition,
         registry: NodeRegistry,
     ) -> Result<Self, RuntimeError> {
-        definition
-            .validate()
+        let lowered = definition
+            .lower()
             .map_err(|error| RuntimeError::NodeFailed {
                 node: definition.id.clone(),
                 message: error.to_string(),
             })?;
+        definition.flow = lowered;
         Ok(Self {
             runtime: InlineRuntime::new(
                 "workflow",
@@ -452,6 +984,31 @@ impl WorkflowRuntime {
             .run_with_cancel_and_budget_context(run_id, input, cancellation, false, budget, context)
             .await
     }
+
+    /// Context-aware workflow admission with a durable checkpoint boundary.
+    /// This entry point is useful for workflow schedulers that need tenant and
+    /// deadline propagation while retaining claim recovery semantics.
+    pub async fn run_with_cancel_and_budget_context_and_checkpoint(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        budget: BudgetSnapshot,
+        context: RunContextOverrides,
+        store: Arc<dyn CheckpointStore>,
+    ) -> Result<parrot_orchestration_runtime::RunResult, RuntimeError> {
+        self.runtime
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                run_id,
+                input,
+                cancellation,
+                false,
+                budget,
+                context,
+                store,
+            )
+            .await
+    }
 }
 
 pub fn workflow_registry(activity: Arc<dyn NodeExecutor>) -> NodeRegistry {
@@ -463,12 +1020,14 @@ pub fn workflow_registry(activity: Arc<dyn NodeExecutor>) -> NodeRegistry {
             Arc::new(WaitEventNode {
                 event_type: "event".into(),
                 correlation_key: "default".into(),
+                inbox: None,
             }),
         )
         .with_executor(
             HUMAN_TASK,
             Arc::new(HumanTaskNode {
                 task_id: "task".into(),
+                store: None,
             }),
         )
         .with_executor(COMPENSATION, Arc::new(CompensationNode::new(activity)))
@@ -484,6 +1043,47 @@ pub fn workflow_registry_with_timer_store(
     )
 }
 
+/// Builds a workflow registry with all durable workflow resources wired in.
+/// The stores are deliberately injected so an application can use the same
+/// durable service as orchestration runtime or provide a dedicated tenant
+/// scoped implementation.
+pub fn workflow_registry_with_durable_stores(
+    activity: Arc<dyn NodeExecutor>,
+    timer_store: Arc<dyn TimerStore>,
+    inbox: Arc<dyn ExternalEventInbox>,
+    human_tasks: Arc<dyn HumanTaskStore>,
+    compensation_stack: Arc<dyn CompensationStack>,
+) -> NodeRegistry {
+    NodeRegistry::default()
+        .with_executor(
+            ACTIVITY,
+            Arc::new(
+                ActivityNode::new(activity.clone())
+                    .with_compensation_stack(compensation_stack.clone()),
+            ),
+        )
+        .with_executor(
+            TIMER,
+            Arc::new(TimerNode::default().with_timer_store(timer_store)),
+        )
+        .with_executor(
+            WAIT_EVENT,
+            Arc::new(WaitEventNode {
+                event_type: "event".into(),
+                correlation_key: "default".into(),
+                inbox: Some(inbox),
+            }),
+        )
+        .with_executor(
+            HUMAN_TASK,
+            Arc::new(HumanTaskNode {
+                task_id: "task".into(),
+                store: Some(human_tasks),
+            }),
+        )
+        .with_executor(COMPENSATION, Arc::new(CompensationNode::new(activity)))
+}
+
 /// Builds the standard workflow registry and binds a child workflow as a
 /// first-class `workflow.subflow` node. The child runtime can share the same
 /// registry or use a dedicated runtime chosen by the application.
@@ -492,6 +1092,17 @@ pub fn workflow_registry_with_subflow(
     subflow: Arc<WorkflowRuntime>,
 ) -> NodeRegistry {
     workflow_registry(activity).with_executor(SUBFLOW, Arc::new(SubflowNode::new(subflow)))
+}
+
+pub fn workflow_registry_with_subflow_store(
+    activity: Arc<dyn NodeExecutor>,
+    subflow: Arc<WorkflowRuntime>,
+    relationships: Arc<dyn SubflowStore>,
+) -> NodeRegistry {
+    workflow_registry(activity).with_executor(
+        SUBFLOW,
+        Arc::new(SubflowNode::new(subflow).with_relationship_store(relationships)),
+    )
 }
 
 fn now_unix_ms() -> u64 {
@@ -509,7 +1120,12 @@ mod tests {
         SchemaSource, TransitionSpec,
     };
     use parrot_orchestration_runtime::{
-        CheckpointStatus, MemoryCheckpointStore, MemoryIdempotencyStore, MemoryTimerStore,
+        CheckpointStatus, CheckpointStore, DurableError, MemoryCheckpointStore,
+        MemoryIdempotencyStore, MemoryTimerStore, RunCheckpoint,
+    };
+    use parrot_workflow_core::{
+        ActivitySpec, ExternalEvent, ExternalEventClaim, ExternalEventInbox, RetryPolicy,
+        SubflowSpec,
     };
     use std::collections::BTreeMap;
 
@@ -525,6 +1141,101 @@ mod tests {
                 output: context.input,
                 state_patch: None,
             })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingInbox {
+        events: Arc<tokio_orchestration::sync::RwLock<Vec<ExternalEvent>>>,
+        claims: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, ExternalEventClaim>>>,
+    }
+
+    #[async_trait]
+    impl ExternalEventInbox for RecordingInbox {
+        async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
+            let mut events = self.events.write().await;
+            if !events
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                events.push(event);
+            }
+            Ok(())
+        }
+
+        async fn take(
+            &self,
+            tenant_id: &str,
+            event_type: &str,
+            correlation_key: &str,
+        ) -> Result<Option<ExternalEvent>, String> {
+            let mut events = self.events.write().await;
+            Ok(events
+                .iter()
+                .position(|event| {
+                    event.tenant_id == tenant_id
+                        && event.event_type == event_type
+                        && event.correlation_key == correlation_key
+                })
+                .map(|index| events.remove(index)))
+        }
+
+        async fn claim(
+            &self,
+            tenant_id: &str,
+            event_type: &str,
+            correlation_key: &str,
+        ) -> Result<Option<ExternalEventClaim>, String> {
+            let Some(event) = self.take(tenant_id, event_type, correlation_key).await? else {
+                return Ok(None);
+            };
+            let claim = ExternalEventClaim {
+                claim_id: format!("{}:{}", event.tenant_id, event.event_id),
+                event,
+                expires_unix_ms: u64::MAX,
+            };
+            self.claims
+                .write()
+                .await
+                .insert(claim.claim_id.clone(), claim.clone());
+            Ok(Some(claim))
+        }
+
+        async fn ack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+            self.claims.write().await.remove(&claim.claim_id);
+            Ok(())
+        }
+
+        async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+            self.claims.write().await.remove(&claim.claim_id);
+            self.publish(claim.event.clone()).await
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FailingCheckpointStore;
+
+    #[async_trait]
+    impl CheckpointStore for FailingCheckpointStore {
+        async fn load(&self, _run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            Ok(None)
+        }
+
+        async fn save(&self, _checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+            Err(DurableError::Store(
+                "checkpoint write intentionally failed".into(),
+            ))
+        }
+
+        async fn compare_and_set(
+            &self,
+            _run_id: &str,
+            _expected_version: u64,
+            _checkpoint: RunCheckpoint,
+        ) -> Result<(), DurableError> {
+            Err(DurableError::Store(
+                "checkpoint write intentionally failed".into(),
+            ))
         }
     }
 
@@ -550,6 +1261,51 @@ mod tests {
             max_attempts: 1,
             required_capabilities: Default::default(),
             metadata: BTreeMap::new(),
+        }
+    }
+
+    fn wait_event_definition() -> WorkflowDefinition {
+        WorkflowDefinition {
+            id: "wait-event-flow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "wait-event-flow".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node(
+                    "wait",
+                    WAIT_EVENT,
+                    OrchestrationValue::Map(BTreeMap::from([
+                        ("event_type".into(), OrchestrationValue::text("order.paid")),
+                        (
+                            "correlation_key".into(),
+                            OrchestrationValue::text("order-1"),
+                        ),
+                    ])),
+                )],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        }
+    }
+
+    fn paid_event() -> ExternalEvent {
+        ExternalEvent {
+            event_id: "event-commit-1".into(),
+            tenant_id: "tenant".into(),
+            event_type: "order.paid".into(),
+            correlation_key: "order-1".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "payments".into(),
         }
     }
 
@@ -579,6 +1335,7 @@ mod tests {
             timers: Vec::new(),
             wait_events: Vec::new(),
             human_tasks: Vec::new(),
+            subflows: Vec::new(),
             compensation: BTreeMap::new(),
         };
         let workflow =
@@ -588,6 +1345,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("ok"));
+    }
+
+    #[test]
+    fn workflow_resources_lower_to_runtime_nodes() {
+        let definition = WorkflowDefinition {
+            id: "lowered".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "lowered".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("existing", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: vec![ActivitySpec {
+                id: "declared-activity".into(),
+                name: "charge".into(),
+                input: OrchestrationValue::text("x"),
+                retry_policy: RetryPolicy {
+                    max_attempts: 3,
+                    backoff_ms: 10,
+                },
+                compensation: None,
+            }],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![SubflowSpec {
+                id: "declared-subflow".into(),
+                workflow_id: "child-workflow".into(),
+                workflow_version: 7,
+                input: Some(OrchestrationValue::text("child-input")),
+            }],
+            compensation: BTreeMap::new(),
+        };
+        let lowered = definition.lower().unwrap();
+        let activity = lowered.node("declared-activity").unwrap();
+        assert_eq!(activity.kind, ACTIVITY);
+        assert_eq!(activity.max_attempts, 3);
+        let subflow = lowered.node("declared-subflow").unwrap();
+        assert_eq!(subflow.kind, SUBFLOW);
+        let OrchestrationValue::Map(config) = &subflow.config else {
+            panic!("subflow lowering must preserve target config");
+        };
+        assert_eq!(
+            config.get("workflow_id"),
+            Some(&OrchestrationValue::text("child-workflow"))
+        );
+        assert_eq!(
+            config.get("workflow_version"),
+            Some(&OrchestrationValue::text("7"))
+        );
+    }
+
+    #[test]
+    fn workflow_rejects_invalid_subflow_target() {
+        let definition = WorkflowDefinition {
+            id: "invalid-subflow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "invalid-subflow".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("existing", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: vec![SubflowSpec {
+                id: "broken".into(),
+                workflow_id: String::new(),
+                workflow_version: 0,
+                input: None,
+            }],
+            compensation: BTreeMap::new(),
+        };
+        assert!(matches!(
+            definition.lower(),
+            Err(parrot_workflow_core::WorkflowError::InvalidSubflow { id }) if id == "broken"
+        ));
     }
 
     #[tokio_orchestration::test]
@@ -617,6 +1462,7 @@ mod tests {
             timers: Vec::new(),
             wait_events: Vec::new(),
             human_tasks: Vec::new(),
+            subflows: Vec::new(),
             compensation: BTreeMap::new(),
         };
         let workflow = WorkflowRuntime::new(
@@ -637,15 +1483,16 @@ mod tests {
             .await;
         assert!(matches!(waiting, Err(RuntimeError::Waiting { .. })));
         let due = timer_store
-            .due(u64::MAX)
+            .claim_due(u64::MAX, "workflow-test".into(), 1_000)
             .await
             .expect("timer delivery should succeed");
         assert_eq!(due.len(), 1);
+        timer_store.ack(&due[0]).await.unwrap();
         let result = workflow
             .resolve_durable(
                 "durable-timer-resolution",
                 "durable-timer-run",
-                due[0].timer_id.clone(),
+                due[0].timer.timer_id.clone(),
                 OrchestrationValue::text("after"),
                 checkpoints,
                 idempotency,
@@ -674,6 +1521,7 @@ mod tests {
             timers: Vec::new(),
             wait_events: Vec::new(),
             human_tasks: Vec::new(),
+            subflows: Vec::new(),
             compensation: BTreeMap::new(),
         };
         let workflow = Arc::new(
@@ -711,6 +1559,8 @@ mod tests {
             flow_id: "versioned-flow".into(),
             flow_version: 1,
             state: parrot_orchestration_core::RunState::new(OrchestrationValue::text("value")),
+            checkpoint_version: 0,
+            fencing_token: 0,
             output: None,
             steps: 3,
             completed: false,
@@ -736,10 +1586,89 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn external_event_ack_happens_after_checkpoint_commit() {
+        let inbox = Arc::new(RecordingInbox::default());
+        inbox.publish(paid_event()).await.unwrap();
+        let workflow = WorkflowRuntime::new(
+            wait_event_definition(),
+            workflow_registry_with_durable_stores(
+                Arc::new(Identity),
+                Arc::new(MemoryTimerStore::default()),
+                inbox.clone(),
+                Arc::new(parrot_workflow_core::MemoryHumanTaskStore::default()),
+                Arc::new(parrot_workflow_core::MemoryCompensationStack::default()),
+            ),
+        )
+        .unwrap();
+        let result = workflow
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "event-commit-run",
+                OrchestrationValue::text("before"),
+                &CancellationHandle::new(),
+                BudgetSnapshot::new(100, 10_000),
+                RunContextOverrides {
+                    tenant_id: "tenant".into(),
+                    ..Default::default()
+                },
+                Arc::new(MemoryCheckpointStore::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("paid"));
+        assert!(inbox.claims.read().await.is_empty());
+        assert!(inbox
+            .take("tenant", "order.paid", "order-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn external_event_claim_is_returned_when_checkpoint_commit_fails() {
+        let inbox = Arc::new(RecordingInbox::default());
+        inbox.publish(paid_event()).await.unwrap();
+        let workflow = WorkflowRuntime::new(
+            wait_event_definition(),
+            workflow_registry_with_durable_stores(
+                Arc::new(Identity),
+                Arc::new(MemoryTimerStore::default()),
+                inbox.clone(),
+                Arc::new(parrot_workflow_core::MemoryHumanTaskStore::default()),
+                Arc::new(parrot_workflow_core::MemoryCompensationStack::default()),
+            ),
+        )
+        .unwrap();
+        let result = workflow
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "event-abort-run",
+                OrchestrationValue::text("before"),
+                &CancellationHandle::new(),
+                BudgetSnapshot::new(100, 10_000),
+                RunContextOverrides {
+                    tenant_id: "tenant".into(),
+                    ..Default::default()
+                },
+                Arc::new(FailingCheckpointStore),
+            )
+            .await;
+        assert!(matches!(result, Err(RuntimeError::NodeFailed { .. })));
+        assert!(inbox.claims.read().await.is_empty());
+        assert_eq!(
+            inbox
+                .take("tenant", "order.paid", "order-1")
+                .await
+                .unwrap()
+                .map(|event| event.event_id),
+            Some("event-commit-1".into())
+        );
+    }
+
+    #[tokio_orchestration::test]
     async fn wait_event_uses_node_configuration() {
         let wait_node = WaitEventNode {
             event_type: "default".into(),
             correlation_key: "default".into(),
+            inbox: None,
         };
         let context = NodeContext {
             application_id: "workflow".into(),
@@ -774,7 +1703,19 @@ mod tests {
         );
         let outcome = wait_node.execute(&spec, context).await.unwrap();
         assert!(
-            matches!(outcome, NodeOutcome::Waiting(WaitHandle { key, .. }) if key == "order-1")
+            matches!(outcome, NodeOutcome::Waiting(WaitHandle { key, .. }) if key == "wait:approved:order-1")
+        );
+    }
+
+    #[test]
+    fn wait_event_keys_are_unique_across_event_types_and_nodes() {
+        assert_ne!(
+            WaitEventNode::wait_key("wait-a", "order.paid", "order-1"),
+            WaitEventNode::wait_key("wait-a", "order.cancelled", "order-1")
+        );
+        assert_ne!(
+            WaitEventNode::wait_key("wait-a", "order.paid", "order-1"),
+            WaitEventNode::wait_key("wait-b", "order.paid", "order-1")
         );
     }
 
@@ -812,6 +1753,7 @@ mod tests {
 
         let human = HumanTaskNode {
             task_id: "fallback-task".into(),
+            store: None,
         };
         let outcome = human
             .execute(
@@ -834,6 +1776,134 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn compensation_runner_executes_lifo_and_supports_continue_policy() {
+        let stack = Arc::new(parrot_workflow_core::MemoryCompensationStack::default());
+        for (sequence, id) in [(1, "undo-a"), (2, "undo-b")] {
+            stack
+                .push(
+                    "run",
+                    CompensationEntry {
+                        source_activity_id: id.into(),
+                        compensation_node_id: id.into(),
+                        input: OrchestrationValue::Integer(sequence),
+                        completed_sequence: sequence as u64,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let runner = CompensationRunner::new(stack.clone(), Arc::new(Identity));
+        let context = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "compensate".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::Null,
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let report = runner
+            .run(
+                "run",
+                context,
+                &CancellationHandle::new(),
+                CompensationFailurePolicy::Continue,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.attempted, 2);
+        assert!(report.failures.is_empty());
+        assert!(stack.pop("run").await.unwrap().is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn waiting_nodes_claim_inbox_events_and_human_task_results() {
+        let context = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "wait".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::Null,
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let inbox = Arc::new(parrot_workflow_core::MemoryExternalEventInbox::default());
+        inbox
+            .publish(parrot_workflow_core::ExternalEvent {
+                event_id: "event-1".into(),
+                tenant_id: "tenant".into(),
+                event_type: "order.paid".into(),
+                correlation_key: "order-1".into(),
+                payload: OrchestrationValue::text("paid"),
+                occurred_unix_ms: 1,
+                source: "payments".into(),
+            })
+            .await
+            .unwrap();
+        let wait = WaitEventNode {
+            event_type: "order.paid".into(),
+            correlation_key: "order-1".into(),
+            inbox: Some(inbox),
+        };
+        assert!(matches!(
+            wait.execute(&node("wait", WAIT_EVENT, OrchestrationValue::Null), context.clone())
+                .await
+                .unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("paid")
+        ));
+
+        let store = Arc::new(parrot_workflow_core::MemoryHumanTaskStore::default());
+        let human = HumanTaskNode {
+            task_id: "approval".into(),
+            store: Some(store.clone()),
+        };
+        let task = node(
+            "approval",
+            HUMAN_TASK,
+            OrchestrationValue::Map(BTreeMap::from([
+                ("task_id".into(), OrchestrationValue::text("approval")),
+                ("assignee".into(), OrchestrationValue::text("alice")),
+            ])),
+        );
+        assert!(matches!(
+            human.execute(&task, context.clone()).await.unwrap(),
+            NodeOutcome::Waiting(_)
+        ));
+        store
+            .complete(
+                "approval",
+                "tenant",
+                "alice",
+                0,
+                parrot_workflow_core::HumanTaskDecision::Approve {
+                    output: OrchestrationValue::text("approved"),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            human.execute(&task, context).await.unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("approved")
+        ));
+    }
+
+    #[tokio_orchestration::test]
     async fn subflow_node_runs_a_child_workflow() {
         let child_definition = WorkflowDefinition {
             id: "child-flow".into(),
@@ -852,11 +1922,13 @@ mod tests {
             timers: Vec::new(),
             wait_events: Vec::new(),
             human_tasks: Vec::new(),
+            subflows: Vec::new(),
             compensation: BTreeMap::new(),
         };
         let child = Arc::new(
             WorkflowRuntime::new(child_definition, workflow_registry(Arc::new(Identity))).unwrap(),
         );
+        let relationships = Arc::new(parrot_workflow_core::MemorySubflowStore::default());
         let parent_definition = WorkflowDefinition {
             id: "parent-flow".into(),
             version: 1,
@@ -874,11 +1946,12 @@ mod tests {
             timers: Vec::new(),
             wait_events: Vec::new(),
             human_tasks: Vec::new(),
+            subflows: Vec::new(),
             compensation: BTreeMap::new(),
         };
         let parent = WorkflowRuntime::new(
             parent_definition,
-            workflow_registry_with_subflow(Arc::new(Identity), child),
+            workflow_registry_with_subflow_store(Arc::new(Identity), child, relationships.clone()),
         )
         .unwrap();
         let result = parent
@@ -886,5 +1959,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("nested"));
+        let relationship = relationships
+            .get("parent-run/subflow/child")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relationship.status, SubflowStatus::Completed);
+        assert_eq!(
+            relationship.result,
+            Some(OrchestrationValue::text("nested"))
+        );
     }
 }

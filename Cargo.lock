@@ -2101,6 +2101,7 @@ dependencies = [
  "parrot-agent-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2303,8 +2304,13 @@ dependencies = [
 name = "parrot-decision-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "parrot-orchestration-core",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2313,10 +2319,15 @@ name = "parrot-decision-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parrot-decision-core",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
+ "ring",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2358,6 +2369,7 @@ dependencies = [
 name = "parrot-fsm-core"
 version = "0.1.2"
 dependencies = [
+ "libc",
  "parking_lot",
  "rand 0.8.8",
  "rand_chacha",
@@ -2365,6 +2377,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -2420,6 +2433,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "parrot-agent-core",
+ "parrot-agent-durable",
+ "parrot-agent-mcp",
  "parrot-agent-runtime",
  "parrot-decision-core",
  "parrot-decision-runtime",
@@ -2447,11 +2462,31 @@ name = "parrot-orchestration-durable"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-workflow-core",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-orchestration-fsm-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "parrot-decision-core",
+ "parrot-fsm-actor",
+ "parrot-fsm-core",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2462,10 +2497,14 @@ version = "0.1.0"
 dependencies = [
  "actix",
  "async-trait",
+ "futures",
  "parrot-actor",
  "parrot-api",
+ "parrot-api-derive",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
+ "parrot-remote",
+ "rcgen",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -2479,6 +2518,23 @@ dependencies = [
  "futures",
  "parrot-orchestration-core",
  "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-orchestration-scheme-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-scheme",
+ "parrot-scheme-rust",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2624,9 +2680,11 @@ dependencies = [
 name = "parrot-workflow-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "parrot-orchestration-core",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

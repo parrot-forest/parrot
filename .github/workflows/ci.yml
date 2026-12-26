@@ -703,11 +703,192 @@ jobs:
           python3 -B scripts/check_scheme_matrix.py
           --profile "${{ matrix.profile }}" --features "${{ matrix.features }}"
           --output "$RUNNER_TEMP/scheme.json"
+      - name: Run the external orchestration Scheme consumer fixture
+        run: cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --all-targets --no-fail-fast
       - uses: actions/upload-artifact@v4
         with:
           name: scheme-${{ matrix.os }}-${{ matrix.profile }}-${{ matrix.features }}
           path: ${{ runner.temp }}/scheme.json
           if-no-files-found: error
+
+  fsm-orchestration-contracts:
+    name: Real FSM Actor orchestration consumer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the external FSM orchestration consumer fixture
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked --manifest-path integration/parrot-fsm-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Check the fixture with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked --manifest-path integration/parrot-fsm-orchestration/Cargo.toml --all-targets -- -D warnings
+
+  actor-orchestration-federation:
+    name: Actor orchestration process federation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the external Actor orchestration process fixture
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked --manifest-path integration/parrot-actor-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Check the process fixture with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked --manifest-path integration/parrot-actor-orchestration/Cargo.toml --all-targets -- -D warnings
+
+  fsm-orchestration-process-federation:
+    name: FSM orchestration process federation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the external FSM process-federation fixture
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked --manifest-path integration/parrot-fsm-process-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Check the FSM process fixture with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked --manifest-path integration/parrot-fsm-process-orchestration/Cargo.toml --all-targets -- -D warnings
+
+  mcp-orchestration-consumer:
+    name: MCP orchestration external consumer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the external MCP HTTP consumer fixture
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked --manifest-path integration/parrot-mcp-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Check the MCP consumer with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked --manifest-path integration/parrot-mcp-orchestration/Cargo.toml --all-targets -- -D warnings
+
+  orchestration-postgres-durable:
+    name: Orchestration PostgreSQL durable contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: parrot
+          POSTGRES_USER: parrot
+          POSTGRES_DB: orchestration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U parrot -d orchestration"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL transaction, fencing and recovery contracts
+        env:
+          PARROT_ORCHESTRATION_DATABASE_URL: postgres://parrot:parrot@127.0.0.1:5432/orchestration
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
+      - name: Check PostgreSQL durable contracts with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked -p parrot-orchestration-durable --features postgres --test postgres -- -D warnings
+
+  orchestration-company-durable-service:
+    name: Company Durable Service external consumer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the external Durable Service process
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo build --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --bin durable_service
+      - name: Run company Durable Service process conformance
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Check the external Durable Service consumer with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets -- -D warnings
 
   rust-dependency-security:
     name: Locked Rust dependency security

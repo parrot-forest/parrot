@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 description = "Workflow application contracts for Parrot orchestration"
 
 [dependencies]
+async-trait = { workspace = true }
 parrot-orchestration-core = { version = "0.1.0", path = "../../parrot-orchestration/parrot-orchestration-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }
+tokio-orchestration = { workspace = true }

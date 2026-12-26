@@ -1,0 +1,20 @@
+[package]
+name = "parrot-actor-orchestration-integration"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+# External consumer and process-federation fixture. It is deliberately outside
+# the workspace so only public adapter and remote APIs are exercised.
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
+parrot-orchestration-parrot-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter", features = ["remote"] }
+parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parrot-orchestration-runtime" }
+parrot-remote = { version = "0.1", path = "../../crates/parrot-remote" }
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"

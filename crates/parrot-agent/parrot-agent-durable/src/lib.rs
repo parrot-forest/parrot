@@ -10,6 +10,103 @@ use thiserror::Error;
 mod journal;
 pub use journal::{Journal, JournalStatus, RunJournal};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChildRunStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildRunRecord {
+    pub child_run_id: String,
+    pub parent_run_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub status: ChildRunStatus,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub result: Option<AgentValue>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChildRunAdmission {
+    Created(ChildRunRecord),
+    Existing(ChildRunRecord),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChildRunEnvelope {
+    record: ChildRunRecord,
+    revision: u64,
+}
+
+/// Durable relationship ledger for an orchestration-owned Agent child run.
+/// The child id is the idempotency key, so retrying admission cannot create a
+/// second child execution for the same parent node step.
+#[async_trait]
+pub trait ChildRunStore: Send + Sync {
+    async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError>;
+
+    /// Atomically reports whether this caller created the relationship record
+    /// or found an existing child. Durable implementations should override
+    /// this method under their admission lock. The default preserves source
+    /// compatibility for legacy stores while they migrate.
+    async fn admit_with_status(
+        &self,
+        record: ChildRunRecord,
+    ) -> Result<ChildRunAdmission, StoreError> {
+        if let Some(existing) = self.get(&record.child_run_id).await? {
+            return Ok(ChildRunAdmission::Existing(existing));
+        }
+        Ok(ChildRunAdmission::Created(self.admit(record).await?))
+    }
+
+    async fn update(&self, record: ChildRunRecord) -> Result<(), StoreError>;
+    async fn get(&self, child_run_id: &str) -> Result<Option<ChildRunRecord>, StoreError>;
+
+    /// Returns the monotonic revision maintained by the relationship ledger.
+    /// The revision is stored separately from the public record so existing
+    /// JSON records and source-level `ChildRunRecord` literals remain
+    /// compatible.
+    async fn revision(&self, _child_run_id: &str) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    /// Updates a child record only if the caller still owns the revision it
+    /// observed at admission. Durable implementations must override this
+    /// method with one lock/CAS boundary. The default keeps external legacy
+    /// stores source-compatible while they migrate to the stronger contract.
+    async fn update_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        let actual = self.revision(&record.child_run_id).await?;
+        if actual != expected_revision {
+            return Err(StoreError::VersionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        self.update(record).await?;
+        Ok(actual.saturating_add(1))
+    }
+
+    /// Quarantines a terminal Completed record whose persisted payload fails
+    /// the current adapter admission contract. This is the only allowed
+    /// terminal-to-terminal correction. It remains fenced by the same
+    /// revision CAS as normal child updates.
+    async fn quarantine_completed_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        self.update_if_revision(record, expected_revision).await
+    }
+}
+
 /// Composition boundary for an external checkpoint/event/idempotency service.
 /// Each backend can use its own transaction, authentication and retry policy.
 #[derive(Clone)]
@@ -112,6 +209,183 @@ pub struct MemoryStore {
     checkpoints: Arc<Mutex<BTreeMap<String, Checkpoint>>>,
     events: Arc<Mutex<BTreeMap<String, Vec<AgentEvent>>>>,
     runs: Arc<Mutex<BTreeMap<String, Journal>>>,
+    child_runs: Arc<Mutex<BTreeMap<String, ChildRunRecord>>>,
+    child_revisions: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+#[async_trait]
+impl ChildRunStore for MemoryStore {
+    async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
+        let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
+        if let Some(existing) = child_runs.get(&record.child_run_id) {
+            if existing.parent_run_id != record.parent_run_id
+                || existing.node_id != record.node_id
+                || existing.step_id != record.step_id
+            {
+                return Err(StoreError::Failure("child run identity conflict".into()));
+            }
+            return Ok(existing.clone());
+        }
+        child_runs.insert(record.child_run_id.clone(), record.clone());
+        self.child_revisions
+            .lock()
+            .expect("child revision mutex poisoned")
+            .entry(record.child_run_id.clone())
+            .or_insert(0);
+        Ok(record)
+    }
+
+    async fn admit_with_status(
+        &self,
+        record: ChildRunRecord,
+    ) -> Result<ChildRunAdmission, StoreError> {
+        let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
+        if let Some(existing) = child_runs.get(&record.child_run_id) {
+            ensure_child_identity(existing, &record)?;
+            return Ok(ChildRunAdmission::Existing(existing.clone()));
+        }
+        child_runs.insert(record.child_run_id.clone(), record.clone());
+        self.child_revisions
+            .lock()
+            .expect("child revision mutex poisoned")
+            .entry(record.child_run_id.clone())
+            .or_insert(0);
+        Ok(ChildRunAdmission::Created(record))
+    }
+
+    async fn update(&self, record: ChildRunRecord) -> Result<(), StoreError> {
+        let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
+        let existing = child_runs
+            .get_mut(&record.child_run_id)
+            .ok_or_else(|| StoreError::NotFound(record.child_run_id.clone()))?;
+        if existing.parent_run_id != record.parent_run_id
+            || existing.node_id != record.node_id
+            || existing.step_id != record.step_id
+        {
+            return Err(StoreError::Failure("child run identity conflict".into()));
+        }
+        if is_terminal_child_status(&existing.status) && existing.status != record.status {
+            return Err(StoreError::Failure(
+                "terminal child run status cannot regress".into(),
+            ));
+        }
+        *existing = record;
+        let child_id = existing.child_run_id.clone();
+        let mut revisions = self
+            .child_revisions
+            .lock()
+            .expect("child revision mutex poisoned");
+        let next = revisions
+            .get(&child_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        revisions.insert(child_id, next);
+        Ok(())
+    }
+
+    async fn get(&self, child_run_id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
+        Ok(self
+            .child_runs
+            .lock()
+            .expect("child run mutex poisoned")
+            .get(child_run_id)
+            .cloned())
+    }
+
+    async fn revision(&self, child_run_id: &str) -> Result<u64, StoreError> {
+        Ok(self
+            .child_revisions
+            .lock()
+            .expect("child revision mutex poisoned")
+            .get(child_run_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    async fn update_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
+        let mut revisions = self
+            .child_revisions
+            .lock()
+            .expect("child revision mutex poisoned");
+        let existing = child_runs
+            .get_mut(&record.child_run_id)
+            .ok_or_else(|| StoreError::NotFound(record.child_run_id.clone()))?;
+        let actual = revisions.get(&record.child_run_id).copied().unwrap_or(0);
+        if actual != expected_revision {
+            return Err(StoreError::VersionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        ensure_child_identity(existing, &record)?;
+        if is_terminal_child_status(&existing.status) && existing.status != record.status {
+            return Err(StoreError::Failure(
+                "terminal child run status cannot regress".into(),
+            ));
+        }
+        *existing = record;
+        let next = actual.saturating_add(1);
+        revisions.insert(existing.child_run_id.clone(), next);
+        Ok(next)
+    }
+
+    async fn quarantine_completed_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
+        let existing = child_runs
+            .get_mut(&record.child_run_id)
+            .ok_or_else(|| StoreError::NotFound(record.child_run_id.clone()))?;
+        ensure_child_identity(existing, &record)?;
+        let mut revisions = self
+            .child_revisions
+            .lock()
+            .expect("child revision mutex poisoned");
+        let actual = *revisions.get(&record.child_run_id).unwrap_or(&0);
+        if actual != expected_revision {
+            return Err(StoreError::VersionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        if existing.status != ChildRunStatus::Completed || record.status != ChildRunStatus::Failed {
+            return Err(StoreError::Failure(
+                "only a completed child can be quarantined as failed".into(),
+            ));
+        }
+        *existing = record;
+        let next = actual.saturating_add(1);
+        revisions.insert(existing.child_run_id.clone(), next);
+        Ok(next)
+    }
+}
+
+fn is_terminal_child_status(status: &ChildRunStatus) -> bool {
+    matches!(
+        status,
+        ChildRunStatus::Completed | ChildRunStatus::Failed | ChildRunStatus::Cancelled
+    )
+}
+
+fn ensure_child_identity(
+    existing: &ChildRunRecord,
+    record: &ChildRunRecord,
+) -> Result<(), StoreError> {
+    if existing.parent_run_id != record.parent_run_id
+        || existing.node_id != record.node_id
+        || existing.step_id != record.step_id
+    {
+        return Err(StoreError::Failure("child run identity conflict".into()));
+    }
+    Ok(())
 }
 
 /// Crash-safe single-host JSON store. Each logical record is replaced through
@@ -433,6 +707,166 @@ impl IdempotencyStore for FileStore {
             .read_json::<BTreeMap<String, FileIdempotencyEntry>>(&path)?
             .get(key)
             .and_then(|entry| entry.result.clone()))
+    }
+}
+
+#[async_trait]
+impl ChildRunStore for FileStore {
+    async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        if path.exists() {
+            let (existing, _) = self.read_child_record(&path)?;
+            ensure_child_identity(&existing, &record)?;
+            return Ok(existing);
+        }
+        self.write_child_record(&path, &record, 0)?;
+        Ok(record)
+    }
+
+    async fn admit_with_status(
+        &self,
+        record: ChildRunRecord,
+    ) -> Result<ChildRunAdmission, StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        if path.exists() {
+            let (existing, _) = self.read_child_record(&path)?;
+            ensure_child_identity(&existing, &record)?;
+            return Ok(ChildRunAdmission::Existing(existing));
+        }
+        self.write_child_record(&path, &record, 0)?;
+        Ok(ChildRunAdmission::Created(record))
+    }
+
+    async fn update(&self, record: ChildRunRecord) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        let (existing, revision) = self.read_child_record(&path)?;
+        ensure_child_identity(&existing, &record)?;
+        if is_terminal_child_status(&existing.status) && existing.status != record.status {
+            return Err(StoreError::Failure(
+                "terminal child run status cannot regress".into(),
+            ));
+        }
+        self.write_child_record(&path, &record, revision.saturating_add(1))
+    }
+
+    async fn get(&self, child_run_id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
+        let path = self.path("child-run", child_run_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        self.read_child_record(&path)
+            .map(|(record, _)| Some(record))
+    }
+
+    async fn revision(&self, child_run_id: &str) -> Result<u64, StoreError> {
+        let path = self.revision_path(child_run_id);
+        let child_path = self.path("child-run", child_run_id);
+        if child_path.exists() {
+            return self
+                .read_child_record(&child_path)
+                .map(|(_, revision)| revision);
+        }
+        if path.exists() {
+            self.read_json(&path)
+        } else {
+            Ok(0)
+        }
+    }
+
+    async fn update_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        let (existing, actual) = self.read_child_record(&path)?;
+        ensure_child_identity(&existing, &record)?;
+        if actual != expected_revision {
+            return Err(StoreError::VersionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        if is_terminal_child_status(&existing.status) && existing.status != record.status {
+            return Err(StoreError::Failure(
+                "terminal child run status cannot regress".into(),
+            ));
+        }
+        let next = actual.saturating_add(1);
+        self.write_child_record(&path, &record, next)?;
+        Ok(next)
+    }
+
+    async fn quarantine_completed_if_revision(
+        &self,
+        record: ChildRunRecord,
+        expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        let (existing, actual) = self.read_child_record(&path)?;
+        ensure_child_identity(&existing, &record)?;
+        if actual != expected_revision {
+            return Err(StoreError::VersionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        if existing.status != ChildRunStatus::Completed || record.status != ChildRunStatus::Failed {
+            return Err(StoreError::Failure(
+                "only a completed child can be quarantined as failed".into(),
+            ));
+        }
+        let next = actual.saturating_add(1);
+        self.write_child_record(&path, &record, next)?;
+        Ok(next)
+    }
+}
+
+impl FileStore {
+    fn revision_path(&self, child_run_id: &str) -> PathBuf {
+        self.path("child-run-revision", child_run_id)
+    }
+
+    fn read_child_record(&self, path: &Path) -> Result<(ChildRunRecord, u64), StoreError> {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        if let Ok(envelope) = serde_json::from_slice::<ChildRunEnvelope>(&bytes) {
+            return Ok((envelope.record, envelope.revision));
+        }
+        let record = serde_json::from_slice::<ChildRunRecord>(&bytes)
+            .map_err(|error| StoreError::Failure(error.to_string()))?;
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .strip_prefix("child-run-")
+            .unwrap_or_default();
+        let revision_path = path.with_file_name(format!("child-run-revision-{stem}.json"));
+        let revision = if revision_path.exists() {
+            self.read_json::<u64>(&revision_path)?
+        } else {
+            0
+        };
+        Ok((record, revision))
+    }
+
+    fn write_child_record(
+        &self,
+        path: &Path,
+        record: &ChildRunRecord,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.write_json(
+            path,
+            &ChildRunEnvelope {
+                record: record.clone(),
+                revision,
+            },
+        )
     }
 }
 

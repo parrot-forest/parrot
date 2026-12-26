@@ -1,7 +1,16 @@
 //! Deterministic decision contracts built on the orchestration value model.
 
-use parrot_orchestration_core::{OrchestrationValue, SchemaDescriptor};
+use parrot_orchestration_core::{BudgetSnapshot, OrchestrationValue, SchemaDescriptor};
+use serde::de::DeserializeOwned;
+use sha2::Digest;
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Predicate {
@@ -10,8 +19,33 @@ pub enum Predicate {
         path: String,
         value: OrchestrationValue,
     },
+    LessThan {
+        path: String,
+        value: OrchestrationValue,
+    },
+    GreaterThan {
+        path: String,
+        value: OrchestrationValue,
+    },
     Exists {
         path: String,
+    },
+    In {
+        path: String,
+        values: Vec<OrchestrationValue>,
+    },
+    Contains {
+        path: String,
+        value: OrchestrationValue,
+    },
+    StartsWith {
+        path: String,
+        prefix: String,
+    },
+    Length {
+        path: String,
+        min: Option<u64>,
+        max: Option<u64>,
     },
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -23,6 +57,28 @@ pub struct Rule {
     pub id: String,
     pub priority: i32,
     pub predicate: Predicate,
+    pub output: OrchestrationValue,
+}
+
+/// A declarative decision table. Each row maps the ordered column paths to
+/// exact input values and lowers to the same deterministic RuleSet contract as
+/// hand-written predicates.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionTable {
+    pub id: String,
+    pub version: String,
+    pub input_schema: SchemaDescriptor,
+    pub output_schema: SchemaDescriptor,
+    pub columns: Vec<String>,
+    pub rows: Vec<DecisionTableRow>,
+    pub default_output: OrchestrationValue,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionTableRow {
+    pub id: String,
+    pub priority: i32,
+    pub values: Vec<OrchestrationValue>,
     pub output: OrchestrationValue,
 }
 
@@ -55,12 +111,1795 @@ pub struct DecisionResult {
     pub explanation: DecisionExplanation,
 }
 
+/// Read-only comparison of a primary and candidate policy evaluation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShadowEvaluation {
+    pub primary_policy_id: String,
+    pub primary_policy_version: String,
+    pub candidate_policy_id: String,
+    pub candidate_policy_version: String,
+    pub primary: DecisionResult,
+    pub candidate: DecisionResult,
+    pub output_equal: bool,
+    pub matched_rules_equal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionRecord {
+    pub policy_id: String,
+    pub policy_version: String,
+    pub input: OrchestrationValue,
+    pub result: DecisionResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionDiff {
+    pub policy_id: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub added_rules: Vec<String>,
+    pub removed_rules: Vec<String>,
+    pub changed_rules: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionAuditRecord {
+    pub tenant_id: String,
+    pub trace_id: String,
+    pub policy_id: String,
+    pub policy_version: String,
+    pub policy_digest: String,
+    pub input_digest: String,
+    pub snapshot_digest: Option<String>,
+    pub output_digest: String,
+    pub redacted_fields: Vec<String>,
+    pub logical_time: u64,
+}
+
+impl DecisionAuditRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_evaluation(
+        tenant_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        input: &DecisionInput,
+        snapshot: Option<&FactSnapshot>,
+        rules: &RuleSet,
+        output: &OrchestrationValue,
+        logical_time: u64,
+        redaction: &RedactionPolicy,
+    ) -> Result<Self, DecisionError> {
+        let (redacted_output, redacted_fields) = redaction.redact(output);
+        Ok(Self {
+            tenant_id: tenant_id.into(),
+            trace_id: trace_id.into(),
+            policy_id: rules.id.clone(),
+            policy_version: rules.version.clone(),
+            policy_digest: rules.canonical_digest()?,
+            input_digest: input.digest.clone(),
+            snapshot_digest: snapshot.map(|snapshot| snapshot.digest.clone()),
+            output_digest: canonical_value_digest(&redacted_output)?,
+            redacted_fields,
+            logical_time,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RedactionPolicy {
+    pub fields: Vec<String>,
+    pub replacement: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemaChecker {
+    pub input: SchemaDescriptor,
+    pub output: SchemaDescriptor,
+    pub action_arguments: Option<SchemaDescriptor>,
+}
+
+impl SchemaChecker {
+    pub fn new(input: SchemaDescriptor, output: SchemaDescriptor) -> Self {
+        Self {
+            input,
+            output,
+            action_arguments: None,
+        }
+    }
+
+    pub fn with_action_arguments(mut self, schema: SchemaDescriptor) -> Self {
+        self.action_arguments = Some(schema);
+        self
+    }
+
+    pub fn check_input(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
+        self.input
+            .validate(value)
+            .map_err(|error| DecisionError::InvalidInput(error.to_string()))
+    }
+
+    pub fn check_output(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
+        self.output
+            .validate(value)
+            .map_err(|error| DecisionError::InvalidOutput(error.to_string()))
+    }
+
+    pub fn check_action(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
+        self.action_arguments
+            .as_ref()
+            .ok_or_else(|| DecisionError::InvalidOutput("action schema is not configured".into()))?
+            .validate(value)
+            .map_err(|error| DecisionError::InvalidOutput(error.to_string()))
+    }
+}
+
+impl Default for RedactionPolicy {
+    fn default() -> Self {
+        Self {
+            fields: Vec::new(),
+            replacement: "[REDACTED]".into(),
+        }
+    }
+}
+
+impl RedactionPolicy {
+    pub fn redact(&self, value: &OrchestrationValue) -> (OrchestrationValue, Vec<String>) {
+        let fields = self
+            .fields
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        redact_value(value, "", &fields, &self.replacement)
+    }
+}
+
+/// Stable metadata supplied by an application boundary before evaluation.
+/// The adapter never invents tenant or source identity, which keeps replay and
+/// audit records attributable to the original ingress.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputAdaptationContext {
+    pub tenant_id: String,
+    pub source: String,
+    pub request_id: String,
+    pub logical_time: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionInput {
+    pub value: OrchestrationValue,
+    pub schema: SchemaDescriptor,
+    pub context: InputAdaptationContext,
+    pub digest: String,
+}
+
+pub trait DecisionInputAdapter: Send + Sync {
+    fn adapt(
+        &self,
+        value: OrchestrationValue,
+        schema: SchemaDescriptor,
+        context: InputAdaptationContext,
+    ) -> Result<DecisionInput, DecisionError>;
+}
+
+/// The default adapter performs only schema checking and canonical digesting.
+/// Provider-specific decoding belongs in an application adapter that calls
+/// this boundary, so the Decision core remains provider neutral.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultInputAdapter;
+
+impl DecisionInputAdapter for DefaultInputAdapter {
+    fn adapt(
+        &self,
+        value: OrchestrationValue,
+        schema: SchemaDescriptor,
+        context: InputAdaptationContext,
+    ) -> Result<DecisionInput, DecisionError> {
+        if context.tenant_id.trim().is_empty()
+            || context.source.trim().is_empty()
+            || context.request_id.trim().is_empty()
+        {
+            return Err(DecisionError::InvalidInput(
+                "tenant, source and request_id are required".into(),
+            ));
+        }
+        schema
+            .validate(&value)
+            .map_err(|error| DecisionError::InvalidInput(error.to_string()))?;
+        let digest = canonical_value_digest(&value)?;
+        Ok(DecisionInput {
+            value,
+            schema,
+            context,
+            digest,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FactSnapshot {
+    pub snapshot_id: String,
+    pub tenant_id: String,
+    pub version: u64,
+    pub logical_time: u64,
+    pub facts: BTreeMap<String, OrchestrationValue>,
+    pub sources: BTreeMap<String, String>,
+    pub digest: String,
+}
+
+impl FactSnapshot {
+    pub fn new(
+        snapshot_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+        version: u64,
+        logical_time: u64,
+        facts: BTreeMap<String, OrchestrationValue>,
+        sources: BTreeMap<String, String>,
+    ) -> Result<Self, DecisionError> {
+        let snapshot_id = snapshot_id.into();
+        let tenant_id = tenant_id.into();
+        if snapshot_id.trim().is_empty() || tenant_id.trim().is_empty() || version == 0 {
+            return Err(DecisionError::InvalidInput(
+                "snapshot id, tenant and non-zero version are required".into(),
+            ));
+        }
+        if facts.keys().any(|key| key.trim().is_empty()) {
+            return Err(DecisionError::InvalidInput(
+                "fact names must not be empty".into(),
+            ));
+        }
+        let mut snapshot = Self {
+            snapshot_id,
+            tenant_id,
+            version,
+            logical_time,
+            facts,
+            sources,
+            digest: String::new(),
+        };
+        snapshot.digest = snapshot.canonical_digest()?;
+        Ok(snapshot)
+    }
+
+    pub fn canonical_digest(&self) -> Result<String, DecisionError> {
+        let mut copy = self.clone();
+        copy.digest.clear();
+        let bytes = serde_json::to_vec(&copy).map_err(|error| {
+            DecisionError::Snapshot(format!("snapshot serialization failed: {error}"))
+        })?;
+        Ok(sha256_hex(&bytes))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&OrchestrationValue> {
+        self.facts.get(name)
+    }
+}
+
+pub trait FactSnapshotStore: Send + Sync {
+    fn put_if_absent(&self, snapshot: FactSnapshot) -> Result<FactSnapshot, DecisionError>;
+    fn get(&self, snapshot_id: &str) -> Option<FactSnapshot>;
+}
+
+#[derive(Clone, Default)]
+pub struct InMemoryFactSnapshotStore {
+    snapshots: Arc<RwLock<BTreeMap<String, FactSnapshot>>>,
+}
+
+impl FactSnapshotStore for InMemoryFactSnapshotStore {
+    fn put_if_absent(&self, snapshot: FactSnapshot) -> Result<FactSnapshot, DecisionError> {
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .map_err(|_| DecisionError::Snapshot("snapshot store lock poisoned".into()))?;
+        if let Some(existing) = snapshots.get(&snapshot.snapshot_id) {
+            if existing.digest != snapshot.digest {
+                return Err(DecisionError::SnapshotCas {
+                    snapshot_id: snapshot.snapshot_id,
+                });
+            }
+            return Ok(existing.clone());
+        }
+        snapshots.insert(snapshot.snapshot_id.clone(), snapshot.clone());
+        Ok(snapshot)
+    }
+
+    fn get(&self, snapshot_id: &str) -> Option<FactSnapshot> {
+        self.snapshots
+            .read()
+            .ok()
+            .and_then(|snapshots| snapshots.get(snapshot_id).cloned())
+    }
+}
+
+/// File-backed fact snapshots for process restart and cross-process replay.
+///
+/// Each snapshot is stored as one atomically replaced JSON record. The lock is
+/// scoped to the snapshot id, and the stored digest is checked before a value
+/// is returned. This implementation is intended for local durable deployments
+/// and conformance tests. A company database adapter can implement the same
+/// [`FactSnapshotStore`] contract without changing Decision code.
+#[derive(Clone)]
+pub struct FileFactSnapshotStore {
+    root: Arc<PathBuf>,
+}
+
+impl FileFactSnapshotStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::new_in_namespace(root, "default")
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            root: Arc::new(namespace_path(root.into(), "snapshots", namespace)),
+        }
+    }
+
+    fn path_for(&self, snapshot_id: &str) -> PathBuf {
+        self.root
+            .join(format!("{}.json", sha256_hex(snapshot_id.as_bytes())))
+    }
+}
+
+impl FactSnapshotStore for FileFactSnapshotStore {
+    fn put_if_absent(&self, snapshot: FactSnapshot) -> Result<FactSnapshot, DecisionError> {
+        let expected_digest = snapshot.canonical_digest()?;
+        if expected_digest != snapshot.digest {
+            return Err(DecisionError::Snapshot(
+                "fact snapshot digest does not match its contents".into(),
+            ));
+        }
+        fs::create_dir_all(self.root.as_ref())
+            .map_err(|error| DecisionError::Snapshot(format!("snapshot directory: {error}")))?;
+        let path = self.path_for(&snapshot.snapshot_id);
+        let _lock = FileDecisionLock::acquire(&path)
+            .map_err(|error| DecisionError::Snapshot(format!("snapshot lock: {error}")))?;
+        if let Some(existing) = read_json_record::<FactSnapshot>(&path)
+            .map_err(|error| DecisionError::Snapshot(format!("snapshot read: {error}")))?
+        {
+            if existing.digest != snapshot.digest {
+                return Err(DecisionError::SnapshotCas {
+                    snapshot_id: snapshot.snapshot_id,
+                });
+            }
+            return Ok(existing);
+        }
+        atomic_write_json(&path, &snapshot)
+            .map_err(|error| DecisionError::Snapshot(format!("snapshot write: {error}")))?;
+        Ok(snapshot)
+    }
+
+    fn get(&self, snapshot_id: &str) -> Option<FactSnapshot> {
+        let path = self.path_for(snapshot_id);
+        let snapshot = read_json_record::<FactSnapshot>(&path).ok().flatten()?;
+        (snapshot.snapshot_id == snapshot_id)
+            .then_some(snapshot)
+            .filter(|snapshot| {
+                snapshot.canonical_digest().ok().as_deref() == Some(snapshot.digest.as_str())
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum UnknownReason {
+    MissingFact { name: String },
+    ExternalUnavailable { provider: String },
+    DeadlineExceeded,
+    BudgetExceeded,
+    SchemaMismatch,
+    PolicyUnavailable,
+    Conflict,
+    Cancelled,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UnknownOutcome {
+    pub reason: UnknownReason,
+    pub retryable: bool,
+    pub explanation: String,
+    pub input_digest: Option<String>,
+    pub snapshot_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ActionRisk {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActionProposal {
+    pub action_id: String,
+    pub kind: String,
+    pub arguments: OrchestrationValue,
+    pub risk: ActionRisk,
+    pub requires_approval: bool,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum DecisionOutcome {
+    Decided {
+        result: DecisionResult,
+        actions: Vec<ActionProposal>,
+    },
+    Unknown(UnknownOutcome),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScoredOption {
+    pub option: OrchestrationValue,
+    pub score: f64,
+    pub probability: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScoringResult {
+    pub options: Vec<ScoredOption>,
+    pub selected: Option<usize>,
+    /// All top-score eligible option indexes in declaration order. This is
+    /// populated for every strategy so `Collect` can expose the actual tie set
+    /// without inventing a single winner.
+    #[serde(default)]
+    pub selected_candidates: Vec<usize>,
+    pub calibration: Option<CalibrationReport>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CalibrationReport {
+    pub sample_count: u64,
+    pub brier_score: f64,
+    pub method: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScorePolicy {
+    pub threshold: Option<f64>,
+    pub tie_break: ConflictStrategy,
+}
+
+impl Default for ScorePolicy {
+    fn default() -> Self {
+        Self {
+            threshold: None,
+            tie_break: ConflictStrategy::FirstMatch,
+        }
+    }
+}
+
+impl ScorePolicy {
+    fn validate(&self) -> Result<(), DecisionError> {
+        if self
+            .threshold
+            .is_some_and(|threshold| !threshold.is_finite())
+        {
+            return Err(DecisionError::InvalidScore);
+        }
+        Ok(())
+    }
+
+    pub fn evaluate(
+        &self,
+        options: Vec<(OrchestrationValue, f64)>,
+        probabilities: Option<Vec<f64>>,
+    ) -> Result<ScoringResult, DecisionError> {
+        self.validate()?;
+        if options.is_empty() {
+            return Err(DecisionError::InvalidScore);
+        }
+        if probabilities
+            .as_ref()
+            .is_some_and(|values| values.len() != options.len())
+        {
+            return Err(DecisionError::InvalidScore);
+        }
+        let mut scored = options
+            .into_iter()
+            .enumerate()
+            .map(|(index, (option, score))| ScoredOption {
+                option,
+                score,
+                probability: probabilities.as_ref().map(|values| values[index]),
+            })
+            .collect::<Vec<_>>();
+        scored.iter_mut().try_for_each(|option| {
+            if !option.score.is_finite()
+                || option.probability.is_some_and(|probability| {
+                    !probability.is_finite() || !(0.0..=1.0).contains(&probability)
+                })
+            {
+                return Err(DecisionError::InvalidScore);
+            }
+            Ok(())
+        })?;
+        let eligible = scored
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| {
+                self.threshold
+                    .is_none_or(|threshold| option.score >= threshold)
+            })
+            .collect::<Vec<_>>();
+        let best_score = eligible
+            .iter()
+            .map(|(_, option)| option.score)
+            .max_by(f64::total_cmp);
+        let top = best_score.map(|score| {
+            eligible
+                .iter()
+                .filter(|(_, option)| option.score.total_cmp(&score).is_eq())
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>()
+        });
+        if matches!(self.tie_break, ConflictStrategy::ErrorOnTie)
+            && top.as_ref().is_some_and(|indexes| indexes.len() > 1)
+        {
+            return Err(DecisionError::Conflict(0));
+        }
+        let selected = match self.tie_break {
+            ConflictStrategy::Collect if top.as_ref().is_some_and(|indexes| indexes.len() > 1) => {
+                None
+            }
+            _ => top.as_ref().and_then(|indexes| indexes.first().copied()),
+        };
+        let result = ScoringResult {
+            options: scored,
+            selected,
+            selected_candidates: top.unwrap_or_default(),
+            calibration: None,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+}
+
+pub fn calibrate_probabilities(
+    predictions: &[f64],
+    outcomes: &[bool],
+    method: impl Into<String>,
+) -> Result<CalibrationReport, DecisionError> {
+    if predictions.is_empty() || predictions.len() != outcomes.len() {
+        return Err(DecisionError::InvalidScore);
+    }
+    let mut brier_score = 0.0;
+    for (prediction, outcome) in predictions.iter().zip(outcomes) {
+        if !prediction.is_finite() || !(0.0..=1.0).contains(prediction) {
+            return Err(DecisionError::InvalidScore);
+        }
+        let target = f64::from(*outcome);
+        brier_score += (prediction - target).powi(2);
+    }
+    Ok(CalibrationReport {
+        sample_count: predictions.len() as u64,
+        brier_score: brier_score / predictions.len() as f64,
+        method: method.into(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TemporalRule {
+    pub valid_from: Option<u64>,
+    pub valid_until: Option<u64>,
+    pub cooldown_ms: Option<u64>,
+    pub max_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TemporalState {
+    pub sequence: u64,
+    pub count: u64,
+    pub last_event_at: Option<u64>,
+}
+
+/// Durable storage boundary for temporal counters, cooldowns and windows.
+/// Implementations use `sequence` as the optimistic concurrency version.
+pub trait TemporalStateStore: Send + Sync {
+    fn load(&self, key: &str) -> Result<Option<TemporalState>, DecisionError>;
+    fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+    ) -> Result<bool, DecisionError>;
+}
+
+/// Async form of the temporal state contract for remote FSM or Durable
+/// services. Local stores implement it without spawning a blocking thread.
+#[async_trait::async_trait]
+pub trait AsyncTemporalStateStore: Send + Sync {
+    async fn load(&self, key: &str) -> Result<Option<TemporalState>, DecisionError>;
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+    ) -> Result<bool, DecisionError>;
+}
+
+#[derive(Clone, Default)]
+pub struct InMemoryTemporalStateStore {
+    entries: Arc<RwLock<BTreeMap<String, TemporalState>>>,
+}
+
+impl TemporalStateStore for InMemoryTemporalStateStore {
+    fn load(&self, key: &str) -> Result<Option<TemporalState>, DecisionError> {
+        self.entries
+            .read()
+            .map(|entries| entries.get(key).cloned())
+            .map_err(|_| DecisionError::Temporal("temporal state lock poisoned".into()))
+    }
+
+    fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+    ) -> Result<bool, DecisionError> {
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| DecisionError::Temporal("temporal state lock poisoned".into()))?;
+        if entries.get(key).map(|value| value.sequence).unwrap_or(0) != expected_sequence
+            || state.sequence != expected_sequence.saturating_add(1)
+        {
+            return Ok(false);
+        }
+        entries.insert(key.to_owned(), state);
+        Ok(true)
+    }
+}
+
+/// File-backed temporal state with restart recovery, per-key stale-lock
+/// protection and sequence CAS. It is suitable for single-host multi-process
+/// Decision workers. A multi-host deployment must provide the same contract
+/// through the Orchestration Durable Service.
+#[derive(Clone)]
+pub struct FileTemporalStateStore {
+    root: Arc<PathBuf>,
+}
+
+impl FileTemporalStateStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::new_in_namespace(root, "default")
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            root: Arc::new(namespace_path(root.into(), "temporal", namespace)),
+        }
+    }
+
+    fn path_for(&self, key: &str) -> PathBuf {
+        self.root
+            .join(format!("{}.json", sha256_hex(key.as_bytes())))
+    }
+}
+
+impl TemporalStateStore for FileTemporalStateStore {
+    fn load(&self, key: &str) -> Result<Option<TemporalState>, DecisionError> {
+        let path = self.path_for(key);
+        read_json_record(&path)
+            .map_err(|error| DecisionError::Temporal(format!("temporal state read: {error}")))
+    }
+
+    fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+    ) -> Result<bool, DecisionError> {
+        if state.sequence != expected_sequence.saturating_add(1) {
+            return Ok(false);
+        }
+        let path = self.path_for(key);
+        let _lock = FileDecisionLock::acquire(&path)
+            .map_err(|error| DecisionError::Temporal(format!("temporal state lock: {error}")))?;
+        let current: Option<TemporalState> = read_json_record(&path)
+            .map_err(|error| DecisionError::Temporal(format!("temporal state read: {error}")))?;
+        if current.map(|value| value.sequence).unwrap_or(0) != expected_sequence {
+            return Ok(false);
+        }
+        atomic_write_json(&path, &state)
+            .map_err(|error| DecisionError::Temporal(format!("temporal state write: {error}")))?;
+        Ok(true)
+    }
+}
+
+impl TemporalRule {
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self
+            .valid_from
+            .zip(self.valid_until)
+            .is_some_and(|(from, until)| from > until)
+        {
+            return Err(DecisionError::Temporal(
+                "valid_from is after valid_until".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn admit(&self, state: &TemporalState, now: u64) -> Result<bool, DecisionError> {
+        self.validate()?;
+        if self.valid_from.is_some_and(|from| now < from)
+            || self.valid_until.is_some_and(|until| now >= until)
+        {
+            return Ok(false);
+        }
+        if self
+            .cooldown_ms
+            .zip(state.last_event_at)
+            .is_some_and(|(cooldown, last)| now < last.saturating_add(cooldown))
+        {
+            return Ok(false);
+        }
+        if self.max_count.is_some_and(|maximum| state.count >= maximum) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn apply(&self, state: &mut TemporalState, now: u64) -> Result<bool, DecisionError> {
+        if !self.admit(state, now)? {
+            return Ok(false);
+        }
+        state.sequence = state.sequence.saturating_add(1);
+        state.count = state.count.saturating_add(1);
+        state.last_event_at = Some(now);
+        Ok(true)
+    }
+}
+
+impl ScoringResult {
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self.options.iter().any(|option| {
+            !option.score.is_finite()
+                || option.probability.is_some_and(|probability| {
+                    !probability.is_finite() || !(0.0..=1.0).contains(&probability)
+                })
+        }) {
+            return Err(DecisionError::InvalidScore);
+        }
+        if let Some(index) = self.selected {
+            if index >= self.options.len() {
+                return Err(DecisionError::InvalidScore);
+            }
+        }
+        if self
+            .selected_candidates
+            .iter()
+            .any(|index| *index >= self.options.len())
+        {
+            return Err(DecisionError::InvalidScore);
+        }
+        if self
+            .selected
+            .is_some_and(|selected| !self.selected_candidates.contains(&selected))
+        {
+            return Err(DecisionError::InvalidScore);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RolloutTarget {
+    Tenant(String),
+    Application(String),
+    Percentage(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyRollout {
+    pub policy_id: String,
+    pub version: String,
+    pub target: RolloutTarget,
+    pub salt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicySelection {
+    pub policy_id: String,
+    pub version: String,
+    pub digest: String,
+    pub bucket: u8,
+}
+
+/// A weighted, deterministic experiment arm that points at a fixed policy version.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExperimentArm {
+    pub id: String,
+    pub policy_id: String,
+    pub policy_version: String,
+    pub weight: u32,
+}
+
+/// A stable experiment definition. It does not collect exposure metrics or execute effects.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionExperiment {
+    pub id: String,
+    pub salt: String,
+    pub arms: Vec<ExperimentArm>,
+}
+
+/// The replayable result of selecting an experiment arm.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExperimentSelection {
+    pub experiment_id: String,
+    pub arm_id: String,
+    pub policy_id: String,
+    pub policy_version: String,
+    pub bucket: u32,
+    pub total_weight: u32,
+}
+
+impl DecisionExperiment {
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self.id.trim().is_empty() || self.salt.trim().is_empty() {
+            return Err(DecisionError::EmptyId);
+        }
+        if self.arms.is_empty() {
+            return Err(DecisionError::PolicyConflict(
+                "experiment must contain at least one arm".into(),
+            ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut total = 0_u32;
+        for arm in &self.arms {
+            if arm.id.trim().is_empty()
+                || arm.policy_id.trim().is_empty()
+                || arm.policy_version.trim().is_empty()
+                || arm.weight == 0
+            {
+                return Err(DecisionError::PolicyConflict(
+                    "experiment arm must have ids and a positive weight".into(),
+                ));
+            }
+            if !ids.insert(arm.id.clone()) {
+                return Err(DecisionError::PolicyConflict(format!(
+                    "duplicate experiment arm {}",
+                    arm.id
+                )));
+            }
+            total = total.checked_add(arm.weight).ok_or_else(|| {
+                DecisionError::PolicyConflict("experiment weight overflow".into())
+            })?;
+        }
+        if total == 0 {
+            return Err(DecisionError::PolicyConflict(
+                "experiment total weight must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn select(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+    ) -> Result<ExperimentSelection, DecisionError> {
+        self.validate()?;
+        if tenant_id.trim().is_empty() || subject_id.trim().is_empty() {
+            return Err(DecisionError::EmptyId);
+        }
+        let total_weight = self.arms.iter().try_fold(0_u32, |total, arm| {
+            total
+                .checked_add(arm.weight)
+                .ok_or_else(|| DecisionError::PolicyConflict("experiment weight overflow".into()))
+        })?;
+        let key = format!("{}:{}:{}:{}", self.salt, self.id, tenant_id, subject_id);
+        let digest = sha2::Sha256::digest(key.as_bytes());
+        let bucket =
+            u32::from_le_bytes(digest[..4].try_into().expect("sha256 prefix is four bytes"))
+                % total_weight;
+        let mut offset = 0_u32;
+        let arm = self
+            .arms
+            .iter()
+            .find(|arm| {
+                offset = offset.saturating_add(arm.weight);
+                bucket < offset
+            })
+            .expect("validated experiment has positive total weight");
+        Ok(ExperimentSelection {
+            experiment_id: self.id.clone(),
+            arm_id: arm.id.clone(),
+            policy_id: arm.policy_id.clone(),
+            policy_version: arm.policy_version.clone(),
+            bucket,
+            total_weight,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FactRequest {
+    pub provider: String,
+    pub fact_name: String,
+    pub tenant_id: String,
+    pub request_id: String,
+    pub deadline: u64,
+    pub now_unix_ms: u64,
+    pub required_capability: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FactResponse {
+    pub value: Option<OrchestrationValue>,
+    pub source_version: String,
+    pub unknown: Option<UnknownOutcome>,
+}
+
+/// Cache boundary for external facts. The key is derived from the request's
+/// tenant, provider, fact name and idempotency key. Implementations must not
+/// reuse a response across those dimensions.
+pub trait FactCache: Send + Sync {
+    fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse>;
+    fn put(
+        &self,
+        request: &FactRequest,
+        response: FactResponse,
+        expires_at_unix_ms: u64,
+    ) -> Result<(), DecisionError>;
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct FactCacheEntry {
+    request: FactRequest,
+    response: FactResponse,
+    expires_at_unix_ms: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct InMemoryFactCache {
+    entries: Arc<RwLock<BTreeMap<String, FactCacheEntry>>>,
+}
+
+impl FactCache for InMemoryFactCache {
+    fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse> {
+        let key = fact_cache_key(request);
+        let mut entries = self.entries.write().ok()?;
+        let entry = entries.get(&key)?.clone();
+        if entry.expires_at_unix_ms <= now_unix_ms {
+            entries.remove(&key);
+            return None;
+        }
+        Some(entry.response)
+    }
+
+    fn put(
+        &self,
+        request: &FactRequest,
+        response: FactResponse,
+        expires_at_unix_ms: u64,
+    ) -> Result<(), DecisionError> {
+        if expires_at_unix_ms <= request.now_unix_ms {
+            return Err(DecisionError::InvalidCache(
+                "fact cache expiry must be after request time".into(),
+            ));
+        }
+        self.entries
+            .write()
+            .map_err(|_| DecisionError::InvalidCache("fact cache lock poisoned".into()))?
+            .insert(
+                fact_cache_key(request),
+                FactCacheEntry {
+                    request: request.clone(),
+                    response,
+                    expires_at_unix_ms,
+                },
+            );
+        Ok(())
+    }
+}
+
+/// File-backed fact cache for process restart and single-host multi-process
+/// reuse. Corrupt entries are treated as misses and replaced by the next
+/// successful provider response.
+#[derive(Clone)]
+pub struct FileFactCache {
+    root: Arc<PathBuf>,
+}
+
+impl FileFactCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::new_in_namespace(root, "default")
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            root: Arc::new(namespace_path(root.into(), "fact-cache", namespace)),
+        }
+    }
+
+    fn path_for(&self, request: &FactRequest) -> PathBuf {
+        self.root.join(format!(
+            "{}.json",
+            sha256_hex(fact_cache_key(request).as_bytes())
+        ))
+    }
+}
+
+impl FactCache for FileFactCache {
+    fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse> {
+        let path = self.path_for(request);
+        let entry = read_json_record::<FactCacheEntry>(&path).ok().flatten()?;
+        if entry.expires_at_unix_ms <= now_unix_ms {
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        Some(entry.response)
+    }
+
+    fn put(
+        &self,
+        request: &FactRequest,
+        response: FactResponse,
+        expires_at_unix_ms: u64,
+    ) -> Result<(), DecisionError> {
+        if expires_at_unix_ms <= request.now_unix_ms {
+            return Err(DecisionError::InvalidCache(
+                "fact cache expiry must be after request time".into(),
+            ));
+        }
+        let path = self.path_for(request);
+        let _lock = FileDecisionLock::acquire(&path)
+            .map_err(|error| DecisionError::InvalidCache(format!("fact cache lock: {error}")))?;
+        atomic_write_json(
+            &path,
+            &FactCacheEntry {
+                request: request.clone(),
+                response,
+                expires_at_unix_ms,
+            },
+        )
+        .map_err(|error| DecisionError::InvalidCache(format!("fact cache write: {error}")))
+    }
+}
+
+#[async_trait::async_trait]
+pub trait ExternalFactProvider: Send + Sync {
+    async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError>;
+}
+
+#[async_trait::async_trait]
+pub trait FactGateway: Send + Sync {
+    async fn fetch(&self, request: FactRequest) -> DecisionOutcome;
+}
+
+pub struct ProviderFactGateway<P> {
+    provider: Arc<P>,
+    capabilities: std::collections::BTreeSet<String>,
+    cache: Arc<dyn FactCache>,
+    cache_ttl_ms: u64,
+}
+
+impl<P> ProviderFactGateway<P> {
+    pub fn new(provider: Arc<P>, capabilities: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            provider,
+            capabilities: capabilities.into_iter().collect(),
+            cache: Arc::new(InMemoryFactCache::default()),
+            cache_ttl_ms: 30_000,
+        }
+    }
+
+    pub fn with_cache(mut self, cache: Arc<dyn FactCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub fn with_cache_ttl_ms(mut self, cache_ttl_ms: u64) -> Self {
+        self.cache_ttl_ms = cache_ttl_ms;
+        self
+    }
+}
+
+fn fact_cache_key(request: &FactRequest) -> String {
+    fn component(value: &str) -> String {
+        format!("{}:{value}", value.len())
+    }
+    [
+        component(&request.tenant_id),
+        component(&request.provider),
+        component(&request.fact_name),
+        component(&request.idempotency_key),
+    ]
+    .join("|")
+}
+
+#[async_trait::async_trait]
+impl<P> FactGateway for ProviderFactGateway<P>
+where
+    P: ExternalFactProvider + 'static,
+{
+    async fn fetch(&self, request: FactRequest) -> DecisionOutcome {
+        let unknown = |reason: UnknownReason, retryable: bool, explanation: String| {
+            DecisionOutcome::Unknown(UnknownOutcome {
+                reason,
+                retryable,
+                explanation,
+                input_digest: None,
+                snapshot_id: None,
+            })
+        };
+        if request.tenant_id.trim().is_empty()
+            || request.request_id.trim().is_empty()
+            || request.idempotency_key.trim().is_empty()
+        {
+            return unknown(
+                UnknownReason::Other("tenant, request and idempotency key are required".into()),
+                false,
+                "invalid fact request identity".into(),
+            );
+        }
+        if request.required_capability.trim().is_empty()
+            || !self.capabilities.contains(&request.required_capability)
+        {
+            return unknown(
+                UnknownReason::Other("fact capability denied".into()),
+                false,
+                "provider capability is not allowlisted".into(),
+            );
+        }
+        if request.deadline <= request.now_unix_ms {
+            return unknown(
+                UnknownReason::DeadlineExceeded,
+                true,
+                "fact request deadline has elapsed".into(),
+            );
+        }
+        if let Some(response) = self.cache.get(&request, request.now_unix_ms) {
+            return match response.unknown {
+                Some(unknown) => DecisionOutcome::Unknown(unknown),
+                None => response.value.as_ref().map_or_else(
+                    || {
+                        unknown(
+                            UnknownReason::MissingFact {
+                                name: request.fact_name.clone(),
+                            },
+                            false,
+                            "cached provider response contained no value".into(),
+                        )
+                    },
+                    |value| DecisionOutcome::Decided {
+                        result: DecisionResult {
+                            output: value.clone(),
+                            explanation: DecisionExplanation {
+                                matched: Vec::new(),
+                                evaluated_rules: Vec::new(),
+                                policy_version: response.source_version.clone(),
+                            },
+                        },
+                        actions: Vec::new(),
+                    },
+                ),
+            };
+        }
+        match self.provider.fetch(request.clone()).await {
+            Ok(response) => {
+                let _ = self.cache.put(
+                    &request,
+                    response.clone(),
+                    request.now_unix_ms.saturating_add(self.cache_ttl_ms),
+                );
+                if let Some(unknown) = response.unknown {
+                    DecisionOutcome::Unknown(unknown)
+                } else if let Some(value) = response.value {
+                    DecisionOutcome::Decided {
+                        result: DecisionResult {
+                            output: value,
+                            explanation: DecisionExplanation {
+                                matched: Vec::new(),
+                                evaluated_rules: Vec::new(),
+                                policy_version: response.source_version,
+                            },
+                        },
+                        actions: Vec::new(),
+                    }
+                } else {
+                    DecisionOutcome::Unknown(UnknownOutcome {
+                        reason: UnknownReason::MissingFact {
+                            name: request.fact_name,
+                        },
+                        retryable: false,
+                        explanation: "provider returned no fact value".into(),
+                        input_digest: None,
+                        snapshot_id: None,
+                    })
+                }
+            }
+            Err(error) => DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::ExternalUnavailable {
+                    provider: request.provider,
+                },
+                retryable: true,
+                explanation: error.to_string(),
+                input_digest: None,
+                snapshot_id: None,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionCacheKey {
+    pub tenant_id: String,
+    pub policy_id: String,
+    pub policy_version: String,
+    pub input_digest: String,
+    pub snapshot_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CachedDecision {
+    pub outcome: DecisionOutcome,
+    pub expires_at: u64,
+}
+
+pub trait DecisionCache: Send + Sync {
+    fn get(&self, key: &DecisionCacheKey, now: u64) -> Option<CachedDecision>;
+    fn put(&self, key: DecisionCacheKey, value: CachedDecision) -> Result<(), DecisionError>;
+    fn invalidate_policy(&self, policy_id: &str, version: &str);
+}
+
+#[derive(Clone, Default)]
+pub struct InMemoryDecisionCache {
+    entries: Arc<RwLock<BTreeMap<String, (DecisionCacheKey, CachedDecision)>>>,
+}
+
+impl DecisionCache for InMemoryDecisionCache {
+    fn get(&self, key: &DecisionCacheKey, now: u64) -> Option<CachedDecision> {
+        let digest = canonical_digest(key).ok()?;
+        let mut entries = self.entries.write().ok()?;
+        let value = entries.get(&digest)?.1.clone();
+        if value.expires_at <= now {
+            entries.remove(&digest);
+            None
+        } else {
+            Some(value)
+        }
+    }
+
+    fn put(&self, key: DecisionCacheKey, value: CachedDecision) -> Result<(), DecisionError> {
+        if value.expires_at == 0 {
+            return Err(DecisionError::InvalidCache(
+                "expiry must be non-zero".into(),
+            ));
+        }
+        let digest = canonical_digest(&key)?;
+        self.entries
+            .write()
+            .map_err(|_| DecisionError::InvalidCache("cache lock poisoned".into()))?
+            .insert(digest, (key, value));
+        Ok(())
+    }
+
+    fn invalidate_policy(&self, policy_id: &str, version: &str) {
+        if let Ok(mut entries) = self.entries.write() {
+            entries.retain(|_, (key, _)| {
+                !(key.policy_id == policy_id && key.policy_version == version)
+            });
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct FileDecisionCacheEntry {
+    key: DecisionCacheKey,
+    value: CachedDecision,
+}
+
+/// File-backed Decision cache with restart recovery and cross-process reads.
+/// Writes are committed through a synced temporary file and rename. Cache
+/// corruption is treated as a miss, while policy invalidation removes only
+/// entries for the requested policy version.
+#[derive(Clone)]
+pub struct FileDecisionCache {
+    root: Arc<PathBuf>,
+}
+
+impl FileDecisionCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::new_in_namespace(root, "default")
+    }
+
+    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
+        Self {
+            root: Arc::new(namespace_path(root.into(), "cache", namespace)),
+        }
+    }
+
+    fn path_for(&self, key: &DecisionCacheKey) -> Option<PathBuf> {
+        let digest = canonical_digest(key).ok()?;
+        Some(self.root.join(format!("{digest}.json")))
+    }
+}
+
+impl DecisionCache for FileDecisionCache {
+    fn get(&self, key: &DecisionCacheKey, now: u64) -> Option<CachedDecision> {
+        let path = self.path_for(key)?;
+        let entry = read_json_record::<FileDecisionCacheEntry>(&path)
+            .ok()
+            .flatten()?;
+        if &entry.key != key {
+            return None;
+        }
+        if entry.value.expires_at <= now {
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        Some(entry.value)
+    }
+
+    fn put(&self, key: DecisionCacheKey, value: CachedDecision) -> Result<(), DecisionError> {
+        if value.expires_at == 0 {
+            return Err(DecisionError::InvalidCache(
+                "expiry must be non-zero".into(),
+            ));
+        }
+        fs::create_dir_all(self.root.as_ref())
+            .map_err(|error| DecisionError::InvalidCache(format!("cache directory: {error}")))?;
+        let path = self
+            .path_for(&key)
+            .ok_or_else(|| DecisionError::InvalidCache("cache key serialization failed".into()))?;
+        let _lock = FileDecisionLock::acquire(&path)
+            .map_err(|error| DecisionError::InvalidCache(format!("cache lock: {error}")))?;
+        atomic_write_json(&path, &FileDecisionCacheEntry { key, value })
+            .map_err(|error| DecisionError::InvalidCache(format!("cache write: {error}")))
+    }
+
+    fn invalidate_policy(&self, policy_id: &str, version: &str) {
+        let Ok(entries) = fs::read_dir(self.root.as_ref()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(Some(record)) = read_json_record::<FileDecisionCacheEntry>(&path) else {
+                continue;
+            };
+            if record.key.policy_id == policy_id && record.key.policy_version == version {
+                let Ok(_lock) = FileDecisionLock::acquire(&path) else {
+                    continue;
+                };
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GovernanceDecision {
+    Allow,
+    RequireApproval { approver_role: String },
+    Deny { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GovernancePolicy {
+    pub high_risk_requires_approval: bool,
+    pub allowed_action_kinds: Vec<String>,
+}
+
+impl GovernancePolicy {
+    pub fn authorize(&self, action: &ActionProposal) -> GovernanceDecision {
+        if !self.allowed_action_kinds.is_empty()
+            && !self
+                .allowed_action_kinds
+                .iter()
+                .any(|kind| kind == &action.kind)
+        {
+            return GovernanceDecision::Deny {
+                reason: "action kind is not allowlisted".into(),
+            };
+        }
+        if self.high_risk_requires_approval && action.risk == ActionRisk::High {
+            return GovernanceDecision::RequireApproval {
+                approver_role: "decision-approver".into(),
+            };
+        }
+        if action.requires_approval {
+            GovernanceDecision::RequireApproval {
+                approver_role: "decision-approver".into(),
+            }
+        } else {
+            GovernanceDecision::Allow
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DecisionMetrics {
+    evaluations: AtomicU64,
+    unknowns: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    conflicts: AtomicU64,
+    budget_exceeded: AtomicU64,
+    external_unknowns: AtomicU64,
+    latency_ms: AtomicU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionMetricsSnapshot {
+    pub evaluations: u64,
+    pub unknowns: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub conflicts: u64,
+    pub budget_exceeded: u64,
+    pub external_unknowns: u64,
+    pub latency_ms: u64,
+}
+
+impl DecisionMetrics {
+    pub fn record_outcome(&self, outcome: &DecisionOutcome) {
+        self.evaluations.fetch_add(1, Ordering::Relaxed);
+        if matches!(outcome, DecisionOutcome::Unknown(_)) {
+            self.unknowns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cache_miss(&self) {
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_latency(&self, elapsed_ms: u64) {
+        self.latency_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+    }
+
+    pub fn record_conflict(&self) {
+        self.conflicts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_budget_exceeded(&self) {
+        self.budget_exceeded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_external_unknown(&self) {
+        self.external_unknowns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> DecisionMetricsSnapshot {
+        DecisionMetricsSnapshot {
+            evaluations: self.evaluations.load(Ordering::Relaxed),
+            unknowns: self.unknowns.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            conflicts: self.conflicts.load(Ordering::Relaxed),
+            budget_exceeded: self.budget_exceeded.load(Ordering::Relaxed),
+            external_unknowns: self.external_unknowns.load(Ordering::Relaxed),
+            latency_ms: self.latency_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PolicyStatus {
+    Draft,
+    Canary,
+    Active,
+    Retired,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RegisteredPolicy {
+    pub rules: RuleSet,
+    pub status: PolicyStatus,
+    pub digest: String,
+}
+
+#[derive(Clone, Default)]
+pub struct DecisionPolicyRegistry {
+    policies: Arc<RwLock<BTreeMap<(String, String), RegisteredPolicy>>>,
+    kill_switches: Arc<RwLock<std::collections::BTreeSet<String>>>,
+}
+
+impl DecisionPolicyRegistry {
+    pub fn register(
+        &self,
+        rules: RuleSet,
+        status: PolicyStatus,
+    ) -> Result<RegisteredPolicy, DecisionError> {
+        let digest = rules.canonical_digest()?;
+        let policy = RegisteredPolicy {
+            rules: rules.clone(),
+            status,
+            digest,
+        };
+        let key = (rules.id, rules.version);
+        let mut policies = self
+            .policies
+            .write()
+            .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
+        if policies.contains_key(&key) {
+            return Err(DecisionError::PolicyConflict(format!(
+                "policy {}@{} already registered",
+                key.0, key.1
+            )));
+        }
+        if status == PolicyStatus::Active {
+            for existing in policies
+                .values_mut()
+                .filter(|existing| existing.rules.id == policy.rules.id)
+            {
+                if existing.status == PolicyStatus::Active {
+                    existing.status = PolicyStatus::Retired;
+                }
+            }
+        }
+        policies.insert(key, policy.clone());
+        Ok(policy)
+    }
+
+    pub fn get(&self, policy_id: &str, version: &str) -> Option<RegisteredPolicy> {
+        self.policies
+            .read()
+            .ok()
+            .and_then(|policies| policies.get(&(policy_id.into(), version.into())).cloned())
+    }
+
+    pub fn active(&self, policy_id: &str) -> Option<RegisteredPolicy> {
+        if self
+            .kill_switches
+            .read()
+            .ok()
+            .is_some_and(|switches| switches.contains(policy_id))
+        {
+            return None;
+        }
+        self.policies.read().ok().and_then(|policies| {
+            policies
+                .values()
+                .filter(|policy| {
+                    policy.rules.id == policy_id && policy.status == PolicyStatus::Active
+                })
+                .max_by(|left, right| left.rules.version.cmp(&right.rules.version))
+                .cloned()
+        })
+    }
+
+    pub fn set_status(
+        &self,
+        policy_id: &str,
+        version: &str,
+        status: PolicyStatus,
+    ) -> Result<RegisteredPolicy, DecisionError> {
+        let mut policies = self
+            .policies
+            .write()
+            .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
+        let policy = policies
+            .get_mut(&(policy_id.into(), version.into()))
+            .ok_or_else(|| DecisionError::PolicyNotFound(format!("{policy_id}@{version}")))?;
+        policy.status = status;
+        Ok(policy.clone())
+    }
+
+    pub fn rollback(
+        &self,
+        policy_id: &str,
+        version: &str,
+    ) -> Result<RegisteredPolicy, DecisionError> {
+        let mut policies = self
+            .policies
+            .write()
+            .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
+        let target = policies
+            .get(&(policy_id.into(), version.into()))
+            .cloned()
+            .ok_or_else(|| DecisionError::PolicyNotFound(format!("{policy_id}@{version}")))?;
+        for policy in policies
+            .values_mut()
+            .filter(|policy| policy.rules.id == policy_id)
+        {
+            policy.status = if policy.rules.version == version {
+                PolicyStatus::Active
+            } else if policy.status == PolicyStatus::Active {
+                PolicyStatus::Retired
+            } else {
+                policy.status
+            };
+        }
+        Ok(policies
+            .get(&(policy_id.into(), version.into()))
+            .cloned()
+            .unwrap_or(target))
+    }
+
+    pub fn set_kill_switch(&self, policy_id: &str, enabled: bool) -> Result<(), DecisionError> {
+        if policy_id.trim().is_empty() {
+            return Err(DecisionError::EmptyId);
+        }
+        let mut switches = self
+            .kill_switches
+            .write()
+            .map_err(|_| DecisionError::PolicyConflict("registry lock poisoned".into()))?;
+        if enabled {
+            switches.insert(policy_id.into());
+        } else {
+            switches.remove(policy_id);
+        }
+        Ok(())
+    }
+
+    pub fn is_killed(&self, policy_id: &str) -> bool {
+        self.kill_switches
+            .read()
+            .ok()
+            .is_some_and(|switches| switches.contains(policy_id))
+    }
+
+    /// Selects a fixed policy version using an explicit rollout. The bucket is
+    /// derived only from stable identifiers, so retries and recovery select the
+    /// same version without relying on wall-clock randomness.
+    pub fn select(
+        &self,
+        policy_id: &str,
+        tenant_id: &str,
+        application_id: &str,
+        rollout: &PolicyRollout,
+    ) -> Result<PolicySelection, DecisionError> {
+        if rollout.policy_id != policy_id {
+            return Err(DecisionError::PolicyNotFound(policy_id.into()));
+        }
+        if self.is_killed(policy_id) {
+            return Err(DecisionError::PolicyConflict(
+                "policy kill switch is enabled".into(),
+            ));
+        }
+        let policy = self.get(policy_id, &rollout.version).ok_or_else(|| {
+            DecisionError::PolicyNotFound(format!("{policy_id}@{}", rollout.version))
+        })?;
+        if !matches!(policy.status, PolicyStatus::Canary | PolicyStatus::Active) {
+            return Err(DecisionError::PolicyConflict(
+                "policy is not rolloutable".into(),
+            ));
+        }
+        let key = format!(
+            "{}:{}:{}:{}",
+            rollout.salt, tenant_id, application_id, policy_id
+        );
+        let bucket = (u64::from_le_bytes(
+            sha2::Sha256::digest(key.as_bytes())[..8]
+                .try_into()
+                .expect("sha256 prefix has eight bytes"),
+        ) % 100) as u8;
+        let eligible = match &rollout.target {
+            RolloutTarget::Tenant(target) => target == tenant_id,
+            RolloutTarget::Application(target) => target == application_id,
+            RolloutTarget::Percentage(percent) => bucket < *percent,
+        };
+        if !eligible {
+            let active = self
+                .active(policy_id)
+                .ok_or_else(|| DecisionError::PolicyNotFound(policy_id.into()))?;
+            return Ok(PolicySelection {
+                policy_id: policy_id.into(),
+                version: active.rules.version,
+                digest: active.digest,
+                bucket,
+            });
+        }
+        Ok(PolicySelection {
+            policy_id: policy_id.into(),
+            version: policy.rules.version,
+            digest: policy.digest,
+            bucket,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProbabilityRequest {
+    pub policy_id: String,
+    pub policy_version: String,
+    pub input: OrchestrationValue,
+    pub seed: Option<u64>,
+    pub max_samples: u32,
+}
+
+/// Request-scoped identity and resource limits propagated to a probability
+/// backend. The legacy `ProbabilityRequest` remains intentionally small so
+/// existing backend implementations keep compiling. New callers should use
+/// `DecisionProbabilityBackend::evaluate_probability_with_context` whenever
+/// the operation is part of an orchestration run.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProbabilityRequestContext {
+    pub tenant_id: String,
+    pub request_id: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub deadline_unix_ms: Option<u64>,
+    pub budget: BudgetSnapshot,
+    pub idempotency_key: Option<String>,
+    pub replay_digest: Option<String>,
+}
+
+impl ProbabilityRequestContext {
+    pub fn for_policy(
+        policy_id: &str,
+        policy_version: &str,
+        seed: Option<u64>,
+        max_samples: u32,
+    ) -> Self {
+        Self {
+            tenant_id: "decision".into(),
+            request_id: format!("decision:{policy_id}"),
+            trace_id: format!("decision:{policy_id}"),
+            span_id: policy_version.into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(max_samples.max(1), 60_000),
+            idempotency_key: Some(format!("{policy_id}:{policy_version}:{seed:?}")),
+            replay_digest: Some(format!("{policy_id}:{policy_version}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProbabilityResult {
+    pub output: OrchestrationValue,
+    pub seed: Option<u64>,
+    pub samples: u32,
+    pub replay_digest: String,
+}
+
+impl ProbabilityResult {
+    /// Checks the response against the request that admitted it. This keeps
+    /// sample accounting and replay identity consistent across local and
+    /// remote FSM backends.
+    pub fn validate_for(&self, request: &ProbabilityRequest) -> Result<(), DecisionError> {
+        if request.max_samples == 0 || self.samples == 0 || self.samples > request.max_samples {
+            return Err(DecisionError::Probability(
+                "probability response exceeds the admitted sample budget".into(),
+            ));
+        }
+        if self.seed != request.seed {
+            return Err(DecisionError::Probability(
+                "probability response seed differs from the admitted seed".into(),
+            ));
+        }
+        if self.replay_digest.trim().is_empty() {
+            return Err(DecisionError::Probability(
+                "probability response is missing replay identity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+pub trait DecisionProbabilityBackend: Send + Sync {
+    async fn evaluate_probability(
+        &self,
+        request: ProbabilityRequest,
+    ) -> Result<ProbabilityResult, DecisionError>;
+
+    async fn evaluate_probability_with_context(
+        &self,
+        request: ProbabilityRequest,
+        _context: ProbabilityRequestContext,
+    ) -> Result<ProbabilityResult, DecisionError> {
+        self.evaluate_probability(request).await
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConflictStrategy {
     HighestPriority,
     FirstMatch,
     Collect,
     ErrorOnTie,
+    DenyOverrides,
+    PermitOverrides,
+    MostSpecific,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -73,15 +1912,326 @@ pub enum DecisionError {
     EmptyRuleId,
     #[error("duplicate rule id {0}")]
     DuplicateRule(String),
+    #[error("decision table column path must not be empty")]
+    EmptyTableColumn,
+    #[error("duplicate decision table column {0}")]
+    DuplicateTableColumn(String),
+    #[error("decision table row id must not be empty")]
+    EmptyTableRowId,
+    #[error("duplicate decision table row id {0}")]
+    DuplicateTableRow(String),
+    #[error("decision table row {row} has {actual} values, expected {expected}")]
+    TableRowWidth {
+        row: String,
+        actual: usize,
+        expected: usize,
+    },
     #[error("input validation failed: {0}")]
     InvalidInput(String),
     #[error("output validation failed: {0}")]
     InvalidOutput(String),
     #[error("decision has conflicting matches at priority {0}")]
     Conflict(i32),
+    #[error("predicate evaluation budget exceeded")]
+    PredicateBudgetExceeded,
+    #[error("decision replay does not match the recorded result")]
+    ReplayMismatch,
+    #[error("probability backend failed: {0}")]
+    Probability(String),
+    #[error("decision outcome is unknown: {reason}")]
+    OutcomeUnknown {
+        reason: String,
+        retryable: bool,
+        operation_id: Option<String>,
+    },
+    #[error("policy registry conflict: {0}")]
+    PolicyConflict(String),
+    #[error("policy not found: {0}")]
+    PolicyNotFound(String),
+    #[error("fact snapshot error: {0}")]
+    Snapshot(String),
+    #[error("fact snapshot compare-and-set conflict for {snapshot_id}")]
+    SnapshotCas { snapshot_id: String },
+    #[error("invalid score")]
+    InvalidScore,
+    #[error("invalid decision cache: {0}")]
+    InvalidCache(String),
+    #[error("invalid temporal rule: {0}")]
+    Temporal(String),
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn canonical_digest<T: serde::Serialize>(value: &T) -> Result<String, DecisionError> {
+    let bytes = serde_json::to_vec(value).map_err(|error| {
+        DecisionError::Snapshot(format!("canonical serialization failed: {error}"))
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn canonical_value_digest(value: &OrchestrationValue) -> Result<String, DecisionError> {
+    canonical_digest(value)
+}
+
+static FILE_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn namespace_path(root: PathBuf, kind: &str, namespace: &str) -> PathBuf {
+    root.join("decision")
+        .join(kind)
+        .join(sha256_hex(namespace.as_bytes()))
+}
+
+fn read_json_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "file path has no parent".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let sequence = FILE_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("record"),
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| {
+        let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
+        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        match fs::rename(&temporary, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows does not replace an existing destination on rename.
+                // The temporary file is already synced, so the fallback keeps
+                // the replacement bounded to the platform's rename contract.
+                fs::remove_file(path).map_err(|remove| remove.to_string())?;
+                fs::rename(&temporary, path).map_err(|rename| rename.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        sync_directory(parent).map_err(|error| error.to_string())
+    })();
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+struct FileDecisionLock {
+    path: PathBuf,
+}
+
+impl FileDecisionLock {
+    fn acquire(target: &Path) -> Result<Self, String> {
+        let path = target.with_extension("lock");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        for _ in 0..500 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    writeln!(file, "pid={}", std::process::id())
+                        .map_err(|error| error.to_string())?;
+                    file.sync_all().map_err(|error| error.to_string())?;
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(30));
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("timed out waiting for decision file lock".into())
+    }
+}
+
+impl Drop for FileDecisionLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn redact_value(
+    value: &OrchestrationValue,
+    path: &str,
+    fields: &std::collections::BTreeSet<&str>,
+    replacement: &str,
+) -> (OrchestrationValue, Vec<String>) {
+    if !path.is_empty() && fields.contains(path) {
+        return (OrchestrationValue::text(replacement), vec![path.into()]);
+    }
+    match value {
+        OrchestrationValue::Map(values) => {
+            let mut redacted_fields = Vec::new();
+            let mapped = values
+                .iter()
+                .map(|(key, child)| {
+                    let child_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    let (value, mut fields) = redact_value(child, &child_path, fields, replacement);
+                    redacted_fields.append(&mut fields);
+                    (key.clone(), value)
+                })
+                .collect();
+            (OrchestrationValue::Map(mapped), redacted_fields)
+        }
+        OrchestrationValue::List(values) => {
+            let mut redacted_fields = Vec::new();
+            let mapped = values
+                .iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    let child_path = if path.is_empty() {
+                        index.to_string()
+                    } else {
+                        format!("{path}.{index}")
+                    };
+                    let (value, mut fields) = redact_value(child, &child_path, fields, replacement);
+                    redacted_fields.append(&mut fields);
+                    value
+                })
+                .collect();
+            (OrchestrationValue::List(mapped), redacted_fields)
+        }
+        _ => (value.clone(), Vec::new()),
+    }
+}
+
+impl DecisionTable {
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self.id.trim().is_empty() {
+            return Err(DecisionError::EmptyId);
+        }
+        if self.version.trim().is_empty() {
+            return Err(DecisionError::EmptyVersion);
+        }
+        let mut columns = std::collections::BTreeSet::new();
+        for column in &self.columns {
+            if column.trim().is_empty() {
+                return Err(DecisionError::EmptyTableColumn);
+            }
+            if !columns.insert(column) {
+                return Err(DecisionError::DuplicateTableColumn(column.clone()));
+            }
+        }
+        let mut rows = std::collections::BTreeSet::new();
+        for row in &self.rows {
+            if row.id.trim().is_empty() {
+                return Err(DecisionError::EmptyTableRowId);
+            }
+            if !rows.insert(row.id.clone()) {
+                return Err(DecisionError::DuplicateTableRow(row.id.clone()));
+            }
+            if row.values.len() != self.columns.len() {
+                return Err(DecisionError::TableRowWidth {
+                    row: row.id.clone(),
+                    actual: row.values.len(),
+                    expected: self.columns.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers the table into the canonical RuleSet representation. This keeps
+    /// conflict resolution, predicate budgets, explanations and replay
+    /// behavior identical for tables and hand-authored rules.
+    pub fn to_ruleset(&self) -> Result<RuleSet, DecisionError> {
+        self.validate()?;
+        let rules = self
+            .rows
+            .iter()
+            .map(|row| {
+                let predicates = self
+                    .columns
+                    .iter()
+                    .zip(row.values.iter())
+                    .map(|(path, value)| Predicate::Equals {
+                        path: path.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Rule {
+                    id: row.id.clone(),
+                    priority: row.priority,
+                    predicate: Predicate::All(predicates),
+                    output: row.output.clone(),
+                }
+            })
+            .collect();
+        Ok(RuleSet {
+            id: self.id.clone(),
+            version: self.version.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: self.output_schema.clone(),
+            rules,
+            default_output: self.default_output.clone(),
+        })
+    }
+
+    pub fn evaluate_with(
+        &self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+    ) -> Result<DecisionResult, DecisionError> {
+        self.to_ruleset()?.evaluate_with(input, strategy)
+    }
 }
 
 impl RuleSet {
+    /// Stable digest of the validated policy. The digest is based on the
+    /// canonical JSON representation and is suitable for replay/audit keys.
+    pub fn canonical_digest(&self) -> Result<String, DecisionError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|error| {
+            DecisionError::Probability(format!("policy serialization failed: {error}"))
+        })?;
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(bytes);
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     pub fn validate(&self) -> Result<(), DecisionError> {
         if self.id.trim().is_empty() {
             return Err(DecisionError::EmptyId);
@@ -110,23 +2260,50 @@ impl RuleSet {
         input: &OrchestrationValue,
         strategy: ConflictStrategy,
     ) -> Result<DecisionResult, DecisionError> {
+        self.evaluate_with_budget(input, strategy, 4096, 128)
+    }
+
+    pub fn evaluate_with_budget(
+        &self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+        max_predicate_nodes: usize,
+        max_predicate_depth: usize,
+    ) -> Result<DecisionResult, DecisionError> {
         self.validate()?;
+        if max_predicate_nodes == 0 || max_predicate_depth == 0 {
+            return Err(DecisionError::PredicateBudgetExceeded);
+        }
         self.input_schema
             .validate(input)
             .map_err(|error| DecisionError::InvalidInput(error.to_string()))?;
         let mut rules = self.rules.iter().collect::<Vec<_>>();
-        rules.sort_by(|left, right| {
-            right
-                .priority
-                .cmp(&left.priority)
-                .then(left.id.cmp(&right.id))
-        });
+        if !matches!(strategy, ConflictStrategy::FirstMatch) {
+            rules.sort_by(|left, right| {
+                let ordering = if matches!(strategy, ConflictStrategy::MostSpecific) {
+                    predicate_specificity(&right.predicate)
+                        .cmp(&predicate_specificity(&left.predicate))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                ordering
+                    .then(right.priority.cmp(&left.priority))
+                    .then(left.id.cmp(&right.id))
+            });
+        }
         let mut evaluated_rules = Vec::with_capacity(rules.len());
         let mut matched = Vec::new();
         let mut output = None;
+        let mut remaining_nodes = max_predicate_nodes;
         for rule in &rules {
             evaluated_rules.push(rule.id.clone());
-            if predicate_matches(&rule.predicate, input) {
+            if predicate_matches_budget(
+                &rule.predicate,
+                input,
+                0,
+                &mut remaining_nodes,
+                max_predicate_depth,
+            )? {
                 matched.push(RuleMatch {
                     rule_id: rule.id.clone(),
                     priority: rule.priority,
@@ -134,20 +2311,29 @@ impl RuleSet {
                 if output.is_none() {
                     output = Some(rule.output.clone());
                 }
+                if matches!(strategy, ConflictStrategy::FirstMatch) {
+                    break;
+                }
             }
         }
         let output = match strategy {
-            ConflictStrategy::HighestPriority | ConflictStrategy::FirstMatch => {
+            ConflictStrategy::HighestPriority
+            | ConflictStrategy::FirstMatch
+            | ConflictStrategy::MostSpecific => {
                 output.unwrap_or_else(|| self.default_output.clone())
             }
             ConflictStrategy::Collect => {
                 if matched.is_empty() {
                     self.default_output.clone()
                 } else {
+                    let matched_ids = matched
+                        .iter()
+                        .map(|entry| entry.rule_id.as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
                     OrchestrationValue::List(
-                        rules
+                        self.rules
                             .iter()
-                            .filter(|rule| predicate_matches(&rule.predicate, input))
+                            .filter(|rule| matched_ids.contains(rule.id.as_str()))
                             .map(|rule| rule.output.clone())
                             .collect(),
                     )
@@ -159,6 +2345,20 @@ impl RuleSet {
                 }
                 output.unwrap_or_else(|| self.default_output.clone())
             }
+            ConflictStrategy::DenyOverrides => select_override_output(
+                &matched,
+                &self.rules,
+                output,
+                &["deny", "denied", "reject"],
+                &self.default_output,
+            ),
+            ConflictStrategy::PermitOverrides => select_override_output(
+                &matched,
+                &self.rules,
+                output,
+                &["permit", "permitted", "allow", "approve"],
+                &self.default_output,
+            ),
         };
         self.output_schema
             .validate(&output)
@@ -172,20 +2372,256 @@ impl RuleSet {
             },
         })
     }
+
+    /// Runs a candidate policy in read-only shadow mode. Neither policy may
+    /// execute an action here. The caller can persist the comparison as an
+    /// audit record or use it to drive an explicitly authorized experiment.
+    pub fn shadow_evaluate(
+        &self,
+        candidate: &Self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+    ) -> Result<ShadowEvaluation, DecisionError> {
+        let primary = self.evaluate_with(input, strategy)?;
+        let candidate_result = candidate.evaluate_with(input, strategy)?;
+        Ok(ShadowEvaluation {
+            primary_policy_id: self.id.clone(),
+            primary_policy_version: self.version.clone(),
+            candidate_policy_id: candidate.id.clone(),
+            candidate_policy_version: candidate.version.clone(),
+            output_equal: primary.output == candidate_result.output,
+            matched_rules_equal: primary.explanation.matched
+                == candidate_result.explanation.matched,
+            primary,
+            candidate: candidate_result,
+        })
+    }
+
+    pub fn record(
+        &self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+    ) -> Result<DecisionRecord, DecisionError> {
+        Ok(DecisionRecord {
+            policy_id: self.id.clone(),
+            policy_version: self.version.clone(),
+            input: input.clone(),
+            result: self.evaluate_with(input, strategy)?,
+        })
+    }
+
+    pub fn replay(
+        &self,
+        record: &DecisionRecord,
+        strategy: ConflictStrategy,
+    ) -> Result<DecisionResult, DecisionError> {
+        if record.policy_id != self.id || record.policy_version != self.version {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        let result = self.evaluate_with(&record.input, strategy)?;
+        if result != record.result {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        Ok(result)
+    }
+
+    pub fn diff(&self, other: &Self) -> Result<DecisionDiff, DecisionError> {
+        self.validate()?;
+        other.validate()?;
+        if self.id != other.id {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        let left = self
+            .rules
+            .iter()
+            .map(|rule| (rule.id.as_str(), rule))
+            .collect::<BTreeMap<_, _>>();
+        let right = other
+            .rules
+            .iter()
+            .map(|rule| (rule.id.as_str(), rule))
+            .collect::<BTreeMap<_, _>>();
+        let added_rules = right
+            .keys()
+            .filter(|id| !left.contains_key(*id))
+            .map(|id| (*id).into())
+            .collect();
+        let removed_rules = left
+            .keys()
+            .filter(|id| !right.contains_key(*id))
+            .map(|id| (*id).into())
+            .collect();
+        let changed_rules = left
+            .keys()
+            .filter(|id| right.get(*id) != left.get(*id))
+            .map(|id| (*id).into())
+            .collect();
+        Ok(DecisionDiff {
+            policy_id: self.id.clone(),
+            from_version: self.version.clone(),
+            to_version: other.version.clone(),
+            added_rules,
+            removed_rules,
+            changed_rules,
+        })
+    }
 }
 
-fn predicate_matches(predicate: &Predicate, input: &OrchestrationValue) -> bool {
+fn predicate_specificity(predicate: &Predicate) -> usize {
     match predicate {
+        Predicate::Always => 0,
+        Predicate::All(predicates) | Predicate::Any(predicates) => {
+            predicates.iter().map(predicate_specificity).sum()
+        }
+        Predicate::Not(predicate) => predicate_specificity(predicate),
+        _ => 1,
+    }
+}
+
+fn select_override_output(
+    matched: &[RuleMatch],
+    rules: &[Rule],
+    fallback: Option<OrchestrationValue>,
+    labels: &[&str],
+    default_output: &OrchestrationValue,
+) -> OrchestrationValue {
+    let selected = matched.iter().find_map(|matched| {
+        rules
+            .iter()
+            .find(|rule| rule.id == matched.rule_id)
+            .and_then(|rule| match &rule.output {
+                OrchestrationValue::Text(text)
+                    if labels.iter().any(|label| text.eq_ignore_ascii_case(label)) =>
+                {
+                    Some(rule.output.clone())
+                }
+                OrchestrationValue::Map(values) => {
+                    values.get("decision").and_then(|value| match value {
+                        OrchestrationValue::Text(text)
+                            if labels.iter().any(|label| text.eq_ignore_ascii_case(label)) =>
+                        {
+                            Some(rule.output.clone())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+    });
+    selected
+        .or(fallback)
+        .unwrap_or_else(|| default_output.clone())
+}
+
+fn predicate_matches_budget(
+    predicate: &Predicate,
+    input: &OrchestrationValue,
+    depth: usize,
+    remaining_nodes: &mut usize,
+    max_depth: usize,
+) -> Result<bool, DecisionError> {
+    if depth > max_depth || *remaining_nodes == 0 {
+        return Err(DecisionError::PredicateBudgetExceeded);
+    }
+    *remaining_nodes -= 1;
+    Ok(match predicate {
         Predicate::Always => true,
         Predicate::Equals { path, value } => value_at_path(input, path) == Some(value),
+        Predicate::LessThan { path, value } => value_at_path(input, path)
+            .zip(Some(value))
+            .is_some_and(|(left, right)| {
+                compare_values(left, right).is_some_and(|ordering| ordering.is_lt())
+            }),
+        Predicate::GreaterThan { path, value } => value_at_path(input, path)
+            .zip(Some(value))
+            .is_some_and(|(left, right)| {
+                compare_values(left, right).is_some_and(|ordering| ordering.is_gt())
+            }),
         Predicate::Exists { path } => value_at_path(input, path).is_some(),
-        Predicate::All(predicates) => predicates
-            .iter()
-            .all(|predicate| predicate_matches(predicate, input)),
-        Predicate::Any(predicates) => predicates
-            .iter()
-            .any(|predicate| predicate_matches(predicate, input)),
-        Predicate::Not(predicate) => !predicate_matches(predicate, input),
+        Predicate::In { path, values } => value_at_path(input, path)
+            .is_some_and(|actual| values.iter().any(|candidate| candidate == actual)),
+        Predicate::Contains { path, value } => {
+            value_at_path(input, path).is_some_and(|actual| match actual {
+                OrchestrationValue::List(values) => {
+                    values.iter().any(|candidate| candidate == value)
+                }
+                OrchestrationValue::Text(text) => {
+                    matches!(value, OrchestrationValue::Text(needle) if text.contains(needle))
+                }
+                _ => false,
+            })
+        }
+        Predicate::StartsWith { path, prefix } => value_at_path(input, path).is_some_and(
+            |actual| matches!(actual, OrchestrationValue::Text(text) if text.starts_with(prefix)),
+        ),
+        Predicate::Length { path, min, max } => value_at_path(input, path).is_some_and(|actual| {
+            let length = match actual {
+                OrchestrationValue::Text(text) => text.chars().count() as u64,
+                OrchestrationValue::Bytes(bytes) => bytes.len() as u64,
+                OrchestrationValue::List(values) => values.len() as u64,
+                OrchestrationValue::Map(values) => values.len() as u64,
+                _ => return false,
+            };
+            min.is_none_or(|minimum| length >= minimum)
+                && max.is_none_or(|maximum| length <= maximum)
+        }),
+        Predicate::All(predicates) => {
+            let mut matched = true;
+            for predicate in predicates {
+                if !predicate_matches_budget(
+                    predicate,
+                    input,
+                    depth + 1,
+                    remaining_nodes,
+                    max_depth,
+                )? {
+                    matched = false;
+                    break;
+                }
+            }
+            matched
+        }
+        Predicate::Any(predicates) => {
+            let mut matched = false;
+            for predicate in predicates {
+                if predicate_matches_budget(
+                    predicate,
+                    input,
+                    depth + 1,
+                    remaining_nodes,
+                    max_depth,
+                )? {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        }
+        Predicate::Not(predicate) => {
+            !predicate_matches_budget(predicate, input, depth + 1, remaining_nodes, max_depth)?
+        }
+    })
+}
+
+fn compare_values(
+    left: &OrchestrationValue,
+    right: &OrchestrationValue,
+) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (OrchestrationValue::Integer(left), OrchestrationValue::Integer(right)) => {
+            Some(left.cmp(right))
+        }
+        (OrchestrationValue::Number(left), OrchestrationValue::Number(right)) => {
+            left.partial_cmp(right)
+        }
+        (OrchestrationValue::Integer(left), OrchestrationValue::Number(right)) => {
+            (*left as f64).partial_cmp(right)
+        }
+        (OrchestrationValue::Number(left), OrchestrationValue::Integer(right)) => {
+            left.partial_cmp(&(*right as f64))
+        }
+        (OrchestrationValue::Text(left), OrchestrationValue::Text(right)) => Some(left.cmp(right)),
+        _ => None,
     }
 }
 
@@ -218,6 +2654,7 @@ pub fn object(
 mod tests {
     use super::*;
     use parrot_orchestration_core::{SchemaDescriptor, SchemaKind, SchemaSource};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn any(id: &str) -> SchemaDescriptor {
         SchemaDescriptor {
@@ -225,6 +2662,22 @@ mod tests {
             version: 1,
             source: SchemaSource::Native,
             kind: SchemaKind::Any,
+        }
+    }
+
+    struct TestFactProvider {
+        calls: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl ExternalFactProvider for TestFactProvider {
+        async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(FactResponse {
+                value: Some(OrchestrationValue::text(request.fact_name)),
+                source_version: "provider-v1".into(),
+                unknown: None,
+            })
         }
     }
 
@@ -302,5 +2755,1081 @@ mod tests {
                 OrchestrationValue::text("b")
             ])
         );
+    }
+
+    #[test]
+    fn first_match_uses_declaration_order_and_replay_is_strict() {
+        let rules = RuleSet {
+            id: "ordered".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![
+                Rule {
+                    id: "first".into(),
+                    priority: 0,
+                    predicate: Predicate::Always,
+                    output: OrchestrationValue::text("first"),
+                },
+                Rule {
+                    id: "second".into(),
+                    priority: 100,
+                    predicate: Predicate::Always,
+                    output: OrchestrationValue::text("second"),
+                },
+            ],
+            default_output: OrchestrationValue::text("default"),
+        };
+        let input = OrchestrationValue::Null;
+        let result = rules
+            .evaluate_with(&input, ConflictStrategy::FirstMatch)
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("first"));
+        assert_eq!(result.explanation.evaluated_rules, vec!["first"]);
+        let record = rules.record(&input, ConflictStrategy::FirstMatch).unwrap();
+        assert!(rules.replay(&record, ConflictStrategy::FirstMatch).is_ok());
+        let tampered = DecisionRecord {
+            result: DecisionResult {
+                output: OrchestrationValue::text("tampered"),
+                ..record.result.clone()
+            },
+            ..record
+        };
+        assert_eq!(
+            rules.replay(&tampered, ConflictStrategy::FirstMatch),
+            Err(DecisionError::ReplayMismatch)
+        );
+    }
+
+    #[test]
+    fn restricted_expression_predicates_and_policy_digest_are_deterministic() {
+        let rules = RuleSet {
+            id: "expressions".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![Rule {
+                id: "match".into(),
+                priority: 1,
+                predicate: Predicate::All(vec![
+                    Predicate::GreaterThan {
+                        path: "score".into(),
+                        value: OrchestrationValue::Integer(10),
+                    },
+                    Predicate::In {
+                        path: "tier".into(),
+                        values: vec![
+                            OrchestrationValue::text("gold"),
+                            OrchestrationValue::text("vip"),
+                        ],
+                    },
+                    Predicate::StartsWith {
+                        path: "email".into(),
+                        prefix: "ops@".into(),
+                    },
+                    Predicate::Length {
+                        path: "tags".into(),
+                        min: Some(1),
+                        max: Some(3),
+                    },
+                ]),
+                output: OrchestrationValue::text("allow"),
+            }],
+            default_output: OrchestrationValue::text("deny"),
+        };
+        let input = object([
+            ("score", OrchestrationValue::Integer(11)),
+            ("tier", OrchestrationValue::text("vip")),
+            ("email", OrchestrationValue::text("ops@example.com")),
+            (
+                "tags",
+                OrchestrationValue::List(vec![OrchestrationValue::text("oncall")]),
+            ),
+        ]);
+        assert_eq!(
+            rules.evaluate(&input).unwrap().output,
+            OrchestrationValue::text("allow")
+        );
+        assert_eq!(
+            rules.canonical_digest().unwrap(),
+            rules.canonical_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn decision_table_lowers_to_rules_and_keeps_first_match_order() {
+        let table = DecisionTable {
+            id: "routing".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            columns: vec!["region".into(), "tier".into()],
+            rows: vec![
+                DecisionTableRow {
+                    id: "eu-vip".into(),
+                    priority: 1,
+                    values: vec![
+                        OrchestrationValue::text("eu"),
+                        OrchestrationValue::text("vip"),
+                    ],
+                    output: OrchestrationValue::text("green"),
+                },
+                DecisionTableRow {
+                    id: "eu-any".into(),
+                    priority: 0,
+                    values: vec![
+                        OrchestrationValue::text("eu"),
+                        OrchestrationValue::text("any"),
+                    ],
+                    output: OrchestrationValue::text("blue"),
+                },
+            ],
+            default_output: OrchestrationValue::text("gray"),
+        };
+        let lowered = table.to_ruleset().unwrap();
+        assert!(matches!(
+            lowered.rules[0].predicate,
+            Predicate::All(ref predicates) if predicates.len() == 2
+        ));
+        let result = table
+            .evaluate_with(
+                &object([
+                    ("region", OrchestrationValue::text("eu")),
+                    ("tier", OrchestrationValue::text("vip")),
+                ]),
+                ConflictStrategy::FirstMatch,
+            )
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("green"));
+        assert_eq!(result.explanation.evaluated_rules, vec!["eu-vip"]);
+    }
+
+    #[test]
+    fn decision_table_rejects_duplicate_columns_and_wrong_row_width() {
+        let table = DecisionTable {
+            id: "invalid-table".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            columns: vec!["region".into(), "region".into()],
+            rows: vec![DecisionTableRow {
+                id: "row".into(),
+                priority: 0,
+                values: vec![OrchestrationValue::text("eu")],
+                output: OrchestrationValue::Null,
+            }],
+            default_output: OrchestrationValue::Null,
+        };
+        assert_eq!(
+            table.validate(),
+            Err(DecisionError::DuplicateTableColumn("region".into()))
+        );
+        let mut width = table;
+        width.columns = vec!["region".into(), "tier".into()];
+        assert_eq!(
+            width.validate(),
+            Err(DecisionError::TableRowWidth {
+                row: "row".into(),
+                actual: 1,
+                expected: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn policy_registry_requires_explicit_promotion_and_keeps_digest() {
+        let registry = DecisionPolicyRegistry::default();
+        let rules = RuleSet {
+            id: "rollout".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![],
+            default_output: OrchestrationValue::text("deny"),
+        };
+        let draft = registry
+            .register(rules.clone(), PolicyStatus::Draft)
+            .unwrap();
+        assert_eq!(draft.status, PolicyStatus::Draft);
+        assert!(registry.active("rollout").is_none());
+        let active = registry
+            .set_status("rollout", "v1", PolicyStatus::Active)
+            .unwrap();
+        assert_eq!(registry.active("rollout"), Some(active.clone()));
+        assert_eq!(active.digest, rules.canonical_digest().unwrap());
+        assert!(matches!(
+            registry.register(rules, PolicyStatus::Canary),
+            Err(DecisionError::PolicyConflict(_))
+        ));
+    }
+
+    #[test]
+    fn input_adapter_and_snapshot_are_replay_stable_and_cas_protected() {
+        let schema = any("input");
+        let input = DefaultInputAdapter
+            .adapt(
+                object([("amount", OrchestrationValue::Integer(10))]),
+                schema,
+                InputAdaptationContext {
+                    tenant_id: "tenant-a".into(),
+                    source: "api".into(),
+                    request_id: "request-1".into(),
+                    logical_time: 42,
+                },
+            )
+            .unwrap();
+        assert_eq!(input.digest, canonical_value_digest(&input.value).unwrap());
+
+        let snapshot = FactSnapshot::new(
+            "snapshot-1",
+            "tenant-a",
+            1,
+            42,
+            BTreeMap::from([("risk".into(), OrchestrationValue::Integer(3))]),
+            BTreeMap::from([("risk".into(), "risk-service@v2".into())]),
+        )
+        .unwrap();
+        let store = InMemoryFactSnapshotStore::default();
+        assert_eq!(store.put_if_absent(snapshot.clone()).unwrap(), snapshot);
+        let mut conflicting = snapshot.clone();
+        conflicting
+            .facts
+            .insert("risk".into(), OrchestrationValue::Integer(9));
+        conflicting.digest = conflicting.canonical_digest().unwrap();
+        assert!(matches!(
+            store.put_if_absent(conflicting),
+            Err(DecisionError::SnapshotCas { .. })
+        ));
+    }
+
+    #[test]
+    fn rollout_cache_governance_unknown_and_metrics_are_explicit() {
+        let registry = DecisionPolicyRegistry::default();
+        let rules = RuleSet {
+            id: "policy".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![],
+            default_output: OrchestrationValue::text("deny"),
+        };
+        registry.register(rules, PolicyStatus::Active).unwrap();
+        let selection = registry
+            .select(
+                "policy",
+                "tenant-a",
+                "app",
+                &PolicyRollout {
+                    policy_id: "policy".into(),
+                    version: "v1".into(),
+                    target: RolloutTarget::Percentage(100),
+                    salt: "stable".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(selection.version, "v1");
+
+        let action = ActionProposal {
+            action_id: "send".into(),
+            kind: "email.send".into(),
+            arguments: OrchestrationValue::Null,
+            risk: ActionRisk::High,
+            requires_approval: false,
+            idempotency_key: "run-1:send".into(),
+        };
+        assert!(matches!(
+            GovernancePolicy {
+                high_risk_requires_approval: true,
+                allowed_action_kinds: vec!["email.send".into()],
+            }
+            .authorize(&action),
+            GovernanceDecision::RequireApproval { .. }
+        ));
+
+        let cache = InMemoryDecisionCache::default();
+        let key = DecisionCacheKey {
+            tenant_id: "tenant-a".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            input_digest: "input".into(),
+            snapshot_digest: None,
+        };
+        let outcome = DecisionOutcome::Unknown(UnknownOutcome {
+            reason: UnknownReason::DeadlineExceeded,
+            retryable: true,
+            explanation: "deadline".into(),
+            input_digest: Some("input".into()),
+            snapshot_id: None,
+        });
+        cache
+            .put(
+                key.clone(),
+                CachedDecision {
+                    outcome: outcome.clone(),
+                    expires_at: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(cache.get(&key, 9).unwrap().outcome, outcome);
+        assert!(cache.get(&key, 10).is_none());
+
+        let metrics = DecisionMetrics::default();
+        metrics.record_outcome(&outcome);
+        metrics.record_cache_hit();
+        metrics.record_conflict();
+        metrics.record_budget_exceeded();
+        metrics.record_external_unknown();
+        metrics.record_latency(4);
+        let metrics = metrics.snapshot();
+        assert_eq!(metrics.unknowns, 1);
+        assert_eq!(metrics.conflicts, 1);
+        assert_eq!(metrics.budget_exceeded, 1);
+        assert_eq!(metrics.external_unknowns, 1);
+        assert_eq!(metrics.latency_ms, 4);
+    }
+
+    #[test]
+    fn score_policy_and_calibration_are_deterministic() {
+        let result = ScorePolicy {
+            threshold: Some(0.5),
+            tie_break: ConflictStrategy::FirstMatch,
+        }
+        .evaluate(
+            vec![
+                (OrchestrationValue::text("a"), 0.5),
+                (OrchestrationValue::text("b"), 0.8),
+            ],
+            Some(vec![0.4, 0.8]),
+        )
+        .unwrap();
+        assert_eq!(result.selected, Some(1));
+        let report =
+            calibrate_probabilities(&[0.0, 1.0, 0.5], &[false, true, true], "brier").unwrap();
+        assert_eq!(report.sample_count, 3);
+        assert!((report.brier_score - (0.25 / 3.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn score_policy_enforces_probability_bounds_and_error_on_tie() {
+        let policy = ScorePolicy {
+            threshold: Some(0.0),
+            tie_break: ConflictStrategy::ErrorOnTie,
+        };
+        assert!(matches!(
+            policy.evaluate(
+                vec![
+                    (OrchestrationValue::text("a"), 1.0),
+                    (OrchestrationValue::text("b"), 1.0),
+                ],
+                Some(vec![0.5, 0.5]),
+            ),
+            Err(DecisionError::Conflict(0))
+        ));
+        assert!(matches!(
+            ScorePolicy::default()
+                .evaluate(vec![(OrchestrationValue::text("a"), 1.0)], Some(vec![1.1]),),
+            Err(DecisionError::InvalidScore)
+        ));
+        assert!(matches!(
+            ScorePolicy {
+                threshold: Some(f64::NAN),
+                ..ScorePolicy::default()
+            }
+            .evaluate(vec![(OrchestrationValue::text("a"), 1.0)], None),
+            Err(DecisionError::InvalidScore)
+        ));
+    }
+
+    #[test]
+    fn score_policy_first_match_keeps_declaration_order_for_ties() {
+        let result = ScorePolicy {
+            tie_break: ConflictStrategy::FirstMatch,
+            ..ScorePolicy::default()
+        }
+        .evaluate(
+            vec![
+                (OrchestrationValue::text("first"), 1.0),
+                (OrchestrationValue::text("second"), 1.0),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.selected, Some(0));
+
+        let collected = ScorePolicy {
+            tie_break: ConflictStrategy::Collect,
+            ..ScorePolicy::default()
+        }
+        .evaluate(
+            vec![
+                (OrchestrationValue::text("first"), 1.0),
+                (OrchestrationValue::text("second"), 1.0),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(collected.selected, None);
+        assert_eq!(collected.selected_candidates, vec![0, 1]);
+    }
+
+    #[test]
+    fn experiment_selection_is_stable_and_validates_arms() {
+        let experiment = DecisionExperiment {
+            id: "checkout-copy".into(),
+            salt: "salt-v1".into(),
+            arms: vec![
+                ExperimentArm {
+                    id: "control".into(),
+                    policy_id: "checkout".into(),
+                    policy_version: "v1".into(),
+                    weight: 1,
+                },
+                ExperimentArm {
+                    id: "candidate".into(),
+                    policy_id: "checkout".into(),
+                    policy_version: "v2".into(),
+                    weight: 3,
+                },
+            ],
+        };
+        let first = experiment.select("tenant-a", "user-1").unwrap();
+        let second = experiment.select("tenant-a", "user-1").unwrap();
+        assert_eq!(first, second);
+        assert!(first.bucket < first.total_weight);
+        assert!(matches!(
+            DecisionExperiment {
+                arms: vec![ExperimentArm {
+                    id: "control".into(),
+                    policy_id: "checkout".into(),
+                    policy_version: "v1".into(),
+                    weight: 0,
+                }],
+                ..experiment
+            }
+            .validate(),
+            Err(DecisionError::PolicyConflict(_))
+        ));
+    }
+
+    #[test]
+    fn shadow_evaluation_is_read_only_and_reports_differences() {
+        let primary = RuleSet {
+            id: "risk".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![Rule {
+                id: "allow".into(),
+                priority: 1,
+                predicate: Predicate::Always,
+                output: OrchestrationValue::text("allow"),
+            }],
+            default_output: OrchestrationValue::text("deny"),
+        };
+        let candidate = RuleSet {
+            id: "risk".into(),
+            version: "v2".into(),
+            rules: vec![Rule {
+                id: "deny".into(),
+                priority: 1,
+                predicate: Predicate::Always,
+                output: OrchestrationValue::text("deny"),
+            }],
+            ..primary.clone()
+        };
+        let comparison = primary
+            .shadow_evaluate(
+                &candidate,
+                &OrchestrationValue::Null,
+                ConflictStrategy::FirstMatch,
+            )
+            .unwrap();
+        assert!(!comparison.output_equal);
+        assert!(!comparison.matched_rules_equal);
+        assert_eq!(comparison.primary_policy_version, "v1");
+        assert_eq!(comparison.candidate_policy_version, "v2");
+    }
+
+    #[test]
+    fn temporal_rule_enforces_window_cooldown_and_count() {
+        let rule = TemporalRule {
+            valid_from: Some(10),
+            valid_until: Some(100),
+            cooldown_ms: Some(5),
+            max_count: Some(2),
+        };
+        let mut state = TemporalState::default();
+        assert!(!rule.apply(&mut state, 9).unwrap());
+        assert!(rule.apply(&mut state, 10).unwrap());
+        assert!(!rule.apply(&mut state, 12).unwrap());
+        assert!(rule.apply(&mut state, 15).unwrap());
+        assert!(!rule.apply(&mut state, 20).unwrap());
+        assert_eq!(state.sequence, 2);
+    }
+
+    #[test]
+    fn temporal_state_stores_enforce_sequence_cas_and_file_recovery() {
+        let memory = InMemoryTemporalStateStore::default();
+        assert!(memory
+            .compare_and_set(
+                "risk:tenant-a",
+                0,
+                TemporalState {
+                    sequence: 1,
+                    count: 1,
+                    last_event_at: Some(10),
+                },
+            )
+            .unwrap());
+        assert!(!memory
+            .compare_and_set(
+                "risk:tenant-a",
+                0,
+                TemporalState {
+                    sequence: 1,
+                    count: 2,
+                    last_event_at: Some(11),
+                },
+            )
+            .unwrap());
+
+        let directory = tempfile::tempdir().unwrap();
+        let first = FileTemporalStateStore::new_in_namespace(directory.path(), "tenant-a");
+        assert!(first
+            .compare_and_set(
+                "risk",
+                0,
+                TemporalState {
+                    sequence: 1,
+                    count: 1,
+                    last_event_at: Some(10),
+                },
+            )
+            .unwrap());
+        let reopened = FileTemporalStateStore::new_in_namespace(directory.path(), "tenant-a");
+        assert_eq!(reopened.load("risk").unwrap().unwrap().count, 1);
+        assert!(!reopened
+            .compare_and_set(
+                "risk",
+                0,
+                TemporalState {
+                    sequence: 1,
+                    count: 2,
+                    last_event_at: Some(11),
+                },
+            )
+            .unwrap());
+        assert!(reopened
+            .compare_and_set(
+                "risk",
+                1,
+                TemporalState {
+                    sequence: 2,
+                    count: 2,
+                    last_event_at: Some(11),
+                },
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn fact_gateway_enforces_capability_deadline_and_idempotency() {
+        let provider = Arc::new(TestFactProvider {
+            calls: AtomicU64::new(0),
+        });
+        let gateway = ProviderFactGateway::new(provider.clone(), ["facts.read".into()]);
+        let request = FactRequest {
+            provider: "risk".into(),
+            fact_name: "risk_score".into(),
+            tenant_id: "tenant-a".into(),
+            request_id: "req-1".into(),
+            deadline: 100,
+            now_unix_ms: 10,
+            required_capability: "facts.read".into(),
+            idempotency_key: "req-1:risk_score".into(),
+        };
+        let first = futures::executor::block_on(gateway.fetch(request.clone()));
+        let second = futures::executor::block_on(gateway.fetch(request));
+        assert!(matches!(first, DecisionOutcome::Decided { .. }));
+        assert_eq!(first, second);
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+
+        let different_fact = futures::executor::block_on(gateway.fetch(FactRequest {
+            fact_name: "credit_limit".into(),
+            ..FactRequest {
+                provider: "risk".into(),
+                fact_name: "risk_score".into(),
+                tenant_id: "tenant-a".into(),
+                request_id: "req-1".into(),
+                deadline: 100,
+                now_unix_ms: 10,
+                required_capability: "facts.read".into(),
+                idempotency_key: "req-1:risk_score".into(),
+            }
+        }));
+        assert!(matches!(
+            different_fact,
+            DecisionOutcome::Decided { result, .. }
+                if result.output == OrchestrationValue::text("credit_limit")
+        ));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+
+        let different_tenant = futures::executor::block_on(gateway.fetch(FactRequest {
+            tenant_id: "tenant-b".into(),
+            ..FactRequest {
+                provider: "risk".into(),
+                fact_name: "risk_score".into(),
+                tenant_id: "tenant-a".into(),
+                request_id: "req-1".into(),
+                deadline: 100,
+                now_unix_ms: 10,
+                required_capability: "facts.read".into(),
+                idempotency_key: "req-1:risk_score".into(),
+            }
+        }));
+        assert!(matches!(
+            different_tenant,
+            DecisionOutcome::Decided { result, .. }
+                if result.output == OrchestrationValue::text("risk_score")
+        ));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 3);
+
+        let denied = futures::executor::block_on(gateway.fetch(FactRequest {
+            required_capability: "facts.write".into(),
+            ..FactRequest {
+                provider: "risk".into(),
+                fact_name: "risk_score".into(),
+                tenant_id: "tenant-a".into(),
+                request_id: "req-2".into(),
+                deadline: 100,
+                now_unix_ms: 10,
+                required_capability: String::new(),
+                idempotency_key: "req-2:risk_score".into(),
+            }
+        }));
+        assert!(matches!(
+            denied,
+            DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::Other(_),
+                ..
+            })
+        ));
+        let timeout = futures::executor::block_on(gateway.fetch(FactRequest {
+            deadline: 10,
+            now_unix_ms: 10,
+            idempotency_key: "req-3:risk_score".into(),
+            ..FactRequest {
+                provider: "risk".into(),
+                fact_name: "risk_score".into(),
+                tenant_id: "tenant-a".into(),
+                request_id: "req-3".into(),
+                deadline: 100,
+                now_unix_ms: 0,
+                required_capability: "facts.read".into(),
+                idempotency_key: "unused".into(),
+            }
+        }));
+        assert!(matches!(
+            timeout,
+            DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::DeadlineExceeded,
+                retryable: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn file_fact_cache_survives_gateway_restart_and_expires_by_logical_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = Arc::new(TestFactProvider {
+            calls: AtomicU64::new(0),
+        });
+        let cache = Arc::new(FileFactCache::new_in_namespace(
+            directory.path(),
+            "tenant-a",
+        ));
+        let gateway = ProviderFactGateway::new(provider.clone(), ["facts.read".into()])
+            .with_cache(cache.clone())
+            .with_cache_ttl_ms(50);
+        let request = FactRequest {
+            provider: "risk".into(),
+            fact_name: "risk_score".into(),
+            tenant_id: "tenant-a".into(),
+            request_id: "req-1".into(),
+            deadline: 1_000,
+            now_unix_ms: 100,
+            required_capability: "facts.read".into(),
+            idempotency_key: "req-1:risk_score".into(),
+        };
+        let first = futures::executor::block_on(gateway.fetch(request.clone()));
+        assert!(matches!(first, DecisionOutcome::Decided { .. }));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+
+        let restarted = ProviderFactGateway::new(provider.clone(), ["facts.read".into()])
+            .with_cache(Arc::new(FileFactCache::new_in_namespace(
+                directory.path(),
+                "tenant-a",
+            )))
+            .with_cache_ttl_ms(50);
+        let replay = futures::executor::block_on(restarted.fetch(FactRequest {
+            request_id: "req-2".into(),
+            now_unix_ms: 120,
+            deadline: 1_000,
+            ..request.clone()
+        }));
+        assert_eq!(replay, first);
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+
+        let expired = futures::executor::block_on(restarted.fetch(FactRequest {
+            request_id: "req-3".into(),
+            now_unix_ms: 151,
+            deadline: 1_000,
+            ..request
+        }));
+        assert!(matches!(expired, DecisionOutcome::Decided { .. }));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn policy_diff_rollback_kill_switch_and_redaction_are_auditable() {
+        let mut old = RuleSet {
+            id: "policy".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![Rule {
+                id: "allow".into(),
+                priority: 1,
+                predicate: Predicate::Always,
+                output: OrchestrationValue::text("yes"),
+            }],
+            default_output: OrchestrationValue::text("no"),
+        };
+        let mut newer = old.clone();
+        newer.version = "v2".into();
+        newer.rules[0].output = OrchestrationValue::text("review");
+        let diff = old.diff(&newer).unwrap();
+        assert_eq!(diff.changed_rules, vec!["allow"]);
+        old.version = "v0".into();
+
+        let registry = DecisionPolicyRegistry::default();
+        registry
+            .register(newer.clone(), PolicyStatus::Active)
+            .unwrap();
+        registry.register(old, PolicyStatus::Retired).unwrap();
+        assert_eq!(
+            registry.rollback("policy", "v0").unwrap().status,
+            PolicyStatus::Active
+        );
+        assert_eq!(registry.active("policy").unwrap().rules.version, "v0");
+        registry.set_kill_switch("policy", true).unwrap();
+        assert!(registry.active("policy").is_none());
+        assert!(registry.is_killed("policy"));
+
+        let (redacted, fields) = RedactionPolicy {
+            fields: vec!["customer.email".into()],
+            replacement: "<hidden>".into(),
+        }
+        .redact(&object([(
+            "customer",
+            object([("email", OrchestrationValue::text("secret@example.test"))]),
+        )]));
+        assert_eq!(fields, vec!["customer.email"]);
+        assert_eq!(
+            value_at_path(&redacted, "customer.email"),
+            Some(&OrchestrationValue::text("<hidden>"))
+        );
+
+        let input = DefaultInputAdapter
+            .adapt(
+                OrchestrationValue::text("input"),
+                any("input"),
+                InputAdaptationContext {
+                    tenant_id: "tenant-a".into(),
+                    source: "test".into(),
+                    request_id: "request".into(),
+                    logical_time: 1,
+                },
+            )
+            .unwrap();
+        let audit = DecisionAuditRecord::from_evaluation(
+            "tenant-a",
+            "trace-1",
+            &input,
+            None,
+            &newer,
+            &object([("email", OrchestrationValue::text("secret@example.test"))]),
+            1,
+            &RedactionPolicy {
+                fields: vec!["email".into()],
+                replacement: "<hidden>".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(audit.tenant_id, "tenant-a");
+        assert_eq!(audit.redacted_fields, vec!["email"]);
+        assert_ne!(
+            audit.output_digest,
+            canonical_value_digest(&OrchestrationValue::text("secret@example.test")).unwrap()
+        );
+    }
+
+    #[test]
+    fn cache_invalidation_is_scoped_to_policy_and_version() {
+        let cache = InMemoryDecisionCache::default();
+        let key_a = DecisionCacheKey {
+            tenant_id: "tenant".into(),
+            policy_id: "a".into(),
+            policy_version: "v1".into(),
+            input_digest: "x".into(),
+            snapshot_digest: None,
+        };
+        let key_b = DecisionCacheKey {
+            policy_id: "b".into(),
+            ..key_a.clone()
+        };
+        let value = CachedDecision {
+            outcome: DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::Other("test".into()),
+                retryable: false,
+                explanation: "test".into(),
+                input_digest: None,
+                snapshot_id: None,
+            }),
+            expires_at: 100,
+        };
+        cache.put(key_a.clone(), value.clone()).unwrap();
+        cache.put(key_b.clone(), value).unwrap();
+        cache.invalidate_policy("a", "v1");
+        assert!(cache.get(&key_a, 1).is_none());
+        assert!(cache.get(&key_b, 1).is_some());
+    }
+
+    #[test]
+    fn schema_checker_and_extended_conflict_strategies_are_explicit() {
+        let checker = SchemaChecker::new(
+            SchemaDescriptor::native("input", 1, SchemaKind::Map).unwrap(),
+            SchemaDescriptor::native("output", 1, SchemaKind::Text).unwrap(),
+        )
+        .with_action_arguments(SchemaDescriptor::native("action", 1, SchemaKind::Map).unwrap());
+        assert!(checker
+            .check_input(&OrchestrationValue::Map(BTreeMap::new()))
+            .is_ok());
+        assert!(checker
+            .check_output(&OrchestrationValue::text("allow"))
+            .is_ok());
+        assert!(checker
+            .check_action(&OrchestrationValue::Map(BTreeMap::new()))
+            .is_ok());
+        assert!(checker
+            .check_output(&OrchestrationValue::Integer(1))
+            .is_err());
+
+        let rules = RuleSet {
+            id: "access".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: any("output"),
+            rules: vec![
+                Rule {
+                    id: "broad-allow".into(),
+                    priority: 10,
+                    predicate: Predicate::Always,
+                    output: OrchestrationValue::text("allow"),
+                },
+                Rule {
+                    id: "specific-deny".into(),
+                    priority: 1,
+                    predicate: Predicate::Equals {
+                        path: "role".into(),
+                        value: OrchestrationValue::text("blocked"),
+                    },
+                    output: OrchestrationValue::text("deny"),
+                },
+            ],
+            default_output: OrchestrationValue::text("deny"),
+        };
+        let input = object([("role", OrchestrationValue::text("blocked"))]);
+        assert_eq!(
+            rules
+                .evaluate_with(&input, ConflictStrategy::DenyOverrides)
+                .unwrap()
+                .output,
+            OrchestrationValue::text("deny")
+        );
+        assert_eq!(
+            rules
+                .evaluate_with(&input, ConflictStrategy::PermitOverrides)
+                .unwrap()
+                .output,
+            OrchestrationValue::text("allow")
+        );
+        assert_eq!(
+            rules
+                .evaluate_with(&input, ConflictStrategy::MostSpecific)
+                .unwrap()
+                .output,
+            OrchestrationValue::text("deny")
+        );
+    }
+
+    #[test]
+    fn file_cache_survives_a_new_instance_and_invalidates_by_policy_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = FileDecisionCache::new(directory.path());
+        let key = DecisionCacheKey {
+            tenant_id: "tenant-a".into(),
+            policy_id: "policy-a".into(),
+            policy_version: "v1".into(),
+            input_digest: "input-digest".into(),
+            snapshot_digest: Some("snapshot-digest".into()),
+        };
+        let value = CachedDecision {
+            outcome: DecisionOutcome::Decided {
+                result: DecisionResult {
+                    output: OrchestrationValue::text("allow"),
+                    explanation: DecisionExplanation {
+                        matched: Vec::new(),
+                        evaluated_rules: Vec::new(),
+                        policy_version: "v1".into(),
+                    },
+                },
+                actions: Vec::new(),
+            },
+            expires_at: 100,
+        };
+        first.put(key.clone(), value.clone()).unwrap();
+
+        let second = FileDecisionCache::new(directory.path());
+        assert_eq!(second.get(&key, 99), Some(value));
+        assert!(second.get(&key, 100).is_none());
+        first
+            .put(
+                key.clone(),
+                CachedDecision {
+                    outcome: DecisionOutcome::Unknown(UnknownOutcome {
+                        reason: UnknownReason::Other("cached".into()),
+                        retryable: false,
+                        explanation: "cached".into(),
+                        input_digest: None,
+                        snapshot_id: None,
+                    }),
+                    expires_at: 200,
+                },
+            )
+            .unwrap();
+        second.invalidate_policy("policy-a", "v1");
+        assert!(first.get(&key, 101).is_none());
+    }
+
+    #[test]
+    fn file_cache_serializes_same_key_writers_without_corrupting_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = FileDecisionCache::new(directory.path());
+        let key = DecisionCacheKey {
+            tenant_id: "tenant-a".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            input_digest: "input".into(),
+            snapshot_digest: None,
+        };
+        let handles = (0..12)
+            .map(|index| {
+                let cache = cache.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    cache
+                        .put(
+                            key,
+                            CachedDecision {
+                                outcome: DecisionOutcome::Unknown(UnknownOutcome {
+                                    reason: UnknownReason::Other(format!("writer-{index}")),
+                                    retryable: true,
+                                    explanation: "concurrent writer".into(),
+                                    input_digest: None,
+                                    snapshot_id: None,
+                                }),
+                                expires_at: 1_000,
+                            },
+                        )
+                        .unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let value = cache.get(&key, 1).expect("a complete cache record");
+        assert!(matches!(value.outcome, DecisionOutcome::Unknown(_)));
+    }
+
+    #[test]
+    fn file_snapshot_store_replays_and_rejects_same_id_with_changed_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = FileFactSnapshotStore::new_in_namespace(directory.path(), "tenant-a");
+        let snapshot = FactSnapshot::new(
+            "snapshot-1",
+            "tenant-a",
+            1,
+            42,
+            BTreeMap::from([("risk".into(), OrchestrationValue::Integer(3))]),
+            BTreeMap::from([("risk".into(), "feature-service@v2".into())]),
+        )
+        .unwrap();
+        first.put_if_absent(snapshot.clone()).unwrap();
+
+        let second = FileFactSnapshotStore::new_in_namespace(directory.path(), "tenant-a");
+        assert_eq!(second.get("snapshot-1"), Some(snapshot.clone()));
+        assert_eq!(second.put_if_absent(snapshot.clone()).unwrap(), snapshot);
+
+        let changed = FactSnapshot::new(
+            "snapshot-1",
+            "tenant-a",
+            2,
+            43,
+            BTreeMap::from([("risk".into(), OrchestrationValue::Integer(9))]),
+            BTreeMap::from([("risk".into(), "feature-service@v3".into())]),
+        )
+        .unwrap();
+        assert!(matches!(
+            first.put_if_absent(changed),
+            Err(DecisionError::SnapshotCas { snapshot_id }) if snapshot_id == "snapshot-1"
+        ));
+    }
+
+    #[test]
+    fn file_snapshot_store_serializes_concurrent_same_id_cas_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FileFactSnapshotStore::new_in_namespace(directory.path(), "tenant-a");
+        let mut handles = Vec::new();
+        for version in 1..=4 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                let snapshot = FactSnapshot::new(
+                    "snapshot-concurrent",
+                    "tenant-a",
+                    version,
+                    version,
+                    BTreeMap::from([("risk".into(), OrchestrationValue::Integer(version as i64))]),
+                    BTreeMap::from([("risk".into(), format!("feature-service@v{version}"))]),
+                )
+                .unwrap();
+                store.put_if_absent(snapshot)
+            }));
+        }
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(DecisionError::SnapshotCas { .. })))
+                .count(),
+            3
+        );
+        assert!(store.get("snapshot-concurrent").is_some());
     }
 }

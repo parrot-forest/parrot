@@ -14,6 +14,17 @@ impl GraphRunner {
         store: &dyn RunJournal,
         cancel: &CancellationFlag,
     ) -> Result<GraphRunResult, RuntimeError> {
+        self.run_journal_with_overrides(run, store, cancel, RunOverrides::default())
+            .await
+    }
+
+    pub async fn run_journal_with_overrides(
+        &self,
+        run: &mut Journal,
+        store: &dyn RunJournal,
+        cancel: &CancellationFlag,
+        overrides: RunOverrides,
+    ) -> Result<GraphRunResult, RuntimeError> {
         if *self.graph != run.graph {
             return Err(RuntimeError::InvalidInput(
                 "graph migration required".into(),
@@ -23,18 +34,35 @@ impl GraphRunner {
             return Err(RuntimeError::ApprovalRequired);
         }
         let id = run.checkpoint.run_id.clone();
+        let max_steps = overrides
+            .max_steps
+            .unwrap_or(self.graph.budgets.max_steps)
+            .min(self.graph.budgets.max_steps);
+        let max_wall_time_ms = overrides
+            .max_wall_time_ms
+            .unwrap_or(self.graph.budgets.max_wall_time_ms)
+            .min(self.graph.budgets.max_wall_time_ms);
+        if max_steps == 0 || max_wall_time_ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "agent run budget must be non-zero".into(),
+            ));
+        }
         let deadline = Instant::now()
-            .checked_add(Duration::from_millis(self.graph.budgets.max_wall_time_ms))
+            .checked_add(Duration::from_millis(max_wall_time_ms))
             .ok_or(RuntimeError::WallTimeExceeded)?;
         let mut signal = cancel.0.subscribe();
         while let Some(current) = run.next.clone() {
             if cancel.is_cancelled() || run.status == Status::Cancelled {
+                if run.status != Status::Cancelled {
+                    run.transition(Status::Cancelled, "cancelled before node admission")?;
+                    store.commit(run).await?;
+                }
                 return Err(RuntimeError::Cancelled(id));
             }
             if !matches!(run.status, Status::Ready | Status::Executing) {
                 return Err(RuntimeError::InvalidInput("run cannot advance".into()));
             }
-            if run.checkpoint.state.version >= self.graph.budgets.max_steps as u64 {
+            if run.checkpoint.state.version >= max_steps as u64 {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
             let node = self
@@ -57,15 +85,24 @@ impl GraphRunner {
             node.input_schema
                 .validate(&state.value)
                 .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+            let mut metadata = overrides.metadata.clone();
+            metadata.extend(node.metadata.clone());
+            let host_trace = overrides.trace.clone().unwrap_or_default();
             let context = NodeContext {
                 run_id: id.clone(),
                 step_id: step.clone(),
                 state,
-                metadata: node.metadata.clone(),
+                metadata,
                 trace: TraceContext {
-                    trace_id: id.clone(),
+                    trace_id: if host_trace.trace_id.is_empty() {
+                        id.clone()
+                    } else {
+                        host_trace.trace_id
+                    },
                     span_id: step.clone(),
-                    parent_span_id: None,
+                    parent_span_id: host_trace
+                        .parent_span_id
+                        .or_else(|| (!host_trace.span_id.is_empty()).then_some(host_trace.span_id)),
                 },
             };
             run.status = Status::Executing;
@@ -95,6 +132,11 @@ impl GraphRunner {
             };
             let result = match result {
                 Ok(result) => result,
+                Err(RuntimeError::Cancelled(_)) => {
+                    run.transition(Status::Cancelled, "cancelled during node execution")?;
+                    store.commit(run).await?;
+                    return Err(RuntimeError::Cancelled(id));
+                }
                 Err(error) => {
                     run.status = if matches!(error, RuntimeError::Cancelled(_)) {
                         Status::Cancelled
@@ -117,6 +159,8 @@ impl GraphRunner {
                     .map_err(|_| RuntimeError::Cancelled(id.clone()))?;
             }
             if cancel.is_cancelled() {
+                run.transition(Status::Cancelled, "cancelled before node commit")?;
+                store.commit(run).await?;
                 return Err(RuntimeError::Cancelled(id));
             }
             if Instant::now() >= deadline {

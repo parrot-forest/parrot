@@ -23,7 +23,17 @@ pub struct MediaValue {
     pub media_type: String,
     pub uri: Option<String>,
     pub bytes: Option<Vec<u8>>,
+    /// Tenant-scoped object reference. This is distinct from a URI and must
+    /// never be guessed from a string scheme.
+    #[serde(default)]
+    pub reference: Option<MediaReference>,
     pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaReference {
+    pub namespace: String,
+    pub key: String,
 }
 
 pub type Metadata = BTreeMap<String, OrchestrationValue>;
@@ -90,7 +100,17 @@ impl OrchestrationValue {
         match self {
             Self::Number(number) if !number.is_finite() => Err(ValueError::NonFiniteNumber),
             Self::Media(media) if media.media_type.trim().is_empty() => Err(ValueError::Bytes),
-            Self::Media(media) if media.uri.is_none() == media.bytes.is_none() => {
+            Self::Media(media)
+                if [
+                    media.uri.is_some(),
+                    media.bytes.is_some(),
+                    media.reference.is_some(),
+                ]
+                .into_iter()
+                .filter(|present| *present)
+                .count()
+                    != 1 =>
+            {
                 Err(ValueError::MediaSource)
             }
             Self::List(values) => values
@@ -114,6 +134,7 @@ mod tests {
             media_type: "image/png".into(),
             uri: Some("https://media.example/image.png".into()),
             bytes: None,
+            reference: None,
             metadata: BTreeMap::new(),
         });
         assert!(image.validate(ValueLimits::default()).is_ok());
@@ -121,12 +142,24 @@ mod tests {
             media_type: "video/mp4".into(),
             uri: None,
             bytes: None,
+            reference: None,
             metadata: BTreeMap::new(),
         });
         assert_eq!(
             invalid.validate(ValueLimits::default()),
             Err(ValueError::MediaSource)
         );
+        let reference = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: None,
+            bytes: None,
+            reference: Some(MediaReference {
+                namespace: "tenant".into(),
+                key: "object-1".into(),
+            }),
+            metadata: BTreeMap::new(),
+        });
+        assert!(reference.validate(ValueLimits::default()).is_ok());
     }
 
     #[test]

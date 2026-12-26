@@ -110,6 +110,10 @@ pub enum FlowError {
     ZeroStepBudget,
     #[error("max wall time must be non-zero")]
     ZeroWallTimeBudget,
+    #[error("node {0} is not reachable from any entry node")]
+    UnreachableNode(String),
+    #[error("node {node} has an invalid execution profile: {reason}")]
+    InvalidExecutionProfile { node: String, reason: String },
 }
 
 impl FlowDefinition {
@@ -138,6 +142,24 @@ impl FlowDefinition {
             }
             if node.max_attempts == 0 {
                 return Err(FlowError::ZeroAttempts(node.id.clone()));
+            }
+            match &node.execution {
+                ExecutionProfile::TokioTask { pool } if pool.trim().is_empty() => {
+                    return Err(FlowError::InvalidExecutionProfile {
+                        node: node.id.clone(),
+                        reason: "TokioTask requires a pool name".into(),
+                    })
+                }
+                ExecutionProfile::ParrotActor { runtime_id }
+                | ExecutionProfile::DedicatedActorRuntime { runtime_id }
+                    if runtime_id.trim().is_empty() =>
+                {
+                    return Err(FlowError::InvalidExecutionProfile {
+                        node: node.id.clone(),
+                        reason: "Actor profile requires a runtime id".into(),
+                    })
+                }
+                _ => {}
             }
         }
         let ids = self
@@ -170,6 +192,37 @@ impl FlowDefinition {
         }
         if !self.policies.allow_cycles && has_cycle(&ids, &self.transitions) {
             return Err(FlowError::Cycle);
+        }
+        let entries = self.entry_nodes();
+        // A fully cyclic definition has no graph-theoretic zero-incoming
+        // vertex. Runtime admission still requires an explicit entry node,
+        // while validation keeps legacy cycle definitions loadable so a host
+        // can attach its entry policy before constructing a runtime.
+        if entries.is_empty() && self.policies.allow_cycles {
+            return Ok(());
+        }
+        let mut reachable = BTreeSet::new();
+        let mut pending = entries
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            pending.extend(
+                self.transitions
+                    .iter()
+                    .filter(|edge| edge.from == id)
+                    .map(|edge| edge.to.as_str()),
+            );
+        }
+        if let Some(node) = self
+            .nodes
+            .iter()
+            .find(|node| !reachable.contains(node.id.as_str()))
+        {
+            return Err(FlowError::UnreachableNode(node.id.clone()));
         }
         Ok(())
     }

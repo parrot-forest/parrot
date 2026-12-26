@@ -129,6 +129,8 @@ fn output(path: PathBuf) -> std::fs::File {
 }
 fn start(args: &[String], dir: &Path) -> OwnedChild {
     use std::io::Write;
+    let ready = dir.join("ready");
+    let _ = std::fs::remove_file(&ready);
     writeln!(
         output(dir.join("commands.jsonl")),
         "{}",
@@ -142,7 +144,7 @@ fn start(args: &[String], dir: &Path) -> OwnedChild {
                 "PARROT_REPLAY_TEST_ARGS",
                 serde_json::to_string(args).unwrap(),
             )
-            .env_remove("PARROT_APP_READY_FILE")
+            .env("PARROT_APP_READY_FILE", ready)
             .stdout(Stdio::from(output(dir.join("stdout.log"))))
             .stderr(Stdio::from(output(dir.join("stderr.log"))))
             .spawn()
@@ -242,7 +244,11 @@ fn remote_replay_routes_only_to_the_selected_process() {
         receiver.dir.path(),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
+    let ready = receiver.dir.path().join("ready");
     let endpoint = loop {
+        if let Ok(endpoint) = std::fs::read_to_string(&ready) {
+            break endpoint.trim().to_owned();
+        }
         let stdout = std::fs::read_to_string(receiver.dir.path().join("stdout.log")).unwrap();
         if let Some(addr) = stdout
             .lines()

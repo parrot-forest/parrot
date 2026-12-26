@@ -3,6 +3,7 @@ use parrot_agent_core::{
     AgentSchema, AgentValue, CanonicalSchema, NodeDefinition as AgentNodeDefinition,
     NodeKind as AgentNodeKind, SchemaCompatibility, SchemaSource as AgentSchemaSource,
 };
+use parrot_agent_durable::{ChildRunStatus, ChildRunStore, MemoryStore};
 use parrot_agent_runtime::{
     GraphRunner, NodeContext as AgentNodeContext, NodeExecutor as AgentNodeExecutor, NodeResult,
 };
@@ -11,10 +12,12 @@ use parrot_decision_runtime::DecisionNodeExecutor;
 use parrot_orchestration_agent_adapter::AgentActivity;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, ExecutionPolicies, ExecutionProfile, FlowDefinition, Metadata,
-    NodeSpec, OrchestrationValue, SchemaDescriptor, SchemaKind, SchemaSource, TraceContext,
-    TransitionCondition, TransitionSpec,
+    NodeContext, NodeSpec, OrchestrationValue, RunState, SchemaDescriptor, SchemaKind,
+    SchemaSource, TraceContext, TransitionCondition, TransitionSpec,
 };
-use parrot_orchestration_runtime::{CancellationHandle, RunContextOverrides, RuntimeError};
+use parrot_orchestration_runtime::{
+    CancellationHandle, NodeExecutor, RunContextOverrides, RuntimeError,
+};
 use parrot_workflow_core::{WorkflowDefinition, ACTIVITY};
 use parrot_workflow_runtime::{workflow_registry, WorkflowRuntime};
 use std::collections::BTreeMap;
@@ -109,6 +112,7 @@ fn workflow_definition(
         timers: Vec::new(),
         wait_events: Vec::new(),
         human_tasks: Vec::new(),
+        subflows: Vec::new(),
         compensation: BTreeMap::new(),
     }
 }
@@ -149,6 +153,22 @@ impl AgentNodeExecutor for SlowAgent {
         tokio::time::sleep(self.delay).await;
         Ok(NodeResult {
             output: context.state.value,
+            events: Vec::new(),
+        })
+    }
+}
+
+struct NonFiniteOutputAgent;
+
+#[async_trait]
+impl AgentNodeExecutor for NonFiniteOutputAgent {
+    async fn execute(
+        &self,
+        _node: &AgentNodeDefinition,
+        _context: AgentNodeContext,
+    ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+        Ok(NodeResult {
+            output: AgentValue::Float(f64::NAN),
             events: Vec::new(),
         })
     }
@@ -226,6 +246,9 @@ async fn workflow_agent_activity_and_decision_share_context() {
                     parent_span_id: Some("root-span".into()),
                 },
                 deadline_unix_ms: None,
+                capabilities: None,
+                fencing_token: 0,
+                initial_state: None,
                 metadata,
             },
         )
@@ -258,6 +281,95 @@ async fn workflow_agent_activity_and_decision_share_context() {
 }
 
 #[tokio::test]
+async fn agent_activity_expired_parent_deadline_is_unknown_before_child_admission() {
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: Arc::new(Mutex::new(None)),
+    })));
+    let node = workflow_node("agent", ACTIVITY);
+    let context = NodeContext {
+        application_id: "workflow".into(),
+        runtime_id: "runtime".into(),
+        flow_version: 1,
+        tenant_id: "tenant-a".into(),
+        run_id: "run-deadline".into(),
+        node_id: "agent".into(),
+        step_id: "step-1".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("input"),
+        state: RunState::new(OrchestrationValue::Null),
+        metadata: Metadata::new(),
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(10, 5_000),
+        trace: TraceContext::default(),
+        deadline_unix_ms: Some(0),
+    };
+    let outcome = activity
+        .execute(&node, context)
+        .await
+        .expect("expired deadline should produce an Unknown checkpoint");
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown {
+            operation_id,
+            reason
+        } if operation_id == "run-deadline:step-1"
+            && reason.contains("deadline")
+    ));
+}
+
+#[tokio::test]
+async fn agent_activity_rechecks_deadline_after_slow_media_policy() {
+    let seen = Arc::new(Mutex::new(None));
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: seen.clone(),
+    })))
+    .with_media_uri_policy(|_, _| {
+        std::thread::sleep(Duration::from_millis(25));
+        true
+    });
+    let node = workflow_node("agent", ACTIVITY);
+    let context = NodeContext {
+        application_id: "workflow".into(),
+        runtime_id: "runtime".into(),
+        flow_version: 1,
+        tenant_id: "tenant-a".into(),
+        run_id: "slow-admission".into(),
+        node_id: "agent".into(),
+        step_id: "step-1".into(),
+        attempt: 1,
+        input: OrchestrationValue::Media(parrot_orchestration_core::MediaValue {
+            media_type: "image/png".into(),
+            uri: Some("media://slow".into()),
+            bytes: None,
+            reference: None,
+            metadata: BTreeMap::new(),
+        }),
+        state: RunState::new(OrchestrationValue::Null),
+        metadata: Metadata::new(),
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(10, 5_000),
+        trace: TraceContext::default(),
+        deadline_unix_ms: Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 10,
+        ),
+    };
+    let outcome = activity
+        .execute(&node, context)
+        .await
+        .expect("slow admission should become Unknown");
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { reason, .. }
+            if reason.contains("expired during admission")
+    ));
+    assert!(seen.lock().expect("capture lock").is_none());
+}
+
+#[tokio::test]
 async fn cancelling_workflow_cancels_agent_activity() {
     let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(SlowAgent {
         delay: Duration::from_secs(5),
@@ -281,6 +393,9 @@ async fn cancelling_workflow_cancels_agent_activity() {
                         tenant_id: "tenant-a".into(),
                         trace: TraceContext::default(),
                         deadline_unix_ms: None,
+                        capabilities: None,
+                        fencing_token: 0,
+                        initial_state: None,
                         metadata: BTreeMap::new(),
                     },
                 )
@@ -316,6 +431,9 @@ async fn agent_activity_can_pause_resume_and_observe_child_run() {
                     tenant_id: "tenant-a".into(),
                     trace: TraceContext::default(),
                     deadline_unix_ms: None,
+                    capabilities: None,
+                    fencing_token: 0,
+                    initial_state: None,
                     metadata: BTreeMap::new(),
                 },
             )
@@ -338,4 +456,215 @@ async fn agent_activity_can_pause_resume_and_observe_child_run() {
         activity.inspect("pause-run").unwrap().status,
         parrot_orchestration_agent_adapter::AgentActivityStatus::Completed
     );
+}
+
+#[tokio::test]
+async fn agent_activity_does_not_restart_a_persisted_running_child() {
+    let child_store = Arc::new(MemoryStore::default());
+    child_store
+        .admit(parrot_agent_durable::ChildRunRecord {
+            child_run_id: "reconcile-run/agent/agent/step-1".into(),
+            parent_run_id: "reconcile-run".into(),
+            node_id: "agent".into(),
+            step_id: "step-1".into(),
+            status: ChildRunStatus::Running,
+            error: None,
+            result: None,
+        })
+        .await
+        .expect("persist running child");
+    let activity = AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_millis(1),
+    })))
+    .with_child_run_store(child_store.clone());
+    let outcome = activity
+        .execute(
+            &workflow_node("agent", ACTIVITY),
+            NodeContext {
+                application_id: "workflow".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "reconcile-run".into(),
+                node_id: "agent".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::text("input"),
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: Metadata::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 5_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+        )
+        .await
+        .expect("persisted running child should become an Unknown checkpoint");
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. }
+            if operation_id == "reconcile-run:step-1"
+    ));
+    assert_eq!(
+        activity.inspect("reconcile-run").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Unknown
+    );
+    assert_eq!(
+        child_store
+            .get("reconcile-run/agent/agent/step-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ChildRunStatus::Running
+    );
+}
+
+#[tokio::test]
+async fn dropped_agent_activity_future_marks_child_run_cancelled_with_revision_cas() {
+    let child_store = Arc::new(MemoryStore::default());
+    let activity = Arc::new(
+        AgentActivity::new(child_runner(Arc::new(SlowAgent {
+            delay: Duration::from_secs(5),
+        })))
+        .with_child_run_store(child_store.clone()),
+    );
+    let node = workflow_node("agent", ACTIVITY);
+    let context = NodeContext {
+        application_id: "workflow".into(),
+        runtime_id: "runtime".into(),
+        flow_version: 1,
+        tenant_id: "tenant-a".into(),
+        run_id: "drop-run".into(),
+        node_id: "agent".into(),
+        step_id: "step-1".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("input"),
+        state: RunState::new(OrchestrationValue::Null),
+        metadata: Metadata::new(),
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(10, 5_000),
+        trace: TraceContext::default(),
+        deadline_unix_ms: None,
+    };
+    let task = tokio::spawn({
+        let activity = activity.clone();
+        async move { activity.execute(&node, context).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    task.abort();
+    let _ = task.await;
+
+    let child_id = "drop-run/agent/agent/step-1";
+    for _ in 0..20 {
+        if let Some(record) = child_store.get(child_id).await.unwrap() {
+            if record.status == ChildRunStatus::Cancelled {
+                assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("dropped Activity future did not persist cancellation");
+}
+
+#[tokio::test]
+async fn invalid_agent_output_marks_child_failed_before_recovery() {
+    let child_store = Arc::new(MemoryStore::default());
+    let activity = AgentActivity::new(child_runner(Arc::new(NonFiniteOutputAgent)))
+        .with_child_run_store(child_store.clone());
+    let node = workflow_node("agent", ACTIVITY);
+    let context = NodeContext {
+        application_id: "workflow".into(),
+        runtime_id: "runtime".into(),
+        flow_version: 1,
+        tenant_id: "tenant-a".into(),
+        run_id: "invalid-output-run".into(),
+        node_id: "agent".into(),
+        step_id: "step-1".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("input"),
+        state: RunState::new(OrchestrationValue::Null),
+        metadata: Metadata::new(),
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(10, 5_000),
+        trace: TraceContext::default(),
+        deadline_unix_ms: None,
+    };
+    let result = activity.execute(&node, context).await;
+    assert!(matches!(
+        result,
+        Err(parrot_orchestration_runtime::NodeError::Failed(_))
+    ));
+    let record = child_store
+        .get("invalid-output-run/agent/agent/step-1")
+        .await
+        .unwrap()
+        .expect("child record");
+    assert_eq!(record.status, ChildRunStatus::Failed);
+    assert_eq!(child_store.revision(&record.child_run_id).await.unwrap(), 1);
+    assert!(record
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("non-finite float")));
+}
+
+#[tokio::test]
+async fn persisted_invalid_completed_output_is_quarantined_as_failed_on_recovery() {
+    let child_store = Arc::new(MemoryStore::default());
+    let child_id = "invalid-recovered-run/agent/agent/step-1";
+    child_store
+        .admit(parrot_agent_durable::ChildRunRecord {
+            child_run_id: child_id.into(),
+            parent_run_id: "invalid-recovered-run".into(),
+            node_id: "agent".into(),
+            step_id: "step-1".into(),
+            status: ChildRunStatus::Completed,
+            error: None,
+            result: Some(AgentValue::Float(f64::NAN)),
+        })
+        .await
+        .expect("persist invalid completed child");
+    let activity = AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_millis(1),
+    })))
+    .with_child_run_store(child_store.clone());
+    let result = activity
+        .execute(
+            &workflow_node("agent", ACTIVITY),
+            NodeContext {
+                application_id: "workflow".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "invalid-recovered-run".into(),
+                node_id: "agent".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::text("input"),
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: Metadata::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 5_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(parrot_orchestration_runtime::NodeError::Failed(message))
+                if message.contains("non-finite float")
+        ),
+        "unexpected recovery result: {result:?}"
+    );
+    let record = child_store
+        .get(child_id)
+        .await
+        .unwrap()
+        .expect("quarantined child record");
+    assert_eq!(record.status, ChildRunStatus::Failed);
+    assert!(record.result.is_none());
+    assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
 }

@@ -225,6 +225,7 @@ async fn packaged_node_finishes_a_killed_receivers_admission_with_the_sender_off
     use std::os::unix::process::ExitStatusExt;
     const CHILD: &str = "PARROT_TEST_STALLED_INBOX";
     if let Some(directory) = std::env::var_os(CHILD) {
+        use std::io::Write;
         let directory = PathBuf::from(directory);
         let marker = directory.join("entered");
         let inbox = TransactionalInbox::open(
@@ -250,17 +251,38 @@ async fn packaged_node_finishes_a_killed_receivers_admission_with_the_sender_off
         )
         .await
         .unwrap();
-        println!("PARROT_NODE_READY={}", node.remote.local_addr().unwrap());
+        let endpoint = node.remote.local_addr().unwrap().to_string();
+        if let Some(path) = std::env::var_os("PARROT_TEST_STALLED_READY") {
+            std::fs::write(path, endpoint).unwrap();
+        } else {
+            println!("PARROT_NODE_READY={endpoint}");
+            std::io::stdout().flush().unwrap();
+        }
         std::future::pending::<()>().await;
         return;
     }
     let f = Fixture::new();
     let (file, identity) = mtls(&f);
+    let ready = f.0.join("stalled-ready");
     let mut target = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "durable_inbox::packaged_node_finishes_a_killed_receivers_admission_with_the_sender_offline", "--nocapture"])
-        .env(CHILD, &f.0).env("PARROT_CONFIG", &file).env("PARROT_BIND", "127.0.0.1:0")
+        .env(CHILD, &f.0).env("PARROT_TEST_STALLED_READY", &ready)
+        .env("PARROT_CONFIG", &file).env("PARROT_BIND", "127.0.0.1:0")
         .env("PARROT_ACTORS", "").current_dir(&f.0).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
-    let addr = exited_or_ready(&mut target).await.unwrap().parse().unwrap();
+    let address = tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            if let Ok(address) = tokio::fs::read_to_string(&ready).await {
+                break address;
+            }
+            if target.try_wait().unwrap().is_some() {
+                panic!("stalled receiver exited before readiness");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stalled receiver startup deadline");
+    let addr = address.trim().parse().unwrap();
     let source = RemoteActorSystem::new(
         RemoteConfig::tcp("orders.test", None).with_mtls(identity, []),
         Arc::new(EmptyLookup),

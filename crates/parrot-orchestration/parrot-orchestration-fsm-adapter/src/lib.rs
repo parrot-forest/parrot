@@ -1,0 +1,2040 @@
+//! FSM integration for orchestration and Decision applications.
+//!
+//! The adapter deliberately owns no FSM state machine implementation. It
+//! accepts a backend supplied by `parrot-fsm-core` or a remote/actor backend
+//! and only translates orchestration context, budgets and cancellation into a
+//! versioned operation contract. Values cross the boundary as an explicit
+//! tagged JSON projection. The projection is transport data and never becomes
+//! the authoritative FSM datum.
+
+use async_trait::async_trait;
+use parrot_decision_core::{AsyncTemporalStateStore, DecisionError, TemporalState};
+use parrot_orchestration_core::{NodeContext, NodeOutcome, NodeSpec, OrchestrationValue};
+use parrot_orchestration_runtime::{
+    CancellationHandle, DurableError, IdempotencyStore, NodeError, NodeExecutor, RunResult,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Decision's one-shot probabilistic policy backend. It delegates all random
+/// sampling and replay material to the same FSM backend used by stateful FSM
+/// nodes, so Decision does not maintain a second probability engine.
+pub struct FsmProbabilityBackend {
+    backend: Arc<dyn FsmBackend>,
+    machine_id: String,
+    definition_version: String,
+}
+
+impl FsmProbabilityBackend {
+    pub fn new(
+        backend: Arc<dyn FsmBackend>,
+        machine_id: impl Into<String>,
+        definition_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend,
+            machine_id: machine_id.into(),
+            definition_version: definition_version.into(),
+        }
+    }
+}
+
+/// Async temporal-state bridge backed by the same FSM instance used for
+/// Decision probability. The FSM owns the authoritative state and CAS, while
+/// the bridge preserves the Decision `TemporalState` contract for callers that
+/// need cooldowns, windows or counters in a remote worker.
+#[derive(Clone)]
+pub struct FsmTemporalStateBridge {
+    backend: Arc<dyn FsmBackend>,
+    machine_id: String,
+    definition_version: String,
+}
+
+impl FsmTemporalStateBridge {
+    pub fn new(
+        backend: Arc<dyn FsmBackend>,
+        machine_id: impl Into<String>,
+        definition_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend,
+            machine_id: machine_id.into(),
+            definition_version: definition_version.into(),
+        }
+    }
+
+    fn request(
+        &self,
+        operation: FsmOperation,
+        key: &str,
+        expected_sequence: Option<u64>,
+        state: Option<&TemporalState>,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<FsmRequest, DecisionError> {
+        if key.trim().is_empty() {
+            return Err(DecisionError::Temporal(
+                "temporal key must not be empty".into(),
+            ));
+        }
+        let mut values = BTreeMap::from([(String::from("key"), OrchestrationValue::text(key))]);
+        if let Some(expected_sequence) = expected_sequence {
+            values.insert(
+                "expected_sequence".into(),
+                OrchestrationValue::Integer(expected_sequence as i64),
+            );
+        }
+        if let Some(state) = state {
+            values.insert("state".into(), temporal_state_value(state));
+        }
+        let input = to_tagged_json(&OrchestrationValue::Map(values))
+            .map_err(|error| DecisionError::Temporal(error.to_string()))?;
+        let operation_name = match operation {
+            FsmOperation::Evaluate => "temporal_load",
+            FsmOperation::Transition => "temporal_compare_and_set",
+            _ => "temporal",
+        };
+        Ok(FsmRequest {
+            operation,
+            machine_id: self.machine_id.clone(),
+            definition_version: self.definition_version.clone(),
+            instance_id: format!("temporal:{}:{}", context.tenant_id, key),
+            input,
+            tenant_id: context.tenant_id.clone(),
+            trace_id: context.trace_id.clone(),
+            span_id: context.span_id.clone(),
+            deadline_unix_ms: context.deadline_unix_ms,
+            budget: context.budget.clone(),
+            idempotency_key: context.idempotency_key.clone().unwrap_or_else(|| {
+                format!("temporal:{}:{}:{}", context.request_id, operation_name, key)
+            }),
+            metadata: serde_json::json!({
+                "command": operation_name,
+                "key": key,
+                "expected_sequence": expected_sequence,
+                "replay_digest": context.replay_digest,
+            }),
+        })
+    }
+
+    async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, DecisionError> {
+        let operation_id = request.idempotency_key.clone();
+        let response = self
+            .backend
+            .execute(request)
+            .await
+            .map_err(|error| match error {
+                FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {
+                    reason: "FSM temporal operation was cancelled".into(),
+                    retryable: false,
+                    operation_id: Some(operation_id.clone()),
+                },
+                error => DecisionError::Temporal(error.to_string()),
+            })?;
+        if response.unknown {
+            return Err(DecisionError::OutcomeUnknown {
+                reason: "FSM temporal operation accepted but completion is unknown".into(),
+                retryable: true,
+                operation_id: response.operation_id.or(Some(operation_id)),
+            });
+        }
+        Ok(response)
+    }
+
+    async fn load_with_context(
+        &self,
+        key: &str,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<Option<TemporalState>, DecisionError> {
+        let response = self
+            .execute(self.request(FsmOperation::Evaluate, key, None, None, context)?)
+            .await?;
+        let value = from_tagged_json(&response.output)
+            .map_err(|error| DecisionError::Temporal(error.to_string()))?;
+        if matches!(value, OrchestrationValue::Null) {
+            return Ok(None);
+        }
+        parse_temporal_state(value).map(Some)
+    }
+
+    async fn compare_and_set_with_context(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<bool, DecisionError> {
+        let response = self
+            .execute(self.request(
+                FsmOperation::Transition,
+                key,
+                Some(expected_sequence),
+                Some(&state),
+                context,
+            )?)
+            .await?;
+        let value = from_tagged_json(&response.output)
+            .map_err(|error| DecisionError::Temporal(error.to_string()))?;
+        match value {
+            OrchestrationValue::Bool(accepted) => Ok(accepted),
+            OrchestrationValue::Map(values) => match values.get("accepted") {
+                Some(OrchestrationValue::Bool(accepted)) => Ok(*accepted),
+                _ => Err(DecisionError::Temporal(
+                    "FSM temporal CAS response must contain accepted".into(),
+                )),
+            },
+            _ => Err(DecisionError::Temporal(
+                "FSM temporal CAS response must be a boolean".into(),
+            )),
+        }
+    }
+
+    pub async fn load(
+        &self,
+        key: &str,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<Option<TemporalState>, DecisionError> {
+        self.load_with_context(key, context).await
+    }
+
+    pub async fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<bool, DecisionError> {
+        self.compare_and_set_with_context(key, expected_sequence, state, context)
+            .await
+    }
+}
+
+#[async_trait]
+impl AsyncTemporalStateStore for FsmTemporalStateBridge {
+    async fn load(&self, key: &str) -> Result<Option<TemporalState>, DecisionError> {
+        let context = parrot_decision_core::ProbabilityRequestContext::for_policy(
+            &self.machine_id,
+            &self.definition_version,
+            None,
+            1,
+        );
+        self.load_with_context(key, &context).await
+    }
+
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: TemporalState,
+    ) -> Result<bool, DecisionError> {
+        let context = parrot_decision_core::ProbabilityRequestContext::for_policy(
+            &self.machine_id,
+            &self.definition_version,
+            None,
+            1,
+        );
+        self.compare_and_set_with_context(key, expected_sequence, state, &context)
+            .await
+    }
+}
+
+fn temporal_state_value(state: &TemporalState) -> OrchestrationValue {
+    OrchestrationValue::Map(BTreeMap::from([
+        (
+            "sequence".into(),
+            OrchestrationValue::Integer(state.sequence as i64),
+        ),
+        (
+            "count".into(),
+            OrchestrationValue::Integer(state.count as i64),
+        ),
+        (
+            "last_event_at".into(),
+            state
+                .last_event_at
+                .map_or(OrchestrationValue::Null, |value| {
+                    OrchestrationValue::Integer(value as i64)
+                }),
+        ),
+    ]))
+}
+
+fn parse_temporal_state(value: OrchestrationValue) -> Result<TemporalState, DecisionError> {
+    let OrchestrationValue::Map(values) = value else {
+        return Err(DecisionError::Temporal(
+            "FSM temporal state must be a map".into(),
+        ));
+    };
+    let integer = |name: &str| -> Result<u64, DecisionError> {
+        match values.get(name) {
+            Some(OrchestrationValue::Integer(value)) if *value >= 0 => Ok(*value as u64),
+            _ => Err(DecisionError::Temporal(format!(
+                "FSM temporal state field {name} must be a non-negative integer"
+            ))),
+        }
+    };
+    let last_event_at = match values.get("last_event_at") {
+        Some(OrchestrationValue::Null) | None => None,
+        Some(OrchestrationValue::Integer(value)) if *value >= 0 => Some(*value as u64),
+        _ => {
+            return Err(DecisionError::Temporal(
+                "FSM temporal state last_event_at must be null or a non-negative integer".into(),
+            ))
+        }
+    };
+    Ok(TemporalState {
+        sequence: integer("sequence")?,
+        count: integer("count")?,
+        last_event_at,
+    })
+}
+
+#[async_trait]
+impl parrot_decision_core::DecisionProbabilityBackend for FsmProbabilityBackend {
+    async fn evaluate_probability(
+        &self,
+        request: parrot_decision_core::ProbabilityRequest,
+    ) -> Result<parrot_decision_core::ProbabilityResult, parrot_decision_core::DecisionError> {
+        let context = parrot_decision_core::ProbabilityRequestContext::for_policy(
+            &request.policy_id,
+            &request.policy_version,
+            request.seed,
+            request.max_samples,
+        );
+        self.evaluate_with_context(request, context).await
+    }
+
+    async fn evaluate_probability_with_context(
+        &self,
+        request: parrot_decision_core::ProbabilityRequest,
+        context: parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<parrot_decision_core::ProbabilityResult, parrot_decision_core::DecisionError> {
+        self.evaluate_with_context(request, context).await
+    }
+}
+
+impl FsmProbabilityBackend {
+    async fn evaluate_with_context(
+        &self,
+        request: parrot_decision_core::ProbabilityRequest,
+        context: parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<parrot_decision_core::ProbabilityResult, parrot_decision_core::DecisionError> {
+        if request.max_samples == 0 {
+            return Err(parrot_decision_core::DecisionError::Probability(
+                "FSM probability sample budget must be greater than zero".into(),
+            ));
+        }
+        let operation_id = context.idempotency_key.clone().unwrap_or_else(|| {
+            format!(
+                "{}:{}:{:?}",
+                request.policy_id, request.policy_version, request.seed
+            )
+        });
+        let mut budget = context.budget;
+        let sample_budget = request.max_samples;
+        let remaining_steps = budget.steps_remaining();
+        if remaining_steps == 0 {
+            return Err(parrot_decision_core::DecisionError::Probability(
+                "FSM probability budget exhausted".into(),
+            ));
+        }
+        budget.max_steps = budget
+            .consumed_steps
+            .saturating_add(remaining_steps.min(sample_budget));
+        let response = self
+            .backend
+            .execute(FsmRequest {
+                operation: FsmOperation::Distribution,
+                machine_id: self.machine_id.clone(),
+                definition_version: self.definition_version.clone(),
+                instance_id: if context.request_id.is_empty() {
+                    format!("decision:{}", request.policy_id)
+                } else {
+                    context.request_id.clone()
+                },
+                input: to_tagged_json(&request.input)
+                    .map_err(|error| parrot_decision_core::DecisionError::Probability(error.to_string()))?,
+                tenant_id: context.tenant_id,
+                trace_id: context.trace_id,
+                span_id: context.span_id,
+                deadline_unix_ms: context.deadline_unix_ms,
+                budget,
+                idempotency_key: operation_id.clone(),
+                metadata: serde_json::json!({
+                    "seed": request.seed,
+                    "max_samples": request.max_samples,
+                    "request_id": context.request_id,
+                    "replay_digest": context.replay_digest.clone().unwrap_or_else(|| format!("{}:{}", request.policy_id, request.policy_version)),
+                }),
+            })
+            .await
+            .map_err(|error| parrot_decision_core::DecisionError::Probability(error.to_string()))?;
+        if response.unknown {
+            return Err(parrot_decision_core::DecisionError::OutcomeUnknown {
+                reason: "FSM probability operation accepted but completion is unknown".into(),
+                retryable: true,
+                operation_id: response.operation_id.or(Some(operation_id)),
+            });
+        }
+        let replay_digest = response.replay_digest.unwrap_or_else(|| {
+            context
+                .replay_digest
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", request.policy_id, request.policy_version))
+        });
+        let result = parrot_decision_core::ProbabilityResult {
+            output: from_tagged_json(&response.output).map_err(|error| {
+                parrot_decision_core::DecisionError::Probability(error.to_string())
+            })?,
+            seed: response.seed.or(request.seed),
+            samples: response.samples.unwrap_or(request.max_samples),
+            replay_digest,
+        };
+        result.validate_for(&request)?;
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FsmOperation {
+    Transition,
+    Evaluate,
+    Distribution,
+    Belief,
+    Simulate,
+    Replay,
+    Actor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FsmRequest {
+    pub operation: FsmOperation,
+    pub machine_id: String,
+    pub definition_version: String,
+    pub instance_id: String,
+    pub input: Value,
+    pub tenant_id: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub deadline_unix_ms: Option<u64>,
+    pub budget: parrot_orchestration_core::BudgetSnapshot,
+    pub idempotency_key: String,
+    pub metadata: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FsmResponse {
+    pub output: Value,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub unknown: bool,
+    /// Optional backend accounting. Older backends may omit these fields and
+    /// the adapter will use the admitted request values for compatibility.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub samples: Option<u32>,
+    /// Canonical digest of the FSM definition/snapshot/RNG record when the
+    /// backend has one. Decision falls back to its request replay identity
+    /// only when this field is absent.
+    #[serde(default)]
+    pub replay_digest: Option<String>,
+}
+
+/// Adds durable idempotency admission to any FSM backend. Successful
+/// responses are stored behind a fenced lease and replayed after a process
+/// restart. An accepted backend response marked `unknown` keeps its lease so
+/// a retry cannot silently duplicate an external FSM effect before recovery.
+pub struct DurableFsmBackend {
+    inner: Arc<dyn FsmBackend>,
+    idempotency: Arc<dyn IdempotencyStore>,
+    key_prefix: String,
+}
+
+impl DurableFsmBackend {
+    pub fn new(
+        inner: Arc<dyn FsmBackend>,
+        idempotency: Arc<dyn IdempotencyStore>,
+        namespace: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner,
+            idempotency,
+            key_prefix: namespace.into(),
+        }
+    }
+
+    fn key(&self, request: &FsmRequest) -> String {
+        format!(
+            "{}:{}:{}:{}:{:?}:{}:{}",
+            self.key_prefix,
+            request.tenant_id,
+            request.machine_id,
+            request.definition_version,
+            request.operation,
+            request.instance_id,
+            request.idempotency_key
+        )
+    }
+
+    fn encode_response(response: &FsmResponse) -> Result<RunResult, FsmAdapterError> {
+        let bytes = serde_json::to_vec(response)
+            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
+        Ok(RunResult {
+            run_id: response
+                .operation_id
+                .clone()
+                .unwrap_or_else(|| "fsm-operation".into()),
+            output: OrchestrationValue::Bytes(bytes),
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: Vec::new(),
+        })
+    }
+
+    fn decode_response(result: RunResult) -> Result<FsmResponse, FsmAdapterError> {
+        let OrchestrationValue::Bytes(bytes) = result.output else {
+            return Err(FsmAdapterError::Conversion(
+                "durable FSM idempotency result is not bytes".into(),
+            ));
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))
+    }
+
+    fn unknown(request: &FsmRequest, reason: impl Into<String>) -> FsmResponse {
+        let _ = reason.into();
+        FsmResponse {
+            output: serde_json::json!({"$type":"null"}),
+            operation_id: Some(request.idempotency_key.clone()),
+            unknown: true,
+            seed: None,
+            samples: None,
+            replay_digest: None,
+        }
+    }
+
+    /// Reconciles an operation whose original worker reported `unknown`.
+    ///
+    /// The backend is allowed to claim the operation only after the previous
+    /// fencing lease has expired. A backend that can query its operation ledger
+    /// implements [`FsmBackend::reconcile`]. If it cannot prove a terminal
+    /// result, this method preserves the Unknown outcome and leaves the lease
+    /// available for the next recovery pass.
+    pub async fn reconcile(&self, request: &FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(FsmAdapterError::Configuration(
+                "durable FSM backend requires a non-empty idempotency key".into(),
+            ));
+        }
+        let key = self.key(request);
+        if let Some(result) = self
+            .idempotency
+            .get(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        {
+            return Self::decode_response(result);
+        }
+        let Some(lease) = self
+            .idempotency
+            .claim_lease(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        else {
+            return Ok(Self::unknown(
+                request,
+                "the original FSM worker still owns the operation lease",
+            ));
+        };
+        let response = match self.inner.reconcile(request).await {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                let _ = self.idempotency.release_lease(&lease).await;
+                return Ok(Self::unknown(
+                    request,
+                    "FSM backend has no terminal result for the operation",
+                ));
+            }
+            Err(error) => {
+                let _ = self.idempotency.release_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        if response.unknown {
+            // Reconciliation did not prove a terminal result. Release the
+            // recovery lease so a later pass can retry immediately instead of
+            // waiting for the fencing TTL to expire.
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Ok(response);
+        }
+        let result = Self::encode_response(&response)?;
+        match self.idempotency.put_lease(&lease, result).await {
+            Ok(()) => Ok(response),
+            Err(DurableError::Fenced) => Ok(Self::unknown(
+                request,
+                "FSM reconciliation completed but the durable lease was fenced",
+            )),
+            Err(error) => Err(FsmAdapterError::Backend(error.to_string())),
+        }
+    }
+}
+
+#[async_trait]
+impl FsmBackend for DurableFsmBackend {
+    async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(FsmAdapterError::Configuration(
+                "durable FSM backend requires a non-empty idempotency key".into(),
+            ));
+        }
+        let key = self.key(&request);
+        if let Some(result) = self
+            .idempotency
+            .get(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        {
+            return Self::decode_response(result);
+        }
+        let Some(lease) = self
+            .idempotency
+            .claim_lease(&key)
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        else {
+            if let Some(result) = self
+                .idempotency
+                .get(&key)
+                .await
+                .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+            {
+                return Self::decode_response(result);
+            }
+            return Ok(Self::unknown(
+                &request,
+                "another worker currently owns the FSM operation lease",
+            ));
+        };
+        let response = match self.inner.execute(request.clone()).await {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = self.idempotency.release_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        if response.unknown {
+            return Ok(response);
+        }
+        let result = Self::encode_response(&response)?;
+        match self.idempotency.put_lease(&lease, result).await {
+            Ok(()) => Ok(response),
+            Err(DurableError::Fenced) => Ok(Self::unknown(
+                &request,
+                "FSM operation completed but durable lease was fenced",
+            )),
+            Err(error) => Err(FsmAdapterError::Backend(error.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FsmAdapterError {
+    #[error("invalid FSM configuration: {0}")]
+    Configuration(String),
+    #[error("FSM backend failed: {0}")]
+    Backend(String),
+    #[error("FSM response conversion failed: {0}")]
+    Conversion(String),
+    #[error("FSM operation was cancelled")]
+    Cancelled,
+}
+
+/// Backend boundary shared by pure in-memory FSMs, actor engines and remote
+/// federation clients. Implementations must make operation admission and
+/// idempotency explicit and return `unknown=true` when acceptance is known but
+/// completion is not.
+#[async_trait]
+pub trait FsmBackend: Send + Sync {
+    async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError>;
+
+    /// Returns a terminal response from an operation ledger, if one is
+    /// available. Implementations must not execute a new side effect here.
+    /// The default keeps existing backends source compatible and leaves the
+    /// operation Unknown for a later recovery pass.
+    async fn reconcile(
+        &self,
+        _request: &FsmRequest,
+    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+        Ok(None)
+    }
+}
+
+/// A closure-backed backend is useful for embedding a typed
+/// `StateMachineEngine` without forcing its generic state/context types into
+/// the orchestration API. Production hosts should use a backend that records
+/// definition digest, seed and replay data before invoking the engine.
+pub struct FnFsmBackend<F> {
+    function: F,
+}
+
+impl<F> FnFsmBackend<F> {
+    pub fn new(function: F) -> Self {
+        Self { function }
+    }
+}
+
+#[async_trait]
+impl<F, Fut> FsmBackend for FnFsmBackend<F>
+where
+    F: Fn(FsmRequest) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<FsmResponse, FsmAdapterError>> + Send,
+{
+    async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        (self.function)(request).await
+    }
+}
+
+/// Wraps the repository's canonical actor registry backend without changing
+/// its JSON wire implementation. The feature is optional so a lightweight
+/// Decision binary can use only `parrot-fsm-core` and a local backend.
+#[cfg(feature = "actor")]
+pub struct DynEngineBackend {
+    engine: Arc<dyn parrot_fsm_actor::DynFsmEngine>,
+}
+
+#[cfg(feature = "actor")]
+impl DynEngineBackend {
+    pub fn new(engine: Arc<dyn parrot_fsm_actor::DynFsmEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+#[cfg(feature = "actor")]
+#[async_trait]
+impl FsmBackend for DynEngineBackend {
+    async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        let input = request.input;
+        let object = input.as_object().ok_or_else(|| {
+            FsmAdapterError::Conversion("FSM request input must be an object".into())
+        })?;
+        let instance_id = request.instance_id.as_str();
+        let input_map =
+            |value: Option<&Value>| -> Result<parrot_fsm_core::InputMap, FsmAdapterError> {
+                let value =
+                    value.ok_or_else(|| FsmAdapterError::Conversion("missing input".into()))?;
+                let value = from_tagged_json(value)?;
+                let value = to_plain_json(&value)?;
+                value
+                    .as_object()
+                    .map(|object| {
+                        object
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    })
+                    .ok_or_else(|| {
+                        FsmAdapterError::Conversion("FSM input must be an object".into())
+                    })
+            };
+        let result =
+            match request.operation {
+                FsmOperation::Transition | FsmOperation::Actor => {
+                    let event = object
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| FsmAdapterError::Conversion("missing event".into()))?;
+                    self.engine
+                        .fire_json(
+                            instance_id,
+                            object.get("event_id").and_then(Value::as_str),
+                            event,
+                            input_map(object.get("input"))?,
+                            object.get("rng_mode").and_then(Value::as_str),
+                            object.get("seed").and_then(Value::as_u64),
+                            object.get("salt").and_then(Value::as_str),
+                            Some(request.trace_id.as_str()),
+                        )
+                        .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+                }
+                FsmOperation::Evaluate => self
+                    .engine
+                    .evaluate_json(
+                        instance_id,
+                        object.get("event_id").and_then(Value::as_str),
+                        input_map(object.get("input"))?,
+                    )
+                    .map_err(|error| FsmAdapterError::Backend(error.to_string()))?,
+                FsmOperation::Distribution => {
+                    self.engine
+                        .step_distribution_json(
+                            object.get("state").and_then(Value::as_str).ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing state".into())
+                            })?,
+                            object.get("event").and_then(Value::as_str).ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing event".into())
+                            })?,
+                            context_map(object.get("context"))?,
+                            input_map(object.get("input"))?,
+                            serde_json::from_value(
+                                object
+                                    .get("budget")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({})),
+                            )
+                            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                        )
+                        .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+                }
+                FsmOperation::Belief => self
+                    .engine
+                    .evolve_belief_json(
+                        object
+                            .get("initial_state")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing initial_state".into())
+                            })?,
+                        serde_json::from_value(
+                            object
+                                .get("events")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        )
+                        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                        context_map(object.get("context"))?,
+                        serde_json::from_value(
+                            object
+                                .get("budget")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({})),
+                        )
+                        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                    )
+                    .map_err(|error| FsmAdapterError::Backend(error.to_string()))?,
+                FsmOperation::Simulate => self
+                    .engine
+                    .simulate_json(
+                        object
+                            .get("initial_state")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing initial_state".into())
+                            })?,
+                        serde_json::from_value(
+                            object
+                                .get("plan")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({})),
+                        )
+                        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                        context_map(object.get("context"))?,
+                        serde_json::from_value(
+                            object
+                                .get("config")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({})),
+                        )
+                        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                    )
+                    .map_err(|error| FsmAdapterError::Backend(error.to_string()))?,
+                FsmOperation::Replay => {
+                    self.engine
+                        .replay_step_json(
+                            object.get("snapshot").cloned().ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing snapshot".into())
+                            })?,
+                            object.get("event").and_then(Value::as_str).ok_or_else(|| {
+                                FsmAdapterError::Conversion("missing event".into())
+                            })?,
+                            input_map(object.get("input"))?,
+                            serde_json::from_value(object.get("record").cloned().ok_or_else(
+                                || FsmAdapterError::Conversion("missing record".into()),
+                            )?)
+                            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+                        )
+                        .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+                }
+            };
+        Ok(FsmResponse {
+            // DynFsmEngine speaks canonical FSM JSON. The orchestration
+            // boundary remains an explicit tagged projection, so normalize
+            // backend results before FsmNode decodes them.
+            output: plain_json_to_tagged(result)?,
+            operation_id: None,
+            unknown: false,
+            seed: None,
+            samples: None,
+            replay_digest: None,
+        })
+    }
+}
+
+#[cfg(feature = "actor")]
+fn plain_json_to_tagged(value: Value) -> Result<Value, FsmAdapterError> {
+    Ok(match value {
+        Value::Null => serde_json::json!({"$type":"null"}),
+        Value::Bool(value) => serde_json::json!({"$type":"bool","value":value}),
+        Value::Number(value) if value.as_i64().is_some() => {
+            serde_json::json!({"$type":"integer","value":value.as_i64()})
+        }
+        Value::Number(value) if value.as_f64().is_some_and(f64::is_finite) => {
+            serde_json::json!({"$type":"number","value":value.as_f64()})
+        }
+        Value::Number(_) => {
+            return Err(FsmAdapterError::Conversion(
+                "FSM backend returned a non-finite number".into(),
+            ))
+        }
+        Value::String(value) => serde_json::json!({"$type":"text","value":value}),
+        Value::Array(values) => serde_json::json!({
+            "$type":"list",
+            "value":values.into_iter().map(plain_json_to_tagged).collect::<Result<Vec<_>,_>>()?
+        }),
+        Value::Object(values) => {
+            let mut entries = values.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            serde_json::json!({
+                "$type":"map",
+                "value":entries.into_iter().map(|(key, value)| Ok(serde_json::json!({
+                    "key": key,
+                    "value": plain_json_to_tagged(value)?
+                }))).collect::<Result<Vec<_>, FsmAdapterError>>()?
+            })
+        }
+    })
+}
+
+/// A graph node that invokes an FSM backend using the operation and machine
+/// identifiers in `NodeSpec.config`.
+pub struct FsmNode {
+    backend: Arc<dyn FsmBackend>,
+}
+
+impl FsmNode {
+    pub fn new(backend: Arc<dyn FsmBackend>) -> Self {
+        Self { backend }
+    }
+
+    fn request(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+    ) -> Result<FsmRequest, FsmAdapterError> {
+        let config = match &node.config {
+            OrchestrationValue::Map(values) => values,
+            _ => {
+                return Err(FsmAdapterError::Configuration(
+                    "FSM node config must be a map".into(),
+                ))
+            }
+        };
+        let text = |key: &str| -> Result<String, FsmAdapterError> {
+            config
+                .get(key)
+                .and_then(|value| match value {
+                    OrchestrationValue::Text(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| FsmAdapterError::Configuration(format!("missing {key}")))
+        };
+        let operation = match text("operation")?.as_str() {
+            "transition" => FsmOperation::Transition,
+            "evaluate" => FsmOperation::Evaluate,
+            "distribution" => FsmOperation::Distribution,
+            "belief" => FsmOperation::Belief,
+            "simulate" => FsmOperation::Simulate,
+            "replay" => FsmOperation::Replay,
+            "actor" => FsmOperation::Actor,
+            other => {
+                return Err(FsmAdapterError::Configuration(format!(
+                    "unsupported operation {other}"
+                )))
+            }
+        };
+        let machine_id = text("machine_id")?;
+        let definition_version = text("definition_version")?;
+        let instance_id = config
+            .get("instance_id")
+            .and_then(|value| match value {
+                OrchestrationValue::Text(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| context.run_id.clone());
+        let mut input = to_tagged_json(&context.input)?;
+        let configured_event = config
+            .get("event")
+            .and_then(|value| match value {
+                OrchestrationValue::Text(value) => Some(value.clone()),
+                _ => None,
+            })
+            .or_else(|| match &context.input {
+                OrchestrationValue::Map(values) => {
+                    values.get("event").and_then(|value| match value {
+                        OrchestrationValue::Text(value) => Some(value.clone()),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
+        let mut operation_input = Map::new();
+        operation_input.insert("input".into(), input);
+        if let Some(event) = configured_event {
+            operation_input.insert("event".into(), Value::String(event));
+        }
+        if let Some(event_id) = config.get("event_id").and_then(|value| match value {
+            OrchestrationValue::Text(value) => Some(value.clone()),
+            _ => None,
+        }) {
+            operation_input.insert("event_id".into(), Value::String(event_id));
+        } else if matches!(operation, FsmOperation::Transition | FsmOperation::Actor) {
+            // The FSM engine's durable dedup window is keyed by event_id. Use
+            // the orchestration operation identity when callers did not
+            // provide an explicit event id, so recovery cannot apply the same
+            // transition twice after an Unknown outcome.
+            operation_input.insert(
+                "event_id".into(),
+                Value::String(format!(
+                    "{}:{}:{}",
+                    context.run_id, context.node_id, context.step_id
+                )),
+            );
+        }
+        if let Some(state) = config.get("state").and_then(|value| match value {
+            OrchestrationValue::Text(value) => Some(value.clone()),
+            _ => None,
+        }) {
+            operation_input.insert("state".into(), Value::String(state));
+        }
+        if let Some(initial_state) = config.get("initial_state").and_then(|value| match value {
+            OrchestrationValue::Text(value) => Some(value.clone()),
+            _ => None,
+        }) {
+            operation_input.insert("initial_state".into(), Value::String(initial_state));
+        }
+        if let Some(value) = config.get("events") {
+            operation_input.insert("events".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("plan") {
+            operation_input.insert("plan".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("simulation_config") {
+            operation_input.insert("config".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("snapshot") {
+            operation_input.insert("snapshot".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("record") {
+            operation_input.insert("record".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("inference_budget") {
+            operation_input.insert("budget".into(), to_tagged_json(value)?);
+        }
+        input = Value::Object(operation_input);
+        Ok(FsmRequest {
+            operation,
+            machine_id,
+            definition_version,
+            instance_id,
+            input,
+            tenant_id: context.tenant_id.clone(),
+            trace_id: context.trace.trace_id.clone(),
+            span_id: context.trace.span_id.clone(),
+            deadline_unix_ms: context.deadline_unix_ms,
+            budget: context.budget.clone(),
+            idempotency_key: format!("{}:{}:{}", context.run_id, context.node_id, context.step_id),
+            metadata: to_tagged_json(&OrchestrationValue::Map(context.metadata.clone()))?,
+        })
+    }
+}
+
+#[allow(dead_code)]
+fn context_map(value: Option<&Value>) -> Result<parrot_fsm_core::ContextMap, FsmAdapterError> {
+    let value = value.ok_or_else(|| FsmAdapterError::Conversion("missing context".into()))?;
+    let value = from_tagged_json(value)?;
+    let value = to_plain_json(&value)?;
+    value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .ok_or_else(|| FsmAdapterError::Conversion("FSM context must be an object".into()))
+}
+
+#[allow(dead_code)]
+fn to_plain_json(value: &OrchestrationValue) -> Result<Value, FsmAdapterError> {
+    Ok(match value {
+        OrchestrationValue::Null => Value::Null,
+        OrchestrationValue::Bool(value) => Value::Bool(*value),
+        OrchestrationValue::Integer(value) => Value::Number((*value).into()),
+        OrchestrationValue::Number(value) if value.is_finite() => {
+            serde_json::Number::from_f64(*value)
+                .map(Value::Number)
+                .ok_or_else(|| FsmAdapterError::Conversion("non-finite number".into()))?
+        }
+        OrchestrationValue::Number(_) => {
+            return Err(FsmAdapterError::Conversion("non-finite number".into()))
+        }
+        OrchestrationValue::Text(value) => Value::String(value.clone()),
+        OrchestrationValue::Bytes(value) => serde_json::json!({"$bytes": value}),
+        OrchestrationValue::Media(value) => {
+            serde_json::json!({"$media": {"media_type": value.media_type, "uri": value.uri, "bytes": value.bytes, "reference": value.reference, "metadata": value.metadata}})
+        }
+        OrchestrationValue::List(values) => Value::Array(
+            values
+                .iter()
+                .map(to_plain_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        OrchestrationValue::Map(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), to_plain_json(value)?)))
+                .collect::<Result<_, FsmAdapterError>>()?,
+        ),
+    })
+}
+
+#[async_trait]
+impl NodeExecutor for FsmNode {
+    async fn execute(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(node, context, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let request = self
+            .request(node, &context)
+            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+        let operation_id = request.idempotency_key.clone();
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
+        if request
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "FSM parent deadline expired before backend admission".into(),
+            });
+        }
+        let call = self.backend.execute(request);
+        let response =
+            match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await
+            {
+                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Right((_, _)) => {
+                    // Dropping the backend future cannot prove that the
+                    // operation was never admitted. Preserve a stable
+                    // checkpoint so recovery reconciles the FSM operation
+                    // instead of replaying a possible external effect.
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: "FSM operation cancellation raced backend admission".into(),
+                    });
+                }
+            }
+            .map_err(|error| match error {
+                FsmAdapterError::Cancelled => NodeError::Cancelled,
+                error => NodeError::Failed(error.to_string()),
+            })?;
+        if response.unknown {
+            return Ok(NodeOutcome::Unknown {
+                operation_id: response.operation_id.unwrap_or(operation_id),
+                reason: "FSM backend accepted the operation but completion is unknown".into(),
+            });
+        }
+        Ok(NodeOutcome::Completed {
+            output: from_tagged_json(&response.output)
+                .map_err(|error| NodeError::NonRetryable(error.to_string()))?,
+            state_patch: None,
+        })
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn to_tagged_json(value: &OrchestrationValue) -> Result<Value, FsmAdapterError> {
+    Ok(match value {
+        OrchestrationValue::Null => serde_json::json!({"$type":"null"}),
+        OrchestrationValue::Bool(value) => serde_json::json!({"$type":"bool","value":value}),
+        OrchestrationValue::Integer(value) => serde_json::json!({"$type":"integer","value":value}),
+        OrchestrationValue::Number(value) if value.is_finite() => {
+            serde_json::json!({"$type":"number","value":value})
+        }
+        OrchestrationValue::Number(_) => {
+            return Err(FsmAdapterError::Conversion("non-finite number".into()))
+        }
+        OrchestrationValue::Text(value) => serde_json::json!({"$type":"text","value":value}),
+        OrchestrationValue::Bytes(value) => serde_json::json!({"$type":"bytes","value":value}),
+        OrchestrationValue::List(values) => {
+            serde_json::json!({"$type":"list","value":values.iter().map(to_tagged_json).collect::<Result<Vec<_>,_>>()?})
+        }
+        OrchestrationValue::Map(values) => {
+            serde_json::json!({"$type":"map","value":values.iter().map(|(key,value)| Ok(serde_json::json!({"key":key,"value":to_tagged_json(value)?}))).collect::<Result<Vec<_>, FsmAdapterError>>()?})
+        }
+        OrchestrationValue::Media(value) => {
+            serde_json::json!({"$type":"media","media_type":value.media_type,"uri":value.uri,"bytes":value.bytes,"reference":value.reference,"metadata":value.metadata})
+        }
+    })
+}
+
+fn from_tagged_json(value: &Value) -> Result<OrchestrationValue, FsmAdapterError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| FsmAdapterError::Conversion("FSM output must use tagged objects".into()))?;
+    let kind = object
+        .get("$type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| FsmAdapterError::Conversion("missing FSM output type".into()))?;
+    let field = |name: &str| {
+        object
+            .get(name)
+            .ok_or_else(|| FsmAdapterError::Conversion(format!("missing {name}")))
+    };
+    Ok(match kind {
+        "null" => OrchestrationValue::Null,
+        "bool" => OrchestrationValue::Bool(
+            field("value")?
+                .as_bool()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid bool".into()))?,
+        ),
+        "integer" => OrchestrationValue::Integer(
+            field("value")?
+                .as_i64()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid integer".into()))?,
+        ),
+        "number" => OrchestrationValue::Number(
+            field("value")?
+                .as_f64()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid number".into()))?,
+        ),
+        "text" => OrchestrationValue::Text(
+            field("value")?
+                .as_str()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid text".into()))?
+                .into(),
+        ),
+        "bytes" => OrchestrationValue::Bytes(
+            serde_json::from_value(field("value")?.clone())
+                .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+        ),
+        "list" => OrchestrationValue::List(
+            field("value")?
+                .as_array()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid list".into()))?
+                .iter()
+                .map(from_tagged_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        "map" => OrchestrationValue::Map(
+            field("value")?
+                .as_array()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid map".into()))?
+                .iter()
+                .map(|entry| {
+                    let entry = entry
+                        .as_object()
+                        .ok_or_else(|| FsmAdapterError::Conversion("invalid map entry".into()))?;
+                    let key = entry
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| FsmAdapterError::Conversion("invalid map key".into()))?;
+                    Ok((
+                        key.to_owned(),
+                        from_tagged_json(entry.get("value").ok_or_else(|| {
+                            FsmAdapterError::Conversion("missing map value".into())
+                        })?)?,
+                    ))
+                })
+                .collect::<Result<_, FsmAdapterError>>()?,
+        ),
+        "media" => OrchestrationValue::Media(parrot_orchestration_core::MediaValue {
+            media_type: field("media_type")?
+                .as_str()
+                .ok_or_else(|| FsmAdapterError::Conversion("invalid media type".into()))?
+                .into(),
+            uri: serde_json::from_value(object.get("uri").cloned().unwrap_or(Value::Null))
+                .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+            bytes: serde_json::from_value(object.get("bytes").cloned().unwrap_or(Value::Null))
+                .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+            reference: serde_json::from_value(
+                object.get("reference").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+            metadata: serde_json::from_value(field("metadata")?.clone())
+                .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
+        }),
+        other => {
+            return Err(FsmAdapterError::Conversion(format!(
+                "unknown FSM output type {other}"
+            )))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parrot_decision_core::DecisionProbabilityBackend;
+    use parrot_orchestration_core::{
+        BudgetSnapshot, CapabilitySet, ExecutionProfile, Metadata, NodeContext, NodeSpec, RunState,
+        SchemaDescriptor, SchemaKind, SchemaSource, TraceContext,
+    };
+    use std::collections::BTreeMap;
+
+    #[cfg(feature = "actor")]
+    use parrot_fsm_actor::{FsmWireTransport, RemoteFsmClient, WireError, WireReply};
+
+    fn schema() -> SchemaDescriptor {
+        SchemaDescriptor {
+            id: "any".into(),
+            version: 1,
+            source: SchemaSource::Native,
+            kind: SchemaKind::Any,
+        }
+    }
+    fn node() -> NodeSpec {
+        NodeSpec {
+            id: "fsm".into(),
+            kind: "fsm.transition".into(),
+            version: "1".into(),
+            input_schema: schema(),
+            output_schema: schema(),
+            config: OrchestrationValue::Map(BTreeMap::from([
+                (
+                    String::from("operation"),
+                    OrchestrationValue::text("transition"),
+                ),
+                (
+                    String::from("machine_id"),
+                    OrchestrationValue::text("orders"),
+                ),
+                (
+                    String::from("definition_version"),
+                    OrchestrationValue::text("v1"),
+                ),
+            ])),
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: CapabilitySet::default(),
+            metadata: BTreeMap::new(),
+        }
+    }
+    fn context() -> NodeContext {
+        NodeContext {
+            application_id: "test".into(),
+            runtime_id: "inline".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "run".into(),
+            node_id: "fsm".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::Map(BTreeMap::from([(
+                String::from("event"),
+                OrchestrationValue::text("approve"),
+            )])),
+            state: RunState::new(OrchestrationValue::Null),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(10, 1000),
+            trace: TraceContext {
+                trace_id: "trace".into(),
+                span_id: "span".into(),
+                parent_span_id: None,
+            },
+            deadline_unix_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn tagged_values_round_trip_and_backend_receives_contract() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_clone = seen.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let seen = seen_clone.clone();
+            async move {
+                *seen.lock().unwrap() = Some(request);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"text","value":"approved"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let output = FsmNode::new(backend)
+            .execute(&node(), context())
+            .await
+            .unwrap();
+        assert!(
+            matches!(output, NodeOutcome::Completed { output: OrchestrationValue::Text(value), .. } if value == "approved")
+        );
+        let request = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(request.machine_id, "orders");
+        assert_eq!(request.idempotency_key, "run:fsm:step");
+    }
+
+    #[cfg(feature = "actor")]
+    struct FakeWire {
+        payload: serde_json::Value,
+    }
+
+    #[cfg(feature = "actor")]
+    impl FsmWireTransport for FakeWire {
+        fn send_wire(
+            &self,
+            _uri: &str,
+            _type_key: &str,
+            _payload: Vec<u8>,
+            _trace_parent: Option<&str>,
+        ) -> Result<WireReply, WireError> {
+            Ok(WireReply {
+                type_key: "bin:parrot.fsm.TransitionReply#v1".into(),
+                payload: serde_json::to_vec(&self.payload).unwrap(),
+                correlation_id: Some("wire-correlation".into()),
+                reply_to: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "actor")]
+    #[tokio::test]
+    async fn remote_fsm_client_results_are_normalized_to_tagged_orchestration_values() {
+        let engine = Arc::new(RemoteFsmClient::new(
+            "parrot://fsm-node/user/parrot-fsm",
+            "orders",
+            false,
+            Arc::new(FakeWire {
+                payload: serde_json::json!({"state":"approved","version":2}),
+            }),
+        ));
+        let backend = Arc::new(DynEngineBackend::new(engine));
+        let output = FsmNode::new(backend)
+            .execute(&node(), context())
+            .await
+            .expect("remote FSM result should decode");
+        assert!(matches!(
+            output,
+            NodeOutcome::Completed {
+                output: OrchestrationValue::Map(values),
+                ..
+            } if matches!(values.get("state"), Some(OrchestrationValue::Text(value)) if value == "approved")
+                && matches!(values.get("version"), Some(OrchestrationValue::Integer(2)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn probability_backend_forwards_seed_budget_and_replay_identity() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_clone = seen.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let seen = seen_clone.clone();
+            async move {
+                *seen.lock().unwrap() = Some(request);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"text","value":"approve"}),
+                    operation_id: Some("fsm-op-1".into()),
+                    unknown: false,
+                    seed: Some(42),
+                    samples: Some(17),
+                    replay_digest: Some("fsm-replay-digest".into()),
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let probability = FsmProbabilityBackend::new(backend, "orders", "definition-v3");
+        let result = probability
+            .evaluate_probability(parrot_decision_core::ProbabilityRequest {
+                policy_id: "policy".into(),
+                policy_version: "v2".into(),
+                input: OrchestrationValue::text("input"),
+                seed: Some(42),
+                max_samples: 17,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.seed, Some(42));
+        assert_eq!(result.samples, 17);
+        assert_eq!(result.output, OrchestrationValue::text("approve"));
+        assert_eq!(result.replay_digest, "fsm-replay-digest");
+        let request = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(request.operation, FsmOperation::Distribution);
+        assert_eq!(request.machine_id, "orders");
+        assert_eq!(request.definition_version, "definition-v3");
+        assert_eq!(request.budget.steps_remaining(), 17);
+        assert_eq!(request.metadata["seed"], serde_json::json!(42));
+        assert_eq!(request.idempotency_key, "policy:v2:Some(42)");
+    }
+
+    #[tokio::test]
+    async fn probability_backend_preserves_unknown_as_error() {
+        let backend = Arc::new(FnFsmBackend::new(|_request: FsmRequest| async move {
+            Ok(FsmResponse {
+                output: serde_json::json!({"$type":"null"}),
+                operation_id: Some("fsm-op-unknown".into()),
+                unknown: true,
+                seed: None,
+                samples: None,
+                replay_digest: None,
+            })
+        })) as Arc<dyn FsmBackend>;
+        let probability = FsmProbabilityBackend::new(backend, "orders", "v1");
+        let error = probability
+            .evaluate_probability(parrot_decision_core::ProbabilityRequest {
+                policy_id: "policy".into(),
+                policy_version: "v1".into(),
+                input: OrchestrationValue::Null,
+                seed: None,
+                max_samples: 1,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            parrot_decision_core::DecisionError::OutcomeUnknown {
+                retryable: true,
+                operation_id: Some(operation_id),
+                ..
+            } if operation_id == "fsm-op-unknown"
+        ));
+    }
+
+    #[tokio::test]
+    async fn probability_backend_propagates_request_context_and_bounds_budget() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_clone = seen.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let seen = seen_clone.clone();
+            async move {
+                *seen.lock().unwrap() = Some(request);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"text","value":"approve"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let probability = FsmProbabilityBackend::new(backend, "orders", "definition-v3");
+        let context = parrot_decision_core::ProbabilityRequestContext {
+            tenant_id: "tenant-a".into(),
+            request_id: "run-1:probability".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-2".into(),
+            deadline_unix_ms: Some(1234),
+            budget: BudgetSnapshot::new(5, 250),
+            idempotency_key: Some("run-1:probability:v3".into()),
+            replay_digest: Some("replay-digest-v3".into()),
+        };
+        probability
+            .evaluate_probability_with_context(
+                parrot_decision_core::ProbabilityRequest {
+                    policy_id: "policy".into(),
+                    policy_version: "v2".into(),
+                    input: OrchestrationValue::text("input"),
+                    seed: Some(42),
+                    max_samples: 17,
+                },
+                context,
+            )
+            .await
+            .unwrap();
+        let request = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(request.tenant_id, "tenant-a");
+        assert_eq!(request.instance_id, "run-1:probability");
+        assert_eq!(request.trace_id, "trace-1");
+        assert_eq!(request.span_id, "span-2");
+        assert_eq!(request.deadline_unix_ms, Some(1234));
+        assert_eq!(request.budget.max_steps, 5);
+        assert_eq!(request.idempotency_key, "run-1:probability:v3");
+        assert_eq!(request.metadata["replay_digest"], "replay-digest-v3");
+    }
+
+    #[tokio::test]
+    async fn fsm_temporal_bridge_reuses_instance_and_cas_contract() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let seen = seen_clone.clone();
+            async move {
+                seen.lock().unwrap().push(request.clone());
+                let output = match request.metadata["command"].as_str() {
+                    Some("temporal_load") => serde_json::json!({
+                        "$type": "map",
+                        "value": [
+                            {"key": "sequence", "value": {"$type": "integer", "value": 3}},
+                            {"key": "count", "value": {"$type": "integer", "value": 2}},
+                            {"key": "last_event_at", "value": {"$type": "integer", "value": 900}}
+                        ]
+                    }),
+                    Some("temporal_compare_and_set") => {
+                        serde_json::json!({"$type": "bool", "value": true})
+                    }
+                    _ => serde_json::json!({"$type": "null"}),
+                };
+                Ok(FsmResponse {
+                    output,
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: Some("temporal-replay-v1".into()),
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let bridge = FsmTemporalStateBridge::new(backend, "risk-machine", "definition-v2");
+        let context = parrot_decision_core::ProbabilityRequestContext {
+            tenant_id: "tenant-a".into(),
+            request_id: "run-1".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: Some(10_000),
+            budget: BudgetSnapshot::new(5, 250),
+            idempotency_key: Some("run-1:temporal".into()),
+            replay_digest: Some("run-replay-v1".into()),
+        };
+        let state = bridge.load("risk", &context).await.unwrap().unwrap();
+        assert_eq!(state.sequence, 3);
+        assert_eq!(state.count, 2);
+        assert_eq!(state.last_event_at, Some(900));
+        assert!(bridge
+            .compare_and_set(
+                "risk",
+                3,
+                TemporalState {
+                    sequence: 4,
+                    count: 3,
+                    last_event_at: Some(1_000),
+                },
+                &context,
+            )
+            .await
+            .unwrap());
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].machine_id, "risk-machine");
+        assert_eq!(requests[0].instance_id, "temporal:tenant-a:risk");
+        assert_eq!(requests[0].metadata["replay_digest"], "run-replay-v1");
+        assert_eq!(requests[1].operation, FsmOperation::Transition);
+        assert_eq!(requests[1].metadata["expected_sequence"], 3);
+    }
+
+    #[tokio::test]
+    async fn probability_backend_rejects_zero_budget_and_inconsistent_response_accounting() {
+        let backend = Arc::new(FnFsmBackend::new(|request: FsmRequest| async move {
+            Ok(FsmResponse {
+                output: serde_json::json!({"$type":"text","value":"approve"}),
+                operation_id: None,
+                unknown: false,
+                seed: Some(99),
+                samples: Some(request.budget.steps_remaining().saturating_add(1)),
+                replay_digest: Some("replay".into()),
+            })
+        })) as Arc<dyn FsmBackend>;
+        let probability = FsmProbabilityBackend::new(backend, "orders", "v1");
+        let zero_budget = probability
+            .evaluate_probability(parrot_decision_core::ProbabilityRequest {
+                policy_id: "policy".into(),
+                policy_version: "v1".into(),
+                input: OrchestrationValue::Null,
+                seed: Some(42),
+                max_samples: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            zero_budget,
+            parrot_decision_core::DecisionError::Probability(message)
+                if message.contains("greater than zero")
+        ));
+
+        let inconsistent = probability
+            .evaluate_probability(parrot_decision_core::ProbabilityRequest {
+                policy_id: "policy".into(),
+                policy_version: "v1".into(),
+                input: OrchestrationValue::Null,
+                seed: Some(42),
+                max_samples: 2,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            inconsistent,
+            parrot_decision_core::DecisionError::Probability(message)
+                if message.contains("seed differs") || message.contains("exceeds")
+        ));
+    }
+
+    #[tokio::test]
+    async fn backend_cancellation_is_not_reclassified_as_retryable_failure() {
+        let backend = Arc::new(FnFsmBackend::new(|_request: FsmRequest| async move {
+            Err(FsmAdapterError::Cancelled)
+        })) as Arc<dyn FsmBackend>;
+        let error = FsmNode::new(backend)
+            .execute(&node(), context())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodeError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn durable_fsm_backend_replays_success_after_restart_without_reinvoking_backend() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_backend = calls.clone();
+        let inner = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let calls = calls_for_backend.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"text","value":"done"}),
+                    operation_id: Some(request.idempotency_key),
+                    unknown: false,
+                    seed: Some(7),
+                    samples: Some(1),
+                    replay_digest: Some("fsm-replay-v1".into()),
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let store = Arc::new(parrot_orchestration_runtime::MemoryIdempotencyStore::default());
+        let backend = DurableFsmBackend::new(inner, store, "decision");
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-1".into(),
+            metadata: serde_json::json!({}),
+        };
+        let first = backend.execute(request.clone()).await.unwrap();
+        let second = backend.execute(request).await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_fsm_backend_reports_unknown_while_another_worker_holds_lease() {
+        let store = Arc::new(
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default()
+                .with_lease_ttl_ms(10_000),
+        );
+        let inner = Arc::new(FnFsmBackend::new(|_request: FsmRequest| async move {
+            std::future::pending::<Result<FsmResponse, FsmAdapterError>>().await
+        })) as Arc<dyn FsmBackend>;
+        let first = DurableFsmBackend::new(inner.clone(), store.clone(), "decision");
+        let second = DurableFsmBackend::new(inner, store, "decision");
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-1".into(),
+            metadata: serde_json::json!({}),
+        };
+        let key = first.key(&request);
+        let lease = first.idempotency.claim_lease(&key).await.unwrap();
+        assert!(lease.is_some());
+        let response = second.execute(request).await.unwrap();
+        assert!(response.unknown);
+    }
+
+    struct ReconciliationBackend;
+
+    #[async_trait]
+    impl FsmBackend for ReconciliationBackend {
+        async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+            Ok(FsmResponse {
+                output: serde_json::json!({"$type":"null"}),
+                operation_id: Some(request.idempotency_key),
+                unknown: true,
+                seed: None,
+                samples: None,
+                replay_digest: None,
+            })
+        }
+
+        async fn reconcile(
+            &self,
+            request: &FsmRequest,
+        ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+            Ok(Some(FsmResponse {
+                output: serde_json::json!({"$type":"text","value":"recovered"}),
+                operation_id: Some(request.idempotency_key.clone()),
+                unknown: false,
+                seed: Some(11),
+                samples: Some(1),
+                replay_digest: Some("recovered-digest".into()),
+            }))
+        }
+    }
+
+    struct RetryingReconciliationBackend {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FsmBackend for RetryingReconciliationBackend {
+        async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+            Ok(FsmResponse {
+                output: serde_json::json!({"$type":"null"}),
+                operation_id: Some(request.idempotency_key),
+                unknown: true,
+                seed: None,
+                samples: None,
+                replay_digest: None,
+            })
+        }
+
+        async fn reconcile(
+            &self,
+            request: &FsmRequest,
+        ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                return Ok(Some(FsmResponse {
+                    output: serde_json::json!({"$type":"null"}),
+                    operation_id: Some(request.idempotency_key.clone()),
+                    unknown: true,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                }));
+            }
+            Ok(Some(FsmResponse {
+                output: serde_json::json!({"$type":"text","value":"recovered"}),
+                operation_id: Some(request.idempotency_key.clone()),
+                unknown: false,
+                seed: Some(13),
+                samples: Some(1),
+                replay_digest: Some("retry-recovered".into()),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_fsm_backend_reconciles_unknown_after_fencing_lease_expires() {
+        let store = Arc::new(
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(2),
+        );
+        let backend = DurableFsmBackend::new(Arc::new(ReconciliationBackend), store, "decision");
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-reconcile".into(),
+            metadata: serde_json::json!({}),
+        };
+        let unknown = backend.execute(request.clone()).await.unwrap();
+        assert!(unknown.unknown);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let recovered = backend.reconcile(&request).await.unwrap();
+        assert!(!recovered.unknown);
+        assert_eq!(recovered.output["value"], "recovered");
+        let replay = backend.execute(request).await.unwrap();
+        assert_eq!(replay, recovered);
+    }
+
+    #[tokio::test]
+    async fn durable_fsm_backend_releases_unknown_reconciliation_lease_for_next_pass() {
+        let store = Arc::new(
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(2),
+        );
+        let inner = Arc::new(RetryingReconciliationBackend {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend = DurableFsmBackend::new(inner.clone(), store, "decision");
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-reconcile-retry".into(),
+            metadata: serde_json::json!({}),
+        };
+        assert!(backend.execute(request.clone()).await.unwrap().unknown);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(backend.reconcile(&request).await.unwrap().unknown);
+        let recovered = backend.reconcile(&request).await.unwrap();
+        assert!(!recovered.unknown);
+        assert_eq!(recovered.output["value"], "recovered");
+        assert_eq!(inner.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn transition_requests_use_operation_identity_as_default_event_id() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_clone = seen.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+            let seen = seen_clone.clone();
+            async move {
+                *seen.lock().unwrap() = Some(request.input);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"null"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        FsmNode::new(backend)
+            .execute(&node(), context())
+            .await
+            .unwrap();
+        let input = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            input["event_id"],
+            serde_json::Value::String("run:fsm:step".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_winning_against_inflight_backend_returns_unknown_checkpoint() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_clone = started.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |_request: FsmRequest| {
+            let started = started_clone.clone();
+            async move {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<Result<FsmResponse, FsmAdapterError>>().await
+            }
+        })) as Arc<dyn FsmBackend>;
+        let cancellation = CancellationHandle::new();
+        let executor = Arc::new(FsmNode::new(backend));
+        let node = node();
+        let task_executor = executor.clone();
+        let task_node = node.clone();
+        let task_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            task_executor
+                .execute_with_cancel(&task_node, context(), &task_cancellation)
+                .await
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        cancellation.cancel();
+        let outcome = task.await.unwrap().unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, .. } if operation_id == "run:fsm:step"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_fsm_node_is_rejected_before_backend_admission() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |_request: FsmRequest| {
+            let calls = calls_clone.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"null"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let cancellation = CancellationHandle::new();
+        cancellation.cancel();
+        let error = FsmNode::new(backend)
+            .execute_with_cancel(&node(), context(), &cancellation)
+            .await
+            .expect_err("cancelled FSM nodes must not enter the backend");
+        assert!(matches!(error, NodeError::Cancelled));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_fsm_parent_deadline_returns_unknown_before_backend_admission() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |_request: FsmRequest| {
+            let calls = calls_clone.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"null"}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let mut expired = context();
+        expired.deadline_unix_ms = Some(1);
+        let outcome = FsmNode::new(backend)
+            .execute(&node(), expired)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, reason }
+                if operation_id == "run:fsm:step"
+                    && reason.contains("deadline expired")
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}

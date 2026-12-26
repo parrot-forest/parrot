@@ -172,20 +172,29 @@ impl Actor for FsmServiceActor {
                 return Ok(Box::new(err) as BoxedMessage);
             };
             let traceparent = req.trace_context.as_ref().map(format_traceparent);
-            let _span = tracing::debug_span!(
+            let span = tracing::debug_span!(
                 "parrot_fsm.wire_dispatch",
                 type_key = %req.type_key,
                 traceparent = traceparent.as_deref().unwrap_or("")
-            )
-            .entered();
-            let result = FsmWireCodec::dispatch_with_trace(
-                &registry,
-                allowed.as_ref(),
-                quotas,
-                &req.type_key,
-                &req.payload,
-                traceparent.as_deref(),
             );
+            let type_key = req.type_key;
+            let payload = req.payload;
+            let result = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| {
+                    FsmWireCodec::dispatch_with_trace(
+                        &registry,
+                        allowed.as_ref(),
+                        quotas,
+                        &type_key,
+                        &payload,
+                        traceparent.as_deref(),
+                    )
+                })
+            })
+            .await
+            .map_err(|error| {
+                ActorError::MessageHandlingError(format!("FSM Wire dispatch task failed: {error}"))
+            })?;
             Ok(Box::new(result) as BoxedMessage)
         })
     }

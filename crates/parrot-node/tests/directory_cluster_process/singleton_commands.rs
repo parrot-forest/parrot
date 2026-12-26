@@ -89,7 +89,10 @@ impl Actor for Account {
                     apply().await?
                 };
                 if self.hold.swap(false, Ordering::SeqCst) {
-                    println!("COMMITTED_BEFORE_REPLY {}", String::from_utf8_lossy(&reply));
+                    child_line(format!(
+                        "COMMITTED_BEFORE_REPLY {}",
+                        String::from_utf8_lossy(&reply)
+                    ));
                     std::future::pending::<()>().await;
                 }
                 String::from_utf8(reply).unwrap().trim_end().to_owned()

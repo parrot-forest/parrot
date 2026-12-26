@@ -5,7 +5,12 @@ use crate::snapshot::{FailurePhase, InstanceSnapshot, InstanceStatus, StepRecord
 use crate::types::{FsmContext, InputMap, RvValue, StateKey, VarId};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -458,6 +463,269 @@ pub trait PersistenceProvider<S: StateKey, C: FsmContext>: Send + Sync {
     ) -> Result<bool, FsmError> {
         self.compare_and_set(expected_version, snapshot)
     }
+}
+
+/// Crash-safe, cross-process persistence provider for FSM instances.
+///
+/// Each instance is stored as a self-contained JSON snapshot. Mutations are
+/// serialized by an operating-system file lock on Unix. The lock is released
+/// by the kernel when a process exits, so a worker crash cannot strand a stale
+/// claim. Snapshot writes use a temporary file, `fsync`, atomic rename and a
+/// directory sync. The provider intentionally keeps the persistence SPI
+/// synchronous because the FSM engine invokes callbacks while holding its
+/// per-instance mutation boundary.
+///
+/// `with_instance_lock` is the mutation boundary. Callers that invoke
+/// `create_if_absent`, `compare_and_set` or `delete` directly should use the
+/// same boundary to avoid a read/modify/write race between processes.
+pub struct FilePersistence<S: StateKey, C: FsmContext> {
+    root: Arc<PathBuf>,
+    process_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    marker: PhantomData<fn() -> (S, C)>,
+}
+
+impl<S: StateKey, C: FsmContext> Clone for FilePersistence<S, C> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            process_locks: self.process_locks.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<S: StateKey, C: FsmContext> FilePersistence<S, C> {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: Arc::new(root.into()),
+            process_locks: Arc::new(Mutex::new(HashMap::new())),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.as_path()
+    }
+
+    fn instances_dir(&self) -> PathBuf {
+        self.root.join("instances")
+    }
+
+    fn locks_dir(&self) -> PathBuf {
+        self.root.join("locks")
+    }
+
+    fn key(instance_id: &str) -> String {
+        let digest = Sha256::digest(instance_id.as_bytes());
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn snapshot_path(&self, instance_id: &str) -> PathBuf {
+        self.instances_dir()
+            .join(format!("{}.json", Self::key(instance_id)))
+    }
+
+    fn lock_path(&self, instance_id: &str) -> PathBuf {
+        self.locks_dir()
+            .join(format!("{}.lock", Self::key(instance_id)))
+    }
+
+    fn ensure_dirs(&self) -> Result<(), FsmError> {
+        std::fs::create_dir_all(self.instances_dir())
+            .and_then(|_| std::fs::create_dir_all(self.locks_dir()))
+            .map_err(|error| FsmError::Persistence(error.to_string()))
+    }
+
+    fn read_snapshot(&self, instance_id: &str) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
+        let path = self.snapshot_path(instance_id);
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(FsmError::Persistence(error.to_string())),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| FsmError::Persistence(error.to_string()))?;
+        let snapshot = serde_json::from_slice(&bytes)
+            .map_err(|error| FsmError::Persistence(format!("invalid FSM snapshot: {error}")))?;
+        Ok(Some(snapshot))
+    }
+
+    fn write_snapshot(&self, snapshot: &InstanceSnapshot<S, C>) -> Result<(), FsmError> {
+        self.ensure_dirs()?;
+        let path = self.snapshot_path(&snapshot.instance_id);
+        let nonce = format!("{}-{}", std::process::id(), unique_nonce());
+        let temp = path.with_extension(format!("json.tmp-{nonce}"));
+        let bytes = serde_json::to_vec(snapshot)
+            .map_err(|error| FsmError::Persistence(error.to_string()))?;
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|error| FsmError::Persistence(error.to_string()))?;
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|error| FsmError::Persistence(error.to_string()))?;
+            drop(file);
+            std::fs::rename(&temp, &path)
+                .map_err(|error| FsmError::Persistence(error.to_string()))?;
+            sync_directory(path.parent())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+
+    fn process_mutex(&self, instance_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.process_locks.lock();
+        locks
+            .entry(Self::key(instance_id))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
+impl<S: StateKey, C: FsmContext> PersistenceProvider<S, C> for FilePersistence<S, C> {
+    fn load(&self, instance_id: &str) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
+        self.read_snapshot(instance_id)
+    }
+
+    fn create_if_absent(&self, snapshot: InstanceSnapshot<S, C>) -> Result<bool, FsmError> {
+        if self.read_snapshot(&snapshot.instance_id)?.is_some() {
+            return Ok(false);
+        }
+        self.write_snapshot(&snapshot)?;
+        Ok(true)
+    }
+
+    fn compare_and_set(
+        &self,
+        expected_version: u64,
+        snapshot: InstanceSnapshot<S, C>,
+    ) -> Result<bool, FsmError> {
+        let Some(current) = self.read_snapshot(&snapshot.instance_id)? else {
+            return Ok(false);
+        };
+        if current.version != expected_version || snapshot.version != expected_version + 1 {
+            return Ok(false);
+        }
+        self.write_snapshot(&snapshot)?;
+        Ok(true)
+    }
+
+    fn delete(&self, instance_id: &str) -> Result<bool, FsmError> {
+        match std::fs::remove_file(self.snapshot_path(instance_id)) {
+            Ok(()) => {
+                sync_directory(Some(&self.instances_dir()))?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(FsmError::Persistence(error.to_string())),
+        }
+    }
+
+    fn find_by_machine_and_status(
+        &self,
+        machine_id: &str,
+        status: InstanceStatus,
+    ) -> Result<Vec<InstanceSnapshot<S, C>>, FsmError> {
+        let dir = self.instances_dir();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(FsmError::Persistence(error.to_string())),
+        };
+        let mut snapshots = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| FsmError::Persistence(error.to_string()))?;
+            if !entry
+                .file_type()
+                .map_err(|error| FsmError::Persistence(error.to_string()))?
+                .is_file()
+            {
+                continue;
+            }
+            let mut file = File::open(entry.path())
+                .map_err(|error| FsmError::Persistence(error.to_string()))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|error| FsmError::Persistence(error.to_string()))?;
+            let snapshot: InstanceSnapshot<S, C> = serde_json::from_slice(&bytes)
+                .map_err(|error| FsmError::Persistence(format!("invalid FSM snapshot: {error}")))?;
+            if snapshot.machine_id == machine_id && snapshot.status == status {
+                snapshots.push(snapshot);
+            }
+        }
+        snapshots.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
+        Ok(snapshots)
+    }
+
+    fn with_instance_lock(
+        &self,
+        instance_id: &str,
+        f: &mut dyn FnMut() -> Result<(), FsmError>,
+    ) -> Result<(), FsmError> {
+        self.ensure_dirs()?;
+        let process_lock = self.process_mutex(instance_id);
+        let _process_guard = process_lock.lock();
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.lock_path(instance_id))
+            .map_err(|error| FsmError::Persistence(error.to_string()))?;
+        acquire_os_lock(&lock_file)?;
+        let result = f();
+        release_os_lock(&lock_file);
+        result
+    }
+}
+
+fn unique_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn sync_directory(path: Option<&Path>) -> Result<(), FsmError> {
+    let Some(path) = path else { return Ok(()) };
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| FsmError::Persistence(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn acquire_os_lock(file: &File) -> Result<(), FsmError> {
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_EX) };
+        if result != 0 {
+            return Err(FsmError::Persistence(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+fn release_os_lock(file: &File) {
+    #[cfg(unix)]
+    {
+        let _ = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_UN) };
+    }
+    #[cfg(not(unix))]
+    let _ = file;
 }
 
 /// Built-in thread-safe in-memory persistence provider with per-instance mutexes and strict CAS.

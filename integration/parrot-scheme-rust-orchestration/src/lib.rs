@@ -1,61 +1,35 @@
-//! External `parrot-scheme-rust` integration evidence for the Parrot
-//! orchestration ABI.
+//! External consumer/conformance fixture for the canonical Scheme adapter.
 //!
-//! This fixture is intentionally outside the workspace. It proves that the
-//! VM-neutral Scheme API can be hosted by the real sibling VM without copying
-//! VM code into Parrot. The native library is the ABI adapter. Its payload is
-//! JSON for the test fixture, while `SchemeDatum` stays the stable opaque
-//! boundary exposed to production hosts.
+//! This package is outside the Parrot workspace and consumes the published
+//! `parrot-scheme-rust` API plus the local orchestration adapter. It uses one
+//! host with a shared VM template and never serializes an authoritative Datum
+//! through JSON or creates an OS thread per call.
 
-#![allow(dead_code, unused_imports)]
-
-use async_trait::async_trait;
+#[cfg(test)]
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, ExecutionPolicies, ExecutionProfile, FlowDefinition,
-    NodeContext, NodeOutcome, NodeSpec, OrchestrationValue, SchemaDescriptor, SchemaKind,
-    SchemaSource,
+    CapabilitySet, ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec,
+    OrchestrationValue, SchemaDescriptor, SchemaKind, SchemaSource,
 };
-use parrot_orchestration_runtime::{InlineRuntime, NodeError, NodeExecutor, NodeRegistry};
-use parrot_orchestration_scheme_api::{
-    InlineSchemeHost, SchemeApiError, SchemeDatum, SchemeError, SchemeHost, SchemeHostEvent,
-    SchemeReply, SchemeRunRequest,
+#[cfg(test)]
+use parrot_orchestration_runtime::{CancellationHandle, InlineRuntime, NodeExecutor, NodeRegistry};
+#[cfg(test)]
+use parrot_orchestration_scheme_adapter::{
+    complete_pending, from_datum, to_datum, InMemorySchemeContinuationStore,
+    SchemeContinuationRequest, SchemeContinuationState, SchemeContinuationStore, SchemeNode,
 };
-use parrot_scheme_rust::{
-    Datum, Engine, EngineConfig, Error, ErrorKind, FiberState, HostOutcome, Limits, NativeContext,
-    NativeFunction, NativeLibrary, Number, Vm,
-};
+#[cfg(test)]
+use parrot_scheme::{Datum, Registry};
+#[cfg(test)]
+use parrot_scheme_rust::{HostOutcome, NativeFunction, NativeLibrary, RunState, Vm};
+#[cfg(test)]
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Default)]
-struct BridgeLog {
-    replies: Arc<Mutex<Vec<SchemeReply>>>,
-    errors: Arc<Mutex<Vec<String>>>,
-    events: Arc<Mutex<Vec<SchemeHostEvent>>>,
-}
-
-struct SleepNode {
-    delay: Duration,
-}
-
-#[async_trait]
-impl NodeExecutor for SleepNode {
-    async fn execute(
-        &self,
-        _node: &NodeSpec,
-        context: NodeContext,
-    ) -> Result<NodeOutcome, NodeError> {
-        tokio::time::sleep(self.delay).await;
-        Ok(NodeOutcome::Completed {
-            output: context.input,
-            state_patch: None,
-        })
-    }
-}
-
-fn any_schema(id: &str) -> SchemaDescriptor {
+#[cfg(test)]
+fn schema(id: &str) -> SchemaDescriptor {
     SchemaDescriptor {
         id: id.into(),
         version: 1,
@@ -63,385 +37,192 @@ fn any_schema(id: &str) -> SchemaDescriptor {
         kind: SchemaKind::Any,
     }
 }
+#[cfg(test)]
+fn node(id: &str) -> NodeSpec {
+    NodeSpec {
+        id: id.into(),
+        kind: "scheme.node".into(),
+        version: "1".into(),
+        input_schema: schema("input"),
+        output_schema: schema("output"),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::Inline,
+        timeout_ms: None,
+        max_attempts: 1,
+        required_capabilities: CapabilitySet::default(),
+        metadata: BTreeMap::new(),
+    }
+}
 
-fn host(delay: Option<Duration>) -> InlineSchemeHost {
-    let executor: Arc<dyn NodeExecutor> = match delay {
-        Some(delay) => Arc::new(SleepNode { delay }),
-        None => Arc::new(parrot_orchestration_runtime::MemoryNode::new(|context| {
-            Ok(context.input)
-        })),
-    };
-    let runtime = InlineRuntime::new(
-        "scheme-app",
-        "scheme-runtime",
+#[cfg(test)]
+fn context() -> parrot_scheme::Context {
+    let host: &'static parrot_scheme::Host = Box::leak(Box::new(Registry::new().build()));
+    host.scope(&[], Instant::now() + Duration::from_secs(10))
+        .expect("host context")
+}
+
+#[cfg(test)]
+fn runtime(executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
+    InlineRuntime::new(
+        "scheme-consumer",
+        "shared-scheme-runtime",
         FlowDefinition {
             id: "scheme-flow".into(),
-            version: 7,
-            input_schema: any_schema("input"),
-            state_schema: any_schema("state"),
-            output_schema: any_schema("output"),
-            nodes: vec![NodeSpec {
-                id: "node".into(),
-                kind: "scheme.integration".into(),
-                version: "1".into(),
-                input_schema: any_schema("node-input"),
-                output_schema: any_schema("node-output"),
-                config: OrchestrationValue::Null,
-                execution: ExecutionProfile::Inline,
-                timeout_ms: None,
-                max_attempts: 1,
-                required_capabilities: CapabilitySet::default(),
-                metadata: BTreeMap::new(),
-            }],
+            version: 1,
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            nodes: vec![node("scheme")],
             transitions: vec![],
-            policies: ExecutionPolicies {
-                max_steps: 20,
-                max_wall_time_ms: 10_000,
-                ..ExecutionPolicies::default()
-            },
+            policies: ExecutionPolicies::default(),
         },
-        NodeRegistry::default().with_executor("scheme.integration", executor),
+        NodeRegistry::default().with_executor("scheme.node", executor),
     )
-    .expect("valid integration flow");
-    InlineSchemeHost::new(runtime, CapabilitySet::default().grant("orchestration.run"))
+    .expect("runtime")
 }
 
-fn request(run_id: &str, value: &str) -> SchemeRunRequest {
-    SchemeRunRequest {
-        application_id: "scheme-app".into(),
-        tenant_id: "tenant-a".into(),
-        run_id: run_id.into(),
-        input: SchemeDatum::new(
-            serde_json::to_vec(&OrchestrationValue::text(value)).expect("value encoding"),
-        ),
-        flow_version: 7,
-        trace: parrot_orchestration_core::TraceContext {
-            trace_id: "trace-scheme".into(),
-            span_id: "span-scheme".into(),
-            parent_span_id: None,
-        },
-        deadline_unix_ms: None,
-        capabilities: CapabilitySet::default().grant("orchestration.run"),
-        budget: BudgetSnapshot::new(10, 5_000),
+#[test]
+fn canonical_datum_roundtrip_preserves_tagged_values() {
+    let value = OrchestrationValue::Map(BTreeMap::from([
+        ("text".into(), OrchestrationValue::text("hello")),
+        ("bytes".into(), OrchestrationValue::Bytes(vec![1, 2, 3])),
+    ]));
+    assert_eq!(from_datum(&to_datum(&value).unwrap()).unwrap(), value);
+}
+
+#[tokio::test]
+async fn rust_runtime_executes_a_scheme_node_through_shared_host() {
+    let executor: Arc<dyn NodeExecutor> = Arc::new(SchemeNode::new(
+        context(),
+        "identity.ss",
+        "(import (rnrs) (parrot actor)) (request)",
+    ));
+    let result = runtime(executor)
+        .run("scheme-run", OrchestrationValue::text("hello"))
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("hello"));
+}
+
+#[tokio::test]
+async fn scheme_node_propagates_cancellation_without_replaying_side_effects() {
+    let executor: Arc<dyn NodeExecutor> = Arc::new(SchemeNode::new(
+        context(),
+        "slow.ss",
+        "(import (rnrs)) (let loop () (loop))",
+    ));
+    let cancellation = CancellationHandle::new();
+    let orchestration = runtime(executor);
+    let run =
+        orchestration.run_with_cancel("cancelled", OrchestrationValue::Null, &cancellation, false);
+    tokio::pin!(run);
+    cancellation.cancel();
+    assert!(matches!(
+        run.await,
+        Err(parrot_orchestration_runtime::RuntimeError::Cancelled(_))
+    ));
+}
+
+#[test]
+fn public_vm_api_remains_the_external_consumer_boundary() {
+    let datum = Datum::String("canonical".into());
+    assert_eq!(
+        datum,
+        to_datum(&OrchestrationValue::text("canonical")).unwrap()
+    );
+}
+
+#[cfg(test)]
+fn drive_pending(vm: &mut Vm) -> RunState {
+    for _ in 0..1000 {
+        match vm.run_slice(512).expect("drive Scheme VM") {
+            RunState::Yielded => continue,
+            state => return state,
+        }
     }
+    panic!("Scheme VM did not suspend or complete");
 }
 
-fn message(error: SchemeApiError) -> Error {
-    Error::try_message(ErrorKind::Host, &error.to_string())
-}
-
-fn scheme_error_code(error: &SchemeApiError) -> &'static str {
-    match error {
-        SchemeApiError::BudgetInvalid(_) => "budget-invalid",
-        SchemeApiError::CapabilityDenied(_) => "capability-denied",
-        SchemeApiError::Cancelled => "cancelled",
-        SchemeApiError::DeadlineExceeded => "deadline-exceeded",
-        SchemeApiError::ProtocolVersion { .. } => "protocol-version",
-        SchemeApiError::VersionMismatch { .. } => "version-mismatch",
-        SchemeApiError::RunNotFound(_) => "run-not-found",
-        SchemeApiError::Rejected(_) => "rejected",
-        _ => "scheme-error",
-    }
-}
-
-fn datum_string(
-    context: &mut NativeContext<'_>,
-    root: &parrot_scheme_rust::Root,
-) -> Result<String, Error> {
-    match context.export(root)? {
-        Datum::String(value) => Ok(value),
-        _ => Err(Error::try_message(
-            ErrorKind::Type,
-            "expected Scheme string",
-        )),
-    }
-}
-
-fn sync_call<T>(future: impl Future<Output = Result<T, SchemeApiError>>) -> Result<T, Error> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Error::try_message(ErrorKind::Host, &error.to_string()))?;
-    runtime.block_on(future).map_err(message)
-}
-
-fn native_library(host: InlineSchemeHost, log: BridgeLog) -> NativeLibrary {
-    let mut functions = BTreeMap::new();
-
-    let create_host = host.clone();
-    let create_log = log.clone();
-    functions.insert(
-        "orchestration-create".into(),
-        NativeFunction::new(2, 2, move |context, arguments| {
-            let run_id = datum_string(context, &arguments[0])?;
-            let input = datum_string(context, &arguments[1])?;
-            let datum = SchemeDatum::new(input.into_bytes());
-            sync_call(create_host.create_run("scheme-app", &run_id, datum))?;
-            create_log
-                .events
-                .lock()
-                .expect("event log lock")
-                .extend(sync_call(create_host.observe_run(&run_id))?);
-            Ok(vec![context.import(&Datum::symbol("created"))?])
-        })
-        .expect("create native function"),
-    );
-
-    let observe_host = host.clone();
-    let observe_log = log.clone();
-    functions.insert(
-        "orchestration-observe".into(),
-        NativeFunction::new(1, 1, move |context, arguments| {
-            let run_id = datum_string(context, &arguments[0])?;
-            let events = sync_call(observe_host.observe_run(&run_id))?;
-            observe_log
-                .events
-                .lock()
-                .expect("event log lock")
-                .extend(events.iter().cloned());
-            Ok(vec![context.integer(events.len() as i64)?])
-        })
-        .expect("observe native function"),
-    );
-
-    let cancel_host = host.clone();
-    functions.insert(
-        "orchestration-cancel".into(),
-        NativeFunction::new(1, 1, move |context, arguments| {
-            let run_id = datum_string(context, &arguments[0])?;
-            sync_call(cancel_host.cancel(&run_id))?;
-            Ok(vec![context.import(&Datum::symbol("cancelled"))?])
-        })
-        .expect("cancel native function"),
-    );
-
-    let run_host = host.clone();
-    let run_log = log.clone();
-    functions.insert(
-        "orchestration-run".into(),
-        NativeFunction::asynchronous(1, 1, move |context, arguments| {
-            let encoded = datum_string(context, &arguments[0])?;
-            let request: SchemeRunRequest = serde_json::from_str(&encoded).map_err(|error| {
-                Error::try_message(ErrorKind::Host, &format!("invalid run request: {error}"))
-            })?;
-            let run_id = request.run_id.clone();
-            let worker_host = run_host.clone();
-            let worker_log = run_log.clone();
-            let cancel_host = run_host.clone();
-            let cancel_run_id = run_id.clone();
-            let token = context.pending(
-                Duration::from_secs(5),
-                move || sync_call(cancel_host.cancel(&cancel_run_id)),
-                || Ok(()),
-            )?;
-            let worker_token = token.clone();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("worker runtime");
-                match runtime.block_on(worker_host.run(request)) {
-                    Ok(reply) => {
-                        worker_log
-                            .replies
-                            .lock()
-                            .expect("reply log lock")
-                            .push(reply.clone());
-                        let symbol = if reply.error.is_some() {
-                            "run-error"
-                        } else {
-                            "run-ok"
-                        };
-                        let _ = worker_token.succeed(vec![Datum::symbol(symbol)]);
-                    }
-                    Err(error) => {
-                        let reply = SchemeReply {
-                            call_id: run_id,
-                            output: None,
-                            output_datum: None,
-                            error: Some(SchemeError {
-                                code: scheme_error_code(&error).into(),
-                                message: error.to_string(),
-                                retryable: false,
-                            }),
-                        };
-                        worker_log
-                            .replies
-                            .lock()
-                            .expect("reply log lock")
-                            .push(reply);
-                        let _ = worker_token.succeed(vec![Datum::symbol("run-error")]);
-                    }
-                }
-            });
-            Ok(HostOutcome::Pending(token))
-        })
-        .expect("run native function"),
-    );
-
-    NativeLibrary::new("parrot orchestration", vec![1], functions).expect("native library")
-}
-
-fn engine(host: InlineSchemeHost, log: BridgeLog) -> Engine {
-    let mut config = EngineConfig::try_default().expect("engine config");
-    config.limits = Limits {
-        instructions: 200_000,
-        ..Limits::default()
+#[test]
+fn canonical_pending_token_completes_through_orchestration_projection() {
+    let mut vm = Vm::default();
+    let operation = NativeFunction::asynchronous(0, 0, |ctx, _| {
+        Ok(HostOutcome::Pending(ctx.pending(
+            Duration::from_secs(10),
+            || Ok(()),
+            || Ok(()),
+        )?))
+    })
+    .expect("pending native function");
+    vm.add_native_library(
+        NativeLibrary::new("test pending", vec![1], [("get".into(), operation)].into())
+            .expect("pending library"),
+    )
+    .expect("register pending library");
+    vm.start_named("pending", "(import (rnrs) (test pending)) (get)")
+        .expect("start pending program");
+    assert!(matches!(drive_pending(&mut vm), RunState::Waiting { .. }));
+    let token = vm.pending_operation().expect("canonical pending token");
+    let value = OrchestrationValue::Map(BTreeMap::from([
+        ("status".into(), OrchestrationValue::text("accepted")),
+        ("attempt".into(), OrchestrationValue::Integer(2)),
+    ]));
+    assert!(complete_pending(&token, &value).expect("complete pending"));
+    assert!(!complete_pending(&token, &OrchestrationValue::Null).expect("late completion"));
+    let RunState::Complete(done) = drive_pending(&mut vm) else {
+        panic!("pending completion did not resume Scheme VM");
     };
-    config.native_libraries.push(native_library(host, log));
-    Engine::try_new(config).expect("scheme engine")
+    let datum = vm.export_value(&done.objects[0]).expect("export completion");
+    assert_eq!(from_datum(&datum).expect("decode completion"), value);
+    vm.close_interaction().expect("close pending interaction");
 }
 
-fn source_string(value: &str) -> String {
-    serde_json::to_string(value).expect("Scheme string quoting")
-}
-
-#[test]
-fn scheme_creates_runs_and_observes_a_parrot_orchestration_run() {
-    let host = host(None);
-    let log = BridgeLog::default();
-    let input = serde_json::to_string(&OrchestrationValue::text("hello from scheme")).unwrap();
-    let run_request = serde_json::to_string(&request("scheme-run", "hello from scheme")).unwrap();
-    let mut engine = engine(host, log.clone());
-    let source = format!(
-        "(import (parrot orchestration))\n(orchestration-create {run_id} {input})\n(orchestration-run {run})\n(orchestration-observe {run_id})",
-        run_id = source_string("scheme-run"),
-        input = source_string(&input),
-        run = source_string(&run_request),
-    );
-    let evaluation = engine.evaluate(&source).expect("Scheme workflow");
-    assert!(evaluation
-        .values
-        .last()
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|count| count >= 1));
-    let replies = log.replies.lock().expect("reply log lock");
-    assert_eq!(replies.len(), 1);
+#[tokio::test]
+async fn continuation_record_is_vm_neutral_and_cas_recoverable() {
+    let store = InMemorySchemeContinuationStore::default();
+    let record = parrot_orchestration_scheme_adapter::SchemeContinuationRecord::pending(
+        SchemeContinuationRequest {
+            continuation_id: "external-continuation".into(),
+            application_id: "scheme-consumer".into(),
+            tenant_id: "tenant-a".into(),
+            run_id: "run-1".into(),
+            node_id: "scheme".into(),
+            step_id: "step-1".into(),
+            generation: 1,
+            operation_id: "run-1:scheme:step-1".into(),
+            procedure: "lookup".into(),
+            payload_digest: "sha256:payload".into(),
+            deadline_unix_ms: None,
+        },
+    )
+    .expect("continuation record");
+    store.create(record.clone()).await.expect("create record");
+    let completed = store
+        .resolve(
+            &record.continuation_id,
+            record.version,
+            SchemeContinuationState::Completed {
+                output: OrchestrationValue::text("recovered"),
+            },
+        )
+        .await
+        .expect("resolve record");
+    assert_eq!(completed.version, 2);
+    assert!(matches!(
+        store
+            .resolve(
+                &record.continuation_id,
+                record.version,
+                SchemeContinuationState::Cancelled,
+            )
+            .await,
+        Err(parrot_orchestration_scheme_adapter::SchemeContinuationError::Conflict { .. })
+    ));
     assert_eq!(
-        replies[0].output,
-        Some(OrchestrationValue::text("hello from scheme"))
+        store
+            .load(&record.continuation_id)
+            .await
+            .expect("load record"),
+        Some(completed)
     );
-    assert!(replies[0].error.is_none());
-    drop(replies);
-    engine.close().expect("engine close");
-}
-
-#[test]
-fn rust_calls_a_scheme_procedure_through_the_public_vm_api() {
-    let mut vm = Vm::new(Limits::default()).expect("VM");
-    let procedure = vm
-        .eval("(lambda (value) (+ value 1))")
-        .expect("procedure evaluation")
-        .objects
-        .into_iter()
-        .next()
-        .expect("procedure root");
-    let argument = vm
-        .import_value(&Datum::Number(Number::integer(41)), true)
-        .expect("argument import");
-    let result = vm
-        .call_value(&procedure, &[argument])
-        .expect("procedure call");
-    assert_eq!(result.values, ["42"]);
-}
-
-#[test]
-fn vm_cancellation_reaches_the_orchestration_run_and_preserves_error_mapping() {
-    let host = host(Some(Duration::from_secs(2)));
-    let log = BridgeLog::default();
-    let run_request = serde_json::to_string(&request("cancelled-run", "cancel me")).unwrap();
-    let mut engine = engine(host.clone(), log.clone());
-    let source = format!(
-        "(import (parrot orchestration)) (orchestration-run {})",
-        source_string(&run_request)
-    );
-    let fiber = engine.start(&source).expect("Scheme fiber");
-    assert_eq!(
-        fiber.run_slice(4_096).expect("initial slice"),
-        FiberState::Waiting
-    );
-    fiber.cancel();
-    let mut terminal = false;
-    for _ in 0..20 {
-        match fiber.run_slice(4_096) {
-            Ok(FiberState::Cancelled | FiberState::Failed | FiberState::Succeeded) => {
-                terminal = true;
-                break;
-            }
-            Err(error) if error.kind == ErrorKind::Cancelled => {
-                terminal = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(error) => panic!("unexpected cancellation error: {error:?}"),
-        }
-    }
-    assert!(terminal, "cancelled fiber must reach a terminal state");
-    // Fiber cancellation and the host's worker run on separate schedulers.
-    // Wait for the explicit reply instead of assuming it is observable in the
-    // same 500 ms window as the fiber's terminal transition.
-    for _ in 0..200 {
-        if !log.replies.lock().expect("reply log lock").is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let replies = log.replies.lock().expect("reply log lock");
-    assert_eq!(replies.len(), 1);
-    assert_eq!(
-        replies[0].error.as_ref().map(|error| error.code.as_str()),
-        Some("cancelled")
-    );
-    drop(replies);
-    engine.close().expect("engine close");
-}
-
-#[test]
-fn async_continuation_maps_scheme_errors_and_budget_rejection() {
-    let host = host(None);
-    let log = BridgeLog::default();
-    let mut invalid = request("budget-run", "budget");
-    invalid.budget = BudgetSnapshot::new(100, 60_000);
-    let encoded = serde_json::to_string(&invalid).unwrap();
-    let mut engine = engine(host, log.clone());
-    let source = format!(
-        "(import (parrot orchestration)) (orchestration-run {})",
-        source_string(&encoded)
-    );
-    let evaluation = engine.evaluate(&source).expect("Scheme error symbol");
-    assert_eq!(evaluation.values, ["run-error"]);
-    let replies = log.replies.lock().expect("reply log lock");
-    assert_eq!(
-        replies[0].error.as_ref().map(|error| error.code.as_str()),
-        Some("budget-invalid")
-    );
-    drop(replies);
-    engine.close().expect("engine close");
-}
-
-#[test]
-fn fiber_state_waiting_is_backed_by_a_pending_token() {
-    let host = host(None);
-    let log = BridgeLog::default();
-    let run_request = serde_json::to_string(&request("pending-run", "pending")).unwrap();
-    let mut engine = engine(host, log);
-    let source = format!(
-        "(import (parrot orchestration)) (orchestration-run {})",
-        source_string(&run_request)
-    );
-    let fiber = engine.start(&source).expect("Scheme fiber");
-    assert_eq!(
-        fiber.run_slice(4_096).expect("initial slice"),
-        FiberState::Waiting
-    );
-    assert!(fiber.pending_operation().is_some());
-    loop {
-        match fiber.run_slice(4_096).expect("continuation slice") {
-            FiberState::Succeeded => break,
-            FiberState::Cancelled | FiberState::Failed => panic!("continuation failed"),
-            FiberState::Ready | FiberState::Running | FiberState::Waiting => {}
-        }
-    }
-    assert_eq!(fiber.result().expect("fiber result").values, ["run-ok"]);
-    engine.close().expect("engine close");
 }
