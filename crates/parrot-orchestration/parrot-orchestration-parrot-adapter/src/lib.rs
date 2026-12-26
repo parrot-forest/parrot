@@ -15,6 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod stream;
+pub use stream::journal::{
+    ActorStreamJournal, ActorStreamProgress, ActorStreamRecoveryError, JournaledStreamSink,
+};
 pub use stream::{
     ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamServer,
     ChannelStreamSink,

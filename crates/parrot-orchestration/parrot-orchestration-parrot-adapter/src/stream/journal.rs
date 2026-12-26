@@ -1,0 +1,582 @@
+//! Checkpointed actor output. Storage is scoped by the host to a tenant and
+//! application. The invocation nonce is a storage key, not an authorization token.
+use super::{ActorStreamId, StreamChunk, StreamSink, StreamSinkError};
+use async_trait::async_trait;
+use parrot_orchestration_core::{
+    EventKind, OrchestrationEvent, OrchestrationValue as Value, RunState,
+};
+use parrot_orchestration_runtime::{
+    AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableError,
+    EventCursor, EventStore, RunCheckpoint,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+trait Store: AtomicDurableStore + CheckpointStore + EventStore {}
+impl<T: AtomicDurableStore + CheckpointStore + EventStore> Store for T {}
+
+/// Durable output and consumer offsets. The store must allow dedicated run ids.
+/// Keep the id supplied to the sink factory for reconciliation after a restart.
+#[derive(Clone)]
+pub struct ActorStreamJournal {
+    store: Arc<dyn Store>,
+}
+
+/// A missing summary means the producer may still be active or interrupted.
+/// It never authorizes another invocation of the original actor operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorStreamProgress {
+    pub next_sequence: u64,
+    pub summary: Option<Value>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ActorStreamRecoveryError {
+    #[error(transparent)]
+    Durable(#[from] DurableError),
+    #[error(transparent)]
+    Sink(#[from] StreamSinkError),
+}
+
+fn stream_key(id: &ActorStreamId) -> String {
+    format!("actor-stream-v1-{:032x}", u128::from_be_bytes(id.nonce))
+}
+
+fn key_for(id: &ActorStreamId, consumer: &str) -> Result<String, DurableError> {
+    if consumer.is_empty()
+        || consumer.len() > 40
+        || !consumer
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(DurableError::Store("invalid stream consumer name".into()));
+    }
+    Ok(format!("{}-ack-{consumer}", stream_key(id)))
+}
+
+fn snapshot(id: &ActorStreamId, key: &str, version: u64, output: Option<Value>) -> RunCheckpoint {
+    let completed = output.is_some();
+    RunCheckpoint {
+        run_id: key.into(),
+        flow_id: "actor-stream".into(),
+        flow_version: 1,
+        state: RunState::new(Value::List(vec![
+            Value::Text(id.tenant_id.clone()),
+            Value::Text(id.application_id.clone()),
+            Value::Text(id.operation_id.clone()),
+            Value::Integer(id.attempt.into()),
+            Value::Bytes(id.nonce.to_vec()),
+        ])),
+        checkpoint_version: version,
+        fencing_token: version,
+        output,
+        completed,
+        steps: 0,
+        input: None,
+        pending: Default::default(),
+        completed_nodes: Default::default(),
+        terminal: Vec::new(),
+        events: Vec::new(),
+        active_nodes: Vec::new(),
+        status: if completed {
+            CheckpointStatus::Completed
+        } else {
+            CheckpointStatus::InProgress
+        },
+    }
+}
+
+fn event(key: &str, sequence: u64, value: Value, terminal: bool) -> OrchestrationEvent {
+    OrchestrationEvent {
+        run_id: key.into(),
+        event_id: format!("{key}-{sequence}"),
+        kind: if terminal {
+            EventKind::NodeCompleted
+        } else {
+            EventKind::ExternalEventAccepted
+        },
+        payload: Some(value),
+        node_id: None,
+        step_id: None,
+    }
+}
+
+impl ActorStreamJournal {
+    pub fn new<S: AtomicDurableStore + CheckpointStore + EventStore + 'static>(
+        store: Arc<S>,
+    ) -> Self {
+        Self { store }
+    }
+
+    async fn commit(
+        &self,
+        id: &ActorStreamId,
+        key: &str,
+        expected: u64,
+        output: Option<Value>,
+        frame: Option<OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
+        let revision = expected
+            .checked_add(1)
+            .filter(|v| *v <= i64::MAX as u64)
+            .ok_or(DurableError::Conflict)?;
+        self.store
+            .commit(DurableCommitRequest {
+                checkpoint: snapshot(id, key, revision, output),
+                expected_checkpoint_version: expected,
+                expected_event_sequence: if frame.is_some() {
+                    expected.checked_sub(1).ok_or(DurableError::Conflict)?
+                } else {
+                    0
+                },
+                events: frame.into_iter().collect(),
+                effects: Vec::new(),
+                fencing_token: revision,
+            })
+            .await
+    }
+
+    /// Version one reserves an invocation before invoking the producer factory.
+    pub(super) async fn begin(&self, id: &ActorStreamId) -> Result<(), DurableError> {
+        self.commit(id, &stream_key(id), 0, None, None).await
+    }
+
+    pub(super) async fn append(
+        &self,
+        id: &ActorStreamId,
+        sequence: u64,
+        value: Value,
+        terminal: bool,
+    ) -> Result<(), DurableError> {
+        let key = stream_key(id);
+        let current = self.progress(id).await?;
+        if current.next_sequence != sequence || current.summary.is_some() {
+            return Err(DurableError::Conflict);
+        }
+        let expected = sequence.checked_add(1).ok_or(DurableError::Conflict)?;
+        let summary = terminal.then(|| value.clone());
+        self.commit(
+            id,
+            &key,
+            expected,
+            summary,
+            Some(event(&key, sequence, value, terminal)),
+        )
+        .await
+    }
+
+    async fn load(
+        &self,
+        id: &ActorStreamId,
+        key: &str,
+    ) -> Result<Option<RunCheckpoint>, DurableError> {
+        let Some(row) = self.store.load(key).await? else {
+            return Ok(None);
+        };
+        if row.checkpoint_version == 0
+            || row != snapshot(id, key, row.checkpoint_version, row.output.clone())
+        {
+            return Err(DurableError::Conflict);
+        }
+        Ok(Some(row))
+    }
+
+    /// Read the high water mark without polling the actor, even after it exits.
+    pub async fn progress(&self, id: &ActorStreamId) -> Result<ActorStreamProgress, DurableError> {
+        let row = self
+            .load(id, &stream_key(id))
+            .await?
+            .ok_or_else(|| DurableError::Unknown {
+                operation_id: id.operation_id.clone(),
+                reason: "stream admission not confirmed".into(),
+            })?;
+        let next_sequence = row.checkpoint_version - 1;
+        if row.completed && next_sequence == 0 {
+            return Err(DurableError::Conflict);
+        }
+        Ok(ActorStreamProgress {
+            next_sequence,
+            summary: row.output,
+        })
+    }
+
+    /// One live delivery per invocation and consumer. Resume interrupted
+    /// deliveries through replay instead of opening the original operation again.
+    pub fn subscribe(
+        &self,
+        id: ActorStreamId,
+        consumer: &str,
+        sink: Arc<dyn StreamSink>,
+    ) -> Result<Arc<JournaledStreamSink>, DurableError> {
+        let key = key_for(&id, consumer)?;
+        Ok(Arc::new(JournaledStreamSink {
+            journal: self.clone(),
+            cancelled: AtomicBool::new(false),
+            id,
+            key,
+            sink,
+            delivery: Mutex::new(Delivery {
+                next: 0,
+                final_value: None,
+                closed: false,
+            }),
+        }))
+    }
+
+    /// Deliver at most one page (up to 256 frames). Use the same consumer
+    /// on restart. The receiver must deduplicate by (invocation, sequence) when
+    /// a crash separates the receiver's acknowledgement from the cursor commit.
+    pub async fn replay(
+        &self,
+        id: &ActorStreamId,
+        consumer: &str,
+        sink: Arc<dyn StreamSink>,
+        limit: usize,
+    ) -> Result<ActorStreamProgress, ActorStreamRecoveryError> {
+        let subscription = key_for(id, consumer)?;
+        let cursor = self.load(id, &subscription).await?;
+        let offset = cursor.as_ref().map_or(0, |c| c.checkpoint_version);
+        let source = self.progress(id).await?;
+        if offset > source.next_sequence {
+            return Err(DurableError::Conflict.into());
+        }
+        if let Some(summary) = cursor.and_then(|c| c.output) {
+            if offset != source.next_sequence || source.summary.as_ref() != Some(&summary) {
+                return Err(DurableError::Conflict.into());
+            }
+            return Ok(source);
+        }
+        if offset == source.next_sequence && source.summary.is_some() {
+            return Err(DurableError::Conflict.into());
+        }
+        let mut progress = ActorStreamProgress {
+            next_sequence: offset,
+            summary: None,
+        };
+        let count = limit.min(256).min(
+            usize::try_from(source.next_sequence - offset).map_err(|_| DurableError::Conflict)?,
+        );
+        if count == 0 {
+            return Ok(progress);
+        }
+        let key = stream_key(id);
+        let position = EventCursor {
+            run_id: key.clone(),
+            offset: usize::try_from(offset).map_err(|_| DurableError::Conflict)?,
+        };
+        let page = self.store.read_from(&key, Some(&position), count).await?;
+        if page.events.len() != count
+            || (page.next.is_none() && (count as u64) < source.next_sequence - offset)
+            || (page.next.is_some()
+                && source.summary.is_some()
+                && (count as u64) == source.next_sequence - offset)
+            || page.next.as_ref().is_some_and(|c| {
+                c.run_id != key || Some(c.offset) != position.offset.checked_add(count)
+            })
+        {
+            return Err(DurableError::Conflict.into());
+        }
+        for record in page.events {
+            let sequence = progress.next_sequence;
+            let last = sequence + 1 == source.next_sequence && source.summary.is_some();
+            let content = record.payload.clone().ok_or(DurableError::Conflict)?;
+            if record != event(&key, sequence, content.clone(), last)
+                || (last && source.summary.as_ref() != Some(&content))
+            {
+                return Err(DurableError::Conflict.into());
+            }
+            sink.send(StreamChunk {
+                request_id: id.operation_id.clone(),
+                sequence,
+                content,
+                is_final: last,
+            })
+            .await?;
+            if last {
+                sink.close().await?;
+                progress.summary = source.summary.clone();
+            }
+            self.commit(id, &subscription, sequence, progress.summary.clone(), None)
+                .await?;
+            progress.next_sequence += 1;
+        }
+        Ok(progress)
+    }
+}
+
+struct Delivery {
+    next: u64,
+    final_value: Option<Value>,
+    closed: bool,
+}
+
+/// A receiver with a separate durable offset per subscriber. Terminal delivery
+/// is acknowledged only after both send and close succeed.
+pub struct JournaledStreamSink {
+    cancelled: AtomicBool,
+    journal: ActorStreamJournal,
+    id: ActorStreamId,
+    key: String,
+    sink: Arc<dyn StreamSink>,
+    delivery: Mutex<Delivery>,
+}
+
+impl JournaledStreamSink {
+    async fn ack(&self, next: u64, summary: Option<Value>) -> Result<(), StreamSinkError> {
+        self.journal
+            .commit(&self.id, &self.key, next, summary, None)
+            .await
+            .map_err(|error| StreamSinkError::Rejected(error.to_string()))
+    }
+    async fn verify(&self, chunk: &StreamChunk) -> Result<(), DurableError> {
+        let high = self.journal.progress(&self.id).await?;
+        let key = stream_key(&self.id);
+        if chunk.sequence >= high.next_sequence
+            || chunk.is_final
+                != (chunk.sequence + 1 == high.next_sequence && high.summary.is_some())
+            || (chunk.is_final && high.summary.as_ref() != Some(&chunk.content))
+        {
+            return Err(DurableError::Conflict);
+        }
+        let offset = usize::try_from(chunk.sequence).map_err(|_| DurableError::Conflict)?;
+        let cursor = EventCursor {
+            run_id: key.clone(),
+            offset,
+        };
+        let page = self.journal.store.read_from(&key, Some(&cursor), 1).await?;
+        if page.events
+            != [event(
+                &key,
+                chunk.sequence,
+                chunk.content.clone(),
+                chunk.is_final,
+            )]
+            || (chunk.is_final && page.next.is_some())
+            || self
+                .journal
+                .load(&self.id, &self.key)
+                .await?
+                .map_or(0, |row| row.checkpoint_version)
+                != chunk.sequence
+        {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StreamSink for JournaledStreamSink {
+    async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        let mut delivery = self.delivery.lock().await;
+        if delivery.closed
+            || self.cancelled.load(Ordering::Acquire)
+            || delivery.final_value.is_some()
+            || chunk.request_id != self.id.operation_id
+            || chunk.sequence != delivery.next
+        {
+            return Err(StreamSinkError::Rejected("stream cursor mismatch".into()));
+        }
+        self.verify(&chunk)
+            .await
+            .map_err(|error| StreamSinkError::Rejected(error.to_string()))?;
+        let final_value = chunk.is_final.then(|| chunk.content.clone());
+        self.sink.send(chunk).await?;
+        if final_value.is_some() {
+            delivery.final_value = final_value;
+        } else {
+            self.ack(delivery.next, None).await?;
+            delivery.next += 1;
+        }
+        Ok(())
+    }
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        let mut delivery = self.delivery.lock().await;
+        let summary = delivery
+            .final_value
+            .as_ref()
+            .filter(|_| !delivery.closed && !self.cancelled.load(Ordering::Acquire))
+            .ok_or_else(|| StreamSinkError::Rejected("missing terminal frame".into()))?;
+        self.sink.close().await?;
+        self.ack(delivery.next, Some(summary.clone())).await?;
+        delivery.closed = true;
+        Ok(())
+    }
+
+    async fn cancel(&self, reason: &str) {
+        self.cancelled.store(true, Ordering::Release);
+        self.sink.cancel(reason).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parrot_orchestration_runtime::MemoryAtomicDurableStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn id() -> ActorStreamId {
+        ActorStreamId {
+            tenant_id: "tenant".into(),
+            application_id: "app".into(),
+            operation_id: "run:step".into(),
+            attempt: 1,
+            nonce: [3; 16],
+        }
+    }
+
+    fn chunk(seq: u64) -> StreamChunk {
+        StreamChunk {
+            request_id: "run:step".into(),
+            sequence: seq,
+            content: Value::Integer(42),
+            is_final: false,
+        }
+    }
+
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<StreamChunk>>);
+
+    #[async_trait]
+    impl StreamSink for Sink {
+        async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+            self.0.lock().await.push(chunk);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct LoseReply {
+        inner: MemoryAtomicDurableStore,
+        lose: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AtomicDurableStore for LoseReply {
+        async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+            self.inner.commit(request).await?;
+            if self.lose.swap(false, Ordering::SeqCst) {
+                return Err(DurableError::Unknown {
+                    operation_id: "commit".into(),
+                    reason: "lost receipt".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl CheckpointStore for LoseReply {
+        async fn save(&self, row: RunCheckpoint) -> Result<(), DurableError> {
+            self.inner.save(row).await
+        }
+        async fn load(&self, key: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            self.inner.load(key).await
+        }
+    }
+
+    #[async_trait]
+    impl EventStore for LoseReply {
+        async fn append(&self, e: OrchestrationEvent) -> Result<(), DurableError> {
+            self.inner.append(e).await
+        }
+        async fn read(&self, key: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            self.inner.read(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_publication_and_consumer_receipts_reconcile_without_duplicate_delivery() {
+        let store = Arc::new(LoseReply::default());
+        let journal = ActorStreamJournal::new(store.clone());
+        let id = id();
+        journal.begin(&id).await.unwrap();
+        store.lose.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            journal.append(&id, 0, Value::Integer(42), false).await,
+            Err(DurableError::Unknown { .. })
+        ));
+        let sink = Arc::new(Sink::default());
+        store.lose.store(true, Ordering::SeqCst);
+        assert!(matches!(journal.replay(&id, "c", sink.clone(), 2).await,
+            Err(ActorStreamRecoveryError::Durable(DurableError::Unknown{operation_id,..})) if operation_id=="commit"));
+        let fresh = ActorStreamJournal::new(store);
+        let partial = fresh.replay(&id, "c", sink.clone(), 2).await.unwrap();
+        assert_eq!(
+            partial,
+            ActorStreamProgress {
+                next_sequence: 1,
+                summary: None
+            }
+        );
+        assert_eq!(*sink.0.lock().await, vec![chunk(0)]);
+        fresh.append(&id, 1, Value::Null, true).await.unwrap();
+        assert!(fresh.append(&id, 2, Value::Null, true).await.is_err());
+        let end = fresh.replay(&id, "c", sink.clone(), 1).await.unwrap();
+        assert_eq!(
+            end,
+            ActorStreamProgress {
+                next_sequence: 2,
+                summary: Some(Value::Null)
+            }
+        );
+        assert_eq!(sink.0.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_invocations_and_forged_frames_cannot_replace_confirmed_output() {
+        let db = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(db.clone());
+        let id = id();
+        let (left, right) = tokio::join!(journal.begin(&id), journal.begin(&id));
+        assert_ne!(left.is_ok(), right.is_ok());
+        assert!(journal
+            .append(&id, 1, Value::Integer(42), false)
+            .await
+            .is_err());
+        journal
+            .append(&id, 0, Value::Integer(42), false)
+            .await
+            .unwrap();
+        let mut other = id.clone();
+        other.attempt += 1;
+        assert!(journal.progress(&other).await.is_err());
+        assert!(journal.append(&other, 1, Value::Null, true).await.is_err());
+        let sink = Arc::new(Sink::default());
+        assert!(journal
+            .subscribe(id.clone(), "../escape", sink.clone())
+            .is_err());
+        let receiver = journal.subscribe(id.clone(), "c", sink.clone()).unwrap();
+        for forged in [
+            StreamChunk {
+                is_final: true,
+                ..chunk(0)
+            },
+            StreamChunk {
+                content: Value::Null,
+                ..chunk(0)
+            },
+            chunk(1),
+        ] {
+            assert!(receiver.send(forged).await.is_err());
+        }
+        assert!(sink.0.lock().await.is_empty());
+        receiver.send(chunk(0)).await.unwrap();
+        assert!(receiver.close().await.is_err());
+        assert!(journal
+            .subscribe(id.clone(), "c", sink.clone())
+            .unwrap()
+            .send(chunk(0))
+            .await
+            .is_err());
+        assert_eq!(*sink.0.lock().await, vec![chunk(0)]);
+        let key = key_for(&id, "c").unwrap();
+        db.save(snapshot(&id, &key, 4, None)).await.unwrap();
+        assert!(journal.replay(&id, "c", sink.clone(), 8).await.is_err());
+        let key = stream_key(&id);
+        db.save(snapshot(&id, &key, 4, None)).await.unwrap();
+        assert!(journal.replay(&id, "other", sink.clone(), 8).await.is_err());
+        assert_eq!(sink.0.lock().await.len(), 1);
+    }
+}

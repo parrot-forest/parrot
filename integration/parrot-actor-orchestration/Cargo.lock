@@ -1000,9 +1000,11 @@ dependencies = [
  "futures",
  "parrot-api",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-parrot-adapter",
  "parrot-orchestration-runtime",
  "parrot-remote",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -1069,6 +1071,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "parrot-orchestration-durable"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-workflow-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1153,6 +1170,17 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
+]
+
+[[package]]
+name = "parrot-workflow-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parrot-orchestration-core",
+ "serde",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@ use parrot_api::message::MessageId;
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+pub(super) mod journal;
+
 /// The invocation nonce fences late frames and cancellations from another attempt.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ActorStreamId {
@@ -107,6 +109,7 @@ pub struct ActorStreamServer {
     sessions: Arc<Mutex<Sessions>>,
     capacity: NonZeroUsize,
     max_lifetime: Duration,
+    journal: Option<ActorStreamJournal>,
 }
 
 impl ActorStreamServer {
@@ -115,7 +118,15 @@ impl ActorStreamServer {
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             capacity,
             max_lifetime,
+            journal: None,
         }
+    }
+
+    /// Reserve the invocation before opening the producer and persist every
+    /// frame before handing it to the transport.
+    pub fn with_journal(mut self, journal: ActorStreamJournal) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     pub async fn active(&self) -> usize {
@@ -186,9 +197,20 @@ impl ActorStreamServer {
                 );
                 let owner = Arc::downgrade(&self.sessions);
                 let key = id.clone();
+                let journal = self.journal.clone();
                 let deadline = tokio::time::Instant::now() + lifetime;
                 tokio::spawn(async move {
                     let run = async {
+                        if let Some(storage) = &journal {
+                            if storage.begin(&key).await.is_err() {
+                                if let Some(demand) = inbox.recv().await {
+                                    let _ = demand.reply.send(FrameBody::Unknown(
+                                        "stream reservation unconfirmed".into(),
+                                    ));
+                                }
+                                return;
+                            }
+                        }
                         let mut producer = Box::pin(open(*request));
                         let mut expected = 0u64;
                         while let Some(mut demand) = inbox.recv().await {
@@ -203,6 +225,30 @@ impl ActorStreamServer {
                                 _ = demand.reply.closed() => break,
                                 item = producer.next() => item,
                             };
+                            if let (Some(storage), Some(item)) = (&journal, &item) {
+                                let value = match item {
+                                    ActorStreamItem::Chunk(value)
+                                    | ActorStreamItem::Complete(value) => Some(value),
+                                    ActorStreamItem::Unknown(_) => None,
+                                };
+                                if let Some(value) = value {
+                                    if storage
+                                        .append(
+                                            &key,
+                                            expected,
+                                            value.clone(),
+                                            matches!(item, ActorStreamItem::Complete(_)),
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = demand.reply.send(FrameBody::Unknown(
+                                            "stream frame commit unconfirmed".into(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
                             let body = match item {
                                 Some(ActorStreamItem::Chunk(value)) => {
                                     FrameBody::Chunk((&value).into())

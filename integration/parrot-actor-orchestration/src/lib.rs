@@ -12,9 +12,11 @@ mod tests {
         ExecutionProfile, NodeContext, NodeSpec, OrchestrationValue, RunState, SchemaDescriptor,
         SchemaKind, SchemaSource,
     };
+    use parrot_orchestration_durable::FileAtomicDurableStore;
     use parrot_orchestration_parrot_adapter::{
         ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
-        ActorStreamFrame, ActorStreamItem, ActorStreamServer, ChannelStreamSink,
+        ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamJournal, ActorStreamServer,
+        ChannelStreamSink, StreamChunk, StreamSink, StreamSinkError,
     };
     use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
     use parrot_remote::{LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
@@ -65,6 +67,15 @@ mod tests {
                                 return Some((
                                     ActorStreamItem::Chunk(request.input.clone()),
                                     (1, request, ledger, guard),
+                                ));
+                            }
+                            if request.step_id == "durable-step" {
+                                assert_eq!(index, 1);
+                                return Some((
+                                    ActorStreamItem::Complete(OrchestrationValue::Bytes(vec![
+                                        0, 255, 3,
+                                    ])),
+                                    (2, request, ledger, guard),
                                 ));
                             }
                             fs::write(ledger.with_extension("pull"), b"waiting").unwrap();
@@ -403,6 +414,125 @@ mod tests {
         drop(child_two);
     }
 
+    fn journal(root: &Path) -> ActorStreamJournal {
+        ActorStreamJournal::new(Arc::new(FileAtomicDurableStore::new(
+            root.join("stream-store"),
+        )))
+    }
+
+    #[derive(Default)]
+    struct Consumer {
+        chunks: std::sync::Mutex<Vec<StreamChunk>>,
+        lose_close: bool,
+    }
+
+    #[async_trait]
+    impl StreamSink for Consumer {
+        async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+            self.chunks.lock().unwrap().push(chunk);
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), StreamSinkError> {
+            if self.lose_close {
+                Err(StreamSinkError::Retryable("lost consumer close".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_stream_replays_only_unconfirmed_tail_in_an_independent_process() {
+        let root = tempfile::tempdir().unwrap();
+        let (child, addr) = spawn_target(root.path(), 4);
+        let source = source_for(4, addr, root.path()).await;
+        let remote = source
+            .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+            .unwrap();
+        let state = journal(root.path());
+        let sink = Arc::new(Consumer {
+            lose_close: true,
+            ..Default::default()
+        });
+        let incoming = sink.clone();
+        let identity = root.path().join("invocation.json");
+        let adapter = ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |id| {
+            fs::write(&identity, serde_json::to_vec(id).unwrap()).unwrap();
+            state
+                .subscribe(id.clone(), "primary", incoming.clone())
+                .unwrap()
+        });
+        let mut ctx = context();
+        ctx.step_id = "durable-step".into();
+        let outcome = adapter.execute(&node(), ctx).await.unwrap();
+        assert!(
+            matches!(outcome,parrot_orchestration_core::NodeOutcome::Unknown { ref reason, .. } if reason.contains("lost consumer close"))
+        );
+        assert_eq!(sink.chunks.lock().unwrap().len(), 2);
+        drop(child);
+        source.shutdown().await.unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::durable_replay_child", "--nocapture"])
+            .env("PARROT_ACTOR_RECOVERY_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(root.path().join("recovered")).unwrap(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn durable_replay_child() {
+        let Some(root) = std::env::var_os("PARROT_ACTOR_RECOVERY_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let id: ActorStreamId =
+            serde_json::from_slice(&fs::read(root.join("invocation.json")).unwrap()).unwrap();
+        let store = journal(&root);
+        let source = store.progress(&id).await.unwrap();
+        assert_eq!(source.next_sequence, 2);
+        assert_eq!(
+            source.summary,
+            Some(OrchestrationValue::Bytes(vec![0, 255, 3]))
+        );
+        let sink = Arc::new(Consumer::default());
+        assert_eq!(
+            store.replay(&id, "primary", sink.clone(), 8).await.unwrap(),
+            source
+        );
+        assert_eq!(
+            store.replay(&id, "primary", sink.clone(), 8).await.unwrap(),
+            source
+        );
+        let consumed = sink.chunks.lock().unwrap().clone();
+        assert_eq!(consumed.len(), 1);
+        assert!(consumed[0].is_final);
+        assert_eq!(consumed[0].sequence, 1);
+        assert_eq!(Some(&consumed[0].content), source.summary.as_ref());
+        let audit = Arc::new(Consumer::default());
+        let start = store.replay(&id, "audit", audit.clone(), 0).await.unwrap();
+        assert_eq!(start.next_sequence, 0);
+        let page = store.replay(&id, "audit", audit.clone(), 1).await.unwrap();
+        assert_eq!(page.next_sequence, 1);
+        assert_eq!(page.summary, None);
+        assert_eq!(
+            store.replay(&id, "audit", audit.clone(), 1).await.unwrap(),
+            source
+        );
+        assert_eq!(audit.chunks.lock().unwrap().len(), 2);
+        let mut wrong = id.clone();
+        wrong.tenant_id = "other".into();
+        assert!(store
+            .replay(&wrong, "audit", audit.clone(), 1)
+            .await
+            .is_err());
+        assert_eq!(audit.chunks.lock().unwrap().len(), 2);
+        fs::write(root.join("recovered"), b"ok").unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_federation_child() {
         let (Some(ready), Some(ledger)) = (
@@ -411,15 +541,18 @@ mod tests {
         ) else {
             return;
         };
+        let ledger = PathBuf::from(ledger);
+        let state = journal(ledger.parent().unwrap());
         let system = RemoteActorSystem::new(
             RemoteConfig::tcp(TARGET_ID, Some("127.0.0.1:0".parse().unwrap()))
                 .with_insecure_development(),
             Arc::new(DurableService {
-                ledger: PathBuf::from(ledger),
+                ledger,
                 streams: ActorStreamServer::new(
                     std::num::NonZeroUsize::MIN,
                     Duration::from_secs(20),
-                ),
+                )
+                .with_journal(state),
             }),
         )
         .expect("target system");
