@@ -357,6 +357,36 @@ async fn run_remote_tell_mtls(sequence: usize) {
         parrot_orchestration_core::NodeOutcome::Completed { .. }
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Rotate the source certificate without restarting either actor system.
+    // `reload_mtls` retires the old connection, so reconnect before creating
+    // the next RemoteActorRef and require another completion receipt.
+    source
+        .reload_mtls(&pki.node(&source_id))
+        .await
+        .expect("rotate mTLS source credentials");
+    source
+        .connect(&NodeAddr::tcp(
+            &target_id,
+            target
+                .local_addr()
+                .expect("mTLS target address after rotation"),
+        ))
+        .await
+        .expect("reconnect after mTLS rotation");
+    let rotated_remote = source
+        .remote_ref(&format!("parrot://{target_id}/target"))
+        .expect("rotated mTLS remote actor ref");
+    let rotated_outcome = ActorNodeAdapter::remote_tell(rotated_remote)
+        .execute(&node(), context())
+        .await
+        .expect("rotated mTLS remote tell");
+    assert!(matches!(
+        rotated_outcome,
+        parrot_orchestration_core::NodeOutcome::Completed { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
     source.shutdown().await.expect("shutdown mTLS source");
     target.shutdown().await.expect("shutdown mTLS target");
 }

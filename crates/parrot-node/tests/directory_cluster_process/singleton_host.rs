@@ -267,7 +267,7 @@ impl Business {
     ) -> Self {
         let response = config.with_extension("business-responses");
         let _ = std::fs::remove_file(&response);
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "singleton_host::host",

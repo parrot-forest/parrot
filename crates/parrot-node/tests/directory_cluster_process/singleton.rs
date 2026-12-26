@@ -76,7 +76,7 @@ impl Probe {
     async fn open(root: &Path, name: &str, routes: &[String]) -> Self {
         let response = root.join(format!("{name}.candidate-responses"));
         let _ = std::fs::remove_file(&response);
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "singleton::candidate",
