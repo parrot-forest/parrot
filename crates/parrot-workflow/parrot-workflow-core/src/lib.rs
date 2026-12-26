@@ -351,6 +351,15 @@ impl SubflowStore for MemorySubflowStore {
         {
             return Err("subflow parent identity conflict".into());
         }
+        if matches!(
+            existing.status,
+            SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
+        ) {
+            if *existing == record {
+                return Ok(());
+            }
+            return Err("terminal subflow state cannot change".into());
+        }
         *existing = record;
         Ok(())
     }
@@ -891,7 +900,7 @@ mod tests {
         store.update(completed.clone()).await.unwrap();
         assert_eq!(
             store.get(&completed.child_run_id).await.unwrap(),
-            Some(completed)
+            Some(completed.clone())
         );
         store
             .apply_completion(SubflowCompletionCommand::Completed {
@@ -909,6 +918,14 @@ mod tests {
                 .result,
             Some(OrchestrationValue::text("done"))
         );
+        let mut regressed = completed.clone();
+        regressed.status = SubflowStatus::Running;
+        regressed.result = None;
+        assert!(store.update(regressed).await.is_err());
+        let mut conflicting = completed.clone();
+        conflicting.result = Some(OrchestrationValue::text("different"));
+        assert!(store.update(conflicting).await.is_err());
+        assert!(store.update(completed).await.is_ok());
     }
 
     #[tokio_orchestration::test]

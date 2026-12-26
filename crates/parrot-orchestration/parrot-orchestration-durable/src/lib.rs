@@ -15,7 +15,7 @@ use parrot_workflow_core::{
     CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
     CompensationStateStore, ExternalEvent, ExternalEventClaim, ExternalEventInbox,
     HumanTaskDecision, HumanTaskRecord, HumanTaskStatus, HumanTaskStore, SubflowRecord,
-    SubflowStore,
+    SubflowStatus, SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
@@ -1584,6 +1584,15 @@ impl SubflowStore for FileSubflowStore {
             || existing.parent_node_id != record.parent_node_id
         {
             return Err("subflow parent identity conflict".into());
+        }
+        if matches!(
+            existing.status,
+            SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
+        ) {
+            if existing == record {
+                return Ok(());
+            }
+            return Err("terminal subflow state cannot change".into());
         }
         self.store
             .write(&path, &record)
@@ -3167,6 +3176,10 @@ mod tests {
             subflows.get("child-run").await.unwrap().unwrap().status,
             SubflowStatus::Completed
         );
+        let mut regressed = subflows.get("child-run").await.unwrap().unwrap();
+        regressed.status = SubflowStatus::Running;
+        regressed.result = None;
+        assert!(subflows.update(regressed).await.is_err());
 
         let stack = FileCompensationStack::new(dir.path());
         stack
