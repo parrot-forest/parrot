@@ -819,6 +819,46 @@ jobs:
           RUSTFLAGS: '-C debuginfo=0'
         run: cargo clippy --locked --manifest-path integration/parrot-mcp-orchestration/Cargo.toml --all-targets -- -D warnings
 
+  orchestration-workspace-all-targets:
+    name: Orchestration workspace all-targets gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: parrot
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: parrot
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: parrot -> target
+      - name: Run the exact workspace all-targets matrix
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_TEST_STRIP: symbols
+          RUSTFLAGS: '-C debuginfo=0 -C strip=symbols'
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
+      - name: Check the workspace with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0 -C strip=symbols'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check format, diff and progress contracts
+        run: |
+          cargo fmt --all -- --check
+          git diff --check
+          python3 tools/progress_tracker.py --root . check
+
   orchestration-postgres-durable:
     name: Orchestration PostgreSQL durable contracts
     runs-on: ubuntu-24.04
