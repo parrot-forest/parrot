@@ -4864,7 +4864,10 @@ impl InlineRuntime {
                 }
             })
             .await;
-            if !matches!(dispatch_result, Ok(Some(_))) {
+            let interrupted = !matches!(dispatch_result, Ok(Some(_)))
+                || (cancellation.is_cancelled()
+                    && matches!(dispatch_result, Ok(Some(Err(NodeError::Cancelled)))));
+            if interrupted {
                 if let Some(operation_id) = executor.interrupted_operation_id(node, &context) {
                     let reason = if dispatch_result.is_err() {
                         "dispatcher timed out before operation completion was confirmed"

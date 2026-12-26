@@ -642,8 +642,42 @@ fn classify_tell_delivery(
     }
 }
 
+// The runtime can drop an admitted ask before its own timeout/cancellation
+// path runs. Transfer ownership of just the bounded cancellation delivery.
+struct PendingAsk<'a> {
+    adapter: &'a ActorNodeAdapter,
+    operation_id: Option<String>,
+    replied: &'a AtomicBool,
+}
+
+impl PendingAsk<'_> {
+    fn cancel(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let operation_id = self.operation_id.take()?;
+        if self.replied.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let adapter = self.adapter.clone();
+        Some(runtime.spawn(async move {
+            adapter
+                .cancel_operation(Some(operation_id), "actor ask interrupted")
+                .await;
+        }))
+    }
+}
+
+impl Drop for PendingAsk<'_> {
+    fn drop(&mut self) {
+        drop(self.cancel());
+    }
+}
+
 #[async_trait]
 impl NodeExecutor for ActorNodeAdapter {
+    fn interrupted_operation_id(&self, _node: &NodeSpec, context: &NodeContext) -> Option<String> {
+        (self.mode == ActorCallMode::Ask).then(|| format!("{}:{}", context.run_id, context.step_id))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -776,6 +810,11 @@ impl ActorNodeAdapter {
                 .await;
         }
         let mut ask_timed_out = false;
+        let mut pending = PendingAsk {
+            adapter: self,
+            operation_id: (self.mode == ActorCallMode::Ask).then(|| operation_id.clone()),
+            replied,
+        };
         let exchange = self.exchange(request, timeout, replied, &mut ask_timed_out);
         // One deadline includes the receipt provider and all sink writes,
         // including close. Acknowledgement may have been lost on timeout.
@@ -785,7 +824,14 @@ impl ActorNodeAdapter {
         };
         // Both the mailbox timer and the adapter deadline can win. Cleanup
         // runs outside the timed future so expiry cannot interrupt it.
-        if result.is_none() || ask_timed_out {
+        if self.mode == ActorCallMode::Ask {
+            if result.is_none() || ask_timed_out {
+                if let Some(delivery) = pending.cancel() {
+                    let _ = delivery.await;
+                }
+            }
+            pending.operation_id = None;
+        } else if result.is_none() || ask_timed_out {
             let awaiting_reply =
                 self.mode != ActorCallMode::Tell && !replied.load(Ordering::Relaxed);
             self.cancel_operation(

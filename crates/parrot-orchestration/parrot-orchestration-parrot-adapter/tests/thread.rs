@@ -1056,6 +1056,99 @@ async fn actor_tell_mailbox_acceptance_is_not_handler_completion() {
 }
 
 #[tokio::test]
+async fn graph_interruption_after_ask_admission_cancels_once_without_redispatch() {
+    use parrot_orchestration_runtime::{ActiveNodeOutcome, CheckpointStore, MemoryCheckpointStore};
+    for cancel in [false, true] {
+        let system = ThreadActorSystem::shared(Default::default());
+        let (admitted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (cancelled, mut cancellations) = tokio::sync::mpsc::unbounded_channel();
+        let released = Arc::new(tokio::sync::Notify::new());
+        let actor = system
+            .spawn_root_typed_thread(
+                HeldAsk {
+                    admitted,
+                    cancelled,
+                    released: released.clone(),
+                },
+                EmptyConfig,
+            )
+            .await
+            .unwrap();
+        let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()));
+        let flow = FlowDefinition {
+            id: "held".into(),
+            version: 1,
+            input_schema: schema("input"),
+            output_schema: schema("output"),
+            state_schema: schema("state"),
+            nodes: vec![NodeSpec {
+                id: "held".into(),
+                kind: "actor.ask".into(),
+                version: "1".into(),
+                input_schema: schema("input"),
+                output_schema: schema("output"),
+                execution: ExecutionProfile::ParrotActor {
+                    runtime_id: "thread".into(),
+                },
+                config: OrchestrationValue::Null,
+                timeout_ms: Some(if cancel { 3000 } else { 150 }),
+                max_attempts: 3,
+                required_capabilities: Default::default(),
+                metadata: Default::default(),
+            }],
+            transitions: vec![],
+            policies: ExecutionPolicies::default(),
+        };
+        let runtime = InlineRuntime::new(
+            "app",
+            "thread",
+            flow,
+            NodeRegistry::default().with_executor("actor.ask", adapter),
+        )
+        .unwrap();
+        let token = CancellationHandle::new();
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let call = runtime.run_with_checkpoint_store(
+            "held",
+            OrchestrationValue::Null,
+            &token,
+            false,
+            store.clone(),
+        );
+        let wait = Duration::from_secs(4);
+        let (result, id) = tokio::time::timeout(wait, async {
+            tokio::join!(call, async {
+                let id = requests.recv().await.unwrap();
+                if cancel {
+                    token.cancel();
+                }
+                id
+            })
+        })
+        .await
+        .unwrap();
+        released.notify_one();
+        assert!(
+            matches!(&result, Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == &id),
+            "cancel={cancel}, unexpected result: {result:?}"
+        );
+        let checkpoint = store.load("held").await.unwrap().unwrap();
+        assert!(
+            matches!(&checkpoint.active_nodes[0].outcome, ActiveNodeOutcome::Unknown{operation_id,..} if operation_id == &id)
+        );
+        assert_eq!(
+            tokio::time::timeout(wait, cancellations.recv())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        system.shutdown_internal().await.unwrap();
+        assert!(requests.try_recv().is_err());
+        assert!(cancellations.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn actor_ask_timeout_is_unknown_and_carries_stable_operation_id() {
     let system = ThreadActorSystem::shared(Default::default());
     let (admitted, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1387,23 +1480,17 @@ async fn actor_mailbox_closed_and_cancellation_are_observed() {
     )
     .unwrap();
     let cancellation = parrot_orchestration_runtime::CancellationHandle::new();
-    let task = tokio::spawn({
-        let runtime = slow_runtime.clone();
-        let cancellation = cancellation.clone();
-        async move {
-            runtime
-                .run_with_cancel(
-                    "actor-cancel-run",
-                    OrchestrationValue::text("cancel"),
-                    &cancellation,
-                    false,
-                )
-                .await
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // This checks cancellation before admission. HeldAsk above covers
+    // cancellation after the mailbox has accepted the operation.
     cancellation.cancel();
-    let result = task.await.unwrap();
+    let result = slow_runtime
+        .run_with_cancel(
+            "actor-cancel-run",
+            OrchestrationValue::text("cancel"),
+            &cancellation,
+            false,
+        )
+        .await;
     assert!(matches!(
         result,
         Err(parrot_orchestration_runtime::RuntimeError::Cancelled(_))
