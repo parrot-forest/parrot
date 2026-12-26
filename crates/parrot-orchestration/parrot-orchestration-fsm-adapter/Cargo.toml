@@ -20,6 +20,4 @@ parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestrat
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
-tokio = { workspace = true }
+tokio-orchestration = { workspace = true }
