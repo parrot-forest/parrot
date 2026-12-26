@@ -255,6 +255,9 @@ impl DynFsmEngine for RemoteFsmClient {
                 "context": ctx,
                 "input": input,
                 "maxJointStates": budget.max_joint_states,
+                "maxRvSupport": budget.max_rv_support,
+                "expandAutoSteps": budget.expand_auto_steps,
+                "maxAutoIterations": budget.max_auto_iterations,
             }),
             None,
         )
@@ -275,6 +278,9 @@ impl DynFsmEngine for RemoteFsmClient {
                 "events": events,
                 "context": ctx,
                 "maxJointStates": budget.max_joint_states,
+                "maxRvSupport": budget.max_rv_support,
+                "expandAutoSteps": budget.expand_auto_steps,
+                "maxAutoIterations": budget.max_auto_iterations,
             }),
             None,
         )

@@ -380,6 +380,8 @@ impl FsmProbabilityBackend {
                 budget,
                 idempotency_key: operation_id.clone(),
                 metadata: serde_json::json!({
+                    "policy_id": request.policy_id,
+                    "policy_version": request.policy_version,
                     "seed": request.seed,
                     "max_samples": request.max_samples,
                     "request_id": context.request_id,
@@ -884,13 +886,166 @@ impl DynEngineBackend {
     pub fn new(engine: Arc<dyn parrot_fsm_actor::DynFsmEngine>) -> Self {
         Self { engine }
     }
+
+    fn distribution(&self, request: &FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        use sha2::{Digest, Sha256};
+        let (args, budget) = distribution_args(request)?;
+        let required = |name: &str| {
+            args.get(name)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| FsmAdapterError::Conversion(format!("missing distribution {name}")))
+        };
+        let state = required("state")?;
+        let event = required("event")?;
+        let map = |key: &str| {
+            args.get(key)
+                .map(|v| {
+                    serde_json::from_value(v.clone()).map_err(|e| {
+                        FsmAdapterError::Conversion(format!("invalid distribution {key}: {e}"))
+                    })
+                })
+                .transpose()
+                .map(|m| m.unwrap_or_default())
+        };
+        let result = self
+            .engine
+            .step_distribution_json(state, event, map("context")?, map("input")?, budget)
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?;
+        let samples = validate_distribution(&result, state, event, budget.max_joint_states)?;
+        let bytes = serde_json::to_vec(&(
+            &request.tenant_id,
+            &request.machine_id,
+            &request.definition_version,
+            &request.metadata,
+            &args,
+            budget,
+            &result,
+        ))
+        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
+        Ok(FsmResponse {
+            output: plain_json_to_tagged(result)?,
+            operation_id: Some(request.idempotency_key.clone()),
+            unknown: false,
+            seed: request.metadata.get("seed").and_then(Value::as_u64),
+            samples: Some(samples),
+            replay_digest: Some(format!("fsm-distribution:v1:{:x}", Sha256::digest(bytes))),
+        })
+    }
+}
+
+#[cfg(feature = "actor")]
+fn distribution_args(
+    request: &FsmRequest,
+) -> Result<(Map<String, Value>, parrot_fsm_core::ExactInferenceBudget), FsmAdapterError> {
+    // Decision supplies a single tagged Map. FsmNode supplies a plain
+    // operation envelope whose input, budget and context are tagged separately.
+    let mut args = if request.input.get("$type").is_some() {
+        match to_plain_json(&from_tagged_json(&request.input)?)? {
+            Value::Object(args) => args,
+            _ => {
+                return Err(FsmAdapterError::Conversion(
+                    "distribution needs a map".into(),
+                ))
+            }
+        }
+    } else {
+        let mut args =
+            request.input.as_object().cloned().ok_or_else(|| {
+                FsmAdapterError::Conversion("distribution needs an object".into())
+            })?;
+        for key in ["input", "context", "budget"] {
+            if let Some(v) = args.get_mut(key) {
+                if v.get("$type").is_some() {
+                    *v = to_plain_json(&from_tagged_json(v)?)?;
+                }
+            }
+        }
+        args
+    };
+    if args.contains_key("inference_budget") && args.contains_key("budget") {
+        return Err(FsmAdapterError::Conversion(
+            "ambiguous distribution budget".into(),
+        ));
+    }
+    let mut budget = parrot_fsm_core::ExactInferenceBudget::default();
+    if let Some(value) = args
+        .remove("inference_budget")
+        .or_else(|| args.remove("budget"))
+    {
+        let overrides = value
+            .as_object()
+            .ok_or_else(|| FsmAdapterError::Conversion("invalid inference budget".into()))?;
+        let mut defaults = serde_json::json!(budget);
+        for (key, v) in overrides {
+            if defaults.get(key).is_none() {
+                return Err(FsmAdapterError::Conversion(format!(
+                    "unknown inference budget field {key}"
+                )));
+            }
+            defaults[key] = v.clone();
+        }
+        budget = serde_json::from_value(defaults)
+            .map_err(|e| FsmAdapterError::Conversion(e.to_string()))?;
+    }
+    budget.max_joint_states = budget
+        .max_joint_states
+        .min(request.budget.steps_remaining() as usize);
+    if budget.max_joint_states == 0
+        || budget.max_rv_support == 0
+        || (budget.expand_auto_steps && budget.max_auto_iterations == 0)
+    {
+        return Err(FsmAdapterError::Configuration(
+            "exhausted distribution budget".into(),
+        ));
+    }
+    Ok((args, budget))
+}
+
+#[cfg(feature = "actor")]
+fn validate_distribution(
+    value: &Value,
+    state: &str,
+    event: &str,
+    max: usize,
+) -> Result<u32, FsmAdapterError> {
+    let invalid = || FsmAdapterError::Conversion("invalid or mismatched FSM distribution".into());
+    let samples = value["joint_states_evaluated"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0 && *v as usize <= max)
+        .ok_or_else(invalid)?;
+    let exact = value["exact"].as_bool().ok_or_else(invalid)?;
+    let probabilities = value["probabilities"].as_object().ok_or_else(invalid)?;
+    if value["from_state"] != state || value["event"] != event || probabilities.is_empty() {
+        return Err(invalid());
+    }
+    let mut sum = parrot_fsm_core::ExactProb::ZERO;
+    for p in probabilities.values() {
+        let probability: parrot_fsm_core::ExactProb =
+            serde_json::from_value(p.clone()).map_err(|_| invalid())?;
+        if let parrot_fsm_core::ExactProb::Exact { num, den } = probability {
+            if den == 0 || num > den || den > i64::MAX as u64 {
+                return Err(invalid());
+            }
+        }
+        let mass = probability.to_f64();
+        if !(0.0..=1.0).contains(&mass) || (exact && !probability.is_exact()) {
+            return Err(invalid());
+        }
+        sum = sum.add(probability);
+    }
+    if (exact && sum != parrot_fsm_core::ExactProb::ONE) || (sum.to_f64() - 1.0).abs() > 1e-9 {
+        return Err(invalid());
+    }
+    Ok(samples)
 }
 
 #[cfg(feature = "actor")]
 #[async_trait]
 impl FsmBackend for DynEngineBackend {
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
-        let input = request.input;
+        let input = &request.input;
         let object = input.as_object().ok_or_else(|| {
             FsmAdapterError::Conversion("FSM request input must be an object".into())
         })?;
@@ -941,27 +1096,7 @@ impl FsmBackend for DynEngineBackend {
                         input_map(object.get("input"))?,
                     )
                     .map_err(|error| FsmAdapterError::Backend(error.to_string()))?,
-                FsmOperation::Distribution => {
-                    self.engine
-                        .step_distribution_json(
-                            object.get("state").and_then(Value::as_str).ok_or_else(|| {
-                                FsmAdapterError::Conversion("missing state".into())
-                            })?,
-                            object.get("event").and_then(Value::as_str).ok_or_else(|| {
-                                FsmAdapterError::Conversion("missing event".into())
-                            })?,
-                            context_map(object.get("context"))?,
-                            input_map(object.get("input"))?,
-                            serde_json::from_value(
-                                object
-                                    .get("budget")
-                                    .cloned()
-                                    .unwrap_or_else(|| serde_json::json!({})),
-                            )
-                            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?,
-                        )
-                        .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
-                }
+                FsmOperation::Distribution => return self.distribution(&request),
                 FsmOperation::Belief => self
                     .engine
                     .evolve_belief_json(
@@ -1206,6 +1341,9 @@ impl FsmNode {
         }
         if let Some(value) = config.get("inference_budget") {
             operation_input.insert("budget".into(), to_tagged_json(value)?);
+        }
+        if let Some(value) = config.get("context") {
+            operation_input.insert("context".into(), to_tagged_json(value)?);
         }
         input = Value::Object(operation_input);
         Ok(FsmRequest {
@@ -1573,6 +1711,37 @@ mod tests {
         let request = seen.lock().unwrap().clone().unwrap();
         assert_eq!(request.machine_id, "orders");
         assert_eq!(request.idempotency_key, "run:fsm:step");
+    }
+
+    #[cfg(feature = "actor")]
+    #[test]
+    fn distribution_rejects_wrong_identity_budget_and_inexact_mass() {
+        let good = serde_json::json!({
+            "from_state":"Pending","event":"score","exact":true,"joint_states_evaluated":1,
+            "probabilities":{"Approved":{"precision":"exact","num":1,"den":1}}
+        });
+        let check = |value: &Value| validate_distribution(value, "Pending", "score", 1);
+        assert_eq!(check(&good).unwrap(), 1);
+        for (key, value) in [
+            ("from_state", serde_json::json!("Other")),
+            ("event", serde_json::json!("other")),
+            ("joint_states_evaluated", serde_json::json!(0)),
+            ("joint_states_evaluated", serde_json::json!(2)),
+        ] {
+            let mut wrong = good.clone();
+            wrong[key] = value;
+            assert!(check(&wrong).is_err());
+        }
+        for p in [
+            serde_json::json!({"precision":"exact","num":0,"den":0}),
+            serde_json::json!({"precision":"exact","num":99999999999u64,"den":100000000000u64}),
+            serde_json::json!({"precision":"approx","value":1.0}),
+            serde_json::json!({"precision":"exact","num":2,"den":1}),
+        ] {
+            let mut wrong = good.clone();
+            wrong["probabilities"]["Approved"] = p;
+            assert!(check(&wrong).is_err());
+        }
     }
 
     #[cfg(feature = "actor")]

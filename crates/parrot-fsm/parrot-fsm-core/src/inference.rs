@@ -247,8 +247,10 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
             self.exact_bucket_distribution(state, &trigger, Some(event), ctx, input, budget)?;
 
         if budget.expand_auto_steps {
+            let mut remaining = budget;
+            remaining.max_joint_states = budget.max_joint_states.saturating_sub(evaluated);
             let (expanded, auto_exact, auto_evals) =
-                self.expand_auto_closure(dist, ctx, input, budget)?;
+                self.expand_auto_closure(dist, ctx, input, remaining)?;
             dist = expanded;
             exact &= auto_exact;
             evaluated += auto_evals;
@@ -272,6 +274,7 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         budget: ExactInferenceBudget,
     ) -> Result<BeliefState<S>, FsmError> {
         let mut current = initial.clone();
+        let mut remaining = budget;
         for ev in events {
             let mut next_dist: BTreeMap<S, ExactProb> = BTreeMap::new();
             let mut all_exact = current.exact;
@@ -289,7 +292,8 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     add_mass(&mut next_dist, state.clone(), *state_prob);
                     continue;
                 }
-                let step = self.step_distribution(state, &ev.event, ctx, &ev.input, budget)?;
+                let step = self.step_distribution(state, &ev.event, ctx, &ev.input, remaining)?;
+                remaining.max_joint_states -= step.joint_states_evaluated;
                 all_exact &= step.exact;
                 for (to_state, trans_prob) in step.probabilities {
                     let prod = state_prob.mul(trans_prob);
@@ -634,6 +638,11 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         input: &InputMap,
         budget: ExactInferenceBudget,
     ) -> Result<(BTreeMap<S, ExactProb>, bool, usize), FsmError> {
+        if budget.max_joint_states == 0 {
+            return Err(FsmError::InferenceBudgetExceeded(
+                "no joint states remaining".into(),
+            ));
+        }
         let rules = self.compiled.rules_for(state, trigger);
         if rules.is_empty() {
             let mut m = BTreeMap::new();
@@ -1016,6 +1025,7 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
     ) -> Result<(BTreeMap<S, ExactProb>, bool, usize), FsmError> {
         let mut exact = true;
         let mut evals = 0usize;
+        let mut remaining = budget;
 
         for _ in 0..budget.max_auto_iterations {
             let mut next_frontier: BTreeMap<S, ExactProb> = BTreeMap::new();
@@ -1040,8 +1050,9 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                     Some("__auto"),
                     ctx,
                     input,
-                    budget,
+                    remaining,
                 )?;
+                remaining.max_joint_states -= auto_evals;
                 exact &= auto_exact;
                 evals += auto_evals;
 

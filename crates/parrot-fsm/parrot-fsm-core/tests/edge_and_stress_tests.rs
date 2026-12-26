@@ -14,6 +14,61 @@ enum EdgeState {
 }
 
 #[test]
+fn inference_limit_is_shared_by_automatic_steps_and_belief_events() {
+    let engine = StateMachine::builder::<EdgeState>("bounded")
+        .initial_state(EdgeState::S0)
+        .state(EdgeState::S0)
+        .done()
+        .state(EdgeState::S1)
+        .done()
+        .state(EdgeState::Done)
+        .final_state()
+        .done()
+        .transition(EdgeState::S0, EdgeState::S1)
+        .on("advance")
+        .done()
+        .transition(EdgeState::S1, EdgeState::Done)
+        .on_auto()
+        .done()
+        .build_engine()
+        .unwrap();
+    let ctx = ContextMap::new();
+    let step = |max_joint_states| {
+        engine.step_distribution(
+            &EdgeState::S0,
+            "advance",
+            &ctx,
+            &InputMap::new(),
+            ExactInferenceBudget {
+                max_joint_states,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(step(1), Err(FsmError::InferenceBudgetExceeded(_))));
+    assert_eq!(step(2).unwrap().joint_states_evaluated, 2);
+    let evolve = |max_joint_states| {
+        engine.evolve_belief(
+            &BeliefState::point(EdgeState::S0),
+            &[EventStep::new("wait"), EventStep::new("advance")],
+            &ctx,
+            ExactInferenceBudget {
+                max_joint_states,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(
+        evolve(2),
+        Err(FsmError::InferenceBudgetExceeded(_))
+    ));
+    assert_eq!(
+        evolve(3).unwrap().exact_prob_of(&EdgeState::Done),
+        ExactProb::ONE
+    );
+}
+
+#[test]
 fn xor_implies_rv_cmp_rv_between_and_bind_to_context() {
     // Test Xor, Implies, RvCmpRv, RvBetween, and bind_to_context together
     let engine = StateMachine::builder::<EdgeState>("logic-algebra")

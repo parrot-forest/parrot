@@ -419,10 +419,42 @@ impl FsmWireCodec {
                 let state = require_str(body, "state")?;
                 let ctx = get_map(body, "context");
                 let mut budget = ExactInferenceBudget::default();
-                if let Some(m) = body.get("maxJointStates").and_then(Value::as_u64) {
-                    budget.max_joint_states = (m as usize).min(quotas.max_joint_states);
-                } else {
-                    budget.max_joint_states = budget.max_joint_states.min(quotas.max_joint_states);
+                let invalid = |key: &str| {
+                    WireError::new(
+                        CODE_BAD_REQUEST,
+                        "fsm.bad-request",
+                        false,
+                        format!("invalid inference budget: {key}"),
+                    )
+                };
+                let limit = |key: &str, fallback: usize, ceiling: usize| {
+                    let requested = match body.get(key) {
+                        None => fallback,
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| invalid(key))?,
+                    };
+                    Ok::<usize, WireError>(requested.min(ceiling))
+                };
+                budget.max_joint_states = limit(
+                    "maxJointStates",
+                    budget.max_joint_states,
+                    quotas.max_joint_states,
+                )?;
+                budget.max_rv_support =
+                    limit("maxRvSupport", budget.max_rv_support, budget.max_rv_support)?;
+                if let Some(v) = body.get("expandAutoSteps") {
+                    budget.expand_auto_steps =
+                        v.as_bool().ok_or_else(|| invalid("expandAutoSteps"))?;
+                }
+                if budget.expand_auto_steps {
+                    budget.max_auto_iterations = limit(
+                        "maxAutoIterations",
+                        budget.max_auto_iterations,
+                        budget.max_auto_iterations,
+                    )?;
                 }
 
                 if let Some(events_val) = body.get("events").and_then(Value::as_array) {

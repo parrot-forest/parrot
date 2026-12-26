@@ -10,6 +10,9 @@ mod tests {
         message::Message,
         types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
     };
+    use parrot_decision_core::{
+        DecisionProbabilityBackend, ProbabilityRequest, ProbabilityRequestContext,
+    };
     use parrot_fsm_actor::{
         DynFsmEngine, FsmEngineRegistry, FsmServiceActor, FsmWireRequest, FsmWireTransport,
         RemoteFsmClient, WireError, WireReply,
@@ -20,7 +23,7 @@ mod tests {
         NodeSpec, OrchestrationValue, RunState, SchemaDescriptor, SchemaKind, SchemaSource,
         TraceContext,
     };
-    use parrot_orchestration_fsm_adapter::{DynEngineBackend, FsmNode};
+    use parrot_orchestration_fsm_adapter::{DynEngineBackend, FsmNode, FsmProbabilityBackend};
     use parrot_orchestration_runtime::NodeExecutor;
     use parrot_remote::{
         tls::TlsConfig, LocalLookup, NodeAddr, RemoteActorRef, RemoteActorSystem, RemoteConfig,
@@ -57,6 +60,14 @@ mod tests {
                 .id("approve")
                 .on("approve")
                 .done()
+                .probabilistic_transition(State::Pending)
+                .id("risk-split")
+                .on("score")
+                .remainder(RemainderPolicy::Stay)
+                .branch(State::Approved, Prob::rational(3, 10))
+                .id("score-pass")
+                .done()
+                .done()
                 .persistence(Arc::new(FilePersistence::<State, ContextMap>::new(
                     state_root,
                 )))
@@ -69,12 +80,26 @@ mod tests {
         let payload = String::from_utf8_lossy(&request.payload);
         let event_id = serde_json::from_str::<Value>(&payload)
             .ok()
-            .and_then(|value| value.get("eventId").and_then(Value::as_str).map(str::to_owned));
+            .and_then(|value| {
+                value
+                    .get("eventId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
         format!(
             "{}:{}",
             request.type_key,
             event_id.unwrap_or_else(|| payload.to_string())
         )
+    }
+
+    struct Target(Child);
+
+    impl Drop for Target {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -83,7 +108,9 @@ mod tests {
         ledger: PathBuf,
     }
 
-    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage)]
+    #[derive(
+        Clone, Debug, serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage,
+    )]
     #[remote(key = "bin:parrot_fsm_process::RemoteFsmEnvelope#v1")]
     struct RemoteFsmEnvelope {
         type_key: String,
@@ -91,7 +118,9 @@ mod tests {
         trace_parent: Option<String>,
     }
 
-    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage)]
+    #[derive(
+        Clone, Debug, serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage,
+    )]
     #[remote(key = "bin:parrot_fsm_process::RemoteFsmReply#v1")]
     struct RemoteFsmReply {
         type_key: String,
@@ -113,15 +142,20 @@ mod tests {
         async fn forward(&self, request: FsmWireRequest) -> ActorResult<BoxedMessage> {
             let key = operation_key(&request);
             let existing = fs::read_to_string(&self.ledger).unwrap_or_default();
-            if let Some(line) = existing.lines().find(|line| line.starts_with(&format!("{key}\t"))) {
+            if let Some(line) = existing
+                .lines()
+                .find(|line| line.starts_with(&format!("{key}\t")))
+            {
                 let reply: RemoteFsmReply = serde_json::from_str(line.split_once('\t').unwrap().1)
                     .map_err(|error| ActorError::MessageHandlingError(error.to_string()))?;
                 return Ok(Box::new(reply) as BoxedMessage);
             }
             let response = self.actor.send(Box::new(request)).await?;
-            let result = response.downcast::<Result<WireReply, WireError>>().map_err(|_| {
-                ActorError::MessageHandlingError("unexpected FSM service reply".into())
-            })?;
+            let result = response
+                .downcast::<Result<WireReply, WireError>>()
+                .map_err(|_| {
+                    ActorError::MessageHandlingError("unexpected FSM service reply".into())
+                })?;
             let reply = match *result {
                 Ok(reply) => RemoteFsmReply {
                     type_key: reply.type_key,
@@ -246,7 +280,7 @@ mod tests {
                     let response = remote.send(Box::new(request)).await.map_err(|error| {
                         WireError::new(500, "actor.send", true, error.to_string())
                     })?;
-            let response = response.downcast::<RemoteFsmReply>().map_err(|_| {
+                    let response = response.downcast::<RemoteFsmReply>().map_err(|_| {
                         WireError::new(500, "actor.reply", false, "unexpected FSM reply")
                     })?;
                     if let Some(error) = response.error {
@@ -265,7 +299,10 @@ mod tests {
     }
 
     fn paths(root: &Path, generation: usize) -> (PathBuf, PathBuf) {
-        (root.join(format!("ready-{generation}")), root.join("fsm-ledger"))
+        (
+            root.join(format!("ready-{generation}")),
+            root.join("fsm-ledger"),
+        )
     }
 
     fn tls_paths(root: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -280,9 +317,7 @@ mod tests {
         let mut ca_params = rcgen::CertificateParams::default();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().expect("generate FSM CA key");
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .expect("self-sign FSM CA");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign FSM CA");
         fs::write(root.join("ca.pem"), ca_cert.pem()).expect("write FSM CA");
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
         for name in [
@@ -370,7 +405,10 @@ mod tests {
             config: OrchestrationValue::Map(BTreeMap::from([
                 ("operation".into(), OrchestrationValue::text("actor")),
                 ("machine_id".into(), OrchestrationValue::text("orders")),
-                ("definition_version".into(), OrchestrationValue::text("remote")),
+                (
+                    "definition_version".into(),
+                    OrchestrationValue::text("remote"),
+                ),
                 ("instance_id".into(), OrchestrationValue::text(instance_id)),
                 ("event".into(), OrchestrationValue::text("approve")),
                 ("event_id".into(), OrchestrationValue::text(event_id)),
@@ -446,7 +484,13 @@ mod tests {
             .await
             .expect("first FSM orchestration operation");
         assert!(matches!(first, NodeOutcome::Completed { .. }));
-        assert_eq!(fs::read_to_string(root.path().join("fsm-ledger")).unwrap().lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(root.path().join("fsm-ledger"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
         source_one.shutdown().await.expect("shutdown source one");
         let mut child_one = child_one;
         let _ = child_one.kill();
@@ -475,7 +519,13 @@ mod tests {
             .await
             .expect("replayed FSM orchestration operation");
         assert!(matches!(replay, NodeOutcome::Completed { .. }));
-        assert_eq!(fs::read_to_string(root.path().join("fsm-ledger")).unwrap().lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(root.path().join("fsm-ledger"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
         let restored = client_two
             .get_json("instance")
             .expect("read restored FSM snapshot")
@@ -489,6 +539,144 @@ mod tests {
         let mut child_two = child_two;
         let _ = child_two.kill();
         let _ = child_two.wait();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_recomputes_exact_distribution_after_actor_restart() {
+        use parrot_orchestration_durable::FileIdempotencyStore;
+        use parrot_orchestration_fsm_adapter::DurableFsmBackend;
+        let root = tempfile::tempdir().unwrap();
+        create_tls_material(root.path());
+        let request = ProbabilityRequest {
+            policy_id: "credit".into(),
+            policy_version: "v7".into(),
+            seed: Some(41),
+            max_samples: 100,
+            input: OrchestrationValue::Map(BTreeMap::from([
+                ("state".into(), OrchestrationValue::text("Pending")),
+                ("event".into(), OrchestrationValue::text("score")),
+                ("input".into(), OrchestrationValue::Map(BTreeMap::new())),
+                (
+                    "inference_budget".into(),
+                    OrchestrationValue::Map(BTreeMap::from([
+                        ("max_joint_states".into(), OrchestrationValue::Integer(99)),
+                        ("max_rv_support".into(), OrchestrationValue::Integer(8)),
+                        ("max_auto_iterations".into(), OrchestrationValue::Integer(4)),
+                        ("expand_auto_steps".into(), OrchestrationValue::Bool(false)),
+                    ])),
+                ),
+            ])),
+        };
+        let mut ctx = ProbabilityRequestContext::for_policy("credit", "v7", Some(41), 3);
+        ctx.tenant_id = "tenant-a".into();
+        ctx.budget.consumed_steps = 1;
+        let mut previous = None;
+        for generation in 1..=2 {
+            let (child, addr) = spawn_target(root.path(), generation);
+            let target = Target(child);
+            let source = source(generation, addr, root.path()).await;
+            let uri = format!("parrot://{TARGET_ID}/user/parrot-fsm");
+            let remote = source.remote_ref(&uri).unwrap();
+            let client = RemoteFsmClient::new(
+                uri,
+                "orders",
+                false,
+                Arc::new(ActorWire {
+                    remote,
+                    runtime: tokio::runtime::Handle::current(),
+                }),
+            );
+            let journal_dir = root.path().join(format!("probability-{generation}"));
+            let backend = Arc::new(DynEngineBackend::new(Arc::new(client)));
+            let open = || {
+                FsmProbabilityBackend::new(
+                    Arc::new(DurableFsmBackend::new(
+                        backend.clone(),
+                        Arc::new(FileIdempotencyStore::new(&journal_dir)),
+                        "credit",
+                    )),
+                    "orders",
+                    "risk-v1",
+                )
+            };
+            let policy = open();
+            let answer = policy
+                .evaluate_probability_with_context(request.clone(), ctx.clone())
+                .await
+                .unwrap();
+            assert_eq!(answer.seed, Some(41));
+            assert_eq!(answer.samples, 1);
+            let OrchestrationValue::Map(ref result) = answer.output else {
+                panic!("missing distribution")
+            };
+            assert_eq!(result["exact"], OrchestrationValue::Bool(true));
+            assert_eq!(result["event"], OrchestrationValue::text("score"));
+            assert_eq!(
+                result["joint_states_evaluated"],
+                OrchestrationValue::Integer(1)
+            );
+            let OrchestrationValue::Map(ref probabilities) = result["probabilities"] else {
+                panic!("missing probabilities")
+            };
+            for (state, numerator) in [("Approved", 3), ("Pending", 7)] {
+                let OrchestrationValue::Map(ref probability) = probabilities[state] else {
+                    panic!("missing rational")
+                };
+                assert_eq!(probability["precision"], OrchestrationValue::text("exact"));
+                assert_eq!(probability["num"], OrchestrationValue::Integer(numerator));
+                assert_eq!(probability["den"], OrchestrationValue::Integer(10));
+            }
+            assert!(answer.replay_digest.starts_with("fsm-distribution:v1:"));
+            if let Some(first) = &previous {
+                assert_eq!(&answer, first);
+            }
+            let mut defaults = request.clone();
+            let OrchestrationValue::Map(fields) = &mut defaults.input else {
+                unreachable!()
+            };
+            fields.remove("inference_budget");
+            let mut default_ctx = ctx.clone();
+            default_ctx.idempotency_key = Some("default-budget".into());
+            let by_default = policy
+                .evaluate_probability_with_context(defaults, default_ctx)
+                .await
+                .unwrap();
+            assert_eq!(answer.output, by_default.output);
+            assert_ne!(answer.replay_digest, by_default.replay_digest);
+            drop(policy);
+            source.shutdown().await.unwrap();
+            drop(target);
+            let offline = open();
+            let replay = offline
+                .evaluate_probability_with_context(request.clone(), ctx.clone())
+                .await
+                .unwrap();
+            assert_eq!(answer, replay);
+            let mut changed = request.clone();
+            changed.policy_version = "v8".into();
+            let error = offline
+                .evaluate_probability_with_context(changed, ctx.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error,parrot_decision_core::DecisionError::Probability(message)
+                if message.contains("different request"))
+            );
+            previous = Some(answer);
+            // Discard gateway cache: the next process must execute the engine.
+            let ledger = root.path().join("fsm-ledger");
+            let contents = fs::read_to_string(&ledger).unwrap();
+            assert_eq!(contents.lines().count(), 2);
+            for (i, line) in contents.lines().enumerate() {
+                let key = line.split_once('\t').unwrap().0;
+                let body: Value = serde_json::from_str(&key[key.find('{').unwrap()..]).unwrap();
+                assert_eq!(body["maxJointStates"], 2);
+                assert_eq!(body["maxRvSupport"], [8, 1024][i]);
+                assert_eq!(body["maxAutoIterations"], [4, 64][i]);
+                assert_eq!(body["expandAutoSteps"], i == 1);
+            }
+            fs::remove_file(ledger).unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -517,7 +705,9 @@ mod tests {
         let remote = RemoteActorSystem::new(
             RemoteConfig::tcp(TARGET_ID, Some("127.0.0.1:0".parse().unwrap())).with_mtls(
                 TlsConfig::from_file_paths(
-                    &PathBuf::from(std::env::var_os("PARROT_FSM_PROCESS_CERT").expect("target cert")),
+                    &PathBuf::from(
+                        std::env::var_os("PARROT_FSM_PROCESS_CERT").expect("target cert"),
+                    ),
                     &PathBuf::from(std::env::var_os("PARROT_FSM_PROCESS_KEY").expect("target key")),
                     &PathBuf::from(std::env::var_os("PARROT_FSM_PROCESS_CA").expect("target CA")),
                 )
@@ -531,8 +721,11 @@ mod tests {
         )
         .expect("FSM target remote system");
         remote.start().await.expect("start FSM target");
-        fs::write(ready, remote.local_addr().expect("FSM target address").to_string())
-            .expect("publish FSM target address");
+        fs::write(
+            ready,
+            remote.local_addr().expect("FSM target address").to_string(),
+        )
+        .expect("publish FSM target address");
         loop {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
+parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
+parrot-orchestration-durable = { path = "../../crates/parrot-orchestration/parrot-orchestration-durable" }
 parrot-actor = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
 parrot-api-derive = { version = "0.1.2", path = "../../crates/parrot-api-derive" }
