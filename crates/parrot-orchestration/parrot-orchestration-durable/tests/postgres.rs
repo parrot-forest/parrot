@@ -9,20 +9,11 @@ use parrot_orchestration_runtime::{
 };
 use sqlx::postgres::PgPoolOptions;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn database_url() -> Option<String> {
     std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
         .ok()
         .or_else(|| std::env::var("DATABASE_URL").ok())
-}
-
-fn suffix() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos()
-        .to_string()
 }
 
 fn checkpoint(run_id: &str, version: u64, fencing_token: u64) -> RunCheckpoint {
@@ -64,8 +55,13 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
         .connect(&url)
         .await
         .expect("connect to PostgreSQL test service");
+    // Parallel tests and independent runners can observe the same wall clock.
+    let suffix: String = sqlx::query_scalar("select gen_random_uuid()::text")
+        .fetch_one(&pool)
+        .await
+        .expect("allocate a unique test namespace");
     let namespace = DurableNamespace::new(
-        format!("orchestration-test-{}", suffix()),
+        format!("orchestration-test-{suffix}"),
         "runtime",
         "tenant-a",
         "run-1",

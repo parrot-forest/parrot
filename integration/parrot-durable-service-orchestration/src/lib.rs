@@ -3,7 +3,11 @@
 #[cfg(test)]
 mod tests {
     use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
-    use parrot_orchestration_durable::service::{DurableServiceClient, TcpDurableServiceTransport};
+    use parrot_orchestration_durable::service::{
+        DurableServiceClient, DurableServiceRequest, DurableServiceResponse,
+        DurableServiceTransport, DurableServiceValue, TcpDurableServiceTransport,
+        DURABLE_SERVICE_MAX_FRAME_BYTES,
+    };
     use parrot_orchestration_runtime::{
         AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableError,
         DurableNamespace, EventCursor, EventStore, IdempotencyStore, OutboxRecord, OutboxStore,
@@ -14,7 +18,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::net::TcpListener;
     use tokio::process::{Child, Command};
 
     const APP: &str = "company-orchestration-fixture";
@@ -73,6 +78,7 @@ mod tests {
             candidate.to_string_lossy().into_owned()
         });
         let mut child = Command::new(executable)
+            .kill_on_drop(true)
             .arg(root.path())
             .arg("127.0.0.1:0")
             .arg(APP)
@@ -117,7 +123,10 @@ mod tests {
         let root = tempfile::tempdir().expect("durable service root");
         let (mut server, endpoint) = spawn_service(&root).await;
         let store = client(&endpoint).await;
-        assert_eq!(store.run_tenant(RUN).await.expect("tenant before bind"), None);
+        assert_eq!(
+            store.run_tenant(RUN).await.expect("tenant before bind"),
+            None
+        );
         store
             .bind_run_tenant(RUN, TENANT)
             .await
@@ -197,6 +206,64 @@ mod tests {
             Err(DurableError::Conflict)
         ));
         stop(&mut server).await;
+    }
+
+    #[tokio::test]
+    async fn lost_commit_reply_is_unknown_and_reconciled_after_process_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut server, endpoint) = spawn_service(&root).await;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = client(&proxy.local_addr().unwrap().to_string()).await;
+        let discard_ack = tokio::spawn(async move {
+            let (mut downstream, _) = proxy.accept().await.unwrap();
+            let len = downstream.read_u32().await.unwrap() as usize;
+            assert!(len <= DURABLE_SERVICE_MAX_FRAME_BYTES);
+            let mut bytes = vec![0; len];
+            downstream.read_exact(&mut bytes).await.unwrap();
+            let request: DurableServiceRequest = serde_json::from_slice(&bytes).unwrap();
+            let id = request.request_id.clone();
+            let ack: DurableServiceResponse = TcpDurableServiceTransport::new(endpoint)
+                .call(request)
+                .await
+                .unwrap();
+            assert_eq!(ack.request_id, id);
+            assert_eq!(ack.result, Ok(DurableServiceValue::Unit));
+            // Drop the socket only after the independent process acknowledged the write.
+            drop(downstream);
+            id
+        });
+        let effect = OutboxRecord {
+            outbox_id: "effect-lost".into(),
+            tenant_id: TENANT.into(),
+            operation_id: "business-lost".into(),
+            payload: OrchestrationValue::text("dispatch"),
+            attempts: 0,
+            delivered: false,
+        };
+        let result = store
+            .commit(DurableCommitRequest {
+                checkpoint: checkpoint(0, 7),
+                expected_checkpoint_version: 0,
+                expected_event_sequence: 0,
+                events: vec![event("event-lost")],
+                effects: vec![effect.clone()],
+                fencing_token: 7,
+            })
+            .await;
+        let expected_id = discard_ack.await.unwrap();
+        assert!(
+            matches!(result, Err(DurableError::Unknown { operation_id, .. }) if operation_id == expected_id)
+        );
+        stop(&mut server).await;
+        let (mut restarted, endpoint) = spawn_service(&root).await;
+        let recovered = client(&endpoint).await;
+        assert_eq!(recovered.load(RUN).await.unwrap(), Some(checkpoint(1, 7)));
+        assert_eq!(
+            recovered.read(RUN).await.unwrap(),
+            vec![event("event-lost")]
+        );
+        assert_eq!(recovered.pending(TENANT, 10).await.unwrap(), vec![effect]);
+        stop(&mut restarted).await;
     }
 
     #[tokio::test]

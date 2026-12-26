@@ -264,7 +264,7 @@ where
     async fn request(
         &self,
         operation: DurableServiceOperation,
-    ) -> Result<DurableServiceValue, DurableError> {
+    ) -> Result<(String, DurableServiceValue), DurableError> {
         let request_id = format!(
             "durable-client-{}-{}",
             std::process::id(),
@@ -281,22 +281,28 @@ where
             })
             .await?;
         if response.version != DURABLE_SERVICE_PROTOCOL_VERSION {
-            return Err(DurableError::Store(
-                "durable service protocol version mismatch".into(),
-            ));
+            return Err(DurableError::Unknown {
+                operation_id: expected,
+                reason: "durable service protocol version mismatch".into(),
+            });
         }
         if response.request_id != expected {
-            return Err(DurableError::Store(
-                "durable service response id mismatch".into(),
-            ));
+            return Err(DurableError::Unknown {
+                operation_id: expected,
+                reason: "durable service response id mismatch".into(),
+            });
         }
-        response.result.map_err(Into::into)
+        response
+            .result
+            .map(|value| (expected, value))
+            .map_err(Into::into)
     }
 
-    fn wrong_value(expected: &'static str) -> DurableError {
-        DurableError::Store(format!(
-            "durable service returned unexpected {expected} response"
-        ))
+    fn wrong_value(operation_id: String, expected: &'static str) -> DurableError {
+        DurableError::Unknown {
+            operation_id,
+            reason: format!("durable service returned unexpected {expected} response"),
+        }
     }
 }
 
@@ -310,8 +316,8 @@ where
             .request(DurableServiceOperation::Commit(request))
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("commit")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "commit")),
         }
     }
 }
@@ -328,8 +334,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Checkpoint(checkpoint) => Ok(*checkpoint),
-            _ => Err(Self::wrong_value("checkpoint load")),
+            (_, DurableServiceValue::Checkpoint(checkpoint)) => Ok(*checkpoint),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint load")),
         }
     }
 
@@ -341,8 +347,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("checkpoint tenant binding")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint tenant binding")),
         }
     }
 
@@ -353,8 +359,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Tenant(tenant) => Ok(tenant),
-            _ => Err(Self::wrong_value("checkpoint tenant lookup")),
+            (_, DurableServiceValue::Tenant(tenant)) => Ok(tenant),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint tenant lookup")),
         }
     }
 
@@ -363,8 +369,8 @@ where
             .request(DurableServiceOperation::CheckpointSave { checkpoint })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("checkpoint save")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint save")),
         }
     }
 
@@ -382,8 +388,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("checkpoint compare-and-set")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint compare-and-set")),
         }
     }
 
@@ -403,8 +409,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("checkpoint fenced compare-and-set")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "checkpoint fenced compare-and-set")),
         }
     }
 }
@@ -419,8 +425,8 @@ where
             .request(DurableServiceOperation::EventAppend { event })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("event append")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "event append")),
         }
     }
 
@@ -431,8 +437,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Events(events) => Ok(events),
-            _ => Err(Self::wrong_value("event read")),
+            (_, DurableServiceValue::Events(events)) => Ok(events),
+            (id, _) => Err(Self::wrong_value(id, "event read")),
         }
     }
 
@@ -441,8 +447,8 @@ where
             .request(DurableServiceOperation::EventAppendBatch { events })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("event batch append")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "event batch append")),
         }
     }
 
@@ -460,8 +466,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("event conditional batch append")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "event conditional batch append")),
         }
     }
 
@@ -479,8 +485,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::EventPage(page) => Ok(page),
-            _ => Err(Self::wrong_value("event page")),
+            (_, DurableServiceValue::EventPage(page)) => Ok(page),
+            (id, _) => Err(Self::wrong_value(id, "event page")),
         }
     }
 }
@@ -495,8 +501,8 @@ where
             .request(DurableServiceOperation::OutboxEnqueue { record })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("outbox enqueue")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "outbox enqueue")),
         }
     }
 
@@ -512,8 +518,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::OutboxRecords(records) => Ok(records),
-            _ => Err(Self::wrong_value("outbox pending")),
+            (_, DurableServiceValue::OutboxRecords(records)) => Ok(records),
+            (id, _) => Err(Self::wrong_value(id, "outbox pending")),
         }
     }
 
@@ -524,8 +530,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("outbox ack")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "outbox ack")),
         }
     }
 
@@ -536,8 +542,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("outbox nack")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "outbox nack")),
         }
     }
 }
@@ -554,8 +560,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::RunResult(result) => Ok(*result),
-            _ => Err(Self::wrong_value("idempotency get")),
+            (_, DurableServiceValue::RunResult(result)) => Ok(*result),
+            (id, _) => Err(Self::wrong_value(id, "idempotency get")),
         }
     }
 
@@ -564,8 +570,8 @@ where
             .request(DurableServiceOperation::IdempotencyPut { key, result })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("idempotency put")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "idempotency put")),
         }
     }
 
@@ -576,8 +582,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::IdempotencyLease(lease) => Ok(lease),
-            _ => Err(Self::wrong_value("idempotency claim lease")),
+            (_, DurableServiceValue::IdempotencyLease(lease)) => Ok(lease),
+            (id, _) => Err(Self::wrong_value(id, "idempotency claim lease")),
         }
     }
 
@@ -593,8 +599,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("idempotency put lease")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "idempotency put lease")),
         }
     }
 
@@ -610,9 +616,9 @@ where
             })
             .await?
         {
-            DurableServiceValue::IdempotencyLease(Some(lease)) => Ok(lease),
-            DurableServiceValue::IdempotencyLease(None) => Err(DurableError::Fenced),
-            _ => Err(Self::wrong_value("idempotency renew lease")),
+            (_, DurableServiceValue::IdempotencyLease(Some(lease))) => Ok(lease),
+            (_, DurableServiceValue::IdempotencyLease(None)) => Err(DurableError::Fenced),
+            (id, _) => Err(Self::wrong_value(id, "idempotency renew lease")),
         }
     }
 
@@ -623,8 +629,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("idempotency release lease")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "idempotency release lease")),
         }
     }
 
@@ -635,8 +641,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Bool(value) => Ok(value),
-            _ => Err(Self::wrong_value("idempotency claim")),
+            (_, DurableServiceValue::Bool(value)) => Ok(value),
+            (id, _) => Err(Self::wrong_value(id, "idempotency claim")),
         }
     }
 
@@ -647,8 +653,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("idempotency release")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "idempotency release")),
         }
     }
 }
@@ -674,8 +680,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Lease(lease) => Ok(lease),
-            _ => Err(Self::wrong_value("lease acquire")),
+            (_, DurableServiceValue::Lease(lease)) => Ok(lease),
+            (id, _) => Err(Self::wrong_value(id, "lease acquire")),
         }
     }
 
@@ -697,8 +703,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Lease(lease) => Ok(lease),
-            _ => Err(Self::wrong_value("lease renew")),
+            (_, DurableServiceValue::Lease(lease)) => Ok(lease),
+            (id, _) => Err(Self::wrong_value(id, "lease renew")),
         }
     }
 
@@ -710,8 +716,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("lease release")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "lease release")),
         }
     }
 }
@@ -726,8 +732,8 @@ where
             .request(DurableServiceOperation::TimerSchedule { timer })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("timer schedule")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "timer schedule")),
         }
     }
 
@@ -737,8 +743,8 @@ where
             .request(DurableServiceOperation::TimerDue { now_unix_ms })
             .await?
         {
-            DurableServiceValue::TimerRecords(timers) => Ok(timers),
-            _ => Err(Self::wrong_value("timer due")),
+            (_, DurableServiceValue::TimerRecords(timers)) => Ok(timers),
+            (id, _) => Err(Self::wrong_value(id, "timer due")),
         }
     }
 
@@ -756,8 +762,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::TimerClaims(claims) => Ok(claims),
-            _ => Err(Self::wrong_value("timer claim")),
+            (_, DurableServiceValue::TimerClaims(claims)) => Ok(claims),
+            (id, _) => Err(Self::wrong_value(id, "timer claim")),
         }
     }
 
@@ -768,8 +774,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("timer ack")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "timer ack")),
         }
     }
 
@@ -781,8 +787,8 @@ where
             })
             .await?
         {
-            DurableServiceValue::Unit => Ok(()),
-            _ => Err(Self::wrong_value("timer nack")),
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "timer nack")),
         }
     }
 }
@@ -1322,6 +1328,94 @@ mod tests {
             request_id: "request-1".into(),
             namespace: DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
             operation,
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_replies_keep_the_original_request_id() {
+        for fault in [
+            "version",
+            "identity",
+            "type",
+            "decode",
+            "truncated",
+            "timeout",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let transport = TcpDurableServiceTransport::new(endpoint);
+            let transport = if fault == "timeout" {
+                transport.with_timeout(Duration::from_secs(1))
+            } else {
+                transport
+            };
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let bytes = read_frame(&mut stream).await.unwrap();
+                let req: DurableServiceRequest = serde_json::from_slice(&bytes).unwrap();
+                let mut response = DurableServiceResponse {
+                    version: DURABLE_SERVICE_PROTOCOL_VERSION,
+                    request_id: req.request_id.clone(),
+                    result: Ok(DurableServiceValue::Unit),
+                };
+                match fault {
+                    "decode" => write_frame(&mut stream, b"{").await.unwrap(),
+                    "truncated" => stream.write_u32(20).await.unwrap(),
+                    "timeout" => tokio::time::sleep(Duration::from_millis(1200)).await,
+                    _ => {
+                        match fault {
+                            "version" => response.version += 1,
+                            "identity" => response.request_id.push_str("-other"),
+                            "type" => response.result = Ok(DurableServiceValue::Bool(true)),
+                            _ => unreachable!(),
+                        }
+                        write_frame(&mut stream, &serde_json::to_vec(&response).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                }
+                req.request_id
+            });
+            let client = DurableServiceClient::new(
+                Arc::new(transport),
+                DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
+            );
+            let result = client.bind_run_tenant("run-a", "tenant-a").await;
+            let id = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+            let Err(DurableError::Unknown {
+                operation_id,
+                reason,
+            }) = result
+            else {
+                panic!("unexpected outcome for {fault}: {result:?}");
+            };
+            assert_eq!(operation_id, id, "{fault}");
+            if fault == "timeout" {
+                assert!(reason.contains("timeout"));
+            }
+        }
+    }
+
+    #[test]
+    fn service_wire_errors_round_trip_without_reclassification() {
+        for error in [
+            DurableServiceError::Store("invalid key".into()),
+            DurableServiceError::Conflict,
+            DurableServiceError::Fenced,
+            DurableServiceError::Unknown {
+                operation_id: "op".into(),
+                reason: "ack lost".into(),
+            },
+        ] {
+            let encoded = serde_json::to_vec(&error).unwrap();
+            let decoded: DurableServiceError = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                DurableServiceError::from(DurableError::from(decoded)),
+                error
+            );
         }
     }
 
