@@ -1114,6 +1114,7 @@ dependencies = [
 name = "parrot-fsm-core"
 version = "0.1.2"
 dependencies = [
+ "getrandom 0.2.17",
  "libc",
  "parking_lot 0.12.5",
  "rand 0.8.8",

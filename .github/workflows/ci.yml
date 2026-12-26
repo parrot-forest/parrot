@@ -886,6 +886,11 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install wasm-tools --version 1.261.0 --locked
           make build-crawler-business
+      - name: Check the portable FSM and orchestration cores
+        run: |
+          rustup target add wasm32-wasip1
+          cargo check --locked --target wasm32-unknown-unknown -p parrot-fsm-core -p parrot-orchestration-core
+          cargo check --locked --target wasm32-wasip1 -p parrot-fsm-core -p parrot-orchestration-core
       - name: Run the exact workspace all-targets matrix
         env:
           CARGO_INCREMENTAL: '0'
