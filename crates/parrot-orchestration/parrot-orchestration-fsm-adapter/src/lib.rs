@@ -2020,13 +2020,21 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_fsm_backend_renews_long_running_lease_before_commit() {
+        const TTL_MS: u64 = 1000;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let admitted = entered.clone();
+        let complete = release.clone();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_backend = calls.clone();
         let inner = Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
             let calls = calls_for_backend.clone();
+            let entered = admitted.clone();
+            let release = complete.clone();
             async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(35)).await;
+                entered.notify_one();
+                release.notified().await;
                 Ok(FsmResponse {
                     output: serde_json::json!({"$type":"text","value":"done"}),
                     operation_id: Some(request.idempotency_key),
@@ -2038,12 +2046,15 @@ mod tests {
             }
         })) as Arc<dyn FsmBackend>;
         let store = Arc::new(
-            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(10),
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default()
+                .with_lease_ttl_ms(TTL_MS),
         );
         let first = Arc::new(
-            DurableFsmBackend::new(inner.clone(), store.clone(), "decision").with_lease_ttl_ms(10),
+            DurableFsmBackend::new(inner.clone(), store.clone(), "decision")
+                .with_lease_ttl_ms(TTL_MS),
         );
-        let second = DurableFsmBackend::new(inner, store, "decision").with_lease_ttl_ms(10);
+        let second =
+            DurableFsmBackend::new(inner, store.clone(), "decision").with_lease_ttl_ms(TTL_MS);
         let request = FsmRequest {
             operation: FsmOperation::Transition,
             machine_id: "orders".into(),
@@ -2063,14 +2074,69 @@ mod tests {
             let request = request.clone();
             tokio::spawn(async move { first.execute(request).await.unwrap() })
         };
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        let during = second.execute(request.clone()).await.unwrap();
+        let guard = Duration::from_secs(5);
+        tokio::time::timeout(guard, entered.notified())
+            .await
+            .expect("backend never started");
+        // Cross the initial expiry while the operation is still pending.
+        tokio::time::sleep(Duration::from_millis(TTL_MS + 200)).await;
+        assert!(
+            store
+                .claim_lease(&first.key(&request))
+                .await
+                .unwrap()
+                .is_none(),
+            "lease expired despite renewal"
+        );
+        let during = tokio::time::timeout(guard, second.execute(request.clone()))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(during.unknown);
-        let completed = running.await.unwrap();
-        assert!(!completed.unknown);
+        release.notify_one();
+        let completed = tokio::time::timeout(guard, running).await.unwrap().unwrap();
+        assert!(!completed.unknown, "unexpected completion: {completed:?}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let replayed = second.execute(request).await.unwrap();
         assert_eq!(replayed, completed);
+    }
+
+    #[tokio_orchestration::test]
+    async fn expired_completion_cannot_commit_after_renewal_stalls() {
+        let store = Arc::new(
+            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(2),
+        );
+        let inner = Arc::new(FnFsmBackend::new(|request: FsmRequest| async move {
+            // This synchronous section deliberately starves the renewal future.
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(FsmResponse {
+                output: serde_json::json!({"$type":"text","value":"late"}),
+                operation_id: Some(request.idempotency_key),
+                unknown: false,
+                seed: None,
+                samples: None,
+                replay_digest: None,
+            })
+        })) as Arc<dyn FsmBackend>;
+        let backend = DurableFsmBackend::new(inner, store.clone(), "decision").with_lease_ttl_ms(2);
+        let request = FsmRequest {
+            operation: FsmOperation::Transition,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "instance-1".into(),
+            input: serde_json::json!({"$type":"map","value":[]}),
+            tenant_id: "tenant-a".into(),
+            trace_id: "trace-1".into(),
+            span_id: "span-1".into(),
+            deadline_unix_ms: None,
+            budget: BudgetSnapshot::new(10, 1000),
+            idempotency_key: "operation-stalled".into(),
+            metadata: serde_json::json!({}),
+        };
+        let key = backend.key(&request);
+        let result = backend.execute(request).await.unwrap();
+        assert!(result.unknown);
+        assert!(store.get(&key).await.unwrap().is_none());
     }
 
     struct ReconciliationBackend;
