@@ -95,6 +95,13 @@ pub trait NodeExecutor: Send + Sync {
         self.execute(node, context).await
     }
 
+    /// Stable identity for an operation that may already have been admitted
+    /// when the dispatcher future is interrupted. Opting in makes an outer
+    /// timeout or cancellation a checkpointable Unknown instead of a retry.
+    fn interrupted_operation_id(&self, _node: &NodeSpec, _context: &NodeContext) -> Option<String> {
+        None
+    }
+
     /// Runs after a completed node outcome has been durably recorded. Adapters
     /// use this hook for acknowledgements whose visibility must follow the
     /// checkpoint commit, such as an external workflow-event claim.
@@ -4832,6 +4839,9 @@ impl InlineRuntime {
         let attempts = node.max_attempts.max(1);
         let mut last_failure = None;
         for attempt in 1..=attempts {
+            if cancellation.is_cancelled() {
+                return Err(RuntimeError::Cancelled(context.run_id));
+            }
             let mut context = context.clone();
             context.attempt = attempt;
             let execute = self.dispatcher.dispatch(
@@ -4847,15 +4857,34 @@ impl InlineRuntime {
             }
             let node_timeout = node.timeout_ms.map(Duration::from_millis);
             let timeout_duration = node_timeout.map_or(remaining, |timeout| timeout.min(remaining));
-            let result = match tokio_orchestration::time::timeout(timeout_duration, async {
+            let dispatch_result = tokio_orchestration::time::timeout(timeout_duration, async {
                 tokio_orchestration::select! {
-                    result = execute => result,
-                    _ = cancellation.cancelled() => Err(NodeError::Cancelled),
+                    result = execute => Some(result),
+                    _ = cancellation.cancelled() => None,
                 }
             })
-            .await
-            {
-                Ok(result) => result,
+            .await;
+            if !matches!(dispatch_result, Ok(Some(_))) {
+                if let Some(operation_id) = executor.interrupted_operation_id(node, &context) {
+                    let reason = if dispatch_result.is_err() {
+                        "dispatcher timed out before operation completion was confirmed"
+                    } else {
+                        "dispatcher cancelled before operation completion was confirmed"
+                    };
+                    return Ok((
+                        node.clone(),
+                        context,
+                        NodeOutcome::Unknown {
+                            operation_id,
+                            reason: reason.into(),
+                        },
+                        executor,
+                    ));
+                }
+            }
+            let result = match dispatch_result {
+                Ok(Some(result)) => result,
+                Ok(None) => Err(NodeError::Cancelled),
                 Err(_) if Instant::now() >= deadline => {
                     return Err(RuntimeError::WallTimeExceeded);
                 }

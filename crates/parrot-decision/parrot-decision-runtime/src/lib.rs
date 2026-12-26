@@ -1,5 +1,8 @@
 //! Decision application adapters for the orchestration runtime.
 
+mod probability;
+pub use probability::DecisionProfile;
+
 use async_trait::async_trait;
 use parrot_decision_core::{
     CachedDecision, ConflictStrategy, DecisionAuditRecord, DecisionCache, DecisionCacheKey,
@@ -1284,6 +1287,15 @@ impl DecisionNodeExecutor {
 
 #[async_trait]
 impl NodeExecutor for DecisionNodeExecutor {
+    fn interrupted_operation_id(
+        &self,
+        node: &NodeSpec,
+        context: &parrot_orchestration_core::NodeContext,
+    ) -> Option<String> {
+        (node.kind == DecisionProfile::StatelessProbabilistic.node_kind())
+            .then(|| format!("{}:{}", context.run_id, context.step_id))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -1295,7 +1307,7 @@ impl NodeExecutor for DecisionNodeExecutor {
 
     async fn execute_with_cancel(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: parrot_orchestration_core::NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
@@ -1311,6 +1323,16 @@ impl NodeExecutor for DecisionNodeExecutor {
                 operation_id,
                 reason: "decision parent deadline expired before evaluation".into(),
             });
+        }
+        if node.kind == DecisionProfile::StatelessProbabilistic.node_kind() {
+            return self
+                .execute_probability_node(node, &context, cancellation)
+                .await;
+        }
+        if node.kind.starts_with("fsm.") {
+            return Err(NodeError::NonRetryable(
+                "register an FSM node executor for stateful policies".into(),
+            ));
         }
         let outcome = self.evaluate_outcome(&context.input);
         let result = match outcome {
@@ -1436,6 +1458,181 @@ mod tests {
         assert!(executor
             .evaluate(&parrot_orchestration_core::OrchestrationValue::Null)
             .is_err());
+    }
+
+    #[derive(Default)]
+    struct Ledger {
+        calls: AtomicU64,
+        lookups: AtomicU64,
+        cancel: Option<CancellationHandle>,
+        suspend: bool,
+    }
+
+    #[async_trait]
+    impl DecisionProbabilityBackend for Ledger {
+        async fn evaluate_probability(
+            &self,
+            _: ProbabilityRequest,
+        ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+            panic!("lost admission context")
+        }
+        async fn evaluate_probability_with_context(
+            &self,
+            request: ProbabilityRequest,
+            ctx: ProbabilityRequestContext,
+        ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.max_samples, 2);
+            assert_eq!(request.seed, Some(17));
+            assert_eq!(request.input, OrchestrationValue::text("input"));
+            assert_eq!(ctx.request_id, ctx.idempotency_key.clone().unwrap());
+            assert!(ctx.deadline_unix_ms.is_some());
+            assert_eq!(ctx.replay_digest, Some(rules().canonical_digest().unwrap()));
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
+            if self.suspend {
+                return std::future::pending().await;
+            }
+            Err(parrot_decision_core::DecisionError::OutcomeUnknown {
+                operation_id: ctx.idempotency_key,
+                retryable: true,
+                reason: "lost".into(),
+            })
+        }
+        async fn reconcile_probability_with_context(
+            &self,
+            request: ProbabilityRequest,
+            ctx: ProbabilityRequestContext,
+        ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(ctx.request_id, ctx.idempotency_key.unwrap());
+            assert_eq!(request.input, OrchestrationValue::text("input"));
+            Ok(ProbabilityResult {
+                output: OrchestrationValue::text("approved"),
+                seed: request.seed,
+                samples: 1,
+                replay_digest: "original-digest".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn probability_graph_reconciles_from_unknown_without_retrying_or_running_rules() {
+        use parrot_orchestration_core::{ExecutionPolicies, FlowDefinition};
+        use parrot_orchestration_runtime::{
+            CheckpointStore, InlineRuntime, MemoryCheckpointStore, NodeRegistry, RuntimeError,
+        };
+        for mode in ["timeout", "cancel", "unknown"] {
+            let cancellation = CancellationHandle::new();
+            let ledger = Arc::new(Ledger {
+                cancel: (mode == "cancel").then(|| cancellation.clone()),
+                suspend: mode != "unknown",
+                ..Default::default()
+            });
+            let executor = Arc::new(
+                DecisionNodeExecutor::new(rules())
+                    .unwrap()
+                    .with_probability_backend(ledger.clone()),
+            );
+            let kind = DecisionProfile::StatelessProbabilistic.node_kind();
+            let node = NodeSpec {
+                id: "risk".into(),
+                kind: kind.into(),
+                version: "v1".into(),
+                input_schema: any_schema("input"),
+                output_schema: any_schema("output"),
+                config: OrchestrationValue::Map(BTreeMap::from([
+                    ("policy_id".into(), OrchestrationValue::text("policy")),
+                    ("max_samples".into(), OrchestrationValue::Integer(2)),
+                    ("seed".into(), OrchestrationValue::Integer(17)),
+                ])),
+                execution: ExecutionProfile::Inline,
+                timeout_ms: Some(60),
+                max_attempts: 4,
+                required_capabilities: Default::default(),
+                metadata: Default::default(),
+            };
+            let runtime = InlineRuntime::new(
+                "app",
+                "runtime",
+                FlowDefinition {
+                    id: "risk-flow".into(),
+                    version: 1,
+                    input_schema: any_schema("input"),
+                    state_schema: any_schema("state"),
+                    output_schema: any_schema("output"),
+                    nodes: vec![node],
+                    transitions: vec![],
+                    policies: ExecutionPolicies::default(),
+                },
+                NodeRegistry::default().with_executor(kind, executor.clone()),
+            )
+            .unwrap();
+            let store = Arc::new(MemoryCheckpointStore::default());
+            let result = runtime
+                .run_with_checkpoint_store(
+                    mode,
+                    OrchestrationValue::text("input"),
+                    &cancellation,
+                    false,
+                    store.clone(),
+                )
+                .await;
+            let Err(RuntimeError::Unknown { operation_id, .. }) = result else {
+                panic!("no Unknown checkpoint for {mode}: {result:?}")
+            };
+            let checkpoint = store.load(mode).await.unwrap().unwrap();
+            let active = &checkpoint.active_nodes[0];
+            assert_eq!(operation_id, format!("{}:{}", mode, active.context.step_id));
+            let deadline = now_unix_ms() + 10_000;
+            let mut wrong = active.clone();
+            wrong.context.step_id = "another".into();
+            assert!(executor
+                .reconcile_probability_node(&wrong, deadline)
+                .await
+                .is_err());
+            wrong = active.clone();
+            wrong.node.version = "v2".into();
+            assert!(executor
+                .reconcile_probability_node(&wrong, deadline)
+                .await
+                .is_err());
+            assert!(executor
+                .reconcile_probability_node(active, 1)
+                .await
+                .is_err());
+            assert_eq!(ledger.lookups.load(Ordering::SeqCst), 0);
+            let resolved = executor
+                .reconcile_probability_node(active, deadline)
+                .await
+                .unwrap();
+            let result = runtime
+                .resume_from_checkpoint_with_resolution(
+                    checkpoint,
+                    operation_id,
+                    resolved.clone(),
+                    &CancellationHandle::new(),
+                    false,
+                    store.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.output, resolved);
+            let OrchestrationValue::Map(fields) = result.output else {
+                panic!("probability output")
+            };
+            assert_eq!(fields["distribution"], OrchestrationValue::text("approved"));
+            assert_eq!(
+                fields["probability_digest"],
+                OrchestrationValue::text("original-digest")
+            );
+            assert_eq!(fields["seed"], OrchestrationValue::Integer(17));
+            assert_eq!(fields["samples"], OrchestrationValue::Integer(1));
+            assert!(store.load(mode).await.unwrap().unwrap().completed);
+            assert_eq!(ledger.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(ledger.lookups.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]

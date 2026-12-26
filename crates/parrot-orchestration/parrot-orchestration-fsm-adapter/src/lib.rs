@@ -1509,6 +1509,12 @@ fn to_plain_json(value: &OrchestrationValue) -> Result<Value, FsmAdapterError> {
 
 #[async_trait]
 impl NodeExecutor for FsmNode {
+    fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
+        self.request(node, context)
+            .ok()
+            .map(|request| request.idempotency_key)
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
