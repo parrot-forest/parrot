@@ -184,6 +184,20 @@ impl Record {
         Ok(())
     }
 
+    /// Recheck the parent deadline immediately before dispatch. Authorization
+    /// does not replace an idempotency claim for an external side effect.
+    pub fn authorize_dispatch(&self, expected: &Self) -> Result<std::time::Duration, Error> {
+        self.verify_binding(expected)?;
+        self.validate_create()?;
+        let remaining = self
+            .deadline_unix_ms
+            .filter(|_| self.admission.is_some())
+            .and_then(|deadline| deadline.checked_sub(now_unix_ms()))
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| Error::Invalid("expected a live bound continuation".into()))?;
+        Ok(std::time::Duration::from_millis(remaining))
+    }
+
     /// The immutable request must come from a trusted checkpoint. Only the
     /// version, state and last-write time change across the terminal CAS.
     pub fn verify_binding(&self, expected: &Self) -> Result<(), Error> {
@@ -258,7 +272,19 @@ pub async fn replay_stored_continuation(
     token: &PendingToken,
 ) -> Result<bool, Error> {
     let record = load_checked(store, expected).await?;
-    publish_continuation(&record, token).map_err(|e| Error::Store(e.to_string()))
+    publish_checked(&record, token)
+}
+
+pub(super) fn publish_checked(record: &Record, token: &PendingToken) -> Result<bool, Error> {
+    // A business Unknown requires host reconciliation. Do not turn it into
+    // a retryable VM failure or allow Scheme to repeat the side effect.
+    if let (Some(_), State::Unknown { reason, .. }) = (&record.admission, &record.state) {
+        return Err(Error::OutcomeUnknown {
+            operation_id: record.operation_id.clone(),
+            reason: reason.clone(),
+        });
+    }
+    publish_continuation(record, token).map_err(|e| Error::Store(e.to_string()))
 }
 
 #[cfg(test)]

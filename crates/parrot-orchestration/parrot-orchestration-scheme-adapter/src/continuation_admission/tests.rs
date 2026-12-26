@@ -83,6 +83,7 @@ fn every_deployment_input_is_pinned_on_replay() {
 fn expired_callbacks_cannot_publish_new_success_or_reset_the_budget() {
     let mut pending = record();
     pending.deadline_unix_ms = Some(1);
+    assert!(pending.authorize_dispatch(&pending).is_err());
     assert!(pending.validate_create().is_err());
     assert!(pending.resolved(completed("2/3")).is_err());
     assert!(pending.resolved(State::Cancelled).is_ok());
@@ -121,6 +122,7 @@ async fn check_store(store: &dyn SchemeContinuationStore) {
     let end = commit_continuation(store, &pending, completed("2/3"))
         .await
         .unwrap();
+    assert!(end.authorize_dispatch(&pending).is_err());
     assert_eq!(store.load(id).await.unwrap(), Some(end));
     assert!(matches!(
         commit_continuation(store, &pending, State::Cancelled).await,

@@ -101,6 +101,7 @@ impl DurableSchemeContinuationStore {
 
 fn map_error(id: &str, error: DurableError) -> Error {
     match error {
+        DurableError::Fenced => Error::Fenced(id.into()),
         DurableError::Unknown {
             operation_id,
             reason,

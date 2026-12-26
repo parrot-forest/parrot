@@ -1136,6 +1136,13 @@ pub enum SchemeContinuationError {
     },
     #[error("continuation store failed: {0}")]
     Store(String),
+    #[error("continuation request fenced: {0}")]
+    Fenced(String),
+    #[error("business outcome unknown for operation {operation_id}: {reason}")]
+    OutcomeUnknown {
+        operation_id: String,
+        reason: String,
+    },
     #[error("continuation outcome unknown for {id} (request {request_id}): {reason}")]
     Unknown {
         id: String,
@@ -1509,8 +1516,7 @@ pub async fn resolve_pending_with_store(
     state: SchemeContinuationState,
 ) -> Result<bool, SchemeContinuationError> {
     let resolved = commit_continuation(store, record, state).await?;
-    publish_continuation(&resolved, token)
-        .map_err(|error| SchemeContinuationError::Store(error.to_string()))
+    continuation_admission::publish_checked(&resolved, token)
 }
 
 /// Replay a persisted terminal projection into a token created by a restarted

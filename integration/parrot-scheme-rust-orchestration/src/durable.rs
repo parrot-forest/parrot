@@ -15,6 +15,8 @@ use parrot_orchestration_scheme_adapter::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+mod federation;
+
 const CHILD_ROOT: &str = "PARROT_SCHEME_DURABLE_CHILD";
 
 fn namespace(run: &str) -> DurableNamespace {
@@ -27,7 +29,15 @@ fn client(transport: impl DurableServiceTransport + 'static) -> Store {
 }
 
 async fn spawn(root: &tempfile::TempDir) -> (Child, String) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    spawn_service(root, None).await
+}
+
+async fn spawn_service(root: &tempfile::TempDir, deadline: Option<u64>) -> (Child, String) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if let Some(deadline) = deadline {
+        command.env(federation::DEADLINE, deadline.to_string());
+    }
+    let mut child = command
         .args([
             "--exact",
             "durable::service_restart_after_lost_ack",
@@ -86,12 +96,21 @@ async fn service_restart_after_lost_ack() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         println!("SERVICE_READY {}", listener.local_addr().unwrap());
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
-        serve_tcp(
-            listener,
-            Arc::new(StoreBackedDurableService::new(backend, ns)),
-        )
-        .await
-        .unwrap();
+        if let Ok(deadline) = std::env::var(federation::DEADLINE) {
+            let service = parrot_orchestration_scheme_adapter::SchemeContinuationService::new(
+                Store::new(backend, namespace("run-1")).unwrap(),
+                federation::request(deadline.parse().unwrap()),
+            )
+            .unwrap();
+            serve_tcp(listener, Arc::new(service)).await.unwrap();
+        } else {
+            serve_tcp(
+                listener,
+                Arc::new(StoreBackedDurableService::new(backend, ns)),
+            )
+            .await
+            .unwrap();
+        }
         return;
     }
     let root = tempfile::tempdir().unwrap();
