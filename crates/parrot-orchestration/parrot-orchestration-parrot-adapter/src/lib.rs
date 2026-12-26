@@ -577,6 +577,20 @@ fn map_actor_error(error: ActorError) -> NodeError {
     }
 }
 
+fn classify_tell_delivery(
+    operation_id: String,
+    result: Result<(), ActorError>,
+) -> Result<Option<NodeOutcome>, NodeError> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(error) if is_ambiguous_actor_error(&error) => Ok(Some(NodeOutcome::Unknown {
+            operation_id,
+            reason: error.to_string(),
+        })),
+        Err(error) => Err(map_actor_error(error)),
+    }
+}
+
 #[async_trait]
 impl NodeExecutor for ActorNodeAdapter {
     async fn execute(
@@ -702,9 +716,9 @@ impl ActorNodeAdapter {
                 };
             }
             let delivery = self.actor.deliver(Box::new(request));
-            if let Some(timeout) = timeout {
+            let delivery_result = if let Some(timeout) = timeout {
                 match tokio::time::timeout(timeout, delivery).await {
-                    Ok(result) => result.map_err(map_actor_error)?,
+                    Ok(result) => result,
                     Err(_) => {
                         return Ok(NodeOutcome::Unknown {
                             operation_id,
@@ -713,7 +727,10 @@ impl ActorNodeAdapter {
                     }
                 }
             } else {
-                delivery.await.map_err(map_actor_error)?;
+                delivery.await
+            };
+            if let Some(outcome) = classify_tell_delivery(operation_id.clone(), delivery_result)? {
+                return Ok(outcome);
             }
             return Ok(NodeOutcome::Completed {
                 output: OrchestrationValue::Null,
@@ -897,5 +914,21 @@ mod tests {
         assert!(
             matches!(error, NodeError::NonRetryable(message) if message.contains("mailbox is closed"))
         );
+    }
+
+    #[test]
+    fn ambiguous_tell_delivery_becomes_unknown() {
+        let outcome = classify_tell_delivery(
+            "run:step".into(),
+            Err(ActorError::InternalError("remote connection lost".into())),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Some(NodeOutcome::Unknown {
+                operation_id,
+                reason
+            }) if operation_id == "run:step" && reason.contains("remote connection lost")
+        ));
     }
 }
