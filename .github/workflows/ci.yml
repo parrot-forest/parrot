@@ -705,6 +705,18 @@ jobs:
           --output "$RUNNER_TEMP/scheme.json"
       - name: Run the external orchestration Scheme consumer fixture
         run: cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Run the canonical Scheme orchestration adapter tests
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo test --locked -p parrot-orchestration-scheme-adapter --all-targets --no-fail-fast
+      - name: Check the canonical Scheme orchestration adapter with strict Clippy
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: cargo clippy --locked -p parrot-orchestration-scheme-adapter --all-targets -- -D warnings
       - uses: actions/upload-artifact@v4
         with:
           name: scheme-${{ matrix.os }}-${{ matrix.profile }}-${{ matrix.features }}
