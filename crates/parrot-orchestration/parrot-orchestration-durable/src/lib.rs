@@ -1966,6 +1966,7 @@ impl EventStore for FileEventStore {
 #[derive(Clone)]
 pub struct FileIdempotencyStore {
     store: FileStore,
+    lease_ttl_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -1982,13 +1983,22 @@ impl FileIdempotencyStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            lease_ttl_ms: IDEMPOTENCY_CLAIM_TTL_MS,
         }
     }
 
     pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
         Self {
             store: FileStore::namespaced(root, namespace),
+            lease_ttl_ms: IDEMPOTENCY_CLAIM_TTL_MS,
         }
+    }
+
+    /// Initial duration for new claims, in milliseconds (default 60 seconds).
+    /// Existing owners keep their stored expiry and must renew explicitly.
+    pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = ttl_ms.max(1);
+        self
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
@@ -2058,7 +2068,7 @@ impl IdempotencyStore for FileIdempotencyStore {
             owner_pid: std::process::id(),
             token: token.clone(),
             created_unix_ms: now,
-            expires_unix_ms: now.saturating_add(IDEMPOTENCY_CLAIM_TTL_MS),
+            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
         };
         self.store
             .write(&path, &claim)
@@ -3165,6 +3175,30 @@ mod tests {
             .unwrap();
         assert!(second.fencing_token > first.fencing_token);
         assert_eq!(first.fencing_token, 1);
+    }
+
+    #[tokio::test]
+    async fn file_claim_expiry_fences_a_reopened_worker_without_rewriting_its_record() {
+        let dir = tempdir().unwrap();
+        let first =
+            FileIdempotencyStore::new_in_namespace(dir.path(), "tenant").with_lease_ttl_ms(80);
+        let old = first.claim_lease("payment").await.unwrap().unwrap();
+        let second = FileIdempotencyStore::new_in_namespace(dir.path(), "tenant");
+        let remaining = old.expires_unix_ms.saturating_sub(now_unix_ms());
+        assert!(remaining <= 80);
+        tokio::time::sleep(std::time::Duration::from_millis(remaining + 5)).await;
+        let current = second.claim_lease("payment").await.unwrap().unwrap();
+        assert_ne!(current.token, old.token);
+        assert!(matches!(
+            first.renew_lease(&old, 120_000).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            first.release_lease(&old).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(first.claim_lease("payment").await.unwrap().is_none());
+        second.release_lease(&current).await.unwrap();
     }
 
     #[tokio::test]

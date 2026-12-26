@@ -1898,6 +1898,20 @@ pub trait DecisionProbabilityBackend: Send + Sync {
     ) -> Result<ProbabilityResult, DecisionError> {
         self.evaluate_probability(request).await
     }
+
+    /// Look up the original operation without sampling again. A missing
+    /// receipt is inconclusive even if the original worker has disappeared.
+    async fn reconcile_probability_with_context(
+        &self,
+        _request: ProbabilityRequest,
+        context: ProbabilityRequestContext,
+    ) -> Result<ProbabilityResult, DecisionError> {
+        Err(DecisionError::OutcomeUnknown {
+            reason: "probability backend has no receipt lookup".into(),
+            retryable: false,
+            operation_id: context.idempotency_key,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

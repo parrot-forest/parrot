@@ -311,7 +311,8 @@ impl parrot_decision_core::DecisionProbabilityBackend for FsmProbabilityBackend 
             request.seed,
             request.max_samples,
         );
-        self.evaluate_with_context(request, context).await
+        self.evaluate_with_context(request, context, ProbabilityCall::Execute)
+            .await
     }
 
     async fn evaluate_probability_with_context(
@@ -319,8 +320,23 @@ impl parrot_decision_core::DecisionProbabilityBackend for FsmProbabilityBackend 
         request: parrot_decision_core::ProbabilityRequest,
         context: parrot_decision_core::ProbabilityRequestContext,
     ) -> Result<parrot_decision_core::ProbabilityResult, parrot_decision_core::DecisionError> {
-        self.evaluate_with_context(request, context).await
+        self.evaluate_with_context(request, context, ProbabilityCall::Execute)
+            .await
     }
+
+    async fn reconcile_probability_with_context(
+        &self,
+        request: parrot_decision_core::ProbabilityRequest,
+        context: parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<parrot_decision_core::ProbabilityResult, DecisionError> {
+        self.evaluate_with_context(request, context, ProbabilityCall::Reconcile)
+            .await
+    }
+}
+
+enum ProbabilityCall {
+    Execute,
+    Reconcile,
 }
 
 impl FsmProbabilityBackend {
@@ -328,6 +344,7 @@ impl FsmProbabilityBackend {
         &self,
         request: parrot_decision_core::ProbabilityRequest,
         context: parrot_decision_core::ProbabilityRequestContext,
+        call: ProbabilityCall,
     ) -> Result<parrot_decision_core::ProbabilityResult, parrot_decision_core::DecisionError> {
         if request.max_samples == 0 {
             return Err(parrot_decision_core::DecisionError::Probability(
@@ -360,36 +377,48 @@ impl FsmProbabilityBackend {
         }
         let admitted_samples = remaining_steps.min(sample_budget);
         budget.max_steps = budget.consumed_steps.saturating_add(admitted_samples);
-        let response = self
-            .backend
-            .execute(FsmRequest {
-                operation: FsmOperation::Distribution,
-                machine_id: self.machine_id.clone(),
-                definition_version: self.definition_version.clone(),
-                instance_id: if context.request_id.is_empty() {
-                    format!("decision:{}", request.policy_id)
-                } else {
-                    context.request_id.clone()
-                },
-                input: to_tagged_json(&request.input)
-                    .map_err(|error| parrot_decision_core::DecisionError::Probability(error.to_string()))?,
-                tenant_id: context.tenant_id,
-                trace_id: context.trace_id,
-                span_id: context.span_id,
-                deadline_unix_ms: context.deadline_unix_ms,
-                budget,
-                idempotency_key: operation_id.clone(),
-                metadata: serde_json::json!({
-                    "policy_id": request.policy_id,
-                    "policy_version": request.policy_version,
-                    "seed": request.seed,
-                    "max_samples": request.max_samples,
-                    "request_id": context.request_id,
-                    "replay_digest": context.replay_digest.clone().unwrap_or_else(|| format!("{}:{}", request.policy_id, request.policy_version)),
-                }),
-            })
-            .await
-            .map_err(|error| parrot_decision_core::DecisionError::Probability(error.to_string()))?;
+        let operation = FsmRequest {
+            operation: FsmOperation::Distribution,
+            machine_id: self.machine_id.clone(),
+            definition_version: self.definition_version.clone(),
+            instance_id: if context.request_id.is_empty() {
+                format!("decision:{}", request.policy_id)
+            } else {
+                context.request_id.clone()
+            },
+            input: to_tagged_json(&request.input).map_err(|error| {
+                parrot_decision_core::DecisionError::Probability(error.to_string())
+            })?,
+            tenant_id: context.tenant_id,
+            trace_id: context.trace_id,
+            span_id: context.span_id,
+            deadline_unix_ms: context.deadline_unix_ms,
+            budget,
+            idempotency_key: operation_id.clone(),
+            metadata: serde_json::json!({
+                "policy_id": request.policy_id,
+                "policy_version": request.policy_version,
+                "seed": request.seed,
+                "max_samples": request.max_samples,
+                "request_id": context.request_id,
+                "replay_digest": context.replay_digest.clone().unwrap_or_else(|| format!("{}:{}", request.policy_id, request.policy_version)),
+            }),
+        };
+        let response = match call {
+            ProbabilityCall::Execute => self.backend.execute(operation).await,
+            ProbabilityCall::Reconcile => match self.backend.reconcile(&operation).await {
+                Ok(Some(receipt)) if receipt.confirms(&operation) => Ok(receipt),
+                Err(error @ FsmAdapterError::Configuration(_)) => Err(error),
+                _ => {
+                    return Err(DecisionError::OutcomeUnknown {
+                        reason: "no matching FSM probability receipt".into(),
+                        retryable: true,
+                        operation_id: Some(operation_id),
+                    })
+                }
+            },
+        }
+        .map_err(|error| DecisionError::Probability(error.to_string()))?;
         if response.unknown {
             return Err(parrot_decision_core::DecisionError::OutcomeUnknown {
                 reason: "FSM probability operation accepted but completion is unknown".into(),
@@ -535,6 +564,9 @@ impl DurableFsmBackend {
         lease: &IdempotencyLease,
         response: FsmResponse,
     ) -> Result<FsmResponse, FsmAdapterError> {
+        if !response.valid_accounting(request) {
+            return Ok(Self::unknown(request, "invalid FSM probability receipt"));
+        }
         let result = Self::encode_response(&response)?;
         if let Some(ttl_ms) = self.lease_ttl_ms {
             if self.idempotency.renew_lease(lease, ttl_ms).await.is_err() {
@@ -646,7 +678,11 @@ impl DurableFsmBackend {
                 "legacy result without a request digest requires reconciliation",
             ));
         }
-        Self::decode_response(result)
+        let response = Self::decode_response(result)?;
+        if !response.valid_accounting(request) {
+            return Ok(Self::unknown(request, "invalid stored probability receipt"));
+        }
+        Ok(response)
     }
 
     async fn record_dispatch(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
@@ -688,6 +724,30 @@ impl DurableFsmBackend {
             samples: None,
             replay_digest: None,
         }
+    }
+
+    /// Reads a completed operation without claiming a lease or contacting
+    /// the engine. A remote status endpoint must authorize the tenant before
+    /// invoking this method. An absent result is not evidence of non-delivery.
+    pub async fn lookup_terminal(
+        &self,
+        request: &FsmRequest,
+    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+        if request.idempotency_key.trim().is_empty() {
+            return Err(FsmAdapterError::Configuration(
+                "durable FSM backend requires a non-empty idempotency key".into(),
+            ));
+        }
+        let Some(result) = self
+            .idempotency
+            .get(&self.key(request))
+            .await
+            .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let response = self.replay(request, result).await?;
+        Ok(response.confirms(request).then_some(response))
     }
 
     /// Reconciles an operation whose original worker reported `unknown`.
@@ -733,7 +793,7 @@ impl DurableFsmBackend {
             .with_renewal(&lease, self.inner.reconcile(request))
             .await;
         match result {
-            Ok(Ok(Some(response))) if !response.unknown => {
+            Ok(Ok(Some(response))) if response.confirms(request) => {
                 self.persist_terminal(request, &lease, response).await
             }
             Err(_) => Ok(Self::unknown(request, "FSM reconciliation lost its lease")),
@@ -741,9 +801,42 @@ impl DurableFsmBackend {
                 // Reconciliation only reads the ledger. An inconclusive lookup
                 // can safely release its own lease for the next pass.
                 let _ = self.idempotency.release_lease(&lease).await;
-                Ok(other?.unwrap_or_else(|| Self::unknown(request, "no terminal FSM result")))
+                other?;
+                Ok(Self::unknown(request, "no matching terminal FSM result"))
             }
         }
+    }
+}
+
+impl FsmResponse {
+    // Legacy synchronous engines can omit accounting. Explicit fields must
+    // agree before caching, otherwise a bad response poisons every replay.
+    fn valid_accounting(&self, request: &FsmRequest) -> bool {
+        if request.operation != FsmOperation::Distribution
+            || request.metadata.get("policy_id").is_none()
+        {
+            return true;
+        }
+        self.operation_id
+            .as_ref()
+            .is_none_or(|id| id == &request.idempotency_key)
+            && self
+                .seed
+                .is_none_or(|seed| Some(seed) == request.metadata["seed"].as_u64())
+            && self
+                .samples
+                .is_none_or(|n| n > 0 && n <= request.budget.steps_remaining())
+            && self
+                .replay_digest
+                .as_ref()
+                .is_none_or(|id| !id.trim().is_empty())
+            && from_tagged_json(&self.output).is_ok()
+    }
+
+    fn confirms(&self, request: &FsmRequest) -> bool {
+        !self.unknown
+            && self.operation_id.as_ref() == Some(&request.idempotency_key)
+            && self.valid_accounting(request)
     }
 }
 
@@ -837,7 +930,8 @@ pub trait FsmBackend: Send + Sync {
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError>;
 
     /// Returns a terminal response from an operation ledger, if one is
-    /// available. Implementations must not execute a new side effect here.
+    /// available. Echo the original idempotency key as the operation ID.
+    /// Implementations must not execute a new side effect here.
     /// The default keeps existing backends source compatible and leaves the
     /// operation Unknown for a later recovery pass.
     async fn reconcile(
@@ -2374,7 +2468,11 @@ mod tests {
             }
             Ok(Some(FsmResponse {
                 output: serde_json::json!({"$type":"text","value":"recovered"}),
-                operation_id: Some(request.idempotency_key.clone()),
+                operation_id: match attempt {
+                    1 => None,
+                    2 => Some("unrelated".into()),
+                    _ => Some(request.idempotency_key.clone()),
+                },
                 unknown: false,
                 seed: Some(13),
                 samples: Some(1),
@@ -2490,11 +2588,123 @@ mod tests {
         };
         assert!(backend.execute(request.clone()).await.unwrap().unknown);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        assert!(backend.reconcile(&request).await.unwrap().unknown);
+        for _ in 0..3 {
+            let inconclusive = backend.reconcile(&request).await.unwrap();
+            assert!(inconclusive.unknown);
+            assert_eq!(
+                inconclusive.operation_id.as_ref(),
+                Some(&request.idempotency_key)
+            );
+            assert!(backend.lookup_terminal(&request).await.unwrap().is_none());
+        }
         let recovered = backend.reconcile(&request).await.unwrap();
         assert!(!recovered.unknown);
         assert_eq!(recovered.output["value"], "recovered");
-        assert_eq!(inner.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.lookup_terminal(&request).await.unwrap(),
+            Some(recovered)
+        );
+        assert_eq!(inner.attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio_orchestration::test]
+    async fn invalid_probability_receipts_do_not_poison_the_terminal_ledger() {
+        let mut request = FsmRequest {
+            operation: FsmOperation::Distribution,
+            machine_id: "orders".into(),
+            definition_version: "v1".into(),
+            instance_id: "request-1".into(),
+            tenant_id: "tenant".into(),
+            trace_id: "trace".into(),
+            span_id: "span".into(),
+            deadline_unix_ms: None,
+            input: serde_json::json!({"$type":"null"}),
+            budget: BudgetSnapshot::new(2, 1000),
+            metadata: serde_json::json!({"seed":11, "policy_id":"credit"}),
+            idempotency_key: "operation".into(),
+        };
+        let good = ReconciliationBackend
+            .reconcile(&request)
+            .await
+            .unwrap()
+            .unwrap();
+        for bad in [
+            FsmResponse {
+                seed: Some(12),
+                ..good.clone()
+            },
+            FsmResponse {
+                samples: Some(0),
+                ..good.clone()
+            },
+            FsmResponse {
+                samples: Some(3),
+                ..good.clone()
+            },
+            FsmResponse {
+                output: Value::Null,
+                ..good.clone()
+            },
+            FsmResponse {
+                replay_digest: Some(" ".into()),
+                ..good.clone()
+            },
+            FsmResponse {
+                operation_id: Some("foreign".into()),
+                ..good.clone()
+            },
+        ] {
+            let store = Arc::new(parrot_orchestration_runtime::MemoryIdempotencyStore::default());
+            let backend = DurableFsmBackend::new(
+                Arc::new(FnFsmBackend::new(move |_| {
+                    std::future::ready(Ok(bad.clone()))
+                })),
+                store.clone(),
+                "decision",
+            );
+            assert!(backend.execute(request.clone()).await.unwrap().unknown);
+            assert!(store.get(&backend.key(&request)).await.unwrap().is_none());
+            assert!(backend.admitted(&request).await.unwrap());
+        }
+        let backend = DurableFsmBackend::new(
+            Arc::new(FnFsmBackend::new(move |_| {
+                std::future::ready(Ok(good.clone()))
+            })),
+            Arc::new(parrot_orchestration_runtime::MemoryIdempotencyStore::default()),
+            "decision",
+        );
+        let result = backend.execute(request.clone()).await.unwrap();
+        assert!(!result.unknown);
+        assert_eq!(
+            backend.lookup_terminal(&request).await.unwrap(),
+            Some(result)
+        );
+        request.tenant_id = "different".into();
+        assert!(backend.lookup_terminal(&request).await.unwrap().is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn unsupported_probability_lookup_never_calls_execute() {
+        let backend = FnFsmBackend::new(|_: FsmRequest| async { panic!("unexpected execution") });
+        let policy = FsmProbabilityBackend::new(Arc::new(backend), "orders", "v1");
+        let error = policy
+            .reconcile_probability_with_context(
+                parrot_decision_core::ProbabilityRequest {
+                    policy_id: "credit".into(),
+                    policy_version: "v1".into(),
+                    input: OrchestrationValue::Null,
+                    seed: None,
+                    max_samples: 1,
+                },
+                parrot_decision_core::ProbabilityRequestContext::for_policy(
+                    "credit", "v1", None, 1,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DecisionError::OutcomeUnknown { operation_id: Some(id), .. } if id == "credit:v1:None")
+        );
     }
 
     #[tokio_orchestration::test]

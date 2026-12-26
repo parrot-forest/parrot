@@ -23,7 +23,11 @@ mod tests {
         NodeSpec, OrchestrationValue, RunState, SchemaDescriptor, SchemaKind, SchemaSource,
         TraceContext,
     };
-    use parrot_orchestration_fsm_adapter::{DynEngineBackend, FsmNode, FsmProbabilityBackend};
+    use parrot_orchestration_durable::FileIdempotencyStore;
+    use parrot_orchestration_fsm_adapter::{
+        DurableFsmBackend, DynEngineBackend, FnFsmBackend, FsmAdapterError, FsmBackend, FsmNode,
+        FsmOperation, FsmProbabilityBackend, FsmRequest, FsmResponse,
+    };
     use parrot_orchestration_runtime::NodeExecutor;
     use parrot_remote::{
         tls::TlsConfig, LocalLookup, NodeAddr, RemoteActorRef, RemoteActorSystem, RemoteConfig,
@@ -40,6 +44,9 @@ mod tests {
     use std::time::Duration;
 
     const TARGET_ID: &str = "parrot-fsm-process-target";
+    const EVALUATE: &str = "decision.distribution.execute.v1";
+    const LOOKUP: &str = "decision.distribution.lookup.v1";
+    const RECEIPT: &str = "decision.distribution.receipt.v1";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     enum State {
@@ -102,10 +109,30 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     struct Gateway {
         actor: ThreadActorRef<FsmServiceActor>,
         ledger: PathBuf,
+        definition_version: String,
+        decisions: Arc<DurableFsmBackend>,
+    }
+
+    impl std::fmt::Debug for Gateway {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Gateway")
+                .field("actor", &self.actor)
+                .finish_non_exhaustive()
+        }
+    }
+
+    fn record(root: &Path, kind: &str) {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.with_extension("calls"))
+            .unwrap();
+        writeln!(file, "{kind}").unwrap();
+        file.sync_data().unwrap();
     }
 
     #[derive(
@@ -139,6 +166,50 @@ mod tests {
     }
 
     impl Gateway {
+        async fn decision(&self, envelope: &RemoteFsmEnvelope) -> ActorResult<BoxedMessage> {
+            let request: FsmRequest = serde_json::from_slice(&envelope.payload)
+                .map_err(|error| ActorError::MessageHandlingError(error.to_string()))?;
+            if request.tenant_id != "tenant-a"
+                || request.machine_id != "orders"
+                || request.definition_version != self.definition_version
+                || request.operation != FsmOperation::Distribution
+            {
+                return Err(ActorError::MessageHandlingError(
+                    "unauthorized FSM route".into(),
+                ));
+            }
+            let id = request.idempotency_key.clone();
+            let receipt = match envelope.type_key.as_str() {
+                LOOKUP => {
+                    record(&self.ledger, "lookup");
+                    self.decisions.lookup_terminal(&request).await
+                }
+                EVALUATE => {
+                    record(&self.ledger, "dispatch");
+                    let result = self.decisions.execute(request).await;
+                    if matches!(&result, Ok(r) if !r.unknown)
+                        && std::env::var("PARROT_FSM_CRASH").as_deref() == Ok("after-commit")
+                    {
+                        std::process::exit(72);
+                    }
+                    result.map(Some)
+                }
+                _ => {
+                    return Err(ActorError::MessageHandlingError(
+                        "invalid ledger operation".into(),
+                    ))
+                }
+            }
+            .map_err(|error| ActorError::MessageHandlingError(error.to_string()))?;
+            Ok(Box::new(RemoteFsmReply {
+                type_key: RECEIPT.into(),
+                payload: serde_json::to_vec(&receipt).unwrap(),
+                correlation_id: Some(id),
+                reply_to: None,
+                error: None,
+            }))
+        }
+
         async fn forward(&self, request: FsmWireRequest) -> ActorResult<BoxedMessage> {
             let key = operation_key(&request);
             let existing = fs::read_to_string(&self.ledger).unwrap_or_default();
@@ -200,6 +271,9 @@ mod tests {
                 let envelope = message.downcast::<RemoteFsmEnvelope>().map_err(|_| {
                     ActorError::MessageHandlingError("unexpected remote FSM message".into())
                 })?;
+                if matches!(envelope.type_key.as_str(), EVALUATE | LOOKUP) {
+                    return self.decision(&envelope).await;
+                }
                 self.forward(FsmWireRequest {
                     type_key: envelope.type_key,
                     payload: envelope.payload,
@@ -305,6 +379,64 @@ mod tests {
         )
     }
 
+    struct RemoteDecision(RemoteActorRef);
+
+    impl RemoteDecision {
+        async fn call(
+            &self,
+            kind: &str,
+            request: &FsmRequest,
+        ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+            let message = RemoteFsmEnvelope {
+                type_key: kind.into(),
+                payload: serde_json::to_vec(request)
+                    .map_err(|e| FsmAdapterError::Conversion(e.to_string()))?,
+                trace_parent: None,
+            };
+            let Ok(Ok(reply)) =
+                tokio::time::timeout(Duration::from_secs(3), self.0.send(Box::new(message))).await
+            else {
+                return Ok(None);
+            };
+            let Ok(reply) = reply.downcast::<RemoteFsmReply>() else {
+                return Ok(None);
+            };
+            if reply.type_key != RECEIPT
+                || reply.error.is_some()
+                || reply.correlation_id.as_ref() != Some(&request.idempotency_key)
+            {
+                return Ok(None);
+            }
+            Ok(
+                serde_json::from_slice::<Option<FsmResponse>>(&reply.payload)
+                    .ok()
+                    .flatten()
+                    .filter(|r| r.operation_id.as_ref() == Some(&request.idempotency_key)),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl FsmBackend for RemoteDecision {
+        async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+            Ok(self.call(EVALUATE, &request).await?.unwrap_or(FsmResponse {
+                operation_id: Some(request.idempotency_key),
+                output: Value::Null,
+                unknown: true,
+                seed: None,
+                samples: None,
+                replay_digest: None,
+            }))
+        }
+
+        async fn reconcile(
+            &self,
+            request: &FsmRequest,
+        ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+            self.call(LOOKUP, request).await
+        }
+    }
+
     fn tls_paths(root: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf) {
         (
             root.join(format!("{name}.cert.pem")),
@@ -342,6 +474,14 @@ mod tests {
     }
 
     fn spawn_target(root: &Path, generation: usize) -> (Child, std::net::SocketAddr) {
+        spawn_fault_target(root, generation, "")
+    }
+
+    fn spawn_fault_target(
+        root: &Path,
+        generation: usize,
+        crash: &str,
+    ) -> (Child, std::net::SocketAddr) {
         let (ready, ledger) = paths(root, generation);
         let (cert, key, ca) = tls_paths(root, TARGET_ID);
         let state_root = root.join("fsm-state");
@@ -350,6 +490,7 @@ mod tests {
             .arg("tests::fsm_process_child")
             .arg("--nocapture")
             .env("PARROT_FSM_PROCESS_CHILD", "1")
+            .env("PARROT_FSM_CRASH", crash)
             .env("PARROT_FSM_PROCESS_READY", &ready)
             .env("PARROT_FSM_PROCESS_LEDGER", &ledger)
             .env("PARROT_FSM_PROCESS_CERT", &cert)
@@ -541,12 +682,7 @@ mod tests {
         let _ = child_two.wait();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn decision_recomputes_exact_distribution_after_actor_restart() {
-        use parrot_orchestration_durable::FileIdempotencyStore;
-        use parrot_orchestration_fsm_adapter::DurableFsmBackend;
-        let root = tempfile::tempdir().unwrap();
-        create_tls_material(root.path());
+    fn credit_request() -> (ProbabilityRequest, ProbabilityRequestContext) {
         let request = ProbabilityRequest {
             policy_id: "credit".into(),
             policy_version: "v7".into(),
@@ -570,6 +706,14 @@ mod tests {
         let mut ctx = ProbabilityRequestContext::for_policy("credit", "v7", Some(41), 3);
         ctx.tenant_id = "tenant-a".into();
         ctx.budget.consumed_steps = 1;
+        (request, ctx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_recomputes_exact_distribution_after_actor_restart() {
+        let root = tempfile::tempdir().unwrap();
+        create_tls_material(root.path());
+        let (request, ctx) = credit_request();
         let mut previous = None;
         for generation in 1..=2 {
             let (child, addr) = spawn_target(root.path(), generation);
@@ -680,6 +824,136 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_recovers_lost_receipt_without_reexecuting_after_target_exit() {
+        use parrot_decision_core::DecisionError;
+        for (fault, exit_code) in [("before-compute", 71), ("after-commit", 72)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            create_tls_material(root);
+            let version = engine(&root.join("local"))
+                .definition()
+                .definition_version()
+                .to_owned();
+            let (request, mut ctx) = credit_request();
+            ctx.idempotency_key = Some("receipt-1".into());
+            ctx.request_id = "run-1".into();
+            let open = |remote: RemoteActorRef| {
+                let ledger = FileIdempotencyStore::new(root.join("client")).with_lease_ttl_ms(500);
+                FsmProbabilityBackend::new(
+                    Arc::new(DurableFsmBackend::new(
+                        Arc::new(RemoteDecision(remote)),
+                        Arc::new(ledger),
+                        "credit",
+                    )),
+                    "orders",
+                    &version,
+                )
+            };
+            let unknown = |error| {
+                assert!(
+                    matches!(error, DecisionError::OutcomeUnknown {
+                operation_id: Some(ref id), ..
+            } if id == "receipt-1"),
+                    "expected unknown, got {error:?}"
+                )
+            };
+            let uri = format!("parrot://{TARGET_ID}/user/parrot-fsm");
+            let (child, addr) = spawn_fault_target(root, 1, fault);
+            let mut target = Target(child);
+            let first = source(1, addr, root).await;
+            let policy = open(first.remote_ref(&uri).unwrap());
+            unknown(
+                policy
+                    .evaluate_probability_with_context(request.clone(), ctx.clone())
+                    .await
+                    .unwrap_err(),
+            );
+            let status = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(status) = target.0.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("target did not reach fault point");
+            assert_eq!(status.code(), Some(exit_code));
+            first.shutdown().await.unwrap();
+            drop(policy);
+            drop(target);
+            let (child, addr) = spawn_target(root, 2);
+            let target = Target(child);
+            let second = source(2, addr, root).await;
+            let remote = second.remote_ref(&uri).unwrap();
+            let a = open(remote.clone());
+            let b = open(remote.clone());
+            tokio::time::sleep(Duration::from_millis(530)).await;
+            // Even an ordinary retry after the client lease expires must not dispatch.
+            unknown(
+                a.evaluate_probability_with_context(request.clone(), ctx.clone())
+                    .await
+                    .unwrap_err(),
+            );
+            let mut different = request.clone();
+            different.policy_version = "v8".into();
+            assert!(matches!(
+                a.reconcile_probability_with_context(different, ctx.clone()).await,
+                Err(DecisionError::Probability(message)) if message.contains("different request")
+            ));
+            ctx.trace_id = "new-trace".into();
+            let (one, two) = tokio::join!(
+                a.reconcile_probability_with_context(request.clone(), ctx.clone()),
+                b.reconcile_probability_with_context(request.clone(), ctx.clone())
+            );
+            let mut recovered = None;
+            for result in [one, two] {
+                match result {
+                    Err(e) => unknown(e),
+                    Ok(r) => {
+                        if let Some(previous) = &recovered {
+                            assert_eq!(&r, previous);
+                        }
+                        recovered = Some(r);
+                    }
+                }
+            }
+            second.shutdown().await.unwrap();
+            drop(target);
+            let offline = open(remote);
+            let replay = offline
+                .reconcile_probability_with_context(request.clone(), ctx.clone())
+                .await;
+            if fault == "after-commit" {
+                let answer =
+                    recovered.expect("one recovery worker must observe the committed receipt");
+                assert_eq!(answer.samples, 1);
+                assert_eq!(answer.seed, Some(41));
+                assert!(answer.replay_digest.starts_with("fsm-distribution:v1:"));
+                assert_eq!(replay.unwrap(), answer);
+                assert_eq!(
+                    offline
+                        .evaluate_probability_with_context(request, ctx)
+                        .await
+                        .unwrap(),
+                    answer
+                );
+            } else {
+                assert!(recovered.is_none());
+                unknown(replay.unwrap_err());
+            }
+            let calls = fs::read_to_string(root.join("fsm-ledger.calls")).unwrap();
+            let count = |name: &str| calls.lines().filter(|line| *line == name).count();
+            assert_eq!(count("dispatch"), 1);
+            assert_eq!(count("entered"), 1);
+            assert!(count("lookup") >= 1);
+            if fault == "after-commit" {
+                assert_eq!(count("lookup"), 1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fsm_process_child() {
         let (Some(ready), Some(ledger)) = (
             std::env::var_os("PARROT_FSM_PROCESS_READY"),
@@ -691,7 +965,27 @@ mod tests {
         let state_root = PathBuf::from(
             std::env::var_os("PARROT_FSM_PROCESS_STATE_ROOT").expect("FSM state root"),
         );
-        registry.register(engine(&state_root));
+        let machine = registry.register(engine(&state_root));
+        let definition_version = machine.definition_version().to_owned();
+        let ledger = PathBuf::from(ledger);
+        let journal = ledger.with_extension("decisions");
+        let calls = ledger.clone();
+        let compute = Arc::new(DynEngineBackend::new(machine));
+        let decisions = Arc::new(DurableFsmBackend::new(
+            Arc::new(FnFsmBackend::new(move |request: FsmRequest| {
+                let compute = compute.clone();
+                let calls = calls.clone();
+                async move {
+                    record(&calls, "entered");
+                    if std::env::var("PARROT_FSM_CRASH").as_deref() == Ok("before-compute") {
+                        std::process::exit(71);
+                    }
+                    compute.execute(request).await
+                }
+            })),
+            Arc::new(FileIdempotencyStore::new(journal)),
+            "target",
+        ));
         let thread_system = ThreadActorSystem::shared(Default::default());
         let actor = thread_system
             .spawn_at(
@@ -716,7 +1010,9 @@ mod tests {
             ),
             Arc::new(Gateway {
                 actor,
-                ledger: PathBuf::from(ledger),
+                ledger,
+                definition_version,
+                decisions,
             }),
         )
         .expect("FSM target remote system");
