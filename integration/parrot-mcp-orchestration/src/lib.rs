@@ -2,7 +2,7 @@
 
 //! External MCP consumer/conformance fixture for Decision facts.
 //!
-//! The fixture uses the public `HttpTransport` and `McpSession` APIs against a
+//! The fixture uses the public typed and JSON-RPC transports with `McpSession` against a
 //! real loopback HTTP server. It deliberately keeps the MCP session in the
 //! existing Agent crate and only uses the orchestration adapter for value and
 //! Unknown projection.
@@ -27,6 +27,10 @@ struct HttpFixture {
 }
 
 async fn read_http_json(stream: &mut TcpStream) -> Option<McpRequest> {
+    serde_json::from_slice(&read_body(stream).await?).ok()
+}
+
+async fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 1024];
     let body_start;
@@ -62,7 +66,7 @@ async fn read_http_json(stream: &mut TcpStream) -> Option<McpRequest> {
             return None;
         }
     }
-    serde_json::from_slice(&bytes[body_start..body_start + content_length]).ok()
+    Some(bytes[body_start..body_start + content_length].to_vec())
 }
 
 async fn serve_connection(mut stream: TcpStream, fixture: Arc<HttpFixture>) {
@@ -98,6 +102,10 @@ async fn serve_connection(mut stream: TcpStream, fixture: Arc<HttpFixture>) {
 
 async fn send_response(stream: &mut TcpStream, response: McpResponse) {
     let body = serde_json::to_vec(&response).expect("encode MCP response");
+    send_body(stream, body).await;
+}
+
+async fn send_body(stream: &mut TcpStream, body: Vec<u8>) {
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

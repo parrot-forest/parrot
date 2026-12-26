@@ -1,8 +1,9 @@
 use super::*;
-use parrot_agent_mcp::McpSession;
+use parrot_agent_mcp::{McpSession, McpTransport, StreamableHttpTransport};
 use parrot_decision_core::{DecisionOutcome, FactGateway, ProviderFactGateway};
 use parrot_orchestration_durable::FileDurableServiceStore;
 use parrot_orchestration_runtime::DurableNamespace;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,17 +14,20 @@ const PHASE: &str = "PARROT_MCP_FACT_TEST_PHASE";
 async fn run_consumer(root: &Path, endpoint: &str, phase: &str) {
     let scope = DurableNamespace::new("decision", "test", "tenant-a", "run-1");
     let events = Arc::new(FileDurableServiceStore::new_scoped(root, &scope));
-    let source = if phase == "offline" {
-        McpFactProvider::new(
-            Arc::new(tokio::sync::Mutex::new(McpSession::new(
-                HttpTransport::new(endpoint, None).unwrap(),
-            ))),
-            "remote-mcp",
-        )
+    let rpc = endpoint.ends_with("/rpc");
+    let transport: Box<dyn McpTransport> = if rpc {
+        Box::new(StreamableHttpTransport::new(endpoint, None).unwrap())
     } else {
-        provider(endpoint).await
+        Box::new(HttpTransport::new(endpoint, None).unwrap())
     };
-    let source = source
+    let mut session = McpSession::new(transport);
+    if phase != "offline" {
+        session
+            .initialize("2025-06-18", McpCapabilities::default())
+            .await
+            .unwrap();
+    }
+    let source = McpFactProvider::new(Arc::new(tokio::sync::Mutex::new(session)), "remote-mcp")
         .with_durable_recovery(
             events,
             scope,
@@ -42,7 +46,17 @@ async fn run_consumer(root: &Path, endpoint: &str, phase: &str) {
             let DecisionOutcome::Decided { result, .. } = result else {
                 panic!("unexpected result: {result:?}")
             };
-            assert_eq!(result.output, OrchestrationValue::Bytes(vec![0, 255, 1]));
+            if rpc {
+                assert_eq!(
+                    result.output,
+                    OrchestrationValue::Map(BTreeMap::from([
+                        ("$bytes".into(), OrchestrationValue::text("untrusted")),
+                        ("score".into(), OrchestrationValue::Integer(7)),
+                    ]))
+                );
+            } else {
+                assert_eq!(result.output, OrchestrationValue::Bytes(vec![0, 255, 1]));
+            }
             assert_eq!(result.explanation.policy_version, "profile-v3");
         }
         _ => panic!("invalid recovery phase"),
@@ -55,7 +69,11 @@ async fn consumer(root: &Path, endpoint: &str, phase: &str) {
         tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "recovery::restart_queries_status_then_replays_offline",
+                if endpoint.ends_with("/rpc") {
+                    "recovery::json_rpc_restart_queries_status_then_replays_offline"
+                } else {
+                    "recovery::restart_queries_status_then_replays_offline"
+                },
                 "--nocapture",
             ])
             .env(ROOT, root)
@@ -150,5 +168,72 @@ async fn restart_queries_status_then_replays_offline() {
         .unwrap()
         .unwrap();
     assert_eq!(calls, ["customer_profile", "profile_status"]);
+    consumer(root.path(), &endpoint, "offline").await;
+}
+
+#[tokio::test]
+async fn json_rpc_restart_queries_status_then_replays_offline() {
+    if let Some(root) = std::env::var_os(ROOT) {
+        let phase = std::env::var(PHASE).unwrap();
+        run_consumer(Path::new(&root), &std::env::var(ENDPOINT).unwrap(), &phase).await;
+        println!("FINISHED {phase}");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/rpc", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut operation = None;
+        for method in ["initialize", "notifications/initialized", "tools/call"]
+            .into_iter()
+            .cycle()
+            .take(6)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let message: Value =
+                serde_json::from_slice(&read_body(&mut stream).await.unwrap()).unwrap();
+            assert_eq!(message["jsonrpc"], "2.0");
+            assert_eq!(message["method"], method);
+            let params = &message["params"];
+            let result = match method {
+                "initialize" => {
+                    json!({"protocolVersion":params["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
+                }
+                "notifications/initialized" => {
+                    assert!(message.get("id").is_none());
+                    stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+                "tools/call" => {
+                    let args = &params["arguments"];
+                    assert_eq!(args["tenant_id"], "tenant-a");
+                    assert_eq!(args["original_request_id"], "initial");
+                    if operation.is_none() {
+                        assert_eq!(params["name"], "customer_profile");
+                        operation = Some(args["operation_id"].as_str().unwrap().to_owned());
+                        continue; // Accepted by the service, no response reaches the client.
+                    }
+                    assert_eq!(params["name"], "profile_status");
+                    assert_eq!(args["operation_id"], operation.as_deref().unwrap());
+                    assert_eq!(args["request_id"], "recover");
+                    json!({"content":[],"structuredContent":{"operation_id":operation,"status":"completed","source_version":"profile-v3","value":{"$bytes":"untrusted","score":7}}})
+                }
+                _ => unreachable!(),
+            };
+            send_body(
+                &mut stream,
+                json!({"jsonrpc":"2.0","id":message["id"],"result":result})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await;
+        }
+    });
+    consumer(root.path(), &endpoint, "initial").await;
+    consumer(root.path(), &endpoint, "recover").await;
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     consumer(root.path(), &endpoint, "offline").await;
 }

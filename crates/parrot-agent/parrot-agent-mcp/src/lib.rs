@@ -19,6 +19,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, Duration};
 
+mod streamable;
+pub use streamable::{McpPeerHandler, StreamableHttpTransport};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCapabilities {
     pub tools: bool,
@@ -294,7 +297,7 @@ impl McpTransport for StdioTransport {
     }
 }
 
-/// MCP Streamable HTTP transport. SSE responses are accepted as data lines.
+/// Legacy typed Parrot HTTP wire format. Use [`StreamableHttpTransport`] for JSON-RPC.
 pub struct HttpTransport {
     client: reqwest::Client,
     endpoint: reqwest::Url,
@@ -304,11 +307,17 @@ impl HttpTransport {
     pub fn new(endpoint: &str, token: Option<String>) -> Result<Self, McpError> {
         let endpoint =
             reqwest::Url::parse(endpoint).map_err(|e| McpError::Protocol(e.to_string()))?;
-        if endpoint.scheme() != "https" && !matches!(endpoint.host_str(), Some("127.0.0.1" | "::1"))
+        if !(endpoint.scheme() == "https"
+            || (endpoint.scheme() == "http"
+                && matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]"))))
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
         {
             return Err(McpError::Protocol("HTTPS required".into()));
         }
         let client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| McpError::Protocol(e.to_string()))?;

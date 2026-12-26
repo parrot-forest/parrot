@@ -909,6 +909,7 @@ name = "parrot-agent-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "parrot-agent-core",
  "parrot-agent-provider-api",
  "parrot-api",
