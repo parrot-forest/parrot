@@ -18,7 +18,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::process::{Child, Command};
 
@@ -122,9 +122,161 @@ mod tests {
         let _ = child.wait().await;
     }
 
+    fn audit_client(endpoint: &str) -> Arc<DurableServiceClient<TcpDurableServiceTransport>> {
+        Arc::new(DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(endpoint)),
+            DurableNamespace::new(APP, RUNTIME, TENANT, ""),
+        ))
+    }
+
+    fn audit_record() -> parrot_decision_core::DecisionAuditRecord {
+        parrot_decision_core::DecisionAuditRecord {
+            tenant_id: TENANT.into(),
+            trace_id: "trace".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy digest".into(),
+            input_digest: "input digest".into(),
+            output_digest: "output digest".into(),
+            snapshot_digest: None,
+            redacted_fields: vec!["email".into()],
+            logical_time: 42,
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_cursor_serializes_two_clients_and_recovers_lost_ack() {
+        use parrot_decision_runtime::{
+            DecisionAuditCursorStore, DecisionAuditError, DurableDecisionAuditCursorStore,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let open = |addr: &str| {
+            DurableDecisionAuditCursorStore::new(audit_client(addr), TENANT, "export").unwrap()
+        };
+        let position = |offset| {
+            Some(EventCursor {
+                run_id: RUN.into(),
+                offset,
+            })
+        };
+        let (a, b) = (open(&endpoint), open(&endpoint));
+        let (left, right) = tokio::join!(
+            a.compare_and_set(RUN, None, position(1)),
+            b.compare_and_set(RUN, None, position(1))
+        );
+        assert!(matches!(
+            (left, right),
+            (Ok(()), Err(DecisionAuditError::Store(_)))
+                | (Err(DecisionAuditError::Store(_)), Ok(()))
+        ));
+        let (proxy, lost) = lose_commit_ack(endpoint, 1).await;
+        let result = open(&proxy)
+            .compare_and_set(RUN, position(1), position(2))
+            .await;
+        let request = tokio::time::timeout(Duration::from_secs(5), lost)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(DecisionAuditError::Unknown { operation_id, .. }) if operation_id == request)
+        );
+        stop(&mut child).await;
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let recovered = open(&endpoint);
+        assert_eq!(recovered.load(RUN).await.unwrap(), position(2));
+        assert!(recovered
+            .compare_and_set(RUN, position(1), position(3))
+            .await
+            .is_err());
+        recovered
+            .compare_and_set(RUN, position(2), position(3))
+            .await
+            .unwrap();
+        assert_eq!(recovered.load(RUN).await.unwrap(), position(3));
+        stop(&mut child).await;
+    }
+
+    #[tokio::test]
+    async fn audit_cursor_resumes_incremental_signed_export_after_restart() {
+        use parrot_decision_runtime::{
+            DecisionAuditCursorStore, DecisionAuditSink, DurableDecisionAuditCursorStore,
+            DurableDecisionAuditPublisher, EventStoreDecisionAuditExporter,
+            EventStoreDecisionAuditSink, HmacSha256DecisionAuditSigner,
+            SigningDecisionAuditPublisher,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let start = |endpoint: &str| {
+            let client = audit_client(endpoint);
+            let cursor =
+                DurableDecisionAuditCursorStore::new(client.clone(), TENANT, "audit").unwrap();
+            let key = Arc::new(HmacSha256DecisionAuditSigner::new("test", b"fixture key").unwrap());
+            let publisher = Arc::new(
+                DurableDecisionAuditPublisher::new(client.clone(), TENANT, key.clone()).unwrap(),
+            );
+            let signed = Arc::new(SigningDecisionAuditPublisher::new(publisher.clone(), key));
+            let exporter = EventStoreDecisionAuditExporter::new(client.clone(), signed);
+            let sink = EventStoreDecisionAuditSink::new(client, RUN, None, None);
+            (cursor, publisher, exporter, sink)
+        };
+        let (cursor, publisher, exporter, sink) = start(&endpoint);
+        audit_client(&endpoint).append(event("skip")).await.unwrap();
+        sink.append(audit_record()).await.unwrap();
+        let first = exporter
+            .export_page_with_cursor_store(RUN, &cursor, 8)
+            .await
+            .unwrap();
+        assert_eq!((first.exported, first.next), (1, None));
+        let events = audit_client(&endpoint).read(RUN).await.unwrap();
+        assert_eq!(
+            publisher
+                .load(&events[1].event_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            audit_record()
+        );
+        stop(&mut child).await;
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let (cursor, publisher, exporter, sink) = start(&endpoint);
+        assert_eq!(cursor.load(RUN).await.unwrap().unwrap().offset, 2);
+        assert_eq!(
+            exporter
+                .export_page_with_cursor_store(RUN, &cursor, 8)
+                .await
+                .unwrap()
+                .exported,
+            0
+        );
+        let mut next = audit_record();
+        next.logical_time += 1;
+        sink.append(next.clone()).await.unwrap();
+        assert_eq!(
+            exporter
+                .export_page_with_cursor_store(RUN, &cursor, 8)
+                .await
+                .unwrap()
+                .exported,
+            1
+        );
+        let events = audit_client(&endpoint).read(RUN).await.unwrap();
+        assert_eq!(
+            publisher
+                .load(&events[2].event_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            next
+        );
+        assert_eq!(cursor.load(RUN).await.unwrap().unwrap().offset, 3);
+        stop(&mut child).await;
+    }
+
     #[tokio::test]
     async fn signed_audit_survives_restart_and_rejects_key_or_record_replacement() {
-        use parrot_decision_core::DecisionAuditRecord;
         use parrot_decision_runtime::{
             DecisionAuditError, DecisionAuditSigner, DurableDecisionAuditPublisher,
             HmacSha256DecisionAuditSigner as Signer, SignedDecisionAuditPublisher,
@@ -143,27 +295,11 @@ mod tests {
                 Signer::new("current", b"rotated test key").unwrap(),
             ),
         ]));
-        let connect = |endpoint: &str| {
-            Arc::new(DurableServiceClient::new(
-                Arc::new(TcpDurableServiceTransport::new(endpoint)),
-                DurableNamespace::new(APP, RUNTIME, TENANT, ""),
-            ))
-        };
         let publisher = |endpoint: &str| {
-            DurableDecisionAuditPublisher::new(connect(endpoint), TENANT, keys.clone()).unwrap()
+            DurableDecisionAuditPublisher::new(audit_client(endpoint), TENANT, keys.clone())
+                .unwrap()
         };
-        let record = DecisionAuditRecord {
-            tenant_id: TENANT.into(),
-            trace_id: "trace".into(),
-            policy_id: "policy".into(),
-            policy_version: "v1".into(),
-            policy_digest: "policy digest".into(),
-            input_digest: "input digest".into(),
-            output_digest: "output digest".into(),
-            snapshot_digest: None,
-            redacted_fields: vec!["email".into()],
-            logical_time: 42,
-        };
+        let record = audit_record();
         let id = "decision:42";
         let signature = old.sign(id, &record).unwrap();
         let (mut child, endpoint) = spawn_for_run(&root, "").await;
@@ -216,7 +352,7 @@ mod tests {
             .await
             .unwrap();
         let revoked =
-            DurableDecisionAuditPublisher::new(connect(&endpoint), TENANT, Arc::new(current))
+            DurableDecisionAuditPublisher::new(audit_client(&endpoint), TENANT, Arc::new(current))
                 .unwrap();
         assert!(matches!(
             revoked.load(id).await,
@@ -316,30 +452,59 @@ mod tests {
         stop(&mut server).await;
     }
 
+    async fn lose_commit_ack(
+        endpoint: String,
+        reads: usize,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use parrot_orchestration_durable::service::DurableServiceOperation;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = proxy.local_addr().unwrap().to_string();
+        let discard_ack = tokio::spawn(async move {
+            let transport = TcpDurableServiceTransport::new(endpoint);
+            for index in 0..=reads {
+                let (mut downstream, _) = proxy.accept().await.unwrap();
+                let len = downstream.read_u32().await.unwrap() as usize;
+                assert!(len <= DURABLE_SERVICE_MAX_FRAME_BYTES);
+                let mut bytes = vec![0; len];
+                downstream.read_exact(&mut bytes).await.unwrap();
+                let request: DurableServiceRequest = serde_json::from_slice(&bytes).unwrap();
+                let id = request.request_id.clone();
+                if index < reads {
+                    assert!(matches!(
+                        request.operation,
+                        DurableServiceOperation::CheckpointLoad { .. }
+                    ));
+                    let response = transport.call(request).await.unwrap();
+                    let bytes = serde_json::to_vec(&response).unwrap();
+                    downstream
+                        .write_u32(bytes.len().try_into().unwrap())
+                        .await
+                        .unwrap();
+                    downstream.write_all(&bytes).await.unwrap();
+                    continue;
+                }
+                assert!(matches!(
+                    request.operation,
+                    DurableServiceOperation::Commit(_)
+                ));
+                let ack: DurableServiceResponse = transport.call(request).await.unwrap();
+                assert_eq!(ack.request_id, id);
+                assert_eq!(ack.result, Ok(DurableServiceValue::Unit));
+                // Drop the socket only after the independent process acknowledged the write.
+                drop(downstream);
+                return id;
+            }
+            unreachable!()
+        });
+        (address, discard_ack)
+    }
+
     #[tokio::test]
     async fn lost_commit_reply_is_unknown_and_reconciled_after_process_restart() {
         let root = tempfile::tempdir().unwrap();
         let (mut server, endpoint) = spawn_service(&root).await;
-        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let store = client(&proxy.local_addr().unwrap().to_string()).await;
-        let discard_ack = tokio::spawn(async move {
-            let (mut downstream, _) = proxy.accept().await.unwrap();
-            let len = downstream.read_u32().await.unwrap() as usize;
-            assert!(len <= DURABLE_SERVICE_MAX_FRAME_BYTES);
-            let mut bytes = vec![0; len];
-            downstream.read_exact(&mut bytes).await.unwrap();
-            let request: DurableServiceRequest = serde_json::from_slice(&bytes).unwrap();
-            let id = request.request_id.clone();
-            let ack: DurableServiceResponse = TcpDurableServiceTransport::new(endpoint)
-                .call(request)
-                .await
-                .unwrap();
-            assert_eq!(ack.request_id, id);
-            assert_eq!(ack.result, Ok(DurableServiceValue::Unit));
-            // Drop the socket only after the independent process acknowledged the write.
-            drop(downstream);
-            id
-        });
+        let (address, discard_ack) = lose_commit_ack(endpoint, 0).await;
+        let store = client(&address).await;
         let effect = OutboxRecord {
             outbox_id: "effect-lost".into(),
             tenant_id: TENANT.into(),

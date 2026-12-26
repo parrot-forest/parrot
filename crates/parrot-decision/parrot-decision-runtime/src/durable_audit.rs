@@ -1,10 +1,14 @@
 use super::{
-    DecisionAuditError as Error, DecisionAuditRecord, DecisionAuditSignature,
-    HmacSha256DecisionAuditSigner, SignedAuditRecord, SignedDecisionAuditPublisher,
+    DecisionAuditCursorStore, DecisionAuditError as Error, DecisionAuditRecord,
+    DecisionAuditSignature, HmacSha256DecisionAuditSigner, SignedAuditRecord,
+    SignedDecisionAuditPublisher,
 };
 use async_trait::async_trait;
-use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue};
-use parrot_orchestration_runtime::{AtomicEventStore, DurableError};
+use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
+use parrot_orchestration_runtime::{
+    AtomicDurableStore, AtomicEventStore, CheckpointStatus, CheckpointStore, DurableCommitRequest,
+    DurableError, EventCursor, RunCheckpoint,
+};
 use ring::digest::{digest, SHA256};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -58,6 +62,144 @@ impl<V: DecisionAuditVerifier> DecisionAuditVerifier for BTreeMap<String, V> {
     }
 }
 
+fn storage_key(prefix: &str, fields: &[&str]) -> Result<String, Error> {
+    let key = serde_json::to_vec(fields).map_err(|e| Error::Decode(e.to_string()))?;
+    let hash: String = digest(&SHA256, &key)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("{prefix}:v1:{hash}"))
+}
+
+const CURSOR_FLOW: &str = "decision-audit-cursor";
+
+/// A bounded, versioned checkpoint per (tenant, consumer, source run).
+/// Use a tenant-scoped store accepting multiple run ids. Consumers sharing
+/// a subscription must use the same id. Use a new id for independent replay.
+pub struct DurableDecisionAuditCursorStore<S> {
+    store: Arc<S>,
+    tenant: String,
+    consumer: String,
+}
+
+impl<S: CheckpointStore + AtomicDurableStore> DurableDecisionAuditCursorStore<S> {
+    pub fn new(
+        store: Arc<S>,
+        tenant: impl Into<String>,
+        consumer: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let tenant = tenant.into();
+        let consumer = consumer.into();
+        for id in [&tenant, &consumer] {
+            if id.trim().is_empty() || id.contains('\0') {
+                return Err(Error::Store("invalid cursor subscription".into()));
+            }
+        }
+        Ok(Self {
+            store,
+            tenant,
+            consumer,
+        })
+    }
+
+    fn key(&self, run: &str) -> Result<String, Error> {
+        if run.trim().is_empty() || run.contains('\0') {
+            return Err(Error::Store("invalid audit run".into()));
+        }
+        storage_key(CURSOR_FLOW, &[&self.tenant, &self.consumer, run])
+    }
+
+    fn checkpoint(
+        key: &str,
+        revision: u64,
+        position: &Option<EventCursor>,
+    ) -> Result<RunCheckpoint, Error> {
+        let payload = serde_json::to_string(position).map_err(|e| Error::Decode(e.to_string()))?;
+        Ok(RunCheckpoint {
+            run_id: key.into(),
+            flow_id: CURSOR_FLOW.into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::Text(payload)),
+            checkpoint_version: revision,
+            fencing_token: revision,
+            output: None,
+            steps: 0,
+            completed: false,
+            input: None,
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::Paused,
+        })
+    }
+
+    async fn snapshot(&self, key: &str, run: &str) -> Result<(u64, Option<EventCursor>), Error> {
+        let Some(row) = self.store.load(key).await? else {
+            return Ok((0, None));
+        };
+        let OrchestrationValue::Text(payload) = &row.state.value else {
+            return Err(Error::Decode("invalid audit cursor payload".into()));
+        };
+        let position: Option<EventCursor> =
+            serde_json::from_str(payload).map_err(|e| Error::Decode(e.to_string()))?;
+        let revision = row.checkpoint_version;
+        if revision == 0
+            || position.as_ref().is_some_and(|cursor| cursor.run_id != run)
+            || row != Self::checkpoint(key, revision, &position)?
+        {
+            return Err(Error::Decode("invalid audit cursor checkpoint".into()));
+        }
+        Ok((revision, position))
+    }
+}
+
+#[async_trait]
+impl<S: CheckpointStore + AtomicDurableStore> DecisionAuditCursorStore
+    for DurableDecisionAuditCursorStore<S>
+{
+    async fn load(&self, run_id: &str) -> Result<Option<EventCursor>, Error> {
+        Ok(self.snapshot(&self.key(run_id)?, run_id).await?.1)
+    }
+
+    async fn compare_and_set(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        next: Option<EventCursor>,
+    ) -> Result<(), Error> {
+        let key = self.key(run_id)?;
+        if expected.iter().chain(&next).any(|c| c.run_id != run_id)
+            || matches!((&expected, &next), (Some(a), Some(b)) if b.offset <= a.offset)
+        {
+            return Err(Error::Store("invalid audit cursor transition".into()));
+        }
+        let (revision, current) = self.snapshot(&key, run_id).await?;
+        if current != expected {
+            return Err(Error::Store("audit cursor compare-and-set conflict".into()));
+        }
+        let successor = revision
+            .checked_add(1)
+            .filter(|v| *v <= i64::MAX as u64)
+            .ok_or_else(|| Error::Store("audit cursor revision exhausted".into()))?;
+        // Keep a versioned tombstone on reset. A delayed commit against the
+        // old revision must never match a newly initialized subscription.
+        self.store
+            .commit(DurableCommitRequest {
+                checkpoint: Self::checkpoint(&key, successor, &next)?,
+                expected_checkpoint_version: revision,
+                expected_event_sequence: 0,
+                events: Vec::new(),
+                effects: Vec::new(),
+                fencing_token: successor,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
 /// An immutable, signed publication per tenant and event id. Bind the backing
 /// store to the application's runtime and tenant, allowing dedicated streams.
 pub struct DurableDecisionAuditPublisher {
@@ -87,14 +229,7 @@ impl DurableDecisionAuditPublisher {
         if event_id.trim().is_empty() || event_id.contains('\0') {
             return Err(Error::Decode("invalid audit event id".into()));
         }
-        let key = serde_json::to_vec(&(&self.tenant, event_id))
-            .map_err(|e| Error::Decode(e.to_string()))?;
-        let hash: String = digest(&SHA256, &key)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Ok(format!("decision-audit:v1:{hash}"))
+        storage_key("decision-audit", &[&self.tenant, event_id])
     }
 
     fn check(&self, event_id: &str, item: &SignedAuditRecord) -> Result<(), Error> {
@@ -177,5 +312,80 @@ impl SignedDecisionAuditPublisher for DurableDecisionAuditPublisher {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use parrot_orchestration_runtime::MemoryAtomicDurableStore;
+
+    fn at(run: &str, offset: usize) -> Option<EventCursor> {
+        Some(EventCursor {
+            run_id: run.into(),
+            offset,
+        })
+    }
+
+    #[tokio::test]
+    async fn cursor_isolates_subscriptions_and_preserves_revision_on_reset() {
+        let db = Arc::new(MemoryAtomicDurableStore::default());
+        let open = |tenant: &str, consumer: &str| {
+            DurableDecisionAuditCursorStore::new(db.clone(), tenant, consumer)
+        };
+        assert!(open(" ", "c").is_err());
+        assert!(open("a", "c\0").is_err());
+        let store = open("a", "b:c").unwrap();
+        assert!(store.load(" ").await.is_err());
+        assert!(store
+            .compare_and_set("r", None, at("other", 1))
+            .await
+            .is_err());
+        store.compare_and_set("r", None, at("r", 2)).await.unwrap();
+        assert_eq!(open("a:b", "c").unwrap().load("r").await.unwrap(), None);
+        assert_eq!(open("a", "c").unwrap().load("r").await.unwrap(), None);
+        assert_eq!(open("b", "b:c").unwrap().load("r").await.unwrap(), None);
+        assert_eq!(store.load("other").await.unwrap(), None);
+        assert!(store
+            .compare_and_set("r", at("other", 2), None)
+            .await
+            .is_err());
+        assert!(store
+            .compare_and_set("r", at("r", 2), at("r", 1))
+            .await
+            .is_err());
+        let key = store.key("r").unwrap();
+        store.compare_and_set("r", at("r", 2), None).await.unwrap();
+        assert_eq!(store.snapshot(&key, "r").await.unwrap(), (2, None));
+        store.compare_and_set("r", None, at("r", 3)).await.unwrap();
+        assert_eq!(store.snapshot(&key, "r").await.unwrap(), (3, at("r", 3)));
+    }
+
+    #[tokio::test]
+    async fn corrupted_cursor_cannot_be_replaced_or_mistaken_for_a_fresh_subscription() {
+        let db = Arc::new(MemoryAtomicDurableStore::default());
+        let store = DurableDecisionAuditCursorStore::new(db.clone(), "a", "b").unwrap();
+        let key = store.key("r").unwrap();
+        type Cursor = DurableDecisionAuditCursorStore<MemoryAtomicDurableStore>;
+        let mut foreign = Cursor::checkpoint(&key, 1, &at("r", 1)).unwrap();
+        foreign.flow_version = 2;
+        let mut corrupt = Cursor::checkpoint(&key, 1, &None).unwrap();
+        corrupt.state.value = OrchestrationValue::text("truncated");
+        for bad in [
+            foreign,
+            corrupt,
+            Cursor::checkpoint(&key, 1, &at("wrong", 1)).unwrap(),
+        ] {
+            db.save(bad).await.unwrap();
+            assert!(matches!(store.load("r").await, Err(Error::Decode(_))));
+            assert!(matches!(
+                store.compare_and_set("r", None, at("r", 1)).await,
+                Err(Error::Decode(_))
+            ));
+        }
+        let exhausted = Cursor::checkpoint(&key, i64::MAX as u64, &None).unwrap();
+        db.save(exhausted.clone()).await.unwrap();
+        assert!(store.compare_and_set("r", None, at("r", 1)).await.is_err());
+        assert_eq!(db.load(&key).await.unwrap(), Some(exhausted));
     }
 }
