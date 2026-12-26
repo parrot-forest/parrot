@@ -458,6 +458,44 @@ impl CheckpointStore for FileAtomicDurableStore {
             .map_err(DurableError::from)
     }
 
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        if run_id.trim().is_empty() || tenant_id.trim().is_empty() {
+            return Err(DurableError::Store(
+                "run and tenant ids must be non-empty".into(),
+            ));
+        }
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("tenants", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("tenants", run_id);
+        if let Some(existing) = self
+            .store
+            .read::<String>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
+            if existing != tenant_id {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        self.store
+            .write(&path, &tenant_id.to_owned())
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        self.store
+            .read(&self.store.path("tenants", run_id))
+            .await
+            .map_err(DurableError::from)
+    }
+
     async fn compare_and_set(
         &self,
         run_id: &str,
@@ -1659,6 +1697,44 @@ impl CheckpointStore for FileCheckpointStore {
             .map_err(Into::into)
     }
 
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        if run_id.trim().is_empty() || tenant_id.trim().is_empty() {
+            return Err(DurableError::Store(
+                "run and tenant ids must be non-empty".into(),
+            ));
+        }
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("tenants", run_id)
+            .await
+            .map_err(DurableError::from)?;
+        let path = self.store.path("tenants", run_id);
+        if let Some(existing) = self
+            .store
+            .read::<String>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
+            if existing != tenant_id {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        self.store
+            .write(&path, &tenant_id.to_owned())
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        self.store
+            .read(&self.store.path("tenants", run_id))
+            .await
+            .map_err(DurableError::from)
+    }
+
     async fn compare_and_set(
         &self,
         run_id: &str,
@@ -2613,6 +2689,15 @@ mod tests {
         let dir = tempdir().unwrap();
         let first = FileCheckpointStore::new(dir.path());
         let second = FileCheckpointStore::new(dir.path());
+        first.bind_run_tenant("cas", "tenant-a").await.unwrap();
+        assert_eq!(
+            second.run_tenant("cas").await.unwrap().as_deref(),
+            Some("tenant-a")
+        );
+        assert!(matches!(
+            second.bind_run_tenant("cas", "tenant-b").await,
+            Err(DurableError::Conflict)
+        ));
         first
             .save(RunCheckpoint {
                 run_id: "cas".into(),

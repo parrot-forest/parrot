@@ -326,6 +326,23 @@ pub enum CheckpointStatus {
 pub trait CheckpointStore: Send + Sync {
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError>;
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError>;
+
+    /// Binds a run to its admission tenant.  Durable control planes must keep
+    /// this binding beside the checkpoint so a restarted process can enforce
+    /// tenant isolation before it accepts Resume, Resolve or event commands.
+    /// The default keeps older checkpoint stores source-compatible.  Stores
+    /// that already encode tenant identity in their namespace may override
+    /// both this method and `run_tenant`.
+    async fn bind_run_tenant(&self, _run_id: &str, _tenant_id: &str) -> Result<(), DurableError> {
+        Ok(())
+    }
+
+    /// Returns the tenant bound to a run, when the store can recover it after
+    /// a control-plane restart.  `None` means the backend has no tenant
+    /// binding facility and the caller must apply its own admission policy.
+    async fn run_tenant(&self, _run_id: &str) -> Result<Option<String>, DurableError> {
+        Ok(None)
+    }
     async fn compare_and_set(
         &self,
         run_id: &str,
@@ -408,6 +425,7 @@ where
 #[derive(Clone, Default)]
 pub struct MemoryCheckpointStore {
     entries: Arc<RwLock<HashMap<String, RunCheckpoint>>>,
+    tenants: Arc<RwLock<HashMap<String, String>>>,
 }
 
 #[async_trait]
@@ -426,6 +444,27 @@ impl CheckpointStore for MemoryCheckpointStore {
         }
         entries.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
+    }
+
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        if run_id.trim().is_empty() || tenant_id.trim().is_empty() {
+            return Err(DurableError::Store(
+                "run and tenant ids must be non-empty".into(),
+            ));
+        }
+        let mut tenants = self.tenants.write().await;
+        if tenants
+            .get(run_id)
+            .is_some_and(|existing| existing != tenant_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        tenants.insert(run_id.to_owned(), tenant_id.to_owned());
+        Ok(())
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        Ok(self.tenants.read().await.get(run_id).cloned())
     }
 
     async fn compare_and_set(
@@ -833,6 +872,7 @@ pub struct MemoryAtomicDurableStore {
 #[derive(Default)]
 struct MemoryAtomicState {
     checkpoints: HashMap<String, RunCheckpoint>,
+    tenants: HashMap<String, String>,
     events: HashMap<String, Vec<OrchestrationEvent>>,
     effects: BTreeMap<String, OutboxRecord>,
 }
@@ -955,6 +995,30 @@ impl CheckpointStore for MemoryAtomicDurableStore {
             .checkpoints
             .insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
+    }
+
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        if run_id.trim().is_empty() || tenant_id.trim().is_empty() {
+            return Err(DurableError::Store(
+                "run and tenant ids must be non-empty".into(),
+            ));
+        }
+        let mut state = self.state.write().await;
+        if state
+            .tenants
+            .get(run_id)
+            .is_some_and(|existing| existing != tenant_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        state
+            .tenants
+            .insert(run_id.to_owned(), tenant_id.to_owned());
+        Ok(())
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        Ok(self.state.read().await.tenants.get(run_id).cloned())
     }
 
     async fn compare_and_set(
@@ -2731,7 +2795,7 @@ impl WorkerQueue for MemoryWorkerQueue {
 #[derive(Clone)]
 pub struct MemoryControlPlane {
     runtime: Arc<InlineRuntime>,
-    checkpoints: Arc<MemoryCheckpointStore>,
+    checkpoints: Arc<dyn CheckpointStore>,
     idempotency: Arc<MemoryIdempotencyStore>,
     idempotency_lease_ttl_ms: u64,
     commands: Arc<Mutex<HashMap<String, (TenantId, CommandResult)>>>,
@@ -2754,6 +2818,14 @@ impl MemoryControlPlane {
             external_events: Arc::new(Mutex::new(Vec::new())),
             human_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Reuses a durable checkpoint backend while keeping the lightweight
+    /// in-process control-plane implementation.  The backend's tenant
+    /// binding is consulted whenever this control plane is reconstructed.
+    pub fn with_checkpoint_store(mut self, checkpoints: Arc<dyn CheckpointStore>) -> Self {
+        self.checkpoints = checkpoints;
+        self
     }
 
     pub fn runtime(&self) -> &Arc<InlineRuntime> {
@@ -2787,6 +2859,19 @@ impl MemoryControlPlane {
         run_id: &str,
     ) -> Result<(), ControlPlaneError> {
         if self.tenants.lock().await.get(run_id).map(String::as_str) == Some(tenant_id) {
+            Ok(())
+        } else if self
+            .checkpoints
+            .run_tenant(run_id)
+            .await
+            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+            .as_deref()
+            == Some(tenant_id)
+        {
+            self.tenants
+                .lock()
+                .await
+                .insert(run_id.to_owned(), tenant_id.to_owned());
             Ok(())
         } else {
             Err(ControlPlaneError::RunNotFound(run_id.to_owned()))
@@ -2866,6 +2951,19 @@ impl MemoryControlPlane {
                 "idempotency key is already in flight".into(),
             ));
         };
+        if let Err(error) = self
+            .checkpoints
+            .bind_run_tenant(&run_id, &request.tenant_id)
+            .await
+        {
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(match error {
+                DurableError::Conflict => {
+                    ControlPlaneError::Rejected("run id is already owned by another tenant".into())
+                }
+                other => ControlPlaneError::Durable(other.to_string()),
+            });
+        }
         let cancellation = CancellationHandle::new();
         self.cancellations
             .lock()
@@ -3047,9 +3145,19 @@ impl OrchestrationControlPlane for MemoryControlPlane {
                 let checkpoints = self.checkpoints.clone();
                 let cancellations = self.cancellations.clone();
                 let task_run_id = run_id.clone();
+                let tenant_id = envelope.tenant_id.clone();
                 tokio_orchestration::spawn(async move {
                     let _ = runtime
-                        .resume_from_checkpoint(checkpoint, &cancellation, true, checkpoints)
+                        .resume_from_checkpoint_with_context(
+                            checkpoint,
+                            &cancellation,
+                            true,
+                            checkpoints,
+                            Some(RunContextOverrides {
+                                tenant_id,
+                                ..RunContextOverrides::default()
+                            }),
+                        )
                         .await;
                     cancellations.lock().await.remove(&task_run_id);
                 });
@@ -3076,13 +3184,17 @@ impl OrchestrationControlPlane for MemoryControlPlane {
                     .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
                 let result = self
                     .runtime
-                    .resume_from_checkpoint_with_resolution(
+                    .resume_from_checkpoint_with_resolution_and_context(
                         checkpoint,
                         operation_id,
                         output,
                         &CancellationHandle::new(),
                         true,
                         self.checkpoints.clone(),
+                        Some(RunContextOverrides {
+                            tenant_id: envelope.tenant_id.clone(),
+                            ..RunContextOverrides::default()
+                        }),
                     )
                     .await
                     .map_err(|error| ControlPlaneError::Rejected(error.to_string()))?;
@@ -3483,11 +3595,26 @@ impl InlineRuntime {
         parallel: bool,
         store: Arc<dyn CheckpointStore>,
     ) -> Result<RunResult, RuntimeError> {
+        self.resume_from_checkpoint_with_context(checkpoint, cancellation, parallel, store, None)
+            .await
+    }
+
+    /// Resumes a checkpoint while restoring host metadata that is not part of
+    /// the historical checkpoint payload. Control planes use this overload to
+    /// re-attach the admitted tenant after a process restart.
+    pub async fn resume_from_checkpoint_with_context(
+        &self,
+        checkpoint: RunCheckpoint,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+        context_override: Option<RunContextOverrides>,
+    ) -> Result<RunResult, RuntimeError> {
         let input = checkpoint
             .input
             .clone()
             .unwrap_or_else(|| checkpoint.state.value.clone());
-        let context = context_from_checkpoint(&checkpoint);
+        let context = merge_checkpoint_context(&checkpoint, context_override);
         self.run_internal(
             checkpoint.run_id.clone(),
             input,
@@ -3514,11 +3641,35 @@ impl InlineRuntime {
         parallel: bool,
         store: Arc<dyn CheckpointStore>,
     ) -> Result<RunResult, RuntimeError> {
+        self.resume_from_checkpoint_with_resolution_and_context(
+            checkpoint,
+            operation_id,
+            resolved_output,
+            cancellation,
+            parallel,
+            store,
+            None,
+        )
+        .await
+    }
+
+    /// Resolution counterpart to `resume_from_checkpoint_with_context`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_from_checkpoint_with_resolution_and_context(
+        &self,
+        checkpoint: RunCheckpoint,
+        operation_id: impl Into<String>,
+        resolved_output: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+        context_override: Option<RunContextOverrides>,
+    ) -> Result<RunResult, RuntimeError> {
         let input = checkpoint
             .input
             .clone()
             .unwrap_or_else(|| checkpoint.state.value.clone());
-        let context = context_from_checkpoint(&checkpoint);
+        let context = merge_checkpoint_context(&checkpoint, context_override);
         self.run_internal(
             checkpoint.run_id.clone(),
             input,
@@ -3627,6 +3778,17 @@ impl InlineRuntime {
         let budget_remaining_ms = max_wall_time_ms.saturating_sub(consumed_wall_time_ms);
         let now_ms = now_unix_ms();
         let context_overrides = context_overrides.unwrap_or_default();
+        if let Some(store) = &checkpoint_store {
+            if !context_overrides.tenant_id.trim().is_empty() {
+                store
+                    .bind_run_tenant(&run_id, &context_overrides.tenant_id)
+                    .await
+                    .map_err(|error| RuntimeError::NodeFailed {
+                        node: "durable-tenant-binding".into(),
+                        message: error.to_string(),
+                    })?;
+            }
+        }
         if let Some(capability) = context_overrides
             .capabilities
             .as_ref()
@@ -4818,6 +4980,37 @@ fn context_from_checkpoint(checkpoint: &RunCheckpoint) -> RunContextOverrides {
             .map(|context| context.metadata.clone())
             .unwrap_or_default(),
     }
+}
+
+fn merge_checkpoint_context(
+    checkpoint: &RunCheckpoint,
+    override_context: Option<RunContextOverrides>,
+) -> RunContextOverrides {
+    let mut context = context_from_checkpoint(checkpoint);
+    if let Some(override_context) = override_context {
+        if !override_context.tenant_id.trim().is_empty() {
+            context.tenant_id = override_context.tenant_id;
+        }
+        if override_context.trace != TraceContext::default() {
+            context.trace = override_context.trace;
+        }
+        if override_context.deadline_unix_ms.is_some() {
+            context.deadline_unix_ms = override_context.deadline_unix_ms;
+        }
+        if override_context.capabilities.is_some() {
+            context.capabilities = override_context.capabilities;
+        }
+        if override_context.fencing_token != 0 {
+            context.fencing_token = override_context.fencing_token;
+        }
+        if override_context.initial_state.is_some() {
+            context.initial_state = override_context.initial_state;
+        }
+        if !override_context.metadata.is_empty() {
+            context.metadata = override_context.metadata;
+        }
+    }
+    context
 }
 
 fn node_event_id(step_id: &str, attempt: u32, suffix: &str) -> String {
@@ -7057,6 +7250,64 @@ mod tests {
             control.submit(mismatched_event).await,
             Err(ControlPlaneError::Rejected(message))
                 if message.contains("event tenant")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn control_plane_rehydrates_tenant_admission_from_checkpoint_store() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("one")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+        )
+        .unwrap();
+        let store: Arc<dyn CheckpointStore> = Arc::new(MemoryCheckpointStore::default());
+        let first = MemoryControlPlane::new(runtime.clone()).with_checkpoint_store(store.clone());
+        first
+            .submit(CommandEnvelope {
+                command_id: "restart-command".into(),
+                tenant_id: "tenant-restart".into(),
+                actor_id: "test".into(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                command: RunCommand::Start(RunRequest {
+                    request_id: "restart-request".into(),
+                    tenant_id: "tenant-restart".into(),
+                    application_id: "app".into(),
+                    runtime_id: "runtime".into(),
+                    flow_id: "test".into(),
+                    flow_version: 1,
+                    run_id: Some("restart-run".into()),
+                    input: OrchestrationValue::text("hello"),
+                    metadata: BTreeMap::new(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    budget: BudgetSnapshot::new(10, 1_000),
+                    capabilities: CapabilitySet::default(),
+                    priority: 0,
+                    idempotency_key: Some("restart-idem".into()),
+                }),
+            })
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if store.load("restart-run").await.unwrap().is_some() {
+                break;
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(store.load("restart-run").await.unwrap().is_some());
+
+        let restarted = MemoryControlPlane::new(runtime).with_checkpoint_store(store.clone());
+        let inspection = restarted
+            .inspect("tenant-restart", "restart-run")
+            .await
+            .unwrap();
+        assert_eq!(inspection.checkpoint.run_id, "restart-run");
+        assert!(matches!(
+            restarted.inspect("other-tenant", "restart-run").await,
+            Err(ControlPlaneError::RunNotFound(run_id)) if run_id == "restart-run"
         ));
     }
 

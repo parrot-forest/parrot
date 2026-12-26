@@ -366,6 +366,7 @@ fn runtime_error_code(error: &RuntimeError) -> &'static str {
         RuntimeError::StepBudgetExceeded => "step-budget-exceeded",
         RuntimeError::CapabilityDenied { .. } => "capability-denied",
         RuntimeError::Waiting { .. } => "waiting",
+        RuntimeError::Paused(_) => "paused",
         RuntimeError::Unknown { .. } => "unknown",
         RuntimeError::NodeTimeout { .. } => "node-timeout",
         RuntimeError::NodeFailed { .. } => "node-failed",

@@ -461,6 +461,19 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         self.load_checkpoint(run_id).await
     }
 
+    async fn bind_run_tenant(&self, _run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        self.check_namespace()?;
+        if self.namespace.tenant_id != tenant_id {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn run_tenant(&self, _run_id: &str) -> Result<Option<String>, DurableError> {
+        self.check_namespace()?;
+        Ok(Some(self.namespace.tenant_id.clone()))
+    }
+
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
         self.check_run(&checkpoint.run_id)?;
         let run_id = checkpoint.run_id.clone();
