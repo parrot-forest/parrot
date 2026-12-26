@@ -11,7 +11,7 @@ use parrot_orchestration_core::{
     EventKind, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue,
 };
 use parrot_orchestration_runtime::{
-    CancellationHandle, DurableError, EventCursor, EventPage, EventStore, NodeError, NodeExecutor,
+    CancellationHandle, EventCursor, EventPage, EventStore, NodeError, NodeExecutor,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -23,6 +23,9 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 
+mod durable_audit;
+pub use durable_audit::{DecisionAuditVerifier, DurableDecisionAuditPublisher};
+
 static FILE_AUDIT_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_CURSOR_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +36,11 @@ pub enum DecisionAuditError {
     Store(String),
     #[error("decision audit event payload is invalid: {0}")]
     Decode(String),
+    #[error("audit outcome unknown for request {operation_id}: {reason}")]
+    Unknown {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 #[async_trait]
@@ -159,7 +167,7 @@ impl DecisionAuditSink for EventStoreDecisionAuditSink {
                 &self.step_id,
             ))
             .await
-            .map_err(|error: DurableError| DecisionAuditError::Store(error.to_string()))
+            .map_err(DecisionAuditError::from)
     }
 }
 
@@ -268,7 +276,7 @@ pub trait SignedDecisionAuditPublisher: Send + Sync {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct FileAuditRecord {
+struct SignedAuditRecord {
     event_id: String,
     record: DecisionAuditRecord,
     signature: DecisionAuditSignature,
@@ -321,7 +329,7 @@ impl FileDecisionAuditPublisher {
         File::open(path)
             .and_then(|mut file| file.read_to_end(&mut bytes))
             .map_err(file_error)?;
-        let stored: FileAuditRecord = serde_json::from_slice(&bytes)
+        let stored: SignedAuditRecord = serde_json::from_slice(&bytes)
             .map_err(|error| DecisionAuditError::Store(format!("invalid audit record: {error}")))?;
         if stored.event_id != event_id {
             return Err(DecisionAuditError::Store(
@@ -401,7 +409,7 @@ impl FileDecisionAuditPublisher {
         signature: DecisionAuditSignature,
     ) -> Result<(), DecisionAuditError> {
         let path = self.record_path(event_id)?;
-        let stored = FileAuditRecord {
+        let stored = SignedAuditRecord {
             event_id: event_id.to_owned(),
             record,
             signature,
@@ -958,7 +966,7 @@ impl EventStoreDecisionAuditExporter {
             .event_store
             .read_from(run_id, cursor, limit)
             .await
-            .map_err(|error| DecisionAuditError::Store(error.to_string()))?;
+            .map_err(DecisionAuditError::from)?;
         let offset = cursor
             .map_or(0, |c| c.offset)
             .checked_add(page.events.len())

@@ -15,6 +15,10 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 
+[dev-dependencies]
+parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
+parrot-decision-runtime = { path = "../../crates/parrot-decision/parrot-decision-runtime" }
+
 [[bin]]
 name = "durable_service"
 path = "src/bin/durable_service.rs"

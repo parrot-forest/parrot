@@ -64,13 +64,17 @@ mod tests {
     }
 
     async fn spawn_service(root: &TempDir) -> (Child, String) {
+        spawn_for_run(root, RUN).await
+    }
+
+    async fn spawn_for_run(root: &TempDir, run: &str) -> (Child, String) {
         let executable = std::env::var("CARGO_BIN_EXE_durable_service").unwrap_or_else(|_| {
             let current = std::env::current_exe().expect("test executable path");
             let candidate = current
                 .parent()
                 .and_then(|path| path.parent())
                 .expect("target directory")
-                .join("durable_service");
+                .join(format!("durable_service{}", std::env::consts::EXE_SUFFIX));
             assert!(
                 candidate.is_file(),
                 "build the durable_service binary before running this fixture"
@@ -84,7 +88,7 @@ mod tests {
             .arg(APP)
             .arg(RUNTIME)
             .arg(TENANT)
-            .arg(RUN)
+            .arg(run)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -116,6 +120,110 @@ mod tests {
     async fn stop(child: &mut Child) {
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn signed_audit_survives_restart_and_rejects_key_or_record_replacement() {
+        use parrot_decision_core::DecisionAuditRecord;
+        use parrot_decision_runtime::{
+            DecisionAuditError, DecisionAuditSigner, DurableDecisionAuditPublisher,
+            HmacSha256DecisionAuditSigner as Signer, SignedDecisionAuditPublisher,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let old = Signer::new("old", b"original test key").unwrap();
+        let current = Signer::new("current", b"rotated test key").unwrap();
+        let keys = Arc::new(BTreeMap::from([
+            (
+                "old".to_owned(),
+                Signer::new("old", b"original test key").unwrap(),
+            ),
+            (
+                "current".to_owned(),
+                Signer::new("current", b"rotated test key").unwrap(),
+            ),
+        ]));
+        let connect = |endpoint: &str| {
+            Arc::new(DurableServiceClient::new(
+                Arc::new(TcpDurableServiceTransport::new(endpoint)),
+                DurableNamespace::new(APP, RUNTIME, TENANT, ""),
+            ))
+        };
+        let publisher = |endpoint: &str| {
+            DurableDecisionAuditPublisher::new(connect(endpoint), TENANT, keys.clone()).unwrap()
+        };
+        let record = DecisionAuditRecord {
+            tenant_id: TENANT.into(),
+            trace_id: "trace".into(),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy digest".into(),
+            input_digest: "input digest".into(),
+            output_digest: "output digest".into(),
+            snapshot_digest: None,
+            redacted_fields: vec!["email".into()],
+            logical_time: 42,
+        };
+        let id = "decision:42";
+        let signature = old.sign(id, &record).unwrap();
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let first = publisher(&endpoint);
+        let second = publisher(&endpoint);
+        let (left, right) = tokio::join!(
+            first.publish_signed(id, record.clone(), signature.clone()),
+            second.publish_signed(id, record.clone(), signature.clone())
+        );
+        left.unwrap();
+        right.unwrap();
+        stop(&mut child).await;
+        assert!(matches!(
+            first.load(id).await,
+            Err(DecisionAuditError::Unknown { .. })
+        ));
+
+        let (mut child, endpoint) = spawn_for_run(&root, "").await;
+        let restarted = publisher(&endpoint);
+        let new_signature = current.sign(id, &record).unwrap();
+        assert!(restarted
+            .publish_signed(id, record.clone(), new_signature)
+            .await
+            .is_err());
+        let mut changed = record.clone();
+        changed.output_digest = "different".into();
+        let changed_signature = old.sign(id, &changed).unwrap();
+        assert!(restarted
+            .publish_signed(id, changed.clone(), changed_signature)
+            .await
+            .is_err());
+        changed.tenant_id = "wrong".into();
+        let valid_other = old.sign("other", &changed).unwrap();
+        assert!(restarted
+            .publish_signed("other", changed, valid_other)
+            .await
+            .is_err());
+        assert!(restarted
+            .publish_signed("other", record.clone(), signature.clone())
+            .await
+            .is_err());
+        assert!(restarted.load("other").await.unwrap().is_none());
+        assert_eq!(
+            restarted.load(id).await.unwrap(),
+            Some((record.clone(), signature))
+        );
+        let next = current.sign("new", &record).unwrap();
+        restarted
+            .publish_signed("new", record.clone(), next.clone())
+            .await
+            .unwrap();
+        let revoked =
+            DurableDecisionAuditPublisher::new(connect(&endpoint), TENANT, Arc::new(current))
+                .unwrap();
+        assert!(matches!(
+            revoked.load(id).await,
+            Err(DecisionAuditError::Decode(_))
+        ));
+        assert_eq!(revoked.load("new").await.unwrap(), Some((record, next)));
+        stop(&mut child).await;
     }
 
     #[tokio::test]
