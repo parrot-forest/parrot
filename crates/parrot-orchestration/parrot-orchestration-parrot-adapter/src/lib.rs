@@ -10,6 +10,7 @@ use parrot_orchestration_core::{
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -598,7 +599,8 @@ impl NodeExecutor for ActorNodeAdapter {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.execute_inner(node, context).await
+        self.execute_inner(node, context, &AtomicBool::new(false))
+            .await
     }
 
     async fn execute_with_cancel(
@@ -607,21 +609,23 @@ impl NodeExecutor for ActorNodeAdapter {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
-        let call = self.execute_inner(node, context);
-        match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await {
+        let replied = AtomicBool::new(false);
+        let call = self.execute_inner(node, context, &replied);
+        let selected =
+            futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await;
+        match selected {
             futures::future::Either::Left((result, _)) => result,
-            futures::future::Either::Right((_, _)) => {
-                if let Some(sink) = &self.stream_sink {
-                    sink.cancel("orchestration cancellation").await;
-                }
-                let _ = self
-                    .actor
-                    .deliver(Box::new(ActorCancelRequest {
-                        operation_id,
-                        reason: "orchestration cancellation".into(),
-                    }))
-                    .await;
+            futures::future::Either::Right((_, pending)) => {
+                drop(pending);
+                self.cancel_operation(
+                    (!replied.load(Ordering::Relaxed)).then_some(operation_id),
+                    "orchestration cancellation",
+                )
+                .await;
                 Err(NodeError::Cancelled)
             }
         }
@@ -629,12 +633,53 @@ impl NodeExecutor for ActorNodeAdapter {
 }
 
 impl ActorNodeAdapter {
+    // The cleanup budget is separate from admission. A stalled sink must
+    // never prevent the actor from receiving cooperative cancellation.
+    async fn cancel_operation(&self, operation_id: Option<String>, reason: &str) {
+        let notify = async {
+            if let Some(operation_id) = operation_id {
+                let _ = self
+                    .actor
+                    .deliver(Box::new(ActorCancelRequest {
+                        operation_id,
+                        reason: reason.into(),
+                    }))
+                    .await;
+            }
+        };
+        let cancel_sink = async {
+            if self.mode == ActorCallMode::Stream {
+                if let Some(sink) = &self.stream_sink {
+                    sink.cancel(reason).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(50),
+            futures::future::join(notify, cancel_sink),
+        )
+        .await;
+    }
+
     async fn execute_inner(
         &self,
         node: &NodeSpec,
         context: NodeContext,
+        replied: &AtomicBool,
     ) -> Result<NodeOutcome, NodeError> {
-        let deadline_unix_ms = context.deadline_unix_ms;
+        let now = now_unix_ms();
+        let timeout = [
+            self.timeout,
+            node.timeout_ms.map(Duration::from_millis),
+            context
+                .deadline_unix_ms
+                .map(|d| Duration::from_millis(d.saturating_sub(now))),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let deadline_unix_ms = timeout
+            .map(|limit| now.saturating_add(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)));
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let idempotency_key = format!(
             "{}:{}:{}",
@@ -665,14 +710,43 @@ impl ActorNodeAdapter {
             budget: context.budget,
             input: context.input,
         };
-        let deadline_timeout = deadline_unix_ms
-            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())));
-        let timeout = match (self.timeout, deadline_timeout) {
-            (Some(configured), Some(deadline)) => Some(configured.min(deadline)),
-            (Some(configured), None) => Some(configured),
-            (None, Some(deadline)) => Some(deadline),
-            (None, None) => None,
+        let exchange = self.exchange(request, timeout, replied);
+        let Some(limit) = timeout else {
+            return exchange.await;
         };
+        // One deadline includes the receipt provider and all sink writes,
+        // including close. Acknowledgement may have been lost on timeout.
+        match tokio::time::timeout(limit, exchange).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.cancel_operation(None, "actor exchange timed out")
+                    .await;
+                Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: match self.mode {
+                        ActorCallMode::Stream => {
+                            "actor stream exchange timed out during delivery or backpressure"
+                        }
+                        ActorCallMode::Tell => {
+                            "actor tell exchange timed out before completion receipt"
+                        }
+                        ActorCallMode::Ask => {
+                            "actor ask exchange timed out after possible admission"
+                        }
+                    }
+                    .into(),
+                })
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        request: ActorNodeRequest,
+        timeout: Option<Duration>,
+        replied: &AtomicBool,
+    ) -> Result<NodeOutcome, NodeError> {
+        let operation_id = request.operation_id.clone();
         if self.mode == ActorCallMode::Tell {
             if let Some(provider) = &self.receipt_provider {
                 let receipt = match provider
@@ -695,6 +769,12 @@ impl ActorNodeAdapter {
                     }
                     Err(error) => return Err(NodeError::Failed(error.to_string())),
                 };
+                if receipt.operation_id != operation_id {
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: "actor delivery receipt operation id mismatch".into(),
+                    });
+                }
                 return match receipt.status {
                     DeliveryReceiptStatus::Unknown => Ok(NodeOutcome::Unknown {
                         operation_id,
@@ -758,6 +838,8 @@ impl ActorNodeAdapter {
             }
             Err(error) => return Err(map_actor_error(error)),
         };
+        // A completed actor has no pending work to cancel while the host drains output.
+        replied.store(true, Ordering::Relaxed);
         if self.mode == ActorCallMode::Stream {
             let response = reply.downcast::<ActorNodeStreamResponse>().map_err(|_| {
                 NodeError::NonRetryable(ActorAdapterError::ResponseType.to_string())

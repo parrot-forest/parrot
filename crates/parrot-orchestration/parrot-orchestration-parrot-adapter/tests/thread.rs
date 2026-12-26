@@ -663,21 +663,7 @@ async fn stream_sink_failure_is_propagated_and_marks_sink_cancelled() {
     system.shutdown_internal().await.unwrap();
 }
 
-#[tokio::test]
-async fn stream_sink_is_cancelled_when_backpressure_wait_is_interrupted() {
-    let system = ThreadActorSystem::shared(Default::default());
-    let actor = system
-        .spawn_root_typed_thread(StreamActor, EmptyConfig)
-        .await
-        .unwrap();
-    let cancelled = Arc::new(AtomicUsize::new(0));
-    let adapter = Arc::new(
-        ActorNodeAdapter::new(actor.clone_boxed())
-            .with_stream()
-            .with_stream_sink(Arc::new(BlockingStreamSink {
-                cancelled: cancelled.clone(),
-            })),
-    );
+fn stream_fixture() -> (NodeSpec, parrot_orchestration_core::NodeContext) {
     let node = NodeSpec {
         id: "actor".into(),
         kind: "actor.stream".into(),
@@ -714,6 +700,159 @@ async fn stream_sink_is_cancelled_when_backpressure_wait_is_interrupted() {
         },
         deadline_unix_ms: None,
     };
+    (node, context)
+}
+
+#[derive(Default)]
+struct StalledClose {
+    chunks: AtomicUsize,
+    cancellations: AtomicUsize,
+}
+
+#[async_trait]
+impl StreamSink for StalledClose {
+    async fn send(&self, _chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        self.chunks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        std::future::pending().await
+    }
+    async fn cancel(&self, _: &str) {
+        self.cancellations.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stream_deadline_caps_backpressure_close_and_stalled_cleanup() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(StreamActor, EmptyConfig)
+        .await
+        .unwrap();
+    let (mut node, context) = stream_fixture();
+    node.timeout_ms = Some(150);
+    let stalled = Arc::new(StalledClose::default());
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_stream()
+        .with_stream_sink(stalled.clone());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.execute(&node, context.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(result, parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. } if operation_id == "run:run:step")
+    );
+    assert_eq!(stalled.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(stalled.cancellations.load(Ordering::SeqCst), 1);
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let blocked = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_stream()
+        .with_stream_sink(Arc::new(BlockingStreamSink {
+            cancelled: cancelled.clone(),
+        }));
+    let mut context = context;
+    node.timeout_ms = Some(30_000);
+    context.deadline_unix_ms = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 150,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), blocked.execute(&node, context))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. } if operation_id == "run:run:step")
+    );
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[derive(Default)]
+struct MismatchedReceipt(AtomicUsize);
+
+#[async_trait]
+impl DeliveryReceiptProvider for MismatchedReceipt {
+    async fn deliver_with_receipt(
+        &self,
+        _: &dyn ActorRef,
+        request: ActorNodeRequest,
+        timeout: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError> {
+        assert!(request.deadline_unix_ms.is_some());
+        assert!(timeout.is_some_and(|t| t <= Duration::from_millis(100)));
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            return std::future::pending().await;
+        }
+        Ok(DeliveryReceipt {
+            operation_id: "different".into(),
+            status: DeliveryReceiptStatus::Completed,
+            detail: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn pre_cancel_prevents_admission_and_only_matching_receipts_can_complete() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let provider = Arc::new(MismatchedReceipt::default());
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_tell()
+        .with_timeout(Duration::from_millis(100))
+        .with_delivery_receipt(provider.clone());
+    let (node, context) = stream_fixture();
+    let cancel = CancellationHandle::new();
+    cancel.cancel();
+    assert!(matches!(
+        adapter
+            .execute_with_cancel(&node, context.clone(), &cancel)
+            .await,
+        Err(NodeError::Cancelled)
+    ));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    for detail in ["mismatch", "timed out"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            adapter.execute(&node, context.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(result, parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason } if operation_id == "run:run:step" && reason.contains(detail))
+        );
+    }
+    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn stream_sink_is_cancelled_when_backpressure_wait_is_interrupted() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(StreamActor, EmptyConfig)
+        .await
+        .unwrap();
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(
+        ActorNodeAdapter::new(actor.clone_boxed())
+            .with_stream()
+            .with_stream_sink(Arc::new(BlockingStreamSink {
+                cancelled: cancelled.clone(),
+            })),
+    );
+    let (node, context) = stream_fixture();
     let cancellation = CancellationHandle::new();
     let task = tokio::spawn({
         let adapter = adapter.clone();
