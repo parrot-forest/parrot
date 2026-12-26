@@ -2532,6 +2532,7 @@ dependencies = [
  "futures",
  "libc",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
  "parrot-scheme",
  "parrot-scheme-rust",

@@ -30,7 +30,13 @@ pub use parrot_scheme::{
 };
 pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
 
+mod continuation_admission;
+pub use continuation_admission::{
+    commit_continuation, replay_stored_continuation, SchemeContinuationAdmission,
+};
 mod durable_continuation;
+#[cfg(feature = "durable-service")]
+pub use durable_continuation::service::SchemeContinuationService;
 pub use durable_continuation::DurableSchemeContinuationStore;
 
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +78,7 @@ fn classify_scheme_error(error: parrot_scheme::Error) -> SchemeAdapterError {
 
 /// Native uses orchestration values. PortableDatum explicitly transports
 /// Scheme data including exact rationals as canonical +datum bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SchemeProjection {
     #[default]
     Native,
@@ -959,7 +965,16 @@ pub fn complete_pending(
     token: &PendingToken,
     value: &OrchestrationValue,
 ) -> Result<bool, SchemeAdapterError> {
-    let datum = to_datum(value)?;
+    complete_pending_with_projection(token, value, SchemeProjection::Native)
+}
+
+/// The result schema selects the projection. Never infer it from byte content.
+pub fn complete_pending_with_projection(
+    token: &PendingToken,
+    value: &OrchestrationValue,
+    projection: SchemeProjection,
+) -> Result<bool, SchemeAdapterError> {
+    let datum = projection.input(value)?;
     token
         .succeed(vec![datum])
         .map_err(|error| SchemeAdapterError::Execution(error.to_string()))
@@ -984,6 +999,8 @@ pub fn fail_pending(token: &PendingToken, message: impl Into<String>) -> bool {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SchemeContinuationRecord {
     pub protocol_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<SchemeContinuationAdmission>,
     pub continuation_id: String,
     pub application_id: String,
     pub tenant_id: String,
@@ -1022,11 +1039,7 @@ impl SchemeContinuationRecord {
     pub const PROTOCOL_VERSION: u16 = 1;
 
     pub fn validate(&self) -> Result<(), SchemeContinuationError> {
-        if self.protocol_version != Self::PROTOCOL_VERSION {
-            return Err(SchemeContinuationError::Invalid(
-                "unsupported continuation protocol version".into(),
-            ));
-        }
+        self.validate_admission()?;
         for (name, value) in [
             ("continuation_id", &self.continuation_id),
             ("application_id", &self.application_id),
@@ -1060,6 +1073,7 @@ impl SchemeContinuationRecord {
     pub fn pending(request: SchemeContinuationRequest) -> Result<Self, SchemeContinuationError> {
         let record = Self {
             protocol_version: Self::PROTOCOL_VERSION,
+            admission: None,
             continuation_id: request.continuation_id,
             application_id: request.application_id,
             tenant_id: request.tenant_id,
@@ -1086,6 +1100,7 @@ impl SchemeContinuationRecord {
         })?;
         next.state = state;
         next.updated_at_unix_ms = now_unix_ms();
+        next.validate()?;
         Ok(next)
     }
 }
@@ -1166,7 +1181,7 @@ impl SchemeContinuationStore for InMemorySchemeContinuationStore {
         &self,
         record: SchemeContinuationRecord,
     ) -> Result<(), SchemeContinuationError> {
-        record.validate()?;
+        record.validate_create()?;
         let mut records = self
             .records
             .write()
@@ -1281,6 +1296,15 @@ impl FileSchemeContinuationStore {
         let path = self.path_for(&record.continuation_id);
         let bytes = serde_json::to_vec(record)
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        if serde_json::from_slice::<SchemeContinuationRecord>(&bytes)
+            .as_ref()
+            .ok()
+            != Some(record)
+        {
+            return Err(SchemeContinuationError::Invalid(
+                "lossy continuation projection".into(),
+            ));
+        }
         let temporary = self.root.join(format!(
             ".{}.{}.{}.tmp",
             hash_id(&record.continuation_id),
@@ -1435,8 +1459,8 @@ impl SchemeContinuationStore for FileSchemeContinuationStore {
         &self,
         record: SchemeContinuationRecord,
     ) -> Result<(), SchemeContinuationError> {
-        record.validate()?;
         let _lock = self.lock(&record.continuation_id)?;
+        record.validate_create()?;
         if self.read(&record.continuation_id)?.is_some() {
             return Err(SchemeContinuationError::AlreadyExists(
                 record.continuation_id,
@@ -1484,29 +1508,8 @@ pub async fn resolve_pending_with_store(
     token: &PendingToken,
     state: SchemeContinuationState,
 ) -> Result<bool, SchemeContinuationError> {
-    record.validate()?;
-    let pending = store
-        .load(&record.continuation_id)
-        .await?
-        .ok_or_else(|| SchemeContinuationError::NotFound(record.continuation_id.clone()))?;
-    if pending.version != record.version
-        || !matches!(pending.state, SchemeContinuationState::Pending)
-    {
-        return Err(SchemeContinuationError::Conflict {
-            id: record.continuation_id.clone(),
-            expected: record.version,
-            actual: pending.version,
-        });
-    }
-    if &pending != record {
-        return Err(SchemeContinuationError::Invalid(
-            "pending continuation identity mismatch".into(),
-        ));
-    }
-    let resolved = store
-        .resolve(&record.continuation_id, record.version, state)
-        .await?;
-    replay_continuation(&resolved, token)
+    let resolved = commit_continuation(store, record, state).await?;
+    publish_continuation(&resolved, token)
         .map_err(|error| SchemeContinuationError::Store(error.to_string()))
 }
 
@@ -1516,16 +1519,31 @@ pub fn replay_continuation(
     record: &SchemeContinuationRecord,
     token: &PendingToken,
 ) -> Result<bool, SchemeAdapterError> {
+    if record.admission.is_some() {
+        return Err(SchemeAdapterError::Conversion(
+            "bound continuation requires replay_stored_continuation".into(),
+        ));
+    }
     record
         .validate()
         .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
+    publish_continuation(record, token)
+}
+
+fn publish_continuation(
+    record: &SchemeContinuationRecord,
+    token: &PendingToken,
+) -> Result<bool, SchemeAdapterError> {
     match &record.state {
         SchemeContinuationState::Pending => Ok(false),
-        SchemeContinuationState::Completed { output } => complete_pending(token, output),
-        SchemeContinuationState::Failed { message, .. } => Ok(fail_pending(token, message.clone())),
-        SchemeContinuationState::Cancelled => {
-            Ok(fail_pending(token, "Scheme continuation cancelled"))
+        SchemeContinuationState::Completed { output } => {
+            complete_pending_with_projection(token, output, record.projection())
         }
+        SchemeContinuationState::Failed { message, .. } => Ok(fail_pending(token, message.clone())),
+        SchemeContinuationState::Cancelled => Ok(token.fail(VmError::new(
+            ErrorKind::Cancelled,
+            "Scheme continuation cancelled",
+        ))),
         SchemeContinuationState::Unknown { reason, .. } => Ok(fail_pending(token, reason.clone())),
     }
 }
@@ -1961,7 +1979,12 @@ mod tests {
         let mut exhausted = record.clone();
         exhausted.continuation_id = "exhausted".into();
         exhausted.version = u64::MAX;
-        reopened.create(exhausted.clone()).await.unwrap();
+        assert!(matches!(
+            reopened.create(exhausted.clone()).await,
+            Err(SchemeContinuationError::Invalid(_))
+        ));
+        // Inject a legacy record directly to exercise overflow recovery.
+        reopened.write(&exhausted).unwrap();
         assert!(matches!(
             reopened
                 .resolve("exhausted", u64::MAX, SchemeContinuationState::Cancelled)

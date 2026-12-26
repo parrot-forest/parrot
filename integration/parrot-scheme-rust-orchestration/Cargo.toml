@@ -15,7 +15,7 @@ publish = false
 async-trait = "0.1"
 parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
 parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parrot-orchestration-runtime" }
-parrot-orchestration-scheme-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-scheme-adapter" }
+parrot-orchestration-scheme-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-scheme-adapter", features = ["durable-service"] }
 parrot-scheme = { path = "../../interop/scheme" }
 parrot-scheme-rust = "0.4.0"
 serde_json = "1"

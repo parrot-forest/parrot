@@ -7,6 +7,9 @@ use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValu
 use parrot_orchestration_runtime::{AtomicEventStore, DurableError, DurableNamespace};
 use std::sync::Arc;
 
+#[cfg(feature = "durable-service")]
+pub mod service;
+
 /// A bounded two-event journal per continuation. The underlying event store
 /// must permit dedicated streams in the application's runtime and tenant.
 /// Bind the service client to the tenant with no fixed run, and this adapter
@@ -110,27 +113,25 @@ fn map_error(id: &str, error: DurableError) -> Error {
     }
 }
 
-#[async_trait]
-impl SchemeContinuationStore for DurableSchemeContinuationStore {
-    async fn load(&self, id: &str) -> Result<Option<Record>, Error> {
+impl DurableSchemeContinuationStore {
+    fn decode_history(
+        &self,
+        id: &str,
+        page: &parrot_orchestration_runtime::EventPage,
+    ) -> Result<Option<Record>, Error> {
         let stream = self.stream(id)?;
-        let page = self
-            .events
-            .read_from(&stream, None, 2)
-            .await
-            .map_err(|e| map_error(id, e))?;
         if page.next.is_some() || page.events.len() > 2 {
             return Err(Error::Invalid(
                 "unexpected continuation history length".into(),
             ));
         }
         let mut previous: Option<Record> = None;
-        for event in page.events {
-            let Some(OrchestrationValue::Text(payload)) = event.payload else {
+        for event in &page.events {
+            let Some(OrchestrationValue::Text(payload)) = &event.payload else {
                 return Err(Error::Invalid("missing continuation projection".into()));
             };
             let record: Record =
-                serde_json::from_str(&payload).map_err(|e| Error::Invalid(e.to_string()))?;
+                serde_json::from_str(payload).map_err(|e| Error::Invalid(e.to_string()))?;
             self.validate(id, &record)?;
             let invalid = || Error::Invalid("invalid continuation history".into());
             if event.run_id != stream
@@ -160,12 +161,23 @@ impl SchemeContinuationStore for DurableSchemeContinuationStore {
         }
         Ok(previous)
     }
+}
+
+#[async_trait]
+impl SchemeContinuationStore for DurableSchemeContinuationStore {
+    async fn load(&self, id: &str) -> Result<Option<Record>, Error> {
+        let stream = self.stream(id)?;
+        let page = self
+            .events
+            .read_from(&stream, None, 2)
+            .await
+            .map_err(|e| map_error(id, e))?;
+        self.decode_history(id, &page)
+    }
 
     async fn create(&self, record: Record) -> Result<(), Error> {
         self.validate(&record.continuation_id, &record)?;
-        if record.version != 1 || !matches!(record.state, State::Pending) {
-            return Err(Error::Invalid("expected a new pending continuation".into()));
-        }
+        record.validate_create()?;
         self.append(&record).await
     }
 
