@@ -240,6 +240,41 @@ impl Actor for FailingActor {
     }
 }
 
+struct HeldAsk {
+    admitted: tokio::sync::mpsc::UnboundedSender<String>,
+    released: Arc<tokio::sync::Notify>,
+    cancelled: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Actor for HeldAsk {
+    type Config = EmptyConfig;
+    type Context = ThreadContext<Self>;
+
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if message.is::<ActorCancelRequest>() {
+                let cancel = message.downcast::<ActorCancelRequest>().unwrap();
+                self.cancelled.send(cancel.operation_id).unwrap();
+                return Ok(Box::new(()) as BoxedMessage);
+            }
+            let request = message.downcast::<ActorNodeRequest>().unwrap();
+            self.admitted.send(request.operation_id).unwrap();
+            self.released.notified().await;
+            Ok(Box::new(ActorNodeResponse {
+                output: request.input,
+            }) as BoxedMessage)
+        })
+    }
+}
+
 struct SlowActor;
 
 impl Actor for SlowActor {
@@ -1023,11 +1058,22 @@ async fn actor_tell_mailbox_acceptance_is_not_handler_completion() {
 #[tokio::test]
 async fn actor_ask_timeout_is_unknown_and_carries_stable_operation_id() {
     let system = ThreadActorSystem::shared(Default::default());
+    let (admitted, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (cancelled, mut cancellation) = tokio::sync::mpsc::unbounded_channel();
+    let released = Arc::new(tokio::sync::Notify::new());
     let actor = system
-        .spawn_root_typed_thread(SlowActor, EmptyConfig)
+        .spawn_root_typed_thread(
+            HeldAsk {
+                admitted,
+                cancelled,
+                released: released.clone(),
+            },
+            EmptyConfig,
+        )
         .await
         .unwrap();
-    let adapter = ActorNodeAdapter::new(actor.clone_boxed()).with_timeout(Duration::from_millis(5));
+    let adapter =
+        ActorNodeAdapter::new(actor.clone_boxed()).with_timeout(Duration::from_millis(200));
     let node = NodeSpec {
         id: "actor".into(),
         kind: "actor.ask".into(),
@@ -1060,13 +1106,31 @@ async fn actor_ask_timeout_is_unknown_and_carries_stable_operation_id() {
         trace: Default::default(),
         deadline_unix_ms: None,
     };
-    let outcome = adapter.execute(&node, context).await.unwrap();
-    assert!(matches!(
-        outcome,
-        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
-            if operation_id == "run:run:step:1"
-                && reason.contains("exchange timed out")
-    ));
+    // Hold the reply until timeout has settled, even on a stalled test host.
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(3), adapter.execute(&node, context)).await;
+    released.notify_one();
+    let outcome = outcome.unwrap().unwrap();
+    assert!(
+        matches!(
+            &outcome,
+            parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+                if operation_id == "run:run:step:1"
+                    && reason.contains("exchange timed out")
+        ),
+        "unexpected ask outcome: {outcome:?}"
+    );
+    let wait = Duration::from_secs(2);
+    let id = tokio::time::timeout(wait, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, "run:run:step:1");
+    let cancel_id = tokio::time::timeout(wait, cancellation.recv())
+        .await
+        .expect("missing cancellation after ask deadline")
+        .unwrap();
+    assert_eq!(cancel_id, id);
     system.shutdown_internal().await.unwrap();
 }
 

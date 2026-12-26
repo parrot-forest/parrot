@@ -775,34 +775,40 @@ impl ActorNodeAdapter {
                 .run_stream(request, factory.as_ref(), cancellation)
                 .await;
         }
-        let exchange = self.exchange(request, timeout, replied);
-        let Some(limit) = timeout else {
-            return exchange.await;
-        };
+        let mut ask_timed_out = false;
+        let exchange = self.exchange(request, timeout, replied, &mut ask_timed_out);
         // One deadline includes the receipt provider and all sink writes,
         // including close. Acknowledgement may have been lost on timeout.
-        match tokio::time::timeout(limit, exchange).await {
-            Ok(result) => result,
-            Err(_) => {
-                self.cancel_operation(None, "actor exchange timed out")
-                    .await;
-                Ok(NodeOutcome::Unknown {
-                    operation_id,
-                    reason: match self.mode {
-                        ActorCallMode::Stream => {
-                            "actor stream exchange timed out during delivery or backpressure"
-                        }
-                        ActorCallMode::Tell => {
-                            "actor tell exchange timed out before completion receipt"
-                        }
-                        ActorCallMode::Ask => {
-                            "actor ask exchange timed out after possible admission"
-                        }
-                    }
-                    .into(),
-                })
-            }
+        let result = match timeout {
+            Some(limit) => tokio::time::timeout(limit, exchange).await.ok(),
+            None => Some(exchange.await),
+        };
+        // Both the mailbox timer and the adapter deadline can win. Cleanup
+        // runs outside the timed future so expiry cannot interrupt it.
+        if result.is_none() || ask_timed_out {
+            let awaiting_reply =
+                self.mode != ActorCallMode::Tell && !replied.load(Ordering::Relaxed);
+            self.cancel_operation(
+                awaiting_reply.then(|| operation_id.clone()),
+                "actor exchange timed out",
+            )
+            .await;
         }
+        result.unwrap_or_else(|| {
+            Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: match self.mode {
+                    ActorCallMode::Stream => {
+                        "actor stream exchange timed out during delivery or backpressure"
+                    }
+                    ActorCallMode::Tell => {
+                        "actor tell exchange timed out before completion receipt"
+                    }
+                    ActorCallMode::Ask => "actor ask exchange timed out after possible admission",
+                }
+                .into(),
+            })
+        })
     }
 
     async fn exchange(
@@ -810,6 +816,7 @@ impl ActorNodeAdapter {
         request: ActorNodeRequest,
         timeout: Option<Duration>,
         replied: &AtomicBool,
+        ask_timed_out: &mut bool,
     ) -> Result<NodeOutcome, NodeError> {
         let operation_id = request.operation_id.clone();
         if self.mode == ActorCallMode::Tell {
@@ -889,6 +896,7 @@ impl ActorNodeAdapter {
         {
             Ok(reply) => reply,
             Err(ActorError::Timeout | ActorError::TimeoutDetail(_)) => {
+                *ask_timed_out = true;
                 return Ok(NodeOutcome::Unknown {
                     operation_id,
                     reason: "actor ask/stream exchange timed out after admission became ambiguous"
