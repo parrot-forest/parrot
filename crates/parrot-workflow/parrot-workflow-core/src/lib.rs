@@ -409,8 +409,7 @@ impl CompensationStateStore for MemoryCompensationStateStore {
             if matches!(
                 existing.status,
                 CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
-            ) && record.status != CompensationRunStatus::Completed
-                && record.status != CompensationRunStatus::ManualIntervention
+            ) && existing.status != record.status
             {
                 return Err("terminal compensation record cannot regress".into());
             }
@@ -937,6 +936,17 @@ mod tests {
             })
             .await
             .is_err());
+        assert!(store
+            .save(CompensationRunRecord {
+                run_id: "run".into(),
+                status: CompensationRunStatus::ManualIntervention,
+                original_error: Some("manual review".into()),
+                attempted: 1,
+                failures: vec!["manual review".into()],
+                updated_unix_ms: 3,
+            })
+            .await
+            .is_err());
 
         let manual = MemoryCompensationStateStore::default();
         manual
@@ -958,6 +968,17 @@ mod tests {
                 attempted: 0,
                 failures: Vec::new(),
                 updated_unix_ms: 2,
+            })
+            .await
+            .is_err());
+        assert!(manual
+            .save(CompensationRunRecord {
+                run_id: "manual-run".into(),
+                status: CompensationRunStatus::Completed,
+                original_error: None,
+                attempted: 2,
+                failures: Vec::new(),
+                updated_unix_ms: 3,
             })
             .await
             .is_err());
