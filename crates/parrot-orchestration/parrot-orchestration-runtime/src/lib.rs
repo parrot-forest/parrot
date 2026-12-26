@@ -414,10 +414,14 @@ impl CheckpointStore for MemoryCheckpointStore {
     }
 
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
-        self.entries
-            .write()
-            .await
-            .insert(checkpoint.run_id.clone(), checkpoint);
+        let mut entries = self.entries.write().await;
+        if entries
+            .get(&checkpoint.run_id)
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
+        }
+        entries.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
     }
 
@@ -435,6 +439,12 @@ impl CheckpointStore for MemoryCheckpointStore {
             != expected_version
         {
             return Err(DurableError::Conflict);
+        }
+        if entries
+            .get(run_id)
+            .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
+        {
+            return Err(DurableError::Fenced);
         }
         entries.insert(checkpoint.run_id.clone(), checkpoint);
         Ok(())
@@ -6134,6 +6144,22 @@ mod tests {
         fenced.checkpoint_version = 3;
         assert!(matches!(
             store.compare_and_set_fenced("cas-run", 2, 6, fenced).await,
+            Err(DurableError::Fenced)
+        ));
+
+        let mut stale_save = next.clone();
+        stale_save.checkpoint_version = 2;
+        stale_save.fencing_token = 6;
+        assert!(matches!(
+            store.save(stale_save).await,
+            Err(DurableError::Fenced)
+        ));
+
+        let mut stale_cas = next.clone();
+        stale_cas.checkpoint_version = 3;
+        stale_cas.fencing_token = 6;
+        assert!(matches!(
+            store.compare_and_set("cas-run", 2, stale_cas).await,
             Err(DurableError::Fenced)
         ));
     }
