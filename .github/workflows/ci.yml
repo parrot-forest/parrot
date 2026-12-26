@@ -851,6 +851,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: parrot -> target
+      - name: Build the crawler test artifacts for this source revision
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-tools --version 1.261.0 --locked
+          make build-crawler-business
       - name: Run the exact workspace all-targets matrix
         env:
           CARGO_INCREMENTAL: '0'

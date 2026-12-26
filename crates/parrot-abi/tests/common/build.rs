@@ -37,6 +37,14 @@ pub fn with_flags(ordinary: Option<&str>, encoded: Option<&str>) -> Command {
         Some(value) => value.split('\x1f').collect(),
         None => ordinary.unwrap_or_default().split_whitespace().collect(),
     };
+    // The scanner needs the TLS owner symbols even when the outer workspace
+    // strips its test executables to save space.
+    if flags
+        .iter()
+        .any(|flag| matches!(*flag, "strip=symbols" | "-Cstrip=symbols"))
+    {
+        flags.extend(["-C", "strip=none"]);
+    }
     if !flags.ends_with(&["-C", "prefer-dynamic"]) {
         flags.extend(["-C", "prefer-dynamic"]);
     }

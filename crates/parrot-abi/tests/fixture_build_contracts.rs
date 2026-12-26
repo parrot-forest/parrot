@@ -36,6 +36,14 @@ fn flags(ordinary: Option<&str>, encoded: Option<&str>) -> Vec<String> {
 #[test]
 fn ordinary_flags_are_preserved_and_dynamic_std_is_required() {
     assert_eq!(flags(None, None), ["-C", "prefer-dynamic"]);
+    for actual in [
+        flags(Some("-C strip=symbols"), None),
+        flags(None, Some("-Cstrip=symbols")),
+    ] {
+        assert!(actual
+            .join(" ")
+            .ends_with("-C strip=none -C prefer-dynamic"));
+    }
     assert_eq!(
         flags(Some("--cfg original -C link-arg=-Wl,--threads=1"), None),
         [
