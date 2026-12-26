@@ -253,7 +253,11 @@ async fn packaged_node_finishes_a_killed_receivers_admission_with_the_sender_off
         .unwrap();
         let endpoint = node.remote.local_addr().unwrap().to_string();
         if let Some(path) = std::env::var_os("PARROT_TEST_STALLED_READY") {
-            std::fs::write(path, endpoint).unwrap();
+            // Publish only a complete endpoint to the polling parent process.
+            let path = std::path::PathBuf::from(path);
+            let staging = path.with_extension("tmp");
+            std::fs::write(&staging, endpoint).unwrap();
+            std::fs::rename(staging, path).unwrap();
         } else {
             println!("PARROT_NODE_READY={endpoint}");
             std::io::stdout().flush().unwrap();
