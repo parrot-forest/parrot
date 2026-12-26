@@ -739,7 +739,7 @@ impl TemporalStateStore for InMemoryTemporalStateStore {
             .write()
             .map_err(|_| DecisionError::Temporal("temporal state lock poisoned".into()))?;
         if entries.get(key).map(|value| value.sequence).unwrap_or(0) != expected_sequence
-            || state.sequence != expected_sequence.saturating_add(1)
+            || Some(state.sequence) != expected_sequence.checked_add(1)
         {
             return Ok(false);
         }
@@ -787,7 +787,7 @@ impl TemporalStateStore for FileTemporalStateStore {
         expected_sequence: u64,
         state: TemporalState,
     ) -> Result<bool, DecisionError> {
-        if state.sequence != expected_sequence.saturating_add(1) {
+        if Some(state.sequence) != expected_sequence.checked_add(1) {
             return Ok(false);
         }
         let path = self.path_for(key);
@@ -842,8 +842,16 @@ impl TemporalRule {
         if !self.admit(state, now)? {
             return Ok(false);
         }
-        state.sequence = state.sequence.saturating_add(1);
-        state.count = state.count.saturating_add(1);
+        let next_sequence = state
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| DecisionError::Temporal("sequence exhausted".into()))?;
+        let next_count = state
+            .count
+            .checked_add(1)
+            .ok_or_else(|| DecisionError::Temporal("counter exhausted".into()))?;
+        state.sequence = next_sequence;
+        state.count = next_count;
         state.last_event_at = Some(now);
         Ok(true)
     }
@@ -2017,17 +2025,7 @@ fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), 
         let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
         file.write_all(&bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
-        match fs::rename(&temporary, path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Windows does not replace an existing destination on rename.
-                // The temporary file is already synced, so the fallback keeps
-                // the replacement bounded to the platform's rename contract.
-                fs::remove_file(path).map_err(|remove| remove.to_string())?;
-                fs::rename(&temporary, path).map_err(|rename| rename.to_string())?;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
+        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
         sync_directory(parent).map_err(|error| error.to_string())
     })();
     let _ = fs::remove_file(&temporary);
@@ -2047,45 +2045,38 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 }
 
 struct FileDecisionLock {
-    path: PathBuf,
+    // Keep the descriptor open. Removing a lock file would let a contender
+    // lock a different inode while a previous waiter still holds this one.
+    _file: File,
 }
 
 impl FileDecisionLock {
     fn acquire(target: &Path) -> Result<Self, String> {
-        let path = target.with_extension("lock");
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
+        if target
+            .with_extension("lock")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err("legacy decision lock present; drain old writers before migration".into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(target.with_extension("lck"))
+            .map_err(|error| error.to_string())?;
         for _ in 0..500 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    writeln!(file, "pid={}", std::process::id())
-                        .map_err(|error| error.to_string())?;
-                    file.sync_all().map_err(|error| error.to_string())?;
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > Duration::from_secs(30));
-                    if stale {
-                        let _ = fs::remove_file(&path);
-                    } else {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(error) => return Err(error.to_string()),
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
             }
         }
         Err("timed out waiting for decision file lock".into())
-    }
-}
-
-impl Drop for FileDecisionLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -3265,6 +3256,112 @@ mod tests {
         assert!(rule.apply(&mut state, 15).unwrap());
         assert!(!rule.apply(&mut state, 20).unwrap());
         assert_eq!(state.sequence, 2);
+    }
+
+    #[test]
+    fn temporal_state_process_recovery_and_contention() {
+        const ROOT: &str = "PARROT_TEMPORAL_TEST_DIR";
+        const WORKER: &str = "PARROT_TEMPORAL_TEST_WORKER";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let worker = std::env::var(WORKER).unwrap();
+            let store = FileTemporalStateStore::new(&root);
+            if worker == "owner" {
+                let path = store.path_for("risk");
+                let _guard = FileDecisionLock::acquire(&path).unwrap();
+                atomic_write_json(
+                    &path,
+                    &TemporalState {
+                        sequence: 1,
+                        count: 1,
+                        last_event_at: Some(1),
+                    },
+                )
+                .unwrap();
+                // Exit with the descriptor still locked and without running destructors.
+                std::process::exit(0);
+            }
+            let state = TemporalState {
+                sequence: 2,
+                count: 2,
+                last_event_at: Some(worker.parse().unwrap()),
+            };
+            if store.compare_and_set("risk", 1, state).unwrap() {
+                File::create_new(PathBuf::from(root).join("winner")).unwrap();
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let spawn = |worker: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::temporal_state_process_recovery_and_contention",
+                ])
+                .env(ROOT, root.path())
+                .env(WORKER, worker)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        assert!(spawn("owner").wait().unwrap().success());
+        let store = FileTemporalStateStore::new(root.path());
+        assert_eq!(store.load("risk").unwrap().unwrap().sequence, 1);
+        let children: Vec<_> = (2..10).map(|id| spawn(&id.to_string())).collect();
+        let statuses: Vec<_> = children
+            .into_iter()
+            .map(|mut c| c.wait().unwrap())
+            .collect();
+        assert!(statuses.iter().all(|status| status.success()));
+        assert!(root.path().join("winner").is_file());
+        let recovered = FileTemporalStateStore::new(root.path())
+            .load("risk")
+            .unwrap()
+            .unwrap();
+        assert_eq!((recovered.sequence, recovered.count), (2, 2));
+        assert!((2..10).contains(&recovered.last_event_at.unwrap()));
+    }
+
+    #[test]
+    fn temporal_legacy_writer_marker_blocks_migration_without_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileTemporalStateStore::new(dir.path());
+        let path = store.path_for("key");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let marker = path.with_extension("lock");
+        fs::write(&marker, "pid=legacy").unwrap();
+        let next = TemporalState {
+            sequence: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.compare_and_set("key", 0, next),
+            Err(DecisionError::Temporal(_))
+        ));
+        assert_eq!(fs::read_to_string(marker).unwrap(), "pid=legacy");
+        assert_eq!(store.load("key").unwrap(), None);
+    }
+
+    #[test]
+    fn temporal_overflow_leaves_the_entire_state_unchanged() {
+        let rule = TemporalRule {
+            valid_from: None,
+            valid_until: None,
+            max_count: None,
+            cooldown_ms: None,
+        };
+        for (sequence, count) in [(u64::MAX, 1), (1, u64::MAX)] {
+            let mut state = TemporalState {
+                sequence,
+                count,
+                last_event_at: Some(7),
+            };
+            let original = state.clone();
+            assert!(matches!(
+                rule.apply(&mut state, 8),
+                Err(DecisionError::Temporal(_))
+            ));
+            assert_eq!(state, original);
+        }
     }
 
     #[test]
