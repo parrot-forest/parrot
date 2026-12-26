@@ -545,6 +545,10 @@ pub enum WorkflowError {
     VersionMismatch { workflow: u64, graph: u64 },
     #[error("subflow {id} must reference a non-empty workflow id and non-zero version")]
     InvalidSubflow { id: String },
+    #[error("compensation source {activity_id} is not an Activity node")]
+    InvalidCompensationSource { activity_id: String },
+    #[error("compensation mapping for {activity_id} conflicts with node configuration")]
+    CompensationConflict { activity_id: String },
 }
 
 impl WorkflowDefinition {
@@ -735,6 +739,42 @@ impl WorkflowDefinition {
                 )])),
                 1,
             );
+        }
+        for (source, compensation) in &self.compensation {
+            let Some(node) = flow.nodes.iter_mut().find(|node| node.id == *source) else {
+                return Err(WorkflowError::InvalidCompensationSource {
+                    activity_id: source.clone(),
+                });
+            };
+            if node.kind != ACTIVITY {
+                return Err(WorkflowError::InvalidCompensationSource {
+                    activity_id: source.clone(),
+                });
+            }
+            let OrchestrationValue::Map(config) = &mut node.config else {
+                return Err(WorkflowError::InvalidCompensationSource {
+                    activity_id: source.clone(),
+                });
+            };
+            match config.get("compensation") {
+                Some(OrchestrationValue::Text(existing)) if existing != compensation => {
+                    return Err(WorkflowError::CompensationConflict {
+                        activity_id: source.clone(),
+                    });
+                }
+                Some(OrchestrationValue::Text(_)) => {}
+                Some(OrchestrationValue::Null) | None => {
+                    config.insert(
+                        "compensation".into(),
+                        OrchestrationValue::text(compensation.clone()),
+                    );
+                }
+                Some(_) => {
+                    return Err(WorkflowError::CompensationConflict {
+                        activity_id: source.clone(),
+                    });
+                }
+            }
         }
         flow.validate()
             .map_err(|error| WorkflowError::Graph(error.to_string()))?;

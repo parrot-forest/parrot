@@ -1408,6 +1408,82 @@ mod tests {
     }
 
     #[test]
+    fn workflow_lowering_links_global_compensation_to_activity() {
+        let definition = WorkflowDefinition {
+            id: "compensation-lowering".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "compensation-lowering".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("entry", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: vec![ActivitySpec {
+                id: "charge".into(),
+                name: "charge-card".into(),
+                input: OrchestrationValue::Null,
+                retry_policy: RetryPolicy::default(),
+                compensation: None,
+            }],
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::from([("charge".into(), "refund".into())]),
+        };
+
+        let lowered = definition
+            .lower()
+            .expect("global compensation should lower");
+        let activity = lowered.node("charge").expect("activity node");
+        let OrchestrationValue::Map(config) = &activity.config else {
+            panic!("activity config must remain a map");
+        };
+        assert_eq!(
+            config.get("compensation"),
+            Some(&OrchestrationValue::text("refund"))
+        );
+        assert_eq!(
+            lowered.node("refund").map(|node| node.kind.as_str()),
+            Some(COMPENSATION)
+        );
+    }
+
+    #[test]
+    fn workflow_lowering_rejects_compensation_for_non_activity() {
+        let definition = WorkflowDefinition {
+            id: "invalid-compensation".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "invalid-compensation".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("timer", TIMER, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::from([("timer".into(), "refund".into())]),
+        };
+
+        assert!(matches!(
+            definition.lower(),
+            Err(parrot_workflow_core::WorkflowError::InvalidCompensationSource { activity_id })
+                if activity_id == "timer"
+        ));
+    }
+
+    #[test]
     fn workflow_rejects_invalid_subflow_target() {
         let definition = WorkflowDefinition {
             id: "invalid-subflow".into(),
