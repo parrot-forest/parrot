@@ -191,6 +191,10 @@ pub enum DurableServiceError {
     Store(String),
     Conflict,
     Fenced,
+    Unknown {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 impl From<DurableError> for DurableServiceError {
@@ -199,6 +203,13 @@ impl From<DurableError> for DurableServiceError {
             DurableError::Store(message) => Self::Store(message),
             DurableError::Conflict => Self::Conflict,
             DurableError::Fenced => Self::Fenced,
+            DurableError::Unknown {
+                operation_id,
+                reason,
+            } => Self::Unknown {
+                operation_id,
+                reason,
+            },
         }
     }
 }
@@ -209,6 +220,13 @@ impl From<DurableServiceError> for DurableError {
             DurableServiceError::Store(message) => Self::Store(message),
             DurableServiceError::Conflict => Self::Conflict,
             DurableServiceError::Fenced => Self::Fenced,
+            DurableServiceError::Unknown {
+                operation_id,
+                reason,
+            } => Self::Unknown {
+                operation_id,
+                reason,
+            },
         }
     }
 }
@@ -1184,21 +1202,43 @@ impl DurableServiceTransport for TcpDurableServiceTransport {
         &self,
         request: DurableServiceRequest,
     ) -> Result<DurableServiceResponse, DurableError> {
+        let request_id = request.request_id.clone();
+        let operation_id = request_id.clone();
         let endpoint = self.endpoint.clone();
         let timeout = self.timeout;
         tokio::time::timeout(timeout, async move {
-            let mut stream = TcpStream::connect(endpoint).await.map_err(|error| {
-                DurableError::Store(format!("durable service connect: {error}"))
-            })?;
+            let mut stream =
+                TcpStream::connect(endpoint)
+                    .await
+                    .map_err(|error| DurableError::Unknown {
+                        operation_id: operation_id.clone(),
+                        reason: format!("durable service connect: {error}"),
+                    })?;
             let bytes = serde_json::to_vec(&request)
                 .map_err(|error| DurableError::Store(format!("durable service encode: {error}")))?;
-            write_frame(&mut stream, &bytes).await.map_err(io_error)?;
-            let response = read_frame(&mut stream).await.map_err(io_error)?;
-            serde_json::from_slice(&response)
-                .map_err(|error| DurableError::Store(format!("durable service decode: {error}")))
+            write_frame(&mut stream, &bytes)
+                .await
+                .map_err(|error| DurableError::Unknown {
+                    operation_id: operation_id.clone(),
+                    reason: format!("durable service transport: {error}"),
+                })?;
+            let response =
+                read_frame(&mut stream)
+                    .await
+                    .map_err(|error| DurableError::Unknown {
+                        operation_id: operation_id.clone(),
+                        reason: format!("durable service transport: {error}"),
+                    })?;
+            serde_json::from_slice(&response).map_err(|error| DurableError::Unknown {
+                operation_id,
+                reason: format!("durable service decode: {error}"),
+            })
         })
         .await
-        .map_err(|_| DurableError::Store("durable service request timeout".into()))?
+        .map_err(|_| DurableError::Unknown {
+            operation_id: request_id,
+            reason: "durable service request timeout".into(),
+        })?
     }
 }
 
@@ -1260,10 +1300,6 @@ where
     writer.write_u32(bytes.len() as u32).await?;
     writer.write_all(bytes).await?;
     writer.shutdown().await
-}
-
-fn io_error(error: std::io::Error) -> DurableError {
-    DurableError::Store(format!("durable service transport: {error}"))
 }
 
 #[cfg(test)]

@@ -727,6 +727,11 @@ pub enum DurableError {
     Conflict,
     #[error("stale fencing token")]
     Fenced,
+    #[error("durable outcome is unknown for operation {operation_id}: {reason}")]
+    Unknown {
+        operation_id: String,
+        reason: String,
+    },
 }
 
 /// Stable storage namespace shared by all durable records. Backends may map

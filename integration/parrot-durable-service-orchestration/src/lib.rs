@@ -243,6 +243,10 @@ mod tests {
             .await
             .expect("schedule timer");
         stop(&mut server).await;
+        assert!(matches!(
+            store.read(RUN).await,
+            Err(DurableError::Unknown { operation_id, .. }) if !operation_id.is_empty()
+        ));
 
         let (mut restarted, endpoint) = spawn_service(&root).await;
         let recovered = client(&endpoint).await;
