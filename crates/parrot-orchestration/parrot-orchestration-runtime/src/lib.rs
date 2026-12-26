@@ -322,6 +322,21 @@ pub enum CheckpointStatus {
     Completed,
 }
 
+impl RunCheckpoint {
+    /// Accept a loaded snapshot or an already incremented candidate. A CAS
+    /// always writes precisely the successor of the observed version.
+    pub fn for_cas(mut self, run_id: &str, expected: u64) -> Result<Self, DurableError> {
+        let next = expected.checked_add(1).ok_or(DurableError::Conflict)?;
+        if self.run_id != run_id
+            || (self.checkpoint_version != expected && self.checkpoint_version != next)
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.checkpoint_version = next;
+        Ok(self)
+    }
+}
+
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError>;
@@ -358,7 +373,8 @@ pub trait CheckpointStore: Send + Sync {
         {
             return Err(DurableError::Conflict);
         }
-        self.save(checkpoint).await
+        self.save(checkpoint.for_cas(run_id, expected_version)?)
+            .await
     }
 
     async fn compare_and_set_fenced(
@@ -368,6 +384,9 @@ pub trait CheckpointStore: Send + Sync {
         fencing_token: u64,
         checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
         let current = self.load(run_id).await?;
         if current
             .as_ref()
@@ -488,7 +507,10 @@ impl CheckpointStore for MemoryCheckpointStore {
         {
             return Err(DurableError::Fenced);
         }
-        entries.insert(checkpoint.run_id.clone(), checkpoint);
+        entries.insert(
+            run_id.to_owned(),
+            checkpoint.for_cas(run_id, expected_version)?,
+        );
         Ok(())
     }
 
@@ -516,7 +538,10 @@ impl CheckpointStore for MemoryCheckpointStore {
         if current.map(|value| value.checkpoint_version).unwrap_or(0) != expected_version {
             return Err(DurableError::Conflict);
         }
-        entries.insert(checkpoint.run_id.clone(), checkpoint);
+        entries.insert(
+            run_id.to_owned(),
+            checkpoint.for_cas(run_id, expected_version)?,
+        );
         Ok(())
     }
 }
@@ -1036,7 +1061,8 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         if state
             .checkpoints
             .get(run_id)
-            .is_some_and(|current| current.checkpoint_version != expected_version)
+            .map_or(0, |current| current.checkpoint_version)
+            != expected_version
         {
             return Err(DurableError::Conflict);
         }
@@ -1047,9 +1073,10 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         {
             return Err(DurableError::Fenced);
         }
-        state
-            .checkpoints
-            .insert(checkpoint.run_id.clone(), checkpoint);
+        state.checkpoints.insert(
+            run_id.to_owned(),
+            checkpoint.for_cas(run_id, expected_version)?,
+        );
         Ok(())
     }
 
@@ -1074,9 +1101,10 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         if current.map(|value| value.checkpoint_version).unwrap_or(0) != expected_version {
             return Err(DurableError::Conflict);
         }
-        state
-            .checkpoints
-            .insert(checkpoint.run_id.clone(), checkpoint);
+        state.checkpoints.insert(
+            run_id.to_owned(),
+            checkpoint.for_cas(run_id, expected_version)?,
+        );
         Ok(())
     }
 }

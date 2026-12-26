@@ -3,9 +3,9 @@
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
 use parrot_orchestration_runtime::{
-    AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableNamespace,
-    EventCursor, EventStore, IdempotencyStore, OutboxRecord, OutboxStore, RunCheckpoint, RunResult,
-    TimerRecord, TimerStore,
+    AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableError,
+    DurableNamespace, EventCursor, EventStore, IdempotencyStore, LeaseStore, OutboxRecord,
+    OutboxStore, RunCheckpoint, RunResult, TimerRecord, TimerStore,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,6 +138,21 @@ async fn postgres_atomic_commit_cas_cursor_and_namespace_are_consistent() {
         .compare_and_set(run_id, 1, next)
         .await
         .expect("checkpoint CAS");
+    assert_eq!(
+        store
+            .load(run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint_version,
+        2
+    );
+    assert!(matches!(
+        store
+            .compare_and_set_fenced(run_id, 2, 8, checkpoint(run_id, 3, 9))
+            .await,
+        Err(DurableError::Fenced)
+    ));
     let stale = store
         .compare_and_set(run_id, 1, checkpoint(run_id, 2, 7))
         .await;
@@ -167,6 +182,142 @@ async fn postgres_atomic_commit_cas_cursor_and_namespace_are_consistent() {
         ),
     );
     assert!(other.read(run_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_first_commit_has_one_winner_and_outbox_conflict_rolls_back() {
+    let Some(store) = store().await else { return };
+    let request = |id: &str| DurableCommitRequest {
+        checkpoint: checkpoint("run-1", 0, 7),
+        expected_checkpoint_version: 0,
+        expected_event_sequence: 0,
+        events: vec![event("run-1", id)],
+        effects: vec![OutboxRecord {
+            outbox_id: "effect".into(),
+            tenant_id: "tenant-a".into(),
+            operation_id: id.into(),
+            payload: OrchestrationValue::text(id),
+            attempts: 0,
+            delivered: false,
+        }],
+        fencing_token: 7,
+    };
+    let (a, b) = tokio::join!(store.commit(request("a")), store.commit(request("b")));
+    let winner = match (a, b) {
+        (Ok(()), Err(DurableError::Conflict)) => "a",
+        (Err(DurableError::Conflict), Ok(())) => "b",
+        other => panic!("unexpected commit outcomes: {other:?}"),
+    };
+    let mut conflict = request("conflicting");
+    conflict.expected_checkpoint_version = 1;
+    conflict.checkpoint.checkpoint_version = 1;
+    conflict.expected_event_sequence = 1;
+    assert!(matches!(
+        store.commit(conflict).await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(
+        store
+            .load("run-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint_version,
+        1
+    );
+    assert_eq!(store.read("run-1").await.unwrap(), request(winner).events);
+    assert_eq!(
+        store.pending("tenant-a", 10).await.unwrap(),
+        request(winner).effects
+    );
+}
+
+#[tokio::test]
+async fn postgres_first_claim_and_lease_are_exclusive_and_never_reuse_fences() {
+    let Some(store) = store().await else { return };
+    let mut workers = tokio::task::JoinSet::new();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+    for id in 0..16 {
+        let store = store.clone();
+        let gate = gate.clone();
+        workers.spawn(async move {
+            gate.wait().await;
+            let claim = store.claim_lease("key").await.unwrap();
+            let lease = store.acquire("job".into(), id.to_string(), 10, 100).await;
+            (claim, lease)
+        });
+    }
+    let mut claims = vec![];
+    let mut leases = vec![];
+    while let Some(worker) = workers.join_next().await {
+        let (claim, lease) = worker.unwrap();
+        claims.extend(claim);
+        match lease {
+            Ok(lease) => leases.push(lease),
+            Err(DurableError::Conflict) => (),
+            other => panic!("unexpected acquire result: {other:?}"),
+        }
+    }
+    assert_eq!(claims.len(), 1);
+    assert_eq!(leases.len(), 1);
+    let old = &leases[0];
+    LeaseStore::release(&store, "job", &old.owner)
+        .await
+        .unwrap();
+    let next = store
+        .acquire("job".into(), old.owner.clone(), 11, 100)
+        .await
+        .unwrap();
+    assert!(next.fencing_token > old.fencing_token);
+    assert!(matches!(
+        store
+            .renew("job", &old.owner, old.fencing_token, 12, 100)
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    store.release_lease(&claims[0]).await.unwrap();
+    let replacement = store.claim_lease("key").await.unwrap().unwrap();
+    assert!(matches!(
+        store.release_lease(&claims[0]).await,
+        Err(DurableError::Fenced)
+    ));
+    store.renew_lease(&replacement, 10_000).await.unwrap();
+}
+
+#[tokio::test]
+async fn fixed_run_timer_queries_do_not_consume_other_runs_or_active_claims() {
+    let Some(first) = store().await else { return };
+    let mut other_namespace = first.namespace().clone();
+    other_namespace.run_id = "run-2".into();
+    let second = PostgresAtomicDurableStore::new(first.pool().clone(), other_namespace);
+    let now = 4_000_000_000_000;
+    for store in [&first, &second] {
+        store
+            .schedule(TimerRecord {
+                timer_id: format!("timer-{}", store.namespace().run_id),
+                run_id: store.namespace().run_id.clone(),
+                due_unix_ms: now,
+            })
+            .await
+            .unwrap();
+    }
+    let claims = first.claim_due(now, "worker".into(), 100).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].timer.run_id, "run-1");
+    #[allow(deprecated)]
+    let due = first.due(now).await.unwrap();
+    assert!(due.is_empty());
+    let replacement = first.claim_due(now + 100, "new".into(), 100).await.unwrap();
+    assert_eq!(replacement.len(), 1);
+    assert!(replacement[0].fencing_token > claims[0].fencing_token);
+    assert!(matches!(
+        TimerStore::nack(&first, &claims[0], now).await,
+        Err(DurableError::Fenced)
+    ));
+    TimerStore::ack(&first, &replacement[0]).await.unwrap();
+    let other = second.claim_due(now, "worker".into(), 100).await.unwrap();
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].timer.run_id, "run-2");
 }
 
 #[tokio::test]

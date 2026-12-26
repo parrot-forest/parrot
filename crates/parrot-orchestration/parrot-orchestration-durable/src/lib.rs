@@ -534,7 +534,7 @@ impl CheckpointStore for FileAtomicDurableStore {
         {
             return Err(DurableError::Fenced);
         }
-        record.checkpoint = Some(checkpoint);
+        record.checkpoint = Some(checkpoint.for_cas(run_id, expected_version)?);
         self.store
             .write(&self.store.path("atomic", run_id), &record)
             .await
@@ -1779,6 +1779,7 @@ impl CheckpointStore for FileCheckpointStore {
         {
             return Err(DurableError::Fenced);
         }
+        let checkpoint = checkpoint.for_cas(run_id, expected_version)?;
         self.store
             .write(&path, &checkpoint)
             .await
@@ -1825,6 +1826,7 @@ impl CheckpointStore for FileCheckpointStore {
         {
             return Err(DurableError::Conflict);
         }
+        let checkpoint = checkpoint.for_cas(run_id, expected_version)?;
         self.store
             .write(&path, &checkpoint)
             .await
@@ -2690,6 +2692,70 @@ mod tests {
         assert!(!idempotency.claim("key").await.unwrap());
         idempotency.release("key").await.unwrap();
         assert!(idempotency.claim("key").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_stores_advance_loaded_versions_and_reject_invalid_cas() {
+        use parrot_orchestration_runtime::{MemoryAtomicDurableStore, MemoryCheckpointStore};
+        let dir = tempdir().unwrap();
+        let stores: Vec<Box<dyn CheckpointStore>> = vec![
+            Box::<MemoryAtomicDurableStore>::default(),
+            Box::<MemoryCheckpointStore>::default(),
+            Box::new(FileAtomicDurableStore::new(dir.path())),
+            Box::new(FileCheckpointStore::new(dir.path())),
+        ];
+        let checkpoint = RunCheckpoint {
+            run_id: "cas".into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::Null),
+            checkpoint_version: 0,
+            fencing_token: 7,
+            output: None,
+            steps: 0,
+            completed: false,
+            input: None,
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: Vec::new(),
+            events: Vec::new(),
+            active_nodes: Vec::new(),
+            status: CheckpointStatus::InProgress,
+        };
+        for store in stores {
+            for (key, expected, version) in [
+                ("other", 0, 0),
+                ("cas", 1, 1),
+                ("cas", 0, 2),
+                ("cas", u64::MAX, u64::MAX),
+            ] {
+                let mut invalid = checkpoint.clone();
+                invalid.checkpoint_version = version;
+                assert!(matches!(
+                    store.compare_and_set(key, expected, invalid).await,
+                    Err(DurableError::Conflict)
+                ));
+            }
+            assert!(store.load("cas").await.unwrap().is_none());
+            store
+                .compare_and_set("cas", 0, checkpoint.clone())
+                .await
+                .unwrap();
+            let current = store.load("cas").await.unwrap().unwrap();
+            assert_eq!(current.checkpoint_version, 1);
+            store
+                .compare_and_set_fenced("cas", 1, 7, current.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.compare_and_set("cas", 1, current).await,
+                Err(DurableError::Conflict)
+            ));
+            assert_eq!(
+                store.load("cas").await.unwrap().unwrap().checkpoint_version,
+                2
+            );
+        }
     }
 
     #[tokio::test]

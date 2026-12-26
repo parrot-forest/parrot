@@ -123,11 +123,20 @@ impl PostgresAtomicDurableStore {
     /// use a versioned migration, while tests and small services can call this
     /// method directly.
     pub async fn migrate(&self) -> Result<(), DurableError> {
+        // Concurrent CREATE TABLE IF NOT EXISTS can still race in pg_type.
+        // Use the two-key lock space, separate from single-key run locks.
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtext('parrot-orchestration'), hashtext('schema'))",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(sql_error)?;
         sqlx::raw_sql(POSTGRES_SCHEMA)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map(|_| ())
-            .map_err(sql_error)
+            .map_err(sql_error)?;
+        tx.commit().await.map_err(sql_error)
     }
 
     fn check_run(&self, run_id: &str) -> Result<(), DurableError> {
@@ -526,7 +535,10 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
         self.check_run(run_id)?;
-        if checkpoint.run_id != run_id {
+        let checkpoint = checkpoint.for_cas(run_id, expected_version)?;
+        if checkpoint.checkpoint_version > i64::MAX as u64
+            || checkpoint.fencing_token > i64::MAX as u64
+        {
             return Err(DurableError::Conflict);
         }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
@@ -929,61 +941,32 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
 
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
         self.check_namespace()?;
-        let now = unix_ms();
-        let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        let row = sqlx::query(
-            "select result, lease_token, lease_expires_unix_ms from orchestration_idempotency
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
-             for update",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(sql_error)?;
-        if let Some(row) = row {
-            if row
-                .try_get::<Option<serde_json::Value>, _>("result")
-                .map_err(sql_error)?
-                .is_some()
-            {
-                tx.commit().await.map_err(sql_error)?;
-                return Ok(None);
-            }
-            if row
-                .try_get::<Option<i64>, _>("lease_expires_unix_ms")
-                .map_err(sql_error)?
-                .is_some_and(|expires| expires as u64 > now)
-            {
-                tx.commit().await.map_err(sql_error)?;
-                return Ok(None);
-            }
-        }
+        // A missing row cannot be locked with SELECT FOR UPDATE. The unique
+        // index arbitrates first claims and rechecks expiry on conflict.
         let token = next_token("idempotency");
-        let expires = now.saturating_add(60_000);
-        sqlx::query(
-            "insert into orchestration_idempotency
+        let expires: Option<i64> = sqlx::query_scalar(
+            "insert into orchestration_idempotency as i
              (application_id, runtime_id, tenant_id, idem_key, lease_token, lease_expires_unix_ms)
-             values ($1, $2, $3, $4, $5, $6)
+             values ($1, $2, $3, $4, $5, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 60000)
              on conflict (application_id, runtime_id, tenant_id, idem_key) do update set
-               lease_token = excluded.lease_token, lease_expires_unix_ms = excluded.lease_expires_unix_ms",
+               lease_token = excluded.lease_token,
+               lease_expires_unix_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 60000
+             where i.result is null and (i.lease_expires_unix_ms is null
+                or i.lease_expires_unix_ms <= floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
+             returning lease_expires_unix_ms",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(key)
         .bind(&token)
-        .bind(expires as i64)
-        .execute(&mut *tx)
+        .fetch_optional(&self.pool)
         .await
         .map_err(sql_error)?;
-        tx.commit().await.map_err(sql_error)?;
-        Ok(Some(IdempotencyLease {
+        Ok(expires.map(|ms| IdempotencyLease {
             key: key.to_owned(),
             token,
-            expires_unix_ms: expires,
+            expires_unix_ms: ms as u64,
         }))
     }
 
@@ -993,55 +976,26 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         result: RunResult,
     ) -> Result<(), DurableError> {
         self.check_namespace()?;
-        let now = unix_ms();
-        let value = serde_json::to_value(&result).map_err(json_error)?;
-        let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        let row = sqlx::query(
-            "select result, lease_token, lease_expires_unix_ms from orchestration_idempotency
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
-             for update",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(&lease.key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(sql_error)?
-        .ok_or(DurableError::Fenced)?;
-        if row
-            .try_get::<Option<String>, _>("lease_token")
-            .map_err(sql_error)?
-            != Some(lease.token.clone())
-            || row
-                .try_get::<Option<i64>, _>("lease_expires_unix_ms")
-                .map_err(sql_error)?
-                .is_none_or(|expires| expires as u64 <= now)
-        {
-            return Err(DurableError::Fenced);
-        }
-        if let Some(previous) = row
-            .try_get::<Option<serde_json::Value>, _>("result")
-            .map_err(sql_error)?
-        {
-            if previous != value {
-                return Err(DurableError::Conflict);
-            }
-        }
-        sqlx::query(
-            "update orchestration_idempotency set result = $5,
+        let result = sqlx::query(
+            "update orchestration_idempotency set result = $6,
              lease_token = null, lease_expires_unix_ms = null
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4",
+             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
+               and lease_token = $5 and result is null
+               and lease_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(&lease.key)
-        .bind(value)
-        .execute(&mut *tx)
+        .bind(&lease.token)
+        .bind(serde_json::to_value(&result).map_err(json_error)?)
+        .execute(&self.pool)
         .await
         .map_err(sql_error)?;
-        tx.commit().await.map_err(sql_error)
+        if result.rows_affected() == 0 {
+            return Err(DurableError::Fenced);
+        }
+        Ok(())
     }
 
     async fn renew_lease(
@@ -1050,12 +1004,13 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
         self.check_namespace()?;
-        let now = unix_ms();
-        let expires = now.saturating_add(ttl_ms.max(1));
+        let ttl = i64::try_from(ttl_ms.max(1)).map_err(|_| DurableError::Conflict)?;
         let row = sqlx::query(
-            "update orchestration_idempotency set lease_expires_unix_ms = $6
+            "update orchestration_idempotency set lease_expires_unix_ms =
+               floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
-               and lease_token = $5 and lease_expires_unix_ms > $7
+               and lease_token = $5 and result is null
+               and lease_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint
              returning lease_expires_unix_ms",
         )
         .bind(&self.namespace.application_id)
@@ -1063,8 +1018,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.tenant_id)
         .bind(&lease.key)
         .bind(&lease.token)
-        .bind(expires as i64)
-        .bind(now as i64)
+        .bind(ttl)
         .fetch_optional(&self.pool)
         .await
         .map_err(sql_error)?
@@ -1083,7 +1037,8 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         let result = sqlx::query(
             "delete from orchestration_idempotency
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
-               and lease_token = $5 and result is null",
+               and lease_token = $5 and result is null
+               and lease_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
@@ -1093,9 +1048,6 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         .execute(&self.pool)
         .await
         .map_err(sql_error)?;
-        if result.rows_affected() == 0 && self.get(&lease.key).await?.is_none() {
-            return Ok(());
-        }
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
@@ -1134,63 +1086,33 @@ impl LeaseStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         self.check_namespace()?;
-        let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        let row = sqlx::query(
-            "select owner, fencing_token, expires_unix_ms from orchestration_leases
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and lease_key = $4
-             for update",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(&key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(sql_error)?;
-        if let Some(row) = &row {
-            if row
-                .try_get::<i64, _>("expires_unix_ms")
-                .map_err(sql_error)? as u64
-                > now_unix_ms
-                && row.try_get::<String, _>("owner").map_err(sql_error)? != owner
-            {
-                return Err(DurableError::Conflict);
-            }
-        }
-        let fencing = row
-            .map(|row| {
-                row.try_get::<i64, _>("fencing_token")
-                    .map(|value| value as u64)
-            })
-            .transpose()
-            .map_err(sql_error)?
-            .unwrap_or(0)
-            .saturating_add(1);
-        let expires = now_unix_ms.saturating_add(ttl_ms);
-        sqlx::query(
-            "insert into orchestration_leases
+        let expires = checked_expiry(now_unix_ms, ttl_ms)?;
+        let fencing: i64 = sqlx::query_scalar(
+            "insert into orchestration_leases as l
              (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms)
-             values ($1, $2, $3, $4, $5, $6, $7)
+             values ($1, $2, $3, $4, $5, 1, $6)
              on conflict (application_id, runtime_id, tenant_id, lease_key) do update set
-               owner = excluded.owner, fencing_token = excluded.fencing_token,
-               expires_unix_ms = excluded.expires_unix_ms",
+               owner = excluded.owner, fencing_token = l.fencing_token + 1,
+               expires_unix_ms = excluded.expires_unix_ms
+             where l.expires_unix_ms <= $7 or l.owner = excluded.owner
+             returning fencing_token",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(&key)
         .bind(&owner)
-        .bind(fencing as i64)
         .bind(expires as i64)
-        .execute(&mut *tx)
+        .bind(now_unix_ms as i64)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(sql_error)?;
-        tx.commit().await.map_err(sql_error)?;
+        .map_err(sql_error)?
+        .ok_or(DurableError::Conflict)?;
         Ok(Lease {
             key,
             owner,
             expires_unix_ms: expires,
-            fencing_token: fencing,
+            fencing_token: fencing as u64,
         })
     }
 
@@ -1203,7 +1125,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         self.check_namespace()?;
-        let expires = now_unix_ms.saturating_add(ttl_ms);
+        let expires = checked_expiry(now_unix_ms, ttl_ms)?;
         let row = sqlx::query(
             "update orchestration_leases set expires_unix_ms = $7
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and lease_key = $4
@@ -1235,7 +1157,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
     async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
         self.check_namespace()?;
         sqlx::query(
-            "delete from orchestration_leases
+            "update orchestration_leases set expires_unix_ms = 0
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and lease_key = $4 and owner = $5",
         )
         .bind(&self.namespace.application_id)
@@ -1284,12 +1206,15 @@ impl TimerStore for PostgresAtomicDurableStore {
             "delete from orchestration_timers
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
                and due_unix_ms <= $4
+               and ($5 = '' or run_id = $5)
+               and (claim_id is null or claim_expires_unix_ms <= $4)
              returning timer_id, run_id, due_unix_ms",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
-        .bind(now_unix_ms as i64)
+        .bind(i64::try_from(now_unix_ms).map_err(|_| DurableError::Conflict)?)
+        .bind(&self.namespace.run_id)
         .fetch_all(&self.pool)
         .await
         .map_err(sql_error)?;
@@ -1311,11 +1236,13 @@ impl TimerStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
         self.check_namespace()?;
+        let expires = checked_expiry(now_unix_ms, ttl_ms)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         let rows = sqlx::query(
             "select timer_id, run_id, due_unix_ms, fencing_token from orchestration_timers
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
                and due_unix_ms <= $4
+               and ($5 = '' or run_id = $5)
                and (claim_id is null or claim_expires_unix_ms <= $4)
              order by due_unix_ms, timer_id
              for update skip locked limit 1024",
@@ -1324,10 +1251,10 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(now_unix_ms as i64)
+        .bind(&self.namespace.run_id)
         .fetch_all(&mut *tx)
         .await
         .map_err(sql_error)?;
-        let expires = now_unix_ms.saturating_add(ttl_ms);
         let mut claims = Vec::with_capacity(rows.len());
         for row in rows {
             let timer_id: String = row.try_get("timer_id").map_err(sql_error)?;
@@ -1424,6 +1351,12 @@ impl TimerStore for PostgresAtomicDurableStore {
         }
         Ok(())
     }
+}
+
+fn checked_expiry(now: u64, ttl: u64) -> Result<u64, DurableError> {
+    now.checked_add(ttl)
+        .filter(|expires| *expires <= i64::MAX as u64 && ttl > 0)
+        .ok_or_else(|| DurableError::Store("invalid lease expiry".into()))
 }
 
 fn unix_ms() -> u64 {
