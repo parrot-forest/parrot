@@ -2587,6 +2587,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-orchestration-fsm-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "parrot-decision-core",
+ "parrot-fsm-actor",
+ "parrot-fsm-core",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "parrot-orchestration-parrot-adapter"
 version = "0.1.0"
 dependencies = [
@@ -2613,6 +2630,24 @@ dependencies = [
  "futures",
  "parrot-orchestration-core",
  "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-orchestration-scheme-adapter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-scheme",
+ "parrot-scheme-rust",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]
