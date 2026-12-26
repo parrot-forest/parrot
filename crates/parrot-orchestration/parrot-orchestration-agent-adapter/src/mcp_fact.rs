@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+mod recovery;
+
 /// A Decision fact provider backed by one initialized MCP session.
 ///
 /// `provider_name` is part of the admission contract. A request for another
@@ -26,6 +28,7 @@ use tokio::sync::Mutex;
 pub struct McpFactProvider<T> {
     session: Arc<Mutex<McpSession<T>>>,
     provider_name: String,
+    journal: Option<recovery::FactJournal>,
 }
 
 impl<T> McpFactProvider<T> {
@@ -33,6 +36,7 @@ impl<T> McpFactProvider<T> {
         Self {
             session,
             provider_name: provider_name.into(),
+            journal: None,
         }
     }
 
@@ -50,6 +54,10 @@ impl<T> ExternalFactProvider for McpFactProvider<T>
 where
     T: McpTransport + 'static,
 {
+    fn allows_gateway_cache(&self) -> bool {
+        self.journal.is_none()
+    }
+
     async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError> {
         if request.provider != self.provider_name {
             return Err(DecisionError::InvalidInput(format!(
@@ -80,16 +88,33 @@ where
             ));
         }
 
+        if let Some(journal) = &self.journal {
+            let fetch = journal.fetch(self, &request, arguments);
+            return tokio::time::timeout(Duration::from_millis(remaining), fetch)
+                .await
+                .unwrap_or_else(|_| {
+                    Ok(unknown_response(
+                        UnknownReason::DeadlineExceeded,
+                        true,
+                        "MCP deadline exceeded; reconcile with the original operation key",
+                    ))
+                });
+        }
         let call = async {
             let session = self.session.lock().await;
-            session
-                .call_tool(request.fact_name.clone(), arguments)
-                .await
+            if now_unix_ms() >= request.deadline {
+                return None;
+            }
+            Some(
+                session
+                    .call_tool(request.fact_name.clone(), arguments)
+                    .await,
+            )
         };
         let response = match tokio::time::timeout(Duration::from_millis(remaining), call).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return Ok(unknown_from_mcp_error(error, &request.provider)),
-            Err(_) => {
+            Ok(Some(Ok(response))) => response,
+            Ok(Some(Err(error))) => return Ok(unknown_from_mcp_error(error, &request.provider)),
+            Ok(None) | Err(_) => {
                 return Ok(unknown_response(
                     UnknownReason::DeadlineExceeded,
                     true,

@@ -16,6 +16,8 @@ parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration
 parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
 serde_json = { workspace = true }
 serde = { workspace = true }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

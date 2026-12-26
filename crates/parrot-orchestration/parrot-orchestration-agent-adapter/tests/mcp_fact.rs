@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "mcp_fact/recovery.rs"]
+mod recovery;
+
 struct FactServer {
     requests: Arc<Mutex<Vec<McpRequest>>>,
     result: AgentValue,

@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod recovery;
+
 struct HttpFixture {
     disconnect_on_tools: AtomicBool,
     calls: AtomicUsize,
@@ -45,8 +47,10 @@ async fn read_http_json(stream: &mut TcpStream) -> Option<McpRequest> {
     let headers = std::str::from_utf8(&bytes[..body_start]).ok()?;
     let content_length = headers
         .lines()
-        .find_map(|line| line.strip_prefix("Content-Length:")
-            .or_else(|| line.strip_prefix("content-length:")))
+        .find_map(|line| {
+            line.strip_prefix("Content-Length:")
+                .or_else(|| line.strip_prefix("content-length:"))
+        })
         .and_then(|value| value.trim().parse::<usize>().ok())?;
     while bytes.len().saturating_sub(body_start) < content_length {
         let count = stream.read(&mut chunk).await.ok()?;
@@ -89,6 +93,10 @@ async fn serve_connection(mut stream: TcpStream, fixture: Arc<HttpFixture>) {
         },
         _ => McpResponse::Empty,
     };
+    send_response(&mut stream, response).await;
+}
+
+async fn send_response(stream: &mut TcpStream, response: McpResponse) {
     let body = serde_json::to_vec(&response).expect("encode MCP response");
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -99,7 +107,9 @@ async fn serve_connection(mut stream: TcpStream, fixture: Arc<HttpFixture>) {
 }
 
 async fn start_server(fixture: Arc<HttpFixture>) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind MCP fixture");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind MCP fixture");
     let endpoint = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
     let task = tokio::spawn(async move {
         loop {
@@ -151,7 +161,11 @@ async fn remote_http_mcp_fact_preserves_structured_values() {
         calls: AtomicUsize::new(0),
     });
     let (endpoint, server) = start_server(fixture.clone()).await;
-    let response = provider(&endpoint).await.fetch(fact_request()).await.unwrap();
+    let response = provider(&endpoint)
+        .await
+        .fetch(fact_request())
+        .await
+        .unwrap();
     let OrchestrationValue::Map(value) = response.value.expect("structured fact") else {
         panic!("expected structured fact map");
     };
@@ -168,10 +182,16 @@ async fn remote_http_disconnect_after_dispatch_is_unknown() {
         calls: AtomicUsize::new(0),
     });
     let (endpoint, server) = start_server(fixture.clone()).await;
-    let response = provider(&endpoint).await.fetch(fact_request()).await.unwrap();
+    let response = provider(&endpoint)
+        .await
+        .fetch(fact_request())
+        .await
+        .unwrap();
     let unknown = response.unknown.expect("Unknown fact result");
     assert!(unknown.retryable);
-    assert!(matches!(unknown.reason, UnknownReason::Other(reason) if reason == "mcp_outcome_unknown"));
+    assert!(
+        matches!(unknown.reason, UnknownReason::Other(reason) if reason == "mcp_outcome_unknown")
+    );
     assert!(fixture.calls.load(Ordering::SeqCst) >= 2);
     server.abort();
 }
