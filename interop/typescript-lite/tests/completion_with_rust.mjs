@@ -47,7 +47,13 @@ export async function checkCompletion(node, effects) {
   // The Rust actor serializes these two messages. Its last receipt covers both business writes.
   await forward(17);
   await assert.rejects(forward(13), /rejected worker input/);
-  await assert.rejects(forward(19), /^Error: remote err (?:3: actor stopped|1: \/user\/forward)$/);
+  // After rejection the forwarder may stop with a queued reply, close its
+  // mailbox, or already have been removed. Rust maps the first two to Stopped.
+  await assert.rejects(forward(19), error => [
+    'Error: remote err 3: actor stopped',
+    'Error: remote err 3: reply channel closed: Reply channel closed for ask to /user/forward',
+    'Error: remote err 1: /user/forward',
+  ].includes(String(error)));
   for (const name of ['typescript', 'rust']) assert.deepEqual([...await readFile(ledger(name))], [7,11,17]);
   console.log('LITE-COMPLETION PASS both ledgers [7,11,17]; 13 rejected; 11 applied once after local abort');
 }
