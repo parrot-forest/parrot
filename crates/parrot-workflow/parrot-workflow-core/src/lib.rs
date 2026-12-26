@@ -406,10 +406,13 @@ impl CompensationStateStore for MemoryCompensationStateStore {
     async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
         let mut records = self.records.write().await;
         if let Some(existing) = records.get(&record.run_id) {
-            if existing.status == CompensationRunStatus::Completed
-                && record.status != CompensationRunStatus::Completed
+            if matches!(
+                existing.status,
+                CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
+            ) && record.status != CompensationRunStatus::Completed
+                && record.status != CompensationRunStatus::ManualIntervention
             {
-                return Err("completed compensation record cannot regress".into());
+                return Err("terminal compensation record cannot regress".into());
             }
         }
         records.insert(record.run_id.clone(), record);
@@ -929,6 +932,30 @@ mod tests {
                 status: CompensationRunStatus::Running,
                 original_error: None,
                 attempted: 1,
+                failures: Vec::new(),
+                updated_unix_ms: 2,
+            })
+            .await
+            .is_err());
+
+        let manual = MemoryCompensationStateStore::default();
+        manual
+            .save(CompensationRunRecord {
+                run_id: "manual-run".into(),
+                status: CompensationRunStatus::ManualIntervention,
+                original_error: Some("approval required".into()),
+                attempted: 2,
+                failures: vec!["charge reversal needs review".into()],
+                updated_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        assert!(manual
+            .save(CompensationRunRecord {
+                run_id: "manual-run".into(),
+                status: CompensationRunStatus::Running,
+                original_error: None,
+                attempted: 0,
                 failures: Vec::new(),
                 updated_unix_ms: 2,
             })

@@ -497,7 +497,12 @@ impl CompensationRunner {
                         message: reason,
                     })?
             {
-                if previous.status == CompensationRunStatus::Completed {
+                if matches!(
+                    previous.status,
+                    CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
+                ) {
+                    let manual_intervention_required =
+                        previous.status == CompensationRunStatus::ManualIntervention;
                     return Ok(CompensationReport {
                         attempted: previous.attempted as usize,
                         failures: previous
@@ -508,7 +513,7 @@ impl CompensationRunner {
                                 reason,
                             })
                             .collect(),
-                        manual_intervention_required: false,
+                        manual_intervention_required,
                     });
                 }
             }
@@ -1124,8 +1129,8 @@ mod tests {
         MemoryIdempotencyStore, MemoryTimerStore, RunCheckpoint,
     };
     use parrot_workflow_core::{
-        ActivitySpec, ExternalEvent, ExternalEventClaim, ExternalEventInbox, RetryPolicy,
-        SubflowSpec,
+        ActivitySpec, CompensationEntry, CompensationRunRecord, CompensationRunStatus,
+        ExternalEvent, ExternalEventClaim, ExternalEventInbox, RetryPolicy, SubflowSpec,
     };
     use std::collections::BTreeMap;
 
@@ -1822,6 +1827,66 @@ mod tests {
         assert_eq!(report.attempted, 2);
         assert!(report.failures.is_empty());
         assert!(stack.pop("run").await.unwrap().is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn compensation_runner_does_not_replay_manual_intervention_state() {
+        let stack = Arc::new(parrot_workflow_core::MemoryCompensationStack::default());
+        stack
+            .push(
+                "manual-run",
+                CompensationEntry {
+                    source_activity_id: "charge".into(),
+                    compensation_node_id: "refund".into(),
+                    input: OrchestrationValue::Null,
+                    completed_sequence: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let state = Arc::new(parrot_workflow_core::MemoryCompensationStateStore::default());
+        state
+            .save(CompensationRunRecord {
+                run_id: "manual-run".into(),
+                status: CompensationRunStatus::ManualIntervention,
+                original_error: Some("refund requires review".into()),
+                attempted: 1,
+                failures: vec!["refund requires review".into()],
+                updated_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        let runner =
+            CompensationRunner::new(stack.clone(), Arc::new(Identity)).with_state_store(state);
+        let context = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "manual-run".into(),
+            node_id: "compensate".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::Null,
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let report = runner
+            .run(
+                "manual-run",
+                context,
+                &CancellationHandle::new(),
+                CompensationFailurePolicy::ManualIntervention,
+            )
+            .await
+            .unwrap();
+        assert!(report.manual_intervention_required);
+        assert_eq!(report.attempted, 1);
+        assert!(stack.pop("manual-run").await.unwrap().is_some());
     }
 
     #[tokio_orchestration::test]
