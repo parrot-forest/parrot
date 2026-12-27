@@ -9,7 +9,7 @@ use parrot_agent_runtime::{
 };
 use parrot_decision_core::{Predicate, Rule, RuleSet};
 use parrot_decision_runtime::DecisionNodeExecutor;
-use parrot_orchestration_agent_adapter::AgentActivity;
+use parrot_orchestration_agent_adapter::{AgentActivity, AgentActivityReconciliation};
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, ExecutionPolicies, ExecutionProfile, FlowDefinition, Metadata,
     NodeContext, NodeSpec, OrchestrationValue, RunState, SchemaDescriptor, SchemaKind,
@@ -518,6 +518,87 @@ async fn agent_activity_does_not_restart_a_persisted_running_child() {
             .status,
         ChildRunStatus::Running
     );
+}
+
+#[tokio::test]
+async fn remote_agent_completion_reconciles_child_cas_and_replays_output() {
+    let child_store = Arc::new(MemoryStore::default());
+    let child_id = "remote-reconcile-run/agent/agent/step-1";
+    child_store
+        .admit(parrot_agent_durable::ChildRunRecord {
+            child_run_id: child_id.into(),
+            parent_run_id: "remote-reconcile-run".into(),
+            node_id: "agent".into(),
+            step_id: "step-1".into(),
+            status: ChildRunStatus::Running,
+            error: None,
+            result: None,
+        })
+        .await
+        .expect("persist running child");
+    let activity = AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_millis(1),
+    })))
+    .with_child_run_store(child_store.clone());
+    let report = AgentActivityReconciliation::Completed {
+        output: AgentValue::Text("remote result".into()),
+    };
+    let inspection = activity
+        .reconcile_child(child_id, report.clone())
+        .await
+        .expect("remote completion should reconcile");
+    assert_eq!(
+        inspection.status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Completed
+    );
+    assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
+
+    let retry = activity
+        .reconcile_child(child_id, report)
+        .await
+        .expect("same terminal report should be idempotent");
+    assert_eq!(retry.status, inspection.status);
+    assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
+    assert!(matches!(
+        activity
+            .reconcile_child(
+                child_id,
+                AgentActivityReconciliation::Completed {
+                    output: AgentValue::Text("different".into()),
+                },
+            )
+            .await,
+        Err(parrot_orchestration_agent_adapter::AgentActivityError::ReconciliationConflict(_))
+    ));
+
+    let outcome = activity
+        .execute(
+            &workflow_node("agent", ACTIVITY),
+            NodeContext {
+                application_id: "workflow".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "remote-reconcile-run".into(),
+                node_id: "agent".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::text("input"),
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: Metadata::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 5_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+        )
+        .await
+        .expect("reconciled child should replay without starting Agent");
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Completed { output, .. }
+            if output == OrchestrationValue::text("remote result")
+    ));
 }
 
 #[tokio::test]

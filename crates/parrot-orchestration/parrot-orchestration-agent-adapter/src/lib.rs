@@ -31,6 +31,10 @@ pub enum AgentActivityError {
     Conversion(String),
     #[error("agent run failed: {0}")]
     Agent(String),
+    #[error("agent activity reconciliation is unavailable without a child run store")]
+    ReconciliationUnavailable,
+    #[error("agent activity reconciliation conflict: {0}")]
+    ReconciliationConflict(String),
     #[error("agent activity run not found: {0}")]
     RunNotFound(String),
     #[error("agent activity run is already active: {0}")]
@@ -47,6 +51,16 @@ pub enum AgentActivityStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// A terminal outcome reported by a remote Agent worker after the original
+/// child admission returned an Unknown result. The parent orchestration
+/// runtime still resolves its own operation checkpoint separately.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentActivityReconciliation {
+    Completed { output: AgentValue },
+    Failed { reason: String },
+    Cancelled { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +259,112 @@ impl AgentActivity {
         lock_controls(&self.controls)
             .get(&key)
             .map(|control| control.inspection.clone())
+    }
+
+    /// Reconciles a child that was admitted by this adapter but completed in
+    /// another process. The child ledger is updated with one revision CAS and
+    /// repeated reports of the same terminal outcome are idempotent. This
+    /// method intentionally does not resolve the parent orchestration
+    /// checkpoint. The caller must pass the verified output to the runtime's
+    /// resolution API using the original operation id.
+    pub async fn reconcile_child(
+        &self,
+        child_run_id: &str,
+        outcome: AgentActivityReconciliation,
+    ) -> Result<AgentActivityInspection, AgentActivityError> {
+        let store = self
+            .child_runs
+            .as_ref()
+            .ok_or(AgentActivityError::ReconciliationUnavailable)?;
+        let existing = store
+            .get(child_run_id)
+            .await
+            .map_err(|error| AgentActivityError::ReconciliationConflict(error.to_string()))?
+            .ok_or_else(|| AgentActivityError::RunNotFound(child_run_id.into()))?;
+        let control_key = format!(
+            "{}:{}:{}",
+            existing.parent_run_id, existing.node_id, existing.step_id
+        );
+        if lock_controls(&self.controls)
+            .get(&control_key)
+            .is_some_and(|control| control.active)
+        {
+            return Err(AgentActivityError::ReconciliationConflict(
+                "local child execution is still active".into(),
+            ));
+        }
+
+        let (status, result, error) = match outcome {
+            AgentActivityReconciliation::Completed { output } => {
+                from_agent_value(output.clone())
+                    .map_err(|error| AgentActivityError::Conversion(error.to_string()))?;
+                (ChildRunStatus::Completed, Some(output), None)
+            }
+            AgentActivityReconciliation::Failed { reason } => {
+                (ChildRunStatus::Failed, None, Some(reason))
+            }
+            AgentActivityReconciliation::Cancelled { reason } => {
+                (ChildRunStatus::Cancelled, None, Some(reason))
+            }
+        };
+
+        if is_terminal_child_status(&existing.status) {
+            let same =
+                existing.status == status && existing.result == result && existing.error == error;
+            if !same {
+                return Err(AgentActivityError::ReconciliationConflict(
+                    "child already has a different terminal outcome".into(),
+                ));
+            }
+            return Ok(self.record_reconciliation_inspection(&existing, status, error));
+        }
+
+        let revision = store.revision(child_run_id).await.map_err(|store_error| {
+            AgentActivityError::ReconciliationConflict(store_error.to_string())
+        })?;
+        let mut next = existing.clone();
+        next.status = status.clone();
+        next.result = result;
+        next.error = error.clone();
+        store
+            .update_if_revision(next.clone(), revision)
+            .await
+            .map_err(|store_error| {
+                AgentActivityError::ReconciliationConflict(store_error.to_string())
+            })?;
+        Ok(self.record_reconciliation_inspection(&next, status, error))
+    }
+
+    fn record_reconciliation_inspection(
+        &self,
+        record: &ChildRunRecord,
+        status: ChildRunStatus,
+        error: Option<String>,
+    ) -> AgentActivityInspection {
+        let activity_status = match status {
+            ChildRunStatus::Running => AgentActivityStatus::Running,
+            ChildRunStatus::Completed => AgentActivityStatus::Completed,
+            ChildRunStatus::Failed => AgentActivityStatus::Failed,
+            ChildRunStatus::Cancelled => AgentActivityStatus::Cancelled,
+        };
+        let key = format!(
+            "{}:{}:{}",
+            record.parent_run_id, record.node_id, record.step_id
+        );
+        let mut controls = lock_controls(&self.controls);
+        let control = controls.entry(key).or_insert_with(|| AgentActivityControl {
+            cancellation: AgentCancellationFlag::new(),
+            inspection: AgentActivityInspection {
+                run_id: record.parent_run_id.clone(),
+                status: activity_status.clone(),
+                last_error: error.clone(),
+            },
+            active: false,
+        });
+        control.inspection.status = activity_status;
+        control.inspection.last_error = error;
+        control.active = false;
+        control.inspection.clone()
     }
 
     fn register_run(
@@ -683,6 +803,13 @@ fn map_agent_error(error: parrot_agent_runtime::RuntimeError) -> NodeError {
         }
         error => NodeError::Failed(AgentActivityError::Agent(error.to_string()).to_string()),
     }
+}
+
+fn is_terminal_child_status(status: &ChildRunStatus) -> bool {
+    matches!(
+        status,
+        ChildRunStatus::Completed | ChildRunStatus::Failed | ChildRunStatus::Cancelled
+    )
 }
 
 fn now_unix_ms() -> u64 {
