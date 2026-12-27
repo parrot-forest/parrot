@@ -2413,7 +2413,13 @@ impl DecisionTable {
                     expected: self.columns.len(),
                 });
             }
+            self.output_schema
+                .validate(&row.output)
+                .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         }
+        self.output_schema
+            .validate(&self.default_output)
+            .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         Ok(())
     }
 
@@ -2490,7 +2496,13 @@ impl RuleSet {
             if !ids.insert(rule.id.clone()) {
                 return Err(DecisionError::DuplicateRule(rule.id.clone()));
             }
+            self.output_schema
+                .validate(&rule.output)
+                .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         }
+        self.output_schema
+            .validate(&self.default_output)
+            .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         Ok(())
     }
 
@@ -3177,6 +3189,60 @@ mod tests {
                 expected: 2,
             })
         );
+    }
+
+    #[test]
+    fn policy_validation_rejects_outputs_that_do_not_match_the_declared_schema() {
+        let text_output = SchemaDescriptor::native("output", 1, SchemaKind::Text).unwrap();
+        let invalid_rule = RuleSet {
+            id: "typed-policy".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: text_output.clone(),
+            rules: vec![Rule {
+                id: "invalid-rule".into(),
+                priority: 0,
+                predicate: Predicate::Always,
+                output: OrchestrationValue::Null,
+            }],
+            default_output: OrchestrationValue::text("fallback"),
+        };
+        assert!(matches!(
+            invalid_rule.validate(),
+            Err(DecisionError::InvalidOutput(_))
+        ));
+
+        let invalid_default = RuleSet {
+            id: "typed-policy".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: text_output.clone(),
+            rules: vec![],
+            default_output: OrchestrationValue::Null,
+        };
+        assert!(matches!(
+            invalid_default.validate(),
+            Err(DecisionError::InvalidOutput(_))
+        ));
+
+        let table = DecisionTable {
+            id: "typed-table".into(),
+            version: "v1".into(),
+            input_schema: any("input"),
+            output_schema: text_output,
+            columns: vec!["kind".into()],
+            rows: vec![DecisionTableRow {
+                id: "row".into(),
+                priority: 0,
+                values: vec![OrchestrationValue::text("x")],
+                output: OrchestrationValue::Null,
+            }],
+            default_output: OrchestrationValue::text("fallback"),
+        };
+        assert!(matches!(
+            table.validate(),
+            Err(DecisionError::InvalidOutput(_))
+        ));
     }
 
     #[test]
