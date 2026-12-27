@@ -382,11 +382,15 @@ impl PostgresAtomicDurableStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| self.write_error("claim-idempotency", key, 0, e))?;
-        Ok(claim.map(|(token, ms)| IdempotencyLease {
-            key: key.to_owned(),
-            token,
-            expires_unix_ms: ms as u64,
-        }))
+        claim
+            .map(|(token, ms)| {
+                Ok(IdempotencyLease {
+                    key: key.to_owned(),
+                    token,
+                    expires_unix_ms: db_u64(ms, "idempotency lease expiry")?,
+                })
+            })
+            .transpose()
     }
 
     async fn load_row(&self, run_id: &str) -> Result<Option<PgRow>, DurableError> {
@@ -416,11 +420,15 @@ impl PostgresAtomicDurableStore {
             .try_get::<serde_json::Value, _>("checkpoint")
             .map_err(sql_error)
             .and_then(|value| serde_json::from_value(value).map_err(json_error))?;
-        checkpoint.checkpoint_version = row
-            .try_get::<i64, _>("checkpoint_version")
-            .map_err(sql_error)? as u64;
-        checkpoint.fencing_token =
-            row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64;
+        checkpoint.checkpoint_version = db_u64(
+            row.try_get::<i64, _>("checkpoint_version")
+                .map_err(sql_error)?,
+            "checkpoint version",
+        )?;
+        checkpoint.fencing_token = db_u64(
+            row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+            "checkpoint fencing token",
+        )?;
         Ok(Some(checkpoint))
     }
 
@@ -512,7 +520,7 @@ impl PostgresAtomicDurableStore {
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
-        .bind(limit as i64)
+        .bind(sql_i64_usize(limit, "outbox limit")?)
         .fetch_all(&self.pool)
         .await
         .map_err(sql_error)?;
@@ -524,7 +532,10 @@ impl PostgresAtomicDurableStore {
                     operation_id: row.try_get("operation_id").map_err(sql_error)?,
                     payload: serde_json::from_value(row.try_get("payload").map_err(sql_error)?)
                         .map_err(json_error)?,
-                    attempts: row.try_get::<i32, _>("attempts").map_err(sql_error)? as u32,
+                    attempts: db_u32(
+                        row.try_get::<i32, _>("attempts").map_err(sql_error)?,
+                        "outbox attempts",
+                    )?,
                     delivered: row.try_get("delivered").map_err(sql_error)?,
                 })
             })
@@ -559,13 +570,18 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         if let Some(row) = current.as_ref() {
-            let fencing = row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64;
+            let fencing = db_u64(
+                row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+                "checkpoint fencing token",
+            )?;
             if fencing > request.fencing_token {
                 return Err(DurableError::Fenced);
             }
-            let version = row
-                .try_get::<i64, _>("checkpoint_version")
-                .map_err(sql_error)? as u64;
+            let version = db_u64(
+                row.try_get::<i64, _>("checkpoint_version")
+                    .map_err(sql_error)?,
+                "checkpoint version",
+            )?;
             if version != request.expected_checkpoint_version {
                 return Err(DurableError::Conflict);
             }
@@ -590,7 +606,8 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .try_get::<i64, _>("count")
-        .map_err(sql_error)? as u64;
+        .map_err(sql_error)
+        .and_then(|value| db_u64(value, "event count"))?;
 
         let mut new_events = Vec::new();
         let mut seen_events = BTreeMap::new();
@@ -662,7 +679,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             .bind(&self.namespace.runtime_id)
             .bind(&self.namespace.tenant_id)
             .bind(run_id)
-            .bind((event_count as usize + offset) as i64)
+            .bind(event_sequence_i64(event_count, offset)?)
             .bind(event_id)
             .bind(event)
             .execute(&mut *tx)
@@ -677,7 +694,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             self.insert_effect(&mut tx, effect).await?;
         }
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
-        self.finish_write(tx, "commit", run_id, revision as u64)
+        self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
             .await
     }
 }
@@ -721,7 +738,10 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         if let Some(row) = current {
-            let fencing = row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64;
+            let fencing = db_u64(
+                row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+                "checkpoint fencing token",
+            )?;
             if fencing > checkpoint.fencing_token {
                 return Err(DurableError::Fenced);
             }
@@ -742,12 +762,12 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .bind(&run_id)
         .bind(revision)
         .bind(fence)
-        .bind(serde_json::to_value(checkpoint).map_err(json_error)?)
+        .bind(serde_json::to_value(&checkpoint).map_err(json_error)?)
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
         self.verify_run_lease(&mut tx, &run_id, Some(fence)).await?;
-        self.finish_write(tx, "save", &run_id, revision as u64)
+        self.finish_write(tx, "save", &run_id, checkpoint.checkpoint_version)
             .await
     }
 
@@ -779,9 +799,15 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .map_err(sql_error)?;
         let (version, fencing) = if let Some(row) = current {
             (
-                row.try_get::<i64, _>("checkpoint_version")
-                    .map_err(sql_error)? as u64,
-                row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64,
+                db_u64(
+                    row.try_get::<i64, _>("checkpoint_version")
+                        .map_err(sql_error)?,
+                    "checkpoint version",
+                )?,
+                db_u64(
+                    row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+                    "checkpoint fencing token",
+                )?,
             )
         } else {
             (0, 0)
@@ -792,7 +818,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         if fencing > checkpoint.fencing_token {
             return Err(DurableError::Fenced);
         }
-        let fence = checkpoint.fencing_token as i64;
+        let fence = sql_i64_u64(checkpoint.fencing_token, "checkpoint fencing token")?;
         sqlx::query(
             "insert into orchestration_runs
               (application_id, runtime_id, tenant_id, run_id, checkpoint_version, fencing_token, checkpoint)
@@ -807,7 +833,10 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(run_id)
-        .bind(checkpoint.checkpoint_version as i64)
+        .bind(sql_i64_u64(
+            checkpoint.checkpoint_version,
+            "checkpoint version",
+        )?)
         .bind(fence)
         .bind(serde_json::to_value(&checkpoint).map_err(json_error)?)
         .execute(&mut *tx)
@@ -825,7 +854,8 @@ impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableSto
 impl EventStore for PostgresAtomicDurableStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         let run_id = event.run_id.clone();
-        let sequence = self.read_events(&run_id).await?.len() as u64;
+        let sequence = u64::try_from(self.read_events(&run_id).await?.len())
+            .map_err(|_| DurableError::Conflict)?;
         self.append_batch_if(&run_id, sequence, vec![event]).await
     }
 
@@ -846,6 +876,7 @@ impl EventStore for PostgresAtomicDurableStore {
             }
         }
         let offset = cursor.map(|value| value.offset).unwrap_or(0);
+        let offset_sql = sql_i64_usize(offset, "event cursor offset")?;
         if limit == 0 {
             let has_more = sqlx::query(
                 "select 1 from orchestration_events
@@ -856,7 +887,7 @@ impl EventStore for PostgresAtomicDurableStore {
             .bind(&self.namespace.runtime_id)
             .bind(&self.namespace.tenant_id)
             .bind(run_id)
-            .bind(offset as i64)
+            .bind(offset_sql)
             .fetch_optional(&self.pool)
             .await
             .map_err(sql_error)?
@@ -878,8 +909,11 @@ impl EventStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(run_id)
-        .bind(offset as i64)
-        .bind(limit.saturating_add(1) as i64)
+        .bind(offset_sql)
+        .bind(sql_i64_usize(
+            limit.checked_add(1).ok_or(DurableError::Conflict)?,
+            "event page limit",
+        )?)
         .fetch_all(&self.pool)
         .await
         .map_err(sql_error)?;
@@ -926,7 +960,8 @@ impl EventStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .try_get::<i64, _>("count")
-        .map_err(sql_error)? as u64;
+        .map_err(sql_error)
+        .and_then(|value| db_u64(value, "event count"))?;
         let mut new_events = Vec::new();
         let mut seen_events = BTreeMap::new();
         for event in events {
@@ -977,7 +1012,7 @@ impl EventStore for PostgresAtomicDurableStore {
             .bind(&self.namespace.runtime_id)
             .bind(&self.namespace.tenant_id)
             .bind(run_id)
-            .bind((count as usize + offset) as i64)
+            .bind(event_sequence_i64(count, offset)?)
             .bind(event_id)
             .bind(value)
             .execute(&mut *tx)
@@ -1205,9 +1240,11 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         Ok(IdempotencyLease {
             key: lease.key.clone(),
             token: lease.token.clone(),
-            expires_unix_ms: row
-                .try_get::<i64, _>("lease_expires_unix_ms")
-                .map_err(sql_error)? as u64,
+            expires_unix_ms: db_u64(
+                row.try_get::<i64, _>("lease_expires_unix_ms")
+                    .map_err(sql_error)?,
+                "idempotency lease expiry",
+            )?,
         })
     }
 
@@ -1343,10 +1380,15 @@ impl LeaseStore for PostgresAtomicDurableStore {
         Ok(Lease {
             key,
             owner,
-            expires_unix_ms: row
-                .try_get::<i64, _>("expires_unix_ms")
-                .map_err(sql_error)? as u64,
-            fencing_token: row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64,
+            expires_unix_ms: db_u64(
+                row.try_get::<i64, _>("expires_unix_ms")
+                    .map_err(sql_error)?,
+                "lease expiry",
+            )?,
+            fencing_token: db_u64(
+                row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+                "lease fencing token",
+            )?,
         })
     }
 
@@ -1387,10 +1429,15 @@ impl LeaseStore for PostgresAtomicDurableStore {
         Ok(Lease {
             key: key.to_owned(),
             owner: row.try_get("owner").map_err(sql_error)?,
-            fencing_token: row.try_get::<i64, _>("fencing_token").map_err(sql_error)? as u64,
-            expires_unix_ms: row
-                .try_get::<i64, _>("expires_unix_ms")
-                .map_err(sql_error)? as u64,
+            fencing_token: db_u64(
+                row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
+                "lease fencing token",
+            )?,
+            expires_unix_ms: db_u64(
+                row.try_get::<i64, _>("expires_unix_ms")
+                    .map_err(sql_error)?,
+                "lease expiry",
+            )?,
         })
     }
 
@@ -1466,7 +1513,10 @@ impl TimerStore for PostgresAtomicDurableStore {
                 Ok(TimerRecord {
                     timer_id: row.try_get("timer_id").map_err(sql_error)?,
                     run_id: row.try_get("run_id").map_err(sql_error)?,
-                    due_unix_ms: row.try_get::<i64, _>("due_unix_ms").map_err(sql_error)? as u64,
+                    due_unix_ms: db_u64(
+                        row.try_get::<i64, _>("due_unix_ms").map_err(sql_error)?,
+                        "timer due time",
+                    )?,
                 })
             })
             .collect()
@@ -1521,7 +1571,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         for row in rows {
             let unsigned = |name: &str| {
                 let value = row.try_get::<i64, _>(name).map_err(sql_error)?;
-                u64::try_from(value).map_err(|_| DurableError::Conflict)
+                db_u64(value, name)
             };
             claims.push(TimerClaim {
                 timer: TimerRecord {
@@ -1606,7 +1656,37 @@ fn checked_ttl(ttl: u64) -> Result<i64, DurableError> {
     if ttl == 0 {
         return Err(DurableError::Conflict);
     }
-    i64::try_from(ttl).map_err(|_| DurableError::Conflict)
+    sql_i64_u64(ttl, "lease ttl")
+}
+
+fn db_u64(value: i64, field: &str) -> Result<u64, DurableError> {
+    u64::try_from(value).map_err(|_| {
+        DurableError::Store(format!(
+            "postgres durable {field} contains a negative bigint"
+        ))
+    })
+}
+
+fn db_u32(value: i32, field: &str) -> Result<u32, DurableError> {
+    u32::try_from(value).map_err(|_| {
+        DurableError::Store(format!(
+            "postgres durable {field} contains a negative integer"
+        ))
+    })
+}
+
+fn sql_i64_u64(value: u64, _field: &str) -> Result<i64, DurableError> {
+    i64::try_from(value).map_err(|_| DurableError::Conflict)
+}
+
+fn sql_i64_usize(value: usize, _field: &str) -> Result<i64, DurableError> {
+    i64::try_from(value).map_err(|_| DurableError::Conflict)
+}
+
+fn event_sequence_i64(count: u64, offset: usize) -> Result<i64, DurableError> {
+    let offset = u64::try_from(offset).map_err(|_| DurableError::Conflict)?;
+    let sequence = count.checked_add(offset).ok_or(DurableError::Conflict)?;
+    sql_i64_u64(sequence, "event sequence")
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {
@@ -1656,6 +1736,47 @@ mod tests {
         assert!(!namespace.key().is_empty());
     }
 
+    #[test]
+    fn postgres_integer_boundaries_are_checked_in_both_directions() {
+        assert_eq!(db_u64(0, "value").unwrap(), 0);
+        assert!(matches!(
+            db_u64(-1, "value"),
+            Err(DurableError::Store(message)) if message.contains("negative bigint")
+        ));
+        assert!(matches!(
+            db_u32(-1, "value"),
+            Err(DurableError::Store(message)) if message.contains("negative integer")
+        ));
+        assert_eq!(sql_i64_u64(i64::MAX as u64, "value").unwrap(), i64::MAX);
+        assert!(matches!(
+            sql_i64_u64(i64::MAX as u64 + 1, "value"),
+            Err(DurableError::Conflict)
+        ));
+
+        if let Some(too_large) = usize::try_from(i64::MAX)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+        {
+            assert!(matches!(
+                sql_i64_usize(too_large, "value"),
+                Err(DurableError::Conflict)
+            ));
+        }
+    }
+
+    #[test]
+    fn postgres_event_sequence_conversion_rejects_overflow() {
+        assert_eq!(event_sequence_i64(i64::MAX as u64, 0).unwrap(), i64::MAX);
+        assert!(matches!(
+            event_sequence_i64(i64::MAX as u64, 1),
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            event_sequence_i64(u64::MAX, 0),
+            Err(DurableError::Conflict)
+        ));
+    }
+
     #[tokio::test]
     async fn tenant_binding_obeys_namespace_run_guard_without_connecting() {
         let pool = PgPoolOptions::new()
@@ -1675,6 +1796,43 @@ mod tests {
         ));
         assert!(matches!(
             store.bind_run_tenant("run-a", "tenant-b").await,
+            Err(DurableError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn postgres_sql_integer_admission_happens_before_connection_use() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/orchestration")
+            .unwrap();
+        let store = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
+        );
+        if let Some(too_large) = usize::try_from(i64::MAX)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+        {
+            assert!(matches!(
+                store.pending_effects(too_large).await,
+                Err(DurableError::Conflict)
+            ));
+            assert!(matches!(
+                store
+                    .read_from(
+                        "run-a",
+                        Some(&EventCursor {
+                            run_id: "run-a".into(),
+                            offset: too_large,
+                        }),
+                        1,
+                    )
+                    .await,
+                Err(DurableError::Conflict)
+            ));
+        }
+        assert!(matches!(
+            store.read_from("run-a", None, usize::MAX).await,
             Err(DurableError::Conflict)
         ));
     }
