@@ -37,6 +37,7 @@ pub use durable_temporal::DurableTemporalStateStore;
 static FILE_AUDIT_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_CURSOR_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
+static FILE_RECLAIM_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecisionAuditError {
@@ -394,8 +395,7 @@ impl FileDecisionAuditPublisher {
                     let stale = read_lock_record(&path).is_some_and(|record| {
                         lock_is_stale(&record, now_unix_ms(), self.stale_lock_after)
                     });
-                    if stale {
-                        let _ = fs::remove_file(&path);
+                    if stale && reclaim_stale_lock(&path) {
                         continue;
                     }
                     if started.elapsed() >= self.lock_wait {
@@ -557,6 +557,25 @@ fn read_lock_record(path: &Path) -> Option<FileLockRecord> {
         token: format!("legacy-{owner_pid}"),
         created_unix_ms,
     })
+}
+
+/// Claim a stale lock with an atomic rename before deleting it. A direct
+/// remove can race a replacement owner that creates a fresh lock after the
+/// stale probe and delete that owner's lock.
+fn reclaim_stale_lock(path: &Path) -> bool {
+    let reclaim = path.with_extension(format!(
+        "lock.reclaim-{}-{}",
+        std::process::id(),
+        FILE_RECLAIM_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(path, &reclaim) {
+        Ok(()) => {
+            let _ = fs::remove_file(reclaim);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 #[async_trait]
@@ -842,8 +861,7 @@ impl FileDecisionAuditCursorStore {
                     let stale = read_lock_record(&path).is_some_and(|record| {
                         lock_is_stale(&record, now_unix_ms(), self.stale_lock_after)
                     });
-                    if stale {
-                        let _ = fs::remove_file(&path);
+                    if stale && reclaim_stale_lock(&path) {
                         continue;
                     }
                     if started.elapsed() >= self.lock_wait {
@@ -2604,6 +2622,26 @@ mod tests {
         std::fs::write(publisher.record_path("event-corrupt").unwrap(), b"not-json").unwrap();
         assert!(publisher.load("event-corrupt").is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_audit_lock_is_reclaimed_by_atomic_rename() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-reclaim-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("event.lock");
+        fs::write(&path, b"stale").unwrap();
+        assert!(reclaim_stale_lock(&path));
+        assert!(!path.exists());
+        assert!(!root.read_dir().unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("reclaim")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
