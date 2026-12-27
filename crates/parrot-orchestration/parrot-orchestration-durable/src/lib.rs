@@ -18,6 +18,7 @@ use parrot_workflow_core::{
     SubflowStatus, SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1195,14 +1196,17 @@ impl FileExternalEventInbox {
         &self,
         tenant_id: &str,
         events: &mut Vec<ExternalEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<BTreeSet<String>, String> {
         let dir = self.store.root.join("workflow-event-claims");
         let entries = match tokio::fs::read_dir(&dir).await {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new())
+            }
             Err(error) => return Err(error.to_string()),
         };
         let now = now_unix_ms();
+        let mut active_claimed_events = BTreeSet::new();
         let mut entries = entries;
         while let Some(entry) = entries
             .next_entry()
@@ -1218,7 +1222,11 @@ impl FileExternalEventInbox {
             else {
                 continue;
             };
-            if claim.event.tenant_id != tenant_id || claim.expires_unix_ms > now {
+            if claim.event.tenant_id != tenant_id {
+                continue;
+            }
+            if claim.expires_unix_ms > now {
+                active_claimed_events.insert(claim.event.event_id.clone());
                 continue;
             }
             if !events
@@ -1232,7 +1240,7 @@ impl FileExternalEventInbox {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Ok(active_claimed_events)
     }
 }
 
@@ -1331,11 +1339,12 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        self.recover_expired_claims(tenant_id, &mut events).await?;
+        let active_claimed_events = self.recover_expired_claims(tenant_id, &mut events).await?;
         let position = events.iter().position(|event| {
             event.tenant_id == tenant_id
                 && event.event_type == event_type
                 && event.correlation_key == correlation_key
+                && !active_claimed_events.contains(&event.event_id)
         });
         let Some(position) = position else {
             self.store
@@ -3603,6 +3612,54 @@ mod tests {
         assert_eq!(recovered.event.event_id, "claim-event");
         assert_eq!(recovered.event.tenant_id, "tenant");
         inbox.ack(&recovered).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_external_claim_blocks_crash_window_reclaim_until_expiry() {
+        let dir = tempdir().unwrap();
+        let inbox = FileExternalEventInbox::new(dir.path()).with_claim_ttl_ms(60_000);
+        let event = ExternalEvent {
+            event_id: "crash-window-event".into(),
+            tenant_id: "tenant".into(),
+            event_type: "order.paid".into(),
+            correlation_key: "order-crash-window".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "test".into(),
+        };
+        inbox.publish(event.clone()).await.unwrap();
+        let claim = ExternalEventClaim {
+            claim_id: "tenant:crash-window-event".into(),
+            event: event.clone(),
+            expires_unix_ms: now_unix_ms().saturating_add(60_000),
+        };
+        inbox.store.ensure_root().await.unwrap();
+        inbox
+            .store
+            .write(&inbox.claim_path(&claim.claim_id), &claim)
+            .await
+            .unwrap();
+
+        let restarted = FileExternalEventInbox::new(dir.path());
+        assert!(restarted
+            .claim("tenant", "order.paid", "order-crash-window")
+            .await
+            .unwrap()
+            .is_none());
+
+        let mut expired = claim;
+        expired.expires_unix_ms = 0;
+        restarted
+            .store
+            .write(&restarted.claim_path(&expired.claim_id), &expired)
+            .await
+            .unwrap();
+        let recovered = restarted
+            .claim("tenant", "order.paid", "order-crash-window")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.event.event_id, "crash-window-event");
     }
 
     #[tokio::test]
