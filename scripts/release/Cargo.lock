@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-actor",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-agent",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-durable"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-agent-core",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-provider-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-agent-core",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-agent-core",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "actix",
  "async-trait",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-agent-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parrot-agent-core",
  "serde",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-decision-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-decision-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-agent-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-agent-core",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-durable"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-fsm-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-parrot-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "actix",
  "async-trait",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-scheme-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-scheme-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-workflow-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-workflow-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
