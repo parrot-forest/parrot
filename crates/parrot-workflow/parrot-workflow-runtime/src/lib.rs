@@ -886,9 +886,12 @@ impl WorkflowVersionRegistry {
         path.reverse();
         let mut migrated = checkpoint;
         for (from, to) in path {
-            let migration = migrations
-                .get(&(from, to))
-                .expect("migration path was built from the registry");
+            let Some(migration) = migrations.get(&(from, to)) else {
+                return Err(WorkflowMigrationError::MissingPath {
+                    from: source_version,
+                    to: target_version,
+                });
+            };
             migrated = migration
                 .migrate(migrated)
                 .map_err(|reason| WorkflowMigrationError::Failed { from, to, reason })?;

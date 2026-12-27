@@ -1046,9 +1046,10 @@ impl DecisionExperiment {
         })?;
         let key = format!("{}:{}:{}:{}", self.salt, self.id, tenant_id, subject_id);
         let digest = sha2::Sha256::digest(key.as_bytes());
-        let bucket =
-            u32::from_le_bytes(digest[..4].try_into().expect("sha256 prefix is four bytes"))
-                % total_weight;
+        let prefix: [u8; 4] = digest[..4].try_into().map_err(|_| {
+            DecisionError::PolicyConflict("experiment digest is shorter than four bytes".into())
+        })?;
+        let bucket = u32::from_le_bytes(prefix) % total_weight;
         let mut offset = 0_u32;
         let arm = self
             .arms
@@ -1057,7 +1058,9 @@ impl DecisionExperiment {
                 offset = offset.saturating_add(arm.weight);
                 bucket < offset
             })
-            .expect("validated experiment has positive total weight");
+            .ok_or_else(|| {
+                DecisionError::PolicyConflict("experiment bucket has no matching arm".into())
+            })?;
         Ok(ExperimentSelection {
             experiment_id: self.id.clone(),
             arm_id: arm.id.clone(),
@@ -2010,11 +2013,11 @@ impl DecisionPolicyRegistry {
             "{}:{}:{}:{}",
             rollout.salt, tenant_id, application_id, policy_id
         );
-        let bucket = (u64::from_le_bytes(
-            sha2::Sha256::digest(key.as_bytes())[..8]
-                .try_into()
-                .expect("sha256 prefix has eight bytes"),
-        ) % 100) as u8;
+        let digest = sha2::Sha256::digest(key.as_bytes());
+        let prefix: [u8; 8] = digest[..8].try_into().map_err(|_| {
+            DecisionError::PolicyConflict("rollout digest is shorter than eight bytes".into())
+        })?;
+        let bucket = (u64::from_le_bytes(prefix) % 100) as u8;
         let eligible = match &rollout.target {
             RolloutTarget::Tenant(target) => target == tenant_id,
             RolloutTarget::Application(target) => target == application_id,
