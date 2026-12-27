@@ -132,9 +132,13 @@ pub enum DurableServiceOperation {
     },
     OutboxAck {
         outbox_id: String,
+        #[serde(default)]
+        tenant_id: String,
     },
     OutboxNack {
         outbox_id: String,
+        #[serde(default)]
+        tenant_id: String,
     },
     IdempotencyGet {
         key: String,
@@ -568,6 +572,7 @@ where
         match self
             .request(DurableServiceOperation::OutboxAck {
                 outbox_id: outbox_id.to_owned(),
+                tenant_id: self.namespace.tenant_id.clone(),
             })
             .await?
         {
@@ -580,6 +585,7 @@ where
         match self
             .request(DurableServiceOperation::OutboxNack {
                 outbox_id: outbox_id.to_owned(),
+                tenant_id: self.namespace.tenant_id.clone(),
             })
             .await?
         {
@@ -1024,9 +1030,16 @@ impl<S> StoreBackedDurableService<S> {
             DurableServiceOperation::OutboxPending { tenant_id, .. } => {
                 check_tenant(tenant_id)?;
             }
-            DurableServiceOperation::OutboxAck { outbox_id }
-            | DurableServiceOperation::OutboxNack { outbox_id } => {
+            DurableServiceOperation::OutboxAck {
+                outbox_id,
+                tenant_id,
+            }
+            | DurableServiceOperation::OutboxNack {
+                outbox_id,
+                tenant_id,
+            } => {
                 check_key(outbox_id, "outbox_id")?;
+                check_tenant(tenant_id)?;
             }
             DurableServiceOperation::IdempotencyGet { key }
             | DurableServiceOperation::IdempotencyPut { key, .. }
@@ -1189,11 +1202,11 @@ where
                         self.store.pending(&tenant_id, limit).await?,
                     ))
                 }
-                DurableServiceOperation::OutboxAck { outbox_id } => {
+                DurableServiceOperation::OutboxAck { outbox_id, .. } => {
                     OutboxStore::ack(&*self.store, &outbox_id).await?;
                     Ok(DurableServiceValue::Unit)
                 }
-                DurableServiceOperation::OutboxNack { outbox_id } => {
+                DurableServiceOperation::OutboxNack { outbox_id, .. } => {
                     OutboxStore::nack(&*self.store, &outbox_id).await?;
                     Ok(DurableServiceValue::Unit)
                 }
@@ -1731,6 +1744,23 @@ mod tests {
             }))
             .await;
         assert!(matches!(outbox.result, Err(DurableServiceError::Conflict)));
+
+        for operation in [
+            DurableServiceOperation::OutboxAck {
+                outbox_id: "outbox".into(),
+                tenant_id: "tenant-b".into(),
+            },
+            DurableServiceOperation::OutboxNack {
+                outbox_id: "outbox".into(),
+                tenant_id: "tenant-b".into(),
+            },
+        ] {
+            let response = service.handle(request(operation)).await;
+            assert!(matches!(
+                response.result,
+                Err(DurableServiceError::Conflict)
+            ));
+        }
 
         let event_a = OrchestrationEvent {
             event_id: "a".into(),
