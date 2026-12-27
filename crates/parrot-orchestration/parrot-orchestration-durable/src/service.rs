@@ -1469,7 +1469,12 @@ async fn read_frame<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
 where
     R: AsyncRead + Unpin,
 {
-    let length = reader.read_u32().await? as usize;
+    let length = usize::try_from(reader.read_u32().await?).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "durable service frame length is not representable",
+        )
+    })?;
     if length > DURABLE_SERVICE_MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1491,7 +1496,13 @@ where
             "durable service frame exceeds configured limit",
         ));
     }
-    writer.write_u32(bytes.len() as u32).await?;
+    let length = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "durable service frame length is not representable",
+        )
+    })?;
+    writer.write_u32(length).await?;
     writer.write_all(bytes).await?;
     writer.shutdown().await
 }
@@ -1844,6 +1855,17 @@ mod tests {
             conflicting_run.result,
             Err(DurableServiceError::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn service_frame_rejects_oversized_length_before_allocation() {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        writer
+            .write_u32(u32::try_from(DURABLE_SERVICE_MAX_FRAME_BYTES + 1).unwrap())
+            .await
+            .unwrap();
+        let error = read_frame(&mut reader).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
