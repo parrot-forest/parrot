@@ -1747,6 +1747,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
       - name: Build application gateway artifacts before workspace tests
         run: |
           npm ci --prefix interop/typescript-lite
