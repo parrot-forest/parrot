@@ -117,6 +117,26 @@ async fn recover(remote: &Store, expected: &Record, cancelled: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(record.version, 2);
+    let late = if cancelled {
+        State::Completed {
+            output: encode_portable_datum(&parrot_scheme::parse_portable_sexpr("2/3").unwrap())
+                .unwrap(),
+        }
+    } else {
+        State::Cancelled
+    };
+    assert!(matches!(
+        remote.resolve("handoff", 1, late).await,
+        Err(Error::Conflict {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert_eq!(
+        remote.load("handoff").await.unwrap().as_ref(),
+        Some(&record)
+    );
     assert!(replay_continuation(&record, &token).is_err());
     let mut stale = expected.clone();
     stale.generation += 1;
@@ -168,6 +188,15 @@ async fn exact_recovery_after_lost_ack() {
                     .unwrap());
             }
             "compute" => worker(&endpoint, &expected).await,
+            "reject" => reject_unbound(&endpoint, &remote, &expected).await,
+            "cancel" => {
+                let pending = remote.load("handoff").await.unwrap().unwrap();
+                pending.verify_binding(&expected).unwrap();
+                let terminal = commit_continuation(&remote, &pending, State::Cancelled)
+                    .await
+                    .unwrap();
+                assert_eq!(terminal.version, 2);
+            }
             "resume" => recover(&remote, &expected, false).await,
             "cancelled" => recover(&remote, &expected, true).await,
             _ => panic!("unexpected role"),
@@ -183,22 +212,12 @@ async fn exact_recovery_after_lost_ack() {
     service.kill().await.unwrap();
     let (mut service, endpoint) = spawn_service(&root, Some(deadline)).await;
     vm_process("resume", &endpoint, deadline).await;
-    let remote = client(TcpDurableServiceTransport::new(&endpoint));
-    assert!(matches!(
-        remote.resolve("handoff", 1, State::Cancelled).await,
-        Err(Error::Conflict { actual: 2, .. })
-    ));
     service.kill().await.unwrap();
 }
 
-#[tokio::test]
-async fn server_rejects_unbound_writes_and_cancellation_survives_restart() {
-    let root = tempfile::tempdir().unwrap();
-    let deadline = deadline();
-    let (mut service, endpoint) = spawn_service(&root, Some(deadline)).await;
-    let remote = client(TcpDurableServiceTransport::new(&endpoint));
+async fn reject_unbound(endpoint: &str, remote: &Store, expected: &Record) {
     let raw = DurableServiceClient::new(
-        Arc::new(TcpDurableServiceTransport::new(&endpoint)),
+        Arc::new(TcpDurableServiceTransport::new(endpoint)),
         namespace(""),
     );
     assert!(matches!(
@@ -211,6 +230,8 @@ async fn server_rejects_unbound_writes_and_cancellation_survives_restart() {
     ));
     for mutate in [
         |r: &mut Record| r.generation += 1,
+        |r: &mut Record| r.operation_id.push_str("-wrong"),
+        |r: &mut Record| r.node_id.push_str("-wrong"),
         |r: &mut Record| r.payload_digest = Admission::digest("different"),
         |r: &mut Record| r.admission.as_mut().unwrap().flow_version += 1,
         |r: &mut Record| {
@@ -221,16 +242,21 @@ async fn server_rejects_unbound_writes_and_cancellation_survives_restart() {
         },
         |r: &mut Record| r.admission.as_mut().unwrap().budget.max_steps += 1,
     ] {
-        let mut stale = request(deadline);
+        let mut stale = expected.clone();
         mutate(&mut stale);
         assert!(matches!(remote.create(stale).await, Err(Error::Fenced(id)) if id == "handoff"));
         assert!(remote.load("handoff").await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn server_rejects_unbound_writes_and_cancellation_survives_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let deadline = deadline();
+    let (mut service, endpoint) = spawn_service(&root, Some(deadline)).await;
+    vm_process("reject", &endpoint, deadline).await;
     vm_process("suspend", &endpoint, deadline).await;
-    remote
-        .resolve("handoff", 1, State::Cancelled)
-        .await
-        .unwrap();
+    vm_process("cancel", &endpoint, deadline).await;
     service.kill().await.unwrap();
     let (mut service, endpoint) = spawn_service(&root, Some(deadline)).await;
     vm_process("cancelled", &endpoint, deadline).await;
