@@ -197,9 +197,12 @@ fn validate_json_schema(schema: &serde_json::Value, value: &OrchestrationValue) 
             {
                 let properties = object
                     .get("properties")
-                    .and_then(serde_json::Value::as_object)
-                    .ok_or(())?;
-                if map.keys().any(|key| !properties.contains_key(key)) {
+                    .and_then(serde_json::Value::as_object);
+                if map.keys().any(|key| {
+                    properties
+                        .map(|properties| !properties.contains_key(key))
+                        .unwrap_or(true)
+                }) {
                     return Err(());
                 }
             }
@@ -224,13 +227,13 @@ fn validate_json_schema(schema: &serde_json::Value, value: &OrchestrationValue) 
         OrchestrationValue::Integer(number) => {
             if object
                 .get("minimum")
-                .and_then(serde_json::Value::as_i64)
-                .map(|min| *number < min)
+                .and_then(serde_json::Value::as_f64)
+                .map(|min| (*number as f64) < min)
                 .unwrap_or(false)
                 || object
                     .get("maximum")
-                    .and_then(serde_json::Value::as_i64)
-                    .map(|max| *number > max)
+                    .and_then(serde_json::Value::as_f64)
+                    .map(|max| (*number as f64) > max)
                     .unwrap_or(false)
             {
                 return Err(());
@@ -312,6 +315,15 @@ fn validate_json_schema_definition(schema: &serde_json::Value) -> Result<(), Sch
                 "required must be an array of strings".into(),
             ));
         }
+        let mut names = std::collections::BTreeSet::new();
+        if required
+            .iter()
+            .any(|key| key.as_str().map(|key| !names.insert(key)).unwrap_or(false))
+        {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "required must not contain duplicate property names".into(),
+            ));
+        }
     }
     if let Some(items) = object.get("items") {
         if !items.is_object() {
@@ -329,19 +341,29 @@ fn validate_json_schema_definition(schema: &serde_json::Value) -> Result<(), Sch
         }
     }
     if let Some(enumeration) = object.get("enum") {
-        if !enumeration.is_array() {
+        if !enumeration.is_array() || enumeration.as_array().is_some_and(std::vec::Vec::is_empty) {
             return Err(SchemaError::InvalidJsonDefinition(
-                "enum must be an array".into(),
+                "enum must be a non-empty array".into(),
             ));
         }
     }
     for keyword in ["minimum", "maximum"] {
         if let Some(value) = object.get(keyword) {
-            if !value.is_number() {
+            if !value.is_number() || value.as_f64().is_none() {
                 return Err(SchemaError::InvalidJsonDefinition(format!(
                     "{keyword} must be a number"
                 )));
             }
+        }
+    }
+    if let (Some(minimum), Some(maximum)) = (
+        object.get("minimum").and_then(serde_json::Value::as_f64),
+        object.get("maximum").and_then(serde_json::Value::as_f64),
+    ) {
+        if minimum > maximum {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "minimum must not exceed maximum".into(),
+            ));
         }
     }
     if let Some(min_length) = object.get("minLength") {
@@ -468,5 +490,60 @@ mod tests {
             schema.validate(&OrchestrationValue::text("bad")),
             Err(SchemaError::UnsupportedJsonKeyword("pattern".into()))
         );
+    }
+
+    #[test]
+    fn additional_properties_false_without_properties_allows_only_empty_objects() {
+        let schema = SchemaDescriptor::json_projection(
+            "empty-object",
+            1,
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false
+            }),
+            SchemaKind::Map,
+        )
+        .unwrap();
+        assert!(schema
+            .validate(&OrchestrationValue::Map(BTreeMap::new()))
+            .is_ok());
+        assert!(schema
+            .validate(&OrchestrationValue::Map(BTreeMap::from([(
+                "unexpected".into(),
+                OrchestrationValue::Bool(true),
+            )])))
+            .is_err());
+    }
+
+    #[test]
+    fn integer_values_honor_fractional_numeric_bounds() {
+        let schema = SchemaDescriptor::json_projection(
+            "whole-number",
+            1,
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1.5,
+                "maximum": 2.5
+            }),
+            SchemaKind::Integer,
+        )
+        .unwrap();
+        assert!(schema.validate(&OrchestrationValue::Integer(1)).is_err());
+        assert!(schema.validate(&OrchestrationValue::Integer(2)).is_ok());
+        assert!(schema.validate(&OrchestrationValue::Integer(3)).is_err());
+    }
+
+    #[test]
+    fn malformed_schema_definitions_reject_duplicate_required_empty_enum_and_reversed_bounds() {
+        for definition in [
+            serde_json::json!({"required": ["status", "status"]}),
+            serde_json::json!({"enum": []}),
+            serde_json::json!({"minimum": 4, "maximum": 3}),
+        ] {
+            assert!(matches!(
+                SchemaDescriptor::json_projection("invalid", 1, definition, SchemaKind::Any),
+                Err(SchemaError::InvalidJsonDefinition(_))
+            ));
+        }
     }
 }
