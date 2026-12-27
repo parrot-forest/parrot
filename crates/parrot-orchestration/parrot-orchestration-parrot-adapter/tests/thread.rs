@@ -641,7 +641,7 @@ async fn actor_node_supports_stream_envelopes() {
 }
 
 #[tokio::test]
-async fn stream_sink_failure_is_propagated_and_marks_sink_cancelled() {
+async fn stream_sink_failure_is_unknown_and_marks_sink_cancelled() {
     let system = ThreadActorSystem::shared(Default::default());
     let actor = system
         .spawn_root_typed_thread(StreamActor, EmptyConfig)
@@ -690,10 +690,12 @@ async fn stream_sink_failure_is_propagated_and_marks_sink_cancelled() {
         },
         deadline_unix_ms: None,
     };
-    let error = adapter.execute(&node, context).await.unwrap_err();
-    assert!(
-        matches!(error, NodeError::Failed(message) if message.contains("bounded stream is full"))
-    );
+    let outcome = adapter.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        outcome,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "run:run:step" && reason.contains("bounded stream is full")
+    ));
     assert_eq!(cancelled.load(Ordering::SeqCst), 1);
     system.shutdown_internal().await.unwrap();
 }

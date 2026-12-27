@@ -979,9 +979,9 @@ impl ActorNodeAdapter {
                         .await
                     {
                         sink.cancel("stream sink rejected output").await;
-                        return Err(match error {
-                            StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
-                            StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: format!("actor stream sink rejected output: {error}"),
                         });
                     }
                 }
@@ -996,17 +996,17 @@ impl ActorNodeAdapter {
                         .await
                     {
                         sink.cancel("stream sink rejected final output").await;
-                        return Err(match error {
-                            StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
-                            StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: format!("actor stream sink rejected final output: {error}"),
                         });
                     }
                 }
                 if let Err(error) = sink.close().await {
                     sink.cancel("stream sink failed during finish").await;
-                    return Err(match error {
-                        StreamSinkError::Rejected(message) => NodeError::NonRetryable(message),
-                        StreamSinkError::Retryable(message) => NodeError::Failed(message),
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: format!("actor stream sink close failed: {error}"),
                     });
                 }
             }
