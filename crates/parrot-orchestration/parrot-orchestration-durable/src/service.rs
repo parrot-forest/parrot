@@ -16,7 +16,7 @@ use parrot_orchestration_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -1419,7 +1419,9 @@ where
     H: DurableServiceHandler + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let request = tokio::time::timeout(request_timeout, read_frame(&mut reader))
+    let deadline = Instant::now() + request_timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let request = tokio::time::timeout(remaining(), read_frame(&mut reader))
         .await
         .map_err(|_| {
             std::io::Error::new(
@@ -1429,7 +1431,7 @@ where
         })??;
     let request: DurableServiceRequest = serde_json::from_slice(&request)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let response = tokio::time::timeout(request_timeout, handler.handle(request))
+    let response = tokio::time::timeout(remaining(), handler.handle(request))
         .await
         .map_err(|_| {
             std::io::Error::new(
@@ -1439,7 +1441,7 @@ where
         })?;
     let bytes = serde_json::to_vec(&response)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    tokio::time::timeout(request_timeout, write_frame(&mut writer, &bytes))
+    tokio::time::timeout(remaining(), write_frame(&mut writer, &bytes))
         .await
         .map_err(|_| {
             std::io::Error::new(
