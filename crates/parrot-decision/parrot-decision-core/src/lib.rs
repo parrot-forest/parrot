@@ -271,6 +271,39 @@ pub struct DecisionInput {
     pub digest: String,
 }
 
+impl DecisionInput {
+    /// Versioned cache domain, independent of the input digest used for audit.
+    pub fn evaluation_digest(
+        &self,
+        policy_digest: &str,
+        strategy: ConflictStrategy,
+    ) -> Result<String, DecisionError> {
+        canonical_digest(&(
+            "parrot.decision.cache.v2",
+            policy_digest,
+            strategy,
+            &self.digest,
+        ))
+    }
+
+    /// Recheck the ingress binding before trusting a deserialized cache key.
+    pub fn validate_for(&self, schema: &SchemaDescriptor) -> Result<(), DecisionError> {
+        if &self.schema != schema
+            || self.context.tenant_id.trim().is_empty()
+            || self.context.source.trim().is_empty()
+            || self.context.request_id.trim().is_empty()
+            || self.digest != canonical_value_digest(&self.value)?
+        {
+            return Err(DecisionError::InvalidInput(
+                "invalid decision input binding".into(),
+            ));
+        }
+        schema
+            .validate(&self.value)
+            .map_err(|error| DecisionError::InvalidInput(error.to_string()))
+    }
+}
+
 pub trait DecisionInputAdapter: Send + Sync {
     fn adapt(
         &self,
@@ -368,6 +401,20 @@ impl FactSnapshot {
         Ok(sha256_hex(&bytes))
     }
 
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self.snapshot_id.trim().is_empty()
+            || self.tenant_id.trim().is_empty()
+            || self.version == 0
+            || self.facts.keys().any(|name| name.trim().is_empty())
+            || self.digest != self.canonical_digest()?
+        {
+            return Err(DecisionError::Snapshot(
+                "invalid fact snapshot binding".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get(&self, name: &str) -> Option<&OrchestrationValue> {
         self.facts.get(name)
     }
@@ -385,6 +432,7 @@ pub struct InMemoryFactSnapshotStore {
 
 impl FactSnapshotStore for InMemoryFactSnapshotStore {
     fn put_if_absent(&self, snapshot: FactSnapshot) -> Result<FactSnapshot, DecisionError> {
+        snapshot.validate()?;
         let mut snapshots = self
             .snapshots
             .write()
@@ -440,12 +488,7 @@ impl FileFactSnapshotStore {
 
 impl FactSnapshotStore for FileFactSnapshotStore {
     fn put_if_absent(&self, snapshot: FactSnapshot) -> Result<FactSnapshot, DecisionError> {
-        let expected_digest = snapshot.canonical_digest()?;
-        if expected_digest != snapshot.digest {
-            return Err(DecisionError::Snapshot(
-                "fact snapshot digest does not match its contents".into(),
-            ));
-        }
+        snapshot.validate()?;
         fs::create_dir_all(self.root.as_ref())
             .map_err(|error| DecisionError::Snapshot(format!("snapshot directory: {error}")))?;
         let path = self.path_for(&snapshot.snapshot_id);
@@ -454,6 +497,7 @@ impl FactSnapshotStore for FileFactSnapshotStore {
         if let Some(existing) = read_json_record::<FactSnapshot>(&path)
             .map_err(|error| DecisionError::Snapshot(format!("snapshot read: {error}")))?
         {
+            existing.validate()?;
             if existing.digest != snapshot.digest {
                 return Err(DecisionError::SnapshotCas {
                     snapshot_id: snapshot.snapshot_id,
@@ -471,9 +515,7 @@ impl FactSnapshotStore for FileFactSnapshotStore {
         let snapshot = read_json_record::<FactSnapshot>(&path).ok().flatten()?;
         (snapshot.snapshot_id == snapshot_id)
             .then_some(snapshot)
-            .filter(|snapshot| {
-                snapshot.canonical_digest().ok().as_deref() == Some(snapshot.digest.as_str())
-            })
+            .filter(|snapshot| snapshot.validate().is_ok())
     }
 }
 
@@ -1352,6 +1394,8 @@ pub struct DecisionCacheKey {
     pub tenant_id: String,
     pub policy_id: String,
     pub policy_version: String,
+    /// Opaque evaluation digest. Use the executor's cache_key method for
+    /// executor entries. Audit records retain the original input digest.
     pub input_digest: String,
     pub snapshot_digest: Option<String>,
 }
@@ -1561,35 +1605,48 @@ pub struct DecisionMetricsSnapshot {
 }
 
 impl DecisionMetrics {
+    /// Record actual rule executions. Hits and rejected cache bindings do not execute rules.
+    pub fn record_evaluation(&self, result: &Result<DecisionResult, DecisionError>) {
+        increment(&self.evaluations, 1);
+        if let Err(error) = result {
+            increment(&self.unknowns, 1);
+            match error {
+                DecisionError::Conflict(_) => self.record_conflict(),
+                DecisionError::PredicateBudgetExceeded => self.record_budget_exceeded(),
+                _ => {}
+            }
+        }
+    }
+
     pub fn record_outcome(&self, outcome: &DecisionOutcome) {
-        self.evaluations.fetch_add(1, Ordering::Relaxed);
+        increment(&self.evaluations, 1);
         if matches!(outcome, DecisionOutcome::Unknown(_)) {
-            self.unknowns.fetch_add(1, Ordering::Relaxed);
+            increment(&self.unknowns, 1);
         }
     }
 
     pub fn record_cache_hit(&self) {
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        increment(&self.cache_hits, 1);
     }
 
     pub fn record_cache_miss(&self) {
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        increment(&self.cache_misses, 1);
     }
 
     pub fn record_latency(&self, elapsed_ms: u64) {
-        self.latency_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+        increment(&self.latency_ms, elapsed_ms);
     }
 
     pub fn record_conflict(&self) {
-        self.conflicts.fetch_add(1, Ordering::Relaxed);
+        increment(&self.conflicts, 1);
     }
 
     pub fn record_budget_exceeded(&self) {
-        self.budget_exceeded.fetch_add(1, Ordering::Relaxed);
+        increment(&self.budget_exceeded, 1);
     }
 
     pub fn record_external_unknown(&self) {
-        self.external_unknowns.fetch_add(1, Ordering::Relaxed);
+        increment(&self.external_unknowns, 1);
     }
 
     pub fn snapshot(&self) -> DecisionMetricsSnapshot {
@@ -1604,6 +1661,12 @@ impl DecisionMetrics {
             latency_ms: self.latency_ms.load(Ordering::Relaxed),
         }
     }
+}
+
+fn increment(counter: &AtomicU64, delta: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(delta))
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4015,6 +4078,36 @@ mod tests {
         }
         let value = cache.get(&key, 1).expect("a complete cache record");
         assert!(matches!(value.outcome, DecisionOutcome::Unknown(_)));
+    }
+
+    #[test]
+    fn snapshot_cas_rejects_changed_contents_with_unchanged_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileFactSnapshotStore::new(dir.path());
+        let memory = InMemoryFactSnapshotStore::default();
+        let valid =
+            FactSnapshot::new("s", "tenant", 1, 1, BTreeMap::new(), BTreeMap::new()).unwrap();
+        let mut corrupt = valid.clone();
+        corrupt.version = 2;
+        assert!(memory.put_if_absent(corrupt.clone()).is_err());
+        assert!(file.put_if_absent(corrupt.clone()).is_err());
+        file.put_if_absent(valid.clone()).unwrap();
+        atomic_write_json(&file.path_for("s"), &corrupt).unwrap();
+        assert!(file.get("s").is_none());
+        assert!(file.put_if_absent(valid).is_err());
+    }
+
+    #[test]
+    fn metrics_never_wrap_or_double_count_budgets() {
+        let metrics = DecisionMetrics::default();
+        metrics.record_evaluation(&Err(DecisionError::PredicateBudgetExceeded));
+        metrics.record_latency(u64::MAX);
+        metrics.record_latency(1);
+        let sample = metrics.snapshot();
+        assert_eq!(sample.evaluations, 1);
+        assert_eq!(sample.unknowns, 1);
+        assert_eq!(sample.budget_exceeded, 1);
+        assert_eq!(sample.latency_ms, u64::MAX);
     }
 
     #[test]

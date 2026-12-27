@@ -6,9 +6,10 @@ pub use probability::DecisionProfile;
 use async_trait::async_trait;
 use parrot_decision_core::{
     CachedDecision, ConflictStrategy, DecisionAuditRecord, DecisionCache, DecisionCacheKey,
-    DecisionInput, DecisionInputAdapter, DecisionOutcome, DecisionProbabilityBackend,
-    DecisionResult, DecisionTable, FactSnapshot, InputAdaptationContext, ProbabilityRequest,
-    ProbabilityRequestContext, ProbabilityResult, RuleSet, UnknownOutcome, UnknownReason,
+    DecisionInput, DecisionInputAdapter, DecisionMetrics, DecisionOutcome,
+    DecisionProbabilityBackend, DecisionResult, DecisionTable, FactSnapshot,
+    InputAdaptationContext, ProbabilityRequest, ProbabilityRequestContext, ProbabilityResult,
+    RuleSet, UnknownOutcome, UnknownReason,
 };
 use parrot_orchestration_core::{
     EventKind, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue,
@@ -1160,6 +1161,8 @@ fn audit_record_from_payload(
 
 pub struct DecisionNodeExecutor {
     rules: Arc<RuleSet>,
+    policy_digest: String,
+    metrics: Option<Arc<DecisionMetrics>>,
     strategy: ConflictStrategy,
     include_explanation: bool,
     probability_backend: Option<Arc<dyn DecisionProbabilityBackend>>,
@@ -1167,9 +1170,11 @@ pub struct DecisionNodeExecutor {
 
 impl DecisionNodeExecutor {
     pub fn new(rules: RuleSet) -> Result<Self, parrot_decision_core::DecisionError> {
-        rules.validate()?;
+        let policy_digest = rules.canonical_digest()?;
         Ok(Self {
             rules: Arc::new(rules),
+            policy_digest,
+            metrics: None,
             strategy: ConflictStrategy::HighestPriority,
             include_explanation: false,
             probability_backend: None,
@@ -1189,6 +1194,12 @@ impl DecisionNodeExecutor {
         self
     }
 
+    /// Share counters across nodes when they belong to the same measurement scope.
+    pub fn with_metrics(mut self, metrics: Arc<DecisionMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     pub fn strategy(&self) -> ConflictStrategy {
         self.strategy
     }
@@ -1202,7 +1213,14 @@ impl DecisionNodeExecutor {
         &self,
         input: &parrot_orchestration_core::OrchestrationValue,
     ) -> Result<DecisionResult, parrot_decision_core::DecisionError> {
-        self.rules.evaluate_with(input, self.strategy)
+        let Some(metrics) = &self.metrics else {
+            return self.rules.evaluate_with(input, self.strategy);
+        };
+        let start = std::time::Instant::now();
+        let result = self.rules.evaluate_with(input, self.strategy);
+        metrics.record_latency(start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+        metrics.record_evaluation(&result);
+        result
     }
 
     /// Adapts an ingress value through the configured schema and returns a
@@ -1250,6 +1268,31 @@ impl DecisionNodeExecutor {
         self.evaluate_outcome(&input.value)
     }
 
+    /// Build the same key used by evaluate_cached, including the exact rules
+    /// and conflict strategy. Never reuse older unscoped cache entries.
+    pub fn cache_key(
+        &self,
+        input: &DecisionInput,
+        snapshot: Option<&FactSnapshot>,
+    ) -> Result<DecisionCacheKey, parrot_decision_core::DecisionError> {
+        input.validate_for(&self.rules.input_schema)?;
+        if let Some(snapshot) = snapshot {
+            if snapshot.tenant_id != input.context.tenant_id {
+                return Err(parrot_decision_core::DecisionError::Snapshot(
+                    "snapshot tenant mismatch".into(),
+                ));
+            }
+            snapshot.validate()?;
+        }
+        Ok(DecisionCacheKey {
+            tenant_id: input.context.tenant_id.clone(),
+            policy_id: self.rules.id.clone(),
+            policy_version: self.rules.version.clone(),
+            input_digest: input.evaluation_digest(&self.policy_digest, self.strategy)?,
+            snapshot_digest: snapshot.map(|s| s.digest.clone()),
+        })
+    }
+
     /// Evaluates a pure decision through a caller-provided cache. The cache
     /// key includes tenant, policy version, input digest and optional feature
     /// snapshot digest. Unknown outcomes are cacheable because their retryable
@@ -1262,15 +1305,26 @@ impl DecisionNodeExecutor {
         now: u64,
         ttl_ms: u64,
     ) -> DecisionOutcome {
-        let key = DecisionCacheKey {
-            tenant_id: input.context.tenant_id.clone(),
-            policy_id: self.rules.id.clone(),
-            policy_version: self.rules.version.clone(),
-            input_digest: input.digest.clone(),
-            snapshot_digest: snapshot.map(|snapshot| snapshot.digest.clone()),
+        let key = match self.cache_key(input, snapshot) {
+            Ok(key) => key,
+            Err(error) => {
+                return DecisionOutcome::Unknown(UnknownOutcome {
+                    reason: UnknownReason::SchemaMismatch,
+                    retryable: false,
+                    explanation: error.to_string(),
+                    input_digest: None,
+                    snapshot_id: None,
+                })
+            }
         };
-        if let Some(cached) = cache.get(&key, now) {
+        if let Some(cached) = cache.get(&key, now).filter(|v| v.expires_at > now) {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_cache_hit();
+            }
             return cached.outcome;
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.record_cache_miss();
         }
         let outcome = self.evaluate_input(input);
         if ttl_ms > 0 {
@@ -1862,6 +1916,112 @@ mod tests {
     }
 
     #[test]
+    fn file_cache_recovers_unknown_without_recounting_evaluations() {
+        use parrot_decision_core::FileDecisionCache;
+        let root = std::env::temp_dir().join(format!(
+            "parrot-cache-restart-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let metrics = Arc::new(DecisionMetrics::default());
+        let executor = DecisionNodeExecutor::new(rules())
+            .unwrap()
+            .with_strategy(ConflictStrategy::ErrorOnTie)
+            .with_metrics(metrics.clone());
+        let input = cache_input(&executor);
+        let evaluate = |node: &DecisionNodeExecutor, now| {
+            node.evaluate_cached(&input, None, &FileDecisionCache::new(&root), now, 10)
+        };
+        let unknown = evaluate(&executor, 1);
+        assert!(matches!(unknown, DecisionOutcome::Unknown(_)));
+        assert_eq!(evaluate(&executor, 10), unknown);
+        let first = DecisionNodeExecutor::new(rules())
+            .unwrap()
+            .with_strategy(ConflictStrategy::FirstMatch)
+            .with_metrics(metrics.clone());
+        assert!(matches!(
+            evaluate(&first, 10),
+            DecisionOutcome::Decided { .. }
+        ));
+        assert_eq!(evaluate(&executor, 11), unknown);
+        let counters = metrics.snapshot();
+        assert_eq!((counters.cache_hits, counters.cache_misses), (1, 3));
+        assert_eq!(
+            (counters.evaluations, counters.unknowns, counters.conflicts),
+            (3, 2, 2)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_cache_isolates_strategy_and_policy_content() {
+        let mut policy = rules();
+        policy.rules[1].priority = 2;
+        let highest = DecisionNodeExecutor::new(policy.clone()).unwrap();
+        let first = DecisionNodeExecutor::new(policy.clone())
+            .unwrap()
+            .with_strategy(ConflictStrategy::FirstMatch);
+        policy.rules[1].output = OrchestrationValue::text("revised");
+        let revised = DecisionNodeExecutor::new(policy).unwrap();
+        let input = cache_input(&first);
+        let cache = parrot_decision_core::InMemoryDecisionCache::default();
+        for executor in [&first, &highest, &revised, &first] {
+            assert_eq!(
+                executor.evaluate_cached(&input, None, &cache, 1, 10),
+                executor.evaluate_input(&input)
+            );
+        }
+    }
+
+    fn cache_input(executor: &DecisionNodeExecutor) -> DecisionInput {
+        executor
+            .adapt_input(
+                &DefaultInputAdapter,
+                OrchestrationValue::Null,
+                InputAdaptationContext {
+                    tenant_id: "tenant-a".into(),
+                    source: "test".into(),
+                    request_id: "request-1".into(),
+                    logical_time: 1,
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn shared_cache_rejects_stale_input_and_mismatched_snapshots() {
+        let executor = DecisionNodeExecutor::new(rules()).unwrap();
+        let input = cache_input(&executor);
+        let cache = parrot_decision_core::InMemoryDecisionCache::default();
+        let mut snapshot =
+            FactSnapshot::new("snap", "tenant-a", 1, 1, BTreeMap::new(), BTreeMap::new()).unwrap();
+        let evaluate = |i: &DecisionInput, s: &FactSnapshot| {
+            executor.evaluate_cached(i, Some(s), &cache, 1, 10)
+        };
+        assert!(matches!(
+            evaluate(&input, &snapshot),
+            DecisionOutcome::Decided { .. }
+        ));
+        let mut stale = input.clone();
+        stale.value = OrchestrationValue::text("changed");
+        assert!(matches!(
+            evaluate(&stale, &snapshot),
+            DecisionOutcome::Unknown(_)
+        ));
+        snapshot.version += 1;
+        assert!(matches!(
+            evaluate(&input, &snapshot),
+            DecisionOutcome::Unknown(_)
+        ));
+        snapshot.tenant_id = "tenant-b".into();
+        snapshot.digest = snapshot.canonical_digest().unwrap();
+        assert!(matches!(
+            evaluate(&input, &snapshot),
+            DecisionOutcome::Unknown(_)
+        ));
+    }
+
+    #[test]
     fn executor_cache_key_contains_input_tenant_and_snapshot() {
         let executor = DecisionNodeExecutor::new(rules()).unwrap();
         let input = executor
@@ -1889,6 +2049,10 @@ mod tests {
         let first = executor.evaluate_cached(&input, Some(&snapshot), &cache, 1, 10);
         let second = executor.evaluate_cached(&input, Some(&snapshot), &cache, 2, 10);
         assert_eq!(first, second);
+        let key = executor.cache_key(&input, Some(&snapshot)).unwrap();
+        assert_eq!(key.tenant_id, "tenant-a");
+        assert_eq!(key.snapshot_digest.as_ref(), Some(&snapshot.digest));
+        assert!(cache.get(&key, 2).is_some());
         assert!(cache
             .get(
                 &parrot_decision_core::DecisionCacheKey {
@@ -1900,7 +2064,7 @@ mod tests {
                 },
                 2,
             )
-            .is_some());
+            .is_none());
     }
 
     #[test]
