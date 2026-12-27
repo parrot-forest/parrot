@@ -6,6 +6,7 @@
 //! company service can use the SQL schema and transaction algorithm below as
 //! its server-side conformance contract.
 
+use crate::RUN_LEASE_PREFIX;
 use async_trait::async_trait;
 use parrot_orchestration_core::OrchestrationEvent;
 use parrot_orchestration_runtime::{
@@ -1237,10 +1238,21 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
     }
 }
 
-const RUN_LEASE_PREFIX: &str = "parrot:run-lease:v1:";
-
 #[async_trait]
 impl LeaseStore for PostgresAtomicDurableStore {
+    async fn acquire_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        PostgresAtomicDurableStore::acquire_run_lease(self, run_id, owner, ttl_ms).await
+    }
+
+    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
+        PostgresAtomicDurableStore::release_fenced(self, lease).await
+    }
+
     async fn acquire(
         &self,
         key: String,

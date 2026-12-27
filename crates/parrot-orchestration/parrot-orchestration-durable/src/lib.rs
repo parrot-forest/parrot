@@ -28,6 +28,8 @@ use tokio::sync::Mutex;
 pub mod postgres;
 pub mod service;
 
+const RUN_LEASE_PREFIX: &str = "parrot:run-lease:v1:";
+
 #[derive(Debug, thiserror::Error)]
 pub enum FileStoreError {
     #[error("file store IO error: {0}")]

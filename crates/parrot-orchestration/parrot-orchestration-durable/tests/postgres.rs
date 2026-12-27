@@ -2,6 +2,11 @@
 
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
+use parrot_orchestration_durable::service::{
+    serve_tcp, DurableServiceClient, DurableServiceHandler, DurableServiceOperation,
+    DurableServiceRequest, DurableServiceResponse, StoreBackedDurableService,
+    TcpDurableServiceTransport,
+};
 use parrot_orchestration_runtime::{
     AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableError,
     DurableNamespace, EventCursor, EventStore, IdempotencyStore, LeaseStore, OutboxRecord,
@@ -9,6 +14,8 @@ use parrot_orchestration_runtime::{
 };
 use sqlx::postgres::PgPoolOptions;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 fn database_url() -> Option<String> {
     std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
@@ -630,6 +637,133 @@ async fn postgres_run_lease_expiry_during_blocked_commit_rolls_back_all_writes()
         .commit(leased_commit(current.fencing_token))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner() {
+    const CHILD: &str = "PARROT_TEST_POSTGRES_REPLICA";
+    const APP: &str = "PARROT_TEST_POSTGRES_REPLICA_APP";
+
+    struct Replica {
+        service: StoreBackedDurableService<PostgresAtomicDurableStore>,
+        lose_commit_reply: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl DurableServiceHandler for Replica {
+        async fn handle(&self, request: DurableServiceRequest) -> DurableServiceResponse {
+            let commit = matches!(request.operation, DurableServiceOperation::Commit(_));
+            let response = self.service.handle(request).await;
+            if self.lose_commit_reply && commit && response.result.is_ok() {
+                std::process::exit(72);
+            }
+            response
+        }
+    }
+
+    if let Ok(mode) = std::env::var(CHILD) {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let ns = DurableNamespace::new(std::env::var(APP).unwrap(), "runtime", "tenant-a", "run-1");
+        let pg = PostgresAtomicDurableStore::new(pool, ns.clone());
+        let replica = Replica {
+            service: StoreBackedDurableService::new(Arc::new(pg), ns),
+            lose_commit_reply: mode == "exit",
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        println!("READY {}", listener.local_addr().unwrap());
+        serve_tcp(listener, Arc::new(replica)).await.unwrap();
+        return;
+    }
+
+    async fn start(
+        ns: &DurableNamespace,
+        mode: &str,
+    ) -> (
+        tokio::process::Child,
+        DurableServiceClient<TcpDurableServiceTransport>,
+    ) {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env(APP, &ns.application_id)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let endpoint = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(addr) = line.strip_prefix("READY ") {
+                    return addr.to_owned();
+                }
+            }
+            panic!("replica exited before binding")
+        })
+        .await
+        .unwrap();
+        let client = DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(endpoint)),
+            ns.clone(),
+        );
+        (child, client)
+    }
+
+    let Some(store) = store().await else { return };
+    let (mut primary, a) = start(store.namespace(), "exit").await;
+    let (mut standby, b) = start(store.namespace(), "normal").await;
+    let run = "run-1";
+    a.save(checkpoint(run, 1, 7)).await.unwrap();
+    let old = a.acquire_run_lease(run, "worker", 30_000).await.unwrap();
+    assert_eq!(old.fencing_token, 8);
+    assert!(matches!(
+        b.acquire_run_lease(run, "worker", 30_000).await,
+        Err(DurableError::Conflict)
+    ));
+    let old = a
+        .renew(&old.key, &old.owner, old.fencing_token, 0, 1_000)
+        .await
+        .unwrap();
+    let request = leased_commit(old.fencing_token);
+    assert!(
+        matches!(a.commit(request.clone()).await, Err(DurableError::Unknown { operation_id, .. }) if !operation_id.is_empty())
+    );
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(10), primary.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code(), Some(72));
+    assert_eq!(b.load(run).await.unwrap(), Some(checkpoint(run, 2, 8)));
+    assert_eq!(b.read(run).await.unwrap(), request.events);
+    assert_eq!(b.pending("tenant-a", 10).await.unwrap(), request.effects);
+    wait_for_expiry(&store, old.expires_unix_ms).await;
+    let current = b.acquire_run_lease(run, "worker", 30_000).await.unwrap();
+    assert_eq!(current.fencing_token, 9);
+    let (mut restarted, c) = start(store.namespace(), "normal").await;
+    assert!(matches!(
+        c.release_fenced(&old).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        c.compare_and_set(run, 2, checkpoint(run, 2, 8)).await,
+        Err(DurableError::Fenced)
+    ));
+    b.compare_and_set(run, 2, checkpoint(run, 2, 9))
+        .await
+        .unwrap();
+    b.release_fenced(&current).await.unwrap();
+    assert_eq!(c.load(run).await.unwrap(), Some(checkpoint(run, 3, 9)));
+    assert_eq!(c.read(run).await.unwrap(), request.events);
+    assert_eq!(c.pending("tenant-a", 10).await.unwrap(), request.effects);
+    restarted.kill().await.unwrap();
+    standby.kill().await.unwrap();
 }
 
 #[tokio::test]

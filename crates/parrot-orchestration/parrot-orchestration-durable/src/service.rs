@@ -150,6 +150,14 @@ pub enum DurableServiceOperation {
         key: String,
         owner: String,
     },
+    RunLeaseAcquire {
+        run_id: String,
+        owner: String,
+        ttl_ms: u64,
+    },
+    LeaseReleaseFenced {
+        lease: Lease,
+    },
     TimerSchedule {
         timer: TimerRecord,
     },
@@ -669,6 +677,43 @@ impl<T> LeaseStore for DurableServiceClient<T>
 where
     T: DurableServiceTransport + 'static,
 {
+    async fn acquire_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        match self
+            .request(DurableServiceOperation::RunLeaseAcquire {
+                run_id: run_id.to_owned(),
+                owner: owner.to_owned(),
+                ttl_ms,
+            })
+            .await?
+        {
+            (_, DurableServiceValue::Lease(lease))
+                if lease.owner == owner
+                    && !lease.key.trim().is_empty()
+                    && lease.fencing_token > 0 =>
+            {
+                Ok(lease)
+            }
+            (id, _) => Err(Self::wrong_value(id, "run lease acquire")),
+        }
+    }
+
+    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
+        match self
+            .request(DurableServiceOperation::LeaseReleaseFenced {
+                lease: lease.clone(),
+            })
+            .await?
+        {
+            (_, DurableServiceValue::Unit) => Ok(()),
+            (id, _) => Err(Self::wrong_value(id, "fenced lease release")),
+        }
+    }
+
     async fn acquire(
         &self,
         key: String,
@@ -967,11 +1012,24 @@ impl<S> StoreBackedDurableService<S> {
             | DurableServiceOperation::IdempotencyReleaseLease { lease } => {
                 check_key(&lease.key, "idempotency key")?;
             }
-            DurableServiceOperation::LeaseAcquire { key, owner, .. }
+            DurableServiceOperation::RunLeaseAcquire { run_id, owner, .. } => {
+                check_run(run_id)?;
+                check_key(owner, "lease owner")?;
+            }
+            DurableServiceOperation::LeaseReleaseFenced {
+                lease: Lease { key, owner, .. },
+            }
+            | DurableServiceOperation::LeaseAcquire { key, owner, .. }
             | DurableServiceOperation::LeaseRenew { key, owner, .. }
             | DurableServiceOperation::LeaseRelease { key, owner } => {
                 check_key(key, "lease key")?;
                 check_key(owner, "lease owner")?;
+                if let Some(run_id) = key.strip_prefix(crate::RUN_LEASE_PREFIX) {
+                    check_run(run_id)?;
+                    if matches!(operation, DurableServiceOperation::LeaseAcquire { .. }) {
+                        return Err(DurableError::Conflict);
+                    }
+                }
             }
             DurableServiceOperation::TimerSchedule { timer } => {
                 check_run(&timer.run_id)?;
@@ -1139,6 +1197,19 @@ where
                 }
                 DurableServiceOperation::IdempotencyRelease { key } => {
                     IdempotencyStore::release(&*self.store, &key).await?;
+                    Ok(DurableServiceValue::Unit)
+                }
+                DurableServiceOperation::RunLeaseAcquire {
+                    run_id,
+                    owner,
+                    ttl_ms,
+                } => Ok(DurableServiceValue::Lease(
+                    self.store
+                        .acquire_run_lease(&run_id, &owner, ttl_ms)
+                        .await?,
+                )),
+                DurableServiceOperation::LeaseReleaseFenced { lease } => {
+                    self.store.release_fenced(&lease).await?;
                     Ok(DurableServiceValue::Unit)
                 }
                 DurableServiceOperation::LeaseAcquire {
@@ -1355,6 +1426,65 @@ mod tests {
             request_id: "request-1".into(),
             namespace: DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
             operation,
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_run_fencing_never_falls_back_to_a_work_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let server = service(root.path());
+        for op in [
+            DurableServiceOperation::RunLeaseAcquire {
+                run_id: "run-a".into(),
+                owner: "worker".into(),
+                ttl_ms: 30_000,
+            },
+            DurableServiceOperation::LeaseReleaseFenced {
+                lease: Lease {
+                    key: "task".into(),
+                    owner: "worker".into(),
+                    fencing_token: 1,
+                    expires_unix_ms: 1,
+                },
+            },
+        ] {
+            assert!(matches!(
+                server.handle(request(op)).await.result,
+                Err(DurableServiceError::Store(_))
+            ));
+        }
+        for op in [
+            DurableServiceOperation::RunLeaseAcquire {
+                run_id: "run-b".into(),
+                owner: "worker".into(),
+                ttl_ms: 30_000,
+            },
+            DurableServiceOperation::LeaseAcquire {
+                key: format!("{}run-a", crate::RUN_LEASE_PREFIX),
+                owner: "worker".into(),
+                now_unix_ms: 0,
+                ttl_ms: 1,
+            },
+            DurableServiceOperation::LeaseRenew {
+                key: format!("{}run-b", crate::RUN_LEASE_PREFIX),
+                owner: "worker".into(),
+                fencing_token: 1,
+                now_unix_ms: 0,
+                ttl_ms: 1,
+            },
+            DurableServiceOperation::LeaseReleaseFenced {
+                lease: Lease {
+                    key: format!("{}run-b", crate::RUN_LEASE_PREFIX),
+                    owner: "worker".into(),
+                    fencing_token: 1,
+                    expires_unix_ms: 1,
+                },
+            },
+        ] {
+            assert!(matches!(
+                server.handle(request(op)).await.result,
+                Err(DurableServiceError::Conflict)
+            ));
         }
     }
 

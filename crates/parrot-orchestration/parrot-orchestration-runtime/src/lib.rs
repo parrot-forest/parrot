@@ -1474,6 +1474,28 @@ pub struct Lease {
 
 #[async_trait]
 pub trait LeaseStore: Send + Sync {
+    /// Enroll a run in mandatory checkpoint and atomic commit fencing.
+    /// An ordinary work lease does not establish this guarantee.
+    async fn acquire_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        let _ = (run_id, owner, ttl_ms);
+        Err(DurableError::Store(
+            "run lease fencing is not supported".into(),
+        ))
+    }
+
+    /// Release only this generation, preserving its fencing history.
+    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
+        let _ = lease;
+        Err(DurableError::Store(
+            "fenced release is not supported".into(),
+        ))
+    }
+
     async fn acquire(
         &self,
         key: String,
