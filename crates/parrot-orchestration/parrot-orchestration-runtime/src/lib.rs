@@ -3565,10 +3565,11 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         limit: usize,
     ) -> Result<Vec<OrchestrationEvent>, ControlPlaneError> {
         let inspection = self.inspect(tenant_id, run_id).await?;
+        let after_sequence = usize::try_from(after_sequence).unwrap_or(usize::MAX);
         Ok(inspection
             .recent_events
             .into_iter()
-            .skip(after_sequence as usize)
+            .skip(after_sequence)
             .take(limit)
             .collect())
     }
@@ -7195,6 +7196,11 @@ mod tests {
             .is_empty());
         assert!(control
             .events("tenant", "control-run", 0, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(control
+            .events("tenant", "control-run", u64::MAX, 10)
             .await
             .unwrap()
             .is_empty());
