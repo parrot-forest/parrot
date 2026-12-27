@@ -1376,6 +1376,11 @@ impl DecisionNodeExecutor {
         max_samples: u32,
         context: ProbabilityRequestContext,
     ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+        if max_samples == 0 || max_samples > context.budget.steps_remaining() {
+            return Err(parrot_decision_core::DecisionError::Probability(
+                "probability request exceeds the outer sample budget".into(),
+            ));
+        }
         let backend = self.probability_backend.as_ref().ok_or_else(|| {
             parrot_decision_core::DecisionError::Probability(
                 "no FSM probability backend configured".into(),
@@ -1567,6 +1572,30 @@ mod tests {
         assert!(executor
             .evaluate(&parrot_orchestration_core::OrchestrationValue::Null)
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn probability_context_rejects_samples_before_backend_admission() {
+        let backend = Arc::new(Ledger::default());
+        let executor = DecisionNodeExecutor::new(rules())
+            .unwrap()
+            .with_probability_backend(backend.clone());
+        let context = ProbabilityRequestContext::for_policy("policy", "v1", Some(17), 1);
+        let error = executor
+            .evaluate_probability_with_context(
+                parrot_orchestration_core::OrchestrationValue::Null,
+                Some(17),
+                2,
+                context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            parrot_decision_core::DecisionError::Probability(message)
+                if message == "probability request exceeds the outer sample budget"
+        ));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
 
     #[derive(Default)]
