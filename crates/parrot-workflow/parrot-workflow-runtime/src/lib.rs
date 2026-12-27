@@ -362,6 +362,11 @@ impl NodeExecutor for SubflowNode {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let child_run_id = format!("{}/subflow/{}", context.run_id, context.node_id);
+        if let Some(store) = &self.relationships {
+            if let Some(existing) = store.get(&child_run_id).await.map_err(NodeError::Failed)? {
+                return self.recover_existing(existing, &context, child_run_id);
+            }
+        }
         let (child_runtime, child_input) = self.resolve_target(node, &context).await?;
         let mut relationship = SubflowRecord {
             parent_run_id: context.run_id.clone(),
@@ -484,6 +489,51 @@ impl NodeExecutor for SubflowNode {
 }
 
 impl SubflowNode {
+    fn recover_existing(
+        &self,
+        relationship: SubflowRecord,
+        context: &NodeContext,
+        child_run_id: String,
+    ) -> Result<NodeOutcome, NodeError> {
+        match relationship.status {
+            SubflowStatus::Completed => {
+                let Some(output) = relationship.result else {
+                    return Err(NodeError::Failed(
+                        "completed subflow record has no result".into(),
+                    ));
+                };
+                Ok(NodeOutcome::Completed {
+                    output,
+                    state_patch: None,
+                })
+            }
+            SubflowStatus::Failed => Ok(NodeOutcome::Failed(
+                parrot_orchestration_core::NodeFailure {
+                    code: "workflow.subflow.failed".into(),
+                    message: relationship
+                        .error
+                        .unwrap_or_else(|| "child workflow failed".into()),
+                    retryable: false,
+                },
+            )),
+            SubflowStatus::Cancelled => Ok(NodeOutcome::Cancelled),
+            SubflowStatus::Running => {
+                if relationship.parent_budget_version != context.state.version
+                    || relationship.result.is_some()
+                    || relationship.error.is_some()
+                {
+                    return Err(NodeError::Failed(
+                        "running subflow record has inconsistent terminal fields".into(),
+                    ));
+                }
+                Ok(NodeOutcome::Unknown {
+                    operation_id: child_run_id,
+                    reason: "child workflow is already running and requires reconciliation".into(),
+                })
+            }
+        }
+    }
+
     async fn resolve_target(
         &self,
         node: &NodeSpec,
@@ -2433,7 +2483,9 @@ mod tests {
             })
             .await
             .unwrap();
-        let subflow_node = SubflowNode::new(child).with_relationship_store(relationships);
+        let subflow_node = SubflowNode::new(child)
+            .with_version_registry(Arc::new(WorkflowVersionRegistry::default()))
+            .with_relationship_store(relationships);
         let context = NodeContext {
             application_id: "workflow".into(),
             runtime_id: "runtime".into(),
@@ -2452,7 +2504,20 @@ mod tests {
             deadline_unix_ms: None,
         };
         let outcome = subflow_node
-            .execute(&node("child", SUBFLOW, OrchestrationValue::Null), context)
+            .execute(
+                &node(
+                    "child",
+                    SUBFLOW,
+                    OrchestrationValue::Map(BTreeMap::from([
+                        (
+                            "workflow_id".into(),
+                            OrchestrationValue::text("retired-child"),
+                        ),
+                        ("workflow_version".into(), OrchestrationValue::text("9")),
+                    ])),
+                ),
+                context,
+            )
             .await
             .unwrap();
         assert!(matches!(
