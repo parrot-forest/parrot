@@ -101,6 +101,21 @@ impl OrchestrationValue {
             Self::Number(number) if !number.is_finite() => Err(ValueError::NonFiniteNumber),
             Self::Media(media) if media.media_type.trim().is_empty() => Err(ValueError::Bytes),
             Self::Media(media)
+                if media
+                    .uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.trim().is_empty()) =>
+            {
+                Err(ValueError::MediaSource)
+            }
+            Self::Media(media)
+                if media.reference.as_ref().is_some_and(|reference| {
+                    reference.namespace.trim().is_empty() || reference.key.trim().is_empty()
+                }) =>
+            {
+                Err(ValueError::MediaSource)
+            }
+            Self::Media(media)
                 if [
                     media.uri.is_some(),
                     media.bytes.is_some(),
@@ -160,6 +175,32 @@ mod tests {
             metadata: BTreeMap::new(),
         });
         assert!(reference.validate(ValueLimits::default()).is_ok());
+
+        let empty_uri = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: Some("  ".into()),
+            bytes: None,
+            reference: None,
+            metadata: BTreeMap::new(),
+        });
+        assert_eq!(
+            empty_uri.validate(ValueLimits::default()),
+            Err(ValueError::MediaSource)
+        );
+        let empty_reference = OrchestrationValue::Media(MediaValue {
+            media_type: "image/png".into(),
+            uri: None,
+            bytes: None,
+            reference: Some(MediaReference {
+                namespace: "tenant".into(),
+                key: "".into(),
+            }),
+            metadata: BTreeMap::new(),
+        });
+        assert_eq!(
+            empty_reference.validate(ValueLimits::default()),
+            Err(ValueError::MediaSource)
+        );
     }
 
     #[test]
