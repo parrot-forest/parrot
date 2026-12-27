@@ -1,6 +1,6 @@
 [package]
 name = "parrot-orchestration-durable"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "File-backed durable stores for Parrot orchestration"
@@ -8,9 +8,9 @@ description = "File-backed durable stores for Parrot orchestration"
 [dependencies]
 async-trait = { workspace = true }
 libc = "0.2"
-parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
-parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
-parrot-workflow-core = { version = "0.1.0", path = "../../parrot-workflow/parrot-workflow-core" }
+parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
+parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
+parrot-workflow-core = { version = "0.1.1", path = "../../parrot-workflow/parrot-workflow-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

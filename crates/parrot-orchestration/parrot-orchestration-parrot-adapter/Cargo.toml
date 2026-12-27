@@ -1,6 +1,6 @@
 [package]
 name = "parrot-orchestration-parrot-adapter"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Parrot Actor Runtime adapter for orchestration nodes"
@@ -16,8 +16,8 @@ parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
 parrot-api = { version = "0.1", path = "../../parrot-api" }
 parrot-api-derive = { version = "0.1.2", path = "../../parrot-api-derive", optional = true }
 parrot-remote = { version = "0.1", path = "../../parrot-remote", optional = true }
-parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
+parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

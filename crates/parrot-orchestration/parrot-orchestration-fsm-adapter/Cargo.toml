@@ -1,6 +1,6 @@
 [package]
 name = "parrot-orchestration-fsm-adapter"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "FSM nodes and Decision integration for Parrot orchestration"
@@ -18,9 +18,9 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 parrot-fsm-core = { version = "0.1.2", path = "../../parrot-fsm/parrot-fsm-core" }
 parrot-fsm-actor = { version = "0.1.2", path = "../../parrot-fsm/parrot-fsm-actor", optional = true }
-parrot-decision-core = { version = "0.1.0", path = "../../parrot-decision/parrot-decision-core" }
-parrot-orchestration-core = { version = "0.1.0", path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { version = "0.1.0", path = "../parrot-orchestration-runtime" }
+parrot-decision-core = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-core" }
+parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
+parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
@@ -28,5 +28,5 @@ thiserror = { workspace = true }
 tokio-orchestration = { workspace = true }
 
 [dev-dependencies]
-parrot-orchestration-durable = { version = "0.1.0", path = "../parrot-orchestration-durable" }
+parrot-orchestration-durable = { version = "0.1.1", path = "../parrot-orchestration-durable" }
 tempfile = "3"

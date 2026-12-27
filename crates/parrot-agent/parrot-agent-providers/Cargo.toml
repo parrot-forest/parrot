@@ -1,6 +1,6 @@
 [package]
 name = "parrot-agent-providers"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Provider registry, routing and test providers for Parrot Agent"
@@ -10,8 +10,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde_json = { workspace = true }
 parrot-api = { version = "0.1", path = "../../parrot-api" }
 async-trait = { workspace = true }
-parrot-agent-core = { version = "0.1.0", path = "../parrot-agent-core" }
-parrot-agent-provider-api = { version = "0.1.0", path = "../parrot-agent-provider-api" }
+parrot-agent-core = { version = "0.1.1", path = "../parrot-agent-core" }
+parrot-agent-provider-api = { version = "0.1.1", path = "../parrot-agent-provider-api" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
