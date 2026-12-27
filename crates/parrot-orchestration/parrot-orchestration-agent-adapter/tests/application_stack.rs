@@ -352,6 +352,53 @@ async fn agent_activity_expired_parent_deadline_is_unknown_before_child_admissio
 }
 
 #[tokio::test]
+async fn agent_activity_pre_cancelled_request_does_not_admit_or_start_child() {
+    let child_store = Arc::new(MemoryStore::default());
+    let seen = Arc::new(Mutex::new(None));
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: seen.clone(),
+    })))
+    .with_child_run_store(child_store.clone());
+    let cancellation = CancellationHandle::new();
+    cancellation.cancel();
+
+    let result = activity
+        .execute_with_cancel(
+            &workflow_node("agent", ACTIVITY),
+            NodeContext {
+                application_id: "workflow".into(),
+                runtime_id: "runtime".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "pre-cancelled-run".into(),
+                node_id: "agent".into(),
+                step_id: "step-1".into(),
+                attempt: 1,
+                input: OrchestrationValue::text("input"),
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: Metadata::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 5_000),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+            },
+            &cancellation,
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(parrot_orchestration_runtime::NodeError::Cancelled)
+    ));
+    assert!(seen.lock().expect("capture lock").is_none());
+    assert!(child_store
+        .get("pre-cancelled-run/agent/agent/step-1")
+        .await
+        .expect("child lookup")
+        .is_none());
+}
+
+#[tokio::test]
 async fn agent_activity_rechecks_deadline_after_slow_media_policy() {
     let seen = Arc::new(Mutex::new(None));
     let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {

@@ -475,6 +475,12 @@ impl NodeExecutor for AgentActivity {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
+        // Cancellation observed before admission must not authorize media,
+        // create a child relationship, or start an Agent graph. This mirrors
+        // the admission contract of the Actor and FSM adapters.
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
         let control_key = Self::control_key(&context);
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let now_ms = now_unix_ms();
@@ -587,6 +593,9 @@ impl NodeExecutor for AgentActivity {
                 operation_id: format!("{}:{}", context.run_id, context.step_id),
                 reason: "AgentActivity parent deadline expired during admission".into(),
             });
+        }
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
         }
 
         let parent_span_id = Some(context.trace.span_id.clone());
@@ -724,6 +733,30 @@ impl NodeExecutor for AgentActivity {
         };
         guard.child_record = Some(child_record.clone());
         guard.child_revision = child_revision;
+        if cancellation.is_cancelled() {
+            agent_cancellation.cancel();
+            if let Err(error) = guard
+                .mark(
+                    ChildRunStatus::Cancelled,
+                    None,
+                    Some("orchestration cancellation before Agent start".into()),
+                )
+                .await
+            {
+                return Ok(terminal_persistence_unknown(
+                    self,
+                    &control_key,
+                    &operation_id,
+                    error,
+                ));
+            }
+            self.finish_run(
+                &control_key,
+                AgentActivityStatus::Cancelled,
+                Some("orchestration cancellation before Agent start".into()),
+            );
+            return Err(NodeError::Cancelled);
+        }
         if context
             .deadline_unix_ms
             .is_some_and(|deadline| deadline <= now_unix_ms())
