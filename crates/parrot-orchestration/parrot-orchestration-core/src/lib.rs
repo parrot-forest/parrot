@@ -119,12 +119,12 @@ impl BudgetSnapshot {
     }
 
     pub fn consume_wall_time(&mut self, elapsed_ms: u64) -> Result<(), BudgetError> {
-        self.consumed_wall_time_ms = self.consumed_wall_time_ms.saturating_add(elapsed_ms);
-        if self.consumed_wall_time_ms > self.max_wall_time_ms {
-            Err(BudgetError::WallTimeExhausted)
-        } else {
-            Ok(())
-        }
+        consume_u64_budget(
+            &mut self.consumed_wall_time_ms,
+            self.max_wall_time_ms,
+            elapsed_ms,
+            BudgetError::WallTimeExhausted,
+        )
     }
 
     pub fn steps_remaining(&self) -> u32 {
@@ -144,12 +144,12 @@ impl BudgetSnapshot {
     }
 
     pub fn consume_bytes(&mut self, bytes: u64) -> Result<(), BudgetError> {
-        self.consumed_bytes = self.consumed_bytes.saturating_add(bytes);
-        if self.consumed_bytes > self.max_bytes {
-            Err(BudgetError::BytesExhausted)
-        } else {
-            Ok(())
-        }
+        consume_u64_budget(
+            &mut self.consumed_bytes,
+            self.max_bytes,
+            bytes,
+            BudgetError::BytesExhausted,
+        )
     }
 
     pub fn consume_external_call(&mut self) -> Result<(), BudgetError> {
@@ -161,13 +161,37 @@ impl BudgetSnapshot {
     }
 
     pub fn consume_cost(&mut self, micros: u64) -> Result<(), BudgetError> {
-        self.consumed_cost_micros = self.consumed_cost_micros.saturating_add(micros);
-        if self.consumed_cost_micros > self.max_cost_micros {
-            Err(BudgetError::CostExhausted)
-        } else {
-            Ok(())
-        }
+        consume_u64_budget(
+            &mut self.consumed_cost_micros,
+            self.max_cost_micros,
+            micros,
+            BudgetError::CostExhausted,
+        )
     }
+}
+
+/// Accumulate a bounded `u64` budget without allowing arithmetic overflow to
+/// turn an exhausted budget into a successful one. A non-overflowing
+/// over-limit value is retained for diagnostics, preserving monotonic usage.
+fn consume_u64_budget(
+    consumed: &mut u64,
+    maximum: u64,
+    amount: u64,
+    exhausted: BudgetError,
+) -> Result<(), BudgetError> {
+    if *consumed > maximum {
+        return Err(exhausted);
+    }
+    let Some(next) = consumed.checked_add(amount) else {
+        *consumed = maximum;
+        return Err(exhausted);
+    };
+    if next > maximum {
+        *consumed = next;
+        return Err(exhausted);
+    }
+    *consumed = next;
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -274,5 +298,26 @@ mod tests {
             budget.consume_wall_time(11),
             Err(BudgetError::WallTimeExhausted)
         );
+    }
+
+    #[test]
+    fn u64_budget_overflow_is_exhausted_and_monotonic() {
+        let mut budget = BudgetSnapshot::new(1, u64::MAX);
+        budget.consumed_wall_time_ms = u64::MAX - 1;
+        assert_eq!(
+            budget.consume_wall_time(2),
+            Err(BudgetError::WallTimeExhausted)
+        );
+        assert_eq!(budget.consumed_wall_time_ms, u64::MAX);
+
+        budget.max_bytes = u64::MAX;
+        budget.consumed_bytes = u64::MAX - 1;
+        assert_eq!(budget.consume_bytes(2), Err(BudgetError::BytesExhausted));
+        assert_eq!(budget.consumed_bytes, u64::MAX);
+
+        budget.max_cost_micros = u64::MAX;
+        budget.consumed_cost_micros = u64::MAX - 1;
+        assert_eq!(budget.consume_cost(2), Err(BudgetError::CostExhausted));
+        assert_eq!(budget.consumed_cost_micros, u64::MAX);
     }
 }
