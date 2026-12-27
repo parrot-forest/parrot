@@ -17,6 +17,7 @@ WORKER = Path(__file__).with_name("orchestration_handoff_worker.py")
 SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
 AUDIT = "integration/parrot-durable-service-orchestration/Cargo.toml"
 ACTOR = "integration/parrot-actor-orchestration/Cargo.toml"
+FSM = "integration/parrot-fsm-process-orchestration/Cargo.toml"
 TEST = "durable::federation::exact_recovery_after_lost_ack"
 SERVICE = "durable::service_restart_after_lost_ack"
 DEADLINE = "PARROT_SCHEME_FEDERATION_DEADLINE"
@@ -61,16 +62,24 @@ def on_remote(args, endpoints, env, test):
     if not re.fullmatch(r"/tmp/parrot-handoff\.[a-zA-Z0-9]{8}", link):
         raise RuntimeError("unexpected private forwarding directory")
     try:
+        env = env.copy()
+        material = {}
+        if "PARROT_FSM_HANDOFF_ROLE" in env:
+            root = Path(env.pop("PARROT_FSM_TLS_DIR"))
+            generation = 1 if env["PARROT_FSM_HANDOFF_ROLE"] == "dispatch" else 2
+            prefix = f"parrot-fsm-process-source-{generation}"
+            for name in ["ca.pem", prefix + ".cert.pem", prefix + ".key.pem"]:
+                material[name] = (root / name).read_text()
         options = [arg for k, v in env.items() for arg in ("-e", f"{k}={v}")]
         command = ssh(
             args, "docker", "run", "--rm", "--network", "none", "--read-only",
             "--cap-drop=ALL", "--user", args.uid, "-i", "--tmpfs", "/tmp:rw,mode=1777,size=16m",
             "--mount", f"type=bind,source={link},target=/link,readonly",
             "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
-            *options, "--entrypoint", "python3", args.image, "-B", "-",
+            *options, "--entrypoint", "python3", args.image, "-B", "-c", WORKER.read_text(),
             args.digest, ",".join(endpoints), *test,
             forwarding=[f"{link}/{key}:{addr}" for key, addr in endpoints.items()])
-        return subprocess.run(command, input=WORKER.read_text(), text=True, timeout=40,
+        return subprocess.run(command, input=json.dumps(material), text=True, timeout=40,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     finally:
         remote(args, "rm", "-f", *(link + "/" + key for key in endpoints))
@@ -168,12 +177,50 @@ def actor(args, env, root, index):
     return dict(roles=roles, crash_exit=71, ledger_entries=1, replayed_sequences=[1])
 
 
+def fsm(args, env, root, index):
+    fault, code = ("after-commit", 72) if index % 4 < 2 else ("before-compute", 71)
+    origin = index % 2 == 0
+    target = root / "parrot-fsm-process-target"
+    config = {**env, "PARROT_FSM_PROCESS_LEDGER": str(root / "fsm-ledger"),
+              "PARROT_FSM_PROCESS_STATE_ROOT": str(root / "state"),
+              "PARROT_FSM_PROCESS_CERT": str(target.with_suffix(".cert.pem")),
+              "PARROT_FSM_PROCESS_KEY": str(target.with_suffix(".key.pem")),
+              "PARROT_FSM_PROCESS_CA": str(root / "ca.pem"),
+              "PARROT_FSM_PROCESS_READY": str(root / "ready")}
+    case = "tests::fsm_process_child"
+    cmd = [args.exe, "--exact", case, "--nocapture"]
+    ledger = [args.server, str(root / "client"), "127.0.0.1:0", "fixture", "fsm", "tenant-a", ""]
+    roles = {}
+
+    def execute(address, store, role, away):
+        settings = {"PARROT_FSM_HANDOFF_ROLE": role, "PARROT_FSM_TLS_DIR": str(root)}
+        roles[role] = run(args, env, address, "PARROT_FSM_ENDPOINT", settings, case,
+                          "FSM_FINISHED " + role, away, {"PARROT_FSM_LEDGER": store})
+
+    crash = {**config, "PARROT_FSM_CRASH": fault, "PARROT_FSM_NEW_CA": str(root)}
+    with service(ledger, env, root / "ledger.log", "READY") as store:
+        with service(cmd, crash, root / "crash.log", "FSM_READY", expected_exit=code) as address:
+            execute(address, store, "dispatch", origin)
+    # The reference service uses a 60 s idempotency lease. Keep real clocks.
+    time.sleep(61)
+    with service(ledger, env, root / "recovered.log", "READY") as store:
+        with service(cmd, config, root / "target.log", "FSM_READY") as address:
+            execute(address, store, fault, not origin)
+    calls = (root / "fsm-ledger.calls").read_text().splitlines()
+    if calls != ["dispatch", "entered", "lookup"]:
+        raise RuntimeError(f"unexpected FSM calls {calls}")
+    return dict(roles=roles, fault=fault, exit=code, calls=calls,
+                result="Unknown" if code == 71 else "committed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit", "actor"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "audit", "actor", "fsm"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
+    parser.add_argument("--local-bin", type=Path, help="prebuilt test executable for this case")
+    parser.add_argument("--service-bin", type=Path, help="prebuilt durable_service for audit or FSM")
     parser.add_argument("--image", required=True)
     parser.add_argument("--cycles", type=int, default=4)
     args = parser.parse_args()
@@ -182,16 +229,16 @@ def main():
     args.uid = remote(args, "id", "-u")
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
-    if args.case == "audit":
-        args.exe = build(AUDIT, "--test", "contract")
-        args.server = args.exe.parents[1] / "durable_service"
-        cycle = audit
-    elif args.case == "actor":
-        args.exe = build(ACTOR, "--lib")
-        cycle = actor
-    else:
-        args.exe = build(SCHEME, "--lib")
-        cycle = scheme
+    cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "actor": (actor, ACTOR), "fsm": (fsm, FSM)}[args.case]
+    if args.case in ("audit", "fsm"):
+        contract = None
+        if args.service_bin is None or (args.case == "audit" and not args.local_bin):
+            contract = build(AUDIT, "--test", "contract")
+        args.server = args.service_bin or contract.parents[1] / "durable_service"
+    elif args.service_bin:
+        parser.error("--service-bin applies only to audit or FSM")
+    args.exe = args.local_bin or (contract if args.case == "audit" else build(manifest, "--lib"))
     print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"), image=args.image,
                           server_binary=hashlib.sha256(getattr(args, "server", args.exe).read_bytes()).hexdigest(),

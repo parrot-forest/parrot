@@ -955,6 +955,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fsm_process_child() {
+        if let Ok(role) = std::env::var("PARROT_FSM_HANDOFF_ROLE") {
+            handoff(&role).await;
+            println!("FSM_FINISHED {role}");
+            return;
+        }
         let (Some(ready), Some(ledger)) = (
             std::env::var_os("PARROT_FSM_PROCESS_READY"),
             std::env::var_os("PARROT_FSM_PROCESS_LEDGER"),
@@ -968,6 +973,9 @@ mod tests {
         let machine = registry.register(engine(&state_root));
         let definition_version = machine.definition_version().to_owned();
         let ledger = PathBuf::from(ledger);
+        if let Some(root) = std::env::var_os("PARROT_FSM_NEW_CA") {
+            create_tls_material(Path::new(&root));
+        }
         let journal = ledger.with_extension("decisions");
         let calls = ledger.clone();
         let compute = Arc::new(DynEngineBackend::new(machine));
@@ -1022,8 +1030,98 @@ mod tests {
             remote.local_addr().expect("FSM target address").to_string(),
         )
         .expect("publish FSM target address");
+        println!("FSM_READY {}", remote.local_addr().unwrap());
+        std::io::stdout().flush().unwrap();
         loop {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn handoff(role: &str) {
+        use parrot_decision_core::DecisionError;
+        use parrot_orchestration_durable::service::{
+            DurableServiceClient, TcpDurableServiceTransport,
+        };
+        use parrot_orchestration_runtime::DurableNamespace;
+        let root = PathBuf::from(std::env::var_os("PARROT_FSM_TLS_DIR").unwrap());
+        let address = std::env::var("PARROT_FSM_ENDPOINT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let generation = if role == "dispatch" { 1 } else { 2 };
+        let system = source(generation, address, &root).await;
+        let remote = system
+            .remote_ref(&format!("parrot://{TARGET_ID}/user/parrot-fsm"))
+            .unwrap();
+        let client = Arc::new(DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(
+                std::env::var("PARROT_FSM_LEDGER").unwrap(),
+            )),
+            DurableNamespace::new("fixture", "fsm", "tenant-a", ""),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let version = engine(dir.path())
+            .definition()
+            .definition_version()
+            .to_owned();
+        let open = || {
+            FsmProbabilityBackend::new(
+                Arc::new(DurableFsmBackend::new(
+                    Arc::new(RemoteDecision(remote.clone())),
+                    client.clone(),
+                    "credit",
+                )),
+                "orders",
+                &version,
+            )
+        };
+        let (request, mut ctx) = credit_request();
+        ctx.idempotency_key = Some("receipt-1".into());
+        ctx.request_id = "run-1".into();
+        let unknown = |err| {
+            assert!(
+                matches!(err, DecisionError::OutcomeUnknown { operation_id: Some(ref id), .. } if id == "receipt-1"),
+                "{err:?}"
+            )
+        };
+        let policy = open();
+        unknown(
+            policy
+                .evaluate_probability_with_context(request.clone(), ctx.clone())
+                .await
+                .unwrap_err(),
+        );
+        if role == "dispatch" {
+            system.shutdown().await.unwrap();
+            return;
+        }
+        let mut different = request.clone();
+        different.policy_version = "v8".into();
+        assert!(
+            matches!(policy.reconcile_probability_with_context(different, ctx.clone()).await,
+            Err(DecisionError::Probability(message)) if message.contains("different request"))
+        );
+        ctx.trace_id = "transferred".into();
+        let result = policy
+            .reconcile_probability_with_context(request.clone(), ctx.clone())
+            .await;
+        system.shutdown().await.unwrap();
+        match role {
+            "before-compute" => unknown(result.unwrap_err()),
+            "after-commit" => {
+                let answer = result.unwrap();
+                assert_eq!(answer.samples, 1);
+                assert_eq!(answer.seed, Some(41));
+                assert!(answer.replay_digest.starts_with("fsm-distribution:v1:"));
+                assert_eq!(
+                    open()
+                        .evaluate_probability_with_context(request, ctx)
+                        .await
+                        .unwrap(),
+                    answer
+                );
+            }
+            _ => panic!("invalid recovery role"),
         }
     }
 }
