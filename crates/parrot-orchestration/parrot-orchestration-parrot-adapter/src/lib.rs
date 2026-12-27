@@ -634,6 +634,14 @@ fn classify_tell_delivery(
 ) -> Result<Option<NodeOutcome>, NodeError> {
     match result {
         Ok(()) => Ok(None),
+        Err(ActorError::Timeout) => Ok(Some(NodeOutcome::Unknown {
+            operation_id,
+            reason: "actor tell delivery timed out".into(),
+        })),
+        Err(ActorError::TimeoutDetail(reason)) => Ok(Some(NodeOutcome::Unknown {
+            operation_id,
+            reason: format!("actor tell delivery timed out: {reason}"),
+        })),
         Err(error) if is_ambiguous_actor_error(&error) => Ok(Some(NodeOutcome::Unknown {
             operation_id,
             reason: error.to_string(),
@@ -1130,6 +1138,22 @@ mod tests {
                 operation_id,
                 reason
             }) if operation_id == "run:step" && reason.contains("remote connection lost")
+        ));
+    }
+
+    #[test]
+    fn tell_timeout_becomes_unknown_after_possible_admission() {
+        let outcome = classify_tell_delivery(
+            "run:step".into(),
+            Err(ActorError::TimeoutDetail("handler deadline elapsed".into())),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Some(NodeOutcome::Unknown {
+                operation_id,
+                reason
+            }) if operation_id == "run:step" && reason.contains("handler deadline elapsed")
         ));
     }
 }
