@@ -17,6 +17,7 @@ use parrot_orchestration_core::{
 use parrot_orchestration_runtime::{
     CancellationHandle, EventCursor, EventPage, EventStore, NodeError, NodeExecutor,
 };
+use ring::digest::{digest, SHA256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -289,6 +290,327 @@ struct SignedAuditRecord {
     event_id: String,
     record: DecisionAuditRecord,
     signature: DecisionAuditSignature,
+}
+
+/// One signed, redacted Decision audit record stored in an archive segment.
+/// The archive deliberately contains no raw Decision input, output or action
+/// arguments.  Those values remain behind the digest and redaction boundary.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionAuditArchiveRecord {
+    pub event_id: String,
+    pub record: DecisionAuditRecord,
+    pub signature: DecisionAuditSignature,
+}
+
+/// Immutable metadata for one audit archive segment.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionAuditArchiveManifest {
+    pub archive_id: String,
+    pub tenant_id: String,
+    pub consumer_id: String,
+    pub first_event_id: String,
+    pub last_event_id: String,
+    pub record_count: u64,
+    pub payload_sha256: String,
+    pub created_unix_ms: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecisionAuditArchiveError {
+    #[error("audit archive storage failed: {0}")]
+    Store(String),
+    #[error("audit archive content is invalid: {0}")]
+    Decode(String),
+    #[error("audit archive segment conflicts with an existing immutable segment")]
+    Conflict,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DecisionAuditArchiveEnvelope {
+    manifest: DecisionAuditArchiveManifest,
+    records: Vec<DecisionAuditArchiveRecord>,
+}
+
+/// A local immutable archive reference backend for signed Decision audit
+/// records.  Production object storage or a company compliance service can
+/// implement the same manifest and checksum contract without depending on a
+/// particular VM, Actor runtime or database driver.
+#[derive(Clone)]
+pub struct FileDecisionAuditArchive {
+    root: Arc<PathBuf>,
+    lock_wait: Duration,
+    stale_lock_after: Duration,
+}
+
+impl FileDecisionAuditArchive {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, DecisionAuditArchiveError> {
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(archive_file_error)?;
+        Ok(Self {
+            root: Arc::new(root),
+            lock_wait: Duration::from_secs(5),
+            stale_lock_after: Duration::from_secs(30),
+        })
+    }
+
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self.stale_lock_after = stale_lock_after;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.as_ref()
+    }
+
+    pub fn write_segment(
+        &self,
+        tenant_id: impl Into<String>,
+        consumer_id: impl Into<String>,
+        records: Vec<DecisionAuditArchiveRecord>,
+    ) -> Result<DecisionAuditArchiveManifest, DecisionAuditArchiveError> {
+        let tenant_id = tenant_id.into();
+        let consumer_id = consumer_id.into();
+        validate_archive_scope(&tenant_id, "tenant")?;
+        validate_archive_scope(&consumer_id, "consumer")?;
+        validate_archive_records(&tenant_id, &records)?;
+        let payload = serde_json::to_vec(&records)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        let payload_sha256 = archive_digest(&payload);
+        let archive_id = payload_sha256.clone();
+        let manifest = DecisionAuditArchiveManifest {
+            archive_id: archive_id.clone(),
+            tenant_id: tenant_id.clone(),
+            consumer_id: consumer_id.clone(),
+            first_event_id: records
+                .first()
+                .map(|item| item.event_id.clone())
+                .unwrap_or_default(),
+            last_event_id: records
+                .last()
+                .map(|item| item.event_id.clone())
+                .unwrap_or_default(),
+            record_count: records.len() as u64,
+            payload_sha256,
+            created_unix_ms: now_unix_ms(),
+        };
+        let scope = self.scope_path(&tenant_id, &consumer_id);
+        fs::create_dir_all(&scope).map_err(archive_file_error)?;
+        let path = scope.join(format!("{archive_id}.segment.json"));
+        let _lock = self.acquire_lock(&path)?;
+        if path.exists() {
+            let existing = self.read_path(&path)?;
+            if existing.records == records
+                && existing.manifest.tenant_id == tenant_id
+                && existing.manifest.consumer_id == consumer_id
+            {
+                return Ok(existing.manifest);
+            }
+            return Err(DecisionAuditArchiveError::Conflict);
+        }
+        let envelope = DecisionAuditArchiveEnvelope {
+            manifest: manifest.clone(),
+            records,
+        };
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        let temporary = scope.join(format!(
+            ".{archive_id}.{}.{}.tmp",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut file = File::create(&temporary).map_err(archive_file_error)?;
+            file.write_all(&bytes).map_err(archive_file_error)?;
+            file.sync_all().map_err(archive_file_error)?;
+            fs::rename(&temporary, &path).map_err(archive_file_error)?;
+            sync_directory(&scope)
+                .map_err(|error| DecisionAuditArchiveError::Store(error.to_string()))
+        })();
+        let _ = fs::remove_file(&temporary);
+        result.map(|()| manifest)
+    }
+
+    pub fn load_segment(
+        &self,
+        manifest: &DecisionAuditArchiveManifest,
+    ) -> Result<Vec<DecisionAuditArchiveRecord>, DecisionAuditArchiveError> {
+        validate_archive_scope(&manifest.tenant_id, "tenant")?;
+        validate_archive_scope(&manifest.consumer_id, "consumer")?;
+        if !valid_archive_digest(&manifest.archive_id)
+            || !valid_archive_digest(&manifest.payload_sha256)
+            || manifest.archive_id != manifest.payload_sha256
+            || manifest.record_count == 0
+            || manifest.first_event_id.is_empty()
+            || manifest.last_event_id.is_empty()
+        {
+            return Err(DecisionAuditArchiveError::Decode(
+                "invalid audit archive manifest".into(),
+            ));
+        }
+        let path = self
+            .scope_path(&manifest.tenant_id, &manifest.consumer_id)
+            .join(format!("{}.segment.json", manifest.archive_id));
+        let envelope = self.read_path(&path)?;
+        if envelope.manifest != *manifest {
+            return Err(DecisionAuditArchiveError::Conflict);
+        }
+        validate_archive_records(&manifest.tenant_id, &envelope.records)?;
+        let payload = serde_json::to_vec(&envelope.records)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        if archive_digest(&payload) != manifest.payload_sha256
+            || envelope.records.len() as u64 != manifest.record_count
+        {
+            return Err(DecisionAuditArchiveError::Decode(
+                "audit archive checksum or count mismatch".into(),
+            ));
+        }
+        Ok(envelope.records)
+    }
+
+    pub fn list_segments(
+        &self,
+        tenant_id: &str,
+        consumer_id: &str,
+    ) -> Result<Vec<DecisionAuditArchiveManifest>, DecisionAuditArchiveError> {
+        validate_archive_scope(tenant_id, "tenant")?;
+        validate_archive_scope(consumer_id, "consumer")?;
+        let scope = self.scope_path(tenant_id, consumer_id);
+        let Ok(entries) = fs::read_dir(scope) else {
+            return Ok(Vec::new());
+        };
+        let mut manifests = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(archive_file_error)?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                manifests.push(self.read_path(&entry.path())?.manifest);
+            }
+        }
+        manifests.sort_by(|left, right| {
+            left.created_unix_ms
+                .cmp(&right.created_unix_ms)
+                .then_with(|| left.archive_id.cmp(&right.archive_id))
+        });
+        Ok(manifests)
+    }
+
+    fn scope_path(&self, tenant_id: &str, consumer_id: &str) -> PathBuf {
+        self.root.join(archive_digest(
+            format!("{tenant_id}\0{consumer_id}").as_bytes(),
+        ))
+    }
+
+    fn read_path(
+        &self,
+        path: &Path,
+    ) -> Result<DecisionAuditArchiveEnvelope, DecisionAuditArchiveError> {
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .map_err(archive_file_error)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))
+    }
+
+    fn acquire_lock(&self, path: &Path) -> Result<FileAuditLock, DecisionAuditArchiveError> {
+        let lock_path = path.with_extension("segment.lock");
+        let started = std::time::Instant::now();
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut lock) => {
+                    let token = lock_token();
+                    let record = FileLockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now_unix_ms(),
+                    };
+                    let bytes = serde_json::to_vec(&record)
+                        .map_err(|error| DecisionAuditArchiveError::Store(error.to_string()))?;
+                    lock.write_all(&bytes).map_err(archive_file_error)?;
+                    lock.sync_all().map_err(archive_file_error)?;
+                    return Ok(FileAuditLock {
+                        path: lock_path,
+                        token,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = read_lock_record(&lock_path).is_some_and(|record| {
+                        lock_is_stale(&record, now_unix_ms(), self.stale_lock_after)
+                    });
+                    if stale && reclaim_stale_lock(&lock_path) {
+                        continue;
+                    }
+                    if started.elapsed() >= self.lock_wait {
+                        return Err(DecisionAuditArchiveError::Store(
+                            "timed out waiting for audit archive lock".into(),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(archive_file_error(error)),
+            }
+        }
+    }
+}
+
+fn archive_file_error(error: std::io::Error) -> DecisionAuditArchiveError {
+    DecisionAuditArchiveError::Store(error.to_string())
+}
+
+fn validate_archive_scope(value: &str, label: &str) -> Result<(), DecisionAuditArchiveError> {
+    if value.trim().is_empty() || value.contains('\0') {
+        return Err(DecisionAuditArchiveError::Store(format!(
+            "audit archive {label} must be non-empty and NUL-free"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_archive_records(
+    tenant_id: &str,
+    records: &[DecisionAuditArchiveRecord],
+) -> Result<(), DecisionAuditArchiveError> {
+    if records.is_empty() {
+        return Err(DecisionAuditArchiveError::Store(
+            "audit archive segment must contain at least one record".into(),
+        ));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for item in records {
+        if item.event_id.trim().is_empty()
+            || item.event_id.contains('\0')
+            || item.record.tenant_id != tenant_id
+            || !ids.insert(item.event_id.clone())
+            || item.signature.key_id.trim().is_empty()
+            || item.signature.algorithm.trim().is_empty()
+            || item.signature.value.is_empty()
+        {
+            return Err(DecisionAuditArchiveError::Decode(
+                "invalid or duplicate audit archive record".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn archive_digest(bytes: &[u8]) -> String {
+    digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn valid_archive_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// A durable local audit publisher with atomic event-id admission.
@@ -2744,6 +3066,144 @@ mod tests {
                 .token,
             "replacement-owner"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn archive_item(
+        signer: &HmacSha256DecisionAuditSigner,
+        event_id: &str,
+        tenant_id: &str,
+    ) -> DecisionAuditArchiveRecord {
+        let record = DecisionAuditRecord {
+            tenant_id: tenant_id.into(),
+            trace_id: format!("trace-{event_id}"),
+            policy_id: "policy".into(),
+            policy_version: "v1".into(),
+            policy_digest: "policy-digest".into(),
+            input_digest: format!("input-{event_id}"),
+            output_digest: format!("output-{event_id}"),
+            snapshot_digest: None,
+            redacted_fields: vec!["email".into()],
+            logical_time: 1,
+        };
+        DecisionAuditArchiveRecord {
+            event_id: event_id.into(),
+            signature: signer.sign(event_id, &record).unwrap(),
+            record,
+        }
+    }
+
+    fn archive_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-decision-audit-archive-{}-{}",
+            std::process::id(),
+            FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn file_audit_archive_is_restart_safe_and_rejects_tampering() {
+        let root = archive_root();
+        let archive = FileDecisionAuditArchive::new(&root).unwrap();
+        let signer = HmacSha256DecisionAuditSigner::new("archive-key", b"archive-secret").unwrap();
+        let records = vec![
+            archive_item(&signer, "event-1", "tenant-a"),
+            archive_item(&signer, "event-2", "tenant-a"),
+        ];
+        let manifest = archive
+            .write_segment("tenant-a", "compliance", records.clone())
+            .unwrap();
+        assert_eq!(archive.load_segment(&manifest).unwrap(), records);
+        assert_eq!(
+            archive.list_segments("tenant-a", "compliance").unwrap(),
+            vec![manifest.clone()]
+        );
+
+        let reopened = FileDecisionAuditArchive::new(&root).unwrap();
+        assert_eq!(
+            reopened
+                .write_segment("tenant-a", "compliance", records.clone())
+                .unwrap(),
+            manifest
+        );
+
+        let path = reopened
+            .scope_path("tenant-a", "compliance")
+            .join(format!("{}.segment.json", manifest.archive_id));
+        let mut bytes = fs::read(&path).unwrap();
+        let needle = b"output-event-1";
+        let offset = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        bytes[offset] = b'X';
+        fs::write(path, bytes).unwrap();
+        assert!(matches!(
+            reopened.load_segment(&manifest),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_audit_archive_concurrent_same_segment_is_idempotent() {
+        let root = archive_root();
+        let archive = FileDecisionAuditArchive::new(&root)
+            .unwrap()
+            .with_lock_policy(Duration::from_secs(2), Duration::from_millis(10));
+        let signer = HmacSha256DecisionAuditSigner::new("archive-key", b"archive-secret").unwrap();
+        let records = vec![archive_item(&signer, "event-1", "tenant-a")];
+        let left = archive.clone();
+        let right = archive.clone();
+        let left_records = records.clone();
+        let right_records = records.clone();
+        let (left, right) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| left.write_segment("tenant-a", "consumer", left_records));
+            let second = scope.spawn(|| right.write_segment("tenant-a", "consumer", right_records));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(left.unwrap(), right.unwrap());
+        assert_eq!(
+            archive.list_segments("tenant-a", "consumer").unwrap().len(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_audit_archive_rejects_empty_duplicate_and_foreign_records() {
+        let root = archive_root();
+        let archive = FileDecisionAuditArchive::new(&root).unwrap();
+        let signer = HmacSha256DecisionAuditSigner::new("archive-key", b"archive-secret").unwrap();
+        assert!(archive
+            .write_segment("tenant-a", "consumer", Vec::new())
+            .is_err());
+        let first = archive_item(&signer, "event-1", "tenant-a");
+        assert!(archive
+            .write_segment("tenant-a", "consumer", vec![first.clone(), first])
+            .is_err());
+        assert!(archive
+            .write_segment(
+                "tenant-a",
+                "consumer",
+                vec![archive_item(&signer, "event-foreign", "tenant-b")]
+            )
+            .is_err());
+        assert!(matches!(
+            archive.load_segment(&DecisionAuditArchiveManifest {
+                archive_id: "../../outside".into(),
+                tenant_id: "tenant-a".into(),
+                consumer_id: "consumer".into(),
+                first_event_id: "event".into(),
+                last_event_id: "event".into(),
+                record_count: 1,
+                payload_sha256: "../../outside".into(),
+                created_unix_ms: 0,
+            }),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
         fs::remove_dir_all(root).unwrap();
     }
 }
