@@ -88,7 +88,10 @@ impl EventStoreDecisionAuditSink {
         run_id: &str,
         node_id: &Option<String>,
         step_id: &Option<String>,
-    ) -> OrchestrationEvent {
+    ) -> Result<OrchestrationEvent, DecisionAuditError> {
+        let logical_time = i64::try_from(record.logical_time).map_err(|_| {
+            DecisionAuditError::Decode("audit logical_time exceeds signed integer range".into())
+        })?;
         let event_id = format!(
             "decision-evaluated:{run_id}:{}:{}:{}:{}:{}:{}:{}",
             step_id.as_deref().unwrap_or("-"),
@@ -152,30 +155,26 @@ impl EventStoreDecisionAuditSink {
             ),
             (
                 "logical_time".into(),
-                OrchestrationValue::Integer(record.logical_time as i64),
+                OrchestrationValue::Integer(logical_time),
             ),
         ]));
-        OrchestrationEvent {
+        Ok(OrchestrationEvent {
             event_id,
             run_id: run_id.into(),
             step_id: step_id.clone(),
             node_id: node_id.clone(),
             kind: EventKind::DecisionEvaluated,
             payload: Some(payload),
-        }
+        })
     }
 }
 
 #[async_trait]
 impl DecisionAuditSink for EventStoreDecisionAuditSink {
     async fn append(&self, record: DecisionAuditRecord) -> Result<(), DecisionAuditError> {
+        let event = Self::event(&record, &self.run_id, &self.node_id, &self.step_id)?;
         self.event_store
-            .append(Self::event(
-                &record,
-                &self.run_id,
-                &self.node_id,
-                &self.step_id,
-            ))
+            .append(event)
             .await
             .map_err(DecisionAuditError::from)
     }
@@ -2587,6 +2586,35 @@ mod tests {
                 payload["redacted_fields"],
                 OrchestrationValue::List(vec![OrchestrationValue::text("ssn")])
             );
+        });
+    }
+
+    #[test]
+    fn event_store_audit_sink_rejects_logical_time_overflow_before_append() {
+        futures::executor::block_on(async {
+            let store = Arc::new(parrot_orchestration_runtime::MemoryEventStore::default());
+            let sink = EventStoreDecisionAuditSink::new(store.clone(), "run-overflow", None, None);
+            let error = sink
+                .append(DecisionAuditRecord {
+                    tenant_id: "tenant-a".into(),
+                    trace_id: "trace-overflow".into(),
+                    policy_id: "policy".into(),
+                    policy_version: "v1".into(),
+                    policy_digest: "policy-digest".into(),
+                    input_digest: "input-digest".into(),
+                    snapshot_digest: None,
+                    output_digest: "output-digest".into(),
+                    redacted_fields: Vec::new(),
+                    logical_time: i64::MAX as u64 + 1,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                DecisionAuditError::Decode(message)
+                    if message == "audit logical_time exceeds signed integer range"
+            ));
+            assert!(store.read("run-overflow").await.unwrap().is_empty());
         });
     }
 
