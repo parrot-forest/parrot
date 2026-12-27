@@ -19,11 +19,44 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 /// Major version of the service protocol.  Unknown versions must fail closed.
 pub const DURABLE_SERVICE_PROTOCOL_VERSION: u16 = 1;
 /// Maximum encoded request or response accepted by the reference transport.
 pub const DURABLE_SERVICE_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Admission limits for the reference TCP service.
+///
+/// The company service may use a different transport, but it must enforce the
+/// same two boundaries. A client that opens a connection and never completes a
+/// frame must not consume an unbounded server task or connection slot.
+#[derive(Clone, Debug)]
+pub struct DurableServiceServerConfig {
+    pub max_connections: usize,
+    pub request_timeout: Duration,
+}
+
+impl Default for DurableServiceServerConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 1_024,
+            request_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl DurableServiceServerConfig {
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self
+    }
+
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout.max(Duration::from_millis(1));
+        self
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DurableServiceRequest {
@@ -1348,26 +1381,73 @@ pub async fn serve_tcp<H>(listener: TcpListener, handler: Arc<H>) -> std::io::Re
 where
     H: DurableServiceHandler + 'static,
 {
+    serve_tcp_with_config(listener, handler, DurableServiceServerConfig::default()).await
+}
+
+/// Serves the reference protocol with bounded connection admission and a
+/// deadline for completing one request and response.
+pub async fn serve_tcp_with_config<H>(
+    listener: TcpListener,
+    handler: Arc<H>,
+    config: DurableServiceServerConfig,
+) -> std::io::Result<()>
+where
+    H: DurableServiceHandler + 'static,
+{
+    let slots = Arc::new(Semaphore::new(config.max_connections.max(1)));
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            let _ = stream.shutdown().await;
+            continue;
+        };
         let handler = Arc::clone(&handler);
+        let request_timeout = config.request_timeout;
         tokio::spawn(async move {
-            let _ = serve_connection(stream, handler).await;
+            let _slot = slot;
+            let _ = serve_connection_with_config(stream, handler, request_timeout).await;
         });
     }
 }
 
-async fn serve_connection<H>(mut stream: TcpStream, handler: Arc<H>) -> std::io::Result<()>
+async fn serve_connection_with_config<H>(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    handler: Arc<H>,
+    request_timeout: Duration,
+) -> std::io::Result<()>
 where
     H: DurableServiceHandler + 'static,
 {
-    let request = read_frame(&mut stream).await?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let request = tokio::time::timeout(request_timeout, read_frame(&mut reader))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "durable service request timeout",
+            )
+        })??;
     let request: DurableServiceRequest = serde_json::from_slice(&request)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let response = handler.handle(request).await;
+    let response = tokio::time::timeout(request_timeout, handler.handle(request))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "durable service handler timeout",
+            )
+        })?;
     let bytes = serde_json::to_vec(&response)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    write_frame(&mut stream, &bytes).await
+    tokio::time::timeout(request_timeout, write_frame(&mut writer, &bytes))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "durable service response timeout",
+            )
+        })??;
+    Ok(())
 }
 
 async fn read_frame<R>(reader: &mut R) -> std::io::Result<Vec<u8>>
@@ -1732,5 +1812,37 @@ mod tests {
             conflicting_run.result,
             Err(DurableServiceError::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn service_server_times_out_a_stalled_request_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let handler = Arc::new(service(root.path()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection_with_config(stream, handler, Duration::from_millis(25)).await
+        });
+
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_u32(7).await.unwrap();
+        let mut byte = [0_u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, 0, "server must close an incomplete request");
+        let error = server.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn service_server_config_clamps_invalid_limits() {
+        let config = DurableServiceServerConfig::default()
+            .with_max_connections(0)
+            .with_request_timeout(Duration::ZERO);
+        assert_eq!(config.max_connections, 1);
+        assert!(config.request_timeout >= Duration::from_millis(1));
     }
 }
