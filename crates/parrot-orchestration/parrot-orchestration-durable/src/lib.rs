@@ -847,8 +847,26 @@ impl FileStore {
                                 <= now
                                 && !process_exists(record.owner_pid);
                             if stale {
-                                let _ = tokio::fs::remove_file(&path).await;
-                                continue;
+                                // Claim the stale path with an atomic rename
+                                // before removing it. A direct remove can
+                                // race a replacement owner that created a
+                                // fresh lock between the read and deletion.
+                                let reclaim = lock_dir.join(format!(
+                                    ".{}.reclaim-{}-{}",
+                                    encode_key(&format!("{namespace}:{key}")),
+                                    std::process::id(),
+                                    unique_nonce()
+                                ));
+                                match tokio::fs::rename(&path, &reclaim).await {
+                                    Ok(()) => {
+                                        let _ = tokio::fs::remove_file(reclaim).await;
+                                        continue;
+                                    }
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        continue;
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         }
                     }
@@ -2793,6 +2811,35 @@ mod tests {
         assert!(!idempotency.claim("key").await.unwrap());
         idempotency.release("key").await.unwrap();
         assert!(idempotency.claim("key").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_file_lock_is_reclaimed_without_losing_new_owner() {
+        let dir = tempdir().unwrap();
+        let store = FileStore::new(dir.path());
+        store.ensure_root().await.unwrap();
+        let lock_dir = dir.path().join(".locks");
+        tokio::fs::create_dir_all(&lock_dir).await.unwrap();
+        let path = lock_dir.join(format!("{}.lock", encode_key("workflow-events:tenant")));
+        let stale = LockRecord {
+            owner_pid: std::process::id().saturating_add(1_000_000),
+            token: "stale".into(),
+            created_unix_ms: now_unix_ms().saturating_sub(120_000),
+            expires_unix_ms: now_unix_ms().saturating_sub(60_000),
+        };
+        tokio::fs::write(&path, serde_json::to_vec(&stale).unwrap())
+            .await
+            .unwrap();
+
+        let guard = store
+            .acquire_file_lock("workflow-events", "tenant")
+            .await
+            .unwrap();
+        let current: LockRecord =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        assert_eq!(current.token, guard.token);
+        drop(guard);
+        assert!(!path.exists());
     }
 
     #[tokio::test]
