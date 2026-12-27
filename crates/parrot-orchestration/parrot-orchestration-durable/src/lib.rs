@@ -891,9 +891,19 @@ impl FileStore {
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         drop(file);
-        tokio::fs::rename(temp, path).await?;
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+        #[cfg(windows)]
+        {
+            let dest = path.to_owned();
+            tokio::task::spawn_blocking(move || replace_windows(&temp, &dest))
+                .await
+                .map_err(std::io::Error::other)??;
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::fs::rename(temp, path).await?;
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
         }
         Ok(())
     }
@@ -924,6 +934,43 @@ impl FileStore {
     }
 }
 
+#[cfg(windows)]
+fn replace_windows(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    // Both names share the same directory. Canonicalize the parent to support
+    // long Windows paths even when the destination does not exist yet.
+    let parent = temp
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?
+        .canonicalize()?;
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(parent
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect())
+    };
+    let from = wide(temp)?;
+    let to = wide(dest)?;
+    // SAFETY: both NUL-terminated buffers live through the synchronous call.
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -949,9 +996,29 @@ fn process_exists(pid: u32) -> bool {
         let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        false
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        // Only a missing PID or a signalled process permits reclamation.
+        // Access denied must preserve the lock.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let status = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            status != WAIT_OBJECT_0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
     }
 }
 
@@ -2679,11 +2746,30 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn file_lock_process_probe_keeps_live_unix_owner_and_rejects_impossible_pid() {
+    fn file_lock_probe_preserves_another_live_owner_until_exit() {
         assert!(process_exists(std::process::id()));
-        assert!(!process_exists(
-            std::process::id().saturating_add(1_000_000)
-        ));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::file_lock_child", "--nocapture"])
+            .env("PARROT_FILE_LOCK_TEST_CHILD", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let alive = process_exists(pid);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(alive);
+        #[cfg(any(unix, windows))]
+        assert!(!process_exists(pid));
+    }
+
+    #[test]
+    fn file_lock_child() {
+        if std::env::var_os("PARROT_FILE_LOCK_TEST_CHILD").is_some() {
+            let mut line = String::new();
+            assert_eq!(std::io::stdin().read_line(&mut line).unwrap(), 0);
+        }
     }
 
     #[tokio::test]

@@ -839,6 +839,27 @@ jobs:
           RUSTFLAGS: '-C debuginfo=0'
         run: cargo clippy --locked --manifest-path integration/parrot-mcp-orchestration/Cargo.toml --all-targets -- -D warnings
 
+  orchestration-windows:
+    name: Orchestration Windows file recovery and application contracts
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise runtime and application contracts on Windows
+        run: >-
+          cargo test --locked --all-targets --no-fail-fast
+          -p parrot-orchestration-core -p parrot-orchestration-runtime
+          -p parrot-orchestration-durable -p parrot-workflow-core
+          -p parrot-workflow-runtime -p parrot-decision-core -p parrot-decision-runtime
+      - name: Restart the standalone Durable service and replay signed audit events
+        run: cargo test --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets --no-fail-fast
+
   orchestration-workspace-all-targets:
     name: Orchestration workspace all-targets gate
     runs-on: ubuntu-24.04
