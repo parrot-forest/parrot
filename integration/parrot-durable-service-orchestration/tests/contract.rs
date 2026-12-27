@@ -68,19 +68,7 @@ mod tests {
     }
 
     async fn spawn_for_run(root: &TempDir, run: &str) -> (Child, String) {
-        let executable = std::env::var("CARGO_BIN_EXE_durable_service").unwrap_or_else(|_| {
-            let current = std::env::current_exe().expect("test executable path");
-            let candidate = current
-                .parent()
-                .and_then(|path| path.parent())
-                .expect("target directory")
-                .join(format!("durable_service{}", std::env::consts::EXE_SUFFIX));
-            assert!(
-                candidate.is_file(),
-                "build the durable_service binary before running this fixture"
-            );
-            candidate.to_string_lossy().into_owned()
-        });
+        let executable = env!("CARGO_BIN_EXE_durable_service");
         let mut child = Command::new(executable)
             .kill_on_drop(true)
             .arg(root.path())

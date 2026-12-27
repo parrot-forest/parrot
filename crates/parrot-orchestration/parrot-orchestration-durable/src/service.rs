@@ -15,7 +15,6 @@ use parrot_orchestration_runtime::{
     OutboxRecord, OutboxStore, RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,8 +24,6 @@ use tokio::net::{TcpListener, TcpStream};
 pub const DURABLE_SERVICE_PROTOCOL_VERSION: u16 = 1;
 /// Maximum encoded request or response accepted by the reference transport.
 pub const DURABLE_SERVICE_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DurableServiceRequest {
@@ -273,11 +270,9 @@ where
         &self,
         operation: DurableServiceOperation,
     ) -> Result<(String, DurableServiceValue), DurableError> {
-        let request_id = format!(
-            "durable-client-{}-{}",
-            std::process::id(),
-            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        // PIDs and process-local counters repeat across hosts and restarts.
+        // This identifies one transport attempt, never the business effect.
+        let request_id = format!("durable-client-{}", uuid::Uuid::new_v4());
         let expected = request_id.clone();
         let response = self
             .transport
@@ -1426,6 +1421,44 @@ mod tests {
             request_id: "request-1".into(),
             namespace: DurableNamespace::new("app", "runtime", "tenant-a", "run-a"),
             operation,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_receipts_keep_the_current_attempt_id_across_clients() {
+        #[derive(Default)]
+        struct Replay(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl DurableServiceTransport for Replay {
+            async fn call(
+                &self,
+                request: DurableServiceRequest,
+            ) -> Result<DurableServiceResponse, DurableError> {
+                let mut ids = self.0.lock().unwrap();
+                ids.push(request.request_id);
+                Ok(DurableServiceResponse {
+                    version: request.version,
+                    request_id: ids[0].clone(),
+                    result: Ok(DurableServiceValue::Unit),
+                })
+            }
+        }
+        let wire = Arc::new(Replay::default());
+        let ns = DurableNamespace::new("app", "runtime", "tenant", "run");
+        let attempt = || DurableServiceClient::new(wire.clone(), ns.clone());
+        let op = DurableServiceOperation::EventAppendBatch { events: vec![] };
+        let (first, _) = attempt().request(op.clone()).await.unwrap();
+        let Err(DurableError::Unknown { operation_id, .. }) = attempt().request(op).await else {
+            panic!("stale receipt accepted");
+        };
+        assert_ne!(first, operation_id);
+        assert_eq!(
+            *wire.0.lock().unwrap(),
+            [first.clone(), operation_id.clone()]
+        );
+        for id in [first, operation_id] {
+            let uuid = uuid::Uuid::parse_str(id.strip_prefix("durable-client-").unwrap()).unwrap();
+            assert_eq!(uuid.get_version_num(), 4);
         }
     }
 

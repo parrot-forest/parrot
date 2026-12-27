@@ -13,10 +13,9 @@ It starts an independent service process using `FileDurableServiceStore`, connec
 - idempotency lease claim, renew, result commit and replay
 - timer claim, restart recovery and stale acknowledgement fencing
 
-Run it with:
+Cargo builds the matching service executable for the integration tests.
 
 ```sh
-cargo build --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --bin durable_service
 cargo test --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets --no-fail-fast
 cargo clippy --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets -- -D warnings
 ```
