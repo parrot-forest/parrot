@@ -122,6 +122,53 @@ impl PostgresAtomicDurableStore {
         &self.namespace
     }
 
+    // Only final COMMIT and autocommit writes can lose a success reply.
+    // Errors on earlier statements inside a transaction still roll it back.
+    fn write_error(
+        &self,
+        kind: &str,
+        key: &str,
+        revision: u64,
+        error: sqlx::Error,
+    ) -> DurableError {
+        let uncertain = match &error {
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+            sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+                code.starts_with("08") || matches!(code.as_ref(), "40003" | "57P01" | "57P02")
+            }),
+            _ => false,
+        };
+        if !uncertain {
+            return sql_error(error);
+        }
+        let ns = &self.namespace;
+        let identity = serde_json::json!([
+            &ns.application_id,
+            &ns.runtime_id,
+            &ns.tenant_id,
+            &ns.run_id,
+            kind,
+            key,
+            revision
+        ]);
+        DurableError::Unknown {
+            operation_id: format!("postgres:v1:{identity}"),
+            reason: "PostgreSQL write acknowledgement unavailable; reconcile before retry".into(),
+        }
+    }
+
+    async fn finish_write(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        kind: &str,
+        key: &str,
+        revision: u64,
+    ) -> Result<(), DurableError> {
+        tx.commit()
+            .await
+            .map_err(|e| self.write_error(kind, key, revision, e))
+    }
+
     /// Applies the reference schema. Production deployments should normally
     /// use a versioned migration, while tests and small services can call this
     /// method directly.
@@ -139,7 +186,7 @@ impl PostgresAtomicDurableStore {
             .execute(&mut *tx)
             .await
             .map_err(sql_error)?;
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "migrate", "", 0).await
     }
 
     fn check_run(&self, run_id: &str) -> Result<(), DurableError> {
@@ -268,7 +315,8 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         if result.rows_affected() == 1 {
-            tx.commit().await.map_err(sql_error)
+            self.finish_write(tx, "release-fenced", &lease.key, lease.fencing_token)
+                .await
         } else {
             Err(DurableError::Fenced)
         }
@@ -333,7 +381,7 @@ impl PostgresAtomicDurableStore {
         .bind(legacy)
         .fetch_optional(&self.pool)
         .await
-        .map_err(sql_error)?;
+        .map_err(|e| self.write_error("claim-idempotency", key, 0, e))?;
         Ok(claim.map(|(token, ms)| IdempotencyLease {
             key: key.to_owned(),
             token,
@@ -629,7 +677,8 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             self.insert_effect(&mut tx, effect).await?;
         }
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "commit", run_id, revision as u64)
+            .await
     }
 }
 
@@ -698,7 +747,8 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         self.verify_run_lease(&mut tx, &run_id, Some(fence)).await?;
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "save", &run_id, revision as u64)
+            .await
     }
 
     async fn compare_and_set(
@@ -759,12 +809,13 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .bind(run_id)
         .bind(checkpoint.checkpoint_version as i64)
         .bind(fence)
-        .bind(serde_json::to_value(checkpoint).map_err(json_error)?)
+        .bind(serde_json::to_value(&checkpoint).map_err(json_error)?)
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "cas", run_id, checkpoint.checkpoint_version)
+            .await
     }
 }
 
@@ -933,7 +984,8 @@ impl EventStore for PostgresAtomicDurableStore {
             .await
             .map_err(sql_error)?;
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "append", run_id, expected_sequence)
+            .await
     }
 }
 
@@ -950,7 +1002,7 @@ impl OutboxStore for PostgresAtomicDurableStore {
             .await
             .map_err(sql_error)?;
         self.insert_effect(&mut tx, &record).await?;
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "enqueue", &record.outbox_id, 0).await
     }
 
     async fn pending(
@@ -975,7 +1027,7 @@ impl OutboxStore for PostgresAtomicDurableStore {
         .bind(outbox_id)
         .execute(&self.pool)
         .await
-        .map_err(sql_error)?;
+        .map_err(|e| self.write_error("ack-outbox", outbox_id, 0, e))?;
         if result.rows_affected() == 0 {
             return Err(DurableError::Conflict);
         }
@@ -993,7 +1045,7 @@ impl OutboxStore for PostgresAtomicDurableStore {
         .bind(outbox_id)
         .execute(&self.pool)
         .await
-        .map_err(sql_error)?;
+        .map_err(|e| self.write_error("nack-outbox", outbox_id, 0, e))?;
         if result.rows_affected() == 0 {
             return Err(DurableError::Conflict);
         }
@@ -1085,7 +1137,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
             .await
             .map_err(sql_error)?;
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "put", &key, 0).await
     }
 
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
@@ -1119,7 +1171,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "put-lease", &lease.key, 0).await
     }
 
     async fn renew_lease(
@@ -1148,7 +1200,8 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Fenced)?;
-        tx.commit().await.map_err(sql_error)?;
+        self.finish_write(tx, "renew-idempotency", &lease.key, 0)
+            .await?;
         Ok(IdempotencyLease {
             key: lease.key.clone(),
             token: lease.token.clone(),
@@ -1178,7 +1231,8 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "release-idempotency", &lease.key, 0)
+            .await
     }
 
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
@@ -1205,7 +1259,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         .bind(key)
         .fetch_one(&self.pool)
         .await
-        .map_err(sql_error)?;
+        .map_err(|e| self.write_error("release-idempotency", key, 0, e))?;
         if fenced {
             Err(DurableError::Fenced)
         } else {
@@ -1285,7 +1339,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
-        tx.commit().await.map_err(sql_error)?;
+        self.finish_write(tx, "acquire", &key, 0).await?;
         Ok(Lease {
             key,
             owner,
@@ -1329,7 +1383,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Fenced)?;
-        tx.commit().await.map_err(sql_error)?;
+        self.finish_write(tx, "renew", key, fencing_token).await?;
         Ok(Lease {
             key: key.to_owned(),
             owner: row.try_get("owner").map_err(sql_error)?,
@@ -1356,7 +1410,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         .bind(owner)
         .execute(&self.pool)
         .await
-        .map_err(sql_error)
+        .map_err(|e| self.write_error("release", key, 0, e))
         .map(|_| ())
     }
 }
@@ -1373,7 +1427,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
-        .bind(timer.timer_id)
+        .bind(&timer.timer_id)
         .bind(timer.run_id)
         .bind(i64::try_from(timer.due_unix_ms).map_err(|_| DurableError::Conflict)?)
         .execute(&self.pool)
@@ -1383,7 +1437,7 @@ impl TimerStore for PostgresAtomicDurableStore {
             if is_unique_violation(&error) {
                 DurableError::Conflict
             } else {
-                sql_error(error)
+                self.write_error("schedule", &timer.timer_id, timer.due_unix_ms, error)
             }
         })
     }
@@ -1406,7 +1460,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.run_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(sql_error)?;
+        .map_err(|e| self.write_error("due", &self.namespace.run_id, now_unix_ms, e))?;
         rows.into_iter()
             .map(|row| {
                 Ok(TimerRecord {
@@ -1481,7 +1535,8 @@ impl TimerStore for PostgresAtomicDurableStore {
                 fencing_token: unsigned("fencing_token")?,
             });
         }
-        tx.commit().await.map_err(sql_error)?;
+        self.finish_write(tx, "claim-timers", &owner, now_unix_ms)
+            .await?;
         Ok(claims)
     }
 
@@ -1510,7 +1565,8 @@ impl TimerStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "ack-timer", &claim.timer.timer_id, claim.fencing_token)
+            .await
     }
 
     async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
@@ -1541,7 +1597,8 @@ impl TimerStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        tx.commit().await.map_err(sql_error)
+        self.finish_write(tx, "nack-timer", &claim.timer.timer_id, claim.fencing_token)
+            .await
     }
 }
 

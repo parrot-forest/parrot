@@ -40,7 +40,7 @@ def sql(env, port, query):
 
 
 @contextmanager
-def instance(env, name, port):
+def instance(env, name, port, hold_ack=False):
     root = Path(env["PGHOST"])
     data = root / name
     ctl = ["pg_ctl", "-D", data, "-s", "-w", "-t", "20"]
@@ -53,7 +53,8 @@ def instance(env, name, port):
                        check=True, env=env, timeout=60)
     opts = f"-c listen_addresses='' -k {root} -p {port} -c wal_level=replica"
     if name == "primary":
-        opts += " -c synchronous_commit=remote_apply -c synchronous_standby_names='*'"
+        mode = "local" if hold_ack else "remote_apply"
+        opts += f" -c synchronous_commit={mode} -c synchronous_standby_names='*'"
     try:
         subprocess.run([*ctl, "-o", opts, "-l", root / f"{name}.log", "start"], check=True, env=env)
         yield ctl
@@ -101,7 +102,37 @@ def promote(exe, root, env, primary, standby):
     return dict(standby=before, promoted=after, postgres=sql(env, 55434, "show server_version"))
 
 
-def cycle(exe):
+def lost_ack(exe, root, env):
+    case = "postgres_atomic_commit_reconciles_uncertain_database_acknowledgement"
+    with instance(env, "primary", 55433, hold_ack=True):
+        log = root / "contract.log"
+        with log.open("wb") as output, subprocess.Popen(
+                [exe, "--exact", case, "--nocapture"],
+                env={**env, "PARROT_TEST_LOST_DATABASE_ACK": "1"},
+                stdout=output, stderr=subprocess.STDOUT) as child:
+            try:
+                def interrupt(statement):
+                    if child.poll() is not None:
+                        raise RuntimeError(log.read_text())
+                    return sql(env, 55433, f"""select pg_terminate_backend(pid, 5000)
+                        from pg_stat_activity where datname='postgres' and state='active'
+                        and wait_event='SyncRep' and upper(trim(query)) like '{statement}'""") == "t"
+
+                wait_until(lambda: interrupt("COMMIT"), "failed to observe COMMIT waiting for synchronous standby")
+                wait_until(lambda: interrupt("UPDATE ORCHESTRATION_OUTBOX SET ATTEMPTS%"),
+                           "failed to observe autocommit nack waiting for synchronous standby")
+                status = child.wait(timeout=15)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        if status or "1 passed; 0 failed; 0 ignored" not in log.read_text():
+            raise RuntimeError(log.read_text())
+        return dict(commit="Unknown", nack="Unknown", attempts=1, reconciled=True,
+                    postgres=sql(env, 55433, "show server_version"))
+
+
+def cycle(exe, drop_ack):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PG", "PARROT_TEST_"))
            and key not in ("DATABASE_URL", "PARROT_ORCHESTRATION_DATABASE_URL")}
@@ -111,6 +142,8 @@ def cycle(exe):
                    PARROT_ORCHESTRATION_DATABASE_URL=f"postgresql://fixture@localhost:55433/postgres?host={socket}",
                    PARROT_TEST_STANDBY_URL=f"postgresql://fixture@localhost:55434/postgres?host={socket}")
         try:
+            if drop_ack:
+                return lost_ack(exe, Path(tmp), env)
             with instance(env, "primary", 55433) as primary, instance(env, "standby", 55434) as standby:
                 return promote(exe, Path(tmp), env, primary, standby)
         except Exception:
@@ -123,13 +156,14 @@ def cycle(exe):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cycles", type=int, default=3)
+    parser.add_argument("--lost-ack", action="store_true")
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("need at least one promotion")
     exe = build()
     print(json.dumps(dict(binary=hashlib.sha256(exe.read_bytes()).hexdigest())), flush=True)
     for index in range(args.cycles):
-        print(json.dumps(dict(cycle=index + 1, **cycle(exe))), flush=True)
+        print(json.dumps(dict(cycle=index + 1, **cycle(exe, args.lost_ack))), flush=True)
 
 
 if __name__ == "__main__":

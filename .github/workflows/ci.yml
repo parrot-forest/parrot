@@ -987,6 +987,7 @@ jobs:
           test -x "$pg_bin/initdb"
           export PATH="$pg_bin:$PATH"
           python3 tools/orchestration_postgres_failover.py --cycles 3
+          python3 tools/orchestration_postgres_failover.py --lost-ack --cycles 3
       - name: Check PostgreSQL durable contracts with strict Clippy
         env:
           CARGO_INCREMENTAL: '0'

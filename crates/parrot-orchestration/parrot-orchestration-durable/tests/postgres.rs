@@ -707,6 +707,72 @@ async fn postgres_outbox_attempt_overflow_rolls_back_atomic_and_standalone_write
 }
 
 #[tokio::test]
+async fn postgres_atomic_commit_reconciles_uncertain_database_acknowledgement() {
+    let Some(store) = store().await else { return };
+    store.save(checkpoint("run-1", 1, 0)).await.unwrap();
+    let mut request = leased_commit(7);
+    if std::env::var_os("PARROT_TEST_LOST_DATABASE_ACK").is_some() {
+        // The isolated fixture withholds synchronous replica acknowledgement
+        // only for this connection, then ends it while COMMIT waits.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("set synchronous_commit = 'remote_apply'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let worker = PostgresAtomicDurableStore::new(pool, store.namespace().clone());
+        let result = worker.commit(request.clone()).await;
+        let identity = |kind: &str, key: &str, revision: u64| {
+            let ns = store.namespace();
+            let parts = serde_json::json!([
+                ns.application_id,
+                ns.runtime_id,
+                ns.tenant_id,
+                ns.run_id,
+                kind,
+                key,
+                revision
+            ]);
+            format!("postgres:v1:{parts}")
+        };
+        assert!(
+            matches!(&result, Err(DurableError::Unknown { operation_id, .. })
+            if operation_id == &identity("commit", "run-1", 2)),
+            "lost database acknowledgement: {result:?}"
+        );
+        assert_eq!(
+            store.pending("tenant-a", 10).await.unwrap(),
+            request.effects
+        );
+        let result = OutboxStore::nack(&worker, "receipt").await;
+        assert!(
+            matches!(&result, Err(DurableError::Unknown { operation_id, .. })
+            if operation_id == &identity("nack-outbox", "receipt", 0)),
+            "lost outbox acknowledgement: {result:?}"
+        );
+        request.effects[0].attempts += 1;
+    } else {
+        store.commit(request.clone()).await.unwrap();
+    }
+    assert_eq!(
+        store.load("run-1").await.unwrap(),
+        Some(checkpoint("run-1", 2, 7))
+    );
+    assert_eq!(store.read("run-1").await.unwrap(), request.events);
+    assert_eq!(
+        store.pending("tenant-a", 10).await.unwrap(),
+        request.effects
+    );
+}
+
+#[tokio::test]
 async fn postgres_reconnect_preserves_fences_events_and_outbox() {
     let Some(store) = store().await else { return };
     let run = "run-1";
