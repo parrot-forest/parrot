@@ -31,6 +31,8 @@ pub enum AgentActivityError {
     Conversion(String),
     #[error("agent run failed: {0}")]
     Agent(String),
+    #[error("agent child run terminal state could not be persisted: {0}")]
+    ChildRunPersistence(String),
     #[error("agent activity reconciliation is unavailable without a child run store")]
     ReconciliationUnavailable,
     #[error("agent activity reconciliation conflict: {0}")]
@@ -142,16 +144,46 @@ impl ActivityGuard {
         status: ChildRunStatus,
         result: Option<AgentValue>,
         error: Option<String>,
-    ) {
-        self.finished = true;
-        if let (Some(store), Some(mut record)) =
+    ) -> Result<(), AgentActivityError> {
+        let persisted = if let (Some(store), Some(mut record)) =
             (self.child_store.clone(), self.child_record.clone())
         {
             record.status = status;
             record.result = result;
             record.error = error;
-            let _ = store.update_if_revision(record, self.child_revision).await;
-        }
+            store
+                .update_if_revision(record, self.child_revision)
+                .await
+                .map_err(|store_error| {
+                    AgentActivityError::ChildRunPersistence(store_error.to_string())
+                })
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        // The caller must surface a failed terminal write as Unknown. Marking
+        // the guard finished after the attempt prevents Drop from issuing a
+        // second, uncoordinated write with the same stale revision.
+        self.finished = true;
+        persisted
+    }
+}
+
+fn terminal_persistence_unknown(
+    activity: &AgentActivity,
+    control_key: &str,
+    operation_id: &str,
+    error: AgentActivityError,
+) -> NodeOutcome {
+    let reason = error.to_string();
+    activity.finish_run(
+        control_key,
+        AgentActivityStatus::Unknown,
+        Some(reason.clone()),
+    );
+    NodeOutcome::Unknown {
+        operation_id: operation_id.into(),
+        reason,
     }
 }
 
@@ -696,13 +728,21 @@ impl NodeExecutor for AgentActivity {
             .deadline_unix_ms
             .is_some_and(|deadline| deadline <= now_unix_ms())
         {
-            guard
+            if let Err(error) = guard
                 .mark(
                     ChildRunStatus::Cancelled,
                     None,
                     Some("parent deadline expired before Agent start".into()),
                 )
-                .await;
+                .await
+            {
+                return Ok(terminal_persistence_unknown(
+                    self,
+                    &control_key,
+                    &operation_id,
+                    error,
+                ));
+            }
             self.finish_run(
                 &control_key,
                 AgentActivityStatus::Cancelled,
@@ -721,13 +761,21 @@ impl NodeExecutor for AgentActivity {
             result = &mut run => result,
             _ = cancellation.cancelled() => {
                 agent_cancellation.cancel();
-                guard
+                if let Err(error) = guard
                     .mark(
                         ChildRunStatus::Cancelled,
                         None,
                         Some("orchestration cancellation".into()),
                     )
-                    .await;
+                    .await
+                {
+                    return Ok(terminal_persistence_unknown(
+                        self,
+                        &control_key,
+                        &operation_id,
+                        error,
+                    ));
+                }
                 self.finish_run(
                     &control_key,
                     AgentActivityStatus::Cancelled,
@@ -746,9 +794,17 @@ impl NodeExecutor for AgentActivity {
                     Ok(output) => output,
                     Err(error) => {
                         let message = error.to_string();
-                        guard
+                        if let Err(persistence_error) = guard
                             .mark(ChildRunStatus::Failed, None, Some(message.clone()))
-                            .await;
+                            .await
+                        {
+                            return Ok(terminal_persistence_unknown(
+                                self,
+                                &control_key,
+                                &operation_id,
+                                persistence_error,
+                            ));
+                        }
                         self.finish_run(
                             &control_key,
                             AgentActivityStatus::Failed,
@@ -757,15 +813,23 @@ impl NodeExecutor for AgentActivity {
                         return Err(NodeError::Failed(message));
                     }
                 };
-                guard
+                if let Err(error) = guard
                     .mark(ChildRunStatus::Completed, Some(result.output), None)
-                    .await;
+                    .await
+                {
+                    return Ok(terminal_persistence_unknown(
+                        self,
+                        &control_key,
+                        &operation_id,
+                        error,
+                    ));
+                }
                 self.finish_run(&control_key, AgentActivityStatus::Completed, None);
                 output
             }
             Err(error) => {
                 let node_error = map_agent_error(error);
-                guard
+                if let Err(persistence_error) = guard
                     .mark(
                         if matches!(node_error, NodeError::Cancelled) {
                             ChildRunStatus::Cancelled
@@ -775,7 +839,15 @@ impl NodeExecutor for AgentActivity {
                         None,
                         Some(node_error.to_string()),
                     )
-                    .await;
+                    .await
+                {
+                    return Ok(terminal_persistence_unknown(
+                        self,
+                        &control_key,
+                        &operation_id,
+                        persistence_error,
+                    ));
+                }
                 let status = if matches!(node_error, NodeError::Cancelled) {
                     AgentActivityStatus::Cancelled
                 } else {

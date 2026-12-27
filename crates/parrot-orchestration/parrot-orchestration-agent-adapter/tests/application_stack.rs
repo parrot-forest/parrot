@@ -3,7 +3,9 @@ use parrot_agent_core::{
     AgentSchema, AgentValue, CanonicalSchema, NodeDefinition as AgentNodeDefinition,
     NodeKind as AgentNodeKind, SchemaCompatibility, SchemaSource as AgentSchemaSource,
 };
-use parrot_agent_durable::{ChildRunStatus, ChildRunStore, MemoryStore};
+use parrot_agent_durable::{
+    ChildRunRecord, ChildRunStatus, ChildRunStore, MemoryStore, StoreError,
+};
 use parrot_agent_runtime::{
     GraphRunner, NodeContext as AgentNodeContext, NodeExecutor as AgentNodeExecutor, NodeResult,
 };
@@ -180,6 +182,38 @@ fn child_runner(executor: Arc<dyn AgentNodeExecutor>) -> Arc<GraphRunner> {
             .expect("valid child agent graph")
             .with_executor("agent-node", executor),
     )
+}
+
+#[derive(Clone)]
+struct TerminalCasFailureStore {
+    inner: MemoryStore,
+}
+
+#[async_trait]
+impl ChildRunStore for TerminalCasFailureStore {
+    async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
+        self.inner.admit(record).await
+    }
+
+    async fn update(&self, record: ChildRunRecord) -> Result<(), StoreError> {
+        self.inner.update(record).await
+    }
+
+    async fn get(&self, child_run_id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
+        self.inner.get(child_run_id).await
+    }
+
+    async fn revision(&self, child_run_id: &str) -> Result<u64, StoreError> {
+        self.inner.revision(child_run_id).await
+    }
+
+    async fn update_if_revision(
+        &self,
+        _record: ChildRunRecord,
+        _expected_revision: u64,
+    ) -> Result<u64, StoreError> {
+        Err(StoreError::Failure("injected terminal CAS failure".into()))
+    }
 }
 
 fn decision_executor() -> Arc<DecisionNodeExecutor> {
@@ -647,6 +681,63 @@ async fn dropped_agent_activity_future_marks_child_run_cancelled_with_revision_c
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("dropped Activity future did not persist cancellation");
+}
+
+#[tokio::test]
+async fn terminal_child_cas_failure_returns_unknown_without_restarting_agent() {
+    let child_store = Arc::new(TerminalCasFailureStore {
+        inner: MemoryStore::default(),
+    });
+    let seen = Arc::new(Mutex::new(None));
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: seen.clone(),
+    })))
+    .with_child_run_store(child_store.clone());
+    let node = workflow_node("agent", ACTIVITY);
+    let context = NodeContext {
+        application_id: "workflow".into(),
+        runtime_id: "runtime".into(),
+        flow_version: 1,
+        tenant_id: "tenant-a".into(),
+        run_id: "cas-failure-run".into(),
+        node_id: "agent".into(),
+        step_id: "step-1".into(),
+        attempt: 1,
+        input: OrchestrationValue::text("input"),
+        state: RunState::new(OrchestrationValue::Null),
+        metadata: Metadata::new(),
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(10, 5_000),
+        trace: TraceContext::default(),
+        deadline_unix_ms: None,
+    };
+
+    let first = activity.execute(&node, context.clone()).await.unwrap();
+    assert!(matches!(
+        first,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, reason }
+            if operation_id == "cas-failure-run:step-1"
+                && reason.contains("terminal state could not be persisted")
+    ));
+    assert_eq!(
+        activity.inspect("cas-failure-run").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Unknown
+    );
+    let child_id = "cas-failure-run/agent/agent/step-1";
+    let record = child_store
+        .get(child_id)
+        .await
+        .unwrap()
+        .expect("admission remains available for reconciliation");
+    assert_eq!(record.status, ChildRunStatus::Running);
+
+    let second = activity.execute(&node, context).await.unwrap();
+    assert!(matches!(
+        second,
+        parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. }
+            if operation_id == "cas-failure-run:step-1"
+    ));
+    assert!(seen.lock().expect("capture lock").is_some());
 }
 
 #[tokio::test]
