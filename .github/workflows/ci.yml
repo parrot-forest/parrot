@@ -977,6 +977,16 @@ jobs:
           CARGO_BUILD_JOBS: '2'
           RUSTFLAGS: '-C debuginfo=0'
         run: cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
+      - name: Verify synchronous replication and standby promotion
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: |
+          pg_bin="$(pg_config --bindir)"
+          test -x "$pg_bin/initdb"
+          export PATH="$pg_bin:$PATH"
+          python3 tools/orchestration_postgres_failover.py --cycles 3
       - name: Check PostgreSQL durable contracts with strict Clippy
         env:
           CARGO_INCREMENTAL: '0'

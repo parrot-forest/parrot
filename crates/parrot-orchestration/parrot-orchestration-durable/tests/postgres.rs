@@ -640,6 +640,87 @@ async fn postgres_run_lease_expiry_during_blocked_commit_rolls_back_all_writes()
 }
 
 #[tokio::test]
+async fn postgres_reconnect_preserves_fences_events_and_outbox() {
+    let Some(store) = store().await else { return };
+    let run = "run-1";
+    store.save(checkpoint(run, 1, 7)).await.unwrap();
+    let old = store.acquire_run_lease(run, "writer", 1_000).await.unwrap();
+    assert_eq!(old.fencing_token, 8);
+    let commit = leased_commit(old.fencing_token);
+    store.commit(commit.clone()).await.unwrap();
+    let ns = store.namespace().clone();
+    store.pool().close().await;
+    // The isolated replication driver waits for the acknowledged commit
+    // before stopping the old primary and promoting this standby.
+    let standby = std::env::var("PARROT_TEST_STANDBY_URL").ok();
+    let url = database_url().unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(standby.as_deref().unwrap_or(&url))
+        .await
+        .unwrap();
+    if standby.is_some() {
+        let recovering: bool = sqlx::query_scalar("select pg_is_in_recovery()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(recovering);
+        println!("STANDBY_READY");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while sqlx::query_scalar::<_, bool>("select pg_is_in_recovery()")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("standby promotion timed out");
+    }
+    let recovered = PostgresAtomicDurableStore::new(pool, ns);
+    assert_eq!(
+        recovered.load(run).await.unwrap(),
+        Some(checkpoint(run, 2, 8))
+    );
+    assert_eq!(recovered.read(run).await.unwrap(), commit.events);
+    assert_eq!(
+        recovered.pending("tenant-a", 10).await.unwrap(),
+        commit.effects
+    );
+    wait_for_expiry(&recovered, old.expires_unix_ms).await;
+    assert!(matches!(
+        recovered
+            .compare_and_set(run, 2, checkpoint(run, 2, 8))
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    let next = recovered
+        .acquire_run_lease(run, "writer", 30_000)
+        .await
+        .unwrap();
+    assert_eq!(next.fencing_token, 9);
+    assert!(matches!(
+        recovered.release_fenced(&old).await,
+        Err(DurableError::Fenced)
+    ));
+    recovered
+        .compare_and_set_fenced(run, 2, 9, checkpoint(run, 2, 9))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.load(run).await.unwrap(),
+        Some(checkpoint(run, 3, 9))
+    );
+    assert_eq!(recovered.read(run).await.unwrap(), commit.events);
+    assert_eq!(
+        recovered.pending("tenant-a", 10).await.unwrap(),
+        commit.effects
+    );
+    recovered.release_fenced(&next).await.unwrap();
+}
+
+#[tokio::test]
 async fn postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner() {
     const CHILD: &str = "PARROT_TEST_POSTGRES_REPLICA";
     const APP: &str = "PARROT_TEST_POSTGRES_REPLICA_APP";
