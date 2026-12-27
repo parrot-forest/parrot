@@ -2883,10 +2883,10 @@ impl WorkerQueue for MemoryWorkerQueue {
             }
             return Err(WorkerError::StaleWorker);
         }
-        claims
-            .get_mut(work_id)
-            .expect("claim checked above")
-            .expires_unix_ms = expires;
+        let Some(claim) = claims.get_mut(work_id) else {
+            return Err(WorkerError::StaleWorker);
+        };
+        claim.expires_unix_ms = expires;
         let mut queue = self.queue.lock().await;
         let entry = queue
             .iter_mut()
@@ -4492,7 +4492,12 @@ impl InlineRuntime {
                     )
                     .await?;
                 }
-                let (node, executor, context) = jobs.into_iter().next().unwrap();
+                let Some((node, executor, context)) = jobs.into_iter().next() else {
+                    return Err(RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: "scheduler selected an empty job batch".into(),
+                    });
+                };
                 vec![
                     self.execute_node(&node, executor, context, cancellation.clone(), deadline)
                         .await,
@@ -4795,7 +4800,10 @@ impl InlineRuntime {
                     )
                     .await?;
                 }
-                return Err(blocked_error.expect("blocked outcome has an error"));
+                return Err(blocked_error.unwrap_or_else(|| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "blocked outcome did not carry an error".into(),
+                }));
             }
         }
 
