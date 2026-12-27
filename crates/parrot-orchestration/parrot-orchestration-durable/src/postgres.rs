@@ -401,6 +401,56 @@ impl PostgresAtomicDurableStore {
             .collect()
     }
 
+    async fn insert_effect(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        record: &OutboxRecord,
+    ) -> Result<(), DurableError> {
+        let attempts = i32::try_from(record.attempts).map_err(|_| DurableError::Conflict)?;
+        let payload = serde_json::to_value(&record.payload).map_err(json_error)?;
+        let inserted = sqlx::query(
+            "insert into orchestration_outbox
+             (application_id, runtime_id, tenant_id, outbox_id, operation_id, payload, attempts, delivered)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)
+             on conflict (application_id, runtime_id, tenant_id, outbox_id) do nothing",
+        )
+        .bind(&self.namespace.application_id)
+        .bind(&self.namespace.runtime_id)
+        .bind(&self.namespace.tenant_id)
+        .bind(&record.outbox_id)
+        .bind(&record.operation_id)
+        .bind(&payload)
+        .bind(attempts)
+        .bind(record.delivered)
+        .execute(&mut **tx)
+        .await
+        .map_err(sql_error)?;
+        if inserted.rows_affected() == 1 {
+            return Ok(());
+        }
+        // Use a new READ COMMITTED snapshot after the unique index has
+        // waited for a competing insertion. Replays never reset delivery.
+        let same: Option<bool> = sqlx::query_scalar(
+            "select operation_id = $5 and payload = $6 from orchestration_outbox
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and outbox_id=$4
+             for share",
+        )
+        .bind(&self.namespace.application_id)
+        .bind(&self.namespace.runtime_id)
+        .bind(&self.namespace.tenant_id)
+        .bind(&record.outbox_id)
+        .bind(&record.operation_id)
+        .bind(&payload)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(sql_error)?;
+        if same == Some(true) {
+            Ok(())
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
     pub async fn pending_effects(&self, limit: usize) -> Result<Vec<OutboxRecord>, DurableError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -572,49 +622,11 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             .map_err(sql_error)?;
         }
 
-        for effect in request.effects {
-            let payload = serde_json::to_value(&effect.payload).map_err(json_error)?;
-            let existing = sqlx::query(
-                "select operation_id, payload from orchestration_outbox
-                 where application_id = $1 and runtime_id = $2 and tenant_id = $3 and outbox_id = $4 for update",
-            )
-            .bind(&self.namespace.application_id)
-            .bind(&self.namespace.runtime_id)
-            .bind(&self.namespace.tenant_id)
-            .bind(&effect.outbox_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(sql_error)?;
-            if let Some(row) = existing {
-                if row
-                    .try_get::<String, _>("operation_id")
-                    .map_err(sql_error)?
-                    != effect.operation_id
-                    || row
-                        .try_get::<serde_json::Value, _>("payload")
-                        .map_err(sql_error)?
-                        != payload
-                {
-                    return Err(DurableError::Conflict);
-                }
-                continue;
-            }
-            sqlx::query(
-                "insert into orchestration_outbox
-                  (application_id, runtime_id, tenant_id, outbox_id, operation_id, payload, attempts, delivered)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(&self.namespace.application_id)
-            .bind(&self.namespace.runtime_id)
-            .bind(&self.namespace.tenant_id)
-            .bind(&effect.outbox_id)
-            .bind(&effect.operation_id)
-            .bind(payload)
-            .bind(effect.attempts as i32)
-            .bind(effect.delivered)
-            .execute(&mut *tx)
-            .await
-            .map_err(sql_error)?;
+        let mut effects = request.effects;
+        // Acquire overlapping outbox keys in a common order across runs.
+        effects.sort_unstable_by(|a, b| a.outbox_id.cmp(&b.outbox_id));
+        for effect in &effects {
+            self.insert_effect(&mut tx, effect).await?;
         }
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
         tx.commit().await.map_err(sql_error)
@@ -928,53 +940,17 @@ impl EventStore for PostgresAtomicDurableStore {
 #[async_trait]
 impl OutboxStore for PostgresAtomicDurableStore {
     async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
+        self.check_namespace()?;
         if record.tenant_id != self.namespace.tenant_id {
             return Err(DurableError::Conflict);
         }
-        let existing = sqlx::query(
-            "select operation_id, payload from orchestration_outbox
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and outbox_id = $4",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(&record.outbox_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql_error)?;
-        let payload = serde_json::to_value(&record.payload).map_err(json_error)?;
-        if let Some(row) = existing {
-            if row
-                .try_get::<String, _>("operation_id")
-                .map_err(sql_error)?
-                != record.operation_id
-                || row
-                    .try_get::<serde_json::Value, _>("payload")
-                    .map_err(sql_error)?
-                    != payload
-            {
-                return Err(DurableError::Conflict);
-            }
-            return Ok(());
-        }
-        sqlx::query(
-            "insert into orchestration_outbox
-             (application_id, runtime_id, tenant_id, outbox_id, operation_id, payload, attempts, delivered)
-             values ($1, $2, $3, $4, $5, $6, $7, $8)
-             on conflict (application_id, runtime_id, tenant_id, outbox_id) do nothing",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(record.outbox_id)
-        .bind(record.operation_id)
-        .bind(payload)
-        .bind(record.attempts as i32)
-        .bind(record.delivered)
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(sql_error)
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_error)?;
+        self.insert_effect(&mut tx, &record).await?;
+        tx.commit().await.map_err(sql_error)
     }
 
     async fn pending(

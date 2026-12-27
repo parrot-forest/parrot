@@ -640,6 +640,73 @@ async fn postgres_run_lease_expiry_during_blocked_commit_rolls_back_all_writes()
 }
 
 #[tokio::test]
+async fn postgres_concurrent_outbox_replay_checks_the_winning_payload() {
+    let Some(store) = store().await else { return };
+    let ns = store.namespace();
+    let original = leased_commit(0).effects.remove(0);
+    let mut blocker = store.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "insert into orchestration_outbox
+         (application_id,runtime_id,tenant_id,outbox_id,operation_id,payload,attempts,delivered)
+         values ($1,$2,$3,$4,$5,$6,7,true) returning pg_backend_pid()",
+    )
+    .bind(&ns.application_id)
+    .bind(&ns.runtime_id)
+    .bind(&ns.tenant_id)
+    .bind(&original.outbox_id)
+    .bind(&original.operation_id)
+    .bind(serde_json::to_value(&original.payload).unwrap())
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let mut conflict = original.clone();
+    conflict.payload = OrchestrationValue::text("different");
+    let worker = store.clone();
+    let call = tokio::spawn(async move { worker.enqueue(conflict).await });
+    wait_for_blocked_worker(&store, pid).await;
+    blocker.commit().await.unwrap();
+    let result = call.await.unwrap();
+    assert!(
+        matches!(result, Err(DurableError::Conflict)),
+        "lost conflict: {result:?}"
+    );
+    store.enqueue(original.clone()).await.unwrap();
+    let mut conflict = original.clone();
+    conflict.operation_id = "other".into();
+    assert!(matches!(
+        store.enqueue(conflict).await,
+        Err(DurableError::Conflict)
+    ));
+    let delivered: (i32, bool) = sqlx::query_as(
+        "select attempts, delivered from orchestration_outbox where application_id=$1 and outbox_id=$2"
+    ).bind(&ns.application_id).bind(&original.outbox_id).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(delivered, (7, true));
+    assert!(store.pending("tenant-a", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn postgres_outbox_attempt_overflow_rolls_back_atomic_and_standalone_writes() {
+    let Some(store) = store().await else { return };
+    store.save(checkpoint("run-1", 1, 0)).await.unwrap();
+    let mut request = leased_commit(0);
+    request.effects[0].attempts = u32::MAX;
+    assert!(matches!(
+        store.commit(request.clone()).await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(
+        store.load("run-1").await.unwrap(),
+        Some(checkpoint("run-1", 1, 0))
+    );
+    assert!(store.read("run-1").await.unwrap().is_empty());
+    assert!(matches!(
+        store.enqueue(request.effects.remove(0)).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(store.pending("tenant-a", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn postgres_reconnect_preserves_fences_events_and_outbox() {
     let Some(store) = store().await else { return };
     let run = "run-1";
