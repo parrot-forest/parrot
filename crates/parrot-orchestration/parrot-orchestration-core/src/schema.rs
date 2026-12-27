@@ -35,6 +35,10 @@ pub enum SchemaError {
     EmptyId,
     #[error("schema version must be non-zero")]
     ZeroVersion,
+    #[error("unsupported JSON Schema keyword: {0}")]
+    UnsupportedJsonKeyword(String),
+    #[error("invalid JSON Schema subset definition: {0}")]
+    InvalidJsonDefinition(String),
     #[error("value does not satisfy schema {schema}")]
     InvalidValue { schema: String },
 }
@@ -98,6 +102,7 @@ impl SchemaDescriptor {
         if version == 0 {
             return Err(SchemaError::ZeroVersion);
         }
+        validate_json_schema_definition(&schema)?;
         Ok(Self {
             id,
             version,
@@ -108,6 +113,7 @@ impl SchemaDescriptor {
 
     pub fn validate(&self, value: &OrchestrationValue) -> Result<(), SchemaError> {
         if let SchemaSource::JsonProjection(schema) = &self.source {
+            validate_json_schema_definition(schema)?;
             validate_json_schema(schema, value).map_err(|_| SchemaError::InvalidValue {
                 schema: self.id.clone(),
             })?;
@@ -249,6 +255,105 @@ fn validate_json_schema(schema: &serde_json::Value, value: &OrchestrationValue) 
     Ok(())
 }
 
+fn validate_json_schema_definition(schema: &serde_json::Value) -> Result<(), SchemaError> {
+    let object = schema
+        .as_object()
+        .ok_or_else(|| SchemaError::InvalidJsonDefinition("schema must be a JSON object".into()))?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "type"
+                | "properties"
+                | "required"
+                | "items"
+                | "additionalProperties"
+                | "enum"
+                | "minimum"
+                | "maximum"
+                | "minLength"
+        ) {
+            return Err(SchemaError::UnsupportedJsonKeyword(key.clone()));
+        }
+    }
+    if let Some(kind) = object.get("type") {
+        let valid_kind = |kind: &serde_json::Value| {
+            kind.as_str().is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "null" | "boolean" | "integer" | "number" | "string" | "array" | "object"
+                )
+            })
+        };
+        match kind {
+            serde_json::Value::String(_) if valid_kind(kind) => {}
+            serde_json::Value::Array(kinds)
+                if !kinds.is_empty() && kinds.iter().all(valid_kind) => {}
+            _ => {
+                return Err(SchemaError::InvalidJsonDefinition(
+                    "type must be a supported string or non-empty string array".into(),
+                ))
+            }
+        }
+    }
+    if let Some(properties) = object.get("properties") {
+        let properties = properties.as_object().ok_or_else(|| {
+            SchemaError::InvalidJsonDefinition("properties must be an object".into())
+        })?;
+        for child in properties.values() {
+            validate_json_schema_definition(child)?;
+        }
+    }
+    if let Some(required) = object.get("required") {
+        let required = required.as_array().ok_or_else(|| {
+            SchemaError::InvalidJsonDefinition("required must be an array of strings".into())
+        })?;
+        if required.iter().any(|key| key.as_str().is_none()) {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "required must be an array of strings".into(),
+            ));
+        }
+    }
+    if let Some(items) = object.get("items") {
+        if !items.is_object() {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "items must be a schema object".into(),
+            ));
+        }
+        validate_json_schema_definition(items)?;
+    }
+    if let Some(additional) = object.get("additionalProperties") {
+        if !additional.is_boolean() {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "additionalProperties must be boolean".into(),
+            ));
+        }
+    }
+    if let Some(enumeration) = object.get("enum") {
+        if !enumeration.is_array() {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "enum must be an array".into(),
+            ));
+        }
+    }
+    for keyword in ["minimum", "maximum"] {
+        if let Some(value) = object.get(keyword) {
+            if !value.is_number() {
+                return Err(SchemaError::InvalidJsonDefinition(format!(
+                    "{keyword} must be a number"
+                )));
+            }
+        }
+    }
+    if let Some(min_length) = object.get("minLength") {
+        if min_length.as_u64().is_none() {
+            return Err(SchemaError::InvalidJsonDefinition(
+                "minLength must be a non-negative integer".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn json_projection(value: &OrchestrationValue) -> Result<serde_json::Value, ()> {
     Ok(match value {
         OrchestrationValue::Null => serde_json::Value::Null,
@@ -320,5 +425,48 @@ mod tests {
             OrchestrationValue::text("pending"),
         )]));
         assert!(schema.validate(&invalid).is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_and_malformed_json_schema_definitions() {
+        let unsupported = SchemaDescriptor::json_projection(
+            "order",
+            1,
+            serde_json::json!({"type": "string", "pattern": "^ok$"}),
+            SchemaKind::Text,
+        );
+        assert_eq!(
+            unsupported,
+            Err(SchemaError::UnsupportedJsonKeyword("pattern".into()))
+        );
+
+        let malformed = SchemaDescriptor::json_projection(
+            "order",
+            1,
+            serde_json::json!({"required": ["ok", 3]}),
+            SchemaKind::Map,
+        );
+        assert!(matches!(
+            malformed,
+            Err(SchemaError::InvalidJsonDefinition(message))
+                if message == "required must be an array of strings"
+        ));
+    }
+
+    #[test]
+    fn direct_json_schema_projection_is_checked_before_value_validation() {
+        let schema = SchemaDescriptor {
+            id: "order".into(),
+            version: 1,
+            source: SchemaSource::JsonProjection(serde_json::json!({
+                "type": "string",
+                "pattern": "^ok$"
+            })),
+            kind: SchemaKind::Text,
+        };
+        assert_eq!(
+            schema.validate(&OrchestrationValue::text("bad")),
+            Err(SchemaError::UnsupportedJsonKeyword("pattern".into()))
+        );
     }
 }
