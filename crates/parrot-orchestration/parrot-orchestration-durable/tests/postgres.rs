@@ -405,6 +405,10 @@ async fn wait_for_blocked_worker(store: &PostgresAtomicDurableStore, pid: i32) {
 
 async fn wait_for_blocked_expiry(store: &PostgresAtomicDurableStore, pid: i32, expiry: u64) {
     wait_for_blocked_worker(store, pid).await;
+    wait_for_expiry(store, expiry).await;
+}
+
+async fn wait_for_expiry(store: &PostgresAtomicDurableStore, expiry: u64) {
     sqlx::query("select pg_sleep(greatest(0.0, $1::double precision / 1000 - extract(epoch from clock_timestamp())) + 0.01)")
         .bind(expiry as f64).execute(store.pool()).await.unwrap();
 }
@@ -746,7 +750,9 @@ async fn postgres_first_claim_and_lease_are_exclusive_and_never_reuse_fences() {
         workers.spawn(async move {
             gate.wait().await;
             let claim = store.claim_lease("key").await.unwrap();
-            let lease = store.acquire("job".into(), id.to_string(), 10, 100).await;
+            let lease = store
+                .acquire("job".into(), id.to_string(), 10, 30_000)
+                .await;
             (claim, lease)
         });
     }
@@ -788,6 +794,222 @@ async fn postgres_first_claim_and_lease_are_exclusive_and_never_reuse_fences() {
 }
 
 #[tokio::test]
+async fn postgres_timer_cutoff_cannot_steal_or_delete_a_live_claim() {
+    let Some(store) = store().await else { return };
+    store
+        .schedule(TimerRecord {
+            timer_id: "skew".into(),
+            run_id: "run-1".into(),
+            due_unix_ms: 1,
+        })
+        .await
+        .unwrap();
+    let claim = store
+        .claim_due(1, "first".into(), 30_000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let future = 4_000_000_000_000;
+    assert!(store
+        .claim_due(future, "second".into(), 30_000)
+        .await
+        .unwrap()
+        .is_empty());
+    #[allow(deprecated)]
+    let due = store.due(future).await.unwrap();
+    assert!(due.is_empty());
+    TimerStore::nack(&store, &claim, 200).await.unwrap();
+    assert!(store
+        .claim_due(199, "second".into(), 30_000)
+        .await
+        .unwrap()
+        .is_empty());
+    let next = store
+        .claim_due(200, "second".into(), 30_000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(next.fencing_token > claim.fencing_token);
+    assert_ne!(next.claim_id, claim.claim_id);
+    TimerStore::ack(&store, &next).await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_timer_blocked_ack_and_nack_cannot_modify_an_expired_claim() {
+    let Some(store) = store().await else { return };
+    for key in ["ack", "nack"] {
+        store
+            .schedule(TimerRecord {
+                timer_id: key.into(),
+                run_id: "run-1".into(),
+                due_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        let now: i64 =
+            sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let claim = store
+            .claim_due(now as u64, "lost".into(), 350)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let expiry = claim.expires_unix_ms;
+        let generation = claim.fencing_token;
+        let mut blocker = store.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "select pg_backend_pid() from orchestration_timers where application_id=$1 and timer_id=$2 for update"
+        ).bind(&store.namespace().application_id).bind(key).fetch_one(&mut *blocker).await.unwrap();
+        let worker = store.clone();
+        let call = tokio::spawn(async move {
+            if key == "ack" {
+                TimerStore::ack(&worker, &claim).await
+            } else {
+                TimerStore::nack(&worker, &claim, 999).await
+            }
+        });
+        wait_for_blocked_expiry(&store, pid, expiry).await;
+        blocker.commit().await.unwrap();
+        let result = call.await.unwrap();
+        assert!(
+            matches!(result, Err(DurableError::Fenced)),
+            "late {key}: {result:?}"
+        );
+        let next = store
+            .claim_due(1, "next".into(), 30_000)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(next.timer.due_unix_ms, 1);
+        assert_eq!(next.fencing_token, generation + 1);
+        TimerStore::ack(&store, &next).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postgres_timer_batches_skip_locked_keep_order_and_never_overlap() {
+    let Some(store) = store().await else { return };
+    let ns = store.namespace();
+    sqlx::query(
+        "insert into orchestration_timers
+         (application_id, runtime_id, tenant_id, timer_id, run_id, due_unix_ms)
+         select $1, $2, $3, lpad(id::text, 4, '0'), $4, id%3
+         from generate_series(0, 2048) as id",
+    )
+    .bind(&ns.application_id)
+    .bind(&ns.runtime_id)
+    .bind(&ns.tenant_id)
+    .bind(&ns.run_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let mut blocker = store.pool().begin().await.unwrap();
+    sqlx::query(
+        "select 1 from orchestration_timers where application_id=$1 and timer_id='0000' for update",
+    )
+    .bind(&ns.application_id)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let mut workers = tokio::task::JoinSet::new();
+    for id in 0..4 {
+        let worker = store.clone();
+        workers.spawn(async move { worker.claim_due(2, id.to_string(), 30_000).await.unwrap() });
+    }
+    let mut timers = BTreeSet::new();
+    let mut tokens = BTreeSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(batch) = workers.join_next().await {
+            let batch = batch.unwrap();
+            assert!(batch.len() <= 1024);
+            assert!(batch.windows(2).all(|pair| {
+                let [a, b] = [&pair[0].timer, &pair[1].timer];
+                (a.due_unix_ms, &a.timer_id) < (b.due_unix_ms, &b.timer_id)
+            }));
+            for c in batch {
+                assert_eq!(c.fencing_token, 1);
+                assert!(timers.insert(c.timer.timer_id));
+                assert!(tokens.insert(c.claim_id));
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(timers.len(), 2048);
+    assert!(!timers.contains("0000"));
+    blocker.commit().await.unwrap();
+    let last = store.claim_due(2, "retry".into(), 30_000).await.unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].timer.timer_id, "0000");
+}
+
+#[tokio::test]
+async fn postgres_timer_exhausted_generation_aborts_the_batch() {
+    let Some(store) = store().await else { return };
+    for id in ["a", "z"] {
+        store
+            .schedule(TimerRecord {
+                timer_id: id.into(),
+                run_id: "run-1".into(),
+                due_unix_ms: 0,
+            })
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "update orchestration_timers set fencing_token=$2 where application_id=$1 and timer_id='z'",
+    )
+    .bind(&store.namespace().application_id)
+    .bind(i64::MAX)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert!(store.claim_due(0, "worker".into(), 30_000).await.is_err());
+    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "select timer_id, fencing_token, claim_id from orchestration_timers where application_id=$1 order by timer_id"
+    ).bind(&store.namespace().application_id).fetch_all(store.pool()).await.unwrap();
+    assert_eq!(
+        rows,
+        vec![("a".into(), 0, None), ("z".into(), i64::MAX, None)]
+    );
+}
+
+#[tokio::test]
+async fn postgres_timer_rejects_overflow_without_mutating_the_row() {
+    let Some(store) = store().await else { return };
+    let mut timer = TimerRecord {
+        timer_id: "bounds".into(),
+        run_id: "run-1".into(),
+        due_unix_ms: u64::MAX,
+    };
+    assert!(matches!(
+        store.schedule(timer.clone()).await,
+        Err(DurableError::Conflict)
+    ));
+    timer.due_unix_ms = 0;
+    store.schedule(timer).await.unwrap();
+    assert!(store.claim_due(0, " ".into(), 30_000).await.is_err());
+    assert!(store.claim_due(0, "worker".into(), 0).await.is_err());
+    let claim = store
+        .claim_due(0, "worker".into(), 30_000)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        TimerStore::nack(&store, &claim, u64::MAX).await,
+        Err(DurableError::Conflict)
+    ));
+    TimerStore::ack(&store, &claim).await.unwrap();
+}
+
+#[tokio::test]
 async fn fixed_run_timer_queries_do_not_consume_other_runs_or_active_claims() {
     let Some(first) = store().await else { return };
     let mut other_namespace = first.namespace().clone();
@@ -804,13 +1026,29 @@ async fn fixed_run_timer_queries_do_not_consume_other_runs_or_active_claims() {
             .await
             .unwrap();
     }
-    let claims = first.claim_due(now, "worker".into(), 100).await.unwrap();
+    let claims = first.claim_due(now, "worker".into(), 30_000).await.unwrap();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].timer.run_id, "run-1");
     #[allow(deprecated)]
     let due = first.due(now).await.unwrap();
     assert!(due.is_empty());
-    let replacement = first.claim_due(now + 100, "new".into(), 100).await.unwrap();
+    // This test isolates run filtering from wall-clock scheduling. Real
+    // expiry while ack/nack are blocked is exercised separately.
+    let expired = sqlx::query(
+        "update orchestration_timers set claim_expires_unix_ms = 0
+         where application_id=$1 and timer_id=$2 and claim_id=$3",
+    )
+    .bind(&first.namespace().application_id)
+    .bind(&claims[0].timer.timer_id)
+    .bind(&claims[0].claim_id)
+    .execute(first.pool())
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    let replacement = first
+        .claim_due(now + 100, "new".into(), 30_000)
+        .await
+        .unwrap();
     assert_eq!(replacement.len(), 1);
     assert!(replacement[0].fencing_token > claims[0].fencing_token);
     assert!(matches!(
@@ -818,7 +1056,10 @@ async fn fixed_run_timer_queries_do_not_consume_other_runs_or_active_claims() {
         Err(DurableError::Fenced)
     ));
     TimerStore::ack(&first, &replacement[0]).await.unwrap();
-    let other = second.claim_due(now, "worker".into(), 100).await.unwrap();
+    let other = second
+        .claim_due(now, "worker".into(), 30_000)
+        .await
+        .unwrap();
     assert_eq!(other.len(), 1);
     assert_eq!(other[0].timer.run_id, "run-2");
 }

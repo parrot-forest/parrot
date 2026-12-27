@@ -15,10 +15,6 @@ use parrot_orchestration_runtime::{
 };
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Schema used by the adapter.  All identity columns are part of the primary
 /// key so two tenants or runtime instances cannot observe one another's data.
@@ -106,6 +102,7 @@ pub struct PostgresAtomicDurableStore {
 enum ClaimRow {
     Lease,
     Idempotency,
+    Timer,
 }
 
 impl PostgresAtomicDurableStore {
@@ -213,6 +210,8 @@ impl PostgresAtomicDurableStore {
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and lease_key=$4 for update",
             ClaimRow::Idempotency => "select 1 from orchestration_idempotency
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and idem_key=$4 for update",
+            ClaimRow::Timer => "select 1 from orchestration_timers
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and timer_id=$4 for update",
         };
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         sqlx::query(query)
@@ -1152,7 +1151,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
         self.check_namespace()?;
-        let ttl = checked_expiry(0, ttl_ms)? as i64;
+        let ttl = checked_ttl(ttl_ms)?;
         let mut tx = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
         let row = sqlx::query(
             "update orchestration_idempotency set lease_expires_unix_ms =
@@ -1253,7 +1252,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         if key.trim().is_empty() || owner.trim().is_empty() {
             return Err(DurableError::Conflict);
         }
-        let ttl = checked_expiry(0, ttl_ms)? as i64;
+        let ttl = checked_ttl(ttl_ms)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         let run = key.strip_prefix(RUN_LEASE_PREFIX);
         let floor = if let Some(run_id) = run {
@@ -1321,7 +1320,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
         if let Some(run_id) = key.strip_prefix(RUN_LEASE_PREFIX) {
             self.check_run(run_id)?;
         }
-        let ttl = checked_expiry(0, ttl_ms)? as i64;
+        let ttl = checked_ttl(ttl_ms)?;
         let mut tx = self.lock_claim(ClaimRow::Lease, key).await?;
         let row = sqlx::query(
             "update orchestration_leases set expires_unix_ms =
@@ -1388,7 +1387,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.tenant_id)
         .bind(timer.timer_id)
         .bind(timer.run_id)
-        .bind(timer.due_unix_ms as i64)
+        .bind(i64::try_from(timer.due_unix_ms).map_err(|_| DurableError::Conflict)?)
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -1409,7 +1408,7 @@ impl TimerStore for PostgresAtomicDurableStore {
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
                and due_unix_ms <= $4
                and ($5 = '' or run_id = $5)
-               and (claim_id is null or claim_expires_unix_ms <= $4)
+               and (claim_id is null or claim_expires_unix_ms <= floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
              returning timer_id, run_id, due_unix_ms",
         )
         .bind(&self.namespace.application_id)
@@ -1438,60 +1437,60 @@ impl TimerStore for PostgresAtomicDurableStore {
         ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
         self.check_namespace()?;
-        let expires = checked_expiry(now_unix_ms, ttl_ms)?;
+        if owner.trim().is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        let ttl = checked_ttl(ttl_ms)?;
+        let cutoff = i64::try_from(now_unix_ms).map_err(|_| DurableError::Conflict)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        // The caller supplies the scheduling cutoff. Only the database clock
+        // decides claim validity. Lock and update the batch in one round trip.
         let rows = sqlx::query(
-            "select timer_id, run_id, due_unix_ms, fencing_token from orchestration_timers
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3
-               and due_unix_ms <= $4
-               and ($5 = '' or run_id = $5)
-               and (claim_id is null or claim_expires_unix_ms <= $4)
-             order by due_unix_ms, timer_id
-             for update skip locked limit 1024",
+            "with due as materialized (
+                select timer_id from orchestration_timers
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3
+                  and due_unix_ms <= $4 and ($5 = '' or run_id = $5)
+                  and (claim_id is null or claim_expires_unix_ms <=
+                       floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
+                order by due_unix_ms, timer_id
+                for update skip locked limit 1024
+             ), claimed as (
+                update orchestration_timers as t
+                set claim_id = gen_random_uuid()::text, claim_owner = $6,
+                    claim_expires_unix_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $7,
+                    fencing_token = t.fencing_token + 1
+                from due where t.application_id=$1 and t.runtime_id=$2 and t.tenant_id=$3
+                  and t.timer_id=due.timer_id
+                returning t.timer_id, t.run_id, t.due_unix_ms, t.claim_id, t.claim_expires_unix_ms, t.fencing_token
+             )
+             select * from claimed order by due_unix_ms, timer_id",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
-        .bind(now_unix_ms as i64)
+        .bind(cutoff)
         .bind(&self.namespace.run_id)
+        .bind(&owner)
+        .bind(ttl)
         .fetch_all(&mut *tx)
         .await
         .map_err(sql_error)?;
         let mut claims = Vec::with_capacity(rows.len());
         for row in rows {
-            let timer_id: String = row.try_get("timer_id").map_err(sql_error)?;
-            let claim_id = next_token(&format!("timer-{timer_id}"));
-            let fencing = (row
-                .try_get::<i64, _>("fencing_token")
-                .map_err(sql_error)?
-                .max(0) as u64)
-                .saturating_add(1);
-            sqlx::query(
-                "update orchestration_timers set claim_id = $5, claim_owner = $6,
-                 claim_expires_unix_ms = $7, fencing_token = $8
-                 where application_id = $1 and runtime_id = $2 and tenant_id = $3 and timer_id = $4",
-            )
-            .bind(&self.namespace.application_id)
-            .bind(&self.namespace.runtime_id)
-            .bind(&self.namespace.tenant_id)
-            .bind(&timer_id)
-            .bind(&claim_id)
-            .bind(&owner)
-            .bind(expires as i64)
-            .bind(fencing as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(sql_error)?;
+            let unsigned = |name: &str| {
+                let value = row.try_get::<i64, _>(name).map_err(sql_error)?;
+                u64::try_from(value).map_err(|_| DurableError::Conflict)
+            };
             claims.push(TimerClaim {
                 timer: TimerRecord {
-                    timer_id,
+                    timer_id: row.try_get("timer_id").map_err(sql_error)?,
                     run_id: row.try_get("run_id").map_err(sql_error)?,
-                    due_unix_ms: row.try_get::<i64, _>("due_unix_ms").map_err(sql_error)? as u64,
+                    due_unix_ms: unsigned("due_unix_ms")?,
                 },
-                claim_id,
+                claim_id: row.try_get("claim_id").map_err(sql_error)?,
                 owner: owner.clone(),
-                expires_unix_ms: expires,
-                fencing_token: fencing,
+                expires_unix_ms: unsigned("claim_expires_unix_ms")?,
+                fencing_token: unsigned("fencing_token")?,
             });
         }
         tx.commit().await.map_err(sql_error)?;
@@ -1500,12 +1499,14 @@ impl TimerStore for PostgresAtomicDurableStore {
 
     async fn ack(&self, claim: &TimerClaim) -> Result<(), DurableError> {
         self.check_run(&claim.timer.run_id)?;
-        let now = unix_ms();
+        let mut tx = self
+            .lock_claim(ClaimRow::Timer, &claim.timer.timer_id)
+            .await?;
         let result = sqlx::query(
             "delete from orchestration_timers
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and timer_id = $4
                and run_id = $5 and claim_id = $6 and claim_owner = $7 and fencing_token = $8
-               and claim_expires_unix_ms > $9",
+               and claim_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
@@ -1514,26 +1515,28 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&claim.timer.run_id)
         .bind(&claim.claim_id)
         .bind(&claim.owner)
-        .bind(claim.fencing_token as i64)
-        .bind(now as i64)
-        .execute(&self.pool)
+        .bind(i64::try_from(claim.fencing_token).map_err(|_| DurableError::Fenced)?)
+        .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        Ok(())
+        tx.commit().await.map_err(sql_error)
     }
 
     async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
         self.check_run(&claim.timer.run_id)?;
-        let now = unix_ms();
+        let retry = i64::try_from(retry_at_unix_ms).map_err(|_| DurableError::Conflict)?;
+        let mut tx = self
+            .lock_claim(ClaimRow::Timer, &claim.timer.timer_id)
+            .await?;
         let result = sqlx::query(
-            "update orchestration_timers set due_unix_ms = $10,
+            "update orchestration_timers set due_unix_ms = $9,
              claim_id = null, claim_owner = null, claim_expires_unix_ms = null
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and timer_id = $4
                and run_id = $5 and claim_id = $6 and claim_owner = $7 and fencing_token = $8
-               and claim_expires_unix_ms > $9",
+               and claim_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
@@ -1542,39 +1545,23 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&claim.timer.run_id)
         .bind(&claim.claim_id)
         .bind(&claim.owner)
-        .bind(claim.fencing_token as i64)
-        .bind(now as i64)
-        .bind(retry_at_unix_ms as i64)
-        .execute(&self.pool)
+        .bind(i64::try_from(claim.fencing_token).map_err(|_| DurableError::Fenced)?)
+        .bind(retry)
+        .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        Ok(())
+        tx.commit().await.map_err(sql_error)
     }
 }
 
-fn checked_expiry(now: u64, ttl: u64) -> Result<u64, DurableError> {
-    now.checked_add(ttl)
-        .filter(|expires| *expires <= i64::MAX as u64 && ttl > 0)
-        .ok_or_else(|| DurableError::Store("invalid lease expiry".into()))
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn next_token(prefix: &str) -> String {
-    format!(
-        "{prefix}-{}-{}-{}",
-        std::process::id(),
-        unix_ms(),
-        TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
+fn checked_ttl(ttl: u64) -> Result<i64, DurableError> {
+    if ttl == 0 {
+        return Err(DurableError::Conflict);
+    }
+    i64::try_from(ttl).map_err(|_| DurableError::Conflict)
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {
