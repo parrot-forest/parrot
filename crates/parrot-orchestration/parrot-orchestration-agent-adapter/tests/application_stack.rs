@@ -722,6 +722,10 @@ async fn dropped_agent_activity_future_marks_child_run_cancelled_with_revision_c
         if let Some(record) = child_store.get(child_id).await.unwrap() {
             if record.status == ChildRunStatus::Cancelled {
                 assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
+                assert_eq!(
+                    activity.inspect("drop-run").unwrap().status,
+                    parrot_orchestration_agent_adapter::AgentActivityStatus::Cancelled
+                );
                 return;
             }
         }

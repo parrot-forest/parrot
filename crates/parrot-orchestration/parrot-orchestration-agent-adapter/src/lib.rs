@@ -117,7 +117,7 @@ impl Drop for ActivityGuard {
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active {
                 control.active = false;
-                control.inspection.status = AgentActivityStatus::Failed;
+                control.inspection.status = AgentActivityStatus::Cancelled;
                 control.inspection.last_error = Some("agent activity future dropped".into());
             }
         }
