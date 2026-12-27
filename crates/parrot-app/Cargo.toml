@@ -51,7 +51,7 @@ tempfile = "3"
 libloading = "0.8.9"
 parking_lot = "0.12.5"
 # 场景测试需要真实 thread 引擎 + ProcessGatewayFactory（host 同集）
-parrot = { package = "parrot-actor", path = "../parrot" }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../parrot" }
 
 [lib]
 name = "parrot_app"

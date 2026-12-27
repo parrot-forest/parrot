@@ -11,11 +11,11 @@ path = "src/main.rs"
 
 [dependencies]
 url = "2"
-parrot-api = { path = "../../crates/parrot-api" }
-parrot-remote = { path = "../../crates/parrot-remote" }
-parrot = { package = "parrot-actor", path = "../../crates/parrot" }
-parrot-config = { path = "../../crates/parrot-config" }
-parrot-app = { path = "../../crates/parrot-app", features = ["host"] }
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../../crates/parrot" }
+parrot-config = { version = "0.1.2", path = "../../crates/parrot-config" }
+parrot-app = { version = "0.1.2", path = "../../crates/parrot-app", features = ["host"] }
 tokio = { workspace = true, features = ["full"] }
 async-trait = { workspace = true }
 # 真实 HTTPS 爬取（rustls 纯 Rust TLS——无系统依赖）

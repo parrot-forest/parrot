@@ -10,17 +10,17 @@ name = "crawler-lab"
 path = "src/main.rs"
 
 [dependencies]
-parrot-config = { path = "../../crates/parrot-config" }
-parrot-api = { path = "../../crates/parrot-api" }
-parrot-remote = { path = "../../crates/parrot-remote" }
+parrot-config = { version = "0.1.2", path = "../../crates/parrot-config" }
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-crawler-lab-core = { path = "core" }
-parrot = { package = "parrot-actor", path = "../../crates/parrot" }
-parrot-app = { path = "../../crates/parrot-app", features = ["dylib", "wasm"] }
-parrot-wasm = { path = "../../crates/parrot-wasm" }
+crawler-lab-core = { version = "1.0.0", path = "core" }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../../crates/parrot" }
+parrot-app = { version = "0.1.2", path = "../../crates/parrot-app", features = ["dylib", "wasm"] }
+parrot-wasm = { version = "0.1.2", path = "../../crates/parrot-wasm" }
 toml = "0.8"
 url = "2"
 
@@ -30,6 +30,6 @@ url = "2"
 # Component execution uses only the public application host APIs.
 
 [dev-dependencies]
-parrot-abi = { path = "../../crates/parrot-abi", features = ["loader"] }
+parrot-abi = { version = "0.1.2", path = "../../crates/parrot-abi", features = ["loader"] }
 sha2 = "0.10"
 tempfile = "3"

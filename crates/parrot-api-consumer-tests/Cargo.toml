@@ -11,10 +11,10 @@ remote = ["actor-api/remote", "dep:serde"]
 remote-protobuf = ["remote", "actor-api/remote-protobuf", "dep:prost"]
 
 [dependencies]
-actor-api = { package = "parrot-api", path = "../parrot-api", default-features = false }
+actor-api = { package = "parrot-api", version = "0.1.2", path = "../parrot-api", default-features = false }
 serde = { workspace = true, optional = true }
 prost = { version = "0.14.4", optional = true }
 
 [dev-dependencies]
-parrot-api-derive = { path = "../parrot-api-derive" }
+parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }
 tokio = { workspace = true }

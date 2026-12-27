@@ -80,7 +80,7 @@ name = "raft_callback_fork"
 harness = false
 
 [dev-dependencies]
-parrot-api-derive = { path = "../parrot-api-derive" }
+parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }
 prost-build = "0.14.4"
 rcgen = "0.14.10"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

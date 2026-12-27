@@ -6,8 +6,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
-parrot-remote = { path = "../../crates/parrot-remote" }
-parrot-app = { path = "../../crates/parrot-app" }
+parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
+parrot-app = { version = "0.1.2", path = "../../crates/parrot-app" }
 serde_json = "1.0"
 
 [[bin]]

@@ -6,9 +6,9 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 actix = "0.13"
-parrot = { package = "parrot-actor", path = "../../crates/parrot" }
-parrot-api = { path = "../../crates/parrot-api" }
-parrot-remote = { path = "../../crates/parrot-remote" }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../../crates/parrot" }
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
 async-trait = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 serde = { workspace = true }

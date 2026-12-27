@@ -6,9 +6,9 @@ edition = "2021"
 description = "parrot 框架观测套件——CLI 探针 + Web 控制台（trace/debug/metric）"
 
 [dependencies]
-parrot-remote = { path = "../../crates/parrot-remote" }
-parrot-api = { path = "../../crates/parrot-api" }
-parrot = { package = "parrot-actor", path = "../../crates/parrot" }
+parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
+parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot = { package = "parrot-actor", version = "0.1.2", path = "../../crates/parrot" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -46,15 +46,15 @@ rcgen = "0.14.10"
 tempfile = "3"
 libloading = "0.8.9"
 tokio = { workspace = true, features = ["test-util"] }
-parrot-remote = { path = "../parrot-remote" }
-parrot-api = { path = "../parrot-api", features = ["remote"] }
+parrot-remote = { version = "0.1.2", path = "../parrot-remote" }
+parrot-api = { version = "0.1.2", path = "../parrot-api", features = ["remote"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rumqttc = { package = "parrot-rumqttc", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
+rumqttc = { package = "parrot-rumqttc", version = "0.1.2", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
 bincode = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-parrot-cpp-tls = { path = "../parrot-cpp-tls" }
+parrot-cpp-tls = { version = "0.1.2", path = "../parrot-cpp-tls" }
 libc = "0.2"
 
 
