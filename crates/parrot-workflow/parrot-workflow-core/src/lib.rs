@@ -539,6 +539,14 @@ pub enum WorkflowError {
     DuplicateResource(String),
     #[error("workflow resource id must not be empty")]
     EmptyResource,
+    #[error("workflow {kind} resource {id} field {field} must not be empty")]
+    InvalidResourceField {
+        kind: String,
+        id: String,
+        field: String,
+    },
+    #[error("activity {id} retry max_attempts must be greater than zero")]
+    InvalidRetryPolicy { id: String },
     #[error("workflow graph error: {0}")]
     Graph(String),
     #[error("workflow version {workflow} does not match graph version {graph}")]
@@ -606,6 +614,52 @@ impl WorkflowDefinition {
             .any(|(source, target)| source.trim().is_empty() || target.trim().is_empty())
         {
             return Err(WorkflowError::EmptyResource);
+        }
+        for activity in &self.activities {
+            if activity.name.trim().is_empty() {
+                return Err(WorkflowError::InvalidResourceField {
+                    kind: "activity".into(),
+                    id: activity.id.clone(),
+                    field: "name".into(),
+                });
+            }
+            if activity.retry_policy.max_attempts == 0 {
+                return Err(WorkflowError::InvalidRetryPolicy {
+                    id: activity.id.clone(),
+                });
+            }
+        }
+        for wait in &self.wait_events {
+            if wait.event_type.trim().is_empty() {
+                return Err(WorkflowError::InvalidResourceField {
+                    kind: "wait_event".into(),
+                    id: wait.id.clone(),
+                    field: "event_type".into(),
+                });
+            }
+            if wait.correlation_key.trim().is_empty() {
+                return Err(WorkflowError::InvalidResourceField {
+                    kind: "wait_event".into(),
+                    id: wait.id.clone(),
+                    field: "correlation_key".into(),
+                });
+            }
+        }
+        for task in &self.human_tasks {
+            if task.assignee.trim().is_empty() {
+                return Err(WorkflowError::InvalidResourceField {
+                    kind: "human_task".into(),
+                    id: task.id.clone(),
+                    field: "assignee".into(),
+                });
+            }
+            if task.title.trim().is_empty() {
+                return Err(WorkflowError::InvalidResourceField {
+                    kind: "human_task".into(),
+                    id: task.id.clone(),
+                    field: "title".into(),
+                });
+            }
         }
         Ok(())
     }
@@ -785,6 +839,115 @@ impl WorkflowDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_definition() -> WorkflowDefinition {
+        let input_schema = parrot_orchestration_core::SchemaDescriptor::any("input").unwrap();
+        let state_schema = parrot_orchestration_core::SchemaDescriptor::any("state").unwrap();
+        let output_schema = parrot_orchestration_core::SchemaDescriptor::any("output").unwrap();
+        WorkflowDefinition {
+            id: "workflow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "workflow".into(),
+                version: 1,
+                input_schema: input_schema.clone(),
+                state_schema,
+                output_schema: output_schema.clone(),
+                nodes: vec![NodeSpec {
+                    id: "entry".into(),
+                    kind: ACTIVITY.into(),
+                    version: "1".into(),
+                    input_schema,
+                    output_schema,
+                    config: OrchestrationValue::Null,
+                    execution: parrot_orchestration_core::ExecutionProfile::Inline,
+                    timeout_ms: None,
+                    max_attempts: 1,
+                    required_capabilities: Default::default(),
+                    metadata: BTreeMap::new(),
+                }],
+                transitions: Vec::new(),
+                policies: parrot_orchestration_core::ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_workflow_resource_fields_and_zero_retries() {
+        let mut activity = valid_definition();
+        activity.activities.push(ActivitySpec {
+            id: "charge".into(),
+            name: " ".into(),
+            input: OrchestrationValue::Null,
+            retry_policy: RetryPolicy::default(),
+            compensation: None,
+        });
+        assert_eq!(
+            activity.validate(),
+            Err(WorkflowError::InvalidResourceField {
+                kind: "activity".into(),
+                id: "charge".into(),
+                field: "name".into(),
+            })
+        );
+
+        let mut retry = valid_definition();
+        retry.activities.push(ActivitySpec {
+            id: "charge".into(),
+            name: "charge".into(),
+            input: OrchestrationValue::Null,
+            retry_policy: RetryPolicy {
+                max_attempts: 0,
+                backoff_ms: 0,
+            },
+            compensation: None,
+        });
+        assert_eq!(
+            retry.validate(),
+            Err(WorkflowError::InvalidRetryPolicy {
+                id: "charge".into()
+            })
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_wait_and_human_task_fields() {
+        let mut wait = valid_definition();
+        wait.wait_events.push(WaitEventSpec {
+            id: "wait".into(),
+            event_type: " ".into(),
+            correlation_key: "order-1".into(),
+        });
+        assert_eq!(
+            wait.validate(),
+            Err(WorkflowError::InvalidResourceField {
+                kind: "wait_event".into(),
+                id: "wait".into(),
+                field: "event_type".into(),
+            })
+        );
+
+        let mut human = valid_definition();
+        human.human_tasks.push(HumanTaskSpec {
+            id: "approval".into(),
+            assignee: "alice".into(),
+            title: " ".into(),
+        });
+        assert_eq!(
+            human.validate(),
+            Err(WorkflowError::InvalidResourceField {
+                kind: "human_task".into(),
+                id: "approval".into(),
+                field: "title".into(),
+            })
+        );
+    }
 
     #[tokio_orchestration::test]
     async fn external_event_inbox_deduplicates_and_claims_matching_event() {
