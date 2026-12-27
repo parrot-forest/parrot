@@ -99,17 +99,17 @@ class ArchiveTests(unittest.TestCase):
             folder = Path(td) / 'parrot-api-1'
             folder.mkdir()
             lock = folder / 'Cargo.lock'
-            hashes = {'parrot-flume-1.crate': 'new'}
+            hashes = {'parrot-flume-1.crate': 'a' * 64}
             entries = ('[[package]]\nname = "parrot-api"\nversion = "1"\n'
                        'dependencies = ["parrot-flume"]\n'
                        '[[package]]\nname = "parrot-flume"\nversion = "1"\n'
-                       f'source = "{archives.REGISTRY}"\nchecksum = "new"\n')
+                       f'source = "{archives.REGISTRY}"\nchecksum = "{"a" * 64}"\n')
             pinned = folder / 'pinned'
-            pinned.write_text(entries.split('source')[0])
+            pinned.write_text(entries)
             self.enterContext(patch.object(archives, 'RELEASE_LOCK', pinned))
             lock.write_text(entries)
             archives.check_lock(folder, hashes)
-            for bad in (entries.replace('new', 'old'), entries.replace('"1"', '"2"'),
+            for bad in (entries.replace('a' * 64, 'b' * 64), entries.replace('"1"', '"2"'),
                         entries.replace(archives.REGISTRY, 'git+elsewhere'), entries.split('source')[0]):
                 lock.write_text(bad)
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -167,6 +167,17 @@ class InventoryTests(unittest.TestCase):
                     self.root.split('dependencies')[0]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.build(bad)
+
+    def test_packaged_lock_accepts_source_qualified_self_dependency(self):
+        registry = archives.REGISTRY
+        packaged = ('[[package]]\nname="parrot-demo"\nversion="1"\n'
+                    f'dependencies=["parrot-demo 1 ({registry})"]\n'
+                    '[[package]]\nname="parrot-demo"\nversion="1"\n'
+                    f'source="{registry}"\nchecksum="{"a" * 64}"\n')
+        pinned = '[[package]]\nname="parrot-demo"\nversion="1"\n'
+        self.lock.write_text(packaged)
+        self.assertIn('parrot-demo@1', inventory.inventory(
+            self.folders, self.hashes, pinned).decode())
 
     def test_publish_recomputes_inventory_from_real_archive_members(self):
         output = self.folder.parent
