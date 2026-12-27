@@ -288,6 +288,454 @@ async fn concurrent_first_commit_has_one_winner_and_outbox_conflict_rolls_back()
 }
 
 #[tokio::test]
+async fn postgres_run_lease_fences_stale_owner_before_replacement_writes() {
+    let Some(first) = store().await else { return };
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let second = PostgresAtomicDurableStore::new(pool, first.namespace().clone());
+    let run = "run-1";
+    first.save(checkpoint(run, 1, 7)).await.unwrap();
+    let old = first
+        .acquire_run_lease(run, "worker", 30_000)
+        .await
+        .unwrap();
+    assert!(old.fencing_token > 7);
+    assert!(matches!(
+        second.acquire_run_lease(run, "worker", 30_000).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        LeaseStore::release(&first, &old.key, &old.owner).await,
+        Err(DurableError::Fenced)
+    ));
+    first.release_fenced(&old).await.unwrap();
+    assert!(matches!(
+        first.save(checkpoint(run, 2, old.fencing_token)).await,
+        Err(DurableError::Fenced)
+    ));
+    let current = second
+        .acquire_run_lease(run, "worker", 30_000)
+        .await
+        .unwrap();
+    assert!(current.fencing_token > old.fencing_token);
+    assert!(matches!(
+        first.release_fenced(&old).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        first
+            .renew(&old.key, &old.owner, old.fencing_token, 0, 30_000)
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        first.append(event(run, "bypass")).await,
+        Err(DurableError::Fenced)
+    ));
+    for fence in [0, old.fencing_token, current.fencing_token + 1] {
+        assert!(matches!(
+            first.save(checkpoint(run, 2, fence)).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            first
+                .compare_and_set(run, 1, checkpoint(run, 1, fence))
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            first.commit(leased_commit(fence)).await,
+            Err(DurableError::Fenced)
+        ));
+    }
+    assert_eq!(second.load(run).await.unwrap(), Some(checkpoint(run, 1, 7)));
+    assert!(second.read(run).await.unwrap().is_empty());
+    assert!(second.pending("tenant-a", 10).await.unwrap().is_empty());
+    second
+        .commit(leased_commit(current.fencing_token))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.load(run).await.unwrap(),
+        Some(checkpoint(run, 2, current.fencing_token))
+    );
+    assert_eq!(
+        first.read(run).await.unwrap(),
+        leased_commit(current.fencing_token).events
+    );
+    assert_eq!(
+        first.pending("tenant-a", 10).await.unwrap(),
+        leased_commit(current.fencing_token).effects
+    );
+    second.release_fenced(&current).await.unwrap();
+}
+
+fn leased_commit(fencing_token: u64) -> DurableCommitRequest {
+    DurableCommitRequest {
+        checkpoint: checkpoint("run-1", 1, fencing_token),
+        expected_checkpoint_version: 1,
+        expected_event_sequence: 0,
+        events: vec![event("run-1", "event")],
+        effects: vec![OutboxRecord {
+            outbox_id: "receipt".into(),
+            tenant_id: "tenant-a".into(),
+            operation_id: "operation".into(),
+            payload: OrchestrationValue::text("paid"),
+            attempts: 0,
+            delivered: false,
+        }],
+        fencing_token,
+    }
+}
+
+async fn wait_for_blocked_worker(store: &PostgresAtomicDurableStore, pid: i32) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists(select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))"
+            ).bind(pid).fetch_one(store.pool()).await.unwrap();
+            if blocked { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.expect("worker never reached the locked row");
+}
+
+async fn wait_for_blocked_expiry(store: &PostgresAtomicDurableStore, pid: i32, expiry: u64) {
+    wait_for_blocked_worker(store, pid).await;
+    sqlx::query("select pg_sleep(greatest(0.0, $1::double precision / 1000 - extract(epoch from clock_timestamp())) + 0.01)")
+        .bind(expiry as f64).execute(store.pool()).await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_waiting_writer_sees_first_enrollment_even_with_repeatable_read_default() {
+    let Some(store) = store().await else { return };
+    let ns = store.namespace();
+    let mut enrollment = store.pool().begin().await.unwrap();
+    let lock_key = format!(
+        "{}:{}:{}:{}",
+        ns.application_id, ns.runtime_id, ns.tenant_id, ns.run_id
+    );
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from pg_advisory_xact_lock(hashtextextended($1, 0))",
+    )
+    .bind(lock_key)
+    .fetch_one(&mut *enrollment)
+    .await
+    .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set default_transaction_isolation='repeatable read'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let writer = PostgresAtomicDurableStore::new(pool, ns.clone());
+    let call = tokio::spawn(async move { writer.save(checkpoint("run-1", 1, 0)).await });
+    wait_for_blocked_worker(&store, pid).await;
+    sqlx::query(
+        "insert into orchestration_leases
+         (application_id,runtime_id,tenant_id,lease_key,owner,fencing_token,expires_unix_ms)
+         values ($1,$2,$3,'parrot:run-lease:v1:run-1','first',1,0)",
+    )
+    .bind(&ns.application_id)
+    .bind(&ns.runtime_id)
+    .bind(&ns.tenant_id)
+    .execute(&mut *enrollment)
+    .await
+    .unwrap();
+    enrollment.commit().await.unwrap();
+    assert!(matches!(call.await.unwrap(), Err(DurableError::Fenced)));
+    assert!(store.load("run-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn postgres_key_only_idempotency_cannot_override_a_token_claim() {
+    let Some(store) = store().await else { return };
+    for key in ["legacy-put", "legacy-release"] {
+        let lease = store.claim_lease(key).await.unwrap().unwrap();
+        let result = if key == "legacy-put" {
+            store.put(key.into(), run_result()).await
+        } else {
+            IdempotencyStore::release(&store, key).await
+        };
+        assert!(
+            matches!(result, Err(DurableError::Fenced)),
+            "{key}: {result:?}"
+        );
+        store.put_lease(&lease, run_result()).await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), Some(run_result()));
+    }
+    assert!(store.claim("compat").await.unwrap());
+    assert!(!store.claim("compat").await.unwrap());
+    IdempotencyStore::release(&store, "compat").await.unwrap();
+    assert!(store.claim("compat").await.unwrap());
+    store.put("compat".into(), run_result()).await.unwrap();
+    assert_eq!(store.get("compat").await.unwrap(), Some(run_result()));
+}
+
+#[tokio::test]
+async fn postgres_blocked_idempotency_operations_recheck_expiry() {
+    let Some(store) = store().await else { return };
+    for key in ["put", "renew", "release"] {
+        let lease = store.claim_lease(key).await.unwrap().unwrap();
+        let lease = store.renew_lease(&lease, 350).await.unwrap();
+        let expiry = lease.expires_unix_ms;
+        let mut blocker = store.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "select pg_backend_pid() from orchestration_idempotency
+             where application_id=$1 and idem_key=$2 for update",
+        )
+        .bind(&store.namespace().application_id)
+        .bind(key)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let worker = store.clone();
+        let token = lease.token.clone();
+        let call = tokio::spawn(async move {
+            match key {
+                "put" => worker.put_lease(&lease, run_result()).await,
+                "renew" => worker.renew_lease(&lease, 30_000).await.map(|_| ()),
+                "release" => worker.release_lease(&lease).await,
+                _ => unreachable!(),
+            }
+        });
+        wait_for_blocked_expiry(&store, pid, expiry).await;
+        blocker.commit().await.unwrap();
+        let result = call.await.unwrap();
+        assert!(
+            matches!(result, Err(DurableError::Fenced)),
+            "late {key}: {result:?}"
+        );
+        assert!(store.get(key).await.unwrap().is_none());
+        let successor = store.claim_lease(key).await.unwrap().unwrap();
+        assert_ne!(successor.token, token);
+        store.put_lease(&successor, run_result()).await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), Some(run_result()));
+    }
+}
+
+#[tokio::test]
+async fn postgres_blocked_generation_release_and_final_commit_recheck_expiry() {
+    let Some(store) = store().await else { return };
+    store.save(checkpoint("run-1", 1, 0)).await.unwrap();
+    for commit in [true, false] {
+        let lease = store
+            .acquire_run_lease("run-1", "worker", 350)
+            .await
+            .unwrap();
+        let expiry = lease.expires_unix_ms;
+        let mut blocker = store.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "select pg_backend_pid() from orchestration_leases
+             where application_id=$1 and lease_key=$2 for update",
+        )
+        .bind(&store.namespace().application_id)
+        .bind(&lease.key)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let worker = store.clone();
+        let call = tokio::spawn(async move {
+            if commit {
+                worker
+                    .commit(leased_commit(lease.fencing_token))
+                    .await
+                    .map(|_| ())
+            } else {
+                worker.release_fenced(&lease).await
+            }
+        });
+        wait_for_blocked_expiry(&store, pid, expiry).await;
+        blocker.commit().await.unwrap();
+        let result = call.await.unwrap();
+        assert!(
+            matches!(result, Err(DurableError::Fenced)),
+            "commit={commit}: {result:?}"
+        );
+        assert_eq!(
+            store.load("run-1").await.unwrap(),
+            Some(checkpoint("run-1", 1, 0))
+        );
+        assert!(store.read("run-1").await.unwrap().is_empty());
+        assert!(store.pending("tenant-a", 10).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn postgres_blocked_renewal_cannot_resurrect_an_expired_lease() {
+    let Some(store) = store().await else { return };
+    let lease = store.acquire_run_lease("run-1", "lost", 350).await.unwrap();
+    let mut blocker = store.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from orchestration_leases where application_id=$1 and lease_key=$2 for update"
+    ).bind(&store.namespace().application_id).bind(&lease.key).fetch_one(&mut *blocker).await.unwrap();
+    let worker = store.clone();
+    let call = tokio::spawn(async move {
+        worker
+            .renew(&lease.key, &lease.owner, lease.fencing_token, 0, 30_000)
+            .await
+    });
+    wait_for_blocked_expiry(&store, pid, lease.expires_unix_ms).await;
+    blocker.commit().await.unwrap();
+    let result = call.await.unwrap();
+    assert!(
+        matches!(result, Err(DurableError::Fenced)),
+        "late renewal: {result:?}"
+    );
+    let replacement = store
+        .acquire_run_lease("run-1", "replacement", 30_000)
+        .await
+        .unwrap();
+    assert!(replacement.fencing_token > lease.fencing_token);
+}
+
+#[tokio::test]
+async fn postgres_run_lease_expiry_during_blocked_commit_rolls_back_all_writes() {
+    let Some(store) = store().await else { return };
+    let run = "run-1";
+    store.save(checkpoint(run, 1, 0)).await.unwrap();
+    let mut blocker = store.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from orchestration_runs where application_id=$1 and run_id=$2 for update"
+    ).bind(&store.namespace().application_id).bind(run).fetch_one(&mut *blocker).await.unwrap();
+    let old = store.acquire_run_lease(run, "lost", 350).await.unwrap();
+    let worker = store.clone();
+    let call = tokio::spawn(async move { worker.commit(leased_commit(old.fencing_token)).await });
+    wait_for_blocked_expiry(&store, pid, old.expires_unix_ms).await;
+    blocker.commit().await.unwrap();
+    assert!(matches!(call.await.unwrap(), Err(DurableError::Fenced)));
+    assert_eq!(store.load(run).await.unwrap(), Some(checkpoint(run, 1, 0)));
+    assert!(store.read(run).await.unwrap().is_empty());
+    assert!(store.pending("tenant-a", 10).await.unwrap().is_empty());
+    let current = store
+        .acquire_run_lease(run, "replacement", 30_000)
+        .await
+        .unwrap();
+    assert!(current.fencing_token > old.fencing_token);
+    store
+        .commit(leased_commit(current.fencing_token))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_worker_exit_recovers_run_lease_without_deleting_the_generation() {
+    const CHILD: &str = "PARROT_TEST_PG_WORKER_APP";
+    if let Ok(app) = std::env::var(CHILD) {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let worker = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", "tenant-a", "run-1"),
+        );
+        let lease = worker
+            .acquire_run_lease("run-1", "former", 300)
+            .await
+            .unwrap();
+        assert_eq!(lease.fencing_token, 1);
+        // Simulate a crash immediately after the database acknowledged acquisition.
+        std::process::exit(71);
+    }
+    let Some(store) = store().await else { return };
+    store.save(checkpoint("run-1", 1, 0)).await.unwrap();
+    let exit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "postgres_worker_exit_recovers_run_lease_without_deleting_the_generation",
+            ])
+            .env(CHILD, &store.namespace().application_id)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(exit.code(), Some(71));
+    let lease = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match store
+                .acquire_run_lease("run-1", "replacement", 30_000)
+                .await
+            {
+                Ok(lease) => break lease,
+                Err(DurableError::Conflict) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                }
+                other => panic!("unexpected takeover: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lease.fencing_token, 2);
+    assert!(matches!(
+        store.commit(leased_commit(1)).await,
+        Err(DurableError::Fenced)
+    ));
+    assert_eq!(
+        store.load("run-1").await.unwrap(),
+        Some(checkpoint("run-1", 1, 0))
+    );
+    let renewed = store
+        .renew(&lease.key, &lease.owner, lease.fencing_token, 0, 30_000)
+        .await
+        .unwrap();
+    store
+        .commit(leased_commit(renewed.fencing_token))
+        .await
+        .unwrap();
+    store.release_fenced(&renewed).await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_worker_lease_ignores_remote_clock_skew() {
+    let Some(first) = store().await else { return };
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let second = PostgresAtomicDurableStore::new(pool, first.namespace().clone());
+    let lease = first
+        .acquire("job".into(), "worker-a".into(), 1, 30_000)
+        .await
+        .unwrap();
+    let early = second
+        .acquire("job".into(), "worker-b".into(), 4_000_000_000_000, 30_000)
+        .await;
+    assert!(
+        matches!(early, Err(DurableError::Conflict)),
+        "clock skew displaced live owner: {early:?}"
+    );
+    let renewed = first
+        .renew("job", "worker-a", lease.fencing_token, u64::MAX, 30_000)
+        .await
+        .unwrap();
+    assert!(renewed.expires_unix_ms >= lease.expires_unix_ms);
+    assert_eq!(renewed.fencing_token, lease.fencing_token);
+    assert!(first.acquire("key".into(), "a".into(), 0, 0).await.is_err());
+    assert!(first
+        .acquire("key".into(), "a".into(), 0, u64::MAX)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn postgres_first_claim_and_lease_are_exclusive_and_never_reuse_fences() {
     let Some(store) = store().await else { return };
     let mut workers = tokio::task::JoinSet::new();
@@ -375,6 +823,16 @@ async fn fixed_run_timer_queries_do_not_consume_other_runs_or_active_claims() {
     assert_eq!(other[0].timer.run_id, "run-2");
 }
 
+fn run_result() -> RunResult {
+    RunResult {
+        run_id: "run-1".into(),
+        output: OrchestrationValue::text("done"),
+        state: RunState::new(OrchestrationValue::text("state")),
+        steps: 1,
+        events: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn postgres_idempotency_lease_and_timer_claims_fence_stale_workers() {
     let Some(store) = store().await else {
@@ -391,13 +849,7 @@ async fn postgres_idempotency_lease_and_timer_claims_fence_stale_workers() {
         .await
         .expect("renew idempotency lease");
     assert_eq!(renewed.token, lease.token);
-    let result = RunResult {
-        run_id: "run-1".into(),
-        output: OrchestrationValue::text("done"),
-        state: RunState::new(OrchestrationValue::text("state")),
-        steps: 1,
-        events: Vec::new(),
-    };
+    let result = run_result();
     store
         .put_lease(&renewed, result.clone())
         .await
