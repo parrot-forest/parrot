@@ -637,6 +637,14 @@ impl DecisionAuditPublisher for IdempotentDecisionAuditPublisher {
     }
 }
 
+/// A read position and an optional opaque subscription revision. Return this
+/// snapshot unchanged to the same store when acknowledging the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionAuditCursorSnapshot {
+    pub position: Option<EventCursor>,
+    pub version: Option<String>,
+}
+
 /// Durable cursor contract for an audit exporter. Implementations must compare
 /// the complete cursor atomically so two workers cannot both acknowledge the
 /// same page. A database/company service can implement this with a row CAS.
@@ -650,6 +658,32 @@ pub trait DecisionAuditCursorStore: Send + Sync {
         expected: Option<EventCursor>,
         next: Option<EventCursor>,
     ) -> Result<(), DecisionAuditError>;
+
+    /// Override both snapshot methods for subscriptions that can reset while
+    /// exporters are active. Position-only stores must quiesce before reset.
+    async fn load_snapshot(
+        &self,
+        run_id: &str,
+    ) -> Result<DecisionAuditCursorSnapshot, DecisionAuditError> {
+        Ok(DecisionAuditCursorSnapshot {
+            position: self.load(run_id).await?,
+            version: None,
+        })
+    }
+
+    async fn compare_and_set_snapshot(
+        &self,
+        run_id: &str,
+        expected: DecisionAuditCursorSnapshot,
+        next: Option<EventCursor>,
+    ) -> Result<(), DecisionAuditError> {
+        if expected.version.is_some() {
+            return Err(DecisionAuditError::Store(
+                "store cannot verify audit cursor revision".into(),
+            ));
+        }
+        self.compare_and_set(run_id, expected.position, next).await
+    }
 }
 
 /// In-memory cursor store for local embedding and conformance tests. It is not
@@ -1009,13 +1043,13 @@ impl EventStoreDecisionAuditExporter {
         cursor_store: &dyn DecisionAuditCursorStore,
         limit: usize,
     ) -> Result<DecisionAuditExportPage, DecisionAuditError> {
-        let cursor = cursor_store.load(run_id).await?;
+        let snapshot = cursor_store.load_snapshot(run_id).await?;
         let (page, position) = self
-            .export_with_position(run_id, cursor.as_ref(), limit)
+            .export_with_position(run_id, snapshot.position.as_ref(), limit)
             .await?;
-        if position != cursor {
+        if position != snapshot.position {
             cursor_store
-                .compare_and_set(run_id, cursor, position)
+                .compare_and_set_snapshot(run_id, snapshot, position)
                 .await?;
         }
         Ok(page)

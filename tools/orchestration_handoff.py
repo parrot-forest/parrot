@@ -15,6 +15,7 @@ from orchestration_postgres_handoff import remote, ssh
 
 WORKER = Path(__file__).with_name("orchestration_handoff_worker.py")
 SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
+AUDIT = "integration/parrot-durable-service-orchestration/Cargo.toml"
 TEST = "durable::federation::exact_recovery_after_lost_ack"
 SERVICE = "durable::service_restart_after_lost_ack"
 DEADLINE = "PARROT_SCHEME_FEDERATION_DEADLINE"
@@ -107,8 +108,22 @@ def scheme(args, env, root, index):
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
 
 
+def audit(args, env, root, index):
+    cmd = [args.server, str(root / "store"), "127.0.0.1:0",
+           "company-orchestration-fixture", "runtime-a", "tenant-a", ""]
+    roles = {}
+    for n, role in enumerate(("publish", "recover")):
+        with service(cmd, env, root / f"{role}.log", "READY") as endpoint:
+            roles[role] = run(
+                args, env, endpoint, "PARROT_AUDIT_ENDPOINT", {"PARROT_AUDIT_ROLE": role},
+                "tests::signed_export_handoff_after_lost_cursor_ack",
+                "AUDIT_FINISHED " + role, (index + n) % 2 == 0)
+    return dict(roles=roles, recovered_offset=2, final_offset=3, stale_rejected=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=["scheme", "audit"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -120,15 +135,22 @@ def main():
     args.uid = remote(args, "id", "-u")
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
-    args.exe = build(SCHEME, "--lib")
-    print(json.dumps(dict(local=os.uname().sysname, local_arch=os.uname().machine,
+    if args.case == "audit":
+        args.exe = build(AUDIT, "--test", "contract")
+        args.server = args.exe.parents[1] / "durable_service"
+        cycle = audit
+    else:
+        args.exe = build(SCHEME, "--lib")
+        cycle = scheme
+    print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"), image=args.image,
+                          server_binary=hashlib.sha256(getattr(args, "server", args.exe).read_bytes()).hexdigest(),
                           local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest(),
                           remote_binary=args.digest)), flush=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     for i in range(args.cycles):
         with tempfile.TemporaryDirectory(prefix="parrot-handoff-") as tmp:
-            print(json.dumps(dict(cycle=i+1, **scheme(args, env, Path(tmp), i))), flush=True)
+            print(json.dumps(dict(cycle=i+1, **cycle(args, env, Path(tmp), i))), flush=True)
 
 
 if __name__ == "__main__":

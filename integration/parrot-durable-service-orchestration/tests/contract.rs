@@ -264,6 +264,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_export_handoff_after_lost_cursor_ack() {
+        const ROLE: &str = "PARROT_AUDIT_ROLE";
+        if let Ok(role) = std::env::var(ROLE) {
+            let endpoint = std::env::var("PARROT_AUDIT_ENDPOINT").unwrap();
+            audit_handoff(&endpoint, &role).await;
+            println!("AUDIT_FINISHED {role}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for role in ["publish", "recover"] {
+            let (mut child, endpoint) = spawn_for_run(&root, "").await;
+            audit_handoff(&endpoint, role).await;
+            stop(&mut child).await;
+        }
+    }
+
+    async fn audit_handoff(endpoint: &str, role: &str) {
+        use parrot_decision_runtime::{
+            DecisionAuditCursorStore, DecisionAuditError, DecisionAuditSink,
+            DurableDecisionAuditCursorStore, DurableDecisionAuditPublisher,
+            EventStoreDecisionAuditExporter, EventStoreDecisionAuditSink,
+            HmacSha256DecisionAuditSigner as Signer, SigningDecisionAuditPublisher,
+        };
+        let client = audit_client(endpoint);
+        let open = |addr| {
+            DurableDecisionAuditCursorStore::new(audit_client(addr), TENANT, "transfer").unwrap()
+        };
+        let cursor = open(endpoint);
+        let old = || Signer::new("old", b"old fixture").unwrap();
+        let new = || Signer::new("new", b"new fixture").unwrap();
+        let keys = BTreeMap::from([("old".into(), old()), ("new".into(), new())]);
+        let archive = Arc::new(
+            DurableDecisionAuditPublisher::new(client.clone(), TENANT, Arc::new(keys)).unwrap(),
+        );
+        let exporter = |key| {
+            EventStoreDecisionAuditExporter::new(
+                client.clone(),
+                Arc::new(SigningDecisionAuditPublisher::new(
+                    archive.clone(),
+                    Arc::new(key),
+                )),
+            )
+        };
+        let sink = EventStoreDecisionAuditSink::new(client.clone(), RUN, None, None);
+        let at = |offset| {
+            Some(EventCursor {
+                run_id: RUN.into(),
+                offset,
+            })
+        };
+        if role == "publish" {
+            let start = cursor.load_snapshot(RUN).await.unwrap();
+            assert_eq!(start.position, None);
+            client.append(event("skip")).await.unwrap();
+            sink.append(audit_record()).await.unwrap();
+            let page = exporter(old()).export_page(RUN, None, 8).await.unwrap();
+            assert_eq!((page.exported, page.next), (1, None));
+            let (proxy, lost) = lose_commit_ack(endpoint.into(), 1).await;
+            let result = open(&proxy)
+                .compare_and_set_snapshot(RUN, start, at(2))
+                .await;
+            let request = tokio::time::timeout(Duration::from_secs(5), lost)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(DecisionAuditError::Unknown { operation_id, .. }) if operation_id == request)
+            );
+            return;
+        }
+        assert_eq!(role, "recover");
+        let prior = cursor.load_snapshot(RUN).await.unwrap();
+        assert_eq!(prior.position, at(2));
+        let first = client.read(RUN).await.unwrap()[1].event_id.clone();
+        let original = archive.load(&first).await.unwrap().unwrap();
+        assert_eq!(original.0, audit_record());
+        assert_eq!(original.1.key_id, "old");
+        assert_eq!(
+            exporter(old())
+                .export_page_with_cursor_store(RUN, &cursor, 8)
+                .await
+                .unwrap()
+                .exported,
+            0
+        );
+        cursor
+            .compare_and_set_snapshot(RUN, prior.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            exporter(old())
+                .export_page_with_cursor_store(RUN, &cursor, 8)
+                .await
+                .unwrap()
+                .exported,
+            1
+        );
+        assert_eq!(archive.load(&first).await.unwrap().unwrap(), original);
+        let next = cursor.load_snapshot(RUN).await.unwrap();
+        assert_eq!(prior.position, next.position);
+        assert_ne!(prior.version, next.version);
+        assert!(matches!(
+            cursor.compare_and_set_snapshot(RUN, prior, at(3)).await,
+            Err(DecisionAuditError::Store(_))
+        ));
+        assert_eq!(cursor.load_snapshot(RUN).await.unwrap(), next);
+        let mut second = audit_record();
+        second.logical_time += 1;
+        sink.append(second.clone()).await.unwrap();
+        assert_eq!(
+            exporter(new())
+                .export_page_with_cursor_store(RUN, &cursor, 8)
+                .await
+                .unwrap()
+                .exported,
+            1
+        );
+        assert_eq!(cursor.load(RUN).await.unwrap(), at(3));
+        let events = client.read(RUN).await.unwrap();
+        assert_eq!(events.len(), 3);
+        let revoked =
+            DurableDecisionAuditPublisher::new(client.clone(), TENANT, Arc::new(new())).unwrap();
+        assert!(matches!(
+            revoked.load(&first).await,
+            Err(DecisionAuditError::Decode(_))
+        ));
+        let latest = revoked.load(&events[2].event_id).await.unwrap().unwrap();
+        assert_eq!(latest.0, second);
+        assert_eq!(latest.1.key_id, "new");
+    }
+
+    #[tokio::test]
     async fn signed_audit_survives_restart_and_rejects_key_or_record_replacement() {
         use parrot_decision_runtime::{
             DecisionAuditError, DecisionAuditSigner, DurableDecisionAuditPublisher,

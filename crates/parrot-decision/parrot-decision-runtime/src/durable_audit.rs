@@ -1,6 +1,6 @@
 use super::{
-    DecisionAuditCursorStore, DecisionAuditError as Error, DecisionAuditRecord,
-    DecisionAuditSignature, HmacSha256DecisionAuditSigner, SignedAuditRecord,
+    DecisionAuditCursorSnapshot, DecisionAuditCursorStore, DecisionAuditError as Error,
+    DecisionAuditRecord, DecisionAuditSignature, HmacSha256DecisionAuditSigner, SignedAuditRecord,
     SignedDecisionAuditPublisher,
 };
 use async_trait::async_trait;
@@ -170,6 +170,40 @@ impl<S: CheckpointStore + AtomicDurableStore> DecisionAuditCursorStore
         expected: Option<EventCursor>,
         next: Option<EventCursor>,
     ) -> Result<(), Error> {
+        self.advance(run_id, expected, None, next).await
+    }
+
+    async fn load_snapshot(&self, run_id: &str) -> Result<DecisionAuditCursorSnapshot, Error> {
+        let key = self.key(run_id)?;
+        let (revision, position) = self.snapshot(&key, run_id).await?;
+        Ok(DecisionAuditCursorSnapshot {
+            position,
+            version: Some(format!("{key}:{revision}")),
+        })
+    }
+
+    async fn compare_and_set_snapshot(
+        &self,
+        run_id: &str,
+        expected: DecisionAuditCursorSnapshot,
+        next: Option<EventCursor>,
+    ) -> Result<(), Error> {
+        let version = expected
+            .version
+            .ok_or_else(|| Error::Store("missing audit cursor revision".into()))?;
+        self.advance(run_id, expected.position, Some(version), next)
+            .await
+    }
+}
+
+impl<S: CheckpointStore + AtomicDurableStore> DurableDecisionAuditCursorStore<S> {
+    async fn advance(
+        &self,
+        run_id: &str,
+        expected: Option<EventCursor>,
+        version: Option<String>,
+        next: Option<EventCursor>,
+    ) -> Result<(), Error> {
         let key = self.key(run_id)?;
         if expected.iter().chain(&next).any(|c| c.run_id != run_id)
             || matches!((&expected, &next), (Some(a), Some(b)) if b.offset <= a.offset)
@@ -177,7 +211,7 @@ impl<S: CheckpointStore + AtomicDurableStore> DecisionAuditCursorStore
             return Err(Error::Store("invalid audit cursor transition".into()));
         }
         let (revision, current) = self.snapshot(&key, run_id).await?;
-        if current != expected {
+        if current != expected || version.is_some_and(|v| v != format!("{key}:{revision}")) {
             return Err(Error::Store("audit cursor compare-and-set conflict".into()));
         }
         let successor = revision
@@ -359,6 +393,49 @@ mod cursor_tests {
         assert_eq!(store.snapshot(&key, "r").await.unwrap(), (2, None));
         store.compare_and_set("r", None, at("r", 3)).await.unwrap();
         assert_eq!(store.snapshot(&key, "r").await.unwrap(), (3, at("r", 3)));
+    }
+
+    #[tokio::test]
+    async fn snapshot_is_bound_to_subscription_and_fences_position_reuse() {
+        let db = Arc::new(MemoryAtomicDurableStore::default());
+        let open = |id: &str| DurableDecisionAuditCursorStore::new(db.clone(), "a", id).unwrap();
+        let a = open("subscriber");
+        let b = open("other");
+        let stale = a.load_snapshot("r").await.unwrap();
+        for (store, run) in [(&b, "r"), (&a, "other")] {
+            assert!(store
+                .compare_and_set_snapshot(run, stale.clone(), at(run, 1))
+                .await
+                .is_err());
+        }
+        let mut missing = stale.clone();
+        missing.version = None;
+        assert!(a
+            .compare_and_set_snapshot("r", missing, at("r", 1))
+            .await
+            .is_err());
+        a.compare_and_set_snapshot("r", stale.clone(), at("r", 1))
+            .await
+            .unwrap();
+        let first = a.load_snapshot("r").await.unwrap();
+        a.compare_and_set_snapshot("r", first.clone(), None)
+            .await
+            .unwrap();
+        assert!(a
+            .compare_and_set_snapshot("r", stale, at("r", 2))
+            .await
+            .is_err());
+        a.compare_and_set("r", None, at("r", 1)).await.unwrap();
+        assert!(a
+            .compare_and_set_snapshot("r", first, at("r", 2))
+            .await
+            .is_err());
+        let fresh = a.load_snapshot("r").await.unwrap();
+        assert_eq!(fresh.position, at("r", 1));
+        a.compare_and_set_snapshot("r", fresh, at("r", 2))
+            .await
+            .unwrap();
+        assert_eq!(a.load("r").await.unwrap(), at("r", 2));
     }
 
     #[tokio::test]
