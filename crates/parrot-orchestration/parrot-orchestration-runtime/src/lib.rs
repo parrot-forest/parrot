@@ -889,6 +889,14 @@ pub struct OutboxRecord {
     pub delivered: bool,
 }
 
+fn increment_outbox_attempts(record: &mut OutboxRecord) -> Result<(), DurableError> {
+    record.attempts = record
+        .attempts
+        .checked_add(1)
+        .ok_or(DurableError::Conflict)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConsistencyLevel {
     Memory,
@@ -1257,7 +1265,7 @@ impl OutboxStore for MemoryAtomicDurableStore {
             .get_mut(outbox_id)
             .ok_or(DurableError::Conflict)?;
         if !record.delivered {
-            record.attempts = record.attempts.saturating_add(1);
+            increment_outbox_attempts(record)?;
         }
         Ok(())
     }
@@ -1364,7 +1372,7 @@ impl OutboxStore for MemoryOutboxStore {
         let mut records = self.records.write().await;
         let record = records.get_mut(outbox_id).ok_or(DurableError::Conflict)?;
         if !record.delivered {
-            record.attempts = record.attempts.saturating_add(1);
+            increment_outbox_attempts(record)?;
         }
         Ok(())
     }
@@ -5386,6 +5394,39 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].attempts, 1);
         assert!(!pending[0].delivered);
+    }
+
+    #[tokio_orchestration::test]
+    async fn outbox_attempt_counter_overflow_is_rejected() {
+        let record = OutboxRecord {
+            outbox_id: "overflow-effect".into(),
+            tenant_id: "tenant".into(),
+            operation_id: "operation".into(),
+            payload: OrchestrationValue::Null,
+            attempts: u32::MAX,
+            delivered: false,
+        };
+        let memory = MemoryOutboxStore::default();
+        memory.enqueue(record.clone()).await.unwrap();
+        assert!(matches!(
+            memory.nack("overflow-effect").await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(
+            memory.pending("tenant", 1).await.unwrap()[0].attempts,
+            u32::MAX
+        );
+
+        let atomic = MemoryAtomicDurableStore::default();
+        atomic.enqueue(record).await.unwrap();
+        assert!(matches!(
+            atomic.nack("overflow-effect").await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(
+            atomic.pending("tenant", 1).await.unwrap()[0].attempts,
+            u32::MAX
+        );
     }
 
     #[tokio_orchestration::test]

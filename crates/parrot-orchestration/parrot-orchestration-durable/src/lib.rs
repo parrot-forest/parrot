@@ -31,6 +31,14 @@ pub mod service;
 
 const RUN_LEASE_PREFIX: &str = "parrot:run-lease:v1:";
 
+fn increment_outbox_attempts(record: &mut OutboxRecord) -> Result<(), DurableError> {
+    record.attempts = record
+        .attempts
+        .checked_add(1)
+        .ok_or(DurableError::Conflict)?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FileStoreError {
     #[error("file store IO error: {0}")]
@@ -714,15 +722,19 @@ impl OutboxStore for FileAtomicDurableStore {
     }
 
     async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
-        self.mutate_effect(outbox_id, |effect| effect.delivered = true)
-            .await
+        self.mutate_effect(outbox_id, |effect| {
+            effect.delivered = true;
+            Ok(())
+        })
+        .await
     }
 
     async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
         self.mutate_effect(outbox_id, |effect| {
             if !effect.delivered {
-                effect.attempts = effect.attempts.saturating_add(1);
+                increment_outbox_attempts(effect)?;
             }
+            Ok(())
         })
         .await
     }
@@ -731,7 +743,7 @@ impl OutboxStore for FileAtomicDurableStore {
 impl FileAtomicDurableStore {
     async fn mutate_effect<F>(&self, outbox_id: &str, mutator: F) -> Result<(), DurableError>
     where
-        F: FnOnce(&mut OutboxRecord),
+        F: FnOnce(&mut OutboxRecord) -> Result<(), DurableError>,
     {
         let _guard = self.store.lock.lock().await;
         for path in self
@@ -751,7 +763,7 @@ impl FileAtomicDurableStore {
             let Some(effect) = record.effects.get_mut(outbox_id) else {
                 continue;
             };
-            mutator(effect);
+            mutator(effect)?;
             self.store
                 .write(&path, &record)
                 .await
@@ -2544,7 +2556,7 @@ impl OutboxStore for FileOutboxStore {
             .map_err(DurableError::from)?
             .ok_or(DurableError::Conflict)?;
         if !record.delivered {
-            record.attempts = record.attempts.saturating_add(1);
+            increment_outbox_attempts(&mut record)?;
         }
         self.store
             .write(&path, &record)
@@ -3319,6 +3331,40 @@ mod tests {
             .unwrap();
         assert!(second.fencing_token > first.fencing_token);
         assert_eq!(first.fencing_token, 1);
+    }
+
+    #[tokio::test]
+    async fn file_outbox_attempt_counter_overflow_is_rejected() {
+        let dir = tempdir().unwrap();
+        let record = OutboxRecord {
+            outbox_id: "overflow-effect".into(),
+            tenant_id: "tenant-a".into(),
+            operation_id: "operation".into(),
+            payload: OrchestrationValue::Null,
+            attempts: u32::MAX,
+            delivered: false,
+        };
+        let outbox = FileOutboxStore::new_in_namespace(dir.path(), "tenant-a");
+        outbox.enqueue(record.clone()).await.unwrap();
+        assert!(matches!(
+            outbox.nack("overflow-effect").await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(
+            outbox.pending("tenant-a", 1).await.unwrap()[0].attempts,
+            u32::MAX
+        );
+
+        let atomic = FileAtomicDurableStore::new(dir.path());
+        atomic.enqueue(record).await.unwrap();
+        assert!(matches!(
+            atomic.nack("overflow-effect").await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(
+            atomic.pending("tenant-a", 1).await.unwrap()[0].attempts,
+            u32::MAX
+        );
     }
 
     #[tokio::test]
