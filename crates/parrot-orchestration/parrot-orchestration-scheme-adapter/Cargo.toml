@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Canonical parrot-scheme host adapter for orchestration nodes"
+repository = "https://github.com/parrot-forest/parrot"
+homepage = "https://github.com/parrot-forest/parrot"
+keywords = ["orchestration", "scheme", "interop", "parrot"]
+categories = ["asynchronous", "concurrency"]
 
 [features]
 durable-service = ["dep:parrot-orchestration-durable"]
