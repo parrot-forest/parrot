@@ -2087,6 +2087,30 @@ impl ProbabilityRequestContext {
             replay_digest: Some(format!("{policy_id}:{policy_version}")),
         }
     }
+
+    /// Validate the request identity before a probability backend can admit
+    /// work. These fields bind receipts and replay records to their original
+    /// tenant and orchestration request.
+    pub fn validate(&self) -> Result<(), DecisionError> {
+        if self.tenant_id.trim().is_empty()
+            || self.request_id.trim().is_empty()
+            || self.trace_id.trim().is_empty()
+            || self.span_id.trim().is_empty()
+            || self
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.trim().is_empty())
+            || self
+                .replay_digest
+                .as_deref()
+                .is_some_and(|digest| digest.trim().is_empty())
+        {
+            return Err(DecisionError::InvalidInput(
+                "probability request context identity must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

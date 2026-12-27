@@ -1716,6 +1716,10 @@ impl DecisionNodeExecutor {
         max_samples: u32,
         context: ProbabilityRequestContext,
     ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
+        context.validate()?;
+        self.rules.input_schema.validate(&input).map_err(|error| {
+            parrot_decision_core::DecisionError::InvalidInput(error.to_string())
+        })?;
         if max_samples == 0 || max_samples > context.budget.steps_remaining() {
             return Err(parrot_decision_core::DecisionError::Probability(
                 "probability request exceeds the outer sample budget".into(),
@@ -1934,6 +1938,48 @@ mod tests {
             error,
             parrot_decision_core::DecisionError::Probability(message)
                 if message == "probability request exceeds the outer sample budget"
+        ));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probability_admission_rejects_input_and_identity_before_backend() {
+        let backend = Arc::new(Ledger::default());
+        let mut policy = rules();
+        policy.input_schema = SchemaDescriptor::native("input", 1, SchemaKind::Text).unwrap();
+        let executor = DecisionNodeExecutor::new(policy)
+            .unwrap()
+            .with_probability_backend(backend.clone());
+        let context = ProbabilityRequestContext::for_policy("policy", "v1", Some(17), 1);
+        let error = executor
+            .evaluate_probability_with_context(
+                OrchestrationValue::Map(BTreeMap::new()),
+                Some(17),
+                1,
+                context.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            parrot_decision_core::DecisionError::InvalidInput(_)
+        ));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+
+        let mut invalid_context = context;
+        invalid_context.tenant_id.clear();
+        let error = executor
+            .evaluate_probability_with_context(
+                OrchestrationValue::text("input"),
+                Some(17),
+                1,
+                invalid_context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            parrot_decision_core::DecisionError::InvalidInput(_)
         ));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
