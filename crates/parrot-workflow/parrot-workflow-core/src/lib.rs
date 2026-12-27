@@ -545,6 +545,8 @@ pub enum WorkflowError {
         id: String,
         field: String,
     },
+    #[error("timer {id} duration_ms exceeds signed integer range")]
+    InvalidTimerDuration { id: String },
     #[error("activity {id} retry max_attempts must be greater than zero")]
     InvalidRetryPolicy { id: String },
     #[error("workflow graph error: {0}")]
@@ -626,6 +628,13 @@ impl WorkflowDefinition {
             if activity.retry_policy.max_attempts == 0 {
                 return Err(WorkflowError::InvalidRetryPolicy {
                     id: activity.id.clone(),
+                });
+            }
+        }
+        for timer in &self.timers {
+            if timer.duration_ms > i64::MAX as u64 {
+                return Err(WorkflowError::InvalidTimerDuration {
+                    id: timer.id.clone(),
                 });
             }
         }
@@ -725,7 +734,11 @@ impl WorkflowDefinition {
                 TIMER,
                 OrchestrationValue::Map(BTreeMap::from([(
                     "duration_ms".into(),
-                    OrchestrationValue::Integer(timer.duration_ms as i64),
+                    OrchestrationValue::Integer(i64::try_from(timer.duration_ms).map_err(
+                        |_| WorkflowError::InvalidTimerDuration {
+                            id: timer.id.clone(),
+                        },
+                    )?),
                 )])),
                 1,
             );
@@ -945,6 +958,27 @@ mod tests {
                 kind: "human_task".into(),
                 id: "approval".into(),
                 field: "title".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn validate_rejects_timer_duration_that_cannot_fit_wire_integer() {
+        let mut workflow = valid_definition();
+        workflow.timers.push(TimerSpec {
+            id: "timeout".into(),
+            duration_ms: i64::MAX as u64 + 1,
+        });
+        assert_eq!(
+            workflow.validate(),
+            Err(WorkflowError::InvalidTimerDuration {
+                id: "timeout".into()
+            })
+        );
+        assert_eq!(
+            workflow.lower(),
+            Err(WorkflowError::InvalidTimerDuration {
+                id: "timeout".into()
             })
         );
     }
