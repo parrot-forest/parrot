@@ -22,7 +22,7 @@ use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
@@ -80,13 +80,24 @@ struct ActivityGuard {
     finished: bool,
 }
 
+// A panic while updating an inspection record must not bring down the
+// orchestration runtime. The map remains internally consistent for the
+// operations guarded by this mutex, so recovering the guard lets callers
+// surface the original lifecycle error and continue cleanup.
+fn lock_controls<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
         // A dropped orchestration future must stop the child Agent run as
         // well. The control record remains as an audit record, while the
         // active slot is released by this guard.
         self.cancellation.cancel();
-        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active {
                 control.active = false;
@@ -181,7 +192,7 @@ impl AgentActivity {
         let key = self
             .lookup_key(run_id)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let mut controls = lock_controls(&self.controls);
         let control = controls
             .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
@@ -196,7 +207,7 @@ impl AgentActivity {
         let key = self
             .lookup_key(run_id)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let mut controls = lock_controls(&self.controls);
         let control = controls
             .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
@@ -218,7 +229,7 @@ impl AgentActivity {
         let key = self
             .lookup_key(run_id)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let mut controls = lock_controls(&self.controls);
         let control = controls
             .get_mut(&key)
             .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
@@ -231,9 +242,7 @@ impl AgentActivity {
     /// Returns the last observed lifecycle state for a child run.
     pub fn inspect(&self, run_id: &str) -> Option<AgentActivityInspection> {
         let key = self.lookup_key(run_id)?;
-        self.controls
-            .lock()
-            .expect("agent activity control lock")
+        lock_controls(&self.controls)
             .get(&key)
             .map(|control| control.inspection.clone())
     }
@@ -244,7 +253,7 @@ impl AgentActivity {
         run_id: &str,
         cancellation: AgentCancellationFlag,
     ) -> Result<(), NodeError> {
-        let mut controls = self.controls.lock().expect("agent activity control lock");
+        let mut controls = lock_controls(&self.controls);
         if controls
             .get(control_key)
             .is_some_and(|control| control.active)
@@ -277,12 +286,7 @@ impl AgentActivity {
         status: AgentActivityStatus,
         last_error: Option<String>,
     ) {
-        if let Some(control) = self
-            .controls
-            .lock()
-            .expect("agent activity control lock")
-            .get_mut(control_key)
-        {
+        if let Some(control) = lock_controls(&self.controls).get_mut(control_key) {
             control.inspection.status = status;
             control.inspection.last_error = last_error;
             control.active = false;
@@ -294,7 +298,7 @@ impl AgentActivity {
     }
 
     fn lookup_key(&self, run_id: &str) -> Option<String> {
-        let controls = self.controls.lock().expect("agent activity control lock");
+        let controls = lock_controls(&self.controls);
         controls
             .keys()
             .find(|key| *key == run_id || key.starts_with(&format!("{run_id}:")))
@@ -912,6 +916,21 @@ mod tests {
     use async_trait::async_trait;
     use parrot_agent_core::{MediaError, MediaReader, MediaSource, MemoryMediaStore};
     use parrot_orchestration_core::MediaValue;
+
+    #[test]
+    fn poisoned_control_lock_is_recovered_without_panicking() {
+        let controls = Arc::new(Mutex::new(BTreeMap::<String, AgentActivityControl>::new()));
+        let poisoned = Arc::clone(&controls);
+        let join = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("test lock acquisition");
+            panic!("poison the control lock");
+        })
+        .join();
+        assert!(join.is_err());
+
+        let guard = lock_controls(&controls);
+        assert!(guard.is_empty());
+    }
 
     #[test]
     fn media_value_round_trips_without_losing_inline_bytes() {
