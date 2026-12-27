@@ -1677,7 +1677,95 @@ pub struct DecisionMetricsSnapshot {
     pub latency_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionHealthPolicy {
+    /// Rates use parts per million and avoid floating point policy decisions.
+    pub max_unknown_rate_ppm: u64,
+    pub max_conflict_rate_ppm: u64,
+    pub max_budget_rate_ppm: u64,
+    pub max_external_unknown_rate_ppm: u64,
+    pub max_average_latency_ms: u64,
+    pub max_external_average_latency_us: u64,
+}
+
+impl Default for DecisionHealthPolicy {
+    fn default() -> Self {
+        Self {
+            max_unknown_rate_ppm: 100_000,
+            max_conflict_rate_ppm: 100_000,
+            max_budget_rate_ppm: 10_000,
+            max_external_unknown_rate_ppm: 100_000,
+            max_average_latency_ms: 1_000,
+            max_external_average_latency_us: 500_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DecisionHealthStatus {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionHealthSnapshot {
+    pub status: DecisionHealthStatus,
+    pub metrics: DecisionMetricsSnapshot,
+    pub external: ExternalFactMetricsSnapshot,
+    pub reasons: Vec<String>,
+}
+
 impl DecisionMetrics {
+    /// Produce a bounded-cardinality readiness result from a single metric view.
+    pub fn health(&self, policy: &DecisionHealthPolicy) -> DecisionHealthSnapshot {
+        let metrics = self.snapshot();
+        let external = self.external_snapshot();
+        let mut reasons = Vec::new();
+        let rate = |value: u64, total: u64| -> u64 {
+            if total == 0 {
+                0
+            } else {
+                value.saturating_mul(1_000_000).saturating_div(total)
+            }
+        };
+        if rate(metrics.unknowns, metrics.evaluations) > policy.max_unknown_rate_ppm {
+            reasons.push("decision unknown rate exceeded".into());
+        }
+        if rate(metrics.conflicts, metrics.evaluations) > policy.max_conflict_rate_ppm {
+            reasons.push("decision conflict rate exceeded".into());
+        }
+        if rate(metrics.budget_exceeded, metrics.evaluations) > policy.max_budget_rate_ppm {
+            reasons.push("decision budget rate exceeded".into());
+        }
+        if rate(external.unknowns, external.calls) > policy.max_external_unknown_rate_ppm {
+            reasons.push("external fact unknown rate exceeded".into());
+        }
+        if metrics.evaluations > 0
+            && metrics.latency_ms.saturating_div(metrics.evaluations)
+                > policy.max_average_latency_ms
+        {
+            reasons.push("decision average latency exceeded".into());
+        }
+        if external.calls > 0
+            && external.latency_us.saturating_div(external.calls)
+                > policy.max_external_average_latency_us
+        {
+            reasons.push("external fact average latency exceeded".into());
+        }
+        let status = if reasons.is_empty() {
+            DecisionHealthStatus::Ready
+        } else {
+            DecisionHealthStatus::NotReady
+        };
+        DecisionHealthSnapshot {
+            status,
+            metrics,
+            external,
+            reasons,
+        }
+    }
+
     pub fn external_snapshot(&self) -> ExternalFactMetricsSnapshot {
         ExternalFactMetricsSnapshot {
             calls: self.fact_calls.load(Ordering::Relaxed),
@@ -4261,6 +4349,38 @@ mod tests {
         assert_eq!(sample.unknowns, 1);
         assert_eq!(sample.budget_exceeded, 1);
         assert_eq!(sample.latency_ms, u64::MAX);
+    }
+
+    #[test]
+    fn health_snapshot_uses_integer_rates_and_stable_reasons() {
+        let metrics = DecisionMetrics::default();
+        for _ in 0..2 {
+            metrics.record_outcome(&DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::Other("test".into()),
+                retryable: true,
+                explanation: "test".into(),
+                input_digest: None,
+                snapshot_id: None,
+            }));
+        }
+        metrics.record_outcome(&DecisionOutcome::Decided {
+            result: DecisionResult {
+                output: OrchestrationValue::Null,
+                explanation: DecisionExplanation {
+                    matched: Vec::new(),
+                    evaluated_rules: Vec::new(),
+                    policy_version: "v1".into(),
+                },
+            },
+            actions: Vec::new(),
+        });
+        let health = metrics.health(&DecisionHealthPolicy {
+            max_unknown_rate_ppm: 500_000,
+            ..DecisionHealthPolicy::default()
+        });
+        assert_eq!(health.status, DecisionHealthStatus::NotReady);
+        assert_eq!(health.reasons, vec!["decision unknown rate exceeded"]);
+        assert_eq!(health.metrics.evaluations, 3);
     }
 
     #[test]
