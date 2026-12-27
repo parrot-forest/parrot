@@ -126,6 +126,19 @@ def scheme(args, env, root, index):
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
 
 
+def temporal(args, env, root, index):
+    cmd = [args.server, str(root / "store"), "127.0.0.1:0",
+           "company-orchestration-fixture", "runtime-a", "tenant-a", ""]
+    roles = {}
+    for n, role in enumerate(("apply", "recover")):
+        with service(cmd, env, root / f"{role}.log", "READY") as endpoint:
+            roles[role] = run(
+                args, env, endpoint, "PARROT_TEMPORAL_ENDPOINT", {"PARROT_TEMPORAL_ROLE": role},
+                "tests::temporal_handoff_after_lost_commit_ack",
+                "TEMPORAL_FINISHED " + role, (index + n) % 2 == 0)
+    return dict(roles=roles, first_unknown=True, sequence=2, count=2, writers=2, winners=1)
+
+
 def audit(args, env, root, index):
     cmd = [args.server, str(root / "store"), "127.0.0.1:0",
            "company-orchestration-fixture", "runtime-a", "tenant-a", ""]
@@ -241,12 +254,12 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit", "actor", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "audit", "temporal", "actor", "fsm", "mcp"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
     parser.add_argument("--local-bin", type=Path, help="prebuilt test executable for this case")
-    parser.add_argument("--service-bin", type=Path, help="prebuilt durable_service for audit or FSM")
+    parser.add_argument("--service-bin", type=Path, help="prebuilt durable_service for audit, temporal, FSM or MCP")
     parser.add_argument("--image", required=True)
     parser.add_argument("--cycles", type=int, default=4)
     args = parser.parse_args()
@@ -256,15 +269,16 @@ def main():
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "temporal": (temporal, AUDIT),
                        "actor": (actor, ACTOR), "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
-    if args.case in ("audit", "fsm", "mcp"):
+    if args.case in ("audit", "temporal", "fsm", "mcp"):
         contract = None
-        if args.service_bin is None or (args.case == "audit" and not args.local_bin):
+        if args.service_bin is None or (manifest == AUDIT and not args.local_bin):
             contract = build(AUDIT, "--test", "contract")
         args.server = args.service_bin or contract.parents[1] / "durable_service"
     elif args.service_bin:
-        parser.error("--service-bin applies only to audit, FSM or MCP")
-    args.exe = args.local_bin or (contract if args.case == "audit" else build(manifest, "--lib"))
+        parser.error("--service-bin applies only to audit, temporal, FSM or MCP")
+    args.exe = args.local_bin or (contract if manifest == AUDIT else build(manifest, "--lib"))
     print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"), image=args.image,
                           server_binary=hashlib.sha256(getattr(args, "server", args.exe).read_bytes()).hexdigest(),

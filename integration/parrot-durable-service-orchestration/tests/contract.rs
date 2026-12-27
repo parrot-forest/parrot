@@ -264,6 +264,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporal_handoff_after_lost_commit_ack() {
+        if let Ok(role) = std::env::var("PARROT_TEMPORAL_ROLE") {
+            let endpoint = std::env::var("PARROT_TEMPORAL_ENDPOINT").unwrap();
+            temporal_handoff(&endpoint, &role).await;
+            println!("TEMPORAL_FINISHED {role}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for role in ["apply", "recover"] {
+            let (mut child, endpoint) = spawn_for_run(&root, "").await;
+            temporal_handoff(&endpoint, role).await;
+            stop(&mut child).await;
+        }
+    }
+
+    async fn temporal_handoff(endpoint: &str, role: &str) {
+        use parrot_decision_core::{
+            AsyncTemporalStateStore, DecisionError, TemporalRule, TemporalState,
+        };
+        use parrot_decision_runtime::DurableTemporalStateStore;
+        let open = |addr: &str| {
+            DurableTemporalStateStore::new(audit_client(addr), TENANT, "checkout:v2").unwrap()
+        };
+        let key = "offer:customer-1";
+        let rule = TemporalRule {
+            valid_from: Some(100),
+            valid_until: Some(500),
+            cooldown_ms: Some(50),
+            max_count: Some(2),
+        };
+        let mut first = TemporalState::default();
+        assert!(rule.apply(&mut first, 100).unwrap());
+        let store = open(endpoint);
+        if role == "apply" {
+            assert_eq!(store.load(key).await.unwrap(), None);
+            let (proxy, lost) = lose_commit_ack(endpoint.to_owned(), 1).await;
+            let result = open(&proxy).compare_and_set(key, 0, first).await;
+            let request = tokio::time::timeout(Duration::from_secs(5), lost)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, Err(DecisionError::OutcomeUnknown {
+                operation_id: Some(id), retryable: false, ..
+            }) if id == request));
+            return;
+        }
+        assert_eq!(role, "recover");
+        let mut state = store.load(key).await.unwrap().unwrap();
+        assert_eq!(state, first);
+        assert!(!store.compare_and_set(key, 0, first.clone()).await.unwrap());
+        assert!(!rule.apply(&mut state, 149).unwrap());
+        assert_eq!(state, first);
+        assert!(rule.apply(&mut state, 150).unwrap());
+        let rival = open(endpoint);
+        let (left, right) = tokio::join!(
+            store.compare_and_set(key, 1, state.clone()),
+            rival.compare_and_set(key, 1, state.clone())
+        );
+        assert_ne!(left.unwrap(), right.unwrap());
+        assert_eq!(rival.load(key).await.unwrap(), Some(state.clone()));
+        assert_eq!((state.sequence, state.count), (2, 2));
+        assert!(!rule.admit(&state, 200).unwrap());
+    }
+
+    #[tokio::test]
     async fn signed_export_handoff_after_lost_cursor_ack() {
         const ROLE: &str = "PARROT_AUDIT_ROLE";
         if let Ok(role) = std::env::var(ROLE) {

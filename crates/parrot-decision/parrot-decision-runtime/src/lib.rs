@@ -28,9 +28,11 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 
 mod durable_audit;
+mod durable_temporal;
 pub use durable_audit::{
     DecisionAuditVerifier, DurableDecisionAuditCursorStore, DurableDecisionAuditPublisher,
 };
+pub use durable_temporal::DurableTemporalStateStore;
 
 static FILE_AUDIT_NONCE: AtomicU64 = AtomicU64::new(0);
 static FILE_CURSOR_NONCE: AtomicU64 = AtomicU64::new(0);

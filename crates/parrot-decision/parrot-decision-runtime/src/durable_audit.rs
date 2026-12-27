@@ -62,7 +62,7 @@ impl<V: DecisionAuditVerifier> DecisionAuditVerifier for BTreeMap<String, V> {
     }
 }
 
-fn storage_key(prefix: &str, fields: &[&str]) -> Result<String, Error> {
+pub(super) fn storage_key(prefix: &str, fields: &[&str]) -> Result<String, Error> {
     let key = serde_json::to_vec(fields).map_err(|e| Error::Decode(e.to_string()))?;
     let hash: String = digest(&SHA256, &key)
         .as_ref()
@@ -73,6 +73,32 @@ fn storage_key(prefix: &str, fields: &[&str]) -> Result<String, Error> {
 }
 
 const CURSOR_FLOW: &str = "decision-audit-cursor";
+
+pub(super) fn state_checkpoint(
+    flow: &str,
+    key: &str,
+    revision: u64,
+    payload: String,
+) -> RunCheckpoint {
+    RunCheckpoint {
+        run_id: key.into(),
+        flow_id: flow.into(),
+        flow_version: 1,
+        state: RunState::new(OrchestrationValue::Text(payload)),
+        checkpoint_version: revision,
+        fencing_token: revision,
+        output: None,
+        steps: 0,
+        completed: false,
+        input: None,
+        pending: Default::default(),
+        completed_nodes: Default::default(),
+        terminal: Vec::new(),
+        events: Vec::new(),
+        active_nodes: Vec::new(),
+        status: CheckpointStatus::Paused,
+    }
+}
 
 /// A bounded, versioned checkpoint per (tenant, consumer, source run).
 /// Use a tenant-scoped store accepting multiple run ids. Consumers sharing
@@ -116,24 +142,7 @@ impl<S: CheckpointStore + AtomicDurableStore> DurableDecisionAuditCursorStore<S>
         position: &Option<EventCursor>,
     ) -> Result<RunCheckpoint, Error> {
         let payload = serde_json::to_string(position).map_err(|e| Error::Decode(e.to_string()))?;
-        Ok(RunCheckpoint {
-            run_id: key.into(),
-            flow_id: CURSOR_FLOW.into(),
-            flow_version: 1,
-            state: RunState::new(OrchestrationValue::Text(payload)),
-            checkpoint_version: revision,
-            fencing_token: revision,
-            output: None,
-            steps: 0,
-            completed: false,
-            input: None,
-            pending: Default::default(),
-            completed_nodes: Default::default(),
-            terminal: Vec::new(),
-            events: Vec::new(),
-            active_nodes: Vec::new(),
-            status: CheckpointStatus::Paused,
-        })
+        Ok(state_checkpoint(CURSOR_FLOW, key, revision, payload))
     }
 
     async fn snapshot(&self, key: &str, run: &str) -> Result<(u64, Option<EventCursor>), Error> {
