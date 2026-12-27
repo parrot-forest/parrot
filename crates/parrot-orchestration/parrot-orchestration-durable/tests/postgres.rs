@@ -1,5 +1,8 @@
 #![cfg(feature = "postgres")]
 
+#[path = "postgres/handoff.rs"]
+mod handoff;
+
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
 use parrot_orchestration_durable::service::{
