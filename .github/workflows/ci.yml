@@ -45,6 +45,7 @@ jobs:
           python3 -B -O -m unittest discover -s scripts/tests -p test_project_inputs.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -m unittest discover -s tools/tests -p test_progress_tracker_http.py -v
+          python3 -B -m unittest discover -s tools/tests -p test_orchestration_soak_audit.py -v
           python3 -B -O -m unittest discover -s scripts/tests -p test_linux_core_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_cross_host_results.py -v
           python3 -B -m unittest discover -s scripts/tests -p test_list_compiled_tests.py -v
