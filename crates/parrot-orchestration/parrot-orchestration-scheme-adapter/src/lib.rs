@@ -1383,7 +1383,25 @@ impl FileSchemeContinuationStore {
                                 .is_some_and(|age| age > self.stale_lock_after)
                         });
                     if stale {
-                        let _ = fs::remove_file(&path);
+                        // Claim the stale path with an atomic rename before
+                        // removing it. A direct remove can race a replacement
+                        // owner that created a fresh lock after the stale
+                        // probe and delete that owner's lock.
+                        let reclaim = path.with_extension(format!(
+                            "lock.reclaim-{}-{}",
+                            std::process::id(),
+                            CONTINUATION_LOCK_NONCE.fetch_add(1, Ordering::Relaxed)
+                        ));
+                        match fs::rename(&path, &reclaim) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(reclaim);
+                                continue;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
                     } else {
                         thread::sleep(Duration::from_millis(10));
                     }
@@ -1401,6 +1419,8 @@ struct FileContinuationLock {
     path: PathBuf,
     token: String,
 }
+
+static CONTINUATION_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for FileContinuationLock {
     fn drop(&mut self) {
@@ -2072,6 +2092,36 @@ mod tests {
         };
         drop(guard);
         assert!(path.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_continuation_lock_is_reclaimed_by_atomic_rename() {
+        let root = std::env::temp_dir().join(format!(
+            "parrot-scheme-stale-lock-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let store = FileSchemeContinuationStore::new_in_namespace(&root, "tenant")
+            .with_stale_lock_after(Duration::from_millis(1));
+        let path = store.path_for("stale").with_extension("lock");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&ContinuationLockRecord {
+                owner_pid: std::process::id().saturating_add(1_000_000),
+                token: "dead-owner".into(),
+                created_unix_ms: now_unix_ms().saturating_sub(100),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let guard = store.lock("stale").expect("stale lock should be reclaimed");
+        let current: ContinuationLockRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_ne!(current.token, "dead-owner");
+        drop(guard);
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(root);
     }
 }
