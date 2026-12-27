@@ -318,6 +318,7 @@ impl HumanTaskNode {
 pub struct SubflowNode {
     runtime: Arc<WorkflowRuntime>,
     relationships: Option<Arc<dyn SubflowStore>>,
+    versions: Option<Arc<WorkflowVersionRegistry>>,
 }
 
 impl SubflowNode {
@@ -325,11 +326,20 @@ impl SubflowNode {
         Self {
             runtime,
             relationships: None,
+            versions: None,
         }
     }
 
     pub fn with_relationship_store(mut self, store: Arc<dyn SubflowStore>) -> Self {
         self.relationships = Some(store);
+        self
+    }
+
+    /// Binds a version registry used to resolve the exact child workflow
+    /// declared by a lowered `SubflowSpec`. The fallback runtime remains
+    /// available for legacy graphs whose node config has no target identity.
+    pub fn with_version_registry(mut self, registry: Arc<WorkflowVersionRegistry>) -> Self {
+        self.versions = Some(registry);
         self
     }
 }
@@ -347,11 +357,12 @@ impl NodeExecutor for SubflowNode {
 
     async fn execute_with_cancel(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let child_run_id = format!("{}/subflow/{}", context.run_id, context.node_id);
+        let (child_runtime, child_input) = self.resolve_target(node, &context).await?;
         let mut relationship = SubflowRecord {
             parent_run_id: context.run_id.clone(),
             parent_node_id: context.node_id.clone(),
@@ -362,21 +373,58 @@ impl NodeExecutor for SubflowNode {
             result: None,
         };
         if let Some(store) = &self.relationships {
+            let previously_admitted = store
+                .get(&child_run_id)
+                .await
+                .map_err(NodeError::Failed)?
+                .is_some();
             relationship = store.admit(relationship).await.map_err(NodeError::Failed)?;
-            if relationship.status == SubflowStatus::Completed {
-                if let Some(output) = relationship.result.clone() {
+            match relationship.status {
+                SubflowStatus::Completed => {
+                    let Some(output) = relationship.result.clone() else {
+                        return Err(NodeError::Failed(
+                            "completed subflow record has no result".into(),
+                        ));
+                    };
                     return Ok(NodeOutcome::Completed {
                         output,
                         state_patch: None,
                     });
                 }
+                SubflowStatus::Failed => {
+                    return Ok(NodeOutcome::Failed(
+                        parrot_orchestration_core::NodeFailure {
+                            code: "workflow.subflow.failed".into(),
+                            message: relationship
+                                .error
+                                .unwrap_or_else(|| "child workflow failed".into()),
+                            retryable: false,
+                        },
+                    ));
+                }
+                SubflowStatus::Cancelled => return Ok(NodeOutcome::Cancelled),
+                SubflowStatus::Running if previously_admitted => {
+                    if relationship.parent_budget_version != context.state.version
+                        || relationship.result.is_some()
+                        || relationship.error.is_some()
+                    {
+                        return Err(NodeError::Failed(
+                            "running subflow record has inconsistent terminal fields".into(),
+                        ));
+                    }
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id: child_run_id,
+                        reason: "child workflow is already running and requires reconciliation"
+                            .into(),
+                    });
+                }
+                SubflowStatus::Running => {}
             }
         }
-        let result = self
-            .runtime
+        let result = child_runtime
             .run_with_cancel_and_context(
                 child_run_id.clone(),
-                context.input,
+                child_input,
                 cancellation,
                 context.budget,
                 RunContextOverrides {
@@ -393,12 +441,13 @@ impl NodeExecutor for SubflowNode {
         let result = match result {
             Ok(result) => {
                 if let Some(store) = &self.relationships {
-                    let _ = store
+                    store
                         .apply_completion(SubflowCompletionCommand::Completed {
                             child_run_id: child_run_id.clone(),
                             result: result.output.clone(),
                         })
-                        .await;
+                        .await
+                        .map_err(NodeError::Failed)?;
                 }
                 result
             }
@@ -415,7 +464,10 @@ impl NodeExecutor for SubflowNode {
                             error: error.to_string(),
                         }
                     };
-                    let _ = store.apply_completion(command).await;
+                    store
+                        .apply_completion(command)
+                        .await
+                        .map_err(NodeError::Failed)?;
                 }
                 return if matches!(error, RuntimeError::Cancelled(_)) {
                     Err(NodeError::Cancelled)
@@ -428,6 +480,53 @@ impl NodeExecutor for SubflowNode {
             output: result.output,
             state_patch: None,
         })
+    }
+}
+
+impl SubflowNode {
+    async fn resolve_target(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+    ) -> Result<(Arc<WorkflowRuntime>, OrchestrationValue), NodeError> {
+        let OrchestrationValue::Map(config) = &node.config else {
+            return Ok((self.runtime.clone(), context.input.clone()));
+        };
+        let Some(OrchestrationValue::Text(workflow_id)) = config.get("workflow_id") else {
+            return Ok((self.runtime.clone(), context.input.clone()));
+        };
+        let Some(OrchestrationValue::Text(version_text)) = config.get("workflow_version") else {
+            return Err(NodeError::NonRetryable(
+                "subflow workflow_version is missing".into(),
+            ));
+        };
+        let workflow_version = version_text.parse::<u64>().map_err(|_| {
+            NodeError::NonRetryable("subflow workflow_version is not a valid integer".into())
+        })?;
+        let runtime = if let Some(registry) = &self.versions {
+            registry
+                .resolve(workflow_id, workflow_version)
+                .await
+                .ok_or_else(|| {
+                    NodeError::NonRetryable(format!(
+                        "subflow target {workflow_id}@{workflow_version} is not registered"
+                    ))
+                })?
+        } else {
+            if self.runtime.definition().id != *workflow_id
+                || self.runtime.definition().version != workflow_version
+            {
+                return Err(NodeError::NonRetryable(format!(
+                    "subflow target {workflow_id}@{workflow_version} does not match bound runtime"
+                )));
+            }
+            self.runtime.clone()
+        };
+        let input = match config.get("input") {
+            Some(OrchestrationValue::Null) | None => context.input.clone(),
+            Some(value) => value.clone(),
+        };
+        Ok((runtime, input))
     }
 }
 
@@ -816,6 +915,14 @@ impl WorkflowVersionRegistry {
         self.versions.read().await.get(&version).cloned()
     }
 
+    /// Resolves a child workflow by both logical id and immutable version.
+    /// Version alone is not sufficient because unrelated workflows can use
+    /// the same deployment number.
+    pub async fn resolve(&self, workflow_id: &str, version: u64) -> Option<Arc<WorkflowRuntime>> {
+        let workflow = self.versions.read().await.get(&version).cloned()?;
+        (workflow.definition().id == workflow_id).then_some(workflow)
+    }
+
     pub async fn register_migration(
         &self,
         migration: Arc<dyn WorkflowCheckpointMigration>,
@@ -1111,6 +1218,22 @@ pub fn workflow_registry_with_subflow_store(
         SUBFLOW,
         Arc::new(SubflowNode::new(subflow).with_relationship_store(relationships)),
     )
+}
+
+/// Builds a subflow registry that resolves the target `workflow_id` and
+/// `workflow_version` from a shared version registry. This keeps the parent
+/// graph immutable while allowing several deployed child versions to coexist.
+pub fn workflow_registry_with_subflow_version_registry(
+    activity: Arc<dyn NodeExecutor>,
+    fallback_subflow: Arc<WorkflowRuntime>,
+    versions: Arc<WorkflowVersionRegistry>,
+    relationships: Option<Arc<dyn SubflowStore>>,
+) -> NodeRegistry {
+    let mut node = SubflowNode::new(fallback_subflow).with_version_registry(versions);
+    if let Some(relationships) = relationships {
+        node = node.with_relationship_store(relationships);
+    }
+    workflow_registry(activity).with_executor(SUBFLOW, Arc::new(node))
 }
 
 fn now_unix_ms() -> u64 {
@@ -2113,5 +2236,150 @@ mod tests {
             relationship.result,
             Some(OrchestrationValue::text("nested"))
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn subflow_resolves_declared_version_and_input() {
+        let child_definition = |version| WorkflowDefinition {
+            id: "child-flow".into(),
+            version,
+            flow: FlowDefinition {
+                id: "child-flow".into(),
+                version,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("child", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let child_v1 = Arc::new(
+            WorkflowRuntime::new(child_definition(1), workflow_registry(Arc::new(Identity)))
+                .unwrap(),
+        );
+        let child_v2 = Arc::new(
+            WorkflowRuntime::new(child_definition(2), workflow_registry(Arc::new(Identity)))
+                .unwrap(),
+        );
+        let versions = Arc::new(WorkflowVersionRegistry::new());
+        versions.register(child_v1.clone()).await.unwrap();
+        versions.register(child_v2).await.unwrap();
+        let parent_definition = WorkflowDefinition {
+            id: "parent-versioned".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "parent-versioned".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node(
+                    "child",
+                    SUBFLOW,
+                    OrchestrationValue::Map(BTreeMap::from([
+                        ("workflow_id".into(), OrchestrationValue::text("child-flow")),
+                        ("workflow_version".into(), OrchestrationValue::text("2")),
+                        ("input".into(), OrchestrationValue::text("declared-input")),
+                    ])),
+                )],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let parent = WorkflowRuntime::new(
+            parent_definition,
+            workflow_registry_with_subflow_version_registry(
+                Arc::new(Identity),
+                child_v1,
+                versions,
+                None,
+            ),
+        )
+        .unwrap();
+        let result = parent
+            .run("versioned-parent", OrchestrationValue::text("parent-input"))
+            .await
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::text("declared-input"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn subflow_does_not_restart_an_existing_running_child() {
+        let child_definition = WorkflowDefinition {
+            id: "child-flow".into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: "child-flow".into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("child", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let child = Arc::new(
+            WorkflowRuntime::new(child_definition, workflow_registry(Arc::new(Identity))).unwrap(),
+        );
+        let relationships = Arc::new(parrot_workflow_core::MemorySubflowStore::default());
+        relationships
+            .admit(SubflowRecord {
+                parent_run_id: "parent-run".into(),
+                parent_node_id: "child".into(),
+                child_run_id: "parent-run/subflow/child".into(),
+                parent_budget_version: 0,
+                status: SubflowStatus::Running,
+                error: None,
+                result: None,
+            })
+            .await
+            .unwrap();
+        let subflow_node = SubflowNode::new(child).with_relationship_store(relationships);
+        let context = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant".into(),
+            run_id: "parent-run".into(),
+            node_id: "child".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            input: OrchestrationValue::text("input"),
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: Default::default(),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let outcome = subflow_node
+            .execute(&node("child", SUBFLOW, OrchestrationValue::Null), context)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            NodeOutcome::Unknown { operation_id, .. }
+                if operation_id == "parent-run/subflow/child"
+        ));
     }
 }
