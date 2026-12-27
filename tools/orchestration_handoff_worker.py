@@ -1,5 +1,7 @@
 """Bridge one isolated container's loopback test client to its private SSH socket."""
 import asyncio
+from contextlib import AsyncExitStack
+from functools import partial
 import hashlib
 import os
 from pathlib import Path
@@ -16,9 +18,9 @@ async def pump(reader, writer):
         writer.close()
 
 
-async def forward(reader, writer):
+async def forward(path, reader, writer):
     try:
-        upstream, tunnel = await asyncio.open_unix_connection("/link/service")
+        upstream, tunnel = await asyncio.open_unix_connection(path)
         try:
             await asyncio.gather(pump(reader, tunnel), pump(upstream, writer))
         finally:
@@ -30,10 +32,13 @@ async def forward(reader, writer):
 async def run(digest, variable, *args):
     if hashlib.sha256(Path("/worker").read_bytes()).hexdigest() != digest:
         raise RuntimeError("remote executable changed during the test")
-    async with await asyncio.start_server(forward, "127.0.0.1", 0) as server:
-        endpoint = "127.0.0.1:" + str(server.sockets[0].getsockname()[1])
-        child = await asyncio.create_subprocess_exec(
-            "/worker", *args, env={**os.environ, variable: endpoint})
+    async with AsyncExitStack() as stack:
+        env = dict(os.environ)
+        for name in variable.split(","):
+            handler = partial(forward, "/link/" + name)
+            server = await stack.enter_async_context(await asyncio.start_server(handler, "127.0.0.1", 0))
+            env[name] = "127.0.0.1:" + str(server.sockets[0].getsockname()[1])
+        child = await asyncio.create_subprocess_exec("/worker", *args, env=env)
         try:
             return await asyncio.wait_for(child.wait(), timeout=25)
         finally:

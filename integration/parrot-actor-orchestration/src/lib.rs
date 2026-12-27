@@ -12,13 +12,20 @@ mod tests {
         ExecutionProfile, NodeContext, NodeSpec, OrchestrationValue, RunState, SchemaDescriptor,
         SchemaKind, SchemaSource,
     };
-    use parrot_orchestration_durable::FileAtomicDurableStore;
+    use parrot_orchestration_durable::{
+        service::{
+            serve_tcp, DurableServiceClient, StoreBackedDurableService, TcpDurableServiceTransport,
+        },
+        FileAtomicDurableStore, FileDurableServiceStore,
+    };
     use parrot_orchestration_parrot_adapter::{
         ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
         ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamJournal, ActorStreamServer,
         ChannelStreamSink, StreamChunk, StreamSink, StreamSinkError,
     };
-    use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DurableNamespace, NodeError, NodeExecutor,
+    };
     use parrot_remote::{LocalLookup, NodeAddr, RemoteActorSystem, RemoteConfig};
     use std::any::Any;
     use std::fs::{self, OpenOptions};
@@ -103,9 +110,12 @@ mod tests {
         }
 
         async fn handle(&self, request: ActorNodeRequest) -> ActorResult<ActorNodeResponse> {
-            self.record(&request.operation_id).map_err(|error| {
+            let first = self.record(&request.operation_id).map_err(|error| {
                 ActorError::MessageHandlingError(format!("operation ledger: {error}"))
             })?;
+            if first && std::env::var_os("PARROT_ACTOR_DROP_RECEIPT").is_some() {
+                std::process::exit(71);
+            }
             Ok(ActorNodeResponse {
                 output: request.input,
             })
@@ -486,12 +496,22 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replay_child() {
+        if let Ok(role) = std::env::var("PARROT_ACTOR_HANDOFF_ROLE") {
+            handoff(&role).await;
+            println!("ACTOR_FINISHED {role}");
+            return;
+        }
         let Some(root) = std::env::var_os("PARROT_ACTOR_RECOVERY_ROOT").map(PathBuf::from) else {
             return;
         };
         let id: ActorStreamId =
             serde_json::from_slice(&fs::read(root.join("invocation.json")).unwrap()).unwrap();
         let store = journal(&root);
+        check_replay(store, id).await;
+        fs::write(root.join("recovered"), b"ok").unwrap();
+    }
+
+    async fn check_replay(store: ActorStreamJournal, id: ActorStreamId) {
         let source = store.progress(&id).await.unwrap();
         assert_eq!(source.next_sequence, 2);
         assert_eq!(
@@ -530,7 +550,67 @@ mod tests {
             .await
             .is_err());
         assert_eq!(audit.chunks.lock().unwrap().len(), 2);
-        fs::write(root.join("recovered"), b"ok").unwrap();
+    }
+
+    fn scope() -> DurableNamespace {
+        DurableNamespace::new("actor-federation", "remote-runtime", "tenant-a", "")
+    }
+
+    async fn handoff(role: &str) {
+        use parrot_orchestration_core::NodeOutcome;
+        let endpoint = std::env::var("PARROT_ACTOR_ENDPOINT").unwrap();
+        let journal_at = |addr: String| {
+            ActorStreamJournal::new(Arc::new(DurableServiceClient::new(
+                Arc::new(TcpDurableServiceTransport::new(addr)),
+                scope(),
+            )))
+        };
+        if role == "recover" {
+            let id =
+                serde_json::from_str(&std::env::var("PARROT_ACTOR_INVOCATION").unwrap()).unwrap();
+            check_replay(journal_at(endpoint), id).await;
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = source_for(5, endpoint.parse().unwrap(), root.path()).await;
+        let remote = source
+            .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+            .unwrap();
+        if role == "stream" {
+            let journal = journal_at(std::env::var("PARROT_ACTOR_JOURNAL").unwrap());
+            let sink = Arc::new(Consumer {
+                lose_close: true,
+                ..Default::default()
+            });
+            let consumer = sink.clone();
+            let adapter =
+                ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |id| {
+                    println!("INVOCATION {}", serde_json::to_string(id).unwrap());
+                    journal
+                        .subscribe(id.clone(), "primary", consumer.clone())
+                        .unwrap()
+                });
+            let mut ctx = context();
+            ctx.step_id = "durable-step".into();
+            let outcome = adapter.execute(&node(), ctx).await.unwrap();
+            assert!(
+                matches!(outcome, NodeOutcome::Unknown { reason, .. } if reason.contains("lost consumer close"))
+            );
+            assert_eq!(sink.chunks.lock().unwrap().len(), 2);
+        } else {
+            let outcome = ActorNodeAdapter::remote_tell(remote)
+                .execute(&node(), context())
+                .await
+                .unwrap();
+            match role {
+                "interrupt" => assert!(
+                    matches!(outcome, NodeOutcome::Unknown { operation_id, .. } if operation_id == "stable-run:stable-step")
+                ),
+                "receipt" => assert!(matches!(outcome, NodeOutcome::Completed { .. })),
+                _ => panic!("unexpected role"),
+            }
+        }
+        source.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -542,7 +622,22 @@ mod tests {
             return;
         };
         let ledger = PathBuf::from(ledger);
-        let state = journal(ledger.parent().unwrap());
+        let root = ledger.parent().unwrap();
+        let state = if std::env::var_os("PARROT_ACTOR_HANDOFF").is_some() {
+            let store = Arc::new(FileDurableServiceStore::new_scoped(
+                root.join("stream-store"),
+                &scope(),
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            println!("JOURNAL_READY {}", listener.local_addr().unwrap());
+            tokio::spawn(serve_tcp(
+                listener,
+                Arc::new(StoreBackedDurableService::new(store.clone(), scope())),
+            ));
+            ActorStreamJournal::new(store)
+        } else {
+            journal(root)
+        };
         let system = RemoteActorSystem::new(
             RemoteConfig::tcp(TARGET_ID, Some("127.0.0.1:0".parse().unwrap()))
                 .with_insecure_development(),
@@ -565,6 +660,8 @@ mod tests {
         )
         .unwrap();
         fs::rename(staging, ready).expect("publish target address");
+        println!("ACTOR_READY {}", system.local_addr().unwrap());
+        std::io::stdout().flush().unwrap();
         loop {
             if std::env::var_os("PARROT_ACTOR_FEDERATION_STOP").is_some() {
                 break;

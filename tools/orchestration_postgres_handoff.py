@@ -23,7 +23,9 @@ def ssh(args, *cmd, forwarding=None):
     command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "ConnectTimeout=10", "-p", str(args.port)]
     if forwarding:
-        command.extend(["-o", "ExitOnForwardFailure=yes", "-R", forwarding])
+        command.extend(["-o", "ExitOnForwardFailure=yes"])
+        for link in [forwarding] if isinstance(forwarding, str) else forwarding:
+            command.extend(["-R", link])
     return [*command, "--", args.host, shlex.join(cmd)]
 
 

@@ -16,6 +16,7 @@ from orchestration_postgres_handoff import remote, ssh
 WORKER = Path(__file__).with_name("orchestration_handoff_worker.py")
 SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
 AUDIT = "integration/parrot-durable-service-orchestration/Cargo.toml"
+ACTOR = "integration/parrot-actor-orchestration/Cargo.toml"
 TEST = "durable::federation::exact_recovery_after_lost_ack"
 SERVICE = "durable::service_restart_after_lost_ack"
 DEADLINE = "PARROT_SCHEME_FEDERATION_DEADLINE"
@@ -33,7 +34,7 @@ def build(manifest, *target):
 
 
 @contextmanager
-def service(cmd, env, log, marker):
+def service(cmd, env, log, marker, expected_exit=None):
     with log.open("wb") as out, subprocess.Popen(
             cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT) as child:
         def ready():
@@ -44,7 +45,10 @@ def service(cmd, env, log, marker):
         try:
             wait_until(ready, "service did not report its loopback port")
             yield ready().group(1)
-            if child.poll() is not None:
+            if expected_exit is not None:
+                if child.wait(timeout=5) != expected_exit:
+                    raise RuntimeError(log.read_text())
+            elif child.poll() is not None:
                 raise RuntimeError(log.read_text())
         finally:
             if child.poll() is None:
@@ -52,7 +56,7 @@ def service(cmd, env, log, marker):
                 child.wait(timeout=5)
 
 
-def on_remote(args, endpoint, variable, env, test):
+def on_remote(args, endpoints, env, test):
     link = remote(args, "mktemp", "-d", "/tmp/parrot-handoff.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-handoff\.[a-zA-Z0-9]{8}", link):
         raise RuntimeError("unexpected private forwarding directory")
@@ -60,30 +64,34 @@ def on_remote(args, endpoint, variable, env, test):
         options = [arg for k, v in env.items() for arg in ("-e", f"{k}={v}")]
         command = ssh(
             args, "docker", "run", "--rm", "--network", "none", "--read-only",
-            "--cap-drop=ALL", "--user", args.uid, "-i",
+            "--cap-drop=ALL", "--user", args.uid, "-i", "--tmpfs", "/tmp:rw,mode=1777,size=16m",
             "--mount", f"type=bind,source={link},target=/link,readonly",
             "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
             *options, "--entrypoint", "python3", args.image, "-B", "-",
-            args.digest, variable, *test, forwarding=f"{link}/service:{endpoint}")
+            args.digest, ",".join(endpoints), *test,
+            forwarding=[f"{link}/{key}:{addr}" for key, addr in endpoints.items()])
         return subprocess.run(command, input=WORKER.read_text(), text=True, timeout=40,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     finally:
-        remote(args, "rm", "-f", link + "/service")
+        remote(args, "rm", "-f", *(link + "/" + key for key in endpoints))
         remote(args, "rmdir", link)
 
 
-def run(args, env, endpoint, variable, settings, case, marker, away):
+def run(args, env, endpoint, variable, settings, case, marker, away, extra=None, output=None):
     test = ["--exact", case, "--nocapture"]
+    endpoints = {variable: endpoint, **(extra or {})}
     if away:
-        result = on_remote(args, endpoint, variable, settings, test)
+        result = on_remote(args, endpoints, settings, test)
     else:
         result = subprocess.run([args.exe, *test], text=True, timeout=30,
-                                env={**env, **settings, variable: endpoint},
+                                env={**env, **settings, **endpoints},
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
     if (result.returncode or result.stdout.splitlines().count(marker) != 1
             or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1):
         raise RuntimeError(f"{marker} missing or test failed: {result.stdout}")
+    if output is not None:
+        output.extend(result.stdout.splitlines())
     return "remote" if away else "local"
 
 
@@ -121,9 +129,48 @@ def audit(args, env, root, index):
     return dict(roles=roles, recovered_offset=2, final_offset=3, stale_rejected=True)
 
 
+def actor(args, env, root, index):
+    ledger = root / "operation-ledger"
+    config = {**env, "PARROT_ACTOR_HANDOFF": "1", "PARROT_ACTOR_FEDERATION_CHILD": "1",
+              "PARROT_ACTOR_FEDERATION_READY": str(root / "ready"),
+              "PARROT_ACTOR_FEDERATION_LEDGER": str(ledger)}
+    cmd = [args.exe, "--exact", "tests::actor_federation_child", "--nocapture"]
+    origin = index % 2 == 0
+    roles = {}
+
+    def execute(address, role, away, extra=None, **settings):
+        lines = []
+        roles[role] = run(args, env, address, "PARROT_ACTOR_ENDPOINT",
+                          {"PARROT_ACTOR_HANDOFF_ROLE": role, **settings},
+                          "tests::durable_replay_child", "ACTOR_FINISHED " + role,
+                          away, extra, lines)
+        return lines
+
+    def journal(log):
+        address, = re.findall(r"^JOURNAL_READY (127\.0\.0\.1:[0-9]+)$", log.read_text(), re.M)
+        return address
+
+    crash = {**config, "PARROT_ACTOR_DROP_RECEIPT": "1"}
+    with service(cmd, crash, root / "crash.log", "ACTOR_READY", expected_exit=71) as address:
+        execute(address, "interrupt", origin)
+    if ledger.read_text().splitlines() != ["stable-run:stable-step"]:
+        raise RuntimeError("missing durable effect after lost receipt")
+    with service(cmd, config, root / "live.log", "ACTOR_READY") as address:
+        execute(address, "receipt", not origin)
+        lines = execute(address, "stream", origin,
+                        {"PARROT_ACTOR_JOURNAL": journal(root / "live.log")})
+        invocation, = [line.split(" ", 1)[1] for line in lines if line.startswith("INVOCATION ")]
+    with service(cmd, config, root / "restart.log", "ACTOR_READY"):
+        execute(journal(root / "restart.log"), "recover", not origin,
+                PARROT_ACTOR_INVOCATION=invocation)
+    if ledger.read_text().splitlines() != ["stable-run:stable-step"]:
+        raise RuntimeError("operation id replay caused additional effects")
+    return dict(roles=roles, crash_exit=71, ledger_entries=1, replayed_sequences=[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "audit", "actor"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -139,6 +186,9 @@ def main():
         args.exe = build(AUDIT, "--test", "contract")
         args.server = args.exe.parents[1] / "durable_service"
         cycle = audit
+    elif args.case == "actor":
+        args.exe = build(ACTOR, "--lib")
+        cycle = actor
     else:
         args.exe = build(SCHEME, "--lib")
         cycle = scheme
