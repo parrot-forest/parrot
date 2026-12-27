@@ -89,13 +89,18 @@ impl FsmTemporalStateBridge {
         }
         let mut values = BTreeMap::from([(String::from("key"), OrchestrationValue::text(key))]);
         if let Some(expected_sequence) = expected_sequence {
+            let expected_sequence = i64::try_from(expected_sequence).map_err(|_| {
+                DecisionError::Temporal(
+                    "FSM temporal expected_sequence exceeds signed integer range".into(),
+                )
+            })?;
             values.insert(
                 "expected_sequence".into(),
-                OrchestrationValue::Integer(expected_sequence as i64),
+                OrchestrationValue::Integer(expected_sequence),
             );
         }
         if let Some(state) = state {
-            values.insert("state".into(), temporal_state_value(state));
+            values.insert("state".into(), temporal_state_value(state)?);
         }
         let input = to_tagged_json(&OrchestrationValue::Map(values))
             .map_err(|error| DecisionError::Temporal(error.to_string()))?;
@@ -248,25 +253,28 @@ impl AsyncTemporalStateStore for FsmTemporalStateBridge {
     }
 }
 
-fn temporal_state_value(state: &TemporalState) -> OrchestrationValue {
-    OrchestrationValue::Map(BTreeMap::from([
-        (
-            "sequence".into(),
-            OrchestrationValue::Integer(state.sequence as i64),
-        ),
-        (
-            "count".into(),
-            OrchestrationValue::Integer(state.count as i64),
-        ),
+fn temporal_state_value(state: &TemporalState) -> Result<OrchestrationValue, DecisionError> {
+    let integer = |name: &str, value: u64| {
+        i64::try_from(value)
+            .map(OrchestrationValue::Integer)
+            .map_err(|_| {
+                DecisionError::Temporal(format!(
+                    "FSM temporal state field {name} exceeds signed integer range"
+                ))
+            })
+    };
+    Ok(OrchestrationValue::Map(BTreeMap::from([
+        ("sequence".into(), integer("sequence", state.sequence)?),
+        ("count".into(), integer("count", state.count)?),
         (
             "last_event_at".into(),
             state
                 .last_event_at
-                .map_or(OrchestrationValue::Null, |value| {
-                    OrchestrationValue::Integer(value as i64)
-                }),
+                .map_or(Ok(OrchestrationValue::Null), |value| {
+                    integer("last_event_at", value)
+                })?,
         ),
-    ]))
+    ])))
 }
 
 fn parse_temporal_state(value: OrchestrationValue) -> Result<TemporalState, DecisionError> {
@@ -2143,6 +2151,79 @@ mod tests {
         assert_eq!(requests[0].metadata["replay_digest"], "run-replay-v1");
         assert_eq!(requests[1].operation, FsmOperation::Transition);
         assert_eq!(requests[1].metadata["expected_sequence"], 3);
+    }
+
+    #[tokio_orchestration::test]
+    async fn fsm_temporal_bridge_rejects_unsigned_values_that_do_not_fit_wire_integer() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_backend = calls.clone();
+        let backend = Arc::new(FnFsmBackend::new(move |_request: FsmRequest| {
+            let calls = calls_for_backend.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(FsmResponse {
+                    output: serde_json::json!({"$type":"bool","value":true}),
+                    operation_id: None,
+                    unknown: false,
+                    seed: None,
+                    samples: None,
+                    replay_digest: None,
+                })
+            }
+        })) as Arc<dyn FsmBackend>;
+        let bridge = FsmTemporalStateBridge::new(backend, "risk-machine", "definition-v2");
+        let context = parrot_decision_core::ProbabilityRequestContext::for_policy(
+            "risk-machine",
+            "definition-v2",
+            None,
+            1,
+        );
+        let too_large = i64::MAX as u64 + 1;
+        let error = bridge
+            .compare_and_set(
+                "risk",
+                too_large,
+                TemporalState {
+                    sequence: 1,
+                    count: 1,
+                    last_event_at: Some(1),
+                },
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DecisionError::Temporal(message)
+                if message.contains("expected_sequence exceeds signed integer range")
+        ));
+
+        for state in [
+            TemporalState {
+                sequence: too_large,
+                count: 1,
+                last_event_at: Some(1),
+            },
+            TemporalState {
+                sequence: 1,
+                count: too_large,
+                last_event_at: Some(1),
+            },
+            TemporalState {
+                sequence: 1,
+                count: 1,
+                last_event_at: Some(too_large),
+            },
+        ] {
+            let error = bridge
+                .compare_and_set("risk", 0, state, &context)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DecisionError::Temporal(message) if message.contains("exceeds signed integer range"))
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio_orchestration::test]
