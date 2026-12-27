@@ -80,8 +80,10 @@ impl DecisionNodeExecutor {
             _ => return Err(invalid("invalid probability seed")),
         };
         let samples = match config.get("max_samples") {
-            Some(Value::Integer(n)) => u32::try_from(*n).unwrap_or_default(),
-            _ => 0,
+            Some(Value::Integer(n)) if *n > 0 => {
+                u32::try_from(*n).map_err(|_| invalid("invalid probability max_samples"))?
+            }
+            _ => return Err(invalid("invalid probability max_samples")),
         };
         let max_samples = samples.min(context.budget.steps_remaining());
         if max_samples == 0 {

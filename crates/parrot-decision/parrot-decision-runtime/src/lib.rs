@@ -1984,6 +1984,70 @@ mod tests {
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn probability_node_rejects_malformed_max_samples_before_backend_admission() {
+        let invalid_values = [
+            OrchestrationValue::Integer(-1),
+            OrchestrationValue::Integer(0),
+            OrchestrationValue::Integer(i64::from(u32::MAX) + 1),
+            OrchestrationValue::Text("many".into()),
+            OrchestrationValue::Null,
+        ];
+        for value in invalid_values {
+            let backend = Arc::new(Ledger::default());
+            let executor = DecisionNodeExecutor::new(rules())
+                .unwrap()
+                .with_probability_backend(backend.clone());
+            let node = NodeSpec {
+                id: "risk".into(),
+                kind: DecisionProfile::StatelessProbabilistic.node_kind().into(),
+                version: "v1".into(),
+                input_schema: any_schema("input"),
+                output_schema: any_schema("output"),
+                config: OrchestrationValue::Map(BTreeMap::from([
+                    ("policy_id".into(), OrchestrationValue::text("policy")),
+                    ("max_samples".into(), value),
+                ])),
+                execution: ExecutionProfile::Inline,
+                timeout_ms: Some(1_000),
+                max_attempts: 1,
+                required_capabilities: CapabilitySet::default(),
+                metadata: BTreeMap::new(),
+            };
+            let context = NodeContext {
+                application_id: "decision-test".into(),
+                runtime_id: "inline".into(),
+                flow_version: 1,
+                tenant_id: "tenant-a".into(),
+                run_id: "run-invalid-samples".into(),
+                node_id: "risk".into(),
+                step_id: "step-invalid-samples".into(),
+                attempt: 1,
+                input: OrchestrationValue::Null,
+                state: RunState::new(OrchestrationValue::Null),
+                metadata: Metadata::new(),
+                capabilities: CapabilitySet::default(),
+                budget: BudgetSnapshot::new(10, 1_000),
+                trace: TraceContext {
+                    trace_id: "trace-invalid-samples".into(),
+                    span_id: "span-invalid-samples".into(),
+                    parent_span_id: None,
+                },
+                deadline_unix_ms: None,
+            };
+            let error = executor.execute(&node, context).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    NodeError::NonRetryable(ref message)
+                        if message == "probability backend failed: invalid probability max_samples"
+                ),
+                "unexpected admission error: {error:?}"
+            );
+            assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
     #[derive(Default)]
     struct Ledger {
         calls: AtomicU64,
