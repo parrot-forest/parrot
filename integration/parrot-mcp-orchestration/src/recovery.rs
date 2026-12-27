@@ -1,8 +1,9 @@
 use super::*;
 use parrot_agent_mcp::{McpSession, McpTransport, StreamableHttpTransport};
 use parrot_decision_core::{DecisionOutcome, FactGateway, ProviderFactGateway};
+use parrot_orchestration_durable::service::{DurableServiceClient, TcpDurableServiceTransport};
 use parrot_orchestration_durable::FileDurableServiceStore;
-use parrot_orchestration_runtime::DurableNamespace;
+use parrot_orchestration_runtime::{AtomicEventStore, DurableNamespace};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -13,7 +14,13 @@ const PHASE: &str = "PARROT_MCP_FACT_TEST_PHASE";
 
 async fn run_consumer(root: &Path, endpoint: &str, phase: &str) {
     let scope = DurableNamespace::new("decision", "test", "tenant-a", "run-1");
-    let events = Arc::new(FileDurableServiceStore::new_scoped(root, &scope));
+    let events: Arc<dyn AtomicEventStore> = match std::env::var("PARROT_MCP_JOURNAL") {
+        Ok(addr) => Arc::new(DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(addr)),
+            DurableNamespace::new("decision", "test", "tenant-a", ""),
+        )),
+        Err(_) => Arc::new(FileDurableServiceStore::new_scoped(root, &scope)),
+    };
     let rpc = endpoint.ends_with("/rpc");
     let transport: Box<dyn McpTransport> = if rpc {
         Box::new(StreamableHttpTransport::new(endpoint, None).unwrap())
@@ -173,6 +180,17 @@ async fn restart_queries_status_then_replays_offline() {
 
 #[tokio::test]
 async fn json_rpc_restart_queries_status_then_replays_offline() {
+    if std::env::var_os("PARROT_MCP_JOURNAL").is_some() {
+        let phase = std::env::var(PHASE).unwrap();
+        let endpoint = if phase == "offline" {
+            "http://127.0.0.1:1/rpc".to_owned()
+        } else {
+            format!("http://{}/rpc", std::env::var(ENDPOINT).unwrap())
+        };
+        run_consumer(Path::new("."), &endpoint, &phase).await;
+        println!("FINISHED {phase}");
+        return;
+    }
     if let Some(root) = std::env::var_os(ROOT) {
         let phase = std::env::var(PHASE).unwrap();
         run_consumer(Path::new(&root), &std::env::var(ENDPOINT).unwrap(), &phase).await;
@@ -182,6 +200,11 @@ async fn json_rpc_restart_queries_status_then_replays_offline() {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/rpc", listener.local_addr().unwrap());
+    let external = std::env::var_os("PARROT_MCP_HANDOFF_SERVER").is_some();
+    if external {
+        println!("RPC_READY {}", listener.local_addr().unwrap());
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    }
     let server = tokio::spawn(async move {
         let mut operation = None;
         for method in ["initialize", "notifications/initialized", "tools/call"]
@@ -229,6 +252,14 @@ async fn json_rpc_restart_queries_status_then_replays_offline() {
             .await;
         }
     });
+    if external {
+        tokio::time::timeout(Duration::from_secs(60), server)
+            .await
+            .unwrap()
+            .unwrap();
+        println!("RPC_VERIFIED customer_profile profile_status");
+        return;
+    }
     consumer(root.path(), &endpoint, "initial").await;
     consumer(root.path(), &endpoint, "recover").await;
     tokio::time::timeout(Duration::from_secs(5), server)

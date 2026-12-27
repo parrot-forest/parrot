@@ -18,6 +18,7 @@ SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
 AUDIT = "integration/parrot-durable-service-orchestration/Cargo.toml"
 ACTOR = "integration/parrot-actor-orchestration/Cargo.toml"
 FSM = "integration/parrot-fsm-process-orchestration/Cargo.toml"
+MCP = "integration/parrot-mcp-orchestration/Cargo.toml"
 TEST = "durable::federation::exact_recovery_after_lost_ack"
 SERVICE = "durable::service_restart_after_lost_ack"
 DEADLINE = "PARROT_SCHEME_FEDERATION_DEADLINE"
@@ -213,9 +214,34 @@ def fsm(args, env, root, index):
                 result="Unknown" if code == 71 else "committed")
 
 
+def mcp(args, env, root, index):
+    case = "recovery::json_rpc_restart_queries_status_then_replays_offline"
+    cmd = [args.exe, "--exact", case, "--nocapture"]
+    ledger = [args.server, str(root / "store"), "127.0.0.1:0", "decision", "test", "tenant-a", ""]
+    origin = index % 2 == 0
+    roles = {}
+    log = root / "rpc.log"
+
+    def execute(phase, away, rpc=None):
+        with service(ledger, env, root / f"{phase}.log", "READY") as store:
+            extra = {"PARROT_MCP_FACT_TEST_ENDPOINT": rpc} if rpc else None
+            roles[phase] = run(args, env, store, "PARROT_MCP_JOURNAL",
+                               {"PARROT_MCP_FACT_TEST_PHASE": phase}, case,
+                               "FINISHED " + phase, away, extra)
+
+    with service(cmd, {**env, "PARROT_MCP_HANDOFF_SERVER": "1"}, log,
+                 "RPC_READY", expected_exit=0) as rpc:
+        execute("initial", origin, rpc)
+        execute("recover", not origin, rpc)
+    if log.read_text().splitlines().count("RPC_VERIFIED customer_profile profile_status") != 1:
+        raise RuntimeError(log.read_text())
+    execute("offline", origin)
+    return dict(roles=roles, calls=["customer_profile", "profile_status"], version="profile-v3")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit", "actor", "fsm"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "audit", "actor", "fsm", "mcp"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -230,14 +256,14 @@ def main():
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
-                       "actor": (actor, ACTOR), "fsm": (fsm, FSM)}[args.case]
-    if args.case in ("audit", "fsm"):
+                       "actor": (actor, ACTOR), "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
+    if args.case in ("audit", "fsm", "mcp"):
         contract = None
         if args.service_bin is None or (args.case == "audit" and not args.local_bin):
             contract = build(AUDIT, "--test", "contract")
         args.server = args.service_bin or contract.parents[1] / "durable_service"
     elif args.service_bin:
-        parser.error("--service-bin applies only to audit or FSM")
+        parser.error("--service-bin applies only to audit, FSM or MCP")
     args.exe = args.local_bin or (contract if args.case == "audit" else build(manifest, "--lib"))
     print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"), image=args.image,
