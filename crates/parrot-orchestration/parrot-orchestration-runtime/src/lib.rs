@@ -1900,7 +1900,47 @@ where
                     message: e.to_string(),
                 })?
         {
-            return Ok(result);
+            // A resolution that made partial progress stores a checkpoint
+            // snapshot under its idempotency key so the same command can be
+            // retried safely. Only a completed checkpoint is a terminal
+            // idempotency result for the ordinary run path.
+            let terminal = match self.checkpoints.load(&result.run_id).await {
+                Ok(Some(checkpoint)) => checkpoint.completed,
+                Ok(None) => true,
+                Err(error) => {
+                    return Err(RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            };
+            if terminal {
+                return Ok(result);
+            }
+            if result.run_id != run_id {
+                return Err(RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "idempotency key belongs to another active run".into(),
+                });
+            }
+            match self.checkpoints.load(&result.run_id).await {
+                Ok(Some(checkpoint)) => {
+                    if let Some(error) = checkpoint_blocked_error(&checkpoint) {
+                        return Err(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+            return Err(RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: "idempotency key has an active non-terminal result".into(),
+            });
         }
         let Some(lease) =
             self.idempotency
@@ -2050,7 +2090,24 @@ where
                 message: error.to_string(),
             })?
         {
-            return Ok(result);
+            let checkpoint = self
+                .checkpoints
+                .load(&result.run_id)
+                .await
+                .map_err(|error| RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: error.to_string(),
+                })?;
+            if let Some(checkpoint) = checkpoint {
+                if checkpoint.completed {
+                    return Ok(result);
+                }
+                if let Some(error) = checkpoint_blocked_error(&checkpoint) {
+                    return Err(error);
+                }
+            } else {
+                return Ok(result);
+            }
         }
         let Some(lease) = self
             .idempotency
@@ -2135,6 +2192,37 @@ where
         {
             Ok(result) => result,
             Err(error) => {
+                if matches!(
+                    error,
+                    RuntimeError::Waiting { .. } | RuntimeError::Unknown { .. }
+                ) {
+                    if let Some(stop) = renewal_stop.as_ref() {
+                        stop.cancel();
+                    }
+                    let progress = self
+                        .checkpoints
+                        .load(&run_id)
+                        .await
+                        .map_err(|store_error| RuntimeError::NodeFailed {
+                            node: run_id.clone(),
+                            message: store_error.to_string(),
+                        })?
+                        .ok_or_else(|| RuntimeError::NodeFailed {
+                            node: run_id.clone(),
+                            message: "partial resolution did not leave a checkpoint".into(),
+                        })?;
+                    let progress_result = checkpoint_progress_result(progress);
+                    if let Err(store_error) =
+                        self.idempotency.put_lease(&lease, progress_result).await
+                    {
+                        let _ = self.idempotency.release_lease(&lease).await;
+                        return Err(RuntimeError::NodeFailed {
+                            node: run_id.clone(),
+                            message: store_error.to_string(),
+                        });
+                    }
+                    return Err(error);
+                }
                 if let Some(stop) = renewal_stop.as_ref() {
                     stop.cancel();
                 }
@@ -2171,6 +2259,46 @@ fn checkpoint_result(checkpoint: RunCheckpoint) -> Option<RunResult> {
         steps: checkpoint.steps,
         events: checkpoint.events,
     })
+}
+
+fn checkpoint_progress_result(checkpoint: RunCheckpoint) -> RunResult {
+    RunResult {
+        run_id: checkpoint.run_id,
+        output: checkpoint
+            .output
+            .unwrap_or_else(|| checkpoint.state.value.clone()),
+        state: checkpoint.state,
+        steps: checkpoint.steps,
+        events: checkpoint.events,
+    }
+}
+
+fn checkpoint_blocked_error(checkpoint: &RunCheckpoint) -> Option<RuntimeError> {
+    match &checkpoint.status {
+        CheckpointStatus::Waiting { node_id, wait } => Some(RuntimeError::Waiting {
+            node: node_id.clone(),
+            wait: wait.clone(),
+        }),
+        CheckpointStatus::Unknown {
+            node_id,
+            operation_id,
+            reason,
+        } => Some(RuntimeError::Unknown {
+            node: node_id.clone(),
+            operation_id: operation_id.clone(),
+            reason: reason.clone(),
+        }),
+        CheckpointStatus::InFlight { node_ids } => Some(RuntimeError::Unknown {
+            node: node_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| checkpoint.run_id.clone()),
+            operation_id: format!("{}:in-flight", checkpoint.run_id),
+            reason: "execution was interrupted before a durable result was recorded".into(),
+        }),
+        CheckpointStatus::Paused => Some(RuntimeError::Paused(checkpoint.run_id.clone())),
+        CheckpointStatus::InProgress | CheckpointStatus::Completed => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2911,6 +3039,28 @@ impl WorkerQueue for MemoryWorkerQueue {
 /// A production deployment should replace the stores with a DurableMultiWriter
 /// implementation while retaining this trait boundary.
 #[derive(Clone)]
+struct CheckpointStoreAdapter(Arc<dyn CheckpointStore>);
+
+#[async_trait]
+impl CheckpointStore for CheckpointStoreAdapter {
+    async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.0.load(run_id).await
+    }
+
+    async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+        self.0.save(checkpoint).await
+    }
+
+    async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
+        self.0.bind_run_tenant(run_id, tenant_id).await
+    }
+
+    async fn run_tenant(&self, run_id: &str) -> Result<Option<String>, DurableError> {
+        self.0.run_tenant(run_id).await
+    }
+}
+
+#[derive(Clone)]
 pub struct MemoryControlPlane {
     runtime: Arc<InlineRuntime>,
     checkpoints: Arc<dyn CheckpointStore>,
@@ -3294,45 +3444,49 @@ impl OrchestrationControlPlane for MemoryControlPlane {
                 idempotency_key,
             } => {
                 self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+                let scoped_key = scoped_idempotency_key(&envelope.tenant_id, &idempotency_key);
+                let durable = DurableRuntime::new(
+                    self.runtime.as_ref().clone(),
+                    Arc::new(CheckpointStoreAdapter(self.checkpoints.clone())),
+                    self.idempotency.clone(),
+                );
+                let outcome = durable
+                    .resolve(scoped_key, run_id.clone(), operation_id, output)
+                    .await;
+                let (status, event_sequence) = match outcome {
+                    Ok(result) => (RunStatus::Completed, result.events.len() as u64),
+                    Err(RuntimeError::Waiting { .. }) => {
+                        let checkpoint = self
+                            .checkpoints
+                            .load(&run_id)
+                            .await
+                            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+                            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                        (RunStatus::Waiting, checkpoint.events.len() as u64)
+                    }
+                    Err(RuntimeError::Unknown { .. }) => {
+                        let checkpoint = self
+                            .checkpoints
+                            .load(&run_id)
+                            .await
+                            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+                            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+                        (RunStatus::Unknown, checkpoint.events.len() as u64)
+                    }
+                    Err(error) => return Err(ControlPlaneError::Rejected(error.to_string())),
+                };
                 let checkpoint = self
                     .checkpoints
                     .load(&run_id)
                     .await
                     .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
                     .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
-                let result = self
-                    .runtime
-                    .resume_from_checkpoint_with_resolution_and_context(
-                        checkpoint,
-                        operation_id,
-                        output,
-                        &CancellationHandle::new(),
-                        true,
-                        self.checkpoints.clone(),
-                        Some(RunContextOverrides {
-                            tenant_id: envelope.tenant_id.clone(),
-                            ..RunContextOverrides::default()
-                        }),
-                    )
-                    .await
-                    .map_err(|error| ControlPlaneError::Rejected(error.to_string()))?;
-                self.idempotency
-                    .put(idempotency_key, result.clone())
-                    .await
-                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
                 CommandResult {
                     command_id: envelope.command_id.clone(),
                     run_id,
-                    status: RunStatus::Completed,
-                    checkpoint_version: self
-                        .checkpoints
-                        .load(&result.run_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|checkpoint| checkpoint.checkpoint_version)
-                        .unwrap_or(0),
-                    event_sequence: result.events.len() as u64,
+                    status,
+                    checkpoint_version: checkpoint.checkpoint_version,
+                    event_sequence,
                 }
             }
             RunCommand::AcceptExternalEvent { run_id, event } => {
@@ -5955,6 +6109,20 @@ mod tests {
         let checkpoint = checkpoints.load("multi-wait").await.unwrap().unwrap();
         assert_eq!(checkpoint.active_nodes.len(), 1);
         assert_eq!(checkpoint.active_nodes[0].node.id, "left");
+
+        // Retrying the same resolution command is idempotent even though the
+        // run remains blocked on its other active wait. It must report the
+        // remaining wait instead of re-validating the already resolved node.
+        let retry = durable
+            .resolve(
+                "resolve-right",
+                "multi-wait",
+                "right-wait",
+                OrchestrationValue::text("right"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(retry, RuntimeError::Waiting { node, .. } if node == "left"));
     }
 
     #[tokio_orchestration::test]
@@ -7030,6 +7198,88 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_control_plane_reports_partial_resolution_as_waiting() {
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("left"), node("right")], vec![]),
+            NodeRegistry::default().with_executor("replace", Arc::new(WaitOnBothNode)),
+        )
+        .unwrap();
+        let control = MemoryControlPlane::new(runtime);
+        control
+            .submit(CommandEnvelope {
+                command_id: "multi-wait-start".into(),
+                tenant_id: "tenant".into(),
+                actor_id: "test".into(),
+                trace: TraceContext::default(),
+                deadline_unix_ms: None,
+                command: RunCommand::Start(RunRequest {
+                    request_id: "multi-wait-request".into(),
+                    tenant_id: "tenant".into(),
+                    application_id: "app".into(),
+                    runtime_id: "runtime".into(),
+                    flow_id: "test".into(),
+                    flow_version: 1,
+                    run_id: Some("multi-wait-control".into()),
+                    input: OrchestrationValue::text("input"),
+                    metadata: BTreeMap::new(),
+                    trace: TraceContext::default(),
+                    deadline_unix_ms: None,
+                    budget: BudgetSnapshot::new(10, 10_000),
+                    capabilities: CapabilitySet::default(),
+                    priority: 0,
+                    idempotency_key: Some("multi-wait-start-idem".into()),
+                }),
+            })
+            .await
+            .unwrap();
+        let mut active = false;
+        for _ in 0..100 {
+            if control
+                .inspect("tenant", "multi-wait-control")
+                .await
+                .is_ok_and(|inspection| inspection.checkpoint.active_nodes.len() == 2)
+            {
+                active = true;
+                break;
+            }
+            tokio_orchestration::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(active, "both waits were not persisted");
+
+        let resolve = |command_id: &str| CommandEnvelope {
+            command_id: command_id.into(),
+            tenant_id: "tenant".into(),
+            actor_id: "test".into(),
+            trace: TraceContext::default(),
+            deadline_unix_ms: None,
+            command: RunCommand::Resolve {
+                run_id: "multi-wait-control".into(),
+                operation_id: "right-wait".into(),
+                output: OrchestrationValue::text("right"),
+                idempotency_key: "multi-wait-resolve-idem".into(),
+            },
+        };
+        let first = control
+            .submit(resolve("multi-wait-resolve-1"))
+            .await
+            .unwrap();
+        assert_eq!(first.status, RunStatus::Waiting);
+        let duplicate = control
+            .submit(resolve("multi-wait-resolve-2"))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status, RunStatus::Waiting);
+        let inspection = control
+            .inspect("tenant", "multi-wait-control")
+            .await
+            .unwrap();
+        assert_eq!(inspection.checkpoint.active_nodes.len(), 1);
+        assert_eq!(inspection.checkpoint.active_nodes[0].node.id, "left");
     }
 
     #[tokio_orchestration::test]
