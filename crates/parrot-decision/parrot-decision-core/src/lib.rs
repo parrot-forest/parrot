@@ -521,8 +521,16 @@ impl FactSnapshotStore for FileFactSnapshotStore {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UnknownReason {
-    MissingFact { name: String },
-    ExternalUnavailable { provider: String },
+    MissingFact {
+        name: String,
+    },
+    ExternalUnavailable {
+        provider: String,
+    },
+    ExternalOutcomeUnknown {
+        provider: String,
+        operation_id: Option<String>,
+    },
     DeadlineExceeded,
     BudgetExceeded,
     SchemaMismatch,
@@ -1230,6 +1238,7 @@ pub struct ProviderFactGateway<P> {
     capabilities: std::collections::BTreeSet<String>,
     cache: Arc<dyn FactCache>,
     cache_ttl_ms: u64,
+    metrics: Option<Arc<DecisionMetrics>>,
 }
 
 impl<P> ProviderFactGateway<P> {
@@ -1239,6 +1248,7 @@ impl<P> ProviderFactGateway<P> {
             capabilities: capabilities.into_iter().collect(),
             cache: Arc::new(InMemoryFactCache::default()),
             cache_ttl_ms: 30_000,
+            metrics: None,
         }
     }
 
@@ -1249,6 +1259,11 @@ impl<P> ProviderFactGateway<P> {
 
     pub fn with_cache_ttl_ms(mut self, cache_ttl_ms: u64) -> Self {
         self.cache_ttl_ms = cache_ttl_ms;
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<DecisionMetrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 }
@@ -1315,6 +1330,9 @@ where
             .then(|| self.cache.get(&request, request.now_unix_ms))
             .flatten()
         {
+            if let Some(metrics) = &self.metrics {
+                increment(&metrics.fact_cache_hits, 1);
+            }
             return match response.unknown {
                 Some(unknown) => DecisionOutcome::Unknown(unknown),
                 None => response.value.as_ref().map_or_else(
@@ -1341,7 +1359,31 @@ where
                 ),
             };
         }
-        match self.provider.fetch(request.clone()).await {
+        if let Some(metrics) = &self.metrics {
+            if use_cache {
+                increment(&metrics.fact_cache_misses, 1);
+            }
+        }
+        let start = self.metrics.as_ref().map(|_| std::time::Instant::now());
+        let response = self.provider.fetch(request.clone()).await;
+        if let (Some(metrics), Some(start)) = (&self.metrics, start) {
+            increment(&metrics.fact_calls, 1);
+            increment(
+                &metrics.fact_latency_us,
+                start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            );
+            if !matches!(
+                &response,
+                Ok(FactResponse {
+                    value: Some(_),
+                    unknown: None,
+                    ..
+                })
+            ) {
+                metrics.record_external_unknown();
+            }
+        }
+        match response {
             Ok(response) => {
                 if use_cache {
                     let _ = self.cache.put(
@@ -1376,6 +1418,23 @@ where
                     })
                 }
             }
+            Err(DecisionError::OutcomeUnknown {
+                reason,
+                retryable,
+                operation_id,
+            }) => unknown(
+                UnknownReason::ExternalOutcomeUnknown {
+                    provider: request.provider,
+                    operation_id,
+                },
+                retryable,
+                reason,
+            ),
+            Err(DecisionError::InvalidInput(_) | DecisionError::InvalidOutput(_)) => unknown(
+                UnknownReason::SchemaMismatch,
+                false,
+                "invalid external fact input or output".into(),
+            ),
             Err(error) => DecisionOutcome::Unknown(UnknownOutcome {
                 reason: UnknownReason::ExternalUnavailable {
                     provider: request.provider,
@@ -1590,6 +1649,20 @@ pub struct DecisionMetrics {
     budget_exceeded: AtomicU64,
     external_unknowns: AtomicU64,
     latency_ms: AtomicU64,
+    fact_calls: AtomicU64,
+    fact_latency_us: AtomicU64,
+    fact_cache_hits: AtomicU64,
+    fact_cache_misses: AtomicU64,
+}
+
+/// Cumulative provider completions, independent of rule evaluation and admission.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalFactMetricsSnapshot {
+    pub calls: u64,
+    pub unknowns: u64,
+    pub latency_us: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1605,6 +1678,16 @@ pub struct DecisionMetricsSnapshot {
 }
 
 impl DecisionMetrics {
+    pub fn external_snapshot(&self) -> ExternalFactMetricsSnapshot {
+        ExternalFactMetricsSnapshot {
+            calls: self.fact_calls.load(Ordering::Relaxed),
+            unknowns: self.external_unknowns.load(Ordering::Relaxed),
+            latency_us: self.fact_latency_us.load(Ordering::Relaxed),
+            cache_hits: self.fact_cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.fact_cache_misses.load(Ordering::Relaxed),
+        }
+    }
+
     /// Record actual rule executions. Hits and rejected cache bindings do not execute rules.
     pub fn record_evaluation(&self, result: &Result<DecisionResult, DecisionError>) {
         increment(&self.evaluations, 1);
@@ -3615,11 +3698,76 @@ mod tests {
     }
 
     #[test]
+    fn external_unknown_retains_operation_and_never_promotes_retry() {
+        struct Uncertain;
+        #[async_trait::async_trait]
+        impl ExternalFactProvider for Uncertain {
+            fn allows_gateway_cache(&self) -> bool {
+                false
+            }
+            async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError> {
+                if request.provider == "wrong" {
+                    return Err(DecisionError::InvalidInput("private metadata".into()));
+                }
+                Err(DecisionError::OutcomeUnknown {
+                    reason: "lost receipt".into(),
+                    retryable: false,
+                    operation_id: Some("original-operation".into()),
+                })
+            }
+        }
+        let metrics = Arc::new(DecisionMetrics::default());
+        let gateway = ProviderFactGateway::new(Arc::new(Uncertain), ["read".into()])
+            .with_metrics(metrics.clone());
+        let mut request = FactRequest {
+            provider: "risk".into(),
+            fact_name: "score".into(),
+            tenant_id: "tenant".into(),
+            request_id: "request".into(),
+            deadline: 10,
+            now_unix_ms: 10,
+            required_capability: "read".into(),
+            idempotency_key: "stable".into(),
+        };
+        let fetch = |r| futures::executor::block_on(gateway.fetch(r));
+        assert!(matches!(
+            fetch(request.clone()),
+            DecisionOutcome::Unknown(_)
+        ));
+        assert_eq!(
+            metrics.external_snapshot(),
+            ExternalFactMetricsSnapshot::default()
+        );
+        request.deadline += 1;
+        assert!(
+            matches!(fetch(request.clone()), DecisionOutcome::Unknown(UnknownOutcome {
+            reason: UnknownReason::ExternalOutcomeUnknown { provider, operation_id: Some(id) },
+            retryable: false, ..
+        }) if provider == "risk" && id == "original-operation")
+        );
+        request.provider = "wrong".into();
+        assert!(
+            matches!(fetch(request), DecisionOutcome::Unknown(UnknownOutcome {
+            reason: UnknownReason::SchemaMismatch, retryable: false, explanation, ..
+        }) if !explanation.contains("private metadata"))
+        );
+        let s = metrics.external_snapshot();
+        assert_eq!(
+            (s.calls, s.unknowns, s.cache_hits, s.cache_misses),
+            (2, 2, 0, 0)
+        );
+        assert_eq!(metrics.snapshot().external_unknowns, 2);
+        assert_eq!(metrics.snapshot().evaluations, 0);
+    }
+
+    #[test]
     fn fact_gateway_enforces_capability_deadline_and_idempotency() {
         let provider = Arc::new(TestFactProvider {
             calls: AtomicU64::new(0),
         });
-        let gateway = ProviderFactGateway::new(provider.clone(), ["facts.read".into()]);
+        let metrics = Arc::new(DecisionMetrics::default());
+        let gateway = ProviderFactGateway::new(provider.clone(), ["facts.read".into()])
+            .with_metrics(metrics.clone());
         let request = FactRequest {
             provider: "risk".into(),
             fact_name: "risk_score".into(),
@@ -3634,6 +3782,11 @@ mod tests {
         let second = futures::executor::block_on(gateway.fetch(request));
         assert!(matches!(first, DecisionOutcome::Decided { .. }));
         assert_eq!(first, second);
+        let s = metrics.external_snapshot();
+        assert_eq!(
+            (s.calls, s.cache_hits, s.cache_misses, s.unknowns),
+            (1, 1, 1, 0)
+        );
         assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
 
         let different_fact = futures::executor::block_on(gateway.fetch(FactRequest {
