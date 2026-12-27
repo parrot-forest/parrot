@@ -969,13 +969,13 @@ impl WorkflowVersionRegistry {
     }
 
     pub async fn get(&self, version: u64) -> Option<Arc<WorkflowRuntime>> {
-        self.versions
-            .read()
-            .await
+        let versions = self.versions.read().await;
+        let mut matches = versions
             .iter()
-            .find_map(|((_, candidate), workflow)| {
-                (*candidate == version).then_some(workflow.clone())
-            })
+            .filter(|((_, candidate), _)| *candidate == version)
+            .map(|(_, workflow)| workflow.clone());
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     /// Resolves a child workflow by both logical id and immutable version.
@@ -1863,6 +1863,7 @@ mod tests {
                 .id,
             "second-flow"
         );
+        assert!(registry.get(1).await.is_none());
         assert!(
             registry.register(first).await.is_err(),
             "duplicate logical id/version must be rejected"
