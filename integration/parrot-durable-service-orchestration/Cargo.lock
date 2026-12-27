@@ -282,7 +282,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "parrot-decision-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-decision-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-durable"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-orchestration-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-workflow-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
@@ -380,9 +380,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
 dependencies = [
  "unicode-ident",
 ]
