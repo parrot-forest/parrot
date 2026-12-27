@@ -866,9 +866,12 @@ pub struct WorkflowRuntime {
 /// Versioned workflow lookup used by long-running callers. A caller chooses
 /// the version at run admission, so a later deployment cannot silently change
 /// the graph for an existing run.
+type WorkflowVersionKey = (String, u64);
+type WorkflowVersionMap = Arc<RwLock<BTreeMap<WorkflowVersionKey, Arc<WorkflowRuntime>>>>;
+
 #[derive(Clone, Default)]
 pub struct WorkflowVersionRegistry {
-    versions: Arc<RwLock<std::collections::BTreeMap<u64, Arc<WorkflowRuntime>>>>,
+    versions: WorkflowVersionMap,
     migrations: WorkflowMigrationMap,
 }
 
@@ -901,10 +904,14 @@ impl WorkflowVersionRegistry {
 
     pub async fn register(&self, workflow: Arc<WorkflowRuntime>) -> Result<(), RuntimeError> {
         let version = workflow.definition().version;
+        let workflow_id = workflow.definition().id.clone();
         let mut versions = self.versions.write().await;
-        if versions.insert(version, workflow).is_some() {
+        if versions
+            .insert((workflow_id.clone(), version), workflow)
+            .is_some()
+        {
             return Err(RuntimeError::NodeFailed {
-                node: format!("workflow-version-{version}"),
+                node: format!("workflow-version-{workflow_id}@{version}"),
                 message: "workflow version already registered".into(),
             });
         }
@@ -912,15 +919,24 @@ impl WorkflowVersionRegistry {
     }
 
     pub async fn get(&self, version: u64) -> Option<Arc<WorkflowRuntime>> {
-        self.versions.read().await.get(&version).cloned()
+        self.versions
+            .read()
+            .await
+            .iter()
+            .find_map(|((_, candidate), workflow)| {
+                (*candidate == version).then_some(workflow.clone())
+            })
     }
 
     /// Resolves a child workflow by both logical id and immutable version.
     /// Version alone is not sufficient because unrelated workflows can use
     /// the same deployment number.
     pub async fn resolve(&self, workflow_id: &str, version: u64) -> Option<Arc<WorkflowRuntime>> {
-        let workflow = self.versions.read().await.get(&version).cloned()?;
-        (workflow.definition().id == workflow_id).then_some(workflow)
+        self.versions
+            .read()
+            .await
+            .get(&(workflow_id.to_owned(), version))
+            .cloned()
     }
 
     pub async fn register_migration(
@@ -1738,6 +1754,69 @@ mod tests {
         registry.register(workflow.clone()).await.unwrap();
         assert_eq!(registry.get(2).await.unwrap().definition().version, 2);
         assert!(registry.get(1).await.is_none());
+    }
+
+    #[tokio_orchestration::test]
+    async fn workflow_registry_allows_same_version_for_distinct_workflow_ids() {
+        let definition = |id: &str| WorkflowDefinition {
+            id: id.into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: id.into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes: vec![node("activity", ACTIVITY, OrchestrationValue::Null)],
+                transitions: Vec::new(),
+                policies: ExecutionPolicies::default(),
+            },
+            activities: Vec::new(),
+            timers: Vec::new(),
+            wait_events: Vec::new(),
+            human_tasks: Vec::new(),
+            subflows: Vec::new(),
+            compensation: BTreeMap::new(),
+        };
+        let first = Arc::new(
+            WorkflowRuntime::new(
+                definition("first-flow"),
+                workflow_registry(Arc::new(Identity)),
+            )
+            .unwrap(),
+        );
+        let second = Arc::new(
+            WorkflowRuntime::new(
+                definition("second-flow"),
+                workflow_registry(Arc::new(Identity)),
+            )
+            .unwrap(),
+        );
+        let registry = WorkflowVersionRegistry::default();
+        registry.register(first.clone()).await.unwrap();
+        registry.register(second.clone()).await.unwrap();
+        assert_eq!(
+            registry
+                .resolve("first-flow", 1)
+                .await
+                .unwrap()
+                .definition()
+                .id,
+            "first-flow"
+        );
+        assert_eq!(
+            registry
+                .resolve("second-flow", 1)
+                .await
+                .unwrap()
+                .definition()
+                .id,
+            "second-flow"
+        );
+        assert!(
+            registry.register(first).await.is_err(),
+            "duplicate logical id/version must be rejected"
+        );
     }
 
     struct BumpVersion;
