@@ -762,6 +762,9 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for PostgresAtomicDurableStore {
+    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+        Some(self)
+    }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         self.load_checkpoint(run_id).await
     }

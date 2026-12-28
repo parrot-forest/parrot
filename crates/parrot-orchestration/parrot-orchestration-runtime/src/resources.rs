@@ -167,7 +167,7 @@ pub(super) struct WaveBudget {
     pub dirty: bool,
     pub ledger: RunBudget,
     pub revision: u64,
-    pub durable: Option<(Arc<dyn CheckpointStore>, RunCheckpoint)>,
+    pub durable: Option<(Arc<CheckpointWriter>, RunCheckpoint)>,
 }
 
 impl WaveBudget {

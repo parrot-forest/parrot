@@ -1,0 +1,189 @@
+use super::*;
+
+fn runtime() -> InlineRuntime {
+    InlineRuntime::new(
+        "app",
+        "runtime",
+        flow(vec![node("payment")], vec![]),
+        NodeRegistry::default()
+            .with_executor("replace", Arc::new(MemoryNode::new(|ctx| Ok(ctx.input)))),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn checkpoint_and_durable_stream_have_identical_events() {
+    let store = Arc::new(MemoryAtomicDurableStore::default());
+    let result = runtime()
+        .run_with_checkpoint_store(
+            "order",
+            OrchestrationValue::Null,
+            &CancellationHandle::new(),
+            false,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    let cp = store.load("order").await.unwrap().unwrap();
+    assert_eq!(cp.events, result.events);
+    assert!(!cp.events.is_empty());
+    assert_eq!(store.events("order").await, result.events);
+}
+
+struct Delivery;
+impl OutboxProjection for Delivery {
+    fn project(
+        &self,
+        tenant: &str,
+        event: &OrchestrationEvent,
+    ) -> Result<Vec<OutboxRecord>, RuntimeError> {
+        Ok(if event.kind == EventKind::NodeCompleted {
+            vec![OutboxRecord {
+                outbox_id: event.event_id.clone(),
+                operation_id: event.step_id.clone().unwrap(),
+                tenant_id: tenant.into(),
+                payload: event.payload.clone().unwrap(),
+                attempts: 0,
+                delivered: false,
+            }]
+        } else {
+            vec![]
+        })
+    }
+}
+
+async fn order(
+    rt: &InlineRuntime,
+    store: Arc<dyn CheckpointStore>,
+) -> Result<RunResult, RuntimeError> {
+    rt.run_with_cancel_and_budget_context_and_checkpoint(
+        "order",
+        OrchestrationValue::text("paid"),
+        &CancellationHandle::new(),
+        false,
+        BudgetSnapshot::new(10, 5000),
+        RunContextOverrides {
+            tenant_id: "merchant".into(),
+            ..Default::default()
+        },
+        store,
+    )
+    .await
+}
+
+#[derive(Default)]
+struct LostAck(MemoryAtomicDurableStore);
+#[async_trait]
+impl CheckpointStore for LostAck {
+    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+        Some(self)
+    }
+    async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.0.load(id).await
+    }
+    async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
+        panic!("non-atomic save")
+    }
+}
+#[async_trait]
+impl AtomicDurableStore for LostAck {
+    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        let lose = !request.effects.is_empty();
+        self.0.commit(request).await?;
+        if lose {
+            return Err(DurableError::Unknown {
+                operation_id: "commit-42".into(),
+                reason: "disconnect".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn lost_commit_reply_recovers_from_cursor_without_duplicate_effect() {
+    let store = Arc::new(LostAck::default());
+    let bus = EventBus::default();
+    let mut observer = bus.subscribe();
+    let rt = runtime()
+        .with_outbox_projection(Arc::new(Delivery))
+        .with_event_bus(bus);
+    assert!(
+        matches!(order(&rt,store.clone()).await,Err(RuntimeError::Unknown{operation_id,..}) if operation_id=="commit-42")
+    );
+    let saved = store.load("order").await.unwrap().unwrap();
+    let mut visible = Vec::new();
+    while let Ok(ev) = observer.try_recv() {
+        visible.push(ev)
+    }
+    assert_eq!(visible, saved.events[..saved.events.len() - 1]);
+    let page = store
+        .0
+        .read_from("order", None, visible.len())
+        .await
+        .unwrap();
+    assert_eq!(page.events, visible);
+    let cursor = page.next.unwrap();
+    let result = rt
+        .resume_from_checkpoint(saved, &CancellationHandle::new(), false, store.clone())
+        .await
+        .unwrap();
+    let suffix = store.0.read_from("order", Some(&cursor), 20).await.unwrap();
+    assert_eq!(suffix.events, result.events[cursor.offset..]);
+    assert_eq!(store.0.pending_effects().await.len(), 1);
+    assert_eq!(store.0.events("order").await, result.events);
+}
+
+#[tokio::test]
+async fn failed_outbox_insertion_never_publishes_or_advances() {
+    let store = Arc::new(MemoryAtomicDurableStore::default());
+    let existing = OutboxRecord {
+        tenant_id: "merchant".into(),
+        outbox_id: "order:step:1:attempt:1:completed".into(),
+        operation_id: "unrelated".into(),
+        payload: OrchestrationValue::Null,
+        attempts: 0,
+        delivered: false,
+    };
+    store.enqueue(existing.clone()).await.unwrap();
+    let bus = EventBus::default();
+    let mut observer = bus.subscribe();
+    let rt = runtime()
+        .with_event_bus(bus)
+        .with_outbox_projection(Arc::new(Delivery));
+    assert!(order(&rt, store.clone()).await.is_err());
+    let cp = store.load("order").await.unwrap().unwrap();
+    assert!(matches!(cp.status, CheckpointStatus::InFlight { .. }));
+    let mut visible = Vec::new();
+    while let Ok(ev) = observer.try_recv() {
+        visible.push(ev)
+    }
+    assert_eq!(visible, cp.events);
+    assert_eq!(store.events("order").await, cp.events);
+    assert_eq!(store.pending_effects().await, vec![existing]);
+}
+
+#[tokio::test]
+async fn separate_sinks_and_legacy_outbox_are_rejected_before_start() {
+    let store = Arc::new(MemoryAtomicDurableStore::default());
+    let rt = runtime().with_event_store(Arc::new(MemoryEventStore::default()));
+    assert!(matches!(
+        order(&rt, store.clone()).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert!(store.load("order").await.unwrap().is_none());
+    let legacy = Arc::new(MemoryCheckpointStore::default());
+    assert!(matches!(
+        order(
+            &runtime().with_outbox_projection(Arc::new(Delivery)),
+            legacy.clone()
+        )
+        .await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert!(legacy.load("order").await.unwrap().is_none());
+    let result = order(&runtime().with_event_store(store.clone()), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.events, store.events("order").await);
+}

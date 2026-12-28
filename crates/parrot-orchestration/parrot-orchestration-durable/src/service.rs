@@ -367,6 +367,9 @@ impl<T> CheckpointStore for DurableServiceClient<T>
 where
     T: DurableServiceTransport + 'static,
 {
+    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+        Some(self)
+    }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         match self
             .request(DurableServiceOperation::CheckpointLoad {

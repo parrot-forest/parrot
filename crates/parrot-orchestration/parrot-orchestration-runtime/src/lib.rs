@@ -14,6 +14,9 @@ pub use authority::{
     AuthorityError, CapabilityAuthority, MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
 };
 mod command_journal;
+mod commit;
+pub use commit::OutboxProjection;
+use commit::{CheckpointWriter, RunEvents};
 mod resources;
 mod retry;
 pub use parrot_orchestration_core::ResourceCost;
@@ -527,6 +530,10 @@ impl RunCheckpoint {
 
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
+    /// A store exposing this capability owns both the event stream and the outbox.
+    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+        None
+    }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError>;
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError>;
 
@@ -1252,6 +1259,9 @@ impl MemoryAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for MemoryAtomicDurableStore {
+    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+        Some(self)
+    }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         Ok(self.checkpoint(run_id).await)
     }
@@ -2513,21 +2523,13 @@ fn make_checkpoint(
 }
 
 async fn persist_checkpoint(
-    store: &Arc<dyn CheckpointStore>,
+    store: &Arc<CheckpointWriter>,
     mut checkpoint: RunCheckpoint,
     revision: &mut u64,
 ) -> Result<(), RuntimeError> {
     let expected = *revision;
     checkpoint.checkpoint_version = expected.saturating_add(1);
-    let run_id = checkpoint.run_id.clone();
-    let fencing_token = checkpoint.fencing_token;
-    store
-        .compare_and_set_fenced(&run_id, expected, fencing_token, checkpoint)
-        .await
-        .map_err(|error| RuntimeError::NodeFailed {
-            node: "durable-checkpoint".into(),
-            message: error.to_string(),
-        })?;
+    store.persist(checkpoint, expected).await?;
     *revision = expected.saturating_add(1);
     Ok(())
 }
@@ -4077,6 +4079,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    outbox_projection: Option<Arc<dyn OutboxProjection>>,
     authority: Option<Arc<dyn CapabilityAuthority>>,
     start_digest: Option<[u8; 32]>,
     application_id: String,
@@ -4105,6 +4108,7 @@ impl InlineRuntime {
         Ok(Self {
             start_digest: None,
             authority: None,
+            outbox_projection: None,
             application_id: application_id.into(),
             runtime_id: runtime_id.into(),
             flow: Arc::new(flow),
@@ -4729,6 +4733,21 @@ impl InlineRuntime {
         budget_override: Option<BudgetSnapshot>,
         context_overrides: Option<RunContextOverrides>,
     ) -> Result<(RunResult, ResourceCost), RuntimeError> {
+        let atomic = checkpoint_store
+            .as_ref()
+            .is_some_and(|store| store.atomic_store().is_some());
+        if self.outbox_projection.is_some() && !atomic {
+            return Err(RuntimeError::InvalidInput(
+                "outbox projection requires an atomic checkpoint store".into(),
+            ));
+        }
+        if let (Some(cp), Some(stream)) = (&checkpoint_store, &self.event_store) {
+            if atomic && !std::ptr::addr_eq(Arc::as_ptr(cp), Arc::as_ptr(stream)) {
+                return Err(RuntimeError::InvalidInput(
+                    "separate event store conflicts with atomic checkpoint store".into(),
+                ));
+            }
+        }
         let budget_override = initial_checkpoint
             .as_ref()
             .and_then(|cp| cp.admission.as_ref().map(|a| a.budget.clone()))
@@ -4914,10 +4933,15 @@ impl InlineRuntime {
             .as_ref()
             .map(|checkpoint| checkpoint.terminal.clone())
             .unwrap_or_default();
-        let mut events = initial_checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.events.clone())
-            .unwrap_or_default();
+        let mut events = RunEvents {
+            atomic,
+            values: initial_checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.events.clone())
+                .unwrap_or_default(),
+        };
+        let checkpoint_store =
+            checkpoint_store.map(|s| Arc::new(CheckpointWriter::new(self, s, events.len())));
         let mut completed_nodes = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.completed_nodes.clone())
@@ -5876,7 +5900,7 @@ impl InlineRuntime {
                     None,
                 );
                 if let Err(error) = persist_checkpoint(store, cp, &mut checkpoint_revision).await {
-                    if recovering {
+                    if recovering || matches!(error, RuntimeError::Unknown { .. }) {
                         // A competing controller may already own the receipt.
                         return Err(error);
                     }
@@ -5975,7 +5999,7 @@ impl InlineRuntime {
                 output,
                 state,
                 steps,
-                events,
+                events: events.values,
             },
             usage,
         ))
@@ -6072,7 +6096,7 @@ impl InlineRuntime {
         cancellation: &CancellationHandle,
         deadline: Instant,
         budget: &mut WaveBudget,
-        events: &mut Vec<OrchestrationEvent>,
+        events: &mut RunEvents,
         recovered_codes: &[String],
     ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
         // Reserve before dispatch. A sibling's reservation or retry must never
@@ -6388,7 +6412,7 @@ impl InlineRuntime {
 
     async fn record_input(
         &self,
-        events: &mut Vec<OrchestrationEvent>,
+        events: &mut RunEvents,
         ctx: &NodeContext,
         id: String,
     ) -> Result<(), RuntimeError> {
@@ -6413,9 +6437,13 @@ impl InlineRuntime {
 
     async fn record(
         &self,
-        events: &mut Vec<OrchestrationEvent>,
+        events: &mut RunEvents,
         event: OrchestrationEvent,
     ) -> Result<(), RuntimeError> {
+        if events.atomic {
+            events.values.push(event);
+            return Ok(());
+        }
         if let Some(store) = &self.event_store {
             store
                 .append(event.clone())
@@ -6428,7 +6456,7 @@ impl InlineRuntime {
         if let Some(bus) = &self.event_bus {
             bus.publish(event.clone());
         }
-        events.push(event);
+        events.values.push(event);
         Ok(())
     }
 }
@@ -6599,6 +6627,7 @@ mod tests {
     }
 
     mod capability_tests;
+    mod commit_tests;
     mod retry_tests;
 
     struct FailingEventStore;

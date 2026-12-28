@@ -148,7 +148,7 @@ impl InlineRuntime {
         code: &str,
         deadline: Instant,
         budget: &mut WaveBudget,
-        events: &mut Vec<OrchestrationEvent>,
+        events: &mut RunEvents,
     ) -> Result<Option<Instant>, RuntimeError> {
         let policy = node.retry_policy()?;
         if !policy.permits(ctx.attempt, node.max_attempts, code)
@@ -188,7 +188,7 @@ impl InlineRuntime {
             return Ok(None);
         }
         if existing.is_some() {
-            if let Some(store) = &self.event_store {
+            if let Some(store) = self.event_store.as_ref().filter(|_| !events.atomic) {
                 let id = node_event_id(&ctx.step_id, ctx.attempt, "retry");
                 let ev = events
                     .iter()
