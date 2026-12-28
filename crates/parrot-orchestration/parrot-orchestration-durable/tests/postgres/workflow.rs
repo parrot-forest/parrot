@@ -1,6 +1,8 @@
 use super::*;
 #[path = "workflow/external.rs"]
 mod external;
+#[path = "workflow/wait_cancel.rs"]
+mod wait_cancel;
 use parrot_orchestration_core::{
     NodeContext, NodeOutcome, NodeSpec, SchemaDescriptor, SchemaKind, SchemaSource,
 };

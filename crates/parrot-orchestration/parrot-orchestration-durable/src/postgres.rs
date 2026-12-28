@@ -24,6 +24,7 @@ pub use production::{ProductionConfig, ProductionUsage};
 mod control;
 mod history;
 mod retention;
+mod wait_cancel;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
 pub use retention::{EventArchive, FileEventArchive};
@@ -896,6 +897,12 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for PostgresAtomicDurableStore {
+    async fn wait_cancelled(
+        &self,
+        active: &parrot_orchestration_runtime::ActiveNode,
+    ) -> Result<bool, DurableError> {
+        self.cancelled_attempt(active).await
+    }
     fn dispatch_queue(&self) -> Option<&dyn parrot_orchestration_runtime::DispatchQueue> {
         if self.local_dispatch {
             Some(self)
@@ -1734,6 +1741,15 @@ impl LeaseStore for PostgresAtomicDurableStore {
 impl TimerStore for PostgresAtomicDurableStore {
     async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
         self.check_run(&timer.run_id)?;
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        self.lock_run(&mut tx, &timer.run_id).await?;
+        let cancelled:bool=sqlx::query_scalar("select exists(select from orchestration_workflow_receipts
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='wait_cancel')")
+            .bind(&self.namespace.application_id).bind(&self.namespace.runtime_id).bind(&self.namespace.tenant_id)
+            .bind(&timer.run_id).fetch_one(&mut *tx).await.map_err(sql_error)?;
+        if cancelled {
+            return Err(DurableError::Fenced);
+        }
         sqlx::query(
             "insert into orchestration_timers
              (application_id, runtime_id, tenant_id, timer_id, run_id, due_unix_ms)
@@ -1745,7 +1761,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&timer.timer_id)
         .bind(timer.run_id)
         .bind(i64::try_from(timer.due_unix_ms).map_err(|_| DurableError::Conflict)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map(|_| ())
         .map_err(|error| {
@@ -1754,7 +1770,9 @@ impl TimerStore for PostgresAtomicDurableStore {
             } else {
                 self.write_error("schedule", &timer.timer_id, timer.due_unix_ms, error)
             }
-        })
+        })?;
+        self.finish_write(tx, "schedule", &timer.timer_id, timer.due_unix_ms)
+            .await
     }
 
     #[allow(deprecated)]

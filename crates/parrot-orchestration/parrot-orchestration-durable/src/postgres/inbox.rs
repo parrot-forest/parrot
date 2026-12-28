@@ -47,6 +47,13 @@ impl PostgresExternalEventInbox {
                 .lock_run(&mut tx, &ctx.run_id)
                 .await
                 .map_err(db)?;
+            let cancelled:bool=sqlx::query_scalar("select exists(select from orchestration_workflow_receipts
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='wait_cancel' and object_id=$5)")
+                .bind(&ns.application_id).bind(&ns.runtime_id).bind(tenant).bind(&ctx.run_id).bind(&ctx.step_id)
+                .fetch_one(&mut *tx).await.map_err(db)?;
+            if cancelled {
+                return Err("cancelled workflow event wait".into());
+            }
             Some(
                 self.store
                     .prior_input_checkpoint(&mut tx, &ctx.run_id)

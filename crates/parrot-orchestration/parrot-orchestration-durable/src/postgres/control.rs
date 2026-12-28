@@ -12,7 +12,7 @@ const CHILD_CANCEL: &str = "parrot:subflow-cancel:";
 // Never cancel a payment just because another node is waiting for approval.
 fn cancellable_waits(cp: &RunCheckpoint) -> bool {
     use parrot_orchestration_runtime::ActiveNodeOutcome;
-    use parrot_workflow_core::{HUMAN_TASK, SUBFLOW};
+    use parrot_workflow_core::{HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT};
     if !matches!(
         cp.status,
         CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
@@ -24,7 +24,10 @@ fn cancellable_waits(cp: &RunCheckpoint) -> bool {
     for active in &cp.active_nodes {
         let key = match &active.outcome {
             ActiveNodeOutcome::Waiting { wait }
-                if matches!(active.node.kind.as_str(), HUMAN_TASK | SUBFLOW) =>
+                if matches!(
+                    active.node.kind.as_str(),
+                    HUMAN_TASK | SUBFLOW | TIMER | WAIT_EVENT
+                ) =>
             {
                 waiting = true;
                 &wait.key
@@ -192,7 +195,9 @@ impl PostgresAtomicDurableStore {
         command: &str,
     ) -> Result<(), DurableError> {
         let ns = &self.namespace;
-        let store = PostgresWorkflowStore::new(self.clone())?;
+        let mut scoped = self.clone();
+        scoped.namespace.run_id.clone_from(&cp.run_id);
+        let store = PostgresWorkflowStore::new(scoped)?;
         let mut queue =
             std::collections::VecDeque::from(store.cancel_waits(tx, cp, command).await?);
         while let Some((id, start)) = queue.pop_front() {
@@ -343,6 +348,9 @@ impl PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             }
             let signal: String = row.get("signal");
+            if signal == "cancel" {
+                self.fence_wait_completion(tx, cp).await?;
+            }
             if signal == "cancel" && cancellable_waits(cp) {
                 self.cascade_cancel(tx, cp, &command_id).await?;
                 next.get_or_insert(signal);

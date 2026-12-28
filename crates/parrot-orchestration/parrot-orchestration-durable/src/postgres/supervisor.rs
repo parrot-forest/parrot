@@ -330,6 +330,12 @@ impl PostgresRunSupervisor {
                       or (e.kind='compensation' and e.object_id=r.run_id and a#>>'{node,kind}'='workflow.compensate_stack'
                           and a->'outcome' ? 'Unknown')
                       or (e.kind='subflow' and e.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}')))))
+                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
+                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                      where a->'outcome' ? 'Waiting' and a#>>'{node,kind}' in ($12,$13))
+                    and exists(select from orchestration_run_commands c where c.application_id=r.application_id
+                      and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
+                      and c.receipt is null and c.signal='cancel'))
                   or (r.checkpoint->>'status'='Paused' and exists(
                     select 1 from orchestration_run_commands c where c.application_id=r.application_id
                     and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
@@ -340,6 +346,7 @@ impl PostgresRunSupervisor {
             .bind(self.runtime.flow().version.to_string()).bind(i64::from(self.policy.page_size))
             .bind(self.bound_run.as_deref())
             .bind(self.receipt_lookup.is_some()).bind(parrot_workflow_core::SUBFLOW)
+            .bind(parrot_workflow_core::TIMER).bind(parrot_workflow_core::WAIT_EVENT)
             .fetch_all(&self.pool).await.map_err(sql_error)?;
         let last_page = candidates.len() < self.policy.page_size as usize;
         let mut reports = Vec::with_capacity(candidates.len());

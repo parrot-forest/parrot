@@ -604,7 +604,7 @@ impl PostgresWorkflowStore {
         command: &str,
     ) -> Result<Vec<(String, SubflowStart)>, DurableError> {
         use parrot_orchestration_runtime::ActiveNodeOutcome;
-        use parrot_workflow_core::{HUMAN_TASK, SUBFLOW};
+        use parrot_workflow_core::{HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT};
         let mut children = Vec::new();
         if cp.active_nodes.is_empty() {
             return Err(DurableError::Conflict);
@@ -631,6 +631,7 @@ impl PostgresWorkflowStore {
             };
             let id = &wait.key;
             match active.node.kind.as_str() {
+                TIMER | WAIT_EVENT => self.store.cancel_passive_wait(tx, active, command).await?,
                 HUMAN_TASK => {
                     self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {
                         let saved = row.as_ref().ok_or("missing approval")?;

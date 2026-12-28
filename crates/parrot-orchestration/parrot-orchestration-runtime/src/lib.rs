@@ -618,6 +618,11 @@ impl RunCheckpoint {
 
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
+    /// True only for a committed cancellation of this exact waiting attempt.
+    /// A run-level signal alone is insufficient, especially for unknown effects.
+    async fn wait_cancelled(&self, _active: &ActiveNode) -> Result<bool, DurableError> {
+        Ok(false)
+    }
     /// Participating stores persist the dispatch tickets with the checkpoint.
     fn dispatch_queue(&self) -> Option<&dyn DispatchQueue> {
         None
@@ -4988,7 +4993,7 @@ impl InlineRuntime {
         &self,
         cp: &RunCheckpoint,
     ) -> Result<Option<(String, OrchestrationValue)>, RuntimeError> {
-        Ok(match self.ready_receipt(cp, false).await? {
+        Ok(match self.ready_receipt(cp, false, None).await? {
             Some((
                 id,
                 ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. },
@@ -4999,13 +5004,41 @@ impl InlineRuntime {
 
     /// Also discover stopped child runs without fabricating a successful output.
     pub async fn has_ready_receipt(&self, cp: &RunCheckpoint) -> Result<bool, RuntimeError> {
-        Ok(self.ready_receipt(cp, true).await?.is_some())
+        Ok(self.ready_receipt(cp, true, None).await?.is_some())
+    }
+
+    async fn active_proof(
+        &self,
+        active: &ActiveNode,
+        operation: &str,
+        store: Option<&dyn CheckpointStore>,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        let executor = self.registry.executor_for(&active.node)?;
+        if let (ActiveNodeOutcome::Waiting { .. }, Some(store)) = (&active.outcome, store) {
+            if store
+                .wait_cancelled(active)
+                .await
+                .map_err(|e| RuntimeError::NodeFailed {
+                    node: active.node.id.clone(),
+                    message: e.to_string(),
+                })?
+            {
+                return Ok(ResolutionProof::Stopped {
+                    cause: ResolutionStop::Cancelled,
+                    metering: None,
+                });
+            }
+        }
+        executor
+            .resolution_proof(&active.node, &active.context, operation)
+            .await
     }
 
     async fn ready_receipt(
         &self,
         cp: &RunCheckpoint,
         include_stops: bool,
+        store: Option<&dyn CheckpointStore>,
     ) -> Result<Option<(String, ResolutionProof)>, RuntimeError> {
         self.validate_checkpoint(cp)?;
         if cp.flow_id != self.flow.id || cp.flow_version != self.flow.version || cp.completed {
@@ -5035,10 +5068,7 @@ impl InlineRuntime {
                     "resolution context mismatch".into(),
                 ));
             }
-            let executor = self.registry.executor_for(&active.node)?;
-            let proof = executor
-                .resolution_proof(&active.node, ctx, operation)
-                .await?;
+            let proof = self.active_proof(active, operation, store).await?;
             match proof {
                 ResolutionProof::Pending | ResolutionProof::External => continue,
                 ResolutionProof::Stopped { .. } if !include_stops => continue,
@@ -5058,7 +5088,10 @@ impl InlineRuntime {
         store: Arc<dyn CheckpointStore>,
         context_override: Option<RunContextOverrides>,
     ) -> Result<Option<RunResult>, RuntimeError> {
-        let Some((id, proof)) = self.ready_receipt(&checkpoint, true).await? else {
+        let Some((id, proof)) = self
+            .ready_receipt(&checkpoint, true, Some(store.as_ref()))
+            .await?
+        else {
             return Ok(None);
         };
         let input = checkpoint
@@ -5498,8 +5531,14 @@ impl InlineRuntime {
                 node: active.node.id.clone(),
                 message: "missing or mismatched application receipt".into(),
             };
-            let proof = executor
-                .resolution_proof(&active.node, &active.context, &operation_id)
+            let proof = self
+                .active_proof(
+                    &active,
+                    &operation_id,
+                    checkpoint_store
+                        .as_ref()
+                        .map(|writer| writer.store.as_ref()),
+                )
                 .await?;
             let proof = match request {
                 ResolutionRequest::Receipt(expected) if expected == proof => proof,
