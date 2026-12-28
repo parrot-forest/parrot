@@ -946,10 +946,10 @@ impl EventStore for PostgresAtomicDurableStore {
         let offset = cursor.map(|value| value.offset).unwrap_or(0);
         let offset_sql = sql_i64_usize(offset, "event cursor offset")?;
         if limit == 0 {
-            let has_more = sqlx::query(
-                "select 1 from orchestration_events
+            let next_sequence = sqlx::query_scalar::<_, i64>(
+                "select sequence from orchestration_events
                  where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4
-                 order by sequence offset $5 limit 1",
+                   and sequence >= $5 order by sequence limit 1",
             )
             .bind(&self.namespace.application_id)
             .bind(&self.namespace.runtime_id)
@@ -958,20 +958,22 @@ impl EventStore for PostgresAtomicDurableStore {
             .bind(offset_sql)
             .fetch_optional(&self.pool)
             .await
-            .map_err(sql_error)?
-            .is_some();
+            .map_err(sql_error)?;
+            if next_sequence.is_some_and(|sequence| sequence != offset_sql) {
+                return Err(DurableError::Conflict);
+            }
             return Ok(EventPage {
                 events: Vec::new(),
-                next: has_more.then_some(EventCursor {
+                next: next_sequence.map(|_| EventCursor {
                     run_id: run_id.to_owned(),
                     offset,
                 }),
             });
         }
         let rows = sqlx::query(
-            "select event from orchestration_events
+            "select sequence,event from orchestration_events
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4
-             order by sequence offset $5 limit $6",
+               and sequence >= $5 order by sequence limit $6",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
@@ -986,6 +988,13 @@ impl EventStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         let has_more = rows.len() > limit;
+        for (index, row) in rows.iter().enumerate() {
+            let index = sql_i64_usize(index, "event page index")?;
+            let sequence = row.try_get::<i64, _>("sequence").map_err(sql_error)?;
+            if offset_sql.checked_add(index) != Some(sequence) {
+                return Err(DurableError::Conflict);
+            }
+        }
         let events = rows
             .into_iter()
             .take(limit)

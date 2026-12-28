@@ -31,7 +31,7 @@ impl OutboxProjection for Payment {
     }
 }
 
-async fn run(app: &str, store: Arc<dyn CheckpointStore>) -> Result<RunResult, RuntimeError> {
+fn runtime(app: &str) -> InlineRuntime {
     let schema = SchemaDescriptor::native("any", 1, SchemaKind::Any).unwrap();
     let node = NodeSpec {
         id: "payment".into(),
@@ -61,21 +61,26 @@ async fn run(app: &str, store: Arc<dyn CheckpointStore>) -> Result<RunResult, Ru
         "runtime",
         flow,
         NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode)),
-    )?
-    .with_outbox_projection(Arc::new(Payment))
-    .run_with_cancel_and_budget_context_and_checkpoint(
-        "order",
-        OrchestrationValue::text("paid"),
-        &CancellationHandle::new(),
-        false,
-        BudgetSnapshot::new(10, 5000),
-        RunContextOverrides {
-            tenant_id: "merchant".into(),
-            ..Default::default()
-        },
-        store,
     )
-    .await
+    .unwrap()
+    .with_outbox_projection(Arc::new(Payment))
+}
+
+async fn run(app: &str, store: Arc<dyn CheckpointStore>) -> Result<RunResult, RuntimeError> {
+    runtime(app)
+        .run_with_cancel_and_budget_context_and_checkpoint(
+            "order",
+            OrchestrationValue::text("paid"),
+            &CancellationHandle::new(),
+            false,
+            BudgetSnapshot::new(10, 5000),
+            RunContextOverrides {
+                tenant_id: "merchant".into(),
+                ..Default::default()
+            },
+            store,
+        )
+        .await
 }
 
 #[tokio::test]
@@ -92,6 +97,69 @@ async fn file_runtime_atomic_reopen() {
     let pending = fresh.pending_effects("order").await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].payload, OrchestrationValue::text("paid"));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_control_plane_pages_past_checkpoint_and_rejects_sequence_gaps() {
+    use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
+    use parrot_orchestration_runtime::{
+        ControlPlaneError, DurableNamespace, EventStore, MemoryControlPlane,
+        OrchestrationControlPlane,
+    };
+    let Ok(url) = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        return;
+    };
+    let app = uuid::Uuid::new_v4().to_string();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let ns = DurableNamespace::new(&app, "runtime", "merchant", "order");
+    let db = Arc::new(PostgresAtomicDurableStore::new(pool.clone(), ns.clone()));
+    db.migrate().await.unwrap();
+    let result = run(&app, db.clone()).await.unwrap();
+    let offset = result.events.len();
+    let mut extra = result.events[0].clone();
+    extra.event_id = "post-commit".into();
+    extra.kind = EventKind::ExternalEventAccepted;
+    db.append_batch_if("order", offset as u64, vec![extra.clone()])
+        .await
+        .unwrap();
+    let plane = MemoryControlPlane::new(runtime(&app)).with_checkpoint_store(db);
+    let first = plane
+        .event_page("merchant", "order", None, offset)
+        .await
+        .unwrap();
+    assert_eq!(first.events, result.events);
+    let cursor = first.next.unwrap();
+    let fresh = PostgresAtomicDurableStore::new(sqlx::PgPool::connect(&url).await.unwrap(), ns);
+    let plane = MemoryControlPlane::new(runtime(&app)).with_checkpoint_store(Arc::new(fresh));
+    let probe = plane
+        .event_page("merchant", "order", Some(&cursor), 0)
+        .await
+        .unwrap();
+    assert_eq!(probe.next.as_ref(), Some(&cursor));
+    let suffix = plane
+        .event_page("merchant", "order", Some(&cursor), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(suffix.events, vec![extra]);
+    assert!(suffix.next.is_none());
+    assert!(plane
+        .events("merchant", "order", u64::MAX, 5)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(plane.events("foreign", "order", 0, 5).await.is_err());
+    let deleted=sqlx::query("delete from orchestration_events where application_id=$1 and runtime_id='runtime' and tenant_id='merchant' and run_id='order' and sequence=1")
+        .bind(&app).execute(&pool).await.unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    for (start, limit) in [(0, 1), (1, 0), (1, 3)] {
+        assert!(matches!(
+            plane.events("merchant", "order", start, limit).await,
+            Err(ControlPlaneError::Durable(_))
+        ));
+    }
 }
 
 #[cfg(feature = "postgres")]

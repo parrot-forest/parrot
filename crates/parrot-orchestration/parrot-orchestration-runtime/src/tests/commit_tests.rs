@@ -247,3 +247,95 @@ async fn legacy_checkpoint_repair_preserves_history_without_projection_or_rebroa
     assert_eq!(corrupt.load("order").await.unwrap().unwrap(), cp);
     assert_eq!(corrupt.events("order").await, vec![cp.events[1].clone()]);
 }
+
+#[tokio::test]
+async fn control_plane_reads_committed_suffix_after_reopen() {
+    let db = Arc::new(MemoryAtomicDurableStore::default());
+    let result = order(&runtime(), db.clone()).await.unwrap();
+    let offset = result.events.len() as u64;
+    let appended = OrchestrationEvent {
+        run_id: "order".into(),
+        event_id: "after-commit".into(),
+        node_id: None,
+        step_id: None,
+        kind: EventKind::ExternalEventAccepted,
+        payload: None,
+    };
+    db.append_batch_if("order", offset, vec![appended.clone()])
+        .await
+        .unwrap();
+    let plane = MemoryControlPlane::new(runtime()).with_checkpoint_store(db.clone());
+    assert_eq!(
+        plane.events("merchant", "order", offset, 1).await.unwrap(),
+        vec![appended]
+    );
+    assert!(plane.events("foreign", "order", offset, 1).await.is_err());
+    assert!(plane
+        .events("merchant", "order", u64::MAX, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(plane
+        .events("merchant", "order", offset, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let next = plane
+        .event_page("merchant", "order", None, offset as usize)
+        .await
+        .unwrap()
+        .next
+        .unwrap();
+    assert_eq!(next.offset, offset as usize);
+    let fresh = MemoryControlPlane::new(runtime()).with_checkpoint_store(db);
+    let empty = fresh
+        .event_page("merchant", "order", Some(&next), 0)
+        .await
+        .unwrap();
+    assert_eq!(empty.next.as_ref(), Some(&next));
+    let page = fresh
+        .event_page("merchant", "order", Some(&next), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(page.events[0].event_id, "after-commit");
+    assert!(page.next.is_none());
+    let other = EventCursor {
+        run_id: "other".into(),
+        offset: 0,
+    };
+    assert!(matches!(
+        fresh.event_page("merchant", "order", Some(&other), 1).await,
+        Err(ControlPlaneError::Rejected(_))
+    ));
+}
+
+#[tokio::test]
+async fn control_plane_rejects_missing_or_divergent_atomic_history() {
+    let db = Arc::new(MemoryAtomicDurableStore::default());
+    order(&runtime(), db.clone()).await.unwrap();
+    let checkpoint = db.load("order").await.unwrap().unwrap();
+    let damaged = Arc::new(MemoryAtomicDurableStore::default());
+    damaged.bind_run_tenant("order", "merchant").await.unwrap();
+    damaged.save(checkpoint.clone()).await.unwrap();
+    let plane = MemoryControlPlane::new(runtime()).with_checkpoint_store(damaged.clone());
+    assert!(matches!(
+        plane.events("merchant", "order", 0, 1).await,
+        Err(ControlPlaneError::Durable(_))
+    ));
+    damaged.append(checkpoint.events[1].clone()).await.unwrap();
+    assert!(matches!(
+        plane.events("merchant", "order", 0, 1).await,
+        Err(ControlPlaneError::Durable(_))
+    ));
+
+    let legacy = Arc::new(MemoryCheckpointStore::default());
+    legacy.bind_run_tenant("order", "merchant").await.unwrap();
+    legacy.save(checkpoint.clone()).await.unwrap();
+    let legacy = MemoryControlPlane::new(runtime()).with_checkpoint_store(legacy);
+    let page = legacy
+        .event_page("merchant", "order", None, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.events, checkpoint.events[..1]);
+    assert_eq!(page.next.unwrap().offset, 1);
+}

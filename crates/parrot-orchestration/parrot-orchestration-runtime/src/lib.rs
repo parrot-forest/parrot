@@ -2568,16 +2568,17 @@ impl NodeRegistry {
         executor: Arc<dyn NodeExecutor>,
     ) -> Result<(), RuntimeError> {
         let kind = kind.into();
-        let executors = Arc::make_mut(&mut self.executors);
-        if executors.insert(kind.clone(), executor).is_some() {
+        if self.executors.contains_key(&kind) {
             return Err(RuntimeError::NodeFailed {
                 node: kind,
                 message: "duplicate node kind registration".into(),
             });
         }
+        Arc::make_mut(&mut self.executors).insert(kind, executor);
         Ok(())
     }
 
+    /// Keep the first binding for each kind. Use `register` to report duplicates.
     pub fn with_executor(
         mut self,
         kind: impl Into<String>,
@@ -3344,6 +3345,93 @@ pub struct MemoryControlPlane {
 }
 
 impl MemoryControlPlane {
+    async fn admitted_checkpoint(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunCheckpoint, ControlPlaneError> {
+        self.ensure_run_tenant(tenant_id, run_id).await?;
+        self.check_live_tenant(tenant_id).await?;
+        let cp = self
+            .checkpoints
+            .load(run_id)
+            .await
+            .map_err(|e| ControlPlaneError::Durable(e.to_string()))?
+            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.into()))?;
+        if cp.run_id != run_id
+            || cp.admission.as_ref().is_some_and(|a| {
+                !a.context.tenant_id.is_empty() && a.context.tenant_id != tenant_id
+            })
+        {
+            return Err(ControlPlaneError::RunNotFound(run_id.into()));
+        }
+        self.runtime
+            .validate_checkpoint(&cp)
+            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
+        self.check_live_tenant(tenant_id).await?;
+        Ok(cp)
+    }
+
+    /// Read after the count already observed. On atomic backends the event log
+    /// can advance independently of the last workflow checkpoint.
+    pub async fn event_page(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<EventPage, ControlPlaneError> {
+        let cp = self.admitted_checkpoint(tenant_id, run_id).await?;
+        if cursor.is_some_and(|c| c.run_id != run_id) {
+            return Err(ControlPlaneError::Rejected(
+                "cursor belongs to another run".into(),
+            ));
+        }
+        let offset = cursor.map_or(0, |c| c.offset);
+        if let Some(store) = self.checkpoints.atomic_store() {
+            if i64::try_from(offset).map_or(true, |v| v == i64::MAX) {
+                return Ok(EventPage {
+                    events: vec![],
+                    next: None,
+                });
+            }
+            let limit = limit.min(usize::try_from(i64::MAX).unwrap_or(usize::MAX) - 1);
+            let page = store
+                .read_from(run_id, cursor, limit)
+                .await
+                .map_err(|e| ControlPlaneError::Durable(e.to_string()))?;
+            let end = offset
+                .checked_add(page.events.len())
+                .ok_or_else(|| ControlPlaneError::Durable("invalid event offset".into()))?;
+            let expected = cp.events.len().saturating_sub(offset).min(limit);
+            if page.events.len() > limit
+                || page.events.len() < expected
+                || page.events.iter().any(|e| e.run_id != run_id)
+                || page
+                    .next
+                    .as_ref()
+                    .is_some_and(|c| c.run_id != run_id || c.offset != end)
+                || (expected > 0 && page.events[..expected] != cp.events[offset..offset + expected])
+                || (end < cp.events.len() && page.next.is_none())
+            {
+                return Err(ControlPlaneError::Durable(
+                    "event log and checkpoint disagree".into(),
+                ));
+            }
+            self.check_live_tenant(tenant_id).await?;
+            Ok(page)
+        } else {
+            let end = offset.saturating_add(limit).min(cp.events.len());
+            Ok(EventPage {
+                next: (end < cp.events.len()).then(|| EventCursor {
+                    run_id: run_id.into(),
+                    offset: end,
+                }),
+                events: cp.events.into_iter().skip(offset).take(limit).collect(),
+            })
+        }
+    }
+
     pub fn new(runtime: InlineRuntime) -> Self {
         let local = MemoryIdempotencyStore::default();
         Self {
@@ -4028,14 +4116,7 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         tenant_id: &str,
         run_id: &str,
     ) -> Result<RunInspection, ControlPlaneError> {
-        self.ensure_run_tenant(tenant_id, run_id).await?;
-        self.check_live_tenant(tenant_id).await?;
-        let checkpoint = self
-            .checkpoints
-            .load(run_id)
-            .await
-            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
-            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.into()))?;
+        let checkpoint = self.admitted_checkpoint(tenant_id, run_id).await?;
         let active_nodes = checkpoint
             .active_nodes
             .iter()
@@ -4045,9 +4126,6 @@ impl OrchestrationControlPlane for MemoryControlPlane {
                 outcome: active.outcome.clone(),
             })
             .collect();
-        self.runtime
-            .validate_checkpoint(&checkpoint)
-            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
         Ok(RunInspection {
             recent_events: checkpoint.events.clone(),
             last_error: match &checkpoint.status {
@@ -4068,14 +4146,14 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         after_sequence: u64,
         limit: usize,
     ) -> Result<Vec<OrchestrationEvent>, ControlPlaneError> {
-        let inspection = self.inspect(tenant_id, run_id).await?;
-        let after_sequence = usize::try_from(after_sequence).unwrap_or(usize::MAX);
-        Ok(inspection
-            .recent_events
-            .into_iter()
-            .skip(after_sequence)
-            .take(limit)
-            .collect())
+        let cursor = EventCursor {
+            run_id: run_id.into(),
+            offset: usize::try_from(after_sequence).unwrap_or(usize::MAX),
+        };
+        Ok(self
+            .event_page(tenant_id, run_id, Some(&cursor), limit)
+            .await?
+            .events)
     }
 }
 
@@ -6658,6 +6736,16 @@ mod tests {
         async fn publish(&self, _record: &OutboxRecord) -> Result<(), DurableError> {
             Err(DurableError::Store("publisher unavailable".into()))
         }
+    }
+
+    #[test]
+    fn rejected_registration_keeps_the_admitted_executor() {
+        let original: Arc<dyn NodeExecutor> = Arc::new(ReplaceNode);
+        let mut registry = NodeRegistry::default().with_executor("work", original.clone());
+        assert!(registry.register("work", Arc::new(ReplaceNode)).is_err());
+        assert!(Arc::ptr_eq(&registry.get("work").unwrap(), &original));
+        let built = registry.with_executor("work", Arc::new(ReplaceNode));
+        assert!(Arc::ptr_eq(&built.get("work").unwrap(), &original));
     }
 
     #[tokio_orchestration::test]
