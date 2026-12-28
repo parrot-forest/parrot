@@ -11,6 +11,11 @@ use parrot_agent_provider_api::{
     FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
     ProviderEvent, ProviderId, Usage,
 };
+#[cfg(feature = "postgres")]
+pub use remote_stream::durable::{
+    DurableProviderReader, DurableStreamCommand, DurableStreamReply, PostgresProviderStreamServer,
+    PROVIDER_STREAM_SCHEMA,
+};
 pub use remote_stream::{ProviderStreamCommand, ProviderStreamReply, ProviderStreamServer};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

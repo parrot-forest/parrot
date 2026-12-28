@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use tokio::sync::mpsc;
 
+#[cfg(feature = "postgres")]
+pub(super) mod durable;
+
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
 struct Id {
     tenant: String,

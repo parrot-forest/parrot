@@ -1,4 +1,7 @@
 use async_trait::async_trait;
+#[cfg(feature = "postgres")]
+#[path = "remote_stream/postgres.rs"]
+mod postgres;
 use parrot::thread::{ThreadActorSystem, ThreadContext};
 use parrot_agent_core::{AgentValue, ContentPart};
 use parrot_agent_provider_api::*;
@@ -313,11 +316,13 @@ impl ActorRef for Lossy {
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
             let reply = self.0.send_with_timeout(msg, limit).await?;
-            if reply
+            let lose = reply
                 .downcast_ref::<ProviderStreamReply>()
-                .unwrap()
-                .event_sequence()
-                == Some(2)
+                .and_then(ProviderStreamReply::event_sequence)
+                == Some(2);
+            #[cfg(feature = "postgres")]
+            let lose = lose || reply.downcast_ref::<DurableStreamReply>().is_some();
+            if lose
                 && self
                     .1
                     .lose_terminal

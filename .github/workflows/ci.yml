@@ -1024,6 +1024,8 @@ jobs:
           cargo test --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
           cargo test --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
           cargo test --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
+          cargo test --locked -p parrot-agent-providers --features remote,postgres --test remote_stream postgres:: -- --ignored --nocapture
+          cargo clippy --locked -p parrot-agent-providers --features remote,postgres --all-targets -- -D warnings
           cargo clippy --locked -p parrot-decision-runtime --features postgres --all-targets -- -D warnings
       - name: Verify synchronous replication and standby promotion
         env:
