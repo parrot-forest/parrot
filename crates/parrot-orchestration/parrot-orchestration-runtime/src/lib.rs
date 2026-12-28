@@ -2578,13 +2578,14 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// Keep the first binding for each kind. Use `register` to report duplicates.
+    /// Install or replace a binding when assembling a registry, for example
+    /// to replace an inline timer with a durable one. Use `register` to reject duplicates.
     pub fn with_executor(
         mut self,
         kind: impl Into<String>,
         executor: Arc<dyn NodeExecutor>,
     ) -> Self {
-        let _ = self.register(kind, executor);
+        Arc::make_mut(&mut self.executors).insert(kind.into(), executor);
         self
     }
 
@@ -6744,8 +6745,10 @@ mod tests {
         let mut registry = NodeRegistry::default().with_executor("work", original.clone());
         assert!(registry.register("work", Arc::new(ReplaceNode)).is_err());
         assert!(Arc::ptr_eq(&registry.get("work").unwrap(), &original));
-        let built = registry.with_executor("work", Arc::new(ReplaceNode));
-        assert!(Arc::ptr_eq(&built.get("work").unwrap(), &original));
+        let replacement: Arc<dyn NodeExecutor> = Arc::new(ReplaceNode);
+        let built = registry.clone().with_executor("work", replacement.clone());
+        assert!(Arc::ptr_eq(&built.get("work").unwrap(), &replacement));
+        assert!(Arc::ptr_eq(&registry.get("work").unwrap(), &original));
     }
 
     #[tokio_orchestration::test]
