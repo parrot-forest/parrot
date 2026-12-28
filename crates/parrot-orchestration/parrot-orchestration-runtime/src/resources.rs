@@ -175,7 +175,7 @@ pub(super) fn for_node(
     })
 }
 
-fn child_limit(node: &NodeSpec) -> Result<Option<u32>, RuntimeError> {
+pub(super) fn child_limit(node: &NodeSpec) -> Result<Option<u32>, RuntimeError> {
     match node.metadata.get("parrot.budget.child_steps") {
         None => Ok(None),
         Some(OrchestrationValue::Integer(n)) if *n > 0 && *n <= i64::from(u32::MAX) => {
@@ -319,10 +319,9 @@ pub(super) struct WaveBudget {
 impl WaveBudget {
     pub fn reserve(
         &mut self,
-        node: &NodeSpec,
         ctx: &mut NodeContext,
         cost: ResourceCost,
-        children_left: u32,
+        child_steps: u32,
         binding: Option<OperationBinding>,
     ) -> Result<u32, RuntimeError> {
         let current = self.ledger.checkpoint(ctx.budget.consumed_steps).budget;
@@ -342,18 +341,14 @@ impl WaveBudget {
             .ok_or_else(|| exhausted("external_calls"))?;
         let concurrency = ctx.budget.active_concurrency;
         ctx.budget = current;
-        let delegated = children_left != 0;
-        let mut child_steps = 0;
+        let delegated = child_steps != 0;
         if delegated {
             let start = self
                 .steps
                 .checked_add(self.parent_slots)
                 .ok_or(RuntimeError::StepBudgetExceeded)?;
             let available = ctx.budget.max_steps.saturating_sub(start);
-            child_steps = child_limit(node)?
-                .unwrap_or_else(|| available.div_ceil(children_left))
-                .min(available);
-            if child_steps == 0 {
+            if child_steps > available {
                 return Err(RuntimeError::StepBudgetExceeded);
             }
             ctx.budget.consumed_steps = start;

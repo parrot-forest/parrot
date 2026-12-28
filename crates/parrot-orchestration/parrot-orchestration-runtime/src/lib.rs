@@ -25,6 +25,7 @@ pub use join::{JoinReducer, JoinSelection, JoinState};
 mod resources;
 mod retry;
 mod scheduling;
+mod wave;
 pub use loops::LoopState;
 pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
@@ -5837,7 +5838,7 @@ impl InlineRuntime {
                             deadline,
                             &mut budget,
                             &mut events,
-                            &causes,
+                            wave::BatchStart::Recovery(&causes),
                         )
                         .await?;
                     for (index, result) in indices.into_iter().zip(results) {
@@ -5974,68 +5975,165 @@ impl InlineRuntime {
                     }
                     continue;
                 }
-                let mut join_inputs = BTreeMap::new();
-                if let Err(error) = self
-                    .check_limits(
+                let prior_loops = pending.loops.state.clone();
+                let prior_joins = pending.joins.clone();
+                let mut budget = WaveBudget {
+                    steps,
+                    parent_slots: ready.len() as u32,
+                    ledger: admission.clone(),
+                    revision: checkpoint_revision,
+                    durable: None,
+                    dirty: false,
+                    staged_steps: Vec::with_capacity(ready.len()),
+                };
+                let planned = (|| -> Result<_, RuntimeError> {
+                    self.check_limits(
                         &run_id,
                         cancellation,
                         deadline,
                         max_steps.saturating_sub(steps),
                         ready.len(),
-                    )
-                    .and_then(|()| pending.loops.reserve(&ready, pending.routes.as_ref()))
-                    .and_then(|()| {
-                        self.joins.check_thresholds(
-                            &self.flow,
-                            &pending,
-                            &completed_nodes,
-                            &events.values,
-                        )
-                    })
-                    .and_then(|()| {
-                        self.prepare_joins(&mut pending, &ready)
-                            .map(|prepared| join_inputs = prepared)
-                    })
-                {
-                    if matches!(error, RuntimeError::Cancelled(_)) {
-                        self.record(
-                            &mut events,
-                            OrchestrationEvent {
-                                event_id: format!("{run_id}:cancelled"),
-                                run_id: run_id.clone(),
-                                step_id: None,
-                                node_id: None,
-                                kind: EventKind::RunCancelled,
-                                payload: None,
+                    )?;
+                    pending.loops.reserve(&ready, pending.routes.as_ref())?;
+                    self.joins.check_thresholds(
+                        &self.flow,
+                        &pending,
+                        &completed_nodes,
+                        &events.values,
+                    )?;
+                    let mut join_inputs = self.prepare_joins(&mut pending, &ready)?;
+                    let mut jobs = Vec::with_capacity(ready.len());
+                    for node_id in &ready {
+                        let node =
+                            self.flow
+                                .node(node_id)
+                                .ok_or_else(|| RuntimeError::NodeFailed {
+                                    node: node_id.clone(),
+                                    message: "node disappeared from flow".into(),
+                                })?;
+                        let effective = run_capabilities
+                            .for_node(node, &context_overrides.tenant_id, now_unix_ms())
+                            .map_err(
+                                |parrot_orchestration_core::CapabilityError::Denied(capability)| {
+                                    RuntimeError::CapabilityDenied {
+                                        node: node.id.clone(),
+                                        capability,
+                                    }
+                                },
+                            )?;
+                        let input = join_inputs.remove(node_id).unwrap_or_else(|| {
+                            combine_inputs(pending.values.get(node_id).cloned().unwrap_or_default())
+                        });
+                        self.schemas
+                            .validate(&node.input_schema, &input)
+                            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+                        let executor = self.registry.executor_for(node)?;
+                        let step = steps + jobs.len() as u32 + 1;
+                        let context = NodeContext {
+                            application_id: self.application_id.clone(),
+                            runtime_id: self.runtime_id.clone(),
+                            flow_version: self.flow.version,
+                            tenant_id: context_overrides.tenant_id.clone(),
+                            run_id: run_id.clone(),
+                            node_id: node.id.clone(),
+                            step_id: format!("{run_id}:step:{step}"),
+                            attempt: 1,
+                            input: input.clone(),
+                            state: state.clone(),
+                            metadata: {
+                                let mut metadata = context_overrides.metadata.clone();
+                                metadata.extend(node.metadata.clone());
+                                metadata
                             },
-                        )
-                        .await?;
+                            capabilities: effective,
+                            budget: BudgetSnapshot {
+                                max_steps,
+                                consumed_steps: steps,
+                                max_wall_time_ms,
+                                consumed_wall_time_ms: consumed_wall_time_ms
+                                    .saturating_add(started_at.elapsed().as_millis() as u64),
+                                ..resources.clone()
+                            },
+                            trace: TraceContext {
+                                trace_id: if context_overrides.trace.trace_id.is_empty() {
+                                    run_id.clone()
+                                } else {
+                                    context_overrides.trace.trace_id.clone()
+                                },
+                                span_id: format!("{run_id}:step:{step}"),
+                                parent_span_id: context_overrides
+                                    .trace
+                                    .parent_span_id
+                                    .clone()
+                                    .or_else(|| {
+                                        (!context_overrides.trace.span_id.is_empty())
+                                            .then(|| context_overrides.trace.span_id.clone())
+                                    }),
+                            },
+                            deadline_unix_ms: run_deadline_unix_ms,
+                        };
+                        jobs.push((node.clone(), executor, context));
                     }
-                    if let Some(store) = &checkpoint_store {
-                        persist_checkpoint(
-                            store,
-                            make_checkpoint(
-                                &admission,
-                                &run_id,
-                                &self.flow,
-                                &input,
-                                &state,
-                                &pending,
-                                &completed_nodes,
-                                &terminal,
-                                &events,
-                                steps,
-                                fencing_token,
-                                Vec::new(),
-                                CheckpointStatus::failure(&run_id, &error),
-                                None,
-                            ),
-                            &mut checkpoint_revision,
-                        )
-                        .await?;
+
+                    let width = if parallel { available as usize } else { 1 };
+                    if parallel {
+                        for batch in jobs.chunks_mut(width) {
+                            let active = resources.active_concurrency + batch.len() as u32;
+                            for (_, _, context) in batch {
+                                context.budget.active_concurrency = active;
+                            }
+                        }
                     }
-                    return Err(error);
-                }
+
+                    self.stage_operations(&jobs, &mut budget.ledger)?;
+                    let prepared = budget.allocate_initial(&jobs)?;
+                    Ok((jobs, prepared, width))
+                })();
+                let (jobs, prepared, width) = match planned {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        pending.loops.state = prior_loops;
+                        pending.joins = prior_joins;
+                        if matches!(error, RuntimeError::Cancelled(_)) {
+                            self.record(
+                                &mut events,
+                                OrchestrationEvent {
+                                    event_id: format!("{run_id}:cancelled"),
+                                    run_id: run_id.clone(),
+                                    step_id: None,
+                                    node_id: None,
+                                    kind: EventKind::RunCancelled,
+                                    payload: None,
+                                },
+                            )
+                            .await?;
+                        }
+                        if let Some(store) = &checkpoint_store {
+                            persist_checkpoint(
+                                store,
+                                make_checkpoint(
+                                    &admission,
+                                    &run_id,
+                                    &self.flow,
+                                    &input,
+                                    &state,
+                                    &pending,
+                                    &completed_nodes,
+                                    &terminal,
+                                    &events,
+                                    steps,
+                                    fencing_token,
+                                    Vec::new(),
+                                    CheckpointStatus::failure(&run_id, &error),
+                                    None,
+                                ),
+                                &mut checkpoint_revision,
+                            )
+                            .await?;
+                        }
+                        return Err(error);
+                    }
+                };
                 let advanced = !skipped.is_empty();
                 for node_id in skipped {
                     completed_nodes.insert(node_id.clone());
@@ -6066,88 +6164,10 @@ impl InlineRuntime {
                         message: "no runnable node remains".into(),
                     });
                 }
-                let mut jobs = Vec::with_capacity(ready.len());
-                for node_id in ready {
-                    let values = pending.remove(&node_id).unwrap_or_default();
-                    let node =
-                        self.flow
-                            .node(&node_id)
-                            .ok_or_else(|| RuntimeError::NodeFailed {
-                                node: node_id.clone(),
-                                message: "node disappeared from flow".into(),
-                            })?;
-                    let effective = run_capabilities
-                        .for_node(node, &context_overrides.tenant_id, now_unix_ms())
-                        .map_err(
-                            |parrot_orchestration_core::CapabilityError::Denied(capability)| {
-                                RuntimeError::CapabilityDenied {
-                                    node: node.id.clone(),
-                                    capability,
-                                }
-                            },
-                        )?;
-                    let input = join_inputs
-                        .remove(&node_id)
-                        .unwrap_or_else(|| combine_inputs(values));
-                    self.schemas
-                        .validate(&node.input_schema, &input)
-                        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-                    let executor = self.registry.executor_for(node)?;
-                    let step = steps + jobs.len() as u32 + 1;
-                    let context = NodeContext {
-                        application_id: self.application_id.clone(),
-                        runtime_id: self.runtime_id.clone(),
-                        flow_version: self.flow.version,
-                        tenant_id: context_overrides.tenant_id.clone(),
-                        run_id: run_id.clone(),
-                        node_id: node.id.clone(),
-                        step_id: format!("{run_id}:step:{step}"),
-                        attempt: 1,
-                        input: input.clone(),
-                        state: state.clone(),
-                        metadata: {
-                            let mut metadata = context_overrides.metadata.clone();
-                            metadata.extend(node.metadata.clone());
-                            metadata
-                        },
-                        capabilities: effective,
-                        budget: BudgetSnapshot {
-                            max_steps,
-                            consumed_steps: steps,
-                            max_wall_time_ms,
-                            consumed_wall_time_ms: consumed_wall_time_ms
-                                .saturating_add(started_at.elapsed().as_millis() as u64),
-                            ..resources.clone()
-                        },
-                        trace: TraceContext {
-                            trace_id: if context_overrides.trace.trace_id.is_empty() {
-                                run_id.clone()
-                            } else {
-                                context_overrides.trace.trace_id.clone()
-                            },
-                            span_id: format!("{run_id}:step:{step}"),
-                            parent_span_id: context_overrides.trace.parent_span_id.clone().or_else(
-                                || {
-                                    (!context_overrides.trace.span_id.is_empty())
-                                        .then(|| context_overrides.trace.span_id.clone())
-                                },
-                            ),
-                        },
-                        deadline_unix_ms: run_deadline_unix_ms,
-                    };
-                    jobs.push((node.clone(), executor, context));
-                }
 
-                let width = if parallel { available as usize } else { 1 };
-                if parallel {
-                    for batch in jobs.chunks_mut(width) {
-                        let active = resources.active_concurrency + batch.len() as u32;
-                        for (_, _, context) in batch {
-                            context.budget.active_concurrency = active;
-                        }
-                    }
+                for id in &ready {
+                    pending.remove(id);
                 }
-                self.stage_operations(&jobs, &mut admission)?;
                 for (node, _, context) in &jobs {
                     self.record(
                         &mut events,
@@ -6174,17 +6194,19 @@ impl InlineRuntime {
                     )
                     .await?;
                 }
-                let durable = if let Some(store) = &checkpoint_store {
+
+                if let Some(store) = &checkpoint_store {
                     let active_nodes = jobs
                         .iter()
-                        .map(|(node, _, context)| ActiveNode {
+                        .zip(&prepared)
+                        .map(|((node, _, _), allocation)| ActiveNode {
                             node: node.clone(),
-                            context: context.clone(),
+                            context: allocation.context.clone(),
                             outcome: ActiveNodeOutcome::InFlight,
                         })
                         .collect();
                     let checkpoint = make_checkpoint(
-                        &admission,
+                        &budget.ledger,
                         &run_id,
                         &self.flow,
                         &input,
@@ -6193,30 +6215,18 @@ impl InlineRuntime {
                         &completed_nodes,
                         &terminal,
                         &events,
-                        steps,
+                        budget.steps,
                         fencing_token,
                         active_nodes,
-                        CheckpointStatus::InFlight {
-                            node_ids: jobs.iter().map(|(node, _, _)| node.id.clone()).collect(),
-                        },
+                        CheckpointStatus::InFlight { node_ids: ready },
                         None,
                     );
-                    persist_checkpoint(store, checkpoint.clone(), &mut checkpoint_revision).await?;
-                    Some((store.clone(), checkpoint))
-                } else {
-                    None
-                };
-                let mut budget = WaveBudget {
-                    steps,
-                    parent_slots: jobs.len() as u32,
-                    ledger: admission,
-                    revision: checkpoint_revision,
-                    durable,
-                    dirty: self.deployment_digest.is_some(),
-                    staged_steps: Vec::new(),
-                };
+                    budget.durable = Some((store.clone(), checkpoint));
+                    budget.dirty = true;
+                }
+                budget.flush().await?;
                 let mut outcomes = Vec::with_capacity(jobs.len());
-                for batch in jobs.chunks(width) {
+                for (batch, reservations) in jobs.chunks(width).zip(prepared.chunks(width)) {
                     outcomes.extend(
                         self.execute_batch(
                             batch,
@@ -6224,7 +6234,7 @@ impl InlineRuntime {
                             deadline,
                             &mut budget,
                             &mut events,
-                            &[],
+                            wave::BatchStart::Initial(reservations),
                         )
                         .await?,
                     );
@@ -6777,13 +6787,17 @@ impl InlineRuntime {
         deadline: Instant,
         budget: &mut WaveBudget,
         events: &mut RunEvents,
-        recovered_codes: &[String],
+        start: wave::BatchStart<'_>,
     ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
         // Reserve before dispatch. A sibling's reservation or retry must never
         // advance the fencing revision under a still-running worker.
         let mut pending = Vec::new();
         let mut outcomes = Vec::with_capacity(jobs.len());
         let now = Instant::now();
+        let recovered_codes = match start {
+            wave::BatchStart::Recovery(codes) => codes,
+            wave::BatchStart::Initial(_) => &[],
+        };
         for (i, (node, _, ctx)) in jobs.iter().enumerate() {
             if let Some(code) = recovered_codes.get(i) {
                 match self
@@ -6815,7 +6829,11 @@ impl InlineRuntime {
             let ready: Vec<_> = std::mem::take(&mut pending)
                 .into_iter()
                 .map(|(index, attempt, at)| {
-                    let child = if at <= now && !cancellation.is_cancelled() && now < deadline {
+                    let child = if attempt > 1
+                        && at <= now
+                        && !cancellation.is_cancelled()
+                        && now < deadline
+                    {
                         jobs[index].1.child_attempt()
                     } else {
                         None
@@ -6851,6 +6869,26 @@ impl InlineRuntime {
                 }
                 if at > now {
                     pending.push((index, attempt, at));
+                    continue;
+                }
+                if let (1, wave::BatchStart::Initial(prepared)) = (attempt, &start) {
+                    let initial = &prepared[index];
+                    self.recheck_node(node, &initial.context)?;
+                    if let Some(saved) = budget.ledger.operations.get(&original.step_id) {
+                        retry::bind(
+                            node,
+                            &initial.context,
+                            initial.executor.as_ref(),
+                            Some(saved),
+                            false,
+                        )?;
+                    }
+                    round.push((
+                        index,
+                        initial.executor.clone(),
+                        initial.context.clone(),
+                        (initial.cost, initial.steps),
+                    ));
                     continue;
                 }
                 let mut context = original.clone();
@@ -6896,8 +6934,21 @@ impl InlineRuntime {
                                 );
                             }
                         }
-                        let child_steps =
-                            budget.reserve(node, &mut context, cost, shares, binding)?;
+                        let held = if shares > 0 {
+                            let available =
+                                budget.ledger.budget.max_steps.saturating_sub(
+                                    budget.steps.saturating_add(budget.parent_slots),
+                                );
+                            let count = resources::child_limit(node)?
+                                .unwrap_or_else(|| available.div_ceil(shares));
+                            if count == 0 {
+                                return Err(RuntimeError::StepBudgetExceeded);
+                            }
+                            count
+                        } else {
+                            0
+                        };
+                        let child_steps = budget.reserve(&mut context, cost, held, binding)?;
                         Ok((cost, child_steps))
                     });
                 match reservation {
@@ -7548,6 +7599,7 @@ mod tests {
     mod commit_tests;
     mod deployment_tests;
     mod retry_tests;
+    mod wave_tests;
 
     struct FailingEventStore;
 
@@ -8214,7 +8266,7 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
-    async fn run_quota_only_one_branch_gets_the_last_call() {
+    async fn run_quota_rejects_both_branches_if_only_one_call_remains() {
         let calls = Arc::new(AtomicU64::new(0));
         let seen = calls.clone();
         let runtime = InlineRuntime::new(
@@ -8239,8 +8291,14 @@ mod tests {
                 last_call(),
             )
             .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            result,
+            Err(RuntimeError::ResourceExhausted {
+                resource: "external_calls",
+                ..
+            })
+        ));
     }
 
     #[tokio_orchestration::test]
