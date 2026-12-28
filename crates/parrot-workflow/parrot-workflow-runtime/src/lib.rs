@@ -19,8 +19,8 @@ use parrot_orchestration_core::{
 };
 use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore, InlineRuntime,
-    NodeError, NodeExecutor, NodeRegistry, ResolutionProof, ResourceCost, RunCheckpoint,
-    RunContextOverrides, RunResult, RuntimeError, TimerRecord, TimerStore,
+    NodeError, NodeExecutor, NodeRegistry, ResolutionProof, ResolutionStop, ResourceCost,
+    RunCheckpoint, RunContextOverrides, RunResult, RuntimeError, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
     CompensationEntry, CompensationStack, CompensationStateStore, ExternalEventInbox,
@@ -588,6 +588,16 @@ impl NodeExecutor for SubflowNode {
                 reason: "child receipt pending".into(),
             }),
             ResolutionProof::External => None,
+            ResolutionProof::Stopped { cause, .. } => Some(match cause {
+                ResolutionStop::Failed(message) => {
+                    NodeOutcome::Failed(parrot_orchestration_core::NodeFailure {
+                        code: "workflow.subflow.failed".into(),
+                        message,
+                        retryable: false,
+                    })
+                }
+                ResolutionStop::Cancelled => NodeOutcome::Cancelled,
+            }),
         })
     }
     async fn resolution_proof(
@@ -628,6 +638,18 @@ impl NodeExecutor for SubflowNode {
                         steps,
                     },
                     _ => ResolutionProof::Ready(output),
+                })
+            }
+            (status @ (SubflowStatus::Failed | SubflowStatus::Cancelled), None, Some(reason))
+                if !reason.trim().is_empty() =>
+            {
+                Ok(ResolutionProof::Stopped {
+                    cause: if status == SubflowStatus::Failed {
+                        ResolutionStop::Failed(reason)
+                    } else {
+                        ResolutionStop::Cancelled
+                    },
+                    metering: record.usage.zip(record.child_steps),
                 })
             }
             _ => Ok(ResolutionProof::Pending),

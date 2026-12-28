@@ -678,11 +678,23 @@ fn independent(
     PostgresRunSupervisor,
     PostgresAtomicDurableStore,
 ) {
+    independent_with(db, None)
+}
+
+fn independent_with(
+    db: &PostgresAtomicDurableStore,
+    executor: Option<Arc<dyn NodeExecutor>>,
+) -> (
+    PostgresRunSupervisor,
+    PostgresRunSupervisor,
+    PostgresAtomicDurableStore,
+) {
     let ns = db.namespace();
     let mut child_ns = ns.clone();
     child_ns.run_id = child().child_run_id;
     let child_db = PostgresAtomicDurableStore::new(db.pool().clone(), child_ns);
-    let child_store = Workflow::new(child_db.clone()).unwrap();
+    let executor =
+        executor.unwrap_or_else(|| Arc::new(human(Workflow::new(child_db.clone()).unwrap())));
     let parent_store = Workflow::new(db.clone()).unwrap();
     let mut task = review();
     for (key, amount) in [("bytes", 7), ("external_calls", 1), ("cost_micros", 13)] {
@@ -693,8 +705,7 @@ fn independent(
     }
     let mut child_flow = flow(task);
     child_flow.id = "approvals".into();
-    let registry =
-        || NodeRegistry::default().with_executor(HUMAN_TASK, Arc::new(human(child_store.clone())));
+    let registry = || NodeRegistry::default().with_executor(HUMAN_TASK, executor.clone());
     let deployed = WorkflowRuntime::new(
         WorkflowDefinition {
             id: "approvals".into(),
@@ -749,6 +760,128 @@ fn independent(
         supervisor(child_runtime),
         child_db,
     )
+}
+
+#[tokio::test]
+async fn independent_failed_child_returns_failure_to_waiting_parent() {
+    check_terminal_child(false).await;
+}
+
+#[tokio::test]
+async fn independent_cancelled_child_returns_cancellation_to_waiting_parent() {
+    check_terminal_child(true).await;
+}
+
+async fn check_terminal_child(cancel: bool) {
+    struct End(bool);
+    #[async_trait::async_trait]
+    impl NodeExecutor for End {
+        async fn execute(
+            &self,
+            _: &NodeSpec,
+            _: NodeContext,
+        ) -> Result<NodeOutcome, parrot_orchestration_runtime::NodeError> {
+            Ok(if self.0 {
+                NodeOutcome::Cancelled
+            } else {
+                NodeOutcome::Failed(parrot_orchestration_core::NodeFailure {
+                    code: "order".into(),
+                    message: "rejected".into(),
+                    retryable: false,
+                })
+            })
+        }
+    }
+    let Some(base) = store().await else { return };
+    let stop = CancellationHandle::new();
+    let (parent, worker, _) = independent_with(&base, Some(Arc::new(End(cancel))));
+    let input = OrchestrationValue::text("order");
+    let started = parent
+        .start(
+            "run-1",
+            input.clone(),
+            BudgetSnapshot::new(20, 60000),
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &stop,
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            started,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{started:?}"
+    );
+    let id = child().child_run_id;
+    let record = worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+    assert_eq!(
+        record.status,
+        if cancel {
+            SubflowStatus::Cancelled
+        } else {
+            SubflowStatus::Failed
+        }
+    );
+    drop(parent);
+    let (mut successor, _, _) = independent_with(&base, Some(Arc::new(End(cancel))));
+    if cancel {
+        // Earlier releases wrote terminal child receipts with resumable=false.
+        let ns = base.namespace();
+        let written = sqlx::query("update orchestration_workflow_receipts set resumable=false
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='subflow' and object_id=$5")
+            .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ns.run_id)
+            .bind(&id).execute(base.pool()).await.unwrap();
+        assert_eq!(written.rows_affected(), 1);
+    }
+    let waiting = base.load("run-1").await.unwrap().unwrap();
+    let forged = successor
+        .resolve(
+            "run-1",
+            waiting.checkpoint_version,
+            id,
+            OrchestrationValue::text("fake success"),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            forged,
+            RecoveryStatus::Runtime(RuntimeError::NodeFailed { .. })
+        ),
+        "{forged:?}"
+    );
+    assert_eq!(base.load("run-1").await.unwrap().unwrap(), waiting);
+    let reports = successor.recover_page(&stop).await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    let kind = if cancel {
+        assert!(
+            matches!(cp.status, CheckpointStatus::Cancelled),
+            "{reports:?}"
+        );
+        EventKind::RunCancelled
+    } else {
+        assert!(
+            matches!(&cp.status, CheckpointStatus::Failed {node_id, error} if node_id=="order" && error.message.contains("rejected")),
+            "{reports:?}"
+        );
+        EventKind::NodeFailed
+    };
+    assert!(cp.output.is_none() && cp.active_nodes.is_empty());
+    assert_eq!(cp.state.value, input);
+    assert!(!cp.events.iter().any(|e| e.kind == EventKind::NodeCompleted));
+    assert_eq!(cp.events.iter().filter(|e| e.kind == kind).count(), 1);
+    let admission = cp.admission.unwrap();
+    assert!(admission.child_reservations.is_empty());
+    assert_eq!(admission.budget.consumed_steps, 2);
+    assert_eq!(admission.budget.consumed_bytes, 7);
+    assert_eq!(admission.budget.consumed_external_calls, 1);
+    assert_eq!(admission.budget.consumed_cost_micros, 13);
+    assert!(successor.recover_page(&stop).await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -36,7 +36,7 @@ impl WorkflowReceipt {
     fn resumable(&self) -> bool {
         match self {
             Self::HumanTask { task, .. } => task.result.is_some(),
-            Self::Subflow(child) => child.status == SubflowStatus::Completed,
+            Self::Subflow(child) => child.status != SubflowStatus::Running,
         }
     }
     fn operation(&self) -> &str {
@@ -512,8 +512,8 @@ impl PostgresWorkflowStore {
             SubflowStatus::Failed | SubflowStatus::Cancelled => {
                 child.error.as_ref().is_some_and(|s| !s.trim().is_empty())
                     && child.result.is_none()
-                    && child.usage.is_none()
-                    && child.child_steps.is_none()
+                    && child.usage.is_some() == child.child_steps.is_some()
+                    && child.child_steps != Some(0)
             }
         };
         if !valid

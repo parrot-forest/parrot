@@ -200,7 +200,8 @@ impl PostgresRunSupervisor {
                     select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
                     join orchestration_workflow_receipts e on
                     e.application_id=r.application_id and e.runtime_id=r.runtime_id
-                    and e.tenant_id=r.tenant_id and e.run_id=r.run_id and e.resumable
+                    and e.tenant_id=r.tenant_id and e.run_id=r.run_id
+                    and (e.resumable or e.kind='subflow')
                     and ((e.kind='approval' and e.object_id=a#>>'{outcome,Waiting,wait,key}')
                       or (e.kind='subflow' and e.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}')))))
                   or (r.checkpoint->>'status'='Paused' and exists(
@@ -358,19 +359,28 @@ impl PostgresRunSupervisor {
                 fencing_token: fence,
                 ..Default::default()
             };
-            let action = if matches!(action, Action::Recover)
+            if matches!(action, Action::Recover)
                 && matches!(
                     cp.status,
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
-                ) {
-                match self.runtime.ready_resolution(&cp).await {
-                    Ok(Some((operation, output))) => Action::Resolve(operation, output),
-                    Ok(None) => return RecoveryStatus::Superseded,
-                    Err(error) => return RecoveryStatus::Runtime(error),
-                }
-            } else {
-                action
-            };
+                )
+            {
+                return match self
+                    .runtime
+                    .resume_ready_checkpoint(
+                        cp,
+                        &signal,
+                        self.policy.parallel,
+                        db.clone(),
+                        Some(context),
+                    )
+                    .await
+                {
+                    Ok(Some(result)) => outcome(Ok(result)),
+                    Ok(None) => RecoveryStatus::Superseded,
+                    Err(error) => outcome(Err(error)),
+                };
+            }
             if let Action::Resolve(operation, output) = action {
                 return outcome(
                     self.runtime
@@ -715,28 +725,8 @@ impl PostgresRunSupervisor {
                     && child.active_nodes.is_empty()
                     && child.steps > 0 =>
             {
-                let used = &child
-                    .admission
-                    .as_ref()
-                    .ok_or(DurableError::Conflict)?
-                    .budget;
                 record.status = SubflowStatus::Completed;
                 record.result = child.output;
-                record.child_steps = Some(child.steps);
-                record.usage = Some(parrot_orchestration_core::ResourceCost {
-                    bytes: used
-                        .consumed_bytes
-                        .checked_sub(budget.consumed_bytes)
-                        .ok_or(DurableError::Conflict)?,
-                    external_calls: used
-                        .consumed_external_calls
-                        .checked_sub(budget.consumed_external_calls)
-                        .ok_or(DurableError::Conflict)?,
-                    cost_micros: used
-                        .consumed_cost_micros
-                        .checked_sub(budget.consumed_cost_micros)
-                        .ok_or(DurableError::Conflict)?,
-                });
             }
             CheckpointStatus::Completed => return Err(DurableError::Conflict),
             CheckpointStatus::Cancelled => {
@@ -748,6 +738,31 @@ impl PostgresRunSupervisor {
                 record.error = Some(format!("{}: {}", error.code, error.message));
             }
             _ => return Ok(record),
+        }
+        if !child.active_nodes.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        if child.steps > 0 {
+            let used = &child
+                .admission
+                .as_ref()
+                .ok_or(DurableError::Conflict)?
+                .budget;
+            record.child_steps = Some(child.steps);
+            record.usage = Some(parrot_orchestration_core::ResourceCost {
+                bytes: used
+                    .consumed_bytes
+                    .checked_sub(budget.consumed_bytes)
+                    .ok_or(DurableError::Conflict)?,
+                external_calls: used
+                    .consumed_external_calls
+                    .checked_sub(budget.consumed_external_calls)
+                    .ok_or(DurableError::Conflict)?,
+                cost_micros: used
+                    .consumed_cost_micros
+                    .checked_sub(budget.consumed_cost_micros)
+                    .ok_or(DurableError::Conflict)?,
+            });
         }
         store
             .finish_child(record.clone(), Some(&start))

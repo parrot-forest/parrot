@@ -101,7 +101,14 @@ pub enum RuntimeError {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolutionStop {
+    Failed(String),
+    Cancelled,
+}
+
 /// Only a ready, application-owned receipt may trigger automatic resolution.
+#[derive(Debug, PartialEq)]
 pub enum ResolutionProof {
     External,
     Pending,
@@ -111,6 +118,16 @@ pub enum ResolutionProof {
         usage: ResourceCost,
         steps: u32,
     },
+    Stopped {
+        cause: ResolutionStop,
+        /// Older receipts without a measured delta keep the reservation.
+        metering: Option<(ResourceCost, u32)>,
+    },
+}
+
+enum ResolutionRequest {
+    Output(OrchestrationValue),
+    Receipt(ResolutionProof),
 }
 
 #[async_trait]
@@ -4750,6 +4767,20 @@ impl InlineRuntime {
         &self,
         cp: &RunCheckpoint,
     ) -> Result<Option<(String, OrchestrationValue)>, RuntimeError> {
+        Ok(match self.ready_receipt(cp, false).await? {
+            Some((
+                id,
+                ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. },
+            )) => Some((id, output)),
+            _ => None,
+        })
+    }
+
+    async fn ready_receipt(
+        &self,
+        cp: &RunCheckpoint,
+        include_stops: bool,
+    ) -> Result<Option<(String, ResolutionProof)>, RuntimeError> {
         if cp.flow_id != self.flow.id || cp.flow_version != self.flow.version || cp.completed {
             return Err(RuntimeError::InvalidInput(
                 "resolution flow mismatch".into(),
@@ -4781,15 +4812,49 @@ impl InlineRuntime {
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
-            if let ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. } =
-                executor
-                    .resolution_proof(&active.node, ctx, operation)
-                    .await?
-            {
-                return Ok(Some((operation.clone(), output)));
+            let proof = executor
+                .resolution_proof(&active.node, ctx, operation)
+                .await?;
+            match proof {
+                ResolutionProof::Pending | ResolutionProof::External => continue,
+                ResolutionProof::Stopped { .. } if !include_stops => continue,
+                _ => return Ok(Some((operation.clone(), proof))),
             }
         }
         Ok(None)
+    }
+
+    /// Apply one application receipt, including failures and cancellations.
+    /// The admission path rechecks the exact proof before changing state.
+    pub async fn resume_ready_checkpoint(
+        &self,
+        checkpoint: RunCheckpoint,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+        context_override: Option<RunContextOverrides>,
+    ) -> Result<Option<RunResult>, RuntimeError> {
+        let Some((id, proof)) = self.ready_receipt(&checkpoint, true).await? else {
+            return Ok(None);
+        };
+        let input = checkpoint
+            .input
+            .clone()
+            .unwrap_or_else(|| checkpoint.state.value.clone());
+        let context = merge_checkpoint_context(&checkpoint, context_override);
+        self.run_internal(
+            checkpoint.run_id.clone(),
+            input,
+            cancellation,
+            parallel,
+            Some(checkpoint),
+            Some(store),
+            Some((id, ResolutionRequest::Receipt(proof))),
+            None,
+            Some(context),
+        )
+        .await
+        .map(|(result, _)| Some(result))
     }
 
     pub async fn resume_from_checkpoint(
@@ -4882,7 +4947,10 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
-            Some((operation_id.into(), resolved_output)),
+            Some((
+                operation_id.into(),
+                ResolutionRequest::Output(resolved_output),
+            )),
             None,
             Some(context),
         )
@@ -4899,7 +4967,7 @@ impl InlineRuntime {
         parallel: bool,
         initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
-        resolution: Option<(String, OrchestrationValue)>,
+        resolution: Option<(String, ResolutionRequest)>,
         budget_override: Option<BudgetSnapshot>,
         context_overrides: Option<RunContextOverrides>,
     ) -> Result<(RunResult, ResourceCost), RuntimeError> {
@@ -5171,7 +5239,10 @@ impl InlineRuntime {
         }
         let has_resolution = resolution.is_some();
         let mut receipt = None;
-        if let Some((operation_id, resolved_output)) = resolution {
+        let mut deferred = initial_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.admission.as_ref()?.deferred_failure.clone());
+        if let Some((operation_id, request)) = resolution {
             let active_index = active_nodes
                 .iter()
                 .position(|active| match &active.outcome {
@@ -5200,31 +5271,31 @@ impl InlineRuntime {
                     message: "resolution operation id does not match active checkpoint node".into(),
                 })?;
             let active = active_nodes.remove(active_index);
-            self.validate_resolution_output(&active.node, &resolved_output)?;
             let executor = self
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
-            match executor
+            let mismatch = || RuntimeError::NodeFailed {
+                node: active.node.id.clone(),
+                message: "missing or mismatched application receipt".into(),
+            };
+            let proof = executor
                 .resolution_proof(&active.node, &active.context, &operation_id)
-                .await?
-            {
-                ResolutionProof::External => {}
-                ResolutionProof::Ready(value) if value == resolved_output => {}
-                ResolutionProof::Metered {
-                    output,
-                    usage,
-                    steps: actual,
-                } if output == resolved_output => {
-                    admission.settle_child(&active.context, &mut steps, usage, actual)?;
-                }
-                _ => {
-                    return Err(RuntimeError::NodeFailed {
-                        node: active.node.id.clone(),
-                        message: "missing or mismatched application receipt".into(),
-                    })
-                }
-            }
+                .await?;
+            let proof = match request {
+                ResolutionRequest::Receipt(expected) if expected == proof => proof,
+                ResolutionRequest::Output(value) => match proof {
+                    ResolutionProof::External => ResolutionProof::Ready(value),
+                    ResolutionProof::Ready(ref output)
+                    | ResolutionProof::Metered { ref output, .. }
+                        if output == &value =>
+                    {
+                        proof
+                    }
+                    _ => return Err(mismatch()),
+                },
+                _ => return Err(mismatch()),
+            };
             if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
                 let saved = admission.operations.get(&active.context.step_id);
                 retry::bind(
@@ -5239,68 +5310,123 @@ impl InlineRuntime {
                         return Err(binding.mismatch(&active.node));
                     }
                 }
-                executor
-                    .confirm_resolution(
-                        &active.node,
-                        &active.context,
-                        &operation_id,
-                        &resolved_output,
+            }
+            if let ResolutionProof::Stopped { cause, metering } = proof {
+                if let Some((usage, actual)) = metering {
+                    admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                }
+                let (error, kind) = match cause {
+                    ResolutionStop::Failed(message) => (
+                        RuntimeError::NodeFailed {
+                            node: active.node.id.clone(),
+                            message,
+                        },
+                        EventKind::NodeFailed,
+                    ),
+                    ResolutionStop::Cancelled => (
+                        RuntimeError::Cancelled(run_id.clone()),
+                        EventKind::RunCancelled,
+                    ),
+                };
+                if kind == EventKind::NodeFailed || deferred.is_none() {
+                    self.record(
+                        &mut events,
+                        OrchestrationEvent {
+                            event_id: if kind == EventKind::NodeFailed {
+                                node_event_id(
+                                    &active.context.step_id,
+                                    active.context.attempt,
+                                    "failed",
+                                )
+                            } else {
+                                format!("{run_id}:cancelled")
+                            },
+                            run_id: run_id.clone(),
+                            step_id: Some(active.context.step_id.clone()),
+                            node_id: Some(active.node.id.clone()),
+                            kind,
+                            payload: None,
+                        },
                     )
                     .await?;
-            }
-            if let Some(handler) = &self.registry.commands {
-                receipt = handler
-                    .prepare_resolution(&active, &resolved_output)
-                    .await?;
-                if let Some(id) = receipt.as_ref().and_then(|r| r.input_receipt_id()) {
-                    self.record_input(&mut events, &active.context, id).await?;
                 }
-            }
-            state = RunState {
-                value: resolved_output.clone(),
-                version: state.version.saturating_add(1),
-                updated_by: Some(active.node.id.clone()),
-            };
-            completed_nodes.insert(active.node.id.clone());
-            self.record(
-                &mut events,
-                OrchestrationEvent {
-                    event_id: node_event_id(
-                        &active.context.step_id,
-                        active.context.attempt,
-                        "resolved",
-                    ),
-                    run_id: run_id.clone(),
-                    step_id: Some(active.context.step_id.clone()),
-                    node_id: Some(active.node.id.clone()),
-                    kind: EventKind::NodeCompleted,
-                    payload: Some(resolved_output.clone()),
-                },
-            )
-            .await?;
-            let mut traversed = false;
-            for edge in self
-                .flow
-                .transitions
-                .iter()
-                .filter(|edge| edge.from == active.node.id)
-            {
-                if condition_matches(&edge.condition, &resolved_output) {
-                    pending
-                        .entry(edge.to.clone())
-                        .or_default()
-                        .push(resolved_output.clone());
-                    traversed = true;
+                deferred.get_or_insert_with(|| CheckpointStatus::failure(&run_id, &error));
+            } else {
+                let resolved_output = match proof {
+                    ResolutionProof::Ready(output) => output,
+                    ResolutionProof::Metered {
+                        output,
+                        usage,
+                        steps: actual,
+                    } => {
+                        admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                        output
+                    }
+                    _ => return Err(mismatch()),
+                };
+                self.validate_resolution_output(&active.node, &resolved_output)?;
+                if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
+                    executor
+                        .confirm_resolution(
+                            &active.node,
+                            &active.context,
+                            &operation_id,
+                            &resolved_output,
+                        )
+                        .await?;
                 }
-            }
-            if !traversed {
-                terminal.push((active.node.id, resolved_output));
+                if let Some(handler) = &self.registry.commands {
+                    receipt = handler
+                        .prepare_resolution(&active, &resolved_output)
+                        .await?;
+                    if let Some(id) = receipt.as_ref().and_then(|r| r.input_receipt_id()) {
+                        self.record_input(&mut events, &active.context, id).await?;
+                    }
+                }
+                state = RunState {
+                    value: resolved_output.clone(),
+                    version: state.version.saturating_add(1),
+                    updated_by: Some(active.node.id.clone()),
+                };
+                completed_nodes.insert(active.node.id.clone());
+                self.record(
+                    &mut events,
+                    OrchestrationEvent {
+                        event_id: node_event_id(
+                            &active.context.step_id,
+                            active.context.attempt,
+                            "resolved",
+                        ),
+                        run_id: run_id.clone(),
+                        step_id: Some(active.context.step_id.clone()),
+                        node_id: Some(active.node.id.clone()),
+                        kind: EventKind::NodeCompleted,
+                        payload: Some(resolved_output.clone()),
+                    },
+                )
+                .await?;
+                let mut traversed = false;
+                for edge in self
+                    .flow
+                    .transitions
+                    .iter()
+                    .filter(|edge| edge.from == active.node.id)
+                {
+                    if condition_matches(&edge.condition, &resolved_output) {
+                        pending
+                            .entry(edge.to.clone())
+                            .or_default()
+                            .push(resolved_output.clone());
+                        traversed = true;
+                    }
+                }
+                if !traversed {
+                    terminal.push((active.node.id, resolved_output));
+                }
             }
         }
         if has_resolution && !active_nodes.is_empty() {
-            admission.deferred_failure = initial_checkpoint
-                .as_ref()
-                .and_then(|cp| cp.admission.as_ref()?.deferred_failure.clone());
+            admission.deferred_failure = deferred;
             for active in &mut active_nodes {
                 active
                     .context
@@ -5372,9 +5498,6 @@ impl InlineRuntime {
             }
             return Err(error);
         }
-        let deferred = initial_checkpoint
-            .as_ref()
-            .and_then(|cp| cp.admission.as_ref()?.deferred_failure.as_ref());
         // Preserve the in-flight snapshot until the full batch is reduced.
         if let Some(store) = checkpoint_store.as_ref().filter(|_| recovered.is_none()) {
             persist_checkpoint(
@@ -5392,7 +5515,7 @@ impl InlineRuntime {
                     steps,
                     fencing_token,
                     Vec::new(),
-                    deferred.cloned().unwrap_or(CheckpointStatus::InProgress),
+                    deferred.clone().unwrap_or(CheckpointStatus::InProgress),
                     None,
                 ),
                 &mut checkpoint_revision,
@@ -8348,6 +8471,98 @@ mod tests {
             result.unwrap_err().to_string()
         );
         assert_eq!(store.load("final").await.unwrap(), Some(cp));
+    }
+
+    #[tokio_orchestration::test]
+    async fn child_stop_rechecks_proof_and_defers_to_pending_payment() {
+        struct Child(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl NodeExecutor for Child {
+            async fn execute(
+                &self,
+                node: &NodeSpec,
+                ctx: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                WaitOnBothNode.execute(node, ctx).await
+            }
+            async fn resolution_proof(
+                &self,
+                _: &NodeSpec,
+                _: &NodeContext,
+                operation: &str,
+            ) -> Result<ResolutionProof, RuntimeError> {
+                assert_eq!(operation, "child-wait");
+                Ok(ResolutionProof::Stopped {
+                    cause: if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        ResolutionStop::Cancelled
+                    } else {
+                        ResolutionStop::Failed("declined".into())
+                    },
+                    metering: None,
+                })
+            }
+        }
+        let mut payment = node("payment");
+        payment.kind = "payment".into();
+        let runtime = InlineRuntime::new(
+            "app",
+            "local",
+            flow(vec![node("child"), payment], vec![]),
+            NodeRegistry::default()
+                .with_executor("replace", Arc::new(Child(true.into())))
+                .with_executor("payment", Arc::new(UnknownNode)),
+        )
+        .unwrap();
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let cancel = CancellationHandle::new();
+        let run = "pending-payment";
+        let first = runtime
+            .run_with_checkpoint_store(run, OrchestrationValue::Null, &cancel, true, store.clone())
+            .await;
+        assert!(matches!(first, Err(RuntimeError::Waiting { .. })));
+        let cp = store.load(run).await.unwrap().unwrap();
+        let changed = runtime
+            .resume_ready_checkpoint(cp.clone(), &cancel, true, store.clone(), None)
+            .await;
+        assert!(matches!(changed, Err(RuntimeError::NodeFailed { .. })));
+        assert_eq!(store.load(run).await.unwrap(), Some(cp.clone()));
+        let blocked = runtime
+            .resume_ready_checkpoint(cp, &cancel, true, store.clone(), None)
+            .await;
+        assert!(
+            matches!(blocked,Err(RuntimeError::Unknown {operation_id, ..}) if operation_id=="payment-1")
+        );
+        let cp = store.load(run).await.unwrap().unwrap();
+        assert_eq!(cp.active_nodes.len(), 1);
+        assert_eq!(cp.active_nodes[0].node.id, "payment");
+        assert!(runtime
+            .resume_ready_checkpoint(cp.clone(), &cancel, true, store.clone(), None)
+            .await
+            .unwrap()
+            .is_none());
+        let result = runtime
+            .resume_from_checkpoint_with_resolution(
+                cp,
+                "payment-1",
+                OrchestrationValue::Null,
+                &cancel,
+                true,
+                store.clone(),
+            )
+            .await;
+        assert!(
+            matches!(result,Err(RuntimeError::NodeFailed {node, message}) if node=="child" && message=="declined")
+        );
+        let cp = store.load(run).await.unwrap().unwrap();
+        assert!(matches!(cp.status, CheckpointStatus::Failed { .. }));
+        assert_eq!(
+            cp.events
+                .iter()
+                .filter(|e| e.kind == EventKind::NodeFailed)
+                .count(),
+            1
+        );
+        assert!(!cp.events.iter().any(|e| e.kind == EventKind::RunCancelled));
     }
 
     #[tokio_orchestration::test]
