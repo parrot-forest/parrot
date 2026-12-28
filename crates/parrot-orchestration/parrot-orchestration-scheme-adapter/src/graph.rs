@@ -256,6 +256,24 @@ impl SchemeGraphHost {
                 [] => TransitionCondition::Always,
                 [Datum::String(test)] if test == "exists" => TransitionCondition::OutputExists,
                 [Datum::String(test)] if test == "failure" => TransitionCondition::OnFailure,
+                [Datum::String(test), Datum::String(path)] if test == "state-exists" => {
+                    TransitionCondition::StateExists {
+                        path: path.to_string(),
+                    }
+                }
+                [Datum::String(test), Datum::String(path), expected] if test == "state-equals" => {
+                    TransitionCondition::StateEquals {
+                        path: path.to_string(),
+                        value: SchemeProjection::Native
+                            .output(expected)
+                            .map_err(|_| Error::InvalidValue)?,
+                    }
+                }
+                [Datum::String(test), Datum::String(kind)] if test == "event-accepted" => {
+                    TransitionCondition::EventAccepted {
+                        event_type: kind.to_string(),
+                    }
+                }
                 [Datum::String(test), expected] if test == "equals" => {
                     TransitionCondition::OutputEquals(
                         SchemeProjection::Native

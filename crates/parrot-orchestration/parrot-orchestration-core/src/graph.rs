@@ -41,6 +41,16 @@ pub enum TransitionCondition {
     Always,
     OutputEquals(OrchestrationValue),
     OutputExists,
+    StateEquals {
+        path: String,
+        value: OrchestrationValue,
+    },
+    StateExists {
+        path: String,
+    },
+    EventAccepted {
+        event_type: String,
+    },
     /// Selected only for a confirmed failure after local retries are exhausted.
     OnFailure,
     /// A fresh attempt receives the original input after a confirmed failure.
@@ -51,6 +61,25 @@ pub enum TransitionCondition {
 }
 
 impl TransitionCondition {
+    /// Evaluate a successful step using its post-patch state and its own
+    /// accepted event. Neither an earlier receipt nor an output is an event.
+    pub fn matches_success(
+        &self,
+        output: &OrchestrationValue,
+        state: &OrchestrationValue,
+        event: Option<&str>,
+    ) -> bool {
+        match self {
+            Self::Always => true,
+            Self::OutputEquals(expected) => expected == output,
+            Self::OutputExists => !matches!(output, OrchestrationValue::Null),
+            Self::StateEquals { path, value } => state.at_pointer(path) == Some(value),
+            Self::StateExists { path } => state.at_pointer(path).is_some(),
+            Self::EventAccepted { event_type } => event == Some(event_type.as_str()),
+            Self::OnFailure | Self::RetryOnFailure { .. } => false,
+        }
+    }
+
     pub fn is_failure(&self) -> bool {
         matches!(self, Self::OnFailure | Self::RetryOnFailure { .. })
     }
@@ -121,6 +150,8 @@ pub enum FlowError {
     DuplicateTransition { from: String, to: String },
     #[error("node {0} has multiple failure routes")]
     AmbiguousFailureRoute(String),
+    #[error("invalid condition on edge {from}->{to}")]
+    InvalidCondition { from: String, to: String },
     #[error("invalid retry edge from {0}")]
     InvalidRetryEdge(String),
     #[error("cycles are not allowed")]
@@ -198,6 +229,22 @@ impl FlowDefinition {
         let mut edges = BTreeSet::new();
         let mut failure_routes = BTreeSet::new();
         for transition in &self.transitions {
+            let valid = match &transition.condition {
+                TransitionCondition::StateEquals { path, .. }
+                | TransitionCondition::StateExists { path } => {
+                    OrchestrationValue::valid_pointer(path)
+                }
+                TransitionCondition::EventAccepted { event_type } => {
+                    !event_type.trim().is_empty() && !event_type.chars().any(char::is_control)
+                }
+                _ => true,
+            };
+            if !valid {
+                return Err(FlowError::InvalidCondition {
+                    from: transition.from.clone(),
+                    to: transition.to.clone(),
+                });
+            }
             if !ids.contains(transition.from.as_str()) {
                 return Err(FlowError::UnknownNode(transition.from.clone()));
             }
@@ -370,6 +417,72 @@ mod tests {
             nodes,
             transitions,
             policies: ExecutionPolicies::default(),
+        }
+    }
+
+    #[test]
+    fn state_pointer_preserves_native_values_and_null() {
+        use OrchestrationValue as V;
+        let state = V::Map(BTreeMap::from([
+            ("".into(), V::Null),
+            ("a/b".into(), V::List(vec![V::Bytes(vec![1]), V::Null])),
+            ("~1".into(), V::Bool(true)),
+        ]));
+        assert_eq!(state.at_pointer(""), Some(&state));
+        assert_eq!(state.at_pointer("/"), Some(&V::Null));
+        assert_eq!(state.at_pointer("/~01"), Some(&V::Bool(true)));
+        assert_eq!(state.at_pointer("/a~1b/0"), Some(&V::Bytes(vec![1])));
+        assert_eq!(state.at_pointer("/a~1b/1"), Some(&V::Null));
+        for path in [
+            "a/b",
+            "/~",
+            "/~2",
+            "/a~1b/00",
+            "/a~1b/2",
+            "/a~1b/0/0",
+            "/a~1b/-",
+            "/a~1b/+1",
+            "/a~1b/\u{661}",
+            "/a~1b/18446744073709551616",
+        ] {
+            assert_eq!(state.at_pointer(path), None, "{path}");
+        }
+        for (path, expected) in [("/", true), ("/absent", false)] {
+            let condition = TransitionCondition::StateEquals {
+                path: path.into(),
+                value: V::Null,
+            };
+            assert_eq!(condition.matches_success(&V::Null, &state, None), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_state_and_event_edges_are_rejected() {
+        for condition in [
+            TransitionCondition::StateExists { path: "a".into() },
+            TransitionCondition::StateEquals {
+                path: "/a~".into(),
+                value: OrchestrationValue::Null,
+            },
+            TransitionCondition::EventAccepted {
+                event_type: " ".into(),
+            },
+            TransitionCondition::EventAccepted {
+                event_type: "ok\n".into(),
+            },
+        ] {
+            let invalid = flow(
+                vec![node("a"), node("b")],
+                vec![TransitionSpec {
+                    from: "a".into(),
+                    to: "b".into(),
+                    condition,
+                }],
+            );
+            assert!(matches!(
+                invalid.validate(),
+                Err(FlowError::InvalidCondition { .. })
+            ));
         }
     }
 

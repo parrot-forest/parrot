@@ -18,9 +18,10 @@ use parrot_orchestration_core::{
     SchemaDescriptor, SchemaKind, SchemaSource, WaitHandle,
 };
 use parrot_orchestration_runtime::{
-    CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore, InlineRuntime,
-    NodeError, NodeExecutor, NodeRegistry, ResolutionProof, ResolutionStop, ResourceCost,
-    RunCheckpoint, RunContextOverrides, RunResult, RuntimeError, TimerRecord, TimerStore,
+    AcceptedInput, CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore,
+    InlineRuntime, NodeError, NodeExecutor, NodeRegistry, ResolutionProof, ResolutionStop,
+    ResourceCost, RunCheckpoint, RunContextOverrides, RunResult, RuntimeError, TimerRecord,
+    TimerStore,
 };
 use parrot_workflow_core::{
     CompensationEntry, CompensationStack, CompensationStateStore, ExternalEventInbox,
@@ -55,6 +56,9 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
+        self.executor.accepted_input(ctx).await
+    }
     async fn recover_attempt(
         &self,
         node: &NodeSpec,
@@ -442,15 +446,22 @@ impl WaitEventNode {
 #[async_trait]
 impl NodeExecutor for WaitEventNode {
     async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
+        Ok(self.accepted_input(ctx).await?.receipt_id)
+    }
+
+    async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
         let Some(inbox) = &self.inbox else {
-            return Ok(None);
+            return Ok(AcceptedInput::default());
         };
         let access = Self::claim_access(inbox, ctx);
         let slot = access.slot.lock().await;
         let claim = slot
             .as_ref()
             .ok_or_else(|| NodeError::NonRetryable("missing wait event claim".into()))?;
-        Ok(inbox.receipt_id(claim))
+        Ok(AcceptedInput {
+            receipt_id: inbox.receipt_id(claim),
+            event_type: Some(claim.event.event_type.clone()),
+        })
     }
 
     async fn execute(
@@ -1007,6 +1018,9 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
+        self.executor.accepted_input(ctx).await
+    }
     async fn recover_attempt(
         &self,
         node: &NodeSpec,

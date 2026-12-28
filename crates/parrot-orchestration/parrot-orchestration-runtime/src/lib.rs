@@ -130,8 +130,21 @@ enum ResolutionRequest {
     Receipt(ResolutionProof),
 }
 
+/// Evidence of an external input reserved by this exact execution attempt.
+#[derive(Debug, Default)]
+pub struct AcceptedInput {
+    pub receipt_id: Option<String>,
+    pub event_type: Option<String>,
+}
+
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
+        Ok(AcceptedInput {
+            receipt_id: self.input_receipt_id(ctx).await?,
+            event_type: None,
+        })
+    }
     /// Missing failure metering retains the entire reservation.
     fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
         None
@@ -2953,6 +2966,10 @@ pub trait ApplicationCommandHandler: Send + Sync {
 
 #[async_trait]
 pub trait ResolutionReceipt: Send {
+    fn input_event_type(&self) -> Option<&str> {
+        None
+    }
+
     fn input_receipt_id(&self) -> Option<String> {
         None
     }
@@ -4321,6 +4338,35 @@ impl InlineRuntime {
 
     fn admit_schemas(&self) -> Result<(), RuntimeError> {
         let flow = &self.flow;
+        for edge in &flow.transitions {
+            match &edge.condition {
+                TransitionCondition::EventAccepted { event_type }
+                    if event_type.len() > self.value_limits.max_encoded_bytes =>
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "event type exceeds value limits".into(),
+                    ));
+                }
+                TransitionCondition::StateEquals { value, .. }
+                | TransitionCondition::OutputEquals(value) => {
+                    value
+                        .validate(self.value_limits)
+                        .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+                }
+                _ => {}
+            }
+            if let TransitionCondition::StateEquals { path, .. }
+            | TransitionCondition::StateExists { path } = &edge.condition
+            {
+                if path.len() > self.value_limits.max_encoded_bytes
+                    || path.bytes().filter(|b| *b == b'/').count() > self.value_limits.max_depth
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "state pointer exceeds value limits".into(),
+                    ));
+                }
+            }
+        }
         for node in &flow.nodes {
             resources::for_node(node, ResourceCost::default())?;
         }
@@ -5479,22 +5525,14 @@ impl InlineRuntime {
                     },
                 )
                 .await?;
-                let mut traversed = false;
-                for edge in self
-                    .flow
-                    .transitions
-                    .iter()
-                    .filter(|edge| edge.from == active.node.id)
-                {
-                    if condition_matches(&edge.condition, &resolved_output) {
-                        pending
-                            .entry(edge.to.clone())
-                            .or_default()
-                            .push(resolved_output.clone());
-                        traversed = true;
-                    }
-                }
-                if !traversed {
+                let event = receipt.as_ref().and_then(|r| r.input_event_type());
+                if !self.queue_success(
+                    &active.node.id,
+                    &resolved_output,
+                    &state,
+                    event,
+                    &mut pending,
+                ) {
                     terminal.push((active.node.id, resolved_output));
                 }
             }
@@ -6166,14 +6204,13 @@ impl InlineRuntime {
                             updated_by: Some(node.id.clone()),
                         };
                         completed_nodes.insert(node.id.clone());
-                        if let Some(id) =
-                            executor.input_receipt_id(&context).await.map_err(|e| {
-                                RuntimeError::NodeFailed {
-                                    node: node.id.clone(),
-                                    message: e.to_string(),
-                                }
-                            })?
-                        {
+                        let accepted = executor.accepted_input(&context).await.map_err(|e| {
+                            RuntimeError::NodeFailed {
+                                node: node.id.clone(),
+                                message: e.to_string(),
+                            }
+                        })?;
+                        if let Some(id) = accepted.receipt_id {
                             self.record_input(&mut events, &context, id).await?;
                         }
                         self.record(
@@ -6192,22 +6229,13 @@ impl InlineRuntime {
                             },
                         )
                         .await?;
-                        let mut traversed = false;
-                        for edge in self
-                            .flow
-                            .transitions
-                            .iter()
-                            .filter(|edge| edge.from == node.id)
-                        {
-                            if condition_matches(&edge.condition, &output) {
-                                pending
-                                    .entry(edge.to.clone())
-                                    .or_default()
-                                    .push(output.clone());
-                                traversed = true;
-                            }
-                        }
-                        if !traversed {
+                        if !self.queue_success(
+                            &node.id,
+                            &output,
+                            &state,
+                            accepted.event_type.as_deref(),
+                            &mut pending,
+                        ) {
                             terminal.push((node.id.clone(), output.clone()));
                         }
                         acknowledgements.push((executor, node, context, output));
@@ -6891,6 +6919,27 @@ impl InlineRuntime {
         }
     }
 
+    fn queue_success(
+        &self,
+        source: &str,
+        output: &OrchestrationValue,
+        state: &RunState,
+        event: Option<&str>,
+        pending: &mut BTreeMap<String, Vec<OrchestrationValue>>,
+    ) -> bool {
+        let mut traversed = false;
+        for edge in self.flow.transitions.iter().filter(|e| e.from == source) {
+            if edge.condition.matches_success(output, &state.value, event) {
+                pending
+                    .entry(edge.to.clone())
+                    .or_default()
+                    .push(output.clone());
+                traversed = true;
+            }
+        }
+        traversed
+    }
+
     // This path is reserved for confirmed application failures. Admission,
     // transport and cancellation errors must not start a fallback action.
     async fn route_failure(
@@ -7173,15 +7222,6 @@ fn usage_delta(end: &BudgetSnapshot, opening: &BudgetSnapshot) -> ResourceCost {
         cost_micros: end
             .consumed_cost_micros
             .saturating_sub(opening.consumed_cost_micros),
-    }
-}
-
-fn condition_matches(condition: &TransitionCondition, output: &OrchestrationValue) -> bool {
-    match condition {
-        TransitionCondition::Always => true,
-        TransitionCondition::OutputEquals(expected) => output == expected,
-        TransitionCondition::OutputExists => !matches!(output, OrchestrationValue::Null),
-        TransitionCondition::OnFailure | TransitionCondition::RetryOnFailure { .. } => false,
     }
 }
 
@@ -9526,6 +9566,47 @@ mod tests {
                 FlowError::InvalidExecutionProfile { .. }
             ))
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn edge_limits_are_checked_before_dispatch() {
+        for condition in [
+            TransitionCondition::StateExists {
+                path: "/a/b".into(),
+            },
+            TransitionCondition::StateEquals {
+                path: "".into(),
+                value: OrchestrationValue::Number(f64::NAN),
+            },
+            TransitionCondition::OutputEquals(OrchestrationValue::Number(f64::INFINITY)),
+            TransitionCondition::EventAccepted {
+                event_type: "e".repeat(257),
+            },
+        ] {
+            let runtime = InlineRuntime::new(
+                "app",
+                "inline",
+                flow(
+                    vec![node("a"), node("b")],
+                    vec![TransitionSpec {
+                        from: "a".into(),
+                        to: "b".into(),
+                        condition,
+                    }],
+                ),
+                NodeRegistry::default(),
+            )
+            .unwrap()
+            .with_value_limits(ValueLimits {
+                max_depth: 1,
+                max_encoded_bytes: 256,
+                ..Default::default()
+            });
+            assert!(matches!(
+                runtime.run("limits", OrchestrationValue::Null).await,
+                Err(RuntimeError::InvalidInput(_))
+            ));
+        }
     }
 
     #[tokio_orchestration::test]

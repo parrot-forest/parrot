@@ -1,6 +1,7 @@
 use super::*;
 use parrot_orchestration_core::{
     BudgetSnapshot, FlowDefinition, NodeSpec, SchemaDescriptor, SchemaKind, SchemaSource,
+    TransitionCondition, TransitionSpec,
 };
 use parrot_orchestration_durable::postgres::PostgresExternalEventInbox as Inbox;
 use parrot_orchestration_runtime::{
@@ -50,8 +51,21 @@ async fn run(
         input_schema: schema.clone(),
         state_schema: schema.clone(),
         output_schema: schema,
-        nodes: vec![node],
-        transitions: vec![],
+        nodes: vec![
+            node.clone(),
+            NodeSpec {
+                id: "receipt".into(),
+                kind: "echo".into(),
+                ..node
+            },
+        ],
+        transitions: vec![TransitionSpec {
+            from: "payment".into(),
+            to: "receipt".into(),
+            condition: TransitionCondition::EventAccepted {
+                event_type: "paid".into(),
+            },
+        }],
         policies: Default::default(),
     };
     let registry = NodeRegistry::default().with_executor(
@@ -62,6 +76,8 @@ async fn run(
             inbox: Some(Arc::new(inbox)),
         }),
     );
+    let registry =
+        registry.with_executor("echo", Arc::new(parrot_orchestration_runtime::ReplaceNode));
     InlineRuntime::new(&base.namespace().application_id, "runtime", flow, registry)
         .unwrap()
         .run_with_cancel_and_budget_context_and_checkpoint(
@@ -93,6 +109,11 @@ async fn transactional_payment_graph_survives_reopen() {
     inbox.publish(payment()).await.unwrap();
     let result = run(&base, inbox).await.unwrap();
     assert_eq!(result.output, payment().payload);
+    assert_eq!(result.steps, 2);
+    assert!(result
+        .events
+        .iter()
+        .any(|e| e.kind == EventKind::NodeCompleted && e.node_id.as_deref() == Some("receipt")));
     assert_eq!(
         result
             .events

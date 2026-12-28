@@ -273,6 +273,10 @@ struct EventReceipt {
 
 #[async_trait]
 impl ResolutionReceipt for EventReceipt {
+    fn input_event_type(&self) -> Option<&str> {
+        Some(&self.claim.event.event_type)
+    }
+
     fn input_receipt_id(&self) -> Option<String> {
         self.inbox.receipt_id(&self.claim)
     }

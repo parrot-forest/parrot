@@ -1,7 +1,7 @@
 //! File-backed application commands exercised through the public control plane.
 use parrot_orchestration_core::{
     BudgetSnapshot, FlowDefinition, NodeSpec, OrchestrationValue as Value, SchemaDescriptor,
-    SchemaKind, SchemaSource,
+    SchemaKind, SchemaSource, TransitionCondition, TransitionSpec,
 };
 use parrot_orchestration_durable::{
     FileCheckpointStore, FileCompensationStack, FileExternalEventInbox, FileHumanTaskStore,
@@ -168,14 +168,7 @@ async fn checkpointed_payment_survives_exit_before_ack_and_claim_expiry() {
         .await
         .unwrap();
     assert_eq!(result.output, Value::text("settled"));
-    assert_eq!(
-        result
-            .events
-            .iter()
-            .filter(|e| e.kind == parrot_orchestration_core::EventKind::NodeCompleted)
-            .count(),
-        1
-    );
+    assert_payment_route(&result.events);
     assert!(store.load("one").await.unwrap().unwrap().completed);
     assert!(!root.join("receipt.json").exists());
 }
@@ -257,6 +250,7 @@ async fn checkpointed_payment_resolution_recovers_without_caller_receipt() {
         .await
         .unwrap();
     assert_eq!(result.output, Value::text("settled"));
+    assert_payment_route(&result.events);
     assert_eq!(
         result
             .events
@@ -353,6 +347,15 @@ async fn checkpointed_payment_rejects_wrong_owner_payload_and_expired_claim() {
     inbox.nack(&fresh).await.unwrap();
 }
 
+fn assert_payment_route(events: &[parrot_orchestration_core::OrchestrationEvent]) {
+    let visited: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == parrot_orchestration_core::EventKind::NodeCompleted)
+        .map(|e| e.node_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(visited, ["input", "receipt"]);
+}
+
 fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
     let schema = SchemaDescriptor {
         id: "text".into(),
@@ -378,7 +381,7 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
         required_capabilities: Default::default(),
         metadata: Default::default(),
     };
-    let flow = FlowDefinition {
+    let mut flow = FlowDefinition {
         id: "orders".into(),
         version: 1,
         input_schema: schema.clone(),
@@ -388,6 +391,29 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
         transitions: vec![],
         policies: Default::default(),
     };
+    if kind == WAIT_EVENT {
+        // Only the claiming step has an event. The receipt echoes the same
+        // output and must not inherit that event, even after a process exit.
+        for (from, to, event_type) in [
+            ("input", "receipt", "paid"),
+            ("input", "wrong-type", "refunded"),
+            ("receipt", "stale", "paid"),
+        ] {
+            flow.nodes.push(NodeSpec {
+                id: to.into(),
+                kind: parrot_workflow_core::ACTIVITY.into(),
+                config: Value::Null,
+                ..flow.nodes[0].clone()
+            });
+            flow.transitions.push(TransitionSpec {
+                from: from.into(),
+                to: to.into(),
+                condition: TransitionCondition::EventAccepted {
+                    event_type: event_type.into(),
+                },
+            });
+        }
+    }
     WorkflowRuntime::new(
         WorkflowDefinition {
             id: flow.id.clone(),
@@ -712,6 +738,14 @@ async fn file_event_survives_reopen_and_cannot_cross_runs_or_change_payload() {
         RunStatus::Completed
     );
     assert!(fresh.submit(good).await.is_err());
+    assert_payment_route(
+        &fresh
+            .inspect("tenant", "one")
+            .await
+            .unwrap()
+            .checkpoint
+            .events,
+    );
     assert!(matches!(
         fresh
             .inspect("tenant", "two")

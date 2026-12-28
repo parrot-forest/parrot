@@ -806,6 +806,162 @@ async fn durable_catalog_lost_ack_corruption_and_revocation() {
 }
 
 #[tokio::test]
+async fn scheme_routes_state_event_and_failure_in_one_graph() {
+    use parrot_orchestration_core::{NodeContext, NodeFailure, NodeOutcome, StatePatch};
+    use parrot_orchestration_runtime::{AcceptedInput, NodeError};
+    use parrot_orchestration_scheme_adapter::SchemeGraphHost;
+    struct Probe;
+    #[async_trait]
+    impl NodeExecutor for Probe {
+        async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
+            if ctx.node_id == "source" && ctx.input == OrchestrationValue::text("event") {
+                return Ok(AcceptedInput {
+                    receipt_id: Some(format!("{}-receipt", ctx.run_id)),
+                    event_type: Some("order.paid".into()),
+                });
+            }
+            Ok(AcceptedInput::default())
+        }
+        async fn execute(
+            &self,
+            node: &NodeSpec,
+            ctx: NodeContext,
+        ) -> Result<NodeOutcome, NodeError> {
+            use OrchestrationValue as V;
+            if node.id != "source" {
+                if node.id == "caught" {
+                    assert!(matches!(&ctx.input,V::Map(m) if m["code"]==V::text("declined")));
+                } else {
+                    assert_eq!(ctx.input, V::text("order.paid"));
+                }
+                return Ok(NodeOutcome::Completed {
+                    output: V::text(node.id.clone()),
+                    state_patch: None,
+                });
+            }
+            if ctx.input == V::text("failed") {
+                return Ok(NodeOutcome::Failed(NodeFailure {
+                    code: "declined".into(),
+                    message: "declined".into(),
+                    retryable: false,
+                }));
+            }
+            let value = if ctx.input == V::text("exists") {
+                V::Map(BTreeMap::from([("flag".into(), V::Null)]))
+            } else {
+                V::Map(BTreeMap::from([("a/b".into(), V::List(vec![ctx.input]))]))
+            };
+            Ok(NodeOutcome::Completed {
+                output: V::text("order.paid"),
+                state_patch: Some(StatePatch { value }),
+            })
+        }
+    }
+    let graph = Arc::new(
+        SchemeGraphHost::new(
+            "shop",
+            "operator",
+            runtime(Arc::new(Probe)),
+            BudgetSnapshot::new(10, 2000),
+            CapabilitySet::default(),
+            1,
+        )
+        .unwrap(),
+    );
+    let mut registry = Registry::new();
+    graph.bind_deploy(&mut registry, "graph.deploy/v1").unwrap();
+    graph
+        .bind_operation(&mut registry, "graph.start/v1", SchemeOperation::Start)
+        .unwrap();
+    graph
+        .bind_operation(&mut registry, "graph.inspect/v1", SchemeOperation::Inspect)
+        .unwrap();
+    registry
+        .scheme(
+            "test.deploy/v1",
+            &["graph.deploy/v1"],
+            r#"
+        (import (rnrs) (parrot actor) (parrot component))
+        (component-call "graph.deploy/v1"
+          '("rules" 1 (("source" "scheme") ("equal" "scheme") ("exists" "scheme")
+                       ("paid" "scheme") ("caught" "scheme"))
+             (("source" "equal" "state-equals" "/a~1b/0" "match")
+              ("source" "exists" "state-exists" "/flag")
+              ("source" "paid" "event-accepted" "order.paid")
+              ("source" "caught" "failure"))))"#,
+        )
+        .unwrap();
+    registry
+        .scheme(
+            "test.start/v1",
+            &["graph.start/v1"],
+            r#"
+        (import (rnrs) (parrot actor) (parrot component))
+        (component-call "graph.start/v1" (list "rules" 1 (request) (request) (request)))"#,
+        )
+        .unwrap();
+    let host = registry
+        .for_tenant_with_options(
+            "shop",
+            parrot_scheme::HostOptions::default()
+                .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let ctx = host
+        .scope(
+            &[
+                "graph.deploy/v1",
+                "graph.start/v1",
+                "graph.inspect/v1",
+                "test.deploy/v1",
+                "test.start/v1",
+            ],
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap();
+    for bad in [
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "state-exists" "/a~9")))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "event-accepted" "")))"#,
+    ] {
+        assert!(ctx.invoke("graph.deploy/v1", args(bad)).await.is_err());
+    }
+    assert_eq!(
+        ctx.invoke("test.deploy/v1", Datum::Boolean(false))
+            .await
+            .unwrap(),
+        Datum::Boolean(true)
+    );
+    for (input, expected) in [
+        ("match", "equal"),
+        ("exists", "exists"),
+        ("event", "paid"),
+        ("failed", "caught"),
+        ("plain", "order.paid"),
+    ] {
+        assert_eq!(
+            ctx.invoke("test.start/v1", Datum::String(input.into()))
+                .await
+                .unwrap(),
+            Datum::String("accepted".into())
+        );
+        let inspect = args(&format!(r#"("rules" 1 "{input}")"#));
+        let expected = args(&format!(r#"("completed" "{expected}" ())"#));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if ctx.invoke("graph.inspect/v1", inspect.clone()).await.ok()
+                    == Some(expected.clone())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("unexpected routing for {input}"));
+    }
+}
+
+#[tokio::test]
 async fn scheme_composes_and_runs_a_tenant_scoped_graph() {
     use parrot_orchestration_scheme_adapter::SchemeGraphHost;
     let calls = Arc::new(AtomicUsize::new(0));

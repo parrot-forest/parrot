@@ -70,6 +70,48 @@ pub enum ValueError {
 }
 
 impl OrchestrationValue {
+    pub(crate) fn valid_pointer(path: &str) -> bool {
+        if path.is_empty() {
+            return true;
+        }
+        if !path.starts_with('/') {
+            return false;
+        }
+        let mut bytes = path.bytes();
+        while let Some(b) = bytes.next() {
+            if b == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// RFC 6901 tokens address native maps and lists. Media and byte values
+    /// remain opaque. An existing Null is distinct from a missing path.
+    pub fn at_pointer(&self, path: &str) -> Option<&Self> {
+        if !Self::valid_pointer(path) {
+            return None;
+        }
+        let mut value = self;
+        for token in path.split('/').skip(1) {
+            value = match value {
+                Self::Map(fields) if token.contains('~') => {
+                    fields.get(&token.replace("~1", "/").replace("~0", "~"))?
+                }
+                Self::Map(fields) => fields.get(token)?,
+                Self::List(items)
+                    if !token.is_empty()
+                        && (token == "0" || !token.starts_with('0'))
+                        && token.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    items.get(token.parse::<usize>().ok()?)?
+                }
+                _ => return None,
+            };
+        }
+        Some(value)
+    }
+
     pub fn text(value: impl Into<String>) -> Self {
         Self::Text(value.into())
     }
