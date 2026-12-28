@@ -1,5 +1,7 @@
 //! Workflow nodes and runtime adapter.
 
+mod commands;
+
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;
 
@@ -289,6 +291,11 @@ impl NodeExecutor for WaitEventNode {
             ),
             _ => (self.event_type.clone(), self.correlation_key.clone()),
         };
+        if correlation_key.starts_with(commands::EVENT_ROUTE_PREFIX) {
+            return Err(NodeError::NonRetryable(
+                "reserved workflow event correlation key".into(),
+            ));
+        }
         if let Some(inbox) = &self.inbox {
             let access = Self::claim_access(inbox, &context);
             let mut slot = access.slot.lock().await;
@@ -1400,6 +1407,10 @@ pub fn workflow_registry_with_durable_stores(
     compensation_stack: Arc<dyn CompensationStack>,
 ) -> NodeRegistry {
     NodeRegistry::default()
+        .with_application_commands(Arc::new(commands::WorkflowCommands {
+            inbox: inbox.clone(),
+            tasks: human_tasks.clone(),
+        }))
         .with_executor(
             ACTIVITY,
             Arc::new(
@@ -2285,6 +2296,27 @@ mod tests {
             WaitEventNode::wait_key("wait-a", "order.paid", "order-1"),
             WaitEventNode::wait_key("wait-b", "order.paid", "order-1")
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn business_wait_cannot_claim_a_control_plane_route() {
+        let inbox = Arc::new(RecordingInbox::default());
+        let mut event = paid_event();
+        event.correlation_key = format!("{}private", commands::EVENT_ROUTE_PREFIX);
+        inbox.publish(event.clone()).await.unwrap();
+        let wait = WaitEventNode {
+            event_type: event.event_type.clone(),
+            correlation_key: event.correlation_key.clone(),
+            inbox: Some(inbox.clone()),
+        };
+        let spec = node("wait", WAIT_EVENT, OrchestrationValue::Null);
+        let mut context = wait_context();
+        context.tenant_id = event.tenant_id.clone();
+        assert!(matches!(
+            wait.execute(&spec, context).await,
+            Err(NodeError::NonRetryable(_))
+        ));
+        assert_eq!(*inbox.events.read().await, vec![event]);
     }
 
     #[tokio_orchestration::test]

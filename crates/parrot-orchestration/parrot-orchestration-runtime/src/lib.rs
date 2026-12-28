@@ -2341,6 +2341,7 @@ async fn persist_checkpoint(
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
     executors: Arc<HashMap<String, Arc<dyn NodeExecutor>>>,
+    commands: Option<Arc<dyn ApplicationCommandHandler>>,
 }
 
 /// Extension point for peer applications. Applications own their node kinds
@@ -2351,6 +2352,16 @@ pub trait OrchestrationApplication: Send + Sync {
 }
 
 impl NodeRegistry {
+    /// Bind application-specific input handling alongside the node executors
+    /// that own the corresponding stores.
+    pub fn with_application_commands(
+        mut self,
+        handler: Arc<dyn ApplicationCommandHandler>,
+    ) -> Self {
+        self.commands = Some(handler);
+        self
+    }
+
     pub fn register(
         &mut self,
         kind: impl Into<String>,
@@ -2581,6 +2592,12 @@ pub enum RunCommand {
         task_id: String,
         decision: HumanTaskDecision,
     },
+    CompleteHumanTaskAtVersion {
+        run_id: RunId,
+        task_id: String,
+        expected_version: u64,
+        decision: HumanTaskDecision,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2645,6 +2662,35 @@ pub enum ControlPlaneError {
     IdempotencyConflict(String),
     #[error("control-plane durable error: {0}")]
     Durable(String),
+}
+
+/// Application-owned inbox and task admission. Only return success once the
+/// corresponding store accepts the command. Acceptance does not resume a run.
+#[async_trait]
+pub trait ApplicationCommandHandler: Send + Sync {
+    async fn task_run_id(&self, tenant: &str, task_id: &str) -> Result<RunId, ControlPlaneError>;
+
+    async fn accept(
+        &self,
+        command: &CommandEnvelope,
+        checkpoint: &RunCheckpoint,
+        runtime: &InlineRuntime,
+    ) -> Result<(), ControlPlaneError>;
+
+    /// Verify a caller-supplied resolution against the application's records.
+    /// A reservation is owned by this attempt only, never by a competing CAS.
+    async fn prepare_resolution(
+        &self,
+        active: &ActiveNode,
+        output: &OrchestrationValue,
+    ) -> Result<Option<Box<dyn ResolutionReceipt>>, RuntimeError>;
+}
+
+#[async_trait]
+pub trait ResolutionReceipt: Send {
+    /// Called only after the resolved checkpoint was committed. Unconfirmed
+    /// claims remain recoverable by their store's expiry protocol.
+    async fn acknowledge(self: Box<Self>) -> Result<(), RuntimeError>;
 }
 
 /// Transport-neutral command and inspection boundary.  Implementations must
@@ -3064,8 +3110,6 @@ pub struct MemoryControlPlane {
     commands: Arc<Mutex<HashMap<String, CommandSlot>>>,
     cancellations: Arc<Mutex<HashMap<RunId, CancellationHandle>>>,
     tenants: Arc<Mutex<HashMap<RunId, RunBinding>>>,
-    external_events: Arc<Mutex<Vec<(RunId, ExternalEvent)>>>,
-    human_decisions: Arc<Mutex<HashMap<String, HumanTaskDecision>>>,
 }
 
 impl MemoryControlPlane {
@@ -3078,8 +3122,6 @@ impl MemoryControlPlane {
             commands: Arc::new(Mutex::new(HashMap::new())),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             tenants: Arc::new(Mutex::new(HashMap::new())),
-            external_events: Arc::new(Mutex::new(Vec::new())),
-            human_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -3343,6 +3385,82 @@ impl MemoryControlPlane {
         })
     }
 
+    async fn accept_application_command(
+        &self,
+        envelope: &CommandEnvelope,
+    ) -> Result<CommandResult, ControlPlaneError> {
+        let handler = || {
+            self.runtime.registry.commands.as_ref().ok_or_else(|| {
+                ControlPlaneError::Rejected("application command handler is not registered".into())
+            })
+        };
+        let run_id = match &envelope.command {
+            RunCommand::AcceptExternalEvent { run_id, event } => {
+                if event.tenant_id != envelope.tenant_id {
+                    return Err(ControlPlaneError::Rejected(
+                        "external event tenant does not match command tenant".into(),
+                    ));
+                }
+                run_id.clone()
+            }
+            RunCommand::CompleteHumanTask { task_id, .. } => {
+                handler()?.task_run_id(&envelope.tenant_id, task_id).await?
+            }
+            RunCommand::CompleteHumanTaskAtVersion { run_id, .. } => run_id.clone(),
+            _ => {
+                return Err(ControlPlaneError::Rejected(
+                    "unsupported application command".into(),
+                ))
+            }
+        };
+        let handler = handler()?;
+        if envelope.actor_id.trim().is_empty() || run_id.trim().is_empty() {
+            return Err(ControlPlaneError::Rejected(
+                "actor and run are required".into(),
+            ));
+        }
+        let binding = self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
+        let _guard = binding.lock().await;
+        let cp = self
+            .checkpoints
+            .load(&run_id)
+            .await
+            .map_err(|e| ControlPlaneError::Durable(e.to_string()))?
+            .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.clone()))?;
+        if cp.run_id != run_id
+            || cp.completed
+            || !matches!(
+                cp.status,
+                CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+            )
+        {
+            return Err(ControlPlaneError::Rejected(
+                "run is not awaiting input".into(),
+            ));
+        }
+        self.runtime
+            .validate_checkpoint(&cp)
+            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
+        if envelope
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Err(ControlPlaneError::DeadlineExceeded);
+        }
+        handler.accept(envelope, &cp, &self.runtime).await?;
+        Ok(CommandResult {
+            command_id: envelope.command_id.clone(),
+            run_id,
+            status: if matches!(cp.status, CheckpointStatus::Unknown { .. }) {
+                RunStatus::Unknown
+            } else {
+                RunStatus::Waiting
+            },
+            checkpoint_version: cp.checkpoint_version,
+            event_sequence: cp.events.len() as u64,
+        })
+    }
+
     async fn execute_command(
         &self,
         envelope: CommandEnvelope,
@@ -3523,34 +3641,10 @@ impl MemoryControlPlane {
                     event_sequence,
                 }
             }
-            RunCommand::AcceptExternalEvent { run_id, event } => {
-                self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
-                if event.tenant_id != envelope.tenant_id {
-                    return Err(ControlPlaneError::Rejected(
-                        "external event tenant does not match command tenant".into(),
-                    ));
-                }
-                self.external_events
-                    .lock()
-                    .await
-                    .push((run_id.clone(), event));
-                CommandResult {
-                    command_id: envelope.command_id.clone(),
-                    run_id,
-                    status: RunStatus::Waiting,
-                    checkpoint_version: 0,
-                    event_sequence: 0,
-                }
-            }
-            RunCommand::CompleteHumanTask { task_id, decision } => {
-                self.human_decisions.lock().await.insert(task_id, decision);
-                CommandResult {
-                    command_id: envelope.command_id.clone(),
-                    run_id: String::new(),
-                    status: RunStatus::Accepted,
-                    checkpoint_version: 0,
-                    event_sequence: 0,
-                }
+            RunCommand::AcceptExternalEvent { .. }
+            | RunCommand::CompleteHumanTask { .. }
+            | RunCommand::CompleteHumanTaskAtVersion { .. } => {
+                self.accept_application_command(&envelope).await?
             }
         };
         let mut result = result;
@@ -3818,6 +3912,26 @@ impl InlineRuntime {
             check(&flow.output_schema, output)?;
         }
         Ok(())
+    }
+
+    /// Preflight an externally supplied output before committing it to an
+    /// application store. Resolution rechecks this against its own snapshot.
+    pub fn validate_resolution_output(
+        &self,
+        node: &NodeSpec,
+        output: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        let invalid = |reason| RuntimeError::InvalidOutput {
+            node: node.id.clone(),
+            reason,
+        };
+        output
+            .validate(self.value_limits)
+            .map_err(|e| invalid(e.to_string()))?;
+        self.schemas
+            .validate(&node.output_schema, output)
+            .and_then(|_| self.schemas.validate(&self.flow.state_schema, output))
+            .map_err(|e| invalid(e.to_string()))
     }
 
     pub fn with_event_bus(mut self, event_bus: EventBus) -> Self {
@@ -4386,6 +4500,7 @@ impl InlineRuntime {
             .await?;
         }
         let has_resolution = resolution.is_some();
+        let mut receipt = None;
         if let Some((operation_id, resolved_output)) = resolution {
             let active_index = active_nodes
                 .iter()
@@ -4414,22 +4529,12 @@ impl InlineRuntime {
                     message: "resolution operation id does not match active checkpoint node".into(),
                 })?;
             let active = active_nodes.remove(active_index);
-            resolved_output
-                .validate(self.value_limits)
-                .map_err(|error| RuntimeError::InvalidOutput {
-                    node: active.node.id.clone(),
-                    reason: error.to_string(),
-                })?;
-            self.schemas
-                .validate(&active.node.output_schema, &resolved_output)
-                .and_then(|_| {
-                    self.schemas
-                        .validate(&self.flow.state_schema, &resolved_output)
-                })
-                .map_err(|error| RuntimeError::InvalidOutput {
-                    node: active.node.id.clone(),
-                    reason: error.to_string(),
-                })?;
+            self.validate_resolution_output(&active.node, &resolved_output)?;
+            if let Some(handler) = &self.registry.commands {
+                receipt = handler
+                    .prepare_resolution(&active, &resolved_output)
+                    .await?;
+            }
             state = RunState {
                 value: resolved_output.clone(),
                 version: state.version.saturating_add(1),
@@ -4527,6 +4632,9 @@ impl InlineRuntime {
                     &mut checkpoint_revision,
                 )
                 .await?;
+                if let Some(receipt) = receipt {
+                    receipt.acknowledge().await?;
+                }
             }
             return Err(error);
         }
@@ -4551,6 +4659,9 @@ impl InlineRuntime {
                 &mut checkpoint_revision,
             )
             .await?;
+            if let Some(receipt) = receipt {
+                receipt.acknowledge().await?;
+            }
         }
 
         while if self.flow.policies.allow_cycles {
@@ -7664,6 +7775,39 @@ mod tests {
             command: RunCommand::Start(request),
         };
         (control, command)
+    }
+
+    #[tokio_orchestration::test]
+    async fn unbound_workflow_command_does_not_accept_an_approval() {
+        let (control, mut request) = control_plane_fixture();
+        request.command = RunCommand::CompleteHumanTask {
+            task_id: "missing".into(),
+            decision: HumanTaskDecision::Cancel,
+        };
+        assert!(matches!(
+            control.submit(request).await,
+            Err(ControlPlaneError::Rejected(_))
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn unbound_workflow_command_does_not_accept_an_event() {
+        let (control, mut request) = completed_control_run().await;
+        request.command_id = "pay".into();
+        request.command = RunCommand::AcceptExternalEvent {
+            run_id: "control-run".into(),
+            event: ExternalEvent {
+                tenant_id: request.tenant_id.clone(),
+                event_id: "payment".into(),
+                event_type: "order.paid".into(),
+                correlation_key: "order".into(),
+                payload: OrchestrationValue::Null,
+            },
+        };
+        assert!(matches!(
+            control.submit(request).await,
+            Err(ControlPlaneError::Rejected(_))
+        ));
     }
 
     async fn completed_control_run() -> (MemoryControlPlane, CommandEnvelope) {
