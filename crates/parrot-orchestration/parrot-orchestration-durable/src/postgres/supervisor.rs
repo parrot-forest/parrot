@@ -74,8 +74,8 @@ impl PostgresRunSupervisor {
         })
     }
 
-    fn backend(&self, id: &str) -> Arc<PostgresAtomicDurableStore> {
-        Arc::new(PostgresAtomicDurableStore::new(
+    fn backend(&self, id: &str, signal: &CancellationHandle) -> Arc<PostgresAtomicDurableStore> {
+        let mut backend = PostgresAtomicDurableStore::new(
             self.pool.clone(),
             DurableNamespace::new(
                 self.runtime.application_id(),
@@ -83,7 +83,9 @@ impl PostgresRunSupervisor {
                 &self.tenant,
                 id,
             ),
-        ))
+        );
+        backend.control = Some(signal.clone());
+        Arc::new(backend)
     }
 
     /// Begin a new run under mandatory fencing. Provide a separate cancellation
@@ -103,7 +105,8 @@ impl PostgresRunSupervisor {
         if stop.is_cancelled() {
             return RecoveryStatus::Stopped;
         }
-        let db = self.backend(id);
+        let signal = CancellationHandle::new();
+        let db = self.backend(id, &signal);
         let lease = match self.acquire(&db, id, 0).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -120,7 +123,7 @@ impl PostgresRunSupervisor {
                     .run_with_cancel_and_budget_context_and_checkpoint(
                         id,
                         input,
-                        cancel,
+                        &signal,
                         self.policy.parallel,
                         budget,
                         context,
@@ -129,7 +132,7 @@ impl PostgresRunSupervisor {
                     .await,
             )
         };
-        self.hold(&db, lease, stop, Box::pin(work)).await
+        self.hold(&db, lease, stop, cancel, Box::pin(work)).await
     }
 
     async fn acquire(
@@ -170,7 +173,11 @@ impl PostgresRunSupervisor {
               where r.application_id=$1 and r.runtime_id=$2 and r.tenant_id=$3
                 and r.run_id collate \"C\">$5 and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
                 and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
-                and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight')
+                and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
+                  or (r.checkpoint->>'status'='Paused' and exists(
+                    select 1 from orchestration_run_commands c where c.application_id=r.application_id
+                    and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
+                    and c.receipt is null and c.signal in ('resume','cancel'))))
               order by r.run_id collate \"C\" limit $8")
             .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
             .bind(RUN_LEASE_PREFIX).bind(&self.after).bind(&self.runtime.flow().id)
@@ -268,7 +275,8 @@ impl PostgresRunSupervisor {
         if stop.is_cancelled() {
             return RecoveryStatus::Stopped;
         }
-        let db = self.backend(id);
+        let signal = CancellationHandle::new();
+        let db = self.backend(id, &signal);
         let lease = match self.acquire(&db, id, revision).await {
             Ok(v) => v,
             Err(e) => return e,
@@ -287,7 +295,7 @@ impl PostgresRunSupervisor {
                     (
                         Action::Recover,
                         CheckpointStatus::InProgress | CheckpointStatus::InFlight { .. }
-                    ) | (Action::Resume, CheckpointStatus::Paused)
+                    ) | (Action::Resume | Action::Recover, CheckpointStatus::Paused)
                         | (
                             Action::Resolve(..),
                             CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
@@ -305,6 +313,17 @@ impl PostgresRunSupervisor {
             {
                 return RecoveryStatus::Storage(DurableError::Conflict);
             }
+            let pending = match db.pending_control(fence).await {
+                Ok(signal) => signal,
+                Err(e) => return RecoveryStatus::Storage(e),
+            };
+            if matches!(cp.status, CheckpointStatus::Paused)
+                && matches!(action, Action::Recover)
+                && !matches!(pending.as_deref(), Some("cancel" | "resume"))
+            {
+                return RecoveryStatus::Superseded;
+            }
+            db.apply_control(pending.as_deref());
             let context = RunContextOverrides {
                 fencing_token: fence,
                 ..Default::default()
@@ -316,7 +335,7 @@ impl PostgresRunSupervisor {
                             cp,
                             operation,
                             output,
-                            &CancellationHandle::new(),
+                            &signal,
                             self.policy.parallel,
                             db.clone(),
                             Some(context),
@@ -328,7 +347,7 @@ impl PostgresRunSupervisor {
                 self.runtime
                     .resume_from_checkpoint_with_context(
                         cp,
-                        &CancellationHandle::new(),
+                        &signal,
                         self.policy.parallel,
                         db.clone(),
                         Some(context),
@@ -336,7 +355,8 @@ impl PostgresRunSupervisor {
                     .await,
             )
         };
-        self.hold(&db, lease, stop, Box::pin(work)).await
+        self.hold(&db, lease, stop, &CancellationHandle::new(), Box::pin(work))
+            .await
     }
 
     async fn hold(
@@ -344,23 +364,66 @@ impl PostgresRunSupervisor {
         db: &PostgresAtomicDurableStore,
         lease: Lease,
         stop: &CancellationHandle,
+        local: &CancellationHandle,
         work: impl std::future::Future<Output = RecoveryStatus>,
     ) -> RecoveryStatus {
         let ttl = u64::from(self.policy.lease_ms);
         let tick = Duration::from_millis(ttl / 3);
-        tokio::pin!(work);
-        let result = loop {
-            tokio::select! {
-                biased;
-                _=stop.cancelled()=>return RecoveryStatus::Stopped,
-                _=tokio::time::sleep(tick)=>{
-                    match tokio::time::timeout(tick,db.renew(&lease.key,&lease.owner,lease.fencing_token,0,ttl)).await {
-                        Ok(Ok(_))=>{},
-                        Ok(Err(e))=>return RecoveryStatus::Storage(e),
-                        Err(_)=>return RecoveryStatus::Storage(DurableError::Unknown{operation_id:lease.key.clone(),reason:"run renewal reply missing".into()}),
+        let mut pauses = local.subscribe_pause();
+        if *pauses.borrow_and_update() {
+            db.apply_control(Some("pause"));
+        }
+        let mut cancelled = false;
+        // Keep polling the run while maintenance waits on the pool. The
+        // in-flight checkpoint transaction may hold the only connection.
+        let renewal = async {
+            loop {
+                tokio::time::sleep(tick).await;
+                match tokio::time::timeout(
+                    tick,
+                    db.renew(&lease.key, &lease.owner, lease.fencing_token, 0, ttl),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return RecoveryStatus::Storage(e),
+                    Err(_) => {
+                        return RecoveryStatus::Storage(DurableError::Unknown {
+                            operation_id: lease.key.clone(),
+                            reason: "run renewal reply missing".into(),
+                        })
                     }
                 }
-                value=&mut work=>break value,
+            }
+        };
+        let controls = async {
+            let polling = tick.min(Duration::from_millis(self.policy.poll_ms.into()));
+            loop {
+                tokio::time::sleep(polling).await;
+                match tokio::time::timeout(tick, db.pending_control(lease.fencing_token)).await {
+                    Ok(Ok(signal)) => db.apply_control(signal.as_deref()),
+                    Ok(Err(e)) => return RecoveryStatus::Storage(e),
+                    Err(_) => {
+                        return RecoveryStatus::Storage(DurableError::Unknown {
+                            operation_id: lease.key.clone(),
+                            reason: "control read timed out".into(),
+                        })
+                    }
+                }
+            }
+        };
+        let result = {
+            tokio::pin!(work, renewal, controls);
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.cancelled()=>return RecoveryStatus::Stopped,
+                    _=local.cancelled(),if !cancelled=>{cancelled=true;db.apply_control(Some("cancel"));}
+                    _=pauses.changed()=>{db.apply_control(Some(if *pauses.borrow_and_update(){"pause"}else{"resume"}));}
+                    error=&mut renewal=>return error,
+                    error=&mut controls=>return error,
+                    value=&mut work=>break value,
+                }
             }
         };
         match db.release_fenced(&lease).await {

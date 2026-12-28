@@ -365,3 +365,6 @@ async fn missing_receipt_never_redispatches_or_starves_next_page() {
     );
     assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
 }
+
+#[path = "control.rs"]
+mod control;

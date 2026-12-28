@@ -2640,6 +2640,12 @@ impl CancellationHandle {
         *self.pause_sender.borrow()
     }
 
+    /// Observe local pause requests without sharing the handle used by a
+    /// leased run with other runs owned by the same caller.
+    pub fn subscribe_pause(&self) -> watch::Receiver<bool> {
+        self.pause_sender.subscribe()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.sender.subscribe()
     }
@@ -5049,7 +5055,9 @@ impl InlineRuntime {
             .unwrap_or(0)
             .max(consumed_steps);
         let resuming_from_paused = initial_checkpoint.as_ref().is_some_and(|checkpoint| {
-            matches!(checkpoint.status, CheckpointStatus::Paused) && !cancellation.is_paused()
+            matches!(checkpoint.status, CheckpointStatus::Paused)
+                && !cancellation.is_paused()
+                && !cancellation.is_cancelled()
         });
         if initial_checkpoint.is_none() {
             self.record(

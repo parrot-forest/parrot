@@ -471,6 +471,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/authority.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/control.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/inbox.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/supervisor.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/worker.rs

@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 mod activity;
 mod authority;
+mod control;
 pub use authority::PostgresCapabilityAuthority;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
@@ -56,6 +57,17 @@ create table if not exists orchestration_runs (
   updated_at timestamptz not null default now(),
   primary key (application_id, runtime_id, tenant_id, run_id)
 );
+create table if not exists orchestration_run_commands (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  command_id text not null, run_id text not null, flow_id text not null, flow_version text not null,
+  expected_version bigint not null check(expected_version>0),
+  intent bytea not null, signal text not null check(signal in ('cancel','pause','resume')),
+  receipt jsonb, created_at timestamptz not null default clock_timestamp(),
+  primary key(application_id,runtime_id,tenant_id,command_id)
+);
+create unique index if not exists orchestration_pending_control
+  on orchestration_run_commands(application_id,runtime_id,tenant_id,run_id,signal)
+  where receipt is null;
 create table if not exists orchestration_events (
   application_id text not null,
   runtime_id text not null,
@@ -160,6 +172,7 @@ create index if not exists orchestration_inbox_ready
 pub struct PostgresAtomicDurableStore {
     pool: PgPool,
     namespace: DurableNamespace,
+    control: Option<parrot_orchestration_runtime::CancellationHandle>,
 }
 
 enum ClaimRow {
@@ -173,7 +186,11 @@ impl PostgresAtomicDurableStore {
     /// `namespace.run_id` may be empty when the same backend serves multiple
     /// runs.  A non-empty value is an admission guard for single-run workers.
     pub fn new(pool: PgPool, namespace: DurableNamespace) -> Self {
-        Self { pool, namespace }
+        Self {
+            pool,
+            namespace,
+            control: None,
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -756,9 +773,12 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         for effect in &effects {
             self.insert_effect(&mut tx, effect).await?;
         }
+        let signal = self.settle_control(&mut tx, &request.checkpoint).await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
         self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
-            .await
+            .await?;
+        self.apply_control(signal.as_deref());
+        Ok(())
     }
 }
 
@@ -833,9 +853,12 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
+        let signal = self.settle_control(&mut tx, &checkpoint).await?;
         self.verify_run_lease(&mut tx, &run_id, Some(fence)).await?;
         self.finish_write(tx, "save", &run_id, checkpoint.checkpoint_version)
-            .await
+            .await?;
+        self.apply_control(signal.as_deref());
+        Ok(())
     }
 
     async fn compare_and_set(
@@ -910,9 +933,12 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
+        let signal = self.settle_control(&mut tx, &checkpoint).await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
         self.finish_write(tx, "cas", run_id, checkpoint.checkpoint_version)
-            .await
+            .await?;
+        self.apply_control(signal.as_deref());
+        Ok(())
     }
 }
 

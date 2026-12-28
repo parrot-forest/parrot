@@ -57,6 +57,9 @@ impl WorkerQueue for PostgresWorkerQueue {
             let Some(row)=sqlx::query("select w.tenant_id,w.item,w.work_id,w.started from orchestration_work w
                 join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
                 where w.application_id=$1 and w.runtime_id=$2 and w.result is null and w.revision=r.checkpoint_version
+                and not exists(select 1 from orchestration_run_commands c
+                    where c.application_id=w.application_id and c.runtime_id=w.runtime_id and c.tenant_id=w.tenant_id
+                    and c.run_id=w.run_id and c.signal='cancel' and c.receipt is null)
                 and w.deadline>$3 and (w.owner is null or (w.operation_id is null and w.expires<=$3))
                 and (cardinality($4::text[])=0 or w.kind=any($4))
                 and (cardinality($5::text[])=0 or w.resource=any($5))
@@ -68,6 +71,10 @@ impl WorkerQueue for PostgresWorkerQueue {
             let mut item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
             if item.work_id != row.get::<String, _>("work_id") || item.tenant_id != tenant {
                 return Err(reject("inconsistent queue item"));
+            }
+            // The original SELECT can have waited for a concurrent command to commit.
+            if self.cancel_pending(&mut tx, &item).await? {
+                continue;
             }
             let acquired = match self.authorize(&mut tx, &item).await {
                 Ok(now) => now,
@@ -134,6 +141,9 @@ impl WorkerQueue for PostgresWorkerQueue {
             return Err(WorkerError::StaleWorker);
         }
         let mut item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+        if self.cancel_pending(&mut tx, &item).await? {
+            return Err(WorkerError::StaleWorker);
+        }
         let expires: i64 = sqlx::query_scalar(
             "update orchestration_work set expires=least(deadline,greatest(expires,$4))
            where application_id=$1 and runtime_id=$2 and work_id=$3 returning expires",
@@ -348,11 +358,11 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
         if cancel.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        if let Err(error) = self.queue.enqueue(&item, &route).await {
-            return match error {
-                WorkerError::OutcomeUnknown(_) => Ok(uncertain()),
-                _ => Err(NodeError::NonRetryable(error.to_string())),
-            };
+        match self.queue.admit(&item, &route).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(NodeOutcome::Cancelled),
+            Err(WorkerError::OutcomeUnknown(_)) => return Ok(uncertain()),
+            Err(error) => return Err(NodeError::NonRetryable(error.to_string())),
         }
         loop {
             match self.queue.inspect(&ctx.tenant_id, &work_id).await {
@@ -543,7 +553,33 @@ impl PostgresWorkerQueue {
             .bind(&self.app).bind(&self.runtime).fetch_one(&mut **tx).await.map_err(store)
     }
 
+    // Called with a shared checkpoint lock or the exclusive run lock.
+    async fn cancel_pending(&self, tx: &mut Tx<'_>, item: &WorkItem) -> Result<bool> {
+        sqlx::query_scalar(
+            "select exists(select 1 from orchestration_run_commands
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+              and signal='cancel' and receipt is null)",
+        )
+        .bind(&self.app)
+        .bind(&self.runtime)
+        .bind(&item.tenant_id)
+        .bind(&item.run_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(store)
+    }
+
     pub async fn enqueue(&self, item: &WorkItem, route: &WorkRouting) -> Result<()> {
+        if self.admit(item, route).await? {
+            Ok(())
+        } else {
+            Err(WorkerError::StaleWorker)
+        }
+    }
+
+    // False means a committed cancel prevented this new dispatch. Preserve
+    // exact enqueue replay even if a cancel arrived after the original insert.
+    async fn admit(&self, item: &WorkItem, route: &WorkRouting) -> Result<bool> {
         if item.work_id.trim().is_empty()
             || item.tenant_id.trim().is_empty()
             || item.run_id.trim().is_empty()
@@ -579,9 +615,12 @@ impl PostgresWorkerQueue {
             .bind(&self.app).bind(&self.runtime).bind(&item.work_id).fetch_optional(&mut *tx).await.map_err(store)?{
             if row.get::<serde_json::Value,_>("item")==encoded && row.get::<String,_>("resource")==route.resource &&
                row.get::<i32,_>("priority")==route.priority && row.get::<Option<String>,_>("operation_id")==route.operation_id {
-                return Ok(());
+                return Ok(true);
             }
             return Err(reject("conflicting work identity"));
+        }
+        if self.cancel_pending(&mut tx, item).await? {
+            return Ok(false);
         }
         let cp:serde_json::Value=sqlx::query_scalar("select checkpoint from orchestration_runs where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and checkpoint_version=$5 for share")
             .bind(&self.app).bind(&self.runtime).bind(&item.tenant_id).bind(&item.run_id).bind(integer(item.checkpoint_version)?)
@@ -656,7 +695,8 @@ impl PostgresWorkerQueue {
                 DurableError::Fenced => WorkerError::StaleWorker,
                 other => store(other),
             })?;
-        commit(tx, &item.work_id).await
+        commit(tx, &item.work_id).await?;
+        Ok(true)
     }
 
     /// Drain is durable. A restarted worker must explicitly rejoin.
@@ -784,6 +824,9 @@ impl PostgresWorkerQueue {
             }
             other => other?,
         };
+        if self.cancel_pending(&mut tx, item).await? {
+            return Err(WorkerError::StaleWorker);
+        }
         if shutdown.is_cancelled() {
             return Err(reject("worker stopped before execution"));
         }

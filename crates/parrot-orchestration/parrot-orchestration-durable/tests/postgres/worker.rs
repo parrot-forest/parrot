@@ -10,7 +10,7 @@ use parrot_orchestration_runtime::{
     ActiveNode, ActiveNodeOutcome, WorkItem, WorkResult, WorkerDescriptor, WorkerError, WorkerQueue,
 };
 
-fn descriptor(worker: &str) -> WorkerDescriptor {
+pub(super) fn descriptor(worker: &str) -> WorkerDescriptor {
     WorkerDescriptor {
         worker_id: worker.into(),
         runtime_ids: BTreeSet::from(["runtime".into()]),
@@ -21,7 +21,7 @@ fn descriptor(worker: &str) -> WorkerDescriptor {
     }
 }
 
-async fn queue(base: &PostgresAtomicDurableStore, ms: u32) -> PostgresWorkerQueue {
+pub(super) async fn queue(base: &PostgresAtomicDurableStore, ms: u32) -> PostgresWorkerQueue {
     PostgresWorkerQueue::open(
         base.pool().clone(),
         &base.namespace().application_id,
