@@ -18,7 +18,7 @@ use parrot_workflow_core::{
     SubflowStatus, SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1208,17 +1208,18 @@ impl FileExternalEventInbox {
         &self,
         tenant_id: &str,
         events: &mut Vec<ExternalEvent>,
-    ) -> Result<BTreeSet<String>, String> {
+    ) -> Result<BTreeMap<String, ExternalEvent>, String> {
         let dir = self.store.root.join("workflow-event-claims");
         let entries = match tokio::fs::read_dir(&dir).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeSet::new())
+                return Ok(BTreeMap::new())
             }
             Err(error) => return Err(error.to_string()),
         };
         let now = now_unix_ms();
-        let mut active_claimed_events = BTreeSet::new();
+        let mut active_claimed_events = BTreeMap::new();
+        let mut expired = Vec::new();
         let mut entries = entries;
         while let Some(entry) = entries
             .next_entry()
@@ -1226,6 +1227,10 @@ impl FileExternalEventInbox {
             .map_err(|error| error.to_string())?
         {
             let path = entry.path();
+            // A process can exit after syncing a temporary file but before rename.
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
             let Some(claim) = self
                 .store
                 .read::<ExternalEventClaim>(&path)
@@ -1238,7 +1243,7 @@ impl FileExternalEventInbox {
                 continue;
             }
             if claim.expires_unix_ms > now {
-                active_claimed_events.insert(claim.event.event_id.clone());
+                active_claimed_events.insert(claim.event.event_id.clone(), claim.event);
                 continue;
             }
             if !events
@@ -1247,10 +1252,23 @@ impl FileExternalEventInbox {
             {
                 events.push(claim.event);
             }
+            expired.push(path);
+        }
+        // Both copies can exist after a crash during claim or nack. Active
+        // reservations own the event. Persist recovered events before unlinking.
+        let count = events.len();
+        events.retain(|event| !active_claimed_events.contains_key(&event.event_id));
+        if count != events.len() || !expired.is_empty() {
             self.store
-                .remove(&path)
+                .write(&self.store.path("workflow-events", tenant_id), events)
                 .await
                 .map_err(|error| error.to_string())?;
+            for path in expired {
+                self.store
+                    .remove(&path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(active_claimed_events)
     }
@@ -1277,10 +1295,15 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        if events
-            .iter()
-            .any(|existing| existing.event_id == event.event_id)
-        {
+        let active = self.recover_expired_claims(&key, &mut events).await?;
+        if let Some(existing) = active.get(&event.event_id).or_else(|| {
+            events
+                .iter()
+                .find(|existing| existing.event_id == event.event_id)
+        }) {
+            if existing != &event {
+                return Err("external event id already has a different payload".into());
+            }
             return Ok(());
         }
         events.push(event);
@@ -1313,6 +1336,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
+        self.recover_expired_claims(tenant_id, &mut events).await?;
         let position = events.iter().position(|event| {
             event.tenant_id == tenant_id
                 && event.event_type == event_type
@@ -1351,12 +1375,11 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        let active_claimed_events = self.recover_expired_claims(tenant_id, &mut events).await?;
+        self.recover_expired_claims(tenant_id, &mut events).await?;
         let position = events.iter().position(|event| {
             event.tenant_id == tenant_id
                 && event.event_type == event_type
                 && event.correlation_key == correlation_key
-                && !active_claimed_events.contains(&event.event_id)
         });
         let Some(position) = position else {
             self.store
@@ -1367,7 +1390,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
         };
         let event = events.remove(position);
         let claim = ExternalEventClaim {
-            claim_id: format!("{}:{}", tenant_id, event.event_id),
+            claim_id: uuid::Uuid::new_v4().to_string(),
             event,
             expires_unix_ms: now_unix_ms().saturating_add(self.claim_ttl_ms),
         };
@@ -1393,7 +1416,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .map_err(|error| error.to_string())?;
         let _file_guard = self
             .store
-            .acquire_file_lock("workflow-event-claims", &claim.claim_id)
+            .acquire_file_lock("workflow-events", &claim.event.tenant_id)
             .await
             .map_err(|error| error.to_string())?;
         let path = self.claim_path(&claim.claim_id);
@@ -1405,8 +1428,24 @@ impl ExternalEventInbox for FileExternalEventInbox {
         else {
             return Ok(());
         };
-        if existing.event.event_id != claim.event.event_id {
-            return Err("external event claim payload conflict".into());
+        if existing != *claim || existing.expires_unix_ms <= now_unix_ms() {
+            return Err("external event claim expired or mismatched".into());
+        }
+        let queue = self.store.path("workflow-events", &claim.event.tenant_id);
+        if let Some(mut events) = self
+            .store
+            .read::<Vec<ExternalEvent>>(&queue)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let count = events.len();
+            events.retain(|event| event.event_id != existing.event.event_id);
+            if count != events.len() {
+                self.store
+                    .write(&queue, &events)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
         }
         self.store
             .remove(&path)
@@ -1434,8 +1473,8 @@ impl ExternalEventInbox for FileExternalEventInbox {
         else {
             return Ok(());
         };
-        if existing.event.event_id != claim.event.event_id {
-            return Err("external event claim payload conflict".into());
+        if existing != *claim || existing.expires_unix_ms <= now_unix_ms() {
+            return Err("external event claim expired or mismatched".into());
         }
         let event_path = self.store.path("workflow-events", &claim.event.tenant_id);
         let mut events = self
@@ -1448,7 +1487,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
             .iter()
             .any(|event| event.event_id == claim.event.event_id)
         {
-            events.push(claim.event.clone());
+            events.push(existing.event);
         }
         self.store
             .write(&event_path, &events)
@@ -3597,6 +3636,84 @@ mod tests {
             state.get("run").await.unwrap().unwrap().status,
             CompensationRunStatus::ManualIntervention
         );
+    }
+
+    #[tokio::test]
+    async fn external_event_claim_worker() {
+        let Some(root) = std::env::var_os("PARROT_TEST_EVENT_CLAIM_DIR") else {
+            return;
+        };
+        let inbox = FileExternalEventInbox::new(&root);
+        let claim = inbox
+            .claim("tenant", "order.paid", "order")
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(
+            PathBuf::from(root).join("receipt"),
+            serde_json::to_vec(&claim).unwrap(),
+        )
+        .unwrap();
+        // Exit without acknowledging or releasing the reservation.
+    }
+
+    #[tokio::test]
+    async fn external_event_claim_fences_previous_process_after_recovery() {
+        let dir = tempdir().unwrap();
+        let inbox = FileExternalEventInbox::new(dir.path());
+        let event = ExternalEvent {
+            event_id: "id".into(),
+            tenant_id: "tenant".into(),
+            event_type: "order.paid".into(),
+            correlation_key: "order".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "test".into(),
+        };
+        inbox.publish(event.clone()).await.unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::external_event_claim_worker"])
+            .env("PARROT_TEST_EVENT_CLAIM_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let old: ExternalEventClaim =
+            serde_json::from_slice(&std::fs::read(dir.path().join("receipt")).unwrap()).unwrap();
+        let mut expired = old.clone();
+        expired.expires_unix_ms = 0;
+        inbox
+            .store
+            .write(&inbox.claim_path(&old.claim_id), &expired)
+            .await
+            .unwrap();
+        let current = inbox
+            .claim("tenant", "order.paid", "order")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old.claim_id, current.claim_id);
+        let _ = inbox.ack(&old).await;
+        let _ = inbox.nack(&old).await;
+        inbox.publish(event.clone()).await.unwrap();
+        assert!(inbox
+            .take("tenant", "order.paid", "order")
+            .await
+            .unwrap()
+            .is_none());
+        let mut forged = current.clone();
+        forged.event.payload = OrchestrationValue::text("forged");
+        assert!(inbox.nack(&forged).await.is_err());
+        assert!(inbox.ack(&forged).await.is_err());
+        inbox.nack(&current).await.unwrap();
+        assert_eq!(
+            inbox.take("tenant", "order.paid", "order").await.unwrap(),
+            Some(event)
+        );
+        assert!(inbox
+            .take("tenant", "order.paid", "order")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

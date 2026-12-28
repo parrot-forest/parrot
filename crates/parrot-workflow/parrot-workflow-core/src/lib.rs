@@ -31,8 +31,9 @@ pub struct ExternalEvent {
 }
 
 /// A durable reservation for an external event. The event remains recoverable
-/// until the consumer acknowledges the claim. `claim_id` is stable for the
-/// event within a tenant and is safe to persist in a checkpoint or journal.
+/// until the consumer acknowledges the claim. Durable stores assign a fresh
+/// `claim_id` per reservation. Persist the receipt, never derive it from the
+/// event id or reuse it after release or expiry.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExternalEventClaim {
     pub claim_id: String,
@@ -93,10 +94,12 @@ pub struct MemoryExternalEventInbox {
 impl ExternalEventInbox for MemoryExternalEventInbox {
     async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
         let mut events = self.events.write().await;
-        if events
-            .iter()
-            .any(|existing| existing.event_id == event.event_id)
-        {
+        if let Some(existing) = events.iter().find(|existing| {
+            existing.tenant_id == event.tenant_id && existing.event_id == event.event_id
+        }) {
+            if existing != &event {
+                return Err("external event id already has a different payload".into());
+            }
             return Ok(());
         }
         events.push(event);
@@ -996,6 +999,16 @@ mod tests {
             source: "test".into(),
         };
         inbox.publish(event.clone()).await.unwrap();
+        let mut other = event.clone();
+        other.tenant_id = "other".into();
+        inbox.publish(other.clone()).await.unwrap();
+        assert_eq!(
+            inbox.take("other", "order.paid", "order-1").await.unwrap(),
+            Some(other)
+        );
+        let mut conflict = event.clone();
+        conflict.payload = OrchestrationValue::text("conflict");
+        assert!(inbox.publish(conflict).await.is_err());
         inbox.publish(event).await.unwrap();
         assert_eq!(
             inbox
