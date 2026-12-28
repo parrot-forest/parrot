@@ -79,6 +79,37 @@ class AuditTests(unittest.TestCase):
         with self.assertRaises((ValueError, KeyError)):
             self.check()
 
+    def test_environment_receipt_requires_exact_version_and_first_cycle(self):
+        run = self.start["long_run"]
+        self.start.pop("postgres")
+        self.start["environment"] = dict(postgres=self.initial["postgres"])
+        run["initial_sample"] = run.pop("sample")
+        self.assertIs(self.check()["passed"], True)
+        self.initial["postgres"] = "17.11 (other build)"
+        with self.assertRaisesRegex(ValueError, "PostgreSQL version"):
+            self.check()
+        self.initial["postgres"] = self.start["environment"]["postgres"]
+        run["initial_sample"]["runs"] += 100
+        with self.assertRaisesRegex(ValueError, "first cycle"):
+            self.check()
+
+    def test_missing_or_contradictory_pins_fail_closed(self):
+        run = self.start["long_run"]
+        self.start["environment"] = dict(postgres="17.12")
+        with self.assertRaisesRegex(ValueError, "PostgreSQL version"):
+            self.check()
+        self.start.pop("environment")
+        run["initial_sample"] = None
+        with self.assertRaisesRegex(ValueError, "first cycle"):
+            self.check()
+        run.pop("initial_sample")
+        run.pop("sample")
+        with self.assertRaisesRegex(ValueError, "first cycle"):
+            self.check()
+        self.start.pop("postgres")
+        with self.assertRaisesRegex(ValueError, "PostgreSQL version"):
+            self.check()
+
     def test_wrong_source_or_container(self):
         self.header["sha256"]["resident"] = "0"*64
         with self.assertRaisesRegex(ValueError, "inputs"):

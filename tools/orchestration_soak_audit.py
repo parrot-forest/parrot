@@ -108,9 +108,20 @@ def audit(start, inspect, log):
     require(duration >= 86400 and interval <= 60 and limit <= 16384
             and run["settings"] == dict(seconds=duration, interval=interval, max_growth_kib=limit)
             and settings["postgres"] is True and settings["prepared"], "wrong run settings")
-    require(initial["postgres"].split()[0] == start["postgres"], "PostgreSQL version mismatch")
+    # Original receipts pinned the numeric version. New receipts also pin
+    # the distribution string. Check both when both are present.
+    environment = start.get("environment", {})
+    require(isinstance(environment, dict) and ("postgres" in start or "postgres" in environment),
+            "missing PostgreSQL version")
+    version = initial["postgres"]
+    require(isinstance(version, str) and version.strip()
+            and ("postgres" not in start or version.split()[0] == start["postgres"])
+            and ("postgres" not in environment or version == environment["postgres"]),
+            "PostgreSQL version mismatch")
     transaction(initial["baseline"], "baseline", 1)
-    require(rows and rows[0] == run["sample"], "first cycle differs from start receipt")
+    pinned = [run[key] for key in ("sample", "initial_sample") if key in run]
+    require(rows and pinned and all(rows[0] == sample for sample in pinned),
+            "first cycle differs from start receipt")
     final = None if running else rows.pop()
     expected = samples(rows, interval)
     require(expected["rss_delta_kib"] <= limit, "resident memory growth exceeded limit")
