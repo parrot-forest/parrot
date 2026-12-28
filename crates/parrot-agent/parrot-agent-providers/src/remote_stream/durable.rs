@@ -3,7 +3,10 @@
 use super::*;
 use sha2::{Digest, Sha256};
 mod server;
-pub use server::{PostgresProviderStreamServer, PROVIDER_STREAM_SCHEMA};
+pub use server::{
+    PostgresProviderStreamServer, ProviderStreamArchive, StreamArchiveError, StreamArchiveReport,
+    PROVIDER_STREAM_SCHEMA,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Command {

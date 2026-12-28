@@ -1,7 +1,9 @@
 use super::*;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+mod archive;
 mod producer;
+pub use archive::{ProviderStreamArchive, StreamArchiveError, StreamArchiveReport};
 
 pub const PROVIDER_STREAM_SCHEMA: &str = r#"
 create table if not exists agent_provider_streams(
@@ -15,6 +17,10 @@ create table if not exists agent_provider_streams(
  primary key(scope,tenant,provider,request_id),
  check(confirmed>=0 and confirmed<=produced and produced-confirmed<=8)
 );
+alter table agent_provider_streams add column if not exists archive_digest bytea;
+alter table agent_provider_streams add column if not exists touched timestamptz not null default now();
+create index if not exists agent_provider_cold on agent_provider_streams(scope,tenant,provider,greatest(expires,touched),request_id)
+ where request is not null and archive_digest is null;
 create index if not exists agent_provider_active on agent_provider_streams(scope,provider,expires) where status='running';
 create table if not exists agent_provider_frames(
  scope text not null, tenant text not null, provider text not null, request_id text not null,
@@ -115,9 +121,9 @@ impl PostgresProviderStreamServer {
             }
             let digest = Sha256::digest(&request);
             if !create {
-                let cursor:Option<i64>=sqlx::query_scalar("update agent_provider_streams set reader=$7
+                let cursor:Option<i64>=sqlx::query_scalar("update agent_provider_streams set reader=$7,touched=clock_timestamp()
                     where scope=$1 and tenant=$2 and provider=$3 and request_id=$4 and principal=$5 and intent=$6
-                    and status<>'cancelled' returning confirmed")
+                    and status<>'cancelled' and archive_digest is null returning confirmed")
                     .bind(&self.scope).bind(&id.tenant).bind(&id.provider).bind(&id.request)
                     .bind(principal).bind(digest.as_slice()).bind(id.nonce.as_slice())
                     .fetch_optional(&self.db).await?;
@@ -131,7 +137,7 @@ impl PostgresProviderStreamServer {
         let mut tx = self.db.begin().await?;
         let row=sqlx::query("select request,intent,produced,confirmed,last_ack,status,expires>clock_timestamp() as live
             from agent_provider_streams where scope=$1 and tenant=$2 and provider=$3 and request_id=$4
-            and principal=$5 and reader=$6 for update")
+            and principal=$5 and reader=$6 and archive_digest is null for update")
             .bind(&self.scope).bind(&id.tenant).bind(&id.provider).bind(&id.request)
             .bind(principal).bind(id.nonce.as_slice()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
@@ -142,7 +148,7 @@ impl PostgresProviderStreamServer {
         let confirmed: i64 = row.try_get("confirmed")?;
         let done = status == "finished" && produced == confirmed;
         if matches!(action, Command::Cancel) {
-            if status == "running" {
+            if status == "running" && row.try_get::<bool, _>("live")? {
                 sqlx::query(
                     "update agent_provider_streams set status='cancelled',request=null
                     where scope=$1 and tenant=$2 and provider=$3 and request_id=$4",
@@ -208,9 +214,23 @@ impl PostgresProviderStreamServer {
             return Ok(Response::Unknown);
         };
         match action {
-            Command::Read => Ok(Response::Event(bytes, digest)),
+            Command::Read => {
+                // The consumer may be committing this frame outside PostgreSQL.
+                sqlx::query(
+                    "update agent_provider_streams set touched=clock_timestamp()
+                    where scope=$1 and tenant=$2 and provider=$3 and request_id=$4",
+                )
+                .bind(&self.scope)
+                .bind(&id.tenant)
+                .bind(&id.provider)
+                .bind(&id.request)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(Response::Event(bytes, digest))
+            }
             Command::Ack(expected) if digest == expected => {
-                sqlx::query("update agent_provider_streams set confirmed=confirmed+1,last_ack=$5,
+                sqlx::query("update agent_provider_streams set confirmed=confirmed+1,last_ack=$5,touched=clock_timestamp(),
                     request=case when status='finished' and confirmed+1=produced then null else request end
                     where scope=$1 and tenant=$2 and provider=$3 and request_id=$4")
                     .bind(&self.scope).bind(&id.tenant).bind(&id.provider).bind(&id.request)

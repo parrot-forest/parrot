@@ -2,6 +2,9 @@ use super::*;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::sync::atomic::AtomicBool;
 
+#[path = "archive.rs"]
+mod archive;
+
 async fn database() -> PgPool {
     let db = PgPoolOptions::new()
         .max_connections(4)
@@ -55,6 +58,7 @@ impl Actor for DurableActor {
     }
 }
 struct Host {
+    server: PostgresProviderStreamServer,
     sys: Arc<ThreadActorSystem>,
     allow: Arc<AtomicBool>,
     state: Arc<State>,
@@ -75,13 +79,14 @@ async fn host(db: &PgPool, scope: &str, user: &str) -> Host {
     .unwrap();
     let actor = sys
         .spawn_root_typed_thread(
-            DurableActor(server, allow.clone(), user.into()),
+            DurableActor(server.clone(), allow.clone(), user.into()),
             EmptyConfig,
         )
         .await
         .unwrap()
         .clone_boxed();
     Host {
+        server,
         sys,
         allow,
         state,
