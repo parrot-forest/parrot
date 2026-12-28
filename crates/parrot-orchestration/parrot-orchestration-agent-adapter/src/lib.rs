@@ -495,23 +495,37 @@ impl NodeExecutor for AgentActivity {
         }
         let mut authorized_media = BTreeMap::new();
         if let Some(store) = &self.media_store {
-            authorize_media_values(
-                &context.input,
-                &context.tenant_id,
-                store.as_ref(),
-                &mut authorized_media,
-            )
-            .await
-            .map_err(|e| NodeError::Failed(e.to_string()))?;
-            for value in context.metadata.values() {
-                authorize_media_values(
-                    value,
-                    &context.tenant_id,
-                    store.as_ref(),
-                    &mut authorized_media,
-                )
-                .await
-                .map_err(|e| NodeError::Failed(e.to_string()))?;
+            let authorize = async {
+                for value in std::iter::once(&context.input).chain(context.metadata.values()) {
+                    authorize_media_values(
+                        value,
+                        &context.tenant_id,
+                        store.as_ref(),
+                        &mut authorized_media,
+                    )
+                    .await?;
+                }
+                Ok::<_, AgentActivityError>(())
+            };
+            let deadline = async {
+                match context.deadline_unix_ms {
+                    Some(end) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            end.saturating_sub(now_unix_ms()),
+                        ))
+                        .await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
+                _ = deadline => return Ok(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: "AgentActivity parent deadline expired during media authorization".into(),
+                }),
+                result = authorize => result.map_err(|e| NodeError::Failed(e.to_string()))?,
             }
         }
         let policy = self.media_uri_policy.as_deref();
@@ -924,11 +938,20 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+// A URI may resolve to different revisions or representations in one request.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MediaAuthorization {
+    tenant: String,
+    uri: String,
+    media_type: String,
+    metadata: BTreeMap<String, String>,
+}
+
 fn to_agent_value(
     value: OrchestrationValue,
     tenant_id: &str,
     media_uri_policy: Option<&MediaUriPolicy>,
-    authorized_media: &BTreeMap<String, MediaRef>,
+    authorized_media: &BTreeMap<MediaAuthorization, MediaRef>,
 ) -> Result<AgentValue, AgentActivityError> {
     Ok(match value {
         OrchestrationValue::Null => AgentValue::Null,
@@ -958,7 +981,12 @@ fn to_agent_value(
                     checksum: metadata_checksum(&v.metadata),
                 },
                 (Some(uri), _, None) => {
-                    if let Some(authorized) = authorized_media.get(&uri) {
+                    if let Some(authorized) = authorized_media.get(&MediaAuthorization {
+                        tenant: tenant_id.into(),
+                        uri: uri.clone(),
+                        media_type: media_type.clone(),
+                        metadata: v.metadata.clone(),
+                    }) {
                         return Ok(AgentValue::Media(authorized.clone()));
                     }
                     let allowed = media_uri_policy
@@ -1018,7 +1046,7 @@ async fn authorize_media_values(
     value: &OrchestrationValue,
     tenant_id: &str,
     store: &dyn MediaStore,
-    authorized: &mut BTreeMap<String, MediaRef>,
+    authorized: &mut BTreeMap<MediaAuthorization, MediaRef>,
 ) -> Result<(), AgentActivityError> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -1032,7 +1060,15 @@ async fn authorize_media_values(
                     resolved
                         .validate(parrot_agent_core::MediaLimits::default())
                         .map_err(|error| AgentActivityError::Conversion(error.to_string()))?;
-                    authorized.insert(uri.clone(), resolved);
+                    authorized.insert(
+                        MediaAuthorization {
+                            tenant: tenant_id.into(),
+                            uri: uri.clone(),
+                            media_type: media.media_type.clone(),
+                            metadata: media.metadata.clone(),
+                        },
+                        resolved,
+                    );
                 }
             }
             OrchestrationValue::List(values) => pending.extend(values),
@@ -1242,6 +1278,41 @@ mod tests {
                 height: None,
                 checksum: Some([7; 32]),
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn media_authorizations_are_scoped_to_the_complete_request() {
+        let store = AuthorizedStore {
+            inner: MemoryMediaStore::default(),
+        };
+        let media = |mime: &str, revision: &str| {
+            OrchestrationValue::Media(MediaValue {
+                media_type: mime.into(),
+                uri: Some("media://allowed".into()),
+                bytes: None,
+                reference: None,
+                metadata: BTreeMap::from([("revision".into(), revision.into())]),
+            })
+        };
+        let values = OrchestrationValue::List(vec![
+            media("image/png", "1"),
+            media("audio/mpeg", "1"),
+            media("image/png", "2"),
+        ]);
+        let mut cache = BTreeMap::new();
+        authorize_media_values(&values, "tenant", &store, &mut cache)
+            .await
+            .unwrap();
+        assert_eq!(cache.len(), 3);
+        assert!(to_agent_value(media("image/png", "1"), "other", None, &cache).is_err());
+        assert!(to_agent_value(media("image/png", "3"), "tenant", None, &cache).is_err());
+        let AgentValue::List(items) = to_agent_value(values, "tenant", None, &cache).unwrap()
+        else {
+            panic!("expected media list")
+        };
+        for (item, mime) in items.iter().zip(["image/png", "audio/mpeg", "image/png"]) {
+            assert!(matches!(item, AgentValue::Media(media) if media.media_type == mime));
         }
     }
 

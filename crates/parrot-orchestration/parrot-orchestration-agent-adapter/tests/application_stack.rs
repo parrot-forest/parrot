@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use parrot_agent_core::{
-    AgentSchema, AgentValue, CanonicalSchema, NodeDefinition as AgentNodeDefinition,
-    NodeKind as AgentNodeKind, SchemaCompatibility, SchemaSource as AgentSchemaSource,
+    AgentSchema, AgentValue, CanonicalSchema, MediaError, MediaReader, MediaRef, MediaStore,
+    NodeDefinition as AgentNodeDefinition, NodeKind as AgentNodeKind, SchemaCompatibility,
+    SchemaSource as AgentSchemaSource,
 };
 use parrot_agent_durable::{
     ChildRunRecord, ChildRunStatus, ChildRunStore, MemoryStore, StoreError,
@@ -349,6 +350,104 @@ async fn agent_activity_expired_parent_deadline_is_unknown_before_child_admissio
         } if operation_id == "run-deadline:step-1"
             && reason.contains("deadline")
     ));
+}
+
+#[tokio::test]
+async fn stalled_media_authorization_obeys_cancellation_and_parent_deadline() {
+    struct Stalled(tokio::sync::Notify);
+    #[async_trait]
+    impl MediaStore for Stalled {
+        async fn put(&self, _: &str, _: Vec<u8>) -> Result<MediaRef, MediaError> {
+            unreachable!()
+        }
+        async fn open(&self, _: &MediaRef) -> Result<MediaReader, MediaError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &MediaRef) -> Result<(), MediaError> {
+            unreachable!()
+        }
+        async fn authorize_uri(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &BTreeMap<String, String>,
+        ) -> Result<MediaRef, MediaError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let media = Arc::new(Stalled(tokio::sync::Notify::new()));
+    let child_store = Arc::new(MemoryStore::default());
+    let seen = Arc::new(Mutex::new(None));
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: seen.clone(),
+    })))
+    .with_media_store(media.clone())
+    .with_child_run_store(child_store.clone());
+    let node = workflow_node("agent", ACTIVITY);
+    for cancel in [true, false] {
+        let cancellation = CancellationHandle::new();
+        let ctx = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "tenant-a".into(),
+            run_id: "blocked".into(),
+            node_id: "agent".into(),
+            step_id: "step-1".into(),
+            attempt: 1,
+            input: OrchestrationValue::Media(parrot_orchestration_core::MediaValue {
+                media_type: "image/png".into(),
+                uri: Some("media://item".into()),
+                bytes: None,
+                reference: None,
+                metadata: Default::default(),
+            }),
+            state: RunState::new(OrchestrationValue::Null),
+            metadata: Metadata::new(),
+            capabilities: CapabilitySet::default(),
+            budget: BudgetSnapshot::new(10, 5_000),
+            trace: TraceContext::default(),
+            deadline_unix_ms: (!cancel).then(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+                    + 100
+            }),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut execution = activity.execute_with_cancel(&node, ctx, &cancellation);
+            tokio::select! {
+                _ = media.0.notified() => {}
+                early = &mut execution => panic!("authorization never started: {early:?}"),
+            }
+            if cancel {
+                cancellation.cancel();
+            }
+            execution.await
+        })
+        .await
+        .unwrap();
+        if cancel {
+            assert!(matches!(
+                result,
+                Err(parrot_orchestration_runtime::NodeError::Cancelled)
+            ));
+        } else {
+            assert!(
+                matches!(result, Ok(parrot_orchestration_core::NodeOutcome::Unknown { operation_id, .. })
+                if operation_id == "blocked:step-1")
+            );
+        }
+        assert!(seen.lock().unwrap().is_none());
+        assert!(child_store
+            .get("blocked/agent/agent/step-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[tokio::test]
