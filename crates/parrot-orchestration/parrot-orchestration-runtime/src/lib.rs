@@ -1922,7 +1922,7 @@ impl RuntimeRegistry {
 }
 
 #[derive(Clone)]
-pub struct DurableRuntime<S, I> {
+pub struct DurableRuntime<S, I: ?Sized> {
     runtime: InlineRuntime,
     checkpoints: Arc<S>,
     idempotency: Arc<I>,
@@ -1948,7 +1948,7 @@ impl Drop for LeaseRenewal {
 impl<S, I> DurableRuntime<S, I>
 where
     S: CheckpointStore + 'static,
-    I: IdempotencyStore + 'static,
+    I: IdempotencyStore + ?Sized + 'static,
 {
     pub fn new(runtime: InlineRuntime, checkpoints: Arc<S>, idempotency: Arc<I>) -> Self {
         Self {
@@ -3220,7 +3220,8 @@ struct RunBinding {
 pub struct MemoryControlPlane {
     runtime: Arc<InlineRuntime>,
     checkpoints: Arc<dyn CheckpointStore>,
-    idempotency: Arc<MemoryIdempotencyStore>,
+    idempotency: Arc<dyn IdempotencyStore>,
+    local_idempotency: Option<MemoryIdempotencyStore>,
     idempotency_lease_ttl_ms: u64,
     commands: Arc<Mutex<HashMap<String, CommandSlot>>>,
     cancellations: Arc<Mutex<HashMap<RunId, CancellationHandle>>>,
@@ -3229,10 +3230,12 @@ pub struct MemoryControlPlane {
 
 impl MemoryControlPlane {
     pub fn new(runtime: InlineRuntime) -> Self {
+        let local = MemoryIdempotencyStore::default();
         Self {
             runtime: Arc::new(runtime),
             checkpoints: Arc::new(MemoryCheckpointStore::default()),
-            idempotency: Arc::new(MemoryIdempotencyStore::default()),
+            idempotency: Arc::new(local.clone()),
+            local_idempotency: Some(local),
             idempotency_lease_ttl_ms: 60_000,
             commands: Arc::new(Mutex::new(HashMap::new())),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
@@ -3248,6 +3251,14 @@ impl MemoryControlPlane {
         self
     }
 
+    /// Share completed results and fenced claims across host restarts. The
+    /// store's initial claim TTL must cover the first renewal interval.
+    pub fn with_idempotency_store(mut self, store: Arc<dyn IdempotencyStore>) -> Self {
+        self.local_idempotency = None;
+        self.idempotency = store;
+        self
+    }
+
     pub fn runtime(&self) -> &Arc<InlineRuntime> {
         &self.runtime
     }
@@ -3258,11 +3269,13 @@ impl MemoryControlPlane {
     /// the default in-memory TTL.
     pub fn with_idempotency_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.idempotency_lease_ttl_ms = ttl_ms.max(2);
-        self.idempotency = Arc::new(
-            (*self.idempotency)
-                .clone()
-                .with_lease_ttl_ms(self.idempotency_lease_ttl_ms),
-        );
+        if let Some(local) = &self.local_idempotency {
+            self.idempotency = Arc::new(
+                local
+                    .clone()
+                    .with_lease_ttl_ms(self.idempotency_lease_ttl_ms),
+            );
+        }
         self
     }
 
@@ -3716,7 +3729,8 @@ impl MemoryControlPlane {
                     self.runtime.as_ref().clone(),
                     Arc::new(CheckpointStoreAdapter(self.checkpoints.clone())),
                     self.idempotency.clone(),
-                );
+                )
+                .with_idempotency_lease_ttl_ms(self.idempotency_lease_ttl_ms);
                 let outcome = durable
                     .resolve(scoped_key, run_id.clone(), operation_id, output)
                     .await;

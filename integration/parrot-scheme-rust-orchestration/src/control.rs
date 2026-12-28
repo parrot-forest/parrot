@@ -356,6 +356,339 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
 }
 
 #[tokio::test]
+async fn durable_catalog_restart_replays_completed_order_without_redeploy() {
+    const ROOT: &str = "PARROT_TEST_GRAPH_CATALOG_DIR";
+    if let Some(dir) = std::env::var_os(ROOT) {
+        let store = catalog_store(std::path::Path::new(&dir));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let graph = catalog_template(calls.clone(), "operator", 1)
+            .with_durable_catalog("orders-1", store.clone(), store.clone(), store.clone())
+            .await
+            .unwrap();
+        let (_host, ctx) = catalog_scope(Arc::new(graph), "shop");
+        let start = args(r#"("checkout" 1 "42" "new" "paid")"#);
+        let inspect = args(r#"("checkout" 1 "42")"#);
+        let completed = args(r#"("completed" "approved" ())"#);
+        if std::env::var_os("PARROT_TEST_GRAPH_WRITER").is_some() {
+            ctx.invoke("graph.deploy/v1", args(CHECKOUT)).await.unwrap();
+            assert_eq!(
+                ctx.invoke("graph.start/v1", start.clone()).await.unwrap(),
+                Datum::String("accepted".into())
+            );
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    if ctx.invoke("graph.inspect/v1", inspect.clone()).await.ok()
+                        == Some(completed.clone())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Observe the durable completion receipt through a fresh control plane.
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let probe = catalog_template(calls.clone(), "operator", 1)
+                        .with_durable_catalog(
+                            "orders-1",
+                            store.clone(),
+                            store.clone(),
+                            store.clone(),
+                        )
+                        .await
+                        .unwrap();
+                    let (_host, probe) = catalog_scope(Arc::new(probe), "shop");
+                    if probe.invoke("graph.start/v1", start.clone()).await.ok()
+                        == Some(Datum::String("completed".into()))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(
+                ctx.invoke("graph.inspect/v1", inspect).await.unwrap(),
+                completed
+            );
+            assert_eq!(
+                ctx.invoke("graph.start/v1", start).await.unwrap(),
+                Datum::String("completed".into())
+            );
+            assert!(ctx
+                .invoke(
+                    "graph.start/v1",
+                    args(r#"("checkout" 1 "42" "changed" "unpaid")"#)
+                )
+                .await
+                .is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for writer in [true, false] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "control::durable_catalog_restart_replays_completed_order_without_redeploy",
+                "--nocapture",
+            ])
+            .env(ROOT, dir.path())
+            .env_remove("PARROT_TEST_GRAPH_WRITER");
+        if writer {
+            child.env("PARROT_TEST_GRAPH_WRITER", "1");
+        }
+        let result = child.output().unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        println!("writer={writer} {log}");
+    }
+}
+
+const CHECKOUT: &str =
+    r#"("checkout" 1 (("extract" "agent") ("review" "decision")) (("extract" "review" "exists")))"#;
+
+fn catalog_store(
+    dir: &std::path::Path,
+) -> Arc<parrot_orchestration_durable::FileDurableServiceStore> {
+    Arc::new(
+        parrot_orchestration_durable::FileDurableServiceStore::new_scoped(
+            dir,
+            &parrot_orchestration_runtime::DurableNamespace::new("shop", "local", "shop", "graphs"),
+        ),
+    )
+}
+
+fn catalog_template(
+    calls: Arc<AtomicUsize>,
+    actor: &str,
+    limit: usize,
+) -> parrot_orchestration_scheme_adapter::SchemeGraphHost {
+    parrot_orchestration_scheme_adapter::SchemeGraphHost::new(
+        "shop",
+        actor,
+        orders(calls).inline_runtime().clone(),
+        BudgetSnapshot::new(10, 5000),
+        CapabilitySet::default(),
+        limit,
+    )
+    .unwrap()
+}
+
+fn catalog_scope(
+    graph: Arc<parrot_orchestration_scheme_adapter::SchemeGraphHost>,
+    tenant: &str,
+) -> (parrot_scheme::Host, Context) {
+    let mut registry = Registry::new();
+    graph.bind_deploy(&mut registry, "graph.deploy/v1").unwrap();
+    graph
+        .bind_operation(&mut registry, "graph.start/v1", SchemeOperation::Start)
+        .unwrap();
+    graph
+        .bind_operation(&mut registry, "graph.inspect/v1", SchemeOperation::Inspect)
+        .unwrap();
+    let host = registry
+        .for_tenant_with_options(
+            tenant,
+            parrot_scheme::HostOptions::default()
+                .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let ctx = host
+        .scope(
+            &["graph.deploy/v1", "graph.start/v1", "graph.inspect/v1"],
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap();
+    (host, ctx)
+}
+
+#[tokio::test]
+async fn durable_catalog_concurrent_replicas_bind_once_and_reject_policy_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open = |actor: &'static str, release: &'static str| {
+        let store = catalog_store(dir.path());
+        let template = catalog_template(calls.clone(), actor, 1);
+        async move {
+            template
+                .with_durable_catalog(release, store.clone(), store.clone(), store)
+                .await
+        }
+    };
+    let first = Arc::new(open("operator", "orders-1").await.unwrap());
+    let second = Arc::new(open("operator", "orders-1").await.unwrap());
+    let (_foreign, foreign) = catalog_scope(first.clone(), "elsewhere");
+    let (_one, one) = catalog_scope(first, "shop");
+    let (_two, two) = catalog_scope(second, "shop");
+    assert!(foreign
+        .invoke("graph.deploy/v1", args(CHECKOUT))
+        .await
+        .is_err());
+    let (a, b) = tokio::join!(
+        one.invoke("graph.deploy/v1", args(CHECKOUT)),
+        two.invoke("graph.deploy/v1", args(CHECKOUT))
+    );
+    assert_eq!(a.unwrap(), Datum::Boolean(true));
+    assert_eq!(b.unwrap(), Datum::Boolean(true));
+    assert!(open("operator", "orders-2").await.is_err());
+    assert!(open("revoked", "orders-1").await.is_err());
+    let (_third, third) = catalog_scope(
+        Arc::new(open("operator", "orders-1").await.unwrap()),
+        "shop",
+    );
+    assert!(third
+        .invoke(
+            "graph.deploy/v1",
+            args(r#"("checkout" 1 (("a" "agent")) ())"#)
+        )
+        .await
+        .is_err());
+    assert!(third
+        .invoke("graph.deploy/v1", args(r#"("new" 1 (("a" "agent")) ())"#))
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn durable_catalog_last_slot_has_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || async {
+        let store = catalog_store(dir.path());
+        let graph = catalog_template(Arc::default(), "operator", 1)
+            .with_durable_catalog("orders-1", store.clone(), store.clone(), store)
+            .await
+            .unwrap();
+        catalog_scope(Arc::new(graph), "shop")
+    };
+    let (_one, one) = open().await;
+    let (_two, two) = open().await;
+    let alt = r#"("alt" 1 (("a" "agent")) ())"#;
+    let (a, b) = tokio::join!(
+        one.invoke("graph.deploy/v1", args(CHECKOUT)),
+        two.invoke("graph.deploy/v1", args(alt))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let (_third, third) = open().await;
+    assert_eq!(
+        third
+            .invoke("graph.deploy/v1", args(CHECKOUT))
+            .await
+            .is_ok(),
+        a.is_ok()
+    );
+    assert_eq!(
+        third.invoke("graph.deploy/v1", args(alt)).await.is_ok(),
+        b.is_ok()
+    );
+}
+
+#[tokio::test]
+async fn durable_catalog_lost_ack_corruption_and_revocation() {
+    use parrot_orchestration_core::{EventKind, OrchestrationEvent};
+    use parrot_orchestration_runtime::{
+        AtomicEventStore, DurableError, EventStore, MemoryEventStore,
+    };
+    #[derive(Default)]
+    struct LostAck {
+        store: MemoryEventStore,
+        attempts: AtomicUsize,
+        corrupt: std::sync::atomic::AtomicBool,
+    }
+    impl AtomicEventStore for LostAck {}
+    #[async_trait]
+    impl EventStore for LostAck {
+        async fn read(&self, run: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            let mut events = self.store.read(run).await?;
+            if self.corrupt.load(Ordering::SeqCst) {
+                events[0].payload = Some(OrchestrationValue::Bytes(b"()".to_vec()));
+            }
+            Ok(events)
+        }
+        async fn append(&self, _: OrchestrationEvent) -> Result<(), DurableError> {
+            panic!("unconditional publication")
+        }
+        async fn append_batch_if(
+            &self,
+            run: &str,
+            seq: u64,
+            events: Vec<OrchestrationEvent>,
+        ) -> Result<(), DurableError> {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, EventKind::GraphDeployed);
+            let payload = events[0].payload.as_ref().unwrap();
+            assert_eq!(decode_portable_datum(payload).unwrap(), args(CHECKOUT));
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt != 0 {
+                self.store.append_batch_if(run, seq, events).await?;
+            }
+            Err(DurableError::Unknown {
+                operation_id: run.into(),
+                reason: "reply lost".into(),
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = catalog_store(dir.path());
+    let log = Arc::new(LostAck::default());
+    let grants = CapabilitySet::default().grant("orders.read");
+    let runtime = orders(Arc::default())
+        .inline_runtime()
+        .clone()
+        .with_capabilities(grants.clone());
+    let template = |runtime, grants| {
+        parrot_orchestration_scheme_adapter::SchemeGraphHost::new(
+            "shop",
+            "operator",
+            runtime,
+            BudgetSnapshot::new(10, 5000),
+            grants,
+            1,
+        )
+        .unwrap()
+        .with_durable_catalog("orders-1", log.clone(), store.clone(), store.clone())
+    };
+    let graph = template(runtime.clone(), grants.clone()).await.unwrap();
+    let (_host, ctx) = catalog_scope(Arc::new(graph), "shop");
+    assert!(matches!(
+        ctx.invoke("graph.deploy/v1", args(CHECKOUT)).await,
+        Err(Error::OutcomeUnknown)
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            ctx.invoke("graph.deploy/v1", args(CHECKOUT)).await.unwrap(),
+            Datum::Boolean(true)
+        );
+    }
+    assert_eq!(log.attempts.load(Ordering::SeqCst), 2);
+    assert!(template(runtime.clone(), CapabilitySet::default())
+        .await
+        .is_err());
+    let mut changed = runtime.flow().clone();
+    changed.nodes[0].input_schema.version += 1;
+    let drift = runtime.deploy_flow(changed).unwrap();
+    assert!(template(drift, grants.clone()).await.is_err());
+    template(runtime.clone(), grants.clone()).await.unwrap();
+    log.corrupt.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        template(runtime, grants).await,
+        Err(Error::Integrity)
+    ));
+}
+
+#[tokio::test]
 async fn scheme_composes_and_runs_a_tenant_scoped_graph() {
     use parrot_orchestration_scheme_adapter::SchemeGraphHost;
     let calls = Arc::new(AtomicUsize::new(0));

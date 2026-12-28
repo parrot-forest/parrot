@@ -1,18 +1,34 @@
 //! Native Scheme graph composition over a host-authorized deployment catalog.
 
 use super::control::{identifier, natural, SchemeControl, SchemeOperation};
-use super::SchemeProjection;
+use super::{decode_portable_datum, encode_portable_datum, SchemeProjection};
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, FlowDefinition, TransitionCondition, TransitionSpec,
+    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, OrchestrationEvent,
+    OrchestrationValue, TransitionCondition, TransitionSpec,
 };
-use parrot_orchestration_runtime::{InlineRuntime, MemoryControlPlane};
+use parrot_orchestration_runtime::{
+    AtomicEventStore, CheckpointStore, DurableError, EventCursor, IdempotencyStore, InlineRuntime,
+    MemoryControlPlane,
+};
 use parrot_scheme::{Access, Binding, Context, Contract, Datum, Error, Registry, Result};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 struct Deployment {
     flow: FlowDefinition,
     control: Arc<SchemeControl>,
+    source: Option<OrchestrationValue>,
+}
+
+struct Catalog {
+    stream: String,
+    policy: [u8; 32],
+    events: Arc<dyn AtomicEventStore>,
+    checkpoints: Arc<dyn CheckpointStore>,
+    idempotency: Arc<dyn IdempotencyStore>,
+    // Serializes local refreshes. Cross-process exclusion is the store's CAS.
+    tail: tokio::sync::Mutex<String>,
 }
 
 /// One tenant, application and runtime per host. The template's nodes form the
@@ -24,6 +40,7 @@ pub struct SchemeGraphHost {
     budget: BudgetSnapshot,
     grants: CapabilitySet,
     limit: usize,
+    catalog: Option<Catalog>,
     deployments: Mutex<BTreeMap<(String, u64), Deployment>>,
 }
 
@@ -51,8 +68,65 @@ impl SchemeGraphHost {
             budget,
             grants,
             limit,
+            catalog: None,
             deployments: Mutex::default(),
         })
+    }
+
+    /// Open an append-only deployment catalog before registering any bindings.
+    /// Supply a trusted release identifier covering executable bindings and
+    /// frozen registry dependencies. Never rebuild permissions from the log.
+    pub async fn with_durable_catalog(
+        mut self,
+        release: &str,
+        events: Arc<dyn AtomicEventStore>,
+        checkpoints: Arc<dyn CheckpointStore>,
+        idempotency: Arc<dyn IdempotencyStore>,
+    ) -> Result<Self> {
+        if self.catalog.is_some()
+            || !self
+                .deployments
+                .get_mut()
+                .map_err(|_| Error::Denied)?
+                .is_empty()
+            || release.trim().is_empty()
+        {
+            return Err(Error::InvalidValue);
+        }
+        let mut namespace = Sha256::new();
+        for part in [
+            &self.tenant[..],
+            self.template.application_id(),
+            self.template.runtime_id(),
+        ] {
+            namespace.update((part.len() as u64).to_be_bytes());
+            namespace.update(part.as_bytes());
+        }
+        let stream = format!("scheme-graphs-v1-{:x}", namespace.finalize());
+        // Only Rust policy metadata is hashed here. The persisted graph is +datum.
+        let policy = Sha256::digest(
+            serde_json::to_vec(&(
+                &stream,
+                release,
+                &self.actor,
+                &self.grants,
+                &self.budget,
+                self.limit,
+                self.template.flow(),
+            ))
+            .map_err(|_| Error::InvalidValue)?,
+        )
+        .into();
+        self.catalog = Some(Catalog {
+            stream,
+            policy,
+            events,
+            checkpoints,
+            idempotency,
+            tail: tokio::sync::Mutex::new(String::new()),
+        });
+        self.refresh().await?;
+        Ok(self)
     }
 
     /// Receives `(flow-id version ((node-id catalog-id) ...) ((from to [guard]) ...))`.
@@ -69,7 +143,7 @@ impl SchemeGraphHost {
             ),
             move |ctx, value| {
                 let host = host.clone();
-                async move { host.deploy(ctx, value) }
+                async move { host.deploy(ctx, value).await }
             },
         )
     }
@@ -103,6 +177,15 @@ impl SchemeGraphHost {
                         return Err(Error::InvalidValue);
                     };
                     let key = (identifier(name)?.to_owned(), natural(version)?);
+                    if !host
+                        .deployments
+                        .lock()
+                        .map_err(|_| Error::Denied)?
+                        .contains_key(&key)
+                    {
+                        host.refresh().await?;
+                        host.check(&ctx)?;
+                    }
                     let control = host
                         .deployments
                         .lock()
@@ -127,9 +210,8 @@ impl SchemeGraphHost {
         Ok(())
     }
 
-    fn deploy(&self, ctx: Context, value: Datum) -> Result<Datum> {
-        self.check(&ctx)?;
-        let [name, version, nodes, edges] = list(&value)? else {
+    fn compile(&self, value: &Datum) -> Result<Deployment> {
+        let [name, version, nodes, edges] = list(value)? else {
             return Err(Error::InvalidValue);
         };
         let (nodes, edges) = (list(nodes)?, list(edges)?);
@@ -191,28 +273,170 @@ impl SchemeGraphHost {
             .template
             .deploy_flow(flow.clone())
             .map_err(|_| Error::InvalidValue)?;
-        let plane = Arc::new(MemoryControlPlane::new(runtime.clone()));
+        let mut plane = MemoryControlPlane::new(runtime.clone());
+        let source = if let Some(catalog) = &self.catalog {
+            plane = plane
+                .with_checkpoint_store(catalog.checkpoints.clone())
+                .with_idempotency_store(catalog.idempotency.clone());
+            Some(encode_portable_datum(value).map_err(|_| Error::InvalidValue)?)
+        } else {
+            None
+        };
         let control = Arc::new(SchemeControl::new(
-            plane,
+            Arc::new(plane),
             &runtime,
             self.actor.clone(),
             self.budget.clone(),
             self.grants.clone(),
         )?);
-        let key = (flow.id.clone(), flow.version);
-        let mut deployments = self.deployments.lock().map_err(|_| Error::Denied)?;
-        self.check(&ctx)?;
-        if let Some(previous) = deployments.get(&key) {
-            if previous.flow != flow {
-                return Err(Error::Denied);
+        Ok(Deployment {
+            flow,
+            control,
+            source,
+        })
+    }
+
+    async fn refresh(&self) -> Result<()> {
+        if let Some(catalog) = &self.catalog {
+            let mut tail = catalog.tail.lock().await;
+            self.catch_up(catalog, &mut tail).await?;
+        }
+        Ok(())
+    }
+
+    async fn catch_up(&self, catalog: &Catalog, tail: &mut String) -> Result<()> {
+        loop {
+            let offset = self.deployments.lock().map_err(|_| Error::Denied)?.len();
+            let cursor = EventCursor {
+                run_id: catalog.stream.clone(),
+                offset,
+            };
+            let page = catalog
+                .events
+                .read_from(&catalog.stream, Some(&cursor), 64)
+                .await
+                .map_err(|_| Error::Busy)?;
+            if page.events.len() > self.limit.saturating_sub(offset) {
+                return Err(Error::Limit);
             }
-        } else {
+            if page.next.is_some() && page.events.is_empty() {
+                return Err(Error::Integrity);
+            }
+            let mut additions = BTreeMap::new();
+            let mut previous = tail.clone();
+            for event in page.events {
+                let source = event.payload.as_ref().ok_or(Error::Integrity)?;
+                if catalog.event(&previous, source)? != event {
+                    return Err(Error::Integrity);
+                }
+                let value = decode_portable_datum(source).map_err(|_| Error::Integrity)?;
+                let deployment = self.compile(&value)?;
+                let key = (deployment.flow.id.clone(), deployment.flow.version);
+                if deployment.source.as_ref() != Some(source)
+                    || additions.insert(key, deployment).is_some()
+                {
+                    return Err(Error::Integrity);
+                }
+                previous = event.event_id;
+            }
+            let mut deployments = self.deployments.lock().map_err(|_| Error::Denied)?;
+            if additions.keys().any(|key| deployments.contains_key(key)) {
+                return Err(Error::Integrity);
+            }
+            deployments.append(&mut additions);
+            *tail = previous;
+            if page.next.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn deploy(&self, ctx: Context, value: Datum) -> Result<Datum> {
+        self.check(&ctx)?;
+        let deployment = self.compile(&value)?;
+        let key = (deployment.flow.id.clone(), deployment.flow.version);
+        let existing = |old: &Deployment| {
+            if old.flow == deployment.flow && old.source == deployment.source {
+                Ok(Datum::Boolean(true))
+            } else {
+                Err(Error::Denied)
+            }
+        };
+        let Some(catalog) = &self.catalog else {
+            let mut deployments = self.deployments.lock().map_err(|_| Error::Denied)?;
+            self.check(&ctx)?;
+            if let Some(old) = deployments.get(&key) {
+                return existing(old);
+            }
             if deployments.len() >= self.limit {
                 return Err(Error::Limit);
             }
-            deployments.insert(key, Deployment { flow, control });
+            deployments.insert(key, deployment);
+            return Ok(Datum::Boolean(true));
+        };
+        let mut tail = catalog.tail.lock().await;
+        loop {
+            self.check(&ctx)?;
+            let offset = {
+                let deployments = self.deployments.lock().map_err(|_| Error::Denied)?;
+                if let Some(old) = deployments.get(&key) {
+                    return existing(old);
+                }
+                deployments.len()
+            };
+            if offset >= self.limit {
+                return Err(Error::Limit);
+            }
+            let event =
+                catalog.event(&tail, deployment.source.as_ref().ok_or(Error::Integrity)?)?;
+            let event_id = event.event_id.clone();
+            let result = catalog
+                .events
+                .append_batch_if(&catalog.stream, offset as u64, vec![event])
+                .await;
+            if result.is_ok() {
+                let mut deployments = self.deployments.lock().map_err(|_| Error::OutcomeUnknown)?;
+                deployments.insert(key, deployment);
+                *tail = event_id;
+                return Ok(Datum::Boolean(true));
+            }
+            let conflict = matches!(result, Err(DurableError::Conflict));
+            self.catch_up(catalog, &mut tail).await.map_err(|e| {
+                if conflict {
+                    e
+                } else {
+                    Error::OutcomeUnknown
+                }
+            })?;
+            let deployments = self.deployments.lock().map_err(|_| Error::Denied)?;
+            if let Some(old) = deployments.get(&key) {
+                return existing(old);
+            }
+            if !conflict || deployments.len() == offset {
+                return Err(Error::OutcomeUnknown);
+            }
         }
-        Ok(Datum::Boolean(true))
+    }
+}
+
+impl Catalog {
+    fn event(&self, previous: &str, source: &OrchestrationValue) -> Result<OrchestrationEvent> {
+        let OrchestrationValue::Bytes(bytes) = source else {
+            return Err(Error::Integrity);
+        };
+        let mut hash = Sha256::new();
+        hash.update(self.policy);
+        hash.update((previous.len() as u64).to_be_bytes());
+        hash.update(previous.as_bytes());
+        hash.update(bytes);
+        Ok(OrchestrationEvent {
+            event_id: format!("graph-{:x}", hash.finalize()),
+            run_id: self.stream.clone(),
+            step_id: None,
+            node_id: None,
+            kind: EventKind::GraphDeployed,
+            payload: Some(source.clone()),
+        })
     }
 }
 
