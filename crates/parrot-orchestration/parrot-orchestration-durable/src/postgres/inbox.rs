@@ -258,12 +258,12 @@ impl PostgresAtomicDurableStore {
         }
         let offset = match reference {
             Some(history) => {
-                history.verify(
-                    cp.events
-                        .get(..history.count)
-                        .ok_or(DurableError::Conflict)?,
+                let offset = self.relative_offset(history.count)?;
+                history.verify_view(
+                    cp.events.get(..offset).ok_or(DurableError::Conflict)?,
+                    self.window.as_deref(),
                 )?;
-                history.count
+                offset
             }
             None if cp.events.starts_with(&old.events) => old.events.len(),
             None => return Err(DurableError::Conflict),

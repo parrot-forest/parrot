@@ -36,6 +36,7 @@ pub(super) struct CheckpointWriter {
     pub(super) store: Arc<dyn CheckpointStore>,
     cursor: AtomicUsize,
     original_len: usize,
+    omitted: usize,
     bus: Option<EventBus>,
     projection: Option<Arc<dyn OutboxProjection>>,
 }
@@ -48,21 +49,29 @@ impl CheckpointWriter {
     ) -> Result<Self, RuntimeError> {
         let original_len = initial.map_or(0, |cp| cp.events.len());
         let mut cursor = original_len;
+        let mut omitted = 0;
         if let (Some(atomic), Some(cp)) = (store.atomic_store(), initial) {
-            let log = atomic.read(&cp.run_id).await.map_err(error)?;
-            if !cp.events.starts_with(&log) {
-                return Err(error(DurableError::Conflict));
-            }
-            cursor = log.len();
-            if cursor < original_len {
-                let stored = store
-                    .load(&cp.run_id)
-                    .await
-                    .map_err(error)?
+            if let Some(total) = store.verified_history_len(cp).map_err(error)? {
+                omitted = total
+                    .checked_sub(original_len)
                     .ok_or_else(|| error(DurableError::Conflict))?;
-                if stored.checkpoint_version != cp.checkpoint_version || stored.events != cp.events
-                {
+            } else {
+                let log = atomic.read(&cp.run_id).await.map_err(error)?;
+                if !cp.events.starts_with(&log) {
                     return Err(error(DurableError::Conflict));
+                }
+                cursor = log.len();
+                if cursor < original_len {
+                    let stored = store
+                        .load(&cp.run_id)
+                        .await
+                        .map_err(error)?
+                        .ok_or_else(|| error(DurableError::Conflict))?;
+                    if stored.checkpoint_version != cp.checkpoint_version
+                        || stored.events != cp.events
+                    {
+                        return Err(error(DurableError::Conflict));
+                    }
                 }
             }
         }
@@ -70,6 +79,7 @@ impl CheckpointWriter {
             store,
             cursor: AtomicUsize::new(cursor),
             original_len,
+            omitted,
             bus: runtime.event_bus.clone(),
             projection: runtime.outbox_projection.clone(),
         })
@@ -126,7 +136,10 @@ impl CheckpointWriter {
             .commit(DurableCommitRequest {
                 checkpoint,
                 expected_checkpoint_version: expected,
-                expected_event_sequence: offset as u64,
+                expected_event_sequence: offset
+                    .checked_add(self.omitted)
+                    .ok_or_else(|| error(DurableError::Conflict))?
+                    as u64,
                 events,
                 effects,
                 fencing_token: token,

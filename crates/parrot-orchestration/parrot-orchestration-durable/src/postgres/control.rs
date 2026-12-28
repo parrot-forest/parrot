@@ -389,7 +389,7 @@ impl PostgresAtomicDurableStore {
                 run_id: cp.run_id.clone(),
                 status,
                 checkpoint_version: cp.checkpoint_version,
-                event_sequence: cp.events.len() as u64,
+                event_sequence: self.absolute_count(cp)? as u64,
             };
             let written = sqlx::query(
                 "update orchestration_run_commands set receipt=$5 where application_id=$1

@@ -4,6 +4,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const SEGMENT_SIZE: usize = 128;
+mod window;
+pub(super) use window::Window;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArchiveReport {
@@ -42,6 +44,26 @@ fn write_events(
 }
 
 impl History {
+    fn from_view(
+        events: &[OrchestrationEvent],
+        window: Option<&Window>,
+    ) -> Result<Self, DurableError> {
+        match window {
+            Some(w) => w.extend(events),
+            None => Self::new(events),
+        }
+    }
+    pub(super) fn verify_view(
+        &self,
+        events: &[OrchestrationEvent],
+        window: Option<&Window>,
+    ) -> Result<(), DurableError> {
+        let actual = Self::from_view(events, window)?;
+        if actual.count != self.count || actual.sha256 != self.sha256 {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
     fn new(events: &[OrchestrationEvent]) -> Result<Self, DurableError> {
         let mut digest = Sha256::new();
         write_events(&mut digest, events)?;
@@ -79,6 +101,7 @@ pub(super) fn encode(
     previous: Option<Value>,
     count: u64,
     added: &[(String, Value)],
+    window: Option<&Window>,
 ) -> Result<Value, DurableError> {
     let offset = usize::try_from(count).map_err(|_| DurableError::Conflict)?;
     let (prefix, suffix) = cp
@@ -88,7 +111,7 @@ pub(super) fn encode(
     match previous {
         Some(raw) if raw.is_object() => serde_json::from_value::<History>(raw)
             .map_err(json_error)?
-            .verify(prefix)?,
+            .verify_view(prefix, window)?,
         Some(old) if old == serde_json::to_value(prefix).map_err(json_error)? => {}
         None if prefix.is_empty() => {}
         _ => return Err(DurableError::Conflict),
@@ -101,7 +124,7 @@ pub(super) fn encode(
             return Err(DurableError::Conflict);
         }
     }
-    let history = History::new(&cp.events)?;
+    let history = History::from_view(&cp.events, window)?;
     let events = std::mem::take(&mut cp.events);
     let encoded = serde_json::to_value(&*cp);
     cp.events = events;

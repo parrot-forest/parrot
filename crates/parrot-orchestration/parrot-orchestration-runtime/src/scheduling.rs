@@ -32,8 +32,9 @@ impl PendingInputs {
         input: &OrchestrationValue,
         saved: Option<&RunCheckpoint>,
         joins: &join::JoinPlan,
+        omitted: &BTreeMap<String, u32>,
     ) -> Result<Self, RuntimeError> {
-        let loops = loops::LoopTracker::new(flow, saved)?;
+        let loops = loops::LoopTracker::new(flow, saved, omitted)?;
         if let Some(cp) = saved {
             return Ok(Self {
                 joins: cp.admission.as_ref().and_then(|a| a.joins.clone()),
@@ -58,9 +59,13 @@ impl PendingInputs {
         })
     }
 
-    pub fn validate(cp: &RunCheckpoint, flow: &FlowDefinition) -> Result<(), RuntimeError> {
+    pub fn validate(
+        cp: &RunCheckpoint,
+        flow: &FlowDefinition,
+        omitted: &BTreeMap<String, u32>,
+    ) -> Result<(), RuntimeError> {
         let invalid = || RuntimeError::InvalidInput("checkpoint pending route mismatch".into());
-        let loops = loops::LoopTracker::new(flow, Some(cp))?;
+        let loops = loops::LoopTracker::new(flow, Some(cp), omitted)?;
         let ranked = cp.admission.as_ref().is_some_and(|a| a.joins.is_some())
             || loops.state.is_some()
             || flow.transitions.iter().any(|e| e.priority().is_some());

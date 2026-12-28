@@ -51,6 +51,7 @@ pub struct PostgresRunSupervisor {
     after: String,
     archive_after: String,
     retention: Option<retention::Binding>,
+    recovery_page_size: Option<usize>,
     after_child: (String, String),
     receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
     bound_run: Option<String>,
@@ -109,10 +110,22 @@ impl PostgresRunSupervisor {
             after: String::new(),
             archive_after: String::new(),
             retention: None,
+            recovery_page_size: None,
             after_child: Default::default(),
             receipt_lookup: None,
             bound_run: None,
         })
+    }
+
+    /// Verify production history in pages of 1..=128 events when recovering,
+    /// resuming or resolving a run. Completed results then contain only events
+    /// from this invocation. Use EventStore::read_from for the full history.
+    pub fn with_recovery_window(mut self, page_size: usize) -> Result<Self, DurableError> {
+        if self.production.is_none() || !(1..=128).contains(&page_size) {
+            return Err(DurableError::Conflict);
+        }
+        self.recovery_page_size = Some(page_size);
+        Ok(self)
     }
 
     /// Opt this production tenant into external retention of completed event histories.
@@ -528,11 +541,34 @@ impl PostgresRunSupervisor {
         };
         let fence = lease.fencing_token;
         let work = async {
-            let cp = match db.load(id).await {
-                Ok(Some(cp)) => cp,
+            let mut view = (*db).clone();
+            let loaded = match self.recovery_page_size {
+                Some(size) => view.recovery_view(id, &self.runtime, size).await,
+                None => view
+                    .load(id)
+                    .await
+                    .map(|cp| cp.map(|saved| (saved, self.runtime.clone()))),
+            };
+            let (cp, runtime) = match loaded {
+                Ok(Some(saved)) => saved,
                 Ok(None) => return RecoveryStatus::Superseded,
                 Err(e) => return RecoveryStatus::Storage(e),
             };
+            let db = Arc::new(view);
+            let evidence = if self.recovery_page_size.is_some() {
+                cp.events.len()
+            } else {
+                0
+            };
+            let outcome =
+                |result: Result<parrot_orchestration_runtime::RunResult, RuntimeError>| {
+                    outcome(result.map(|mut result| {
+                        if evidence > 0 {
+                            result.events.drain(..evidence);
+                        }
+                        result
+                    }))
+                };
             if i64::try_from(cp.checkpoint_version) != Ok(revision)
                 || cp.completed
                 || !matches!(
@@ -558,7 +594,7 @@ impl PostgresRunSupervisor {
             {
                 return RecoveryStatus::Storage(DurableError::Conflict);
             }
-            if let Err(error) = self.runtime.validate_checkpoint(&cp) {
+            if let Err(error) = runtime.validate_checkpoint(&cp) {
                 return RecoveryStatus::Runtime(error);
             }
             let pending = match db.pending_control(fence).await {
@@ -583,7 +619,7 @@ impl PostgresRunSupervisor {
                 )
             {
                 let lookup = match &self.receipt_lookup {
-                    Some(config) => match self.runtime.has_ready_receipt(&cp).await {
+                    Some(config) => match runtime.has_ready_receipt(&cp).await {
                         Ok(true) => None,
                         Ok(false) => Some(config),
                         Err(error) => return RecoveryStatus::Runtime(error),
@@ -593,7 +629,7 @@ impl PostgresRunSupervisor {
                 let mut lookup_error = None;
                 if let Some((source, timeout)) = lookup {
                     let workflow = match PostgresWorkflowStore::new((*db).clone()) {
-                        Ok(store) => store.with_schemas(self.runtime.schema_registry()),
+                        Ok(store) => store.with_schemas(runtime.schema_registry()),
                         Err(error) => return RecoveryStatus::Storage(error),
                     };
                     let limit = cp
@@ -611,8 +647,7 @@ impl PostgresRunSupervisor {
                         return RecoveryStatus::Stopped;
                     }
                 }
-                return match self
-                    .runtime
+                return match runtime
                     .resume_ready_checkpoint(
                         cp,
                         &signal,
@@ -631,7 +666,7 @@ impl PostgresRunSupervisor {
             }
             if let Action::Resolve(operation, output) = action {
                 return outcome(
-                    self.runtime
+                    runtime
                         .resume_from_checkpoint_with_resolution_and_context(
                             cp,
                             operation,
@@ -645,7 +680,7 @@ impl PostgresRunSupervisor {
                 );
             }
             outcome(
-                self.runtime
+                runtime
                     .resume_from_checkpoint_with_context(
                         cp,
                         &signal,

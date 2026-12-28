@@ -89,6 +89,15 @@ impl OutboxProjection for ExitOnCommit {
 
 #[tokio::test]
 async fn node_queue_process_recovery() {
+    process_recovery(false).await
+}
+
+#[tokio::test]
+async fn bounded_process_recovery() {
+    process_recovery(true).await
+}
+
+async fn process_recovery(bounded: bool) {
     const CHILD: &str = "PARROT_DISPATCH_QUEUE_CRASH";
     let tenant = "tenant-a";
     if let Ok(app) = std::env::var(CHILD) {
@@ -116,8 +125,12 @@ async fn node_queue_process_recovery() {
     for exit in [81, 82, 83, 84, 85] {
         let Some(db) = store().await else { return };
         let app = &db.namespace().application_id;
+        let mut tx = db.pool().begin().await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(hashtext('parrot-test'),hashtext('dispatch_test_effects'))")
+            .execute(&mut *tx).await.unwrap();
         sqlx::query("create table if not exists dispatch_test_effects(app text not null,node text not null)")
-            .execute(db.pool()).await.unwrap();
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
         authorize(&db, tenant).await;
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -174,6 +187,9 @@ async fn node_queue_process_recovery() {
         .await
         .unwrap())
         .clone();
+        if bounded {
+            unknown = unknown.with_recovery_window(1).unwrap();
+        }
         if exit >= 84 {
             let sql = if exit == 84 {
                 "delete from orchestration_node_attempts where application_id=$1 and step_id='run-1:step:2'"
@@ -233,6 +249,9 @@ async fn node_queue_process_recovery() {
             .await
             .unwrap())
             .clone();
+            if bounded {
+                next = next.with_recovery_window(1).unwrap();
+            }
             report = next.recover_page(&stop).await.unwrap().pop().unwrap();
         }
         assert!(

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "bounded.rs"]
+mod bounded;
 #[path = "history.rs"]
 mod history;
 #[path = "node_queue.rs"]

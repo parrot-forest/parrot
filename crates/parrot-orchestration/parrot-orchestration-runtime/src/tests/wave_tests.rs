@@ -138,6 +138,28 @@ async fn denied_join_and_loop_leave_replayable_pending_state() {
         assert_eq!(cp.steps, 2);
         assert!(cp.pending.contains_key("join"));
         rt.validate_checkpoint(&cp).unwrap();
+        let mut reduced = cp.clone();
+        let history = std::mem::take(&mut reduced.events);
+        let mut index = crate::RecoveryHistory::new(&rt, &reduced).unwrap();
+        for event in history {
+            index.push(event).unwrap();
+        }
+        let view = index.finish(&mut reduced, cp.events.len()).unwrap();
+        assert!(reduced.events.len() < cp.events.len());
+        if looped {
+            reduced
+                .admission
+                .as_mut()
+                .unwrap()
+                .loops
+                .as_mut()
+                .unwrap()
+                .iterations
+                .insert("round".into(), 1);
+        } else {
+            reduced.pending.get_mut("join").unwrap()[0] = OrchestrationValue::text("forged");
+        }
+        assert!(view.validate_checkpoint(&reduced).is_err());
         let replay = rt
             .resume_from_checkpoint(cp, &token, true, store)
             .await

@@ -279,6 +279,7 @@ pub struct PostgresAtomicDurableStore {
     start_claim: Option<start_queue::Claim>,
     local_dispatch: bool,
     archive: Option<retention::Binding>,
+    window: Option<std::sync::Arc<history::Window>>,
 }
 
 enum ClaimRow {
@@ -299,6 +300,7 @@ impl PostgresAtomicDurableStore {
             start_claim: None,
             local_dispatch: false,
             archive: None,
+            window: None,
         }
     }
 
@@ -848,7 +850,16 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
         // The compact header and its event suffix must commit together.
         let checkpoint_value = if compact {
-            history::encode(&mut request.checkpoint, previous, event_count, &new_events)?
+            let relative = self.relative_offset(
+                usize::try_from(event_count).map_err(|_| DurableError::Conflict)?,
+            )?;
+            history::encode(
+                &mut request.checkpoint,
+                previous,
+                relative as u64,
+                &new_events,
+                self.window.as_deref(),
+            )?
         } else {
             serde_json::to_value(&request.checkpoint).map_err(json_error)?
         };
@@ -914,6 +925,9 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for PostgresAtomicDurableStore {
+    fn verified_history_len(&self, cp: &RunCheckpoint) -> Result<Option<usize>, DurableError> {
+        self.window.as_ref().map(|w| w.verified_len(cp)).transpose()
+    }
     async fn wait_cancelled(
         &self,
         active: &parrot_orchestration_runtime::ActiveNode,
@@ -931,6 +945,9 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         Some(self)
     }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        if let Some(window) = &self.window {
+            return window.recheck(self, run_id).await;
+        }
         self.load_checkpoint(run_id).await
     }
 

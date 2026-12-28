@@ -25,7 +25,9 @@ pub use commit::OutboxProjection;
 use commit::{CheckpointWriter, RunEvents};
 mod join;
 mod loops;
+mod recovery_history;
 pub use join::{JoinReducer, JoinSelection, JoinState};
+pub use recovery_history::RecoveryHistory;
 mod resources;
 mod retry;
 mod scheduling;
@@ -618,6 +620,11 @@ impl RunCheckpoint {
 
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
+    /// Absolute length of a verified historical prefix represented by the
+    /// recovery evidence in this checkpoint. Only for scoped atomic writers.
+    fn verified_history_len(&self, _cp: &RunCheckpoint) -> Result<Option<usize>, DurableError> {
+        Ok(None)
+    }
     /// True only for a committed cancellation of this exact waiting attempt.
     /// A run-level signal alone is insufficient, especially for unknown effects.
     async fn wait_cancelled(&self, _active: &ActiveNode) -> Result<bool, DurableError> {
@@ -4285,6 +4292,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    omitted_schedules: BTreeMap<String, u32>,
     concurrency: Option<ConcurrencyController>,
     joins: join::JoinPlan,
     deployment_digest: Option<[u8; 32]>,
@@ -4319,6 +4327,7 @@ impl InlineRuntime {
         let deployment_digest = registry.deployment_digest(&application_id, &runtime_id, &flow)?;
         Ok(Self {
             joins: join::JoinPlan::new(&flow, &registry)?,
+            omitted_schedules: BTreeMap::new(),
             concurrency: None,
             deployment_digest,
             start_digest: None,
@@ -4529,7 +4538,7 @@ impl InlineRuntime {
                 "checkpoint refers to an undeployed node".into(),
             ));
         }
-        PendingInputs::validate(cp, flow)?;
+        PendingInputs::validate(cp, flow, &self.omitted_schedules)?;
         self.joins.validate(cp, flow)?;
         // A partial Join can still receive inputs. Validate each stored value
         // now and the combined input only once its predecessors have finished.
@@ -5409,8 +5418,13 @@ impl InlineRuntime {
                 .child_reservations
                 .clone_from(&saved.child_reservations);
         }
-        let mut pending =
-            PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref(), &self.joins)?;
+        let mut pending = PendingInputs::new(
+            &self.flow,
+            &input,
+            initial_checkpoint.as_ref(),
+            &self.joins,
+            &self.omitted_schedules,
+        )?;
         let mut state = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.state.clone())

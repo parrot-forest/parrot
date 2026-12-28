@@ -19,7 +19,11 @@ pub(super) struct LoopTracker {
 }
 
 impl LoopTracker {
-    pub fn new(flow: &FlowDefinition, saved: Option<&RunCheckpoint>) -> Result<Self, RuntimeError> {
+    pub fn new(
+        flow: &FlowDefinition,
+        saved: Option<&RunCheckpoint>,
+        omitted: &BTreeMap<String, u32>,
+    ) -> Result<Self, RuntimeError> {
         let mut headers = BTreeMap::new();
         let mut iterations = BTreeMap::new();
         let invalid = || RuntimeError::InvalidInput("checkpoint loop history mismatch".into());
@@ -33,7 +37,10 @@ impl LoopTracker {
                 let Some(policy) = node.loop_policy()? else {
                     continue;
                 };
-                iterations.insert(policy.counter_key.clone(), 0u32);
+                iterations.insert(
+                    policy.counter_key.clone(),
+                    omitted.get(&node.id).copied().unwrap_or(0),
+                );
                 let mut reachable = BTreeSet::new();
                 let mut pending = vec![node.id.as_str()];
                 while let Some(id) = pending.pop() {
