@@ -1,4 +1,6 @@
 use super::*;
+#[path = "payload.rs"]
+mod payload;
 use parrot_orchestration_durable::postgres::{EventArchive, FileEventArchive};
 use parrot_orchestration_runtime::RetentionPolicy;
 use tempfile::TempDir;

@@ -330,6 +330,14 @@ async fn archived_child_recovery_settles_long_parent_exactly_once() {
         .bind(&pair.db.namespace().application_id).bind(C).execute(pair.db.pool()).await.unwrap();
     assert_eq!(archiver.archive_completed_page().await.unwrap().runs, 1);
     #[cfg(unix)]
+    {
+        archiver = archiver.with_payload_retention().unwrap();
+        assert_eq!(
+            archiver.archive_payloads_page().await.unwrap().checkpoints,
+            1
+        );
+    }
+    #[cfg(unix)]
     assert!(worker.drive_subflow(P, C, &stop).await.is_err());
     let (a, b) = tokio::join!(
         archiver.drive_subflow(P, C, &stop),

@@ -116,7 +116,7 @@ impl PostgresAtomicDurableStore {
         let Some(row) = self.load_row(run).await? else {
             return Ok(None);
         };
-        let (mut cp, reference) = header(row.try_get("checkpoint").map_err(sql_error)?)?;
+        let (mut cp, reference) = header(self.checkpoint_body(run, &row).await?)?;
         if cp.run_id != run {
             return Err(DurableError::Conflict);
         }

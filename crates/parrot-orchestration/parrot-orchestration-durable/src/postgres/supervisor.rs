@@ -50,6 +50,7 @@ pub struct PostgresRunSupervisor {
     policy: SupervisorPolicy,
     after: String,
     archive_after: String,
+    payload_after: Option<String>,
     retention: Option<retention::Binding>,
     recovery_page_size: Option<usize>,
     after_child: (String, String),
@@ -109,6 +110,7 @@ impl PostgresRunSupervisor {
             policy,
             after: String::new(),
             archive_after: String::new(),
+            payload_after: None,
             retention: None,
             recovery_page_size: None,
             after_child: Default::default(),
@@ -151,7 +153,16 @@ impl PostgresRunSupervisor {
             )
             .await?;
         self.retention = Some(binding);
+        self.payload_after = None;
         self.archive_after.clear();
+        Ok(self)
+    }
+
+    /// Enable cold checkpoints and acknowledged transactional outbox payloads.
+    /// Configure the archive on every reader and replay client before enabling.
+    pub fn with_payload_retention(mut self) -> Result<Self, DurableError> {
+        self.retention.as_ref().ok_or(DurableError::Conflict)?;
+        self.payload_after = Some(String::new());
         Ok(self)
     }
 
@@ -418,6 +429,67 @@ impl PostgresRunSupervisor {
         Ok(total)
     }
 
+    /// Rehydrate a completed run atomically before removing an archive binding.
+    /// Stop automatic archiving first. Immutable external copies are retained.
+    pub async fn restore_archived_run(&self, id: &str) -> Result<ArchiveReport, DurableError> {
+        if !self.accepts(id) || self.retention.is_none() {
+            return Err(DurableError::Conflict);
+        }
+        let config = self.production.as_ref().ok_or(DurableError::Conflict)?;
+        self.runtime
+            .validate_production(&self.tenant)
+            .await
+            .map_err(|e| DurableError::Store(e.to_string()))?;
+        self.backend(id, &CancellationHandle::new())
+            .restore_bodies(config, &self.runtime)
+            .await
+    }
+
+    /// Migrate one page of completed runs after their entire event log has
+    /// been exported. Each run uses a transaction and up to 128 outbox bodies.
+    pub async fn archive_payloads_page(&mut self) -> Result<PayloadArchiveReport, DurableError> {
+        let config = self.production.as_ref().ok_or(DurableError::Conflict)?;
+        let after = self.payload_after.as_ref().ok_or(DurableError::Conflict)?;
+        let policy = &self
+            .retention
+            .as_ref()
+            .ok_or(DurableError::Conflict)?
+            .policy;
+        self.runtime
+            .validate_production(&self.tenant)
+            .await
+            .map_err(|e| DurableError::Store(e.to_string()))?;
+        let flow = self.runtime.flow();
+        let ids=sqlx::query_scalar::<_,String>(
+            r#"select run_id from orchestration_runs r where application_id=$1 and runtime_id=$2 and tenant_id=$3
+            and run_id collate "C">$4 and ($5::text is null or run_id=$5)
+            and checkpoint->>'flow_id'=$6 and checkpoint->>'flow_version'=$7
+            and checkpoint @> '{"completed":true,"status":"Completed"}'
+            and extract(epoch from clock_timestamp()-updated_at)>=($8::bigint*86400)
+            and exists(select from orchestration_event_segments s where s.application_id=$1 and s.runtime_id=$2
+                and s.tenant_id=$3 and s.run_id=r.run_id and s.start_sequence=0 and octet_length(s.body)=0)
+            order by run_id collate "C" limit $9"#)
+            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
+            .bind(after).bind(self.bound_run.as_deref()).bind(&flow.id).bind(flow.version.to_string())
+            .bind(i64::from(policy.event_days)).bind(i64::from(self.policy.page_size))
+            .fetch_all(&self.pool).await.map_err(sql_error)?;
+        let last = ids.len() < self.policy.page_size as usize;
+        let mut total = PayloadArchiveReport::default();
+        for id in ids {
+            self.payload_after = Some(id.clone());
+            let part = self
+                .backend(&id, &CancellationHandle::new())
+                .archive_payloads(config, &self.runtime)
+                .await?;
+            total.checkpoints += part.checkpoints;
+            total.effects += part.effects;
+        }
+        if last {
+            self.payload_after = Some(String::new());
+        }
+        Ok(total)
+    }
+
     /// Backpressure from the report consumer delays the next scan. No lease
     /// is held while a report waits for channel capacity.
     pub async fn serve(
@@ -452,6 +524,12 @@ impl PostgresRunSupervisor {
                     if let Err(e)=archive.archive_completed_page().await {
                         let report=RecoveryReport {run_id:archive.archive_after.clone(),status:RecoveryStatus::Storage(e)};
                         if errors.send(report).await.is_err(){return Ok(())}
+                    }
+                    if archive.payload_after.is_some() {
+                        if let Err(e)=archive.archive_payloads_page().await{
+                            let report=RecoveryReport{run_id:archive.payload_after.clone().unwrap_or_default(),status:RecoveryStatus::Storage(e)};
+                            if errors.send(report).await.is_err(){return Ok(())}
+                        }
                     }
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }

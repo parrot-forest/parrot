@@ -202,12 +202,15 @@ impl PostgresAtomicDurableStore {
             std::collections::VecDeque::from(store.cancel_waits(tx, cp, command).await?);
         while let Some((id, start)) = queue.pop_front() {
             self.lock_related_run(tx, &id).await?;
-            let saved=sqlx::query_scalar::<_,serde_json::Value>(
-                "select checkpoint from orchestration_runs where application_id=$1 and runtime_id=$2
+            let saved=sqlx::query(
+                "select checkpoint, checkpoint_version, fencing_token from orchestration_runs where application_id=$1 and runtime_id=$2
                    and tenant_id=$3 and run_id=$4 for update")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&id)
                 .fetch_optional(&mut **tx).await.map_err(sql_error)?;
-            let saved = saved.map(history::header).transpose()?.map(|(cp, _)| cp);
+            let saved = match saved {
+                Some(row) => Some(history::header(self.checkpoint_body(&id, &row).await?)?.0),
+                None => None,
+            };
             let digest =
                 Sha256::digest(serde_json::to_vec(&start).map_err(|_| DurableError::Conflict)?);
             if let Some(child) = &saved {

@@ -27,7 +27,7 @@ mod retention;
 mod wait_cancel;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
-pub use retention::{EventArchive, FileEventArchive};
+pub use retention::{EventArchive, FileEventArchive, PayloadArchiveReport};
 mod inbox;
 mod node_queue;
 pub use inbox::PostgresExternalEventInbox;
@@ -129,6 +129,8 @@ create table if not exists orchestration_outbox (
   payload jsonb not null,
   attempts integer not null default 0,
   delivered boolean not null default false,
+  source_run_id text,
+  delivered_at timestamptz,
   primary key (application_id, runtime_id, tenant_id, outbox_id)
 );
 create table if not exists orchestration_idempotency (
@@ -218,6 +220,19 @@ create table if not exists orchestration_inbox (
 -- DDL before it can deadlock a workflow writer holding inbox and command rows.
 do $upgrade$
 begin
+    if not exists(select from pg_catalog.pg_attribute where attrelid='orchestration_outbox'::regclass
+        and attname='source_run_id' and not attisdropped) then
+        alter table orchestration_outbox add column source_run_id text;
+    end if;
+    if not exists(select from pg_catalog.pg_attribute where attrelid='orchestration_outbox'::regclass
+        and attname='delivered_at' and not attisdropped) then
+        alter table orchestration_outbox add column delivered_at timestamptz;
+    end if;
+    if to_regclass('orchestration_outbox_source') is null then
+        create index orchestration_outbox_source
+          on orchestration_outbox(application_id,runtime_id,tenant_id,source_run_id,outbox_id)
+          where source_run_id is not null;
+    end if;
     if to_regclass('orchestration_pending_control') is null then
         create unique index orchestration_pending_control
           on orchestration_run_commands(application_id,runtime_id,tenant_id,run_id,signal)
@@ -614,9 +629,7 @@ impl PostgresAtomicDurableStore {
         let Some(row) = self.load_row(run_id).await? else {
             return Ok(None);
         };
-        let raw = row
-            .try_get::<serde_json::Value, _>("checkpoint")
-            .map_err(sql_error)?;
+        let raw = self.checkpoint_body(run_id, &row).await?;
         let (mut checkpoint, history) = history::header(raw)?;
         if checkpoint.run_id != run_id {
             return Err(DurableError::Conflict);
@@ -646,13 +659,14 @@ impl PostgresAtomicDurableStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         record: &OutboxRecord,
+        source: Option<&str>,
     ) -> Result<(), DurableError> {
         let attempts = i32::try_from(record.attempts).map_err(|_| DurableError::Conflict)?;
         let payload = serde_json::to_value(&record.payload).map_err(json_error)?;
         let inserted = sqlx::query(
             "insert into orchestration_outbox
-             (application_id, runtime_id, tenant_id, outbox_id, operation_id, payload, attempts, delivered)
-             values ($1, $2, $3, $4, $5, $6, $7, $8)
+             (application_id, runtime_id, tenant_id, outbox_id, operation_id, payload, attempts, delivered, source_run_id, delivered_at)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, case when $8 then clock_timestamp() end)
              on conflict (application_id, runtime_id, tenant_id, outbox_id) do nothing",
         )
         .bind(&self.namespace.application_id)
@@ -663,6 +677,7 @@ impl PostgresAtomicDurableStore {
         .bind(&payload)
         .bind(attempts)
         .bind(record.delivered)
+        .bind(source)
         .execute(&mut **tx)
         .await
         .map_err(sql_error)?;
@@ -671,9 +686,10 @@ impl PostgresAtomicDurableStore {
         }
         // Use a new READ COMMITTED snapshot after the unique index has
         // waited for a competing insertion. Replays never reset delivery.
-        let same: Option<bool> = sqlx::query_scalar(
-            "select operation_id = $5 and payload = $6 from orchestration_outbox
+        let row = sqlx::query(
+            "select payload = $6 as same, payload, source_run_id, delivered from orchestration_outbox
              where application_id=$1 and runtime_id=$2 and tenant_id=$3 and outbox_id=$4
+             and operation_id=$5
              for share",
         )
         .bind(&self.namespace.application_id)
@@ -685,10 +701,12 @@ impl PostgresAtomicDurableStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(sql_error)?;
-        if same == Some(true) {
+        let row = row.ok_or(DurableError::Conflict)?;
+        if row.try_get::<bool, _>("same").map_err(sql_error)? {
             Ok(())
         } else {
-            Err(DurableError::Conflict)
+            self.verify_archived_effect(tx, &row, record, &payload)
+                .await
         }
     }
 
@@ -906,7 +924,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         // Acquire overlapping outbox keys in a common order across runs.
         effects.sort_unstable_by(|a, b| a.outbox_id.cmp(&b.outbox_id));
         for effect in &effects {
-            self.insert_effect(&mut tx, effect).await?;
+            self.insert_effect(&mut tx, effect, Some(run_id)).await?;
         }
         let signal = self.settle_control(&mut tx, &request.checkpoint).await?;
         if self.local_dispatch {
@@ -1297,7 +1315,7 @@ impl OutboxStore for PostgresAtomicDurableStore {
             .execute(&mut *tx)
             .await
             .map_err(sql_error)?;
-        self.insert_effect(&mut tx, &record).await?;
+        self.insert_effect(&mut tx, &record, None).await?;
         self.finish_write(tx, "enqueue", &record.outbox_id, 0).await
     }
 
@@ -1314,7 +1332,8 @@ impl OutboxStore for PostgresAtomicDurableStore {
 
     async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
         let result = sqlx::query(
-            "update orchestration_outbox set delivered = true
+            "update orchestration_outbox set delivered = true,
+               delivered_at = case when delivered then delivered_at else clock_timestamp() end
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and outbox_id = $4",
         )
         .bind(&self.namespace.application_id)

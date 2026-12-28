@@ -171,9 +171,39 @@ impl PostgresAtomicDurableStore {
         let run = &ns.run_id;
         self.check_run(run)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        self.lock_run(&mut tx, run).await?;
-        let raw:Option<Value>=sqlx::query_scalar(
-            "select r.checkpoint from orchestration_runs r
+        let Some(row) = self
+            .lock_archive_candidate(&mut tx, config, runtime)
+            .await?
+        else {
+            return Ok(ArchiveReport::default());
+        };
+        let raw = row.try_get("checkpoint").map_err(sql_error)?;
+        let (cp, history) = header(raw)?;
+        let history = history.ok_or(DurableError::Conflict)?;
+        if cp.run_id != *run
+            || cp
+                .admission
+                .as_ref()
+                .is_none_or(|a| a.context.tenant_id != ns.tenant_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.archive_locked(tx, cp, history).await
+    }
+
+    pub(super) async fn lock_archive_candidate(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        config: &ProductionConfig,
+        runtime: &parrot_orchestration_runtime::InlineRuntime,
+    ) -> Result<Option<PgRow>, DurableError> {
+        let ns = &self.namespace;
+        let run = &ns.run_id;
+        self.check_run(run)?;
+        self.lock_run(tx, run).await?;
+        sqlx::query(
+            "select r.checkpoint, r.checkpoint_version, r.fencing_token,
+               floor(extract(epoch from clock_timestamp()-r.updated_at)/86400)::bigint as age from orchestration_runs r
              join orchestration_production p using(application_id,runtime_id)
              join orchestration_leases l on l.application_id=r.application_id and l.runtime_id=r.runtime_id
                and l.tenant_id=r.tenant_id and l.lease_key=$5||r.run_id
@@ -194,20 +224,17 @@ impl PostgresAtomicDurableStore {
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
             .bind(RUN_LEASE_PREFIX).bind(config.pinned(runtime)?)
             .bind(&runtime.flow().id).bind(runtime.flow().version.to_string()).bind(i64::from(config.event_cursor_retention_days))
-            .fetch_optional(&mut *tx).await.map_err(sql_error)?;
-        let Some(raw) = raw else {
-            return Ok(ArchiveReport::default());
-        };
-        let (cp, history) = header(raw)?;
-        let history = history.ok_or(DurableError::Conflict)?;
-        if cp.run_id != *run
-            || cp
-                .admission
-                .as_ref()
-                .is_none_or(|a| a.context.tenant_id != ns.tenant_id)
-        {
-            return Err(DurableError::Conflict);
-        }
+            .fetch_optional(&mut **tx).await.map_err(sql_error)
+    }
+
+    async fn archive_locked(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        cp: RunCheckpoint,
+        history: History,
+    ) -> Result<ArchiveReport, DurableError> {
+        let ns = &self.namespace;
+        let run = &ns.run_id;
         if self.has_archive(&mut tx, run).await? {
             // Another supervisor may have won between discovery and the lock.
             let complete:bool=sqlx::query_scalar("select count(*)=$5 and bool_and(event ? 'segment_v1')
@@ -317,10 +344,19 @@ impl PostgresAtomicDurableStore {
     // The caller holds the run and lease locks, and has excluded unresolved work.
     // Each segment is independently recoverable even if the transaction aborts
     // after a successful external write. Retrying uses the same object key.
-    async fn export_history(
+    pub(super) async fn export_history(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         history: &History,
+    ) -> Result<ArchiveReport, DurableError> {
+        self.transfer_history(tx, history, false).await
+    }
+
+    pub(super) async fn transfer_history(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        history: &History,
+        restore: bool,
     ) -> Result<ArchiveReport, DurableError> {
         use parrot_orchestration_core::EventKind;
         let Some(binding) = &self.archive else {
@@ -336,7 +372,7 @@ impl PostgresAtomicDurableStore {
             .bind(serde_json::to_value(policy).map_err(json_error)?)
             .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
         let mut report = ArchiveReport::default();
-        if age < i64::from(policy.event_days) {
+        if !restore && age < i64::from(policy.event_days) {
             return Ok(report);
         }
         let mut digest = Sha256::new();
@@ -390,9 +426,6 @@ impl PostgresAtomicDurableStore {
             }
             digest.update(&body[1..body.len() - 1]);
             offset += events.len();
-            if external || age < i64::from(days) {
-                continue;
-            }
             let pointer = Archived {
                 segment_v1: first,
                 sha256: hash,
@@ -410,7 +443,20 @@ impl PostgresAtomicDurableStore {
             if !intact {
                 return Err(DurableError::Conflict);
             }
-            eligible.push((first, hash, size));
+            if restore && external {
+                let n=sqlx::query("update orchestration_event_segments set body=$6
+                    where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5 and octet_length(body)=0")
+                    .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first).bind(body)
+                    .execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
+                if n != 1 {
+                    return Err(DurableError::Conflict);
+                }
+                report.runs = 1;
+                report.segments += 1;
+                report.events += size as u64;
+            } else if !restore && !external && age >= i64::from(days) {
+                eligible.push((first, hash, size));
+            }
         }
         digest.update(b"]");
         if offset == 0 || digest.finalize()[..] != history.sha256 {
