@@ -85,6 +85,56 @@ fn runtime(executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
 }
 
 #[test]
+fn wire_protocol_uses_canonical_datum_and_rejects_noncanonical_payloads() {
+    use parrot_orchestration_core::{BudgetSnapshot, MediaReference, MediaValue};
+    use parrot_orchestration_scheme_adapter::{decode_wire_datum, encode_wire_datum, wire};
+    assert_eq!(wire::MAX_PAYLOAD, parrot_scheme::MAX_DATUM_WIRE_BYTES);
+    let header = wire::SchemeHeader {
+        encoding: wire::ENCODING.into(),
+        request_id: "req".into(),
+        message_type: wire::SchemeMessageKind::Invoke,
+        application_id: "billing".into(),
+        tenant_id: "tenant".into(),
+        run_id: Some("run".into()),
+        node_id: Some("compute".into()),
+        flow_version: 2,
+        trace: Default::default(),
+        deadline_unix_ms: None,
+        capabilities: CapabilitySet::default(),
+        budget: BudgetSnapshot::new(5, 1000),
+    };
+    let media = OrchestrationValue::Media(MediaValue {
+        media_type: "audio/ogg".into(),
+        uri: None,
+        bytes: None,
+        reference: Some(MediaReference {
+            namespace: "tenant".into(),
+            key: "clip".into(),
+        }),
+        metadata: BTreeMap::from([("duration_ms".into(), "150".into())]),
+    });
+    for datum in [
+        parrot_scheme::parse_portable_sexpr("(exact 1/3 9223372036854775808)").unwrap(),
+        Datum::Bytevector(vec![0, 255]),
+        to_datum(&media).unwrap(),
+    ] {
+        let frame = encode_wire_datum(header.clone(), &datum).unwrap();
+        assert_eq!(
+            decode_wire_datum(&frame, 2).unwrap(),
+            (header.clone(), datum)
+        );
+        assert!(decode_wire_datum(&frame, 3).is_err());
+    }
+    for invalid in [b"1 2".to_vec(), b"  1/3".to_vec(), vec![0xff]] {
+        let frame = wire::SchemeWireEnvelope::new(header.clone(), invalid)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(decode_wire_datum(&frame, 2).is_err());
+    }
+}
+
+#[test]
 fn canonical_datum_roundtrip_preserves_tagged_values() {
     let value = OrchestrationValue::Map(BTreeMap::from([
         ("text".into(), OrchestrationValue::text("hello")),

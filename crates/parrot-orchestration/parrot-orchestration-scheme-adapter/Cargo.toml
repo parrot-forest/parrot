@@ -19,6 +19,7 @@ libc = "0.2"
 parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
 parrot-orchestration-durable = { version = "0.1.1", path = "../parrot-orchestration-durable", optional = true }
 parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
+parrot-orchestration-scheme-api = { version = "0.1.1", path = "../parrot-orchestration-scheme-api" }
 parrot-scheme = { package = "parrot-scheme", version = "0.1.3", path = "../../../interop/scheme" }
 parrot-scheme-rust = "0.4.0"
 serde = { workspace = true }

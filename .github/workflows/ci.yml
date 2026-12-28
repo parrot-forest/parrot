@@ -704,6 +704,16 @@ jobs:
           python3 -B scripts/check_scheme_matrix.py
           --profile "${{ matrix.profile }}" --features "${{ matrix.features }}"
           --output "$RUNNER_TEMP/scheme.json"
+      - name: Verify the VM-neutral Scheme ABI and the opt-in v1 compatibility layer
+        shell: bash
+        run: |
+          cargo test --locked -p parrot-orchestration-scheme-api --no-default-features
+          cargo test --locked -p parrot-orchestration-scheme-api --features compatibility
+          tree=$(cargo tree --locked -p parrot-orchestration-scheme-api --edges normal --prefix none)
+          if grep -Eq '^(parrot-orchestration-runtime|parrot-scheme|parrot-scheme-rust|tokio) ' <<< "$tree"; then
+            echo "::error::The default Scheme ABI pulls in a host or runtime"
+            exit 1
+          fi
       - name: Run the external orchestration Scheme consumer fixture
         run: cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --all-targets --no-fail-fast
       - name: Run the canonical Scheme orchestration adapter tests

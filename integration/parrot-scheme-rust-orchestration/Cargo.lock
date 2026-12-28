@@ -917,6 +917,7 @@ dependencies = [
  "parrot-orchestration-core",
  "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
+ "parrot-orchestration-scheme-api",
  "parrot-scheme",
  "parrot-scheme-rust",
  "serde",
@@ -925,6 +926,17 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "parrot-orchestration-scheme-api"
+version = "0.1.1"
+dependencies = [
+ "cu-bincode",
+ "parrot-orchestration-core",
+ "serde",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

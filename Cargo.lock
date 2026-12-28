@@ -2543,6 +2543,7 @@ dependencies = [
  "parrot-orchestration-core",
  "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
+ "parrot-orchestration-scheme-api",
  "parrot-scheme",
  "parrot-scheme-rust",
  "serde",
@@ -2558,10 +2559,12 @@ name = "parrot-orchestration-scheme-api"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "cu-bincode",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]

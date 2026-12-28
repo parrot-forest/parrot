@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use parrot_orchestration_scheme_api::wire;
 pub use parrot_scheme::{
     CapabilityPayload, HostOptions, Registry as SchemeCapabilityRegistry, SchemeActorConfig,
     VmExecutionMode,
@@ -684,6 +685,39 @@ pub fn decode_portable_datum(value: &OrchestrationValue) -> Result<Datum, Scheme
         .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
     parrot_scheme::parse_portable_sexpr(text)
         .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))
+}
+
+/// Render a pure datum with the same canonical reader/writer used by nodes.
+pub fn encode_wire_datum(
+    header: wire::SchemeHeader,
+    value: &Datum,
+) -> Result<Vec<u8>, SchemeAdapterError> {
+    let OrchestrationValue::Bytes(payload) = encode_portable_datum(value)? else {
+        return Err(SchemeAdapterError::Conversion(
+            "expected +datum bytes".into(),
+        ));
+    };
+    wire::SchemeWireEnvelope::new(header, payload)
+        .and_then(|message| message.encode())
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))
+}
+
+/// Verify framing and deployment version, then read one canonical datum.
+/// The caller must authorize the returned metadata before dispatch.
+pub fn decode_wire_datum(
+    frame: &[u8],
+    expected_flow: u64,
+) -> Result<(wire::SchemeHeader, Datum), SchemeAdapterError> {
+    let message = wire::SchemeWireEnvelope::decode(frame, expected_flow)
+        .map_err(|error| SchemeAdapterError::Conversion(error.to_string()))?;
+    let payload = OrchestrationValue::Bytes(message.payload);
+    let datum = decode_portable_datum(&payload)?;
+    if encode_portable_datum(&datum)? != payload {
+        return Err(SchemeAdapterError::Conversion(
+            "non-canonical +datum payload".into(),
+        ));
+    }
+    Ok((message.header, datum))
 }
 
 /// Project to native orchestration values without approximating exact numbers.

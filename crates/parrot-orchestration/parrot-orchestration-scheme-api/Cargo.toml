@@ -5,11 +5,17 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "VM-neutral Scheme and Rust interoperability boundary for orchestration"
 
+[features]
+default = []
+compatibility = ["dep:async-trait", "dep:parrot-orchestration-runtime", "dep:serde_json", "dep:tokio-orchestration"]
+
 [dependencies]
-async-trait = { workspace = true }
+async-trait = { workspace = true, optional = true }
+bincode = { workspace = true }
 parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
-parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
+parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime", optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
-tokio-orchestration = { workspace = true }
+tokio-orchestration = { workspace = true, optional = true }
