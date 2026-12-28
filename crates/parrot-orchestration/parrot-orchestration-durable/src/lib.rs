@@ -11,6 +11,10 @@ use parrot_orchestration_runtime::{
     EventStore, IdempotencyLease, IdempotencyStore, Lease, LeaseStore, OutboxRecord, OutboxStore,
     RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
 };
+use parrot_workflow_core::compensation::{
+    CompensationClaim, CompensationLedger, CompensationProgress, CompensationReceipt,
+    CompensationScope,
+};
 use parrot_workflow_core::{
     activity::ActivityKey, CompensationEntry, CompensationRegistration, CompensationRunRecord,
     CompensationRunStatus, CompensationStack, CompensationStateStore, ExternalEvent,
@@ -1848,11 +1852,11 @@ impl FileCompensationStack {
         }
     }
 
-    async fn insert_entry(
+    async fn update_ledger<T>(
         &self,
         run_id: &str,
-        entry: CompensationRegistration,
-    ) -> Result<(), String> {
+        edit: impl FnOnce(&mut CompensationLedger) -> Result<T, String>,
+    ) -> Result<T, String> {
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -1864,35 +1868,72 @@ impl FileCompensationStack {
             .await
             .map_err(|error| error.to_string())?;
         let path = self.store.path("compensation-stack", run_id);
-        let mut entries = self
+        let mut ledger = self
             .store
-            .read::<Vec<CompensationRegistration>>(&path)
+            .read::<CompensationLedger>(&path)
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        entry.insert(run_id, &mut entries)?;
+        let result = edit(&mut ledger)?;
         self.store
-            .write(&path, &entries)
+            .write(&path, &ledger)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(result)
     }
 }
 
 #[async_trait]
 impl CompensationStack for FileCompensationStack {
-    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
-        self.insert_entry(run_id, CompensationRegistration { step: None, entry })
+    async fn verify_terminal(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<(), String> {
+        self.store
+            .read::<CompensationLedger>(&self.store.path("compensation-stack", &scope.run_id))
             .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing compensation ledger")?
+            .verify_terminal(scope, record)
+    }
+    async fn claim(
+        &self,
+        scope: &CompensationScope,
+        allow_start: bool,
+    ) -> Result<CompensationProgress, String> {
+        self.update_ledger(&scope.run_id, |ledger| ledger.claim(scope, allow_start))
+            .await
+    }
+
+    async fn record(
+        &self,
+        expected: &CompensationClaim,
+        receipt: CompensationReceipt,
+    ) -> Result<(), String> {
+        self.update_ledger(&expected.scope.run_id, |ledger| {
+            ledger.record(expected, receipt)
+        })
+        .await
+    }
+
+    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
+        self.update_ledger(run_id, |ledger| {
+            ledger.insert(run_id, CompensationRegistration { step: None, entry })
+        })
+        .await
     }
     async fn register(&self, key: ActivityKey, entry: CompensationEntry) -> Result<(), String> {
         let run = key.run_id.clone();
-        self.insert_entry(
-            &run,
-            CompensationRegistration {
-                step: Some(key),
-                entry,
-            },
-        )
+        self.update_ledger(&run, |ledger| {
+            ledger.insert(
+                &run,
+                CompensationRegistration {
+                    step: Some(key),
+                    entry,
+                },
+            )
+        })
         .await
     }
     async fn registered(
@@ -1903,40 +1944,19 @@ impl CompensationStack for FileCompensationStack {
         let path = self.store.path("compensation-stack", &key.run_id);
         let entries = self
             .store
-            .read::<Vec<CompensationRegistration>>(&path)
+            .read::<CompensationLedger>(&path)
             .await
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let mut matches = entries.iter().filter(|r| r.step.as_ref() == Some(key));
+        let mut matches = entries
+            .entries()
+            .iter()
+            .filter(|r| r.step.as_ref() == Some(key));
         Ok(matches.next().is_some_and(|r| &r.entry == entry) && matches.next().is_none())
     }
 
     async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("compensation-stack", run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("compensation-stack", run_id);
-        let mut entries = self
-            .store
-            .read::<Vec<CompensationRegistration>>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        let entry = entries.pop();
-        if entry.is_some() {
-            self.store
-                .write(&path, &entries)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(entry.map(|r| r.entry))
+        self.update_ledger(run_id, CompensationLedger::pop).await
     }
 
     async fn clear(&self, run_id: &str) -> Result<(), String> {
@@ -1950,8 +1970,18 @@ impl CompensationStack for FileCompensationStack {
             .acquire_file_lock("compensation-stack", run_id)
             .await
             .map_err(|e| e.to_string())?;
+        let path = self.store.path("compensation-stack", run_id);
+        if matches!(
+            self.store
+                .read::<CompensationLedger>(&path)
+                .await
+                .map_err(|e| e.to_string())?,
+            Some(CompensationLedger::Running { .. })
+        ) {
+            return Err("compensation stack sealed".into());
+        }
         self.store
-            .remove(&self.store.path("compensation-stack", run_id))
+            .remove(&path)
             .await
             .map_err(|error| error.to_string())
     }

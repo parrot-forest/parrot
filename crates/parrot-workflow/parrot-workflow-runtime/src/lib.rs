@@ -2,6 +2,8 @@
 
 pub mod activity;
 mod commands;
+#[cfg(test)]
+mod compensation_tests;
 mod migration;
 pub use migration::{
     DurableMigrationError, MigrationPlan, MigrationReceipt, WorkflowMigrationRequest,
@@ -21,10 +23,10 @@ use parrot_orchestration_runtime::{
     RunResult, RuntimeError, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
-    CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
-    CompensationStateStore, ExternalEventInbox, HumanTaskRecord, HumanTaskStatus, HumanTaskStore,
-    SubflowCompletionCommand, SubflowRecord, SubflowStatus, SubflowStore, WorkflowDefinition,
-    ACTIVITY, COMPENSATION, HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT,
+    CompensationEntry, CompensationStack, CompensationStateStore, ExternalEventInbox,
+    HumanTaskRecord, HumanTaskStatus, HumanTaskStore, SubflowCompletionCommand, SubflowRecord,
+    SubflowStatus, SubflowStore, WorkflowDefinition, ACTIVITY, COMPENSATION, HUMAN_TASK, SUBFLOW,
+    TIMER, WAIT_EVENT,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -819,229 +821,9 @@ pub struct CompensationNode {
     executor: ActivityNode,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompensationFailurePolicy {
-    Stop,
-    Continue,
-    ManualIntervention,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompensationFailure {
-    pub compensation_node_id: String,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CompensationReport {
-    pub attempted: usize,
-    pub failures: Vec<CompensationFailure>,
-    pub manual_intervention_required: bool,
-}
-
-/// Executes a run's compensation stack in reverse completion order. Each
-/// entry gets its own deterministic step id and cancellation boundary. The
-/// stack entry is removed before execution, so a retried runner never repeats
-/// a successful compensation effect. An external durable stack should make
-/// pop-and-claim atomic when multiple workers are enabled.
-pub struct CompensationRunner {
-    stack: Arc<dyn CompensationStack>,
-    executor: Arc<dyn NodeExecutor>,
-    state_store: Option<Arc<dyn CompensationStateStore>>,
-}
-
-impl CompensationRunner {
-    pub fn new(stack: Arc<dyn CompensationStack>, executor: Arc<dyn NodeExecutor>) -> Self {
-        Self {
-            stack,
-            executor,
-            state_store: None,
-        }
-    }
-
-    pub fn with_state_store(mut self, store: Arc<dyn CompensationStateStore>) -> Self {
-        self.state_store = Some(store);
-        self
-    }
-
-    pub async fn run(
-        &self,
-        run_id: &str,
-        base_context: NodeContext,
-        cancellation: &CancellationHandle,
-        policy: CompensationFailurePolicy,
-    ) -> Result<CompensationReport, RuntimeError> {
-        if let Some(store) = &self.state_store {
-            if let Some(previous) =
-                store
-                    .get(run_id)
-                    .await
-                    .map_err(|reason| RuntimeError::NodeFailed {
-                        node: "workflow.compensation.state".into(),
-                        message: reason,
-                    })?
-            {
-                if matches!(
-                    previous.status,
-                    CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
-                ) {
-                    let manual_intervention_required =
-                        previous.status == CompensationRunStatus::ManualIntervention;
-                    return Ok(CompensationReport {
-                        attempted: previous.attempted as usize,
-                        failures: previous
-                            .failures
-                            .into_iter()
-                            .map(|reason| CompensationFailure {
-                                compensation_node_id: "persisted".into(),
-                                reason,
-                            })
-                            .collect(),
-                        manual_intervention_required,
-                    });
-                }
-            }
-            self.persist_state(run_id, CompensationRunStatus::Running, None, 0, Vec::new())
-                .await?;
-        }
-        let schema = SchemaDescriptor {
-            id: "workflow.compensation.any".into(),
-            version: 1,
-            source: SchemaSource::Native,
-            kind: SchemaKind::Any,
-        };
-        let mut report = CompensationReport::default();
-        while let Some(entry) =
-            self.stack
-                .pop(run_id)
-                .await
-                .map_err(|reason| RuntimeError::NodeFailed {
-                    node: "workflow.compensation.stack".into(),
-                    message: reason,
-                })?
-        {
-            if cancellation.is_cancelled() {
-                self.persist_state(
-                    run_id,
-                    CompensationRunStatus::Failed,
-                    Some("compensation cancelled".into()),
-                    report.attempted,
-                    report
-                        .failures
-                        .iter()
-                        .map(|failure| failure.reason.clone())
-                        .collect(),
-                )
-                .await?;
-                return Err(RuntimeError::Cancelled("compensation cancelled".into()));
-            }
-            report.attempted = report.attempted.saturating_add(1);
-            let node = NodeSpec {
-                id: entry.compensation_node_id.clone(),
-                kind: COMPENSATION.into(),
-                version: "1".into(),
-                input_schema: schema.clone(),
-                output_schema: schema.clone(),
-                config: OrchestrationValue::Null,
-                execution: ExecutionProfile::Inline,
-                timeout_ms: None,
-                max_attempts: 1,
-                required_capabilities: Default::default(),
-                metadata: Default::default(),
-            };
-            let mut context = base_context.clone();
-            context.node_id = entry.compensation_node_id.clone();
-            context.step_id = format!("{}:compensate:{}", run_id, report.attempted);
-            context.input = entry.input;
-            let result = self
-                .executor
-                .execute_with_cancel(&node, context, cancellation)
-                .await;
-            if let Err(error) = result {
-                let failure = CompensationFailure {
-                    compensation_node_id: entry.compensation_node_id,
-                    reason: error.to_string(),
-                };
-                report.failures.push(failure.clone());
-                self.persist_state(
-                    run_id,
-                    if matches!(policy, CompensationFailurePolicy::ManualIntervention) {
-                        CompensationRunStatus::ManualIntervention
-                    } else {
-                        CompensationRunStatus::Failed
-                    },
-                    Some(failure.reason.clone()),
-                    report.attempted,
-                    report
-                        .failures
-                        .iter()
-                        .map(|failure| failure.reason.clone())
-                        .collect(),
-                )
-                .await?;
-                match policy {
-                    CompensationFailurePolicy::Stop => {
-                        return Err(RuntimeError::NodeFailed {
-                            node: failure.compensation_node_id,
-                            message: format!("compensation failed: {}", failure.reason),
-                        });
-                    }
-                    CompensationFailurePolicy::Continue => {}
-                    CompensationFailurePolicy::ManualIntervention => {
-                        report.manual_intervention_required = true;
-                        break;
-                    }
-                }
-            }
-        }
-        self.persist_state(
-            run_id,
-            if report.manual_intervention_required {
-                CompensationRunStatus::ManualIntervention
-            } else if report.failures.is_empty() {
-                CompensationRunStatus::Completed
-            } else {
-                CompensationRunStatus::Failed
-            },
-            None,
-            report.attempted,
-            report
-                .failures
-                .iter()
-                .map(|failure| failure.reason.clone())
-                .collect(),
-        )
-        .await?;
-        Ok(report)
-    }
-
-    async fn persist_state(
-        &self,
-        run_id: &str,
-        status: CompensationRunStatus,
-        original_error: Option<String>,
-        attempted: usize,
-        failures: Vec<String>,
-    ) -> Result<(), RuntimeError> {
-        let Some(store) = &self.state_store else {
-            return Ok(());
-        };
-        store
-            .save(CompensationRunRecord {
-                run_id: run_id.into(),
-                status,
-                original_error,
-                attempted: attempted as u32,
-                failures,
-                updated_unix_ms: now_unix_ms(),
-            })
-            .await
-            .map_err(|reason| RuntimeError::NodeFailed {
-                node: "workflow.compensation.state".into(),
-                message: reason,
-            })
-    }
-}
+mod compensation;
+pub use compensation::{CompensationReport, CompensationRunner};
+pub use parrot_workflow_core::compensation::{CompensationFailure, CompensationFailurePolicy};
 
 impl CompensationNode {
     pub fn new(executor: Arc<dyn NodeExecutor>) -> Self {

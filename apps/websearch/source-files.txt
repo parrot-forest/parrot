@@ -738,10 +738,13 @@
 644 crates/parrot-wasm/wit/traced-parrot-actor.wit
 644 crates/parrot-workflow/parrot-workflow-core/Cargo.toml
 644 crates/parrot-workflow/parrot-workflow-core/src/activity.rs
+644 crates/parrot-workflow/parrot-workflow-core/src/compensation.rs
 644 crates/parrot-workflow/parrot-workflow-core/src/lib.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/Cargo.toml
 644 crates/parrot-workflow/parrot-workflow-runtime/src/activity.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/commands.rs
+644 crates/parrot-workflow/parrot-workflow-runtime/src/compensation.rs
+644 crates/parrot-workflow/parrot-workflow-runtime/src/compensation_tests.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/lib.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/migration.rs
 644 crates/parrot/Cargo.toml

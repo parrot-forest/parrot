@@ -1,6 +1,11 @@
 //! Workflow-specific contracts layered on the generic graph engine.
 
 pub mod activity;
+pub mod compensation;
+use compensation::{
+    CompensationClaim, CompensationLedger, CompensationProgress, CompensationReceipt,
+    CompensationScope,
+};
 
 use parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue};
 use std::collections::BTreeMap;
@@ -524,6 +529,29 @@ impl CompensationRegistration {
 
 #[async_trait]
 pub trait CompensationStack: Send + Sync {
+    async fn verify_terminal(
+        &self,
+        _scope: &CompensationScope,
+        _record: &CompensationRunRecord,
+    ) -> Result<(), String> {
+        Err("compensation stack cannot verify terminal record".into())
+    }
+    /// Atomically seal the stack and authorize one new dispatch or return
+    /// the existing claim for read-only reconciliation.
+    async fn claim(
+        &self,
+        _scope: &CompensationScope,
+        _allow_start: bool,
+    ) -> Result<CompensationProgress, String> {
+        Err("compensation stack does not support atomic claims".into())
+    }
+    async fn record(
+        &self,
+        _expected: &CompensationClaim,
+        _receipt: CompensationReceipt,
+    ) -> Result<(), String> {
+        Err("compensation stack does not support atomic receipts".into())
+    }
     async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String>;
     async fn register(
         &self,
@@ -598,20 +626,55 @@ impl CompensationStateStore for MemoryCompensationStateStore {
 
 #[derive(Clone, Default)]
 pub struct MemoryCompensationStack {
-    entries:
-        Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<CompensationRegistration>>>>,
+    entries: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, CompensationLedger>>>,
 }
 
 #[async_trait]
 impl CompensationStack for MemoryCompensationStack {
+    async fn verify_terminal(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<(), String> {
+        self.entries
+            .read()
+            .await
+            .get(&scope.run_id)
+            .ok_or("missing compensation ledger")?
+            .verify_terminal(scope, record)
+    }
+    async fn claim(
+        &self,
+        scope: &CompensationScope,
+        allow_start: bool,
+    ) -> Result<CompensationProgress, String> {
+        self.entries
+            .write()
+            .await
+            .entry(scope.run_id.clone())
+            .or_default()
+            .claim(scope, allow_start)
+    }
+
+    async fn record(
+        &self,
+        expected: &CompensationClaim,
+        receipt: CompensationReceipt,
+    ) -> Result<(), String> {
+        self.entries
+            .write()
+            .await
+            .get_mut(&expected.scope.run_id)
+            .ok_or("missing compensation stack")?
+            .record(expected, receipt)
+    }
     async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
         self.entries
             .write()
             .await
             .entry(run_id.to_owned())
             .or_default()
-            .push(CompensationRegistration { step: None, entry });
-        Ok(())
+            .insert(run_id, CompensationRegistration { step: None, entry })
     }
 
     async fn register(
@@ -621,11 +684,13 @@ impl CompensationStack for MemoryCompensationStack {
     ) -> Result<(), String> {
         let run = key.run_id.clone();
         let mut stacks = self.entries.write().await;
-        CompensationRegistration {
-            step: Some(key),
-            entry,
-        }
-        .insert(&run, stacks.entry(run.clone()).or_default())
+        stacks.entry(run.clone()).or_default().insert(
+            &run,
+            CompensationRegistration {
+                step: Some(key),
+                entry,
+            },
+        )
     }
 
     async fn registered(
@@ -640,23 +705,26 @@ impl CompensationStack for MemoryCompensationStack {
             .get(&key.run_id)
             .is_some_and(|entries| {
                 entries
+                    .entries()
                     .iter()
                     .any(|r| r.step.as_ref() == Some(key) && &r.entry == entry)
             }))
     }
 
     async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
-        Ok(self
-            .entries
+        self.entries
             .write()
             .await
             .get_mut(run_id)
-            .and_then(Vec::pop)
-            .map(|r| r.entry))
+            .map_or(Ok(None), CompensationLedger::pop)
     }
 
     async fn clear(&self, run_id: &str) -> Result<(), String> {
-        self.entries.write().await.remove(run_id);
+        let mut stacks = self.entries.write().await;
+        if matches!(stacks.get(run_id), Some(CompensationLedger::Running { .. })) {
+            return Err("compensation stack sealed".into());
+        }
+        stacks.remove(run_id);
         Ok(())
     }
 }
