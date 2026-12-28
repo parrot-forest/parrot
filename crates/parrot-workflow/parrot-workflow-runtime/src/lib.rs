@@ -570,6 +570,11 @@ impl SubflowNode {
 
 #[async_trait]
 impl NodeExecutor for SubflowNode {
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        let (usage, steps) = self.receipt.get()?;
+        Some((*usage, (*steps)?))
+    }
+
     async fn recover_attempt(
         &self,
         node: &NodeSpec,
@@ -761,9 +766,10 @@ impl NodeExecutor for SubflowNode {
             .saturating_sub(budget.consumed_wall_time_ms)
             .min(policy.max_wall_time_ms);
         budget.consumed_wall_time_ms = 0;
+        let mut failed_usage = None;
         let result = child_runtime
             .inline_runtime()
-            .run_metered(
+            .run_metered_with_failure(
                 child_run_id.clone(),
                 child_input,
                 cancellation,
@@ -778,6 +784,7 @@ impl NodeExecutor for SubflowNode {
                     initial_state: Some(context.state.value),
                     metadata: context.metadata,
                 },
+                &mut failed_usage,
             )
             .await;
         let result = match result {
@@ -820,13 +827,26 @@ impl NodeExecutor for SubflowNode {
                             error: error.to_string(),
                         }
                     };
-                    store
-                        .apply_completion(command)
-                        .await
-                        .map_err(NodeError::Failed)?;
+                    if let Err(reason) = store.apply_completion(command).await {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id: child_run_id,
+                            reason,
+                        });
+                    }
                 }
                 return if matches!(error, RuntimeError::Cancelled(_)) {
                     Err(NodeError::Cancelled)
+                } else if matches!(error, RuntimeError::NodeFailed { .. }) {
+                    if let Some((usage, steps)) = failed_usage {
+                        let _ = self.receipt.set((usage, Some(steps)));
+                    }
+                    Ok(NodeOutcome::Failed(
+                        parrot_orchestration_core::NodeFailure {
+                            code: "workflow.subflow.failed".into(),
+                            message: error.to_string(),
+                            retryable: false,
+                        },
+                    ))
                 } else {
                     Err(NodeError::Failed(error.to_string()))
                 };
@@ -3443,6 +3463,110 @@ mod tests {
                     })
                 );
             }
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn failure_route_selects_only_confirmed_inline_failures() {
+        use parrot_orchestration_runtime::MemoryNode;
+        use parrot_workflow_core::SubflowFailurePolicy::{Fail, Route};
+        let definition = |id: &str, nodes| WorkflowDefinition {
+            id: id.into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: id.into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes,
+                transitions: vec![],
+                policies: ExecutionPolicies::default(),
+            },
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        };
+        let parent = definition(
+            "parent",
+            vec![
+                node("call", SUBFLOW, OrchestrationValue::Null),
+                node("catch", "catch", OrchestrationValue::Null),
+            ],
+        );
+        assert!(parent
+            .clone()
+            .with_subflow_failure_policy("catch", Fail)
+            .is_err());
+        assert!(parent
+            .clone()
+            .with_subflow_failure_policy(
+                "call",
+                Route {
+                    node_id: "absent".into()
+                }
+            )
+            .is_err());
+        let route = Route {
+            node_id: "catch".into(),
+        };
+        let parent = parent
+            .with_subflow_failure_policy("call", route.clone())
+            .unwrap();
+        assert_eq!(
+            parent
+                .clone()
+                .with_subflow_failure_policy("call", route)
+                .unwrap(),
+            parent
+        );
+        assert!(parent
+            .clone()
+            .with_subflow_failure_policy("call", Fail)
+            .is_err());
+        for fails in [false, true] {
+            let work = MemoryNode::new(move |_| {
+                if fails {
+                    Err("denied".into())
+                } else {
+                    Ok(OrchestrationValue::text("allowed"))
+                }
+            });
+            let child = WorkflowRuntime::new(
+                definition(
+                    "child",
+                    vec![node("work", "work", OrchestrationValue::Null)],
+                ),
+                NodeRegistry::default().with_executor("work", Arc::new(work)),
+            )
+            .unwrap();
+            let handler = MemoryNode::new(move |ctx| {
+                assert!(fails);
+                let OrchestrationValue::Map(error) = ctx.input else {
+                    panic!("missing error")
+                };
+                assert_eq!(error["node_id"], OrchestrationValue::text("call"));
+                Ok(OrchestrationValue::text("handled"))
+            });
+            let rt = WorkflowRuntime::new(
+                parent.clone(),
+                NodeRegistry::default()
+                    .with_executor(SUBFLOW, Arc::new(SubflowNode::new(Arc::new(child))))
+                    .with_executor("catch", Arc::new(handler)),
+            )
+            .unwrap();
+            let result = rt
+                .run("p", OrchestrationValue::text("order"))
+                .await
+                .unwrap();
+            assert_eq!(
+                result.output,
+                OrchestrationValue::text(if fails { "handled" } else { "allowed" })
+            );
+            assert_eq!(result.steps, if fails { 3 } else { 2 });
         }
     }
 

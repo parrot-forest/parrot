@@ -132,6 +132,11 @@ enum ResolutionRequest {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    /// Missing failure metering retains the entire reservation.
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        None
+    }
+
     /// Read only. Never dispatch a new operation while resolving a prior one.
     async fn resolution_proof(
         &self,
@@ -4553,6 +4558,7 @@ impl InlineRuntime {
             None,
             None,
             None,
+            None,
         )
         .await
         .map(|(result, _)| result)
@@ -4569,6 +4575,7 @@ impl InlineRuntime {
             input,
             cancellation,
             true,
+            None,
             None,
             None,
             None,
@@ -4591,6 +4598,7 @@ impl InlineRuntime {
             input,
             cancellation,
             parallel,
+            None,
             None,
             None,
             None,
@@ -4635,6 +4643,7 @@ impl InlineRuntime {
             None,
             Some(budget),
             None,
+            None,
         )
         .await
         .map(|(result, _)| result)
@@ -4667,6 +4676,30 @@ impl InlineRuntime {
         budget: BudgetSnapshot,
         context: RunContextOverrides,
     ) -> Result<(RunResult, ResourceCost), RuntimeError> {
+        self.run_metered_with_failure(
+            run_id,
+            input,
+            cancellation,
+            parallel,
+            budget,
+            context,
+            &mut None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_metered_with_failure(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        budget: BudgetSnapshot,
+        context: RunContextOverrides,
+        failed_usage: &mut Option<(ResourceCost, u32)>,
+    ) -> Result<(RunResult, ResourceCost), RuntimeError> {
+        *failed_usage = None;
         if budget.max_steps == 0 || budget.max_wall_time_ms == 0 {
             return Err(RuntimeError::InvalidInput(
                 "run budget max_steps and max_wall_time_ms must be non-zero".into(),
@@ -4691,6 +4724,7 @@ impl InlineRuntime {
             None,
             Some(budget),
             Some(context),
+            Some(failed_usage),
         )
         .await
     }
@@ -4733,6 +4767,7 @@ impl InlineRuntime {
             None,
             Some(budget),
             Some(context),
+            None,
         )
         .await
         .map(|(result, _)| result)
@@ -4753,6 +4788,7 @@ impl InlineRuntime {
             parallel,
             None,
             Some(store),
+            None,
             None,
             None,
             None,
@@ -4857,6 +4893,7 @@ impl InlineRuntime {
             Some((id, ResolutionRequest::Receipt(proof))),
             None,
             Some(context),
+            None,
         )
         .await
         .map(|(result, _)| Some(result))
@@ -4899,6 +4936,7 @@ impl InlineRuntime {
             None,
             None,
             Some(context),
+            None,
         )
         .await
         .map(|(result, _)| result)
@@ -4958,6 +4996,7 @@ impl InlineRuntime {
             )),
             None,
             Some(context),
+            None,
         )
         .await
         .map(|(result, _)| result)
@@ -4975,6 +5014,7 @@ impl InlineRuntime {
         resolution: Option<(String, ResolutionRequest)>,
         budget_override: Option<BudgetSnapshot>,
         context_overrides: Option<RunContextOverrides>,
+        failed_usage: Option<&mut Option<(ResourceCost, u32)>>,
     ) -> Result<(RunResult, ResourceCost), RuntimeError> {
         let atomic = checkpoint_store
             .as_ref()
@@ -5363,7 +5403,19 @@ impl InlineRuntime {
                     )
                     .await?;
                 }
-                deferred.get_or_insert_with(|| CheckpointStatus::failure(&run_id, &error));
+                let routed = match &error {
+                    RuntimeError::NodeFailed { message, .. } => self.route_failure(
+                        &active.context,
+                        "node_failed",
+                        message,
+                        &mut pending,
+                        &mut completed_nodes,
+                    ),
+                    _ => false,
+                };
+                if !routed {
+                    deferred.get_or_insert_with(|| CheckpointStatus::failure(&run_id, &error));
+                }
             } else {
                 let resolved_output = match proof {
                     ResolutionProof::Ready(output) => output,
@@ -6189,6 +6241,15 @@ impl InlineRuntime {
                             },
                         )
                         .await?;
+                        if self.route_failure(
+                            &context,
+                            &failure.code,
+                            &failure.message,
+                            &mut pending,
+                            &mut completed_nodes,
+                        ) {
+                            continue;
+                        }
                         stopped = Some(RuntimeError::NodeFailed {
                             node: node.id,
                             message: failure.message,
@@ -6313,6 +6374,14 @@ impl InlineRuntime {
                 }
             }
             if let Some(error) = blocked_error.or(stopped).or(hook_failure) {
+                if let Some(slot) = failed_usage {
+                    if matches!(error, RuntimeError::NodeFailed { .. }) && steps > consumed_steps {
+                        *slot = Some((
+                            usage_delta(&admission.budget, &resources),
+                            steps - consumed_steps,
+                        ));
+                    }
+                }
                 return Err(error);
             }
         }
@@ -6375,20 +6444,7 @@ impl InlineRuntime {
             .await?;
         }
         validation?;
-        let usage = ResourceCost {
-            bytes: admission
-                .budget
-                .consumed_bytes
-                .saturating_sub(resources.consumed_bytes),
-            external_calls: admission
-                .budget
-                .consumed_external_calls
-                .saturating_sub(resources.consumed_external_calls),
-            cost_micros: admission
-                .budget
-                .consumed_cost_micros
-                .saturating_sub(resources.consumed_cost_micros),
-        };
+        let usage = usage_delta(&admission.budget, &resources);
         Ok((
             RunResult {
                 run_id,
@@ -6662,6 +6718,12 @@ impl InlineRuntime {
                         }
                         continue;
                     }
+                    Err(error @ RuntimeError::NodeFailed { .. }) => {
+                        // The executor returned an error after dispatch. Preflight
+                        // rejections never enter this round.
+                        budget.steps = budget.steps.saturating_add(1);
+                        Err(error)
+                    }
                     Err(error) => Err(error),
                     Ok(Attempt::Break(value)) => {
                         let settled = if let NodeOutcome::Completed { output, .. } = &value {
@@ -6674,6 +6736,11 @@ impl InlineRuntime {
                                 child_steps,
                                 executor.child_steps(),
                             )
+                        } else if let (NodeOutcome::Failed(_), Some((used, actual))) =
+                            (&value, executor.failed_child_usage())
+                        {
+                            budget.ledger.child_reservations.remove(&context.step_id);
+                            budget.settle(&node.id, reserved, used, child_steps, Some(actual))
                         } else {
                             Ok(())
                         };
@@ -6774,6 +6841,41 @@ impl InlineRuntime {
                 node: node.id.clone(),
             }),
         }
+    }
+
+    // This path is reserved for confirmed application failures. Admission,
+    // transport and cancellation errors must not start a fallback action.
+    fn route_failure(
+        &self,
+        ctx: &NodeContext,
+        code: &str,
+        message: &str,
+        pending: &mut BTreeMap<String, Vec<OrchestrationValue>>,
+        completed: &mut BTreeSet<String>,
+    ) -> bool {
+        let Some(edge) = self.flow.transitions.iter().find(|edge| {
+            edge.from == ctx.node_id && edge.condition == TransitionCondition::OnFailure
+        }) else {
+            return false;
+        };
+        let input = OrchestrationValue::Map(BTreeMap::from([
+            (
+                "node_id".into(),
+                OrchestrationValue::text(ctx.node_id.clone()),
+            ),
+            (
+                "step_id".into(),
+                OrchestrationValue::text(ctx.step_id.clone()),
+            ),
+            ("code".into(), OrchestrationValue::text(code)),
+            ("message".into(), OrchestrationValue::text(message)),
+        ]));
+        if input.validate(self.value_limits).is_err() {
+            return false;
+        }
+        completed.insert(ctx.node_id.clone());
+        pending.entry(edge.to.clone()).or_default().push(input);
+        true
     }
 
     fn ready_nodes(
@@ -6913,11 +7015,24 @@ fn combine_terminal(
     }
 }
 
+fn usage_delta(end: &BudgetSnapshot, opening: &BudgetSnapshot) -> ResourceCost {
+    ResourceCost {
+        bytes: end.consumed_bytes.saturating_sub(opening.consumed_bytes),
+        external_calls: end
+            .consumed_external_calls
+            .saturating_sub(opening.consumed_external_calls),
+        cost_micros: end
+            .consumed_cost_micros
+            .saturating_sub(opening.consumed_cost_micros),
+    }
+}
+
 fn condition_matches(condition: &TransitionCondition, output: &OrchestrationValue) -> bool {
     match condition {
         TransitionCondition::Always => true,
         TransitionCondition::OutputEquals(expected) => output == expected,
         TransitionCondition::OutputExists => !matches!(output, OrchestrationValue::Null),
+        TransitionCondition::OnFailure => false,
     }
 }
 

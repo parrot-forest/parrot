@@ -852,6 +852,17 @@ pub struct SubflowSpec {
     pub input: Option<OrchestrationValue>,
 }
 
+/// The graph edge is the persisted policy, including for previously serialized
+/// definitions which have no failure edge and continue to stop on failure.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SubflowFailurePolicy {
+    #[default]
+    Fail,
+    Route {
+        node_id: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowDefinition {
     pub id: String,
@@ -1014,6 +1025,44 @@ impl WorkflowDefinition {
 
     pub fn node(&self, id: &str) -> Option<&NodeSpec> {
         self.flow.node(id)
+    }
+
+    pub fn with_subflow_failure_policy(
+        mut self,
+        id: &str,
+        policy: SubflowFailurePolicy,
+    ) -> Result<Self, WorkflowError> {
+        use parrot_orchestration_core::{TransitionCondition, TransitionSpec};
+        let declared = self.subflows.iter().any(|child| child.id == id);
+        if !self.node(id).map_or(declared, |node| node.kind == SUBFLOW) {
+            return Err(WorkflowError::Graph(format!("unknown subflow {id}")));
+        }
+        self.flow = self.lower()?;
+        if let Some(edge) = self
+            .flow
+            .transitions
+            .iter()
+            .find(|edge| edge.from == id && edge.condition == TransitionCondition::OnFailure)
+        {
+            if matches!(&policy,SubflowFailurePolicy::Route{node_id} if node_id==&edge.to) {
+                return Ok(self);
+            }
+            return Err(WorkflowError::Graph(
+                "conflicting child failure policy".into(),
+            ));
+        }
+        if let SubflowFailurePolicy::Route { node_id } = policy {
+            if node_id.trim().is_empty() || node_id == id {
+                return Err(WorkflowError::Graph("invalid child failure target".into()));
+            }
+            self.flow.transitions.push(TransitionSpec {
+                from: id.into(),
+                to: node_id,
+                condition: TransitionCondition::OnFailure,
+            });
+        }
+        self.lower()?;
+        Ok(self)
     }
 
     /// Lowers workflow domain resources into ordinary orchestration nodes.

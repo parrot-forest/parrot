@@ -41,6 +41,8 @@ pub enum TransitionCondition {
     Always,
     OutputEquals(OrchestrationValue),
     OutputExists,
+    /// Selected only for a confirmed failure after local retries are exhausted.
+    OnFailure,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -106,6 +108,8 @@ pub enum FlowError {
     UnknownNode(String),
     #[error("duplicate transition {from}->{to}")]
     DuplicateTransition { from: String, to: String },
+    #[error("node {0} has multiple failure routes")]
+    AmbiguousFailureRoute(String),
     #[error("cycles are not allowed")]
     Cycle,
     #[error("max steps must be non-zero")]
@@ -179,6 +183,7 @@ impl FlowDefinition {
             }
         }
         let mut edges = BTreeSet::new();
+        let mut failure_routes = BTreeSet::new();
         for transition in &self.transitions {
             if !ids.contains(transition.from.as_str()) {
                 return Err(FlowError::UnknownNode(transition.from.clone()));
@@ -191,6 +196,11 @@ impl FlowDefinition {
                     from: transition.from.clone(),
                     to: transition.to.clone(),
                 });
+            }
+            if transition.condition == TransitionCondition::OnFailure
+                && !failure_routes.insert(&transition.from)
+            {
+                return Err(FlowError::AmbiguousFailureRoute(transition.from.clone()));
             }
         }
         if !self.policies.allow_cycles && has_cycle(&ids, &self.transitions) {

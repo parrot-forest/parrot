@@ -689,6 +689,18 @@ fn independent_with(
     PostgresRunSupervisor,
     PostgresAtomicDurableStore,
 ) {
+    independent_with_route(db, executor, None)
+}
+
+fn independent_with_route(
+    db: &PostgresAtomicDurableStore,
+    executor: Option<Arc<dyn NodeExecutor>>,
+    handler: Option<Arc<dyn NodeExecutor>>,
+) -> (
+    PostgresRunSupervisor,
+    PostgresRunSupervisor,
+    PostgresAtomicDurableStore,
+) {
     let ns = db.namespace();
     let mut child_ns = ns.clone();
     child_ns.run_id = child().child_run_id;
@@ -733,13 +745,38 @@ fn independent_with(
     let mut spec = review();
     spec.kind = SUBFLOW.into();
     spec.id = "order".into();
-    let parent_runtime = InlineRuntime::new(
-        &ns.application_id,
-        "runtime",
-        flow(spec),
-        NodeRegistry::default().with_executor(SUBFLOW, Arc::new(parent_node)),
-    )
-    .unwrap();
+    let mut graph = flow(spec);
+    let mut registry = NodeRegistry::default().with_executor(SUBFLOW, Arc::new(parent_node));
+    if let Some(handler) = handler {
+        let mut fallback = review();
+        fallback.id = "recover".into();
+        fallback.kind = "catch".into();
+        fallback.input_schema.kind = SchemaKind::Any;
+        fallback.input_schema.id = "error".into();
+        graph.nodes.push(fallback);
+        let definition = WorkflowDefinition {
+            id: "orders".into(),
+            version: 1,
+            flow: graph,
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        }
+        .with_subflow_failure_policy(
+            "order",
+            parrot_workflow_core::SubflowFailurePolicy::Route {
+                node_id: "recover".into(),
+            },
+        )
+        .unwrap();
+        graph = definition.lower().unwrap();
+        registry = registry.with_executor("catch", handler);
+    }
+    let parent_runtime =
+        InlineRuntime::new(&ns.application_id, "runtime", graph, registry).unwrap();
     let supervisor = |runtime| {
         PostgresRunSupervisor::new(
             db.pool().clone(),
@@ -760,6 +797,63 @@ fn independent_with(
         supervisor(child_runtime),
         child_db,
     )
+}
+
+#[tokio::test]
+async fn failure_route_is_recovered_from_a_child_receipt_once() {
+    use parrot_orchestration_runtime::MemoryNode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(db) = store().await else { return };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let handler = Arc::new(MemoryNode::new(move |ctx| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let OrchestrationValue::Map(error) = ctx.input else {
+            panic!("missing error")
+        };
+        assert_eq!(error["node_id"], OrchestrationValue::text("order"));
+        assert!(
+            matches!(&error["message"],OrchestrationValue::Text(message) if message.contains("denied"))
+        );
+        Ok(OrchestrationValue::text("handled"))
+    }));
+    let deploy = || {
+        independent_with_route(
+            &db,
+            Some(Arc::new(MemoryNode::new(|_| Err("denied".into())))),
+            Some(handler.clone()),
+        )
+    };
+    let (parent, worker, _) = deploy();
+    let stop = CancellationHandle::new();
+    start_order(&parent, &stop).await;
+    let receipt = worker
+        .drive_subflow("run-1", &child().child_run_id, &stop)
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, SubflowStatus::Failed);
+    drop(parent);
+    let (mut successor, _, _) = deploy();
+    let result = successor.recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&result[0].status,RecoveryStatus::Completed(done) if done.output==OrchestrationValue::text("handled")),
+        "{result:?}"
+    );
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.steps, 3);
+    assert_eq!(
+        cp.events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeFailed)
+            .count(),
+        1
+    );
+    assert!(!cp
+        .events
+        .iter()
+        .any(|e| e.kind == EventKind::NodeCompleted && e.node_id.as_deref() == Some("order")));
+    assert!(successor.recover_page(&stop).await.unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

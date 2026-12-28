@@ -255,6 +255,7 @@ impl SchemeGraphHost {
             let condition = match condition {
                 [] => TransitionCondition::Always,
                 [Datum::String(test)] if test == "exists" => TransitionCondition::OutputExists,
+                [Datum::String(test)] if test == "failure" => TransitionCondition::OnFailure,
                 [Datum::String(test), expected] if test == "equals" => {
                     TransitionCondition::OutputEquals(
                         SchemeProjection::Native
