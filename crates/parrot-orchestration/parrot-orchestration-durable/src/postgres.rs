@@ -136,9 +136,6 @@ create table if not exists orchestration_leases (
   expires_unix_ms bigint not null,
   primary key (application_id, runtime_id, tenant_id, lease_key)
 );
-alter table orchestration_leases add column if not exists reserved_slots bigint not null default 0 check (reserved_slots >= 0);
-create index if not exists orchestration_active_slots on orchestration_leases(application_id,runtime_id)
-    where reserved_slots > 0;
 create table if not exists orchestration_production (
   application_id text not null, runtime_id text not null, config jsonb not null,
   primary key(application_id,runtime_id)
@@ -196,6 +193,20 @@ create table if not exists orchestration_inbox (
 create index if not exists orchestration_inbox_ready
   on orchestration_inbox(application_id,runtime_id,tenant_id,event_type,correlation_key,position)
   where not consumed;
+-- IF NOT EXISTS alone still takes a table lock on a live lease writer.
+-- Acquire the upgrade locks last, following the inbox -> lease commit order.
+do $upgrade$
+begin
+    if not exists (select from pg_catalog.pg_attribute
+        where attrelid='orchestration_leases'::regclass and attname='reserved_slots' and not attisdropped) then
+        alter table orchestration_leases add column reserved_slots bigint not null default 0 check (reserved_slots >= 0);
+    end if;
+    if to_regclass('orchestration_active_slots') is null then
+        create index orchestration_active_slots on orchestration_leases(application_id,runtime_id)
+            where reserved_slots > 0;
+    end if;
+end
+$upgrade$;
 "#;
 
 /// Transactional PostgreSQL durable backend.

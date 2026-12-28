@@ -368,6 +368,66 @@ async fn worker_limit_is_shared_even_across_tenants_and_pools() {
 }
 
 #[tokio::test]
+async fn upgrades_a_legacy_lease_in_an_isolated_schema() {
+    use parrot_orchestration_durable::postgres::POSTGRES_SCHEMA;
+    let Some(db) = store().await else { return };
+    let mut tx = db.pool().begin().await.unwrap();
+    // The schema and all of its data are rolled back, including on failure.
+    let schema: String =
+        sqlx::query_scalar("select 'test_' || replace(gen_random_uuid()::text,'-','')")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    sqlx::raw_sql(&format!(
+        "create schema {schema}; set local search_path = {schema},pg_catalog;"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "create table orchestration_leases (
+            application_id text not null, runtime_id text not null, tenant_id text not null,
+            lease_key text not null, owner text not null, fencing_token bigint not null,
+            expires_unix_ms bigint not null, primary key(application_id,runtime_id,tenant_id,lease_key)
+         );
+         insert into orchestration_leases values ('app','rt','tenant','key','old',9,1234);"
+    ).execute(&mut *tx).await.unwrap();
+    for expected in [0_i64, 2] {
+        sqlx::raw_sql(POSTGRES_SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let row: (String, i64, i64, i64) = sqlx::query_as(
+            "select owner,fencing_token,expires_unix_ms,reserved_slots from orchestration_leases",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(row, ("old".into(), 9, 1234, expected));
+        sqlx::query("update orchestration_leases set reserved_slots=2")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_migration_does_not_wait_for_a_lease_writer() {
+    let Some(db) = store().await else { return };
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query("lock table orchestration_leases in row exclusive mode")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let result = timeout(Duration::from_secs(2), db.migrate()).await;
+    tx.rollback().await.unwrap();
+    result
+        .expect("migration blocked on installed lease schema")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn activation_does_not_strand_an_existing_namespace() {
     let Some(db) = store().await else { return };
     let tenant = "tenant-a";
