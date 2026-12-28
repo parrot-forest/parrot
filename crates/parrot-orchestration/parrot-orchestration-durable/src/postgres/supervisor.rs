@@ -50,6 +50,7 @@ pub struct PostgresRunSupervisor {
     policy: SupervisorPolicy,
     after: String,
     archive_after: String,
+    retention: Option<retention::Binding>,
     after_child: (String, String),
     receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
     bound_run: Option<String>,
@@ -107,10 +108,38 @@ impl PostgresRunSupervisor {
             policy,
             after: String::new(),
             archive_after: String::new(),
+            retention: None,
             after_child: Default::default(),
             receipt_lookup: None,
             bound_run: None,
         })
+    }
+
+    /// Opt this production tenant into external retention of completed event histories.
+    /// All readers must have the same archive configured before enabling this.
+    /// Checkpoints and outbox payloads remain online.
+    pub async fn with_event_retention(
+        mut self,
+        policy: parrot_orchestration_runtime::RetentionPolicy,
+        archive: Arc<dyn EventArchive>,
+    ) -> Result<Self, DurableError> {
+        self.production.as_ref().ok_or(DurableError::Conflict)?;
+        self.runtime
+            .validate_production(&self.tenant)
+            .await
+            .map_err(|e| DurableError::Store(e.to_string()))?;
+        let binding = retention::Binding::new(policy, archive)?;
+        binding
+            .pin(
+                &self.pool,
+                self.runtime.application_id(),
+                self.runtime.runtime_id(),
+                &self.tenant,
+            )
+            .await?;
+        self.retention = Some(binding);
+        self.archive_after.clear();
+        Ok(self)
     }
 
     /// Restrict scans and direct commands when a node owns a run-scoped store.
@@ -151,6 +180,7 @@ impl PostgresRunSupervisor {
             ),
         );
         backend.control = Some(signal.clone());
+        backend.archive = self.retention.clone();
         backend.local_dispatch = self.production.is_some()
             && self.runtime.concurrency_policy().is_some()
             && self.runtime.uses_local_receipts();
@@ -342,12 +372,15 @@ impl PostgresRunSupervisor {
             and checkpoint @> '{\"completed\":true,\"status\":\"Completed\"}'
             and checkpoint->'active_nodes'='[]'::jsonb and checkpoint->'events' ? 'cursor_v1'
             and extract(epoch from clock_timestamp()-updated_at)>=($8::bigint*86400)
-            and not exists(select from orchestration_events e where e.application_id=$1 and e.runtime_id=$2
+            and (not exists(select from orchestration_events e where e.application_id=$1 and e.runtime_id=$2
                 and e.tenant_id=$3 and e.run_id=r.run_id and e.sequence=0 and e.event ? 'segment_v1')
+                or ($10 and exists(select from orchestration_event_segments s where s.application_id=$1
+                    and s.runtime_id=$2 and s.tenant_id=$3 and s.run_id=r.run_id and octet_length(s.body)>0)))
             order by run_id collate \"C\" limit $9")
             .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
             .bind(&self.archive_after).bind(self.bound_run.as_deref()).bind(&flow.id).bind(flow.version.to_string())
             .bind(i64::from(config.event_cursor_retention_days)).bind(i64::from(self.policy.page_size))
+            .bind(self.retention.is_some())
             .fetch_all(&self.pool).await.map_err(sql_error)?;
         let last = ids.len() < self.policy.page_size as usize;
         let mut total = ArchiveReport::default();

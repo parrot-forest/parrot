@@ -192,11 +192,15 @@ impl PostgresAtomicDurableStore {
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
                 .bind(sql_i64_usize(history.count,"event count")?)
                 .fetch_one(&mut *tx).await.map_err(sql_error)?;
-            return if complete {
-                Ok(ArchiveReport::default())
-            } else {
-                Err(DurableError::Conflict)
-            };
+            if !complete {
+                return Err(DurableError::Conflict);
+            }
+            let report = self.export_history(&mut tx, &history).await?;
+            if report.runs > 0 {
+                self.finish_write(tx, "archive", run, cp.checkpoint_version)
+                    .await?;
+            }
+            return Ok(report);
         }
         let mut digest = Sha256::new();
         digest.update(b"[");
@@ -280,11 +284,138 @@ impl PostgresAtomicDurableStore {
         if offset == 0 || offset != history.count || digest.finalize()[..] != history.sha256 {
             return Err(DurableError::Conflict);
         }
+        self.export_history(&mut tx, &history).await?;
         self.finish_write(tx, "archive", run, cp.checkpoint_version)
             .await?;
         report.runs = 1;
         Ok(report)
     }
+
+    // The caller holds the run and lease locks, and has excluded unresolved work.
+    // Each segment is independently recoverable even if the transaction aborts
+    // after a successful external write. Retrying uses the same object key.
+    async fn export_history(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        history: &History,
+    ) -> Result<ArchiveReport, DurableError> {
+        use parrot_orchestration_core::EventKind;
+        let Some(binding) = &self.archive else {
+            return Ok(ArchiveReport::default());
+        };
+        let ns = &self.namespace;
+        let run = &ns.run_id;
+        let policy = &binding.policy;
+        let age: i64=sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()-r.updated_at)/86400)::bigint
+            from orchestration_runs r join orchestration_event_retention p using(application_id,runtime_id,tenant_id)
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and p.policy=$5 for share of p")
+            .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
+            .bind(serde_json::to_value(policy).map_err(json_error)?)
+            .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
+        let mut report = ArchiveReport::default();
+        if age < i64::from(policy.event_days) {
+            return Ok(report);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"[");
+        let mut offset = 0;
+        let mut eligible = Vec::new();
+        while offset < history.count {
+            let first = sql_i64_usize(offset, "segment offset")?;
+            let (size,body,hash):(i32,Vec<u8>,Vec<u8>)=sqlx::query_as(
+                "select event_count,body,digest from orchestration_event_segments
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5 for update")
+                .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first)
+                .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
+            let hash: [u8; 32] = hash.try_into().map_err(|_| DurableError::Conflict)?;
+            let external = body.is_empty();
+            let body = if external {
+                binding.read(ns, run, first, hash).await?
+            } else {
+                body
+            };
+            if Sha256::digest(&body)[..] != hash
+                || body.first() != Some(&b'[')
+                || body.last() != Some(&b']')
+            {
+                return Err(DurableError::Conflict);
+            }
+            let events: Vec<OrchestrationEvent> =
+                serde_json::from_slice(&body).map_err(json_error)?;
+            if events.len() != (history.count - offset).min(SEGMENT_SIZE)
+                || size != events.len() as i32
+            {
+                return Err(DurableError::Conflict);
+            }
+            let mut days = policy.event_days;
+            for event in &events {
+                if event.run_id != *run {
+                    return Err(DurableError::Conflict);
+                }
+                match event.kind {
+                    EventKind::NodeUnknown => days = days.max(policy.unknown_days),
+                    EventKind::DecisionEvaluated
+                    | EventKind::GraphDeployed
+                    | EventKind::MigrationApplied
+                    | EventKind::CommandClaimed
+                    | EventKind::CommandSettled => days = days.max(policy.audit_days),
+                    _ => {}
+                }
+            }
+            if first != 0 {
+                digest.update(b",");
+            }
+            digest.update(&body[1..body.len() - 1]);
+            offset += events.len();
+            if external || age < i64::from(days) {
+                continue;
+            }
+            let pointer = Archived {
+                segment_v1: first,
+                sha256: hash,
+            };
+            let ids = events
+                .iter()
+                .map(|e| e.event_id.as_str())
+                .collect::<Vec<_>>();
+            let intact:bool=sqlx::query_scalar("select count(*)=$6 and bool_and(event=$7 and event_id=($8::text[])[(sequence-$5+1)::int])
+                from orchestration_events where application_id=$1 and runtime_id=$2 and tenant_id=$3
+                and run_id=$4 and sequence>=$5 and sequence<$5+$6")
+                .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first)
+                .bind(i64::from(size)).bind(serde_json::to_value(pointer).map_err(json_error)?).bind(ids)
+                .fetch_one(&mut **tx).await.map_err(sql_error)?;
+            if !intact {
+                return Err(DurableError::Conflict);
+            }
+            eligible.push((first, hash, size));
+        }
+        digest.update(b"]");
+        if offset == 0 || digest.finalize()[..] != history.sha256 {
+            return Err(DurableError::Conflict);
+        }
+        // All segments are locked. Fetch one body at a time only after the
+        // entire ordered history matches the trusted checkpoint.
+        for (first, hash, size) in eligible {
+            let body:Vec<u8>=sqlx::query_scalar(
+                "select body from orchestration_event_segments
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5")
+                .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first)
+                .fetch_one(&mut **tx).await.map_err(sql_error)?;
+            binding.publish(ns, first, hash, &body).await?;
+            let n=sqlx::query("update orchestration_event_segments set body=''::bytea,archived_at=clock_timestamp()
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5 and digest=$6")
+                .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first).bind(hash.as_slice())
+                .execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
+            if n != 1 {
+                return Err(DurableError::Conflict);
+            }
+            report.runs = 1;
+            report.segments += 1;
+            report.events += size as u64;
+        }
+        Ok(report)
+    }
+
     pub(super) async fn read_history(
         &self,
         run: &str,
@@ -330,7 +461,21 @@ impl PostgresAtomicDurableStore {
                         where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5")
                         .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first)
                         .fetch_optional(&self.pool).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
-                    if digest != pointer.sha256 || Sha256::digest(&body)[..] != pointer.sha256 {
+                    if digest != pointer.sha256 {
+                        return Err(DurableError::Conflict);
+                    }
+                    let body = if body.is_empty() {
+                        self.archive
+                            .as_ref()
+                            .ok_or_else(|| {
+                                DurableError::Store("external event archive required".into())
+                            })?
+                            .read(ns, run, first, pointer.sha256)
+                            .await?
+                    } else {
+                        body
+                    };
+                    if Sha256::digest(&body)[..] != pointer.sha256 {
                         return Err(DurableError::Conflict);
                     }
                     let values: Vec<OrchestrationEvent> =

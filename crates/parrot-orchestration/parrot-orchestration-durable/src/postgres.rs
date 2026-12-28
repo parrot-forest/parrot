@@ -23,8 +23,10 @@ mod production;
 pub use production::{ProductionConfig, ProductionUsage};
 mod control;
 mod history;
+mod retention;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
+pub use retention::{EventArchive, FileEventArchive};
 mod inbox;
 mod node_queue;
 pub use inbox::PostgresExternalEventInbox;
@@ -114,6 +116,11 @@ create table if not exists orchestration_event_segments (
   body bytea not null, digest bytea not null check(octet_length(digest)=32),
   archived_at timestamptz not null default clock_timestamp(),
   primary key(application_id,runtime_id,tenant_id,run_id,start_sequence)
+);
+create table if not exists orchestration_event_retention (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  policy jsonb not null,
+  primary key(application_id,runtime_id,tenant_id)
 );
 create table if not exists orchestration_outbox (
   application_id text not null,
@@ -253,6 +260,7 @@ pub struct PostgresAtomicDurableStore {
     control: Option<parrot_orchestration_runtime::CancellationHandle>,
     start_claim: Option<start_queue::Claim>,
     local_dispatch: bool,
+    archive: Option<retention::Binding>,
 }
 
 enum ClaimRow {
@@ -272,6 +280,7 @@ impl PostgresAtomicDurableStore {
             control: None,
             start_claim: None,
             local_dispatch: false,
+            archive: None,
         }
     }
 

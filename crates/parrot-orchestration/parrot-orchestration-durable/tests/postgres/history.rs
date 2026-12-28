@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(unix)]
+#[path = "retention.rs"]
+mod retention;
 use sha2::{Digest, Sha256};
 
 const TENANT: &str = "tenant-a";
@@ -140,7 +143,18 @@ async fn rejects_revoked_or_wrong_scope_and_unresolved_approval() {
 }
 
 async fn synthetic(db: &PostgresAtomicDurableStore) -> Vec<OrchestrationEvent> {
-    let events: Vec<_> = (0..257).map(|i| event(RUN, &format!("id-{i}"))).collect();
+    synthetic_with(db, false).await
+}
+
+async fn synthetic_with(
+    db: &PostgresAtomicDurableStore,
+    protected: bool,
+) -> Vec<OrchestrationEvent> {
+    let mut events: Vec<_> = (0..257).map(|i| event(RUN, &format!("id-{i}"))).collect();
+    if protected {
+        events[0].kind = EventKind::NodeUnknown;
+        events[128].kind = EventKind::DecisionEvaluated;
+    }
     let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&events).unwrap()).into();
     let app = &db.namespace().application_id;
     change(
