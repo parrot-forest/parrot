@@ -23,6 +23,22 @@ pub enum Schema {
 }
 
 impl Schema {
+    /// Validate a schema once when installing a trusted component definition.
+    pub fn validate_definition(&self) -> Result<()> {
+        self.validate(0)
+    }
+
+    /// Validate one value without creating a VM or granting any operations.
+    pub fn check_datum(&self, value: &Datum) -> Result<()> {
+        self.validate_definition()?;
+        crate::validate_portable_sexpr1(value)?;
+        if self.accepts(value) {
+            Ok(())
+        } else {
+            Err(Error::InvalidValue)
+        }
+    }
+
     fn validate(&self, depth: usize) -> Result<()> {
         if depth > 32 {
             return Err(Error::Limit);

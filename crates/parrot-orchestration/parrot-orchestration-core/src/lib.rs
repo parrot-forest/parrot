@@ -7,6 +7,7 @@
 mod event;
 mod graph;
 mod schema;
+mod schema_registry;
 mod value;
 
 pub use event::{EventId, EventKind, OrchestrationEvent};
@@ -15,6 +16,9 @@ pub use graph::{
     NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
 };
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
+pub use schema_registry::{
+    CompatibilityMode, RegisteredSchema, SchemaRef, SchemaRegistry, SchemaValidator,
+};
 pub use value::{
     MediaReference, MediaValue, Metadata, OrchestrationValue, ValueError, ValueLimits,
 };

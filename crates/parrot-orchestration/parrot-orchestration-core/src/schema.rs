@@ -41,6 +41,10 @@ pub enum SchemaError {
     InvalidJsonDefinition(String),
     #[error("value does not satisfy schema {schema}")]
     InvalidValue { schema: String },
+    #[error("scheme schema requires an admitted validator: {0}")]
+    Unbound(String),
+    #[error("schema registry rejected definition: {0}")]
+    Registry(String),
 }
 
 impl SchemaDescriptor {
@@ -81,6 +85,12 @@ impl SchemaDescriptor {
         if version == 0 {
             return Err(SchemaError::ZeroVersion);
         }
+        if datum.is_empty() || datum.len() > (1 << 20) - 28 || std::str::from_utf8(&datum).is_err()
+        {
+            return Err(SchemaError::Registry(
+                "invalid Scheme source size or encoding".into(),
+            ));
+        }
         Ok(Self {
             id,
             version,
@@ -111,14 +121,43 @@ impl SchemaDescriptor {
         })
     }
 
+    pub fn validate_definition(&self) -> Result<(), SchemaError> {
+        if self.id.trim().is_empty() {
+            return Err(SchemaError::EmptyId);
+        }
+        if self.version == 0 {
+            return Err(SchemaError::ZeroVersion);
+        }
+        match &self.source {
+            SchemaSource::SchemeDatum(bytes)
+                if bytes.is_empty()
+                    || bytes.len() > (1 << 20) - 28
+                    || std::str::from_utf8(bytes).is_err() =>
+            {
+                Err(SchemaError::Registry(
+                    "invalid Scheme source size or encoding".into(),
+                ))
+            }
+            SchemaSource::JsonProjection(schema) => validate_json_schema_definition(schema),
+            _ => Ok(()),
+        }
+    }
+
     pub fn validate(&self, value: &OrchestrationValue) -> Result<(), SchemaError> {
+        self.validate_definition()?;
+        if matches!(self.source, SchemaSource::SchemeDatum(_)) {
+            return Err(SchemaError::Unbound(self.id.clone()));
+        }
         if let SchemaSource::JsonProjection(schema) = &self.source {
-            validate_json_schema_definition(schema)?;
             validate_json_schema(schema, value).map_err(|_| SchemaError::InvalidValue {
                 schema: self.id.clone(),
             })?;
             return Ok(());
         }
+        self.validate_kind(value)
+    }
+
+    pub(crate) fn validate_kind(&self, value: &OrchestrationValue) -> Result<(), SchemaError> {
         let valid = match self.kind {
             SchemaKind::Any => true,
             SchemaKind::Null => matches!(value, OrchestrationValue::Null),

@@ -992,8 +992,8 @@ pub struct WorkflowVersionRegistry {
     migrations: WorkflowMigrationMap,
 }
 
-type WorkflowMigrationMap =
-    Arc<RwLock<std::collections::BTreeMap<(u64, u64), Arc<dyn WorkflowCheckpointMigration>>>>;
+type MigrationEdges = BTreeMap<(u64, u64), Arc<dyn WorkflowCheckpointMigration>>;
+type WorkflowMigrationMap = Arc<RwLock<BTreeMap<String, MigrationEdges>>>;
 
 /// Synchronous checkpoint migration boundary for a deployed workflow version.
 /// Implementations must preserve the run identity and return a checkpoint
@@ -1056,8 +1056,35 @@ impl WorkflowVersionRegistry {
             .cloned()
     }
 
+    /// Offline compatibility path. Unscoped edges cannot migrate a deployed graph.
     pub async fn register_migration(
         &self,
+        migration: Arc<dyn WorkflowCheckpointMigration>,
+    ) -> Result<(), WorkflowMigrationError> {
+        self.insert_migration(String::new(), migration).await
+    }
+
+    pub async fn register_migration_for(
+        &self,
+        workflow_id: &str,
+        migration: Arc<dyn WorkflowCheckpointMigration>,
+    ) -> Result<(), WorkflowMigrationError> {
+        let from = migration.source_version();
+        let to = migration.target_version();
+        if workflow_id.trim().is_empty() {
+            return Err(WorkflowMigrationError::Failed {
+                from,
+                to,
+                reason: "empty workflow id".into(),
+            });
+        }
+        self.insert_migration(workflow_id.to_owned(), migration)
+            .await
+    }
+
+    async fn insert_migration(
+        &self,
+        workflow_id: String,
         migration: Arc<dyn WorkflowCheckpointMigration>,
     ) -> Result<(), WorkflowMigrationError> {
         let from = migration.source_version();
@@ -1070,7 +1097,8 @@ impl WorkflowVersionRegistry {
             });
         }
         let mut migrations = self.migrations.write().await;
-        let std::collections::btree_map::Entry::Vacant(slot) = migrations.entry((from, to)) else {
+        let edges = migrations.entry(workflow_id).or_default();
+        let std::collections::btree_map::Entry::Vacant(slot) = edges.entry((from, to)) else {
             return Err(WorkflowMigrationError::Failed {
                 from,
                 to,
@@ -1090,10 +1118,36 @@ impl WorkflowVersionRegistry {
         target_version: u64,
     ) -> Result<RunCheckpoint, WorkflowMigrationError> {
         let source_version = checkpoint.flow_version;
+        let versions = self.versions.read().await;
+        let maps = self.migrations.read().await;
+        let scoped = !versions.is_empty() || maps.keys().any(|k| !k.is_empty());
+        let workflow_id = &checkpoint.flow_id;
+        let missing = || WorkflowMigrationError::MissingPath {
+            from: source_version,
+            to: target_version,
+        };
+        let deployment = |version| {
+            versions
+                .get(&(workflow_id.clone(), version))
+                .cloned()
+                .ok_or_else(missing)
+        };
+        if scoped {
+            deployment(source_version)?
+                .runtime
+                .validate_checkpoint(&checkpoint)
+                .map_err(|e| WorkflowMigrationError::Failed {
+                    from: source_version,
+                    to: target_version,
+                    reason: e.to_string(),
+                })?;
+        }
         if source_version == target_version {
             return Ok(checkpoint);
         }
-        let migrations = self.migrations.read().await;
+        let migrations = maps
+            .get(if scoped { workflow_id.as_str() } else { "" })
+            .ok_or_else(missing)?;
         let mut queue = std::collections::VecDeque::from([source_version]);
         let mut previous = std::collections::BTreeMap::<u64, (u64, (u64, u64))>::new();
         while let Some(version) = queue.pop_front() {
@@ -1128,15 +1182,19 @@ impl WorkflowVersionRegistry {
         // User migrations run outside the registry lock on an immutable path.
         let plan: Vec<_> = path
             .into_iter()
-            .map(|edge| (edge, migrations[&edge].clone()))
-            .collect();
-        drop(migrations);
+            .map(|edge| {
+                let target = scoped.then(|| deployment(edge.1)).transpose()?;
+                Ok((edge, migrations[&edge].clone(), target))
+            })
+            .collect::<Result<_, WorkflowMigrationError>>()?;
+        drop(maps);
+        drop(versions);
         let run_id = checkpoint.run_id.clone();
         let flow_id = checkpoint.flow_id.clone();
         let revision = checkpoint.checkpoint_version;
         let fence = checkpoint.fencing_token;
         let mut migrated = checkpoint;
-        for ((from, to), migration) in plan {
+        for ((from, to), migration, target) in plan {
             migrated = migration
                 .migrate(migrated)
                 .map_err(|reason| WorkflowMigrationError::Failed { from, to, reason })?;
@@ -1158,6 +1216,15 @@ impl WorkflowVersionRegistry {
                     to,
                     actual: migrated.flow_version,
                 });
+            }
+            if let Some(target) = target {
+                target.runtime.validate_checkpoint(&migrated).map_err(|e| {
+                    WorkflowMigrationError::Failed {
+                        from,
+                        to,
+                        reason: e.to_string(),
+                    }
+                })?;
             }
         }
         Ok(migrated)
@@ -1194,6 +1261,14 @@ impl WorkflowRuntime {
     /// The lowered graph and registered executors for a shared control plane.
     pub fn inline_runtime(&self) -> &InlineRuntime {
         &self.runtime
+    }
+
+    pub fn with_schema_registry(
+        mut self,
+        schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
+    ) -> Result<Self, RuntimeError> {
+        self.runtime = self.runtime.with_schema_registry(schemas)?;
+        Ok(self)
     }
 
     pub async fn run_durable<S, I>(

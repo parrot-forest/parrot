@@ -14,8 +14,8 @@ use futures::future::join_all;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, EventKind, ExecutionProfile, FlowDefinition, FlowError,
     Metadata, NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationEvent,
-    OrchestrationValue, RunState, StatePatch, TraceContext, TransitionCondition, ValueLimits,
-    WaitHandle,
+    OrchestrationValue, RunState, SchemaRegistry, StatePatch, TraceContext, TransitionCondition,
+    ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1867,16 +1867,7 @@ where
                 message: "checkpoint belongs to a different run".into(),
             });
         }
-        let flow = self.runtime.flow();
-        if cp.flow_id != flow.id || cp.flow_version != flow.version {
-            return Err(RuntimeError::CheckpointFlowMismatch {
-                expected_id: flow.id.clone(),
-                expected_version: flow.version,
-                actual_id: cp.flow_id.clone(),
-                actual_version: cp.flow_version,
-            });
-        }
-        Ok(())
+        self.runtime.validate_checkpoint(cp)
     }
 
     // A resolution key may hold a progress snapshot. Only the matching
@@ -3162,6 +3153,9 @@ impl MemoryControlPlane {
     }
 
     async fn run_start(&self, request: RunRequest) -> Result<CommandResult, ControlPlaneError> {
+        self.runtime
+            .admit_input(&request.input)
+            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
         if request.application_id != self.runtime.application_id()
             || request.runtime_id != self.runtime.runtime_id()
             || request.flow_id != self.runtime.flow().id
@@ -3221,6 +3215,7 @@ impl MemoryControlPlane {
                 || checkpoint.flow_id != request.flow_id
                 || checkpoint.flow_version != request.flow_version
                 || checkpoint.input.as_ref() != Some(&request.input)
+                || self.runtime.validate_checkpoint(&checkpoint).is_err()
             {
                 return Err(ControlPlaneError::IdempotencyConflict(key));
             }
@@ -3640,6 +3635,9 @@ impl OrchestrationControlPlane for MemoryControlPlane {
                 outcome: active.outcome.clone(),
             })
             .collect();
+        self.runtime
+            .validate_checkpoint(&checkpoint)
+            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
         Ok(RunInspection {
             recent_events: checkpoint.events.clone(),
             checkpoint,
@@ -3674,6 +3672,7 @@ pub struct InlineRuntime {
     runtime_id: String,
     flow: Arc<FlowDefinition>,
     registry: NodeRegistry,
+    schemas: Arc<SchemaRegistry>,
     event_bus: Option<EventBus>,
     event_store: Option<Arc<dyn EventStore>>,
     value_limits: ValueLimits,
@@ -3697,12 +3696,128 @@ impl InlineRuntime {
             runtime_id: runtime_id.into(),
             flow: Arc::new(flow),
             registry,
+            schemas: Arc::default(),
             event_bus: None,
             event_store: None,
             value_limits: ValueLimits::default(),
             capabilities: CapabilitySet::default(),
             dispatcher: Arc::new(DefaultExecutionDispatcher),
         })
+    }
+
+    pub fn with_schema_registry(
+        mut self,
+        schemas: Arc<SchemaRegistry>,
+    ) -> Result<Self, RuntimeError> {
+        self.schemas = schemas;
+        self.admit_schemas()?;
+        Ok(self)
+    }
+
+    fn admit_schemas(&self) -> Result<(), RuntimeError> {
+        let flow = &self.flow;
+        for schema in [&flow.input_schema, &flow.state_schema, &flow.output_schema]
+            .into_iter()
+            .chain(
+                flow.nodes
+                    .iter()
+                    .flat_map(|n| [&n.input_schema, &n.output_schema]),
+            )
+        {
+            self.schemas
+                .admit(schema)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn admit_input(&self, input: &OrchestrationValue) -> Result<(), RuntimeError> {
+        self.admit_schemas()?;
+        input
+            .validate(self.value_limits)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        self.schemas
+            .validate(&self.flow.input_schema, input)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))
+    }
+
+    /// Check against the deployment, never a validator or policy in stored data.
+    pub fn validate_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+        let flow = &self.flow;
+        if cp.flow_id != flow.id || cp.flow_version != flow.version {
+            return Err(RuntimeError::CheckpointFlowMismatch {
+                expected_id: flow.id.clone(),
+                expected_version: flow.version,
+                actual_id: cp.flow_id.clone(),
+                actual_version: cp.flow_version,
+            });
+        }
+        self.admit_schemas()?;
+        let check = |schema: &parrot_orchestration_core::SchemaDescriptor,
+                     value: &OrchestrationValue| {
+            value
+                .validate(self.value_limits)
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+            self.schemas
+                .validate(schema, value)
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))
+        };
+        if let Some(input) = &cp.input {
+            check(&flow.input_schema, input)?;
+        }
+        check(&flow.state_schema, &cp.state.value)?;
+        if cp
+            .completed_nodes
+            .iter()
+            .chain(cp.pending.keys())
+            .any(|id| flow.node(id).is_none())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "checkpoint refers to an undeployed node".into(),
+            ));
+        }
+        // A partial Join can still receive inputs. Validate each stored value
+        // now and the combined input only once its predecessors have finished.
+        for (id, values) in &cp.pending {
+            for value in values {
+                value
+                    .validate(self.value_limits)
+                    .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+            }
+            if !flow.policies.allow_cycles
+                && flow
+                    .transitions
+                    .iter()
+                    .filter(|edge| edge.to == *id)
+                    .all(|edge| cp.completed_nodes.contains(&edge.from))
+            {
+                let node = flow
+                    .node(id)
+                    .ok_or_else(|| RuntimeError::InvalidInput("unknown pending node".into()))?;
+                check(&node.input_schema, &combine_inputs(values.clone()))?;
+            }
+        }
+        for active in &cp.active_nodes {
+            if flow.node(&active.node.id) != Some(&active.node)
+                || active.context.run_id != cp.run_id
+            {
+                return Err(RuntimeError::InvalidInput(
+                    "checkpoint active node differs from deployment".into(),
+                ));
+            }
+            check(&active.node.input_schema, &active.context.input)?;
+            check(&flow.state_schema, &active.context.state.value)?;
+        }
+        for (id, value) in &cp.terminal {
+            let node = flow
+                .node(id)
+                .ok_or_else(|| RuntimeError::InvalidInput("unknown terminal node".into()))?;
+            check(&node.output_schema, value)?;
+        }
+        if let Some(output) = &cp.output {
+            check(&flow.output_schema, output)?;
+        }
+        Ok(())
     }
 
     pub fn with_event_bus(mut self, event_bus: EventBus) -> Self {
@@ -4094,14 +4209,7 @@ impl InlineRuntime {
         }
         let available = resources.max_concurrency - resources.active_concurrency;
         if let Some(checkpoint) = &initial_checkpoint {
-            if checkpoint.flow_id != self.flow.id || checkpoint.flow_version != self.flow.version {
-                return Err(RuntimeError::CheckpointFlowMismatch {
-                    expected_id: self.flow.id.clone(),
-                    expected_version: self.flow.version,
-                    actual_id: checkpoint.flow_id.clone(),
-                    actual_version: checkpoint.flow_version,
-                });
-            }
+            self.validate_checkpoint(checkpoint)?;
             match &checkpoint.status {
                 CheckpointStatus::Waiting { node_id, wait } if resolution.is_none() => {
                     return Err(RuntimeError::Waiting {
@@ -4146,13 +4254,7 @@ impl InlineRuntime {
                 CheckpointStatus::InProgress => {}
             }
         }
-        input
-            .validate(self.value_limits)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-        self.flow
-            .input_schema
-            .validate(&input)
-            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+        self.admit_input(&input)?;
 
         let started_at = Instant::now();
         let budget_remaining_ms = max_wall_time_ms.saturating_sub(consumed_wall_time_ms);
@@ -4224,9 +4326,8 @@ impl InlineRuntime {
                         .unwrap_or_else(|| input.clone()),
                 )
             });
-        self.flow
-            .state_schema
-            .validate(&state.value)
+        self.schemas
+            .validate(&self.flow.state_schema, &state.value)
             .map_err(|error| RuntimeError::InvalidInput(format!("initial state: {error}")))?;
         let mut terminal = initial_checkpoint
             .as_ref()
@@ -4313,10 +4414,18 @@ impl InlineRuntime {
                     message: "resolution operation id does not match active checkpoint node".into(),
                 })?;
             let active = active_nodes.remove(active_index);
-            active
-                .node
-                .output_schema
-                .validate(&resolved_output)
+            resolved_output
+                .validate(self.value_limits)
+                .map_err(|error| RuntimeError::InvalidOutput {
+                    node: active.node.id.clone(),
+                    reason: error.to_string(),
+                })?;
+            self.schemas
+                .validate(&active.node.output_schema, &resolved_output)
+                .and_then(|_| {
+                    self.schemas
+                        .validate(&self.flow.state_schema, &resolved_output)
+                })
                 .map_err(|error| RuntimeError::InvalidOutput {
                     node: active.node.id.clone(),
                     reason: error.to_string(),
@@ -4603,8 +4712,8 @@ impl InlineRuntime {
                     });
                 }
                 let input = combine_inputs(values);
-                node.input_schema
-                    .validate(&input)
+                self.schemas
+                    .validate(&node.input_schema, &input)
                     .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
                 let executor = self
                     .registry
@@ -4828,18 +4937,17 @@ impl InlineRuntime {
                         output,
                         state_patch,
                     } => {
-                        node.output_schema.validate(&output).map_err(|error| {
-                            RuntimeError::InvalidOutput {
+                        self.schemas
+                            .validate(&node.output_schema, &output)
+                            .map_err(|error| RuntimeError::InvalidOutput {
                                 node: node.id.clone(),
                                 reason: error.to_string(),
-                            }
-                        })?;
+                            })?;
                         let next_state = state_patch
                             .map(|patch| patch.value)
                             .unwrap_or_else(|| output.clone());
-                        self.flow
-                            .state_schema
-                            .validate(&next_state)
+                        self.schemas
+                            .validate(&self.flow.state_schema, &next_state)
                             .map_err(|error| RuntimeError::InvalidOutput {
                                 node: node.id.clone(),
                                 reason: format!("state patch: {error}"),
@@ -5085,9 +5193,8 @@ impl InlineRuntime {
         }
 
         let output = combine_terminal(terminal.clone(), state.value.clone());
-        self.flow
-            .output_schema
-            .validate(&output)
+        self.schemas
+            .validate(&self.flow.output_schema, &output)
             .map_err(|error| RuntimeError::InvalidOutput {
                 node: run_id.clone(),
                 reason: error.to_string(),
@@ -6944,6 +7051,81 @@ mod tests {
                 reason: "reply lost".into(),
             })
         }
+    }
+
+    #[tokio_orchestration::test]
+    async fn schema_admission_blocks_unbound_scheme_before_a_side_effect() {
+        let mut spec = flow(vec![node("side-effect")], vec![]);
+        spec.output_schema = SchemaDescriptor::scheme(
+            "order",
+            1,
+            b"(record (paid bool))".to_vec(),
+            SchemaKind::Map,
+        )
+        .unwrap();
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            spec,
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(|_| {
+                    panic!("side effect preceded schema admission")
+                })),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.run("run", OrchestrationValue::Null).await,
+            Err(RuntimeError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn schema_admission_rejects_bad_state_on_reconciliation_without_commit() {
+        let mut spec = flow(vec![node("remote")], vec![]);
+        spec.state_schema = SchemaDescriptor::native("state", 1, SchemaKind::Text).unwrap();
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            spec,
+            NodeRegistry::default().with_executor("replace", Arc::new(UnknownNode)),
+        )
+        .unwrap();
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let durable = DurableRuntime::new(
+            runtime,
+            store.clone(),
+            Arc::new(MemoryIdempotencyStore::default()),
+        );
+        assert!(matches!(
+            durable
+                .run("start", "run", OrchestrationValue::text("waiting"))
+                .await,
+            Err(RuntimeError::Unknown { .. })
+        ));
+        let initial = store.load("run").await.unwrap();
+        assert!(matches!(
+            durable
+                .resolve(
+                    "resolution",
+                    "run",
+                    "payment-1",
+                    OrchestrationValue::Bool(true)
+                )
+                .await,
+            Err(RuntimeError::InvalidOutput { .. })
+        ));
+        assert_eq!(store.load("run").await.unwrap(), initial);
+        durable
+            .resolve(
+                "resolution",
+                "run",
+                "payment-1",
+                OrchestrationValue::text("paid"),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio_orchestration::test]

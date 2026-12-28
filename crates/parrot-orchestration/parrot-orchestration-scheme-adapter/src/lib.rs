@@ -33,10 +33,12 @@ pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
 
 mod continuation_admission;
 mod control;
+mod schema;
 pub use continuation_admission::{
     commit_continuation, replay_stored_continuation, SchemeContinuationAdmission,
 };
 pub use control::{SchemeControl, SchemeOperation};
+pub use schema::SchemeSchema;
 mod durable_continuation;
 #[cfg(feature = "durable-service")]
 pub use durable_continuation::service::SchemeContinuationService;

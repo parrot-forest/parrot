@@ -9,6 +9,8 @@
 mod control;
 #[cfg(test)]
 mod durable;
+#[cfg(test)]
+mod schemas;
 
 #[cfg(test)]
 use parrot_orchestration_core::{
