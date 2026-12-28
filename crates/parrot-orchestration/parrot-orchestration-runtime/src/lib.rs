@@ -5016,6 +5016,15 @@ impl InlineRuntime {
         Ok(self.ready_receipt(cp, true, None).await?.is_some())
     }
 
+    /// Include cancellation evidence held by the same store as the checkpoint.
+    pub async fn has_ready_receipt_in(
+        &self,
+        cp: &RunCheckpoint,
+        store: &dyn CheckpointStore,
+    ) -> Result<bool, RuntimeError> {
+        Ok(self.ready_receipt(cp, true, Some(store)).await?.is_some())
+    }
+
     async fn active_proof(
         &self,
         active: &ActiveNode,

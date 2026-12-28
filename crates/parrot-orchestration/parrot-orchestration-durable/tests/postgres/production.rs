@@ -7,6 +7,8 @@ mod history;
 mod node_queue;
 #[path = "start_queue.rs"]
 mod start_queue;
+#[path = "subflow_window.rs"]
+mod subflow_window;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilityGrant, CapabilityPolicy, CapabilitySet, ExecutionProfile,
     FlowDefinition, NodeContext, NodeOutcome, NodeRetryPolicy, NodeSpec, SchemaDescriptor,

@@ -619,7 +619,7 @@ impl PostgresRunSupervisor {
                 )
             {
                 let lookup = match &self.receipt_lookup {
-                    Some(config) => match runtime.has_ready_receipt(&cp).await {
+                    Some(config) => match runtime.has_ready_receipt_in(&cp, db.as_ref()).await {
                         Ok(true) => None,
                         Ok(false) => Some(config),
                         Err(error) => return RecoveryStatus::Runtime(error),
@@ -839,6 +839,20 @@ impl PostgresRunSupervisor {
         }
     }
 
+    async fn inspect_child(
+        &self,
+        db: &PostgresAtomicDurableStore,
+        id: &str,
+    ) -> Result<Option<(RunCheckpoint, InlineRuntime)>, DurableError> {
+        match self.recovery_page_size {
+            Some(size) => db.clone().recovery_view(id, &self.runtime, size).await,
+            None => db
+                .load(id)
+                .await
+                .map(|cp| cp.map(|cp| (cp, self.runtime.clone()))),
+        }
+    }
+
     /// Drive one independently scheduled child using this deployment and its
     /// normal run lease. A terminal checkpoint is also the recovery source
     /// when the parent receipt was not written before the worker exited.
@@ -877,10 +891,13 @@ impl PostgresRunSupervisor {
         if record.status != SubflowStatus::Running || stop.is_cancelled() {
             return Ok(record);
         }
-        let cp = parent
-            .load(parent_id)
-            .await?
-            .ok_or(DurableError::Conflict)?;
+        let cp = match self.recovery_page_size {
+            Some(size) => parent.parent_header(parent_id, size).await?,
+            None => parent
+                .load(parent_id)
+                .await?
+                .ok_or(DurableError::Conflict)?,
+        };
         if !matches!(
             cp.status,
             CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
@@ -909,8 +926,8 @@ impl PostgresRunSupervisor {
             "parrot.workflow.start".into(),
             OrchestrationValue::text(format!("{identity:x}")),
         );
-        let verify = |child: &RunCheckpoint| -> Result<(), DurableError> {
-            self.runtime
+        let verify = |child: &RunCheckpoint, runtime: &InlineRuntime| -> Result<(), DurableError> {
+            runtime
                 .validate_checkpoint(child)
                 .map_err(|_| DurableError::Conflict)?;
             let admission = child.admission.as_ref().ok_or(DurableError::Conflict)?;
@@ -945,7 +962,7 @@ impl PostgresRunSupervisor {
             }
             Ok(())
         };
-        let status = match db.load(child_id).await? {
+        let status = match self.inspect_child(&db, child_id).await? {
             None => {
                 self.start(
                     child_id,
@@ -965,14 +982,13 @@ impl PostgresRunSupervisor {
                 )
                 .await
             }
-            Some(saved) => {
-                verify(&saved)?;
+            Some((saved, runtime)) => {
+                verify(&saved, &runtime)?;
                 if matches!(
                     saved.status,
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
-                ) && !self
-                    .runtime
-                    .has_ready_receipt(&saved)
+                ) && !runtime
+                    .has_ready_receipt_in(&saved, db.as_ref())
                     .await
                     .map_err(|e| DurableError::Store(e.to_string()))?
                 {
@@ -1000,13 +1016,13 @@ impl PostgresRunSupervisor {
             RecoveryStatus::Stopped => return Ok(record),
             _ => {}
         }
-        let Some(child) = db.load(child_id).await? else {
+        let Some((child, runtime)) = self.inspect_child(&db, child_id).await? else {
             return match status {
                 RecoveryStatus::Runtime(error) => Err(DurableError::Store(error.to_string())),
                 _ => Ok(record),
             };
         };
-        verify(&child)?;
+        verify(&child, &runtime)?;
         match &child.status {
             CheckpointStatus::Completed
                 if child.completed

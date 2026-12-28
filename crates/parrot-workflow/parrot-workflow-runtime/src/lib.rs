@@ -318,6 +318,12 @@ impl TimerNode {
 
 #[async_trait]
 impl NodeExecutor for TimerNode {
+    fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
+        self.timer_store
+            .as_ref()
+            .map(|_| format!("{}:timer:{}", context.run_id, node.id))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,

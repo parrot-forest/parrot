@@ -101,14 +101,11 @@ impl PostgresAtomicDurableStore {
             .ok_or(DurableError::Conflict)
     }
 
-    // This backend clone is scoped to exactly one leased recovery. Neither
-    // public reads nor a later owner may inherit its verified prefix.
-    pub(in crate::postgres) async fn recovery_view(
-        &mut self,
+    async fn compact_header(
+        &self,
         run: &str,
-        runtime: &InlineRuntime,
         page_size: usize,
-    ) -> Result<Option<(RunCheckpoint, InlineRuntime)>, DurableError> {
+    ) -> Result<Option<(RunCheckpoint, History)>, DurableError> {
         self.check_run(run)?;
         if self.window.is_some()
             || !(1..=SEGMENT_SIZE).contains(&page_size)
@@ -131,9 +128,16 @@ impl PostgresAtomicDurableStore {
             row.try_get("fencing_token").map_err(sql_error)?,
             "checkpoint fencing token",
         )?;
-        let reference = reference.ok_or(DurableError::Conflict)?;
-        let mut index =
-            RecoveryHistory::new(runtime, &cp).map_err(|e| DurableError::Store(e.to_string()))?;
+        Ok(Some((cp, reference.ok_or(DurableError::Conflict)?)))
+    }
+
+    async fn verify_pages(
+        &self,
+        run: &str,
+        page_size: usize,
+        reference: &History,
+        mut index: Option<&mut RecoveryHistory>,
+    ) -> Result<Sha256, DurableError> {
         let mut digest = Sha256::new();
         digest.update(b"[");
         let mut cursor = EventCursor {
@@ -150,10 +154,12 @@ impl PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             }
             append(&mut digest, cursor.offset, &page.events)?;
-            for event in page.events {
-                index
-                    .push(event)
-                    .map_err(|e| DurableError::Store(e.to_string()))?;
+            if let Some(ref mut index) = index {
+                for event in page.events {
+                    index
+                        .push(event)
+                        .map_err(|e| DurableError::Store(e.to_string()))?;
+                }
             }
             if end == reference.count {
                 break;
@@ -163,6 +169,40 @@ impl PostgresAtomicDurableStore {
         if digest.clone().chain_update(b"]").finalize()[..] != reference.sha256 {
             return Err(DurableError::Conflict);
         }
+        Ok(digest)
+    }
+
+    /// The child deployment cannot evaluate a parent's graph. Verify its
+    /// entire event prefix, retaining only the header for the relationship.
+    pub(in crate::postgres) async fn parent_header(
+        &self,
+        run: &str,
+        page_size: usize,
+    ) -> Result<RunCheckpoint, DurableError> {
+        let (cp, reference) = self
+            .compact_header(run, page_size)
+            .await?
+            .ok_or(DurableError::Conflict)?;
+        self.verify_pages(run, page_size, &reference, None).await?;
+        Ok(cp)
+    }
+
+    // This backend clone is scoped to exactly one leased recovery. Neither
+    // public reads nor a later owner may inherit its verified prefix.
+    pub(in crate::postgres) async fn recovery_view(
+        &mut self,
+        run: &str,
+        runtime: &InlineRuntime,
+        page_size: usize,
+    ) -> Result<Option<(RunCheckpoint, InlineRuntime)>, DurableError> {
+        let Some((mut cp, reference)) = self.compact_header(run, page_size).await? else {
+            return Ok(None);
+        };
+        let mut index =
+            RecoveryHistory::new(runtime, &cp).map_err(|e| DurableError::Store(e.to_string()))?;
+        let digest = self
+            .verify_pages(run, page_size, &reference, Some(&mut index))
+            .await?;
         let runtime = index
             .finish(&mut cp, reference.count)
             .map_err(|e| DurableError::Store(e.to_string()))?;
