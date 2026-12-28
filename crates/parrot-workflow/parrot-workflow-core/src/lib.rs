@@ -422,8 +422,38 @@ pub enum SubflowCompletionCommand {
     },
 }
 
+/// Persisted together with the parent relationship before a worker may start.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubflowStart {
+    pub parent: parrot_orchestration_core::NodeContext,
+    pub flow: FlowDefinition,
+    pub input: OrchestrationValue,
+}
+
+impl SubflowStart {
+    pub fn budget(&self) -> parrot_orchestration_core::BudgetSnapshot {
+        let mut budget = self.parent.budget.clone();
+        budget.release_concurrency();
+        budget.max_steps = budget.steps_remaining().min(self.flow.policies.max_steps);
+        budget.consumed_steps = 0;
+        budget.max_wall_time_ms = budget
+            .max_wall_time_ms
+            .saturating_sub(budget.consumed_wall_time_ms)
+            .min(self.flow.policies.max_wall_time_ms);
+        budget.consumed_wall_time_ms = 0;
+        budget
+    }
+}
+
 #[async_trait]
 pub trait SubflowStore: Send + Sync {
+    async fn schedule(
+        &self,
+        _record: SubflowRecord,
+        _start: SubflowStart,
+    ) -> Result<SubflowRecord, String> {
+        Err("store does not support independently scheduled subflows".into())
+    }
     /// A shared adapter must verify its namespace before reading a child.
     fn validate_parent(
         &self,

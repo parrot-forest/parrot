@@ -528,6 +528,7 @@ impl HumanTaskNode {
 }
 
 pub struct SubflowNode {
+    independent: bool,
     receipt: OnceLock<(ResourceCost, Option<u32>)>,
     runtime: Arc<WorkflowRuntime>,
     relationships: Option<Arc<dyn SubflowStore>>,
@@ -537,6 +538,7 @@ pub struct SubflowNode {
 impl SubflowNode {
     pub fn new(runtime: Arc<WorkflowRuntime>) -> Self {
         Self {
+            independent: false,
             receipt: OnceLock::new(),
             runtime,
             relationships: None,
@@ -545,6 +547,14 @@ impl SubflowNode {
     }
 
     pub fn with_relationship_store(mut self, store: Arc<dyn SubflowStore>) -> Self {
+        self.independent = false;
+        self.relationships = Some(store);
+        self
+    }
+
+    /// A separate worker owns the child. No child code executes in the parent.
+    pub fn with_independent_store(mut self, store: Arc<dyn SubflowStore>) -> Self {
+        self.independent = true;
         self.relationships = Some(store);
         self
     }
@@ -567,10 +577,12 @@ impl NodeExecutor for SubflowNode {
     ) -> Result<Option<NodeOutcome>, RuntimeError> {
         let operation = format!("{}/subflow/{}", ctx.run_id, ctx.node_id);
         Ok(match self.resolution_proof(node, ctx, &operation).await? {
-            ResolutionProof::Ready(output) => Some(NodeOutcome::Completed {
-                output,
-                state_patch: None,
-            }),
+            ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. } => {
+                Some(NodeOutcome::Completed {
+                    output,
+                    state_patch: None,
+                })
+            }
             ResolutionProof::Pending => Some(NodeOutcome::Unknown {
                 operation_id: operation,
                 reason: "child receipt pending".into(),
@@ -608,12 +620,22 @@ impl NodeExecutor for SubflowNode {
             return Err(RuntimeError::InvalidInput("wrong child receipt".into()));
         }
         match (record.status, record.result, record.error) {
-            (SubflowStatus::Completed, Some(output), None) => Ok(ResolutionProof::Ready(output)),
+            (SubflowStatus::Completed, Some(output), None) => {
+                Ok(match (record.usage, record.child_steps) {
+                    (Some(usage), Some(steps)) => ResolutionProof::Metered {
+                        output,
+                        usage,
+                        steps,
+                    },
+                    _ => ResolutionProof::Ready(output),
+                })
+            }
             _ => Ok(ResolutionProof::Pending),
         }
     }
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         Some(Arc::new(Self {
+            independent: self.independent,
             receipt: OnceLock::new(),
             runtime: self.runtime.clone(),
             relationships: self.relationships.clone(),
@@ -681,6 +703,23 @@ impl NodeExecutor for SubflowNode {
             usage: None,
         };
         if let Some(store) = &self.relationships {
+            if self.independent {
+                if cancellation.is_cancelled() {
+                    return Err(NodeError::Cancelled);
+                }
+                let start = parrot_workflow_core::SubflowStart {
+                    parent: context.clone(),
+                    flow: child_runtime.inline_runtime().flow().clone(),
+                    input: child_input,
+                };
+                return match store.schedule(relationship, start).await {
+                    Ok(record) => self.recover_existing(record, &context, child_run_id),
+                    Err(reason) => Ok(NodeOutcome::Unknown {
+                        operation_id: child_run_id,
+                        reason,
+                    }),
+                };
+            }
             let (record, acquired) = store
                 .claim_start(relationship.clone())
                 .await
@@ -828,6 +867,12 @@ impl SubflowNode {
                     return Err(NodeError::Failed(
                         "running subflow record has inconsistent terminal fields".into(),
                     ));
+                }
+                if self.independent {
+                    return Ok(NodeOutcome::Waiting(WaitHandle {
+                        key: child_run_id,
+                        reason: "awaiting independent child".into(),
+                    }));
                 }
                 Ok(NodeOutcome::Unknown {
                     operation_id: child_run_id,

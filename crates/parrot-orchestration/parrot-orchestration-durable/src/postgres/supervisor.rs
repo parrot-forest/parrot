@@ -46,6 +46,8 @@ pub struct PostgresRunSupervisor {
     runtime: InlineRuntime,
     policy: SupervisorPolicy,
     after: String,
+    after_child: (String, String),
+    bound_run: Option<String>,
 }
 
 impl PostgresRunSupervisor {
@@ -71,7 +73,22 @@ impl PostgresRunSupervisor {
             runtime,
             policy,
             after: String::new(),
+            after_child: Default::default(),
+            bound_run: None,
         })
+    }
+
+    /// Restrict scans and direct commands when a node owns a run-scoped store.
+    pub fn for_run(mut self, run_id: &str) -> Result<Self, DurableError> {
+        if run_id.trim().is_empty() || !self.accepts(run_id) {
+            return Err(DurableError::Conflict);
+        }
+        self.bound_run = Some(run_id.to_owned());
+        Ok(self)
+    }
+
+    fn accepts(&self, id: &str) -> bool {
+        self.bound_run.as_deref().is_none_or(|bound| bound == id)
     }
 
     fn backend(&self, id: &str, signal: &CancellationHandle) -> Arc<PostgresAtomicDurableStore> {
@@ -99,7 +116,11 @@ impl PostgresRunSupervisor {
         cancel: &CancellationHandle,
         stop: &CancellationHandle,
     ) -> RecoveryStatus {
-        if id.trim().is_empty() || context.tenant_id != self.tenant || context.fencing_token != 0 {
+        if !self.accepts(id)
+            || id.trim().is_empty()
+            || context.tenant_id != self.tenant
+            || context.fencing_token != 0
+        {
             return RecoveryStatus::Storage(DurableError::Conflict);
         }
         if stop.is_cancelled() {
@@ -173,6 +194,7 @@ impl PostgresRunSupervisor {
               where r.application_id=$1 and r.runtime_id=$2 and r.tenant_id=$3
                 and r.run_id collate \"C\">$5 and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
                 and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
+                and ($9::text is null or r.run_id=$9)
                 and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
                   or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown') and exists(
                     select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
@@ -180,7 +202,7 @@ impl PostgresRunSupervisor {
                     e.application_id=r.application_id and e.runtime_id=r.runtime_id
                     and e.tenant_id=r.tenant_id and e.run_id=r.run_id and e.resumable
                     and ((e.kind='approval' and e.object_id=a#>>'{outcome,Waiting,wait,key}')
-                      or (e.kind='subflow' and e.object_id=a#>>'{outcome,Unknown,operation_id}'))))
+                      or (e.kind='subflow' and e.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}')))))
                   or (r.checkpoint->>'status'='Paused' and exists(
                     select 1 from orchestration_run_commands c where c.application_id=r.application_id
                     and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
@@ -189,6 +211,7 @@ impl PostgresRunSupervisor {
             .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
             .bind(RUN_LEASE_PREFIX).bind(&self.after).bind(&self.runtime.flow().id)
             .bind(self.runtime.flow().version.to_string()).bind(i64::from(self.policy.page_size))
+            .bind(self.bound_run.as_deref())
             .fetch_all(&self.pool).await.map_err(sql_error)?;
         let last_page = candidates.len() < self.policy.page_size as usize;
         let mut reports = Vec::with_capacity(candidates.len());
@@ -276,7 +299,7 @@ impl PostgresRunSupervisor {
         action: Action,
         stop: &CancellationHandle,
     ) -> RecoveryStatus {
-        if revision <= 0 || id.trim().is_empty() {
+        if !self.accepts(id) || revision <= 0 || id.trim().is_empty() {
             return RecoveryStatus::Storage(DurableError::Conflict);
         }
         if stop.is_cancelled() {
@@ -457,5 +480,279 @@ fn outcome(result: Result<RunResult, RuntimeError>) -> RecoveryStatus {
     match result {
         Ok(result) => RecoveryStatus::Completed(Box::new(result)),
         Err(e) => RecoveryStatus::Runtime(e),
+    }
+}
+
+impl PostgresRunSupervisor {
+    /// Scan committed parent waits in key order. The cursor is only an
+    /// optimization: the child lease and terminal receipt provide exclusion.
+    pub async fn recover_subflow_page(
+        &mut self,
+        stop: &CancellationHandle,
+    ) -> Result<Vec<parrot_workflow_core::SubflowRecord>, DurableError> {
+        if stop.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let rows=sqlx::query_as::<_,(String,String)>(
+            "select c.run_id,c.object_id from orchestration_workflow_records c
+             join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+             where c.application_id=$1 and c.runtime_id=$2 and c.tenant_id=$3 and c.kind='subflow'
+             and ($7::text is null or c.object_id=$7)
+             and (c.run_id collate \"C\", c.object_id collate \"C\")>($4,$5)
+             and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
+             and exists(select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                where c.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}'))
+             and not exists(select 1 from orchestration_workflow_receipts e
+                where e.application_id=c.application_id and e.runtime_id=c.runtime_id and e.tenant_id=c.tenant_id
+                and e.run_id=c.run_id and e.kind=c.kind and e.object_id=c.object_id)
+             order by c.run_id collate \"C\",c.object_id collate \"C\" limit $6")
+            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
+            .bind(&self.after_child.0).bind(&self.after_child.1).bind(i64::from(self.policy.page_size))
+            .bind(self.bound_run.as_deref())
+            .fetch_all(&self.pool).await.map_err(sql_error)?;
+        let last = rows.len() < self.policy.page_size as usize;
+        let mut reports = Vec::new();
+        for (parent, child) in rows {
+            if stop.is_cancelled() {
+                return Ok(reports);
+            }
+            self.after_child = (parent.clone(), child.clone());
+            let db = self.backend(&parent, stop);
+            let store = PostgresWorkflowStore::new((*db).clone())?;
+            if matches!(store.child(&child).await.map_err(DurableError::Store)?,Some((_,Some(start))) if start.flow==*self.runtime.flow())
+            {
+                reports.push(self.drive_subflow(&parent, &child, stop).await?);
+            }
+        }
+        if last {
+            self.after_child = Default::default();
+        }
+        Ok(reports)
+    }
+
+    /// Drive this child deployment until explicitly stopped. Parent
+    /// supervisors consume the resulting receipts through their normal scan.
+    pub async fn serve_subflows(&mut self, stop: &CancellationHandle) -> Result<(), DurableError> {
+        loop {
+            self.recover_subflow_page(stop).await?;
+            tokio::select! {
+                _=stop.cancelled()=>return Ok(()),
+                _=tokio::time::sleep(Duration::from_millis(self.policy.poll_ms.into()))=>{}
+            }
+        }
+    }
+
+    /// Drive one independently scheduled child using this deployment and its
+    /// normal run lease. A terminal checkpoint is also the recovery source
+    /// when the parent receipt was not written before the worker exited.
+    pub async fn drive_subflow(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        stop: &CancellationHandle,
+    ) -> Result<parrot_workflow_core::SubflowRecord, DurableError> {
+        use parrot_orchestration_runtime::ActiveNodeOutcome;
+        use parrot_workflow_core::SubflowStatus;
+        use sha2::{Digest, Sha256};
+
+        if !self.accepts(child_id) {
+            return Err(DurableError::Conflict);
+        }
+        let signal = CancellationHandle::new();
+        let parent = self.backend(parent_id, &signal);
+        let store = PostgresWorkflowStore::new((*parent).clone())?;
+        let (mut record, Some(start)) = store
+            .child(child_id)
+            .await
+            .map_err(DurableError::Store)?
+            .ok_or(DurableError::Conflict)?
+        else {
+            return Err(DurableError::Conflict);
+        };
+        if start.flow != *self.runtime.flow()
+            || start.parent.run_id != parent_id
+            || start.parent.tenant_id != self.tenant
+            || start.parent.application_id != self.runtime.application_id()
+            || start.parent.runtime_id != self.runtime.runtime_id()
+        {
+            return Err(DurableError::Conflict);
+        }
+        if record.status != SubflowStatus::Running || stop.is_cancelled() {
+            return Ok(record);
+        }
+        let cp = parent
+            .load(parent_id)
+            .await?
+            .ok_or(DurableError::Conflict)?;
+        if !matches!(
+            cp.status,
+            CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+        ) || !cp.active_nodes.iter().any(|a| {
+            a.context == start.parent
+                && a.node.kind == parrot_workflow_core::SUBFLOW
+                && match &a.outcome {
+                    ActiveNodeOutcome::Waiting { wait } => wait.key == child_id,
+                    ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id == child_id,
+                    _ => false,
+                }
+        }) {
+            return Err(DurableError::Conflict);
+        }
+        let db = self.backend(child_id, &signal);
+        let budget = start.budget();
+        let ctx = &start.parent;
+        let delegated = ctx
+            .capabilities
+            .delegated()
+            .map_err(|_| DurableError::Conflict)?;
+        let mut metadata = ctx.metadata.clone();
+        let identity =
+            Sha256::digest(serde_json::to_vec(&start).map_err(|_| DurableError::Conflict)?);
+        metadata.insert(
+            "parrot.workflow.start".into(),
+            OrchestrationValue::text(format!("{identity:x}")),
+        );
+        let verify = |child: &RunCheckpoint| -> Result<(), DurableError> {
+            let admission = child.admission.as_ref().ok_or(DurableError::Conflict)?;
+            let used = &admission.budget;
+            if child.run_id != child_id
+                || child.flow_id != start.flow.id
+                || child.flow_version != start.flow.version
+                || child.input.as_ref() != Some(&start.input)
+                || child.fencing_token == 0
+                || admission.context.tenant_id != ctx.tenant_id
+                || admission.context.metadata != metadata
+                || admission.context.deadline_unix_ms.is_none()
+                || admission.context.deadline_unix_ms > ctx.deadline_unix_ms
+                || !admission
+                    .context
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|c| c.is_narrower_than(&delegated))
+                || used.max_steps != budget.max_steps
+                || used.max_bytes != budget.max_bytes
+                || used.max_external_calls != budget.max_external_calls
+                || used.max_cost_micros != budget.max_cost_micros
+                || used.max_wall_time_ms != budget.max_wall_time_ms
+                || used.max_concurrency != budget.max_concurrency
+                || used.consumed_steps != child.steps
+                || child.steps > budget.max_steps
+                || used.consumed_cost_micros > used.max_cost_micros
+                || used.consumed_external_calls > used.max_external_calls
+                || used.consumed_bytes > used.max_bytes
+            {
+                return Err(DurableError::Conflict);
+            }
+            Ok(())
+        };
+        let status = match db.load(child_id).await? {
+            None => {
+                self.start(
+                    child_id,
+                    start.input.clone(),
+                    budget.clone(),
+                    RunContextOverrides {
+                        tenant_id: ctx.tenant_id.clone(),
+                        trace: ctx.trace.clone(),
+                        deadline_unix_ms: ctx.deadline_unix_ms,
+                        capabilities: Some(delegated.clone()),
+                        initial_state: Some(ctx.state.value.clone()),
+                        metadata: metadata.clone(),
+                        fencing_token: 0,
+                    },
+                    &signal,
+                    stop,
+                )
+                .await
+            }
+            Some(saved) => {
+                verify(&saved)?;
+                if matches!(
+                    saved.status,
+                    CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+                ) && self
+                    .runtime
+                    .ready_resolution(&saved)
+                    .await
+                    .map_err(|e| DurableError::Store(e.to_string()))?
+                    .is_none()
+                {
+                    return Ok(record);
+                }
+                match saved.status {
+                    CheckpointStatus::Completed
+                    | CheckpointStatus::Cancelled
+                    | CheckpointStatus::Failed { .. } => RecoveryStatus::Superseded,
+                    _ => {
+                        self.advance(
+                            child_id,
+                            i64::try_from(saved.checkpoint_version)
+                                .map_err(|_| DurableError::Conflict)?,
+                            Action::Recover,
+                            stop,
+                        )
+                        .await
+                    }
+                }
+            }
+        };
+        match status {
+            RecoveryStatus::Storage(error) => return Err(error),
+            RecoveryStatus::Stopped => return Ok(record),
+            _ => {}
+        }
+        let Some(child) = db.load(child_id).await? else {
+            return match status {
+                RecoveryStatus::Runtime(error) => Err(DurableError::Store(error.to_string())),
+                _ => Ok(record),
+            };
+        };
+        verify(&child)?;
+        match &child.status {
+            CheckpointStatus::Completed
+                if child.completed
+                    && child.output.is_some()
+                    && child.active_nodes.is_empty()
+                    && child.steps > 0 =>
+            {
+                let used = &child
+                    .admission
+                    .as_ref()
+                    .ok_or(DurableError::Conflict)?
+                    .budget;
+                record.status = SubflowStatus::Completed;
+                record.result = child.output;
+                record.child_steps = Some(child.steps);
+                record.usage = Some(parrot_orchestration_core::ResourceCost {
+                    bytes: used
+                        .consumed_bytes
+                        .checked_sub(budget.consumed_bytes)
+                        .ok_or(DurableError::Conflict)?,
+                    external_calls: used
+                        .consumed_external_calls
+                        .checked_sub(budget.consumed_external_calls)
+                        .ok_or(DurableError::Conflict)?,
+                    cost_micros: used
+                        .consumed_cost_micros
+                        .checked_sub(budget.consumed_cost_micros)
+                        .ok_or(DurableError::Conflict)?,
+                });
+            }
+            CheckpointStatus::Completed => return Err(DurableError::Conflict),
+            CheckpointStatus::Cancelled => {
+                record.status = SubflowStatus::Cancelled;
+                record.error = Some("child cancelled".into());
+            }
+            CheckpointStatus::Failed { error, .. } => {
+                record.status = SubflowStatus::Failed;
+                record.error = Some(format!("{}: {}", error.code, error.message));
+            }
+            _ => return Ok(record),
+        }
+        store
+            .finish_child(record.clone(), Some(&start))
+            .await
+            .map_err(DurableError::Store)?;
+        Ok(record)
     }
 }

@@ -3,6 +3,9 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    /// Unsettled child allocations keyed by the parent's unique step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_reservations: BTreeMap<String, (ResourceCost, u32)>,
     /// Persisted before dispatch. Inactive steps are removed at the next boundary.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub operations: BTreeMap<String, OperationBinding>,
@@ -27,6 +30,47 @@ impl RunAdmission {
         flow: &FlowDefinition,
     ) -> Result<(), RuntimeError> {
         let b = &self.budget;
+        let mut available = b.clone();
+        for (step, (reserved, steps)) in &self.child_reservations {
+            let invalid = || RuntimeError::InvalidInput("invalid child reservation".into());
+            let ctx = &cp
+                .active_nodes
+                .iter()
+                .find(|a| a.context.step_id == *step)
+                .ok_or_else(invalid)?
+                .context;
+            let budget = &ctx.budget;
+            if *steps == 0
+                || budget.max_steps.checked_sub(budget.consumed_steps) != Some(*steps)
+                || budget.max_bytes.checked_sub(budget.consumed_bytes) != Some(reserved.bytes)
+                || budget
+                    .max_cost_micros
+                    .checked_sub(budget.consumed_cost_micros)
+                    != Some(reserved.cost_micros)
+                || budget
+                    .max_external_calls
+                    .checked_sub(budget.consumed_external_calls)
+                    != Some(reserved.external_calls)
+            {
+                return Err(invalid());
+            }
+            available.consumed_steps = available
+                .consumed_steps
+                .checked_sub(*steps)
+                .ok_or_else(invalid)?;
+            available.consumed_bytes = available
+                .consumed_bytes
+                .checked_sub(reserved.bytes)
+                .ok_or_else(invalid)?;
+            available.consumed_external_calls = available
+                .consumed_external_calls
+                .checked_sub(reserved.external_calls)
+                .ok_or_else(invalid)?;
+            available.consumed_cost_micros = available
+                .consumed_cost_micros
+                .checked_sub(reserved.cost_micros)
+                .ok_or_else(invalid)?;
+        }
         for (step, binding) in &self.operations {
             let active = cp
                 .active_nodes
@@ -136,6 +180,7 @@ fn child_limit(node: &NodeSpec) -> Result<Option<u32>, RuntimeError> {
 
 #[derive(Clone)]
 pub(super) struct RunBudget {
+    pub child_reservations: BTreeMap<String, (ResourceCost, u32)>,
     pub operations: BTreeMap<String, OperationBinding>,
     pub start_digest: Option<[u8; 32]>,
     pub budget: BudgetSnapshot,
@@ -145,8 +190,52 @@ pub(super) struct RunBudget {
 }
 
 impl RunBudget {
+    pub fn settle_child(
+        &mut self,
+        ctx: &NodeContext,
+        steps: &mut u32,
+        used: ResourceCost,
+        actual: u32,
+    ) -> Result<(), RuntimeError> {
+        let Some(&(reserved, held)) = self.child_reservations.get(&ctx.step_id) else {
+            // Legacy checkpoints do not prove the allocation. Keep the charge.
+            return Ok(());
+        };
+        let invalid = || RuntimeError::InvalidOutput {
+            node: ctx.node_id.clone(),
+            reason: "invalid child usage receipt".into(),
+        };
+        if actual == 0
+            || actual > held
+            || used.bytes > reserved.bytes
+            || used.external_calls > reserved.external_calls
+            || used.cost_micros > reserved.cost_micros
+        {
+            return Err(invalid());
+        }
+        let mut b = self.budget.clone();
+        let next_steps = steps.checked_sub(held - actual).ok_or_else(invalid)?;
+        b.consumed_bytes = b
+            .consumed_bytes
+            .checked_sub(reserved.bytes - used.bytes)
+            .ok_or_else(invalid)?;
+        b.consumed_external_calls = b
+            .consumed_external_calls
+            .checked_sub(reserved.external_calls - used.external_calls)
+            .ok_or_else(invalid)?;
+        b.consumed_cost_micros = b
+            .consumed_cost_micros
+            .checked_sub(reserved.cost_micros - used.cost_micros)
+            .ok_or_else(invalid)?;
+        self.budget = b;
+        *steps = next_steps;
+        self.child_reservations.remove(&ctx.step_id);
+        Ok(())
+    }
+
     pub fn new(budget: BudgetSnapshot, start: Instant, context: RunContextOverrides) -> Self {
         Self {
+            child_reservations: Default::default(),
             operations: BTreeMap::new(),
             start_digest: None,
             budget,
@@ -165,6 +254,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            child_reservations: self.child_reservations.clone(),
             operations: self.operations.clone(),
             dispatch_revisions: BTreeMap::new(),
             start_digest: self.start_digest,
@@ -229,6 +319,9 @@ impl WaveBudget {
             }
             ctx.budget.consumed_steps = start;
             ctx.budget.max_steps = start + child_steps;
+            self.ledger
+                .child_reservations
+                .insert(ctx.step_id.clone(), (cost, child_steps));
         }
         ctx.budget.active_concurrency = concurrency;
         if delegated || cost.bytes > 0 {
@@ -322,5 +415,95 @@ impl WaveBudget {
         b.consumed_bytes -= reserved.bytes - used.bytes;
         b.consumed_cost_micros -= reserved.cost_micros - used.cost_micros;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_child_settlement_is_atomic_bounded_and_replay_safe() {
+        let mut limits = BudgetSnapshot::new(20, 1000);
+        limits.consumed_bytes = 100;
+        limits.consumed_cost_micros = 100;
+        limits.consumed_external_calls = 10;
+        let mut ledger = RunBudget::new(limits, Instant::now(), Default::default());
+        let ctx = NodeContext {
+            application_id: "app".into(),
+            runtime_id: "rt".into(),
+            tenant_id: "tenant".into(),
+            run_id: "parent".into(),
+            step_id: "one".into(),
+            node_id: "child".into(),
+            flow_version: 1,
+            attempt: 1,
+            state: RunState::new(OrchestrationValue::Null),
+            input: OrchestrationValue::Null,
+            budget: Default::default(),
+            trace: Default::default(),
+            metadata: Default::default(),
+            deadline_unix_ms: None,
+            capabilities: Default::default(),
+        };
+        let reserved = ResourceCost {
+            bytes: 50,
+            cost_micros: 50,
+            external_calls: 5,
+        };
+        for step in ["one", "two"] {
+            ledger.child_reservations.insert(step.into(), (reserved, 9));
+        }
+        let mut steps = 20;
+        let before = ledger.budget.clone();
+        for (count, usage) in [
+            (0, reserved),
+            (10, reserved),
+            (
+                1,
+                ResourceCost {
+                    bytes: 51,
+                    ..reserved
+                },
+            ),
+            (
+                1,
+                ResourceCost {
+                    external_calls: 6,
+                    ..reserved
+                },
+            ),
+            (
+                1,
+                ResourceCost {
+                    cost_micros: 51,
+                    ..reserved
+                },
+            ),
+        ] {
+            assert!(ledger.settle_child(&ctx, &mut steps, usage, count).is_err());
+            assert_eq!(steps, 20);
+            assert_eq!(ledger.child_reservations.len(), 2);
+            assert_eq!(ledger.budget, before);
+        }
+        let usage = ResourceCost {
+            bytes: 2,
+            cost_micros: 4,
+            external_calls: 1,
+        };
+        for _ in 0..2 {
+            ledger.settle_child(&ctx, &mut steps, usage, 1).unwrap();
+            assert_eq!(steps, 12);
+            assert_eq!(ledger.child_reservations.len(), 1);
+            assert_eq!(ledger.budget.consumed_cost_micros, 54);
+            assert_eq!(ledger.budget.consumed_bytes, 52);
+            assert_eq!(ledger.budget.consumed_external_calls, 6);
+        }
+        let mut old = serde_json::to_value(ledger.checkpoint(steps)).unwrap();
+        old.as_object_mut().unwrap().remove("child_reservations");
+        assert!(serde_json::from_value::<RunAdmission>(old)
+            .unwrap()
+            .child_reservations
+            .is_empty());
     }
 }

@@ -561,7 +561,10 @@ async fn supervised_workflow_receipt_after_process_exit() {
             "{reports:?}"
         );
         assert!(successor.recover_page(&stop).await.unwrap().is_empty());
-        assert!(next.load("run-1").await.unwrap().unwrap().completed);
+        let restored = next.load("run-1").await.unwrap().unwrap();
+        assert!(restored.completed);
+        assert_eq!(restored.steps, if subflow { 2 } else { 1 });
+        assert_eq!(restored.admission.unwrap().budget.consumed_bytes, 0);
     }
 }
 
@@ -666,4 +669,261 @@ async fn duplicate_operation_rolls_back_and_cancelled_task_does_not_wake() {
     )
     .await
     .unwrap();
+}
+
+fn independent(
+    db: &PostgresAtomicDurableStore,
+) -> (
+    PostgresRunSupervisor,
+    PostgresRunSupervisor,
+    PostgresAtomicDurableStore,
+) {
+    let ns = db.namespace();
+    let mut child_ns = ns.clone();
+    child_ns.run_id = child().child_run_id;
+    let child_db = PostgresAtomicDurableStore::new(db.pool().clone(), child_ns);
+    let child_store = Workflow::new(child_db.clone()).unwrap();
+    let parent_store = Workflow::new(db.clone()).unwrap();
+    let mut task = review();
+    for (key, amount) in [("bytes", 7), ("external_calls", 1), ("cost_micros", 13)] {
+        task.metadata.insert(
+            format!("parrot.budget.{key}"),
+            OrchestrationValue::Integer(amount),
+        );
+    }
+    let mut child_flow = flow(task);
+    child_flow.id = "approvals".into();
+    let registry =
+        || NodeRegistry::default().with_executor(HUMAN_TASK, Arc::new(human(child_store.clone())));
+    let deployed = WorkflowRuntime::new(
+        WorkflowDefinition {
+            id: "approvals".into(),
+            version: 1,
+            flow: child_flow,
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        },
+        registry(),
+    )
+    .unwrap();
+    let child_runtime = InlineRuntime::new(
+        &ns.application_id,
+        "runtime",
+        deployed.inline_runtime().flow().clone(),
+        registry(),
+    )
+    .unwrap();
+    let parent_node =
+        SubflowNode::new(Arc::new(deployed)).with_independent_store(Arc::new(parent_store));
+    let mut spec = review();
+    spec.kind = SUBFLOW.into();
+    spec.id = "order".into();
+    let parent_runtime = InlineRuntime::new(
+        &ns.application_id,
+        "runtime",
+        flow(spec),
+        NodeRegistry::default().with_executor(SUBFLOW, Arc::new(parent_node)),
+    )
+    .unwrap();
+    let supervisor = |runtime| {
+        PostgresRunSupervisor::new(
+            db.pool().clone(),
+            "tenant-a",
+            runtime,
+            SupervisorPolicy {
+                owner: uuid::Uuid::new_v4().to_string(),
+                lease_ms: 2000,
+                poll_ms: 20,
+                page_size: 10,
+                parallel: false,
+            },
+        )
+        .unwrap()
+    };
+    (
+        supervisor(parent_runtime).for_run(&ns.run_id).unwrap(),
+        supervisor(child_runtime),
+        child_db,
+    )
+}
+
+#[tokio::test]
+async fn independent_approval_is_scheduled_once_and_settled_after_handoff() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace();
+    let (mut parent, worker, child_db) = independent(&base);
+    let id = child().child_run_id;
+    let stop = CancellationHandle::new();
+    let input = OrchestrationValue::text("order");
+    let mut budget = BudgetSnapshot::new(20, 60000);
+    budget.max_bytes = 100;
+    budget.max_external_calls = 5;
+    budget.max_cost_micros = 100;
+    let started = parent
+        .start(
+            "run-1",
+            input.clone(),
+            budget,
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            started,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{started:?}"
+    );
+    assert!(child_db.load(&id).await.unwrap().is_none());
+    let (_, unrelated, _) = independent(&base);
+    let mut unrelated = unrelated.for_run("other/subflow/order").unwrap();
+    assert!(unrelated
+        .recover_subflow_page(&stop)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(unrelated.drive_subflow("run-1", &id, &stop).await.is_err());
+    assert!(child_db.load(&id).await.unwrap().is_none());
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let other = PostgresAtomicDurableStore::new(pool, ns.clone());
+    let (_, mut successor, _) = independent(&other);
+    assert!(parent.drive_subflow("run-1", &id, &stop).await.is_err());
+    let (left, right) = tokio::join!(
+        worker.drive_subflow("run-1", &id, &stop),
+        successor.drive_subflow("run-1", &id, &stop)
+    );
+    assert_eq!(left.unwrap().status, SubflowStatus::Running);
+    assert_eq!(right.unwrap().status, SubflowStatus::Running);
+    assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+    let waiting = child_db.load(&id).await.unwrap().unwrap();
+    assert!(
+        matches!(waiting.status, CheckpointStatus::Waiting { .. }),
+        "{waiting:?}"
+    );
+    let mut fake = SubflowStore::get(&Workflow::new(base.clone()).unwrap(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    fake.status = SubflowStatus::Completed;
+    fake.result = Some(input.clone());
+    assert!(Workflow::new(base.clone())
+        .unwrap()
+        .update(fake)
+        .await
+        .is_err());
+    let approved = OrchestrationValue::text("released");
+    Workflow::new(child_db.clone())
+        .unwrap()
+        .complete(
+            "approve",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Approve {
+                output: approved.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    // Finish the child, then lose the worker before the parent receipt is written.
+    let results = successor.recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&results[0].status, RecoveryStatus::Completed(r) if r.output==approved),
+        "{results:?}"
+    );
+    drop(successor);
+    let (_, mut next, _) = independent(&base);
+    let mut page = next.recover_subflow_page(&stop).await.unwrap();
+    assert_eq!(page.len(), 1);
+    let receipt = page.pop().unwrap();
+    assert!(next.recover_subflow_page(&stop).await.unwrap().is_empty());
+    assert_eq!(receipt.result, Some(approved.clone()));
+    assert_eq!(receipt.child_steps, Some(1));
+    assert_eq!(receipt.usage.as_ref().unwrap().bytes, 7);
+    assert_eq!(
+        next.drive_subflow("run-1", &id, &stop).await.unwrap(),
+        receipt
+    );
+    let results = parent.recover_page(&stop).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(
+        matches!(&results[0].status,RecoveryStatus::Completed(r) if r.output==approved),
+        "{results:?}"
+    );
+    let done = base.load("run-1").await.unwrap().unwrap();
+    let admission = done.admission.unwrap();
+    assert!(admission.child_reservations.is_empty());
+    assert_eq!(admission.budget.consumed_steps, 2);
+    assert_eq!(admission.budget.consumed_bytes, 7);
+    assert_eq!(admission.budget.consumed_cost_micros, 13);
+    assert_eq!(admission.budget.consumed_external_calls, 1);
+    assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn independent_service_discovers_child_and_resumes_after_approval() {
+    use tokio::time::{sleep, timeout, Duration};
+    let Some(base) = store().await else { return };
+    let (mut parent, mut worker, child_db) = independent(&base);
+    worker = worker.for_run(&child_db.namespace().run_id).unwrap();
+    let stop = CancellationHandle::new();
+    let started = parent
+        .start(
+            "run-1",
+            OrchestrationValue::text("order"),
+            BudgetSnapshot::new(20, 60_000),
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            started,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{started:?}"
+    );
+    let signal = stop.clone();
+    let task = tokio::spawn(async move { worker.serve_subflows(&signal).await });
+    let (send, mut reports) = tokio::sync::mpsc::channel(2);
+    let signal = stop.clone();
+    let controller = tokio::spawn(async move { parent.serve(&signal, send).await });
+    let store = Workflow::new(child_db.clone()).unwrap();
+    timeout(Duration::from_secs(5),async{
+        while HumanTaskStore::get(&store,"approve").await.unwrap().is_none(){
+            sleep(Duration::from_millis(10)).await;
+        }
+        store.complete_once("approve","tenant-a","alice",0,
+            HumanTaskDecision::Approve{output:OrchestrationValue::text("approved")},"payment").await.unwrap();
+        let report=reports.recv().await.unwrap();
+        assert!(matches!(report.status,RecoveryStatus::Completed(ref r) if r.steps==2 && r.output==OrchestrationValue::text("approved")),"{report:?}");
+    }).await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    controller.await.unwrap().unwrap();
+    assert!(
+        child_db
+            .load(&child().child_run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .completed
+    );
 }

@@ -106,6 +106,11 @@ pub enum ResolutionProof {
     External,
     Pending,
     Ready(OrchestrationValue),
+    Metered {
+        output: OrchestrationValue,
+        usage: ResourceCost,
+        steps: u32,
+    },
 }
 
 #[async_trait]
@@ -2526,6 +2531,9 @@ fn make_checkpoint(
 ) -> RunCheckpoint {
     let mut snapshot = admission.checkpoint(steps);
     snapshot
+        .child_reservations
+        .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
+    snapshot
         .operations
         .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
     RunCheckpoint {
@@ -4773,9 +4781,10 @@ impl InlineRuntime {
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
-            if let ResolutionProof::Ready(output) = executor
-                .resolution_proof(&active.node, ctx, operation)
-                .await?
+            if let ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. } =
+                executor
+                    .resolution_proof(&active.node, ctx, operation)
+                    .await?
             {
                 return Ok(Some((operation.clone(), output)));
             }
@@ -5065,6 +5074,9 @@ impl InlineRuntime {
             .and_then(|cp| cp.admission.as_ref())
         {
             admission.operations.clone_from(&saved.operations);
+            admission
+                .child_reservations
+                .clone_from(&saved.child_reservations);
         }
         let mut pending = initial_checkpoint
             .as_ref()
@@ -5199,6 +5211,13 @@ impl InlineRuntime {
             {
                 ResolutionProof::External => {}
                 ResolutionProof::Ready(value) if value == resolved_output => {}
+                ResolutionProof::Metered {
+                    output,
+                    usage,
+                    steps: actual,
+                } if output == resolved_output => {
+                    admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                }
                 _ => {
                     return Err(RuntimeError::NodeFailed {
                         node: active.node.id.clone(),
@@ -5397,6 +5416,7 @@ impl InlineRuntime {
             let recovering = recovered.is_some();
             if !recovering {
                 admission.operations.clear();
+                admission.child_reservations.clear();
             }
             let mut outcomes = if let Some(mut outcomes) = recovered.take() {
                 // Legacy active records may predate per-node deadlines. Bind
@@ -5410,6 +5430,27 @@ impl InlineRuntime {
                 let mut retry = Vec::new();
                 let mut causes = Vec::new();
                 let mut indices = Vec::new();
+                for (node, ctx, outcome, executor) in outcomes.iter().flatten() {
+                    if let NodeOutcome::Completed { output, .. } = outcome {
+                        if admission.child_reservations.contains_key(&ctx.step_id) {
+                            if let Some(id) = executor.interrupted_operation_id(node, ctx) {
+                                if let ResolutionProof::Metered {
+                                    output: proof,
+                                    usage,
+                                    steps: actual,
+                                } = executor.resolution_proof(node, ctx, &id).await?
+                                {
+                                    if &proof != output {
+                                        return Err(RuntimeError::InvalidInput(
+                                            "child recovery receipt mismatch".into(),
+                                        ));
+                                    }
+                                    admission.settle_child(ctx, &mut steps, usage, actual)?;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (i, entry) in outcomes.iter().enumerate() {
                     if let Ok((node, ctx, NodeOutcome::Failed(failure), executor)) = entry {
                         if failure.retryable
@@ -6174,10 +6215,18 @@ impl InlineRuntime {
         }
         validation?;
         let usage = ResourceCost {
-            bytes: admission.budget.consumed_bytes - resources.consumed_bytes,
-            external_calls: admission.budget.consumed_external_calls
-                - resources.consumed_external_calls,
-            cost_micros: admission.budget.consumed_cost_micros - resources.consumed_cost_micros,
+            bytes: admission
+                .budget
+                .consumed_bytes
+                .saturating_sub(resources.consumed_bytes),
+            external_calls: admission
+                .budget
+                .consumed_external_calls
+                .saturating_sub(resources.consumed_external_calls),
+            cost_micros: admission
+                .budget
+                .consumed_cost_micros
+                .saturating_sub(resources.consumed_cost_micros),
         };
         Ok((
             RunResult {
@@ -6456,6 +6505,7 @@ impl InlineRuntime {
                     Ok(Attempt::Break(value)) => {
                         let settled = if let NodeOutcome::Completed { output, .. } = &value {
                             let used = executor.usage(node, &context, output, reserved);
+                            budget.ledger.child_reservations.remove(&context.step_id);
                             budget.settle(
                                 &node.id,
                                 reserved,

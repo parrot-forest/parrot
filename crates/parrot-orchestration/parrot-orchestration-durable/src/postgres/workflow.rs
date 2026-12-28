@@ -2,6 +2,7 @@
 //! same application, runtime, tenant and parent run.
 use super::*;
 use parrot_orchestration_core::{NodeContext, SchemaDescriptor, SchemaRegistry};
+use parrot_workflow_core::SubflowStart;
 use parrot_workflow_core::{
     activity::ActivityKey, compensation::*, CompensationEntry, CompensationRegistration,
     CompensationRunRecord, CompensationRunStatus, CompensationStack, CompensationStateStore,
@@ -525,6 +526,14 @@ impl PostgresWorkflowStore {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Child {
+    #[serde(flatten)]
+    record: SubflowRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<SubflowStart>,
+}
+
 fn same_parent(a: &SubflowRecord, b: &SubflowRecord) -> Result<(), String> {
     if a.parent_node_id != b.parent_node_id
         || a.parent_run_id != b.parent_run_id
@@ -537,6 +546,41 @@ fn same_parent(a: &SubflowRecord, b: &SubflowRecord) -> Result<(), String> {
 
 #[async_trait]
 impl SubflowStore for PostgresWorkflowStore {
+    async fn schedule(
+        &self,
+        record: SubflowRecord,
+        start: SubflowStart,
+    ) -> Result<SubflowRecord, String> {
+        self.validate_parent(&start.parent)?;
+        let id = record.child_run_id.clone();
+        self.check_child(&id, &record, None)?;
+        if start.parent.node_id != record.parent_node_id
+            || start.parent.state.version != record.parent_budget_version
+            || id != format!("{}/subflow/{}", start.parent.run_id, start.parent.node_id)
+            || start.parent.step_id.is_empty()
+            || start.parent.deadline_unix_ms.is_none()
+            || start.budget().max_steps == 0
+        {
+            return Err("invalid child start".into());
+        }
+        start.flow.validate().map_err(db)?;
+        self.change::<Child, _>("subflow", &id, |row, receipt, _| {
+            if let Some(old) = row {
+                self.check_child(&id, &old.record, receipt.as_ref())?;
+                same_parent(&old.record, &record)?;
+                if old.start.as_ref() != Some(&start) {
+                    return Err("child start conflict".into());
+                }
+                return Ok(old.record.clone());
+            }
+            *row = Some(Child {
+                record: record.clone(),
+                start: Some(start),
+            });
+            Ok(record)
+        })
+        .await
+    }
     fn validate_parent(&self, ctx: &NodeContext) -> Result<(), String> {
         self.scope(
             &ctx.application_id,
@@ -548,21 +592,42 @@ impl SubflowStore for PostgresWorkflowStore {
     async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
         let id = record.child_run_id.clone();
         self.check_child(&id, &record, None)?;
-        self.change::<SubflowRecord, _>("subflow", &id, |row, receipt, _| {
+        self.change::<Child, _>("subflow", &id, |row, receipt, _| {
             if let Some(old) = row {
-                self.check_child(&id, old, receipt.as_ref())?;
-                same_parent(old, &record)?;
-                return Ok((old.clone(), false));
+                self.check_child(&id, &old.record, receipt.as_ref())?;
+                same_parent(&old.record, &record)?;
+                return Ok((old.record.clone(), false));
             }
-            *row = Some(record.clone());
+            *row = Some(Child {
+                record: record.clone(),
+                start: None,
+            });
             Ok((record, true))
         })
         .await
     }
     async fn update(&self, record: SubflowRecord) -> Result<(), String> {
+        self.finish_child(record, None).await
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<SubflowRecord>, String> {
+        Ok(self.child(id).await?.map(|(record, _)| record))
+    }
+}
+
+impl PostgresWorkflowStore {
+    pub(super) async fn finish_child(
+        &self,
+        record: SubflowRecord,
+        start: Option<&SubflowStart>,
+    ) -> Result<(), String> {
         let id = record.child_run_id.clone();
-        self.change::<SubflowRecord, _>("subflow", &id, |row, receipt, _| {
-            let old = row.as_ref().ok_or("subflow child not admitted")?;
+        self.change::<Child, _>("subflow", &id, |row, receipt, _| {
+            let child = row.as_mut().ok_or("subflow child not admitted")?;
+            if child.start.as_ref() != start {
+                return Err("child start receipt mismatch".into());
+            }
+            let old = &child.record;
             self.check_child(&id, old, receipt.as_ref())?;
             same_parent(old, &record)?;
             if old == &record {
@@ -573,17 +638,20 @@ impl SubflowStore for PostgresWorkflowStore {
             }
             *receipt = Some(WorkflowReceipt::Subflow(record.clone()));
             self.check_child(&id, &record, receipt.as_ref())?;
-            *row = Some(record);
+            child.record = record;
             Ok(())
         })
         .await
     }
-    async fn get(&self, id: &str) -> Result<Option<SubflowRecord>, String> {
-        self.change::<SubflowRecord, _>("subflow", id, |row, receipt, _| {
+    pub(super) async fn child(
+        &self,
+        id: &str,
+    ) -> Result<Option<(SubflowRecord, Option<SubflowStart>)>, String> {
+        self.change::<Child, _>("subflow", id, |row, receipt, _| {
             if let Some(child) = row {
-                self.check_child(id, child, receipt.as_ref())?;
+                self.check_child(id, &child.record, receipt.as_ref())?;
             }
-            Ok(row.clone())
+            Ok(row.as_ref().map(|c| (c.record.clone(), c.start.clone())))
         })
         .await
     }
