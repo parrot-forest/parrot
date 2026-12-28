@@ -3,6 +3,9 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    /// Immutable resource and deadline bounds for locally queued attempts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dispatch_queue: BTreeMap<String, DispatchTicket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joins: Option<JoinState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,29 @@ impl RunAdmission {
         flow: &FlowDefinition,
     ) -> Result<(), RuntimeError> {
         let b = &self.budget;
+        if !self.dispatch_queue.is_empty() {
+            let bad = || RuntimeError::InvalidInput("invalid dispatch queue".into());
+            if !matches!(cp.status, CheckpointStatus::InFlight { .. })
+                || self.dispatch_queue.len() != cp.active_nodes.len()
+            {
+                return Err(bad());
+            }
+            for (pos, active) in cp.active_nodes.iter().enumerate() {
+                let ctx = &active.context;
+                let item = self.dispatch_queue.get(&ctx.step_id).ok_or_else(bad)?;
+                if item.position as usize != pos
+                    || item.attempt != ctx.attempt
+                    || item.expires_unix_ms == 0
+                    || item.reserved.bytes > b.max_bytes
+                    || item.reserved.external_calls > b.max_external_calls
+                    || item.reserved.cost_micros > b.max_cost_micros
+                    || item.child_steps > b.max_steps
+                    || !self.dispatch_revisions.contains_key(&ctx.step_id)
+                {
+                    return Err(bad());
+                }
+            }
+        }
         let mut available = b.clone();
         for (step, (reserved, steps)) in &self.child_reservations {
             let invalid = || RuntimeError::InvalidInput("invalid child reservation".into());
@@ -289,6 +315,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            dispatch_queue: BTreeMap::new(),
             joins: None,
             loops: None,
             deployment_digest: self.deployment_digest,
@@ -428,6 +455,9 @@ impl WaveBudget {
                 admission
                     .dispatch_revisions
                     .clone_from(&previous.dispatch_revisions);
+                admission
+                    .dispatch_queue
+                    .clone_from(&previous.dispatch_queue);
             }
             let next = self.revision.saturating_add(u64::from(self.dirty));
             for step in self.staged_steps.drain(..) {
@@ -462,11 +492,29 @@ impl WaveBudget {
                 reason: "usage exceeds reservation".into(),
             });
         }
-        self.steps -= child_steps - actual;
-        let b = &mut self.ledger.budget;
-        b.consumed_external_calls -= reserved.external_calls - used.external_calls;
-        b.consumed_bytes -= reserved.bytes - used.bytes;
-        b.consumed_cost_micros -= reserved.cost_micros - used.cost_micros;
+        let invalid = || RuntimeError::InvalidOutput {
+            node: node.into(),
+            reason: "refund exceeds outstanding reservation".into(),
+        };
+        let steps = self
+            .steps
+            .checked_sub(child_steps - actual)
+            .ok_or_else(invalid)?;
+        let mut b = self.ledger.budget.clone();
+        b.consumed_external_calls = b
+            .consumed_external_calls
+            .checked_sub(reserved.external_calls - used.external_calls)
+            .ok_or_else(invalid)?;
+        b.consumed_bytes = b
+            .consumed_bytes
+            .checked_sub(reserved.bytes - used.bytes)
+            .ok_or_else(invalid)?;
+        b.consumed_cost_micros = b
+            .consumed_cost_micros
+            .checked_sub(reserved.cost_micros - used.cost_micros)
+            .ok_or_else(invalid)?;
+        self.steps = steps;
+        self.ledger.budget = b;
         Ok(())
     }
 }

@@ -151,6 +151,9 @@ impl PostgresRunSupervisor {
             ),
         );
         backend.control = Some(signal.clone());
+        backend.local_dispatch = self.production.is_some()
+            && self.runtime.concurrency_policy().is_some()
+            && self.runtime.uses_local_receipts();
         Arc::new(backend)
     }
 

@@ -15,7 +15,9 @@ pub use authority::{
 };
 mod command_journal;
 mod concurrency;
+mod node_queue;
 pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
+pub use node_queue::{DispatchQueue, DispatchReceipt, DispatchState, DispatchTicket};
 mod deployment;
 pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
@@ -616,6 +618,10 @@ impl RunCheckpoint {
 
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
+    /// Participating stores persist the dispatch tickets with the checkpoint.
+    fn dispatch_queue(&self) -> Option<&dyn DispatchQueue> {
+        None
+    }
     /// A store exposing this capability owns both the event stream and the outbox.
     fn atomic_store(&self) -> Option<&dyn RuntimeAtomicStore> {
         None
@@ -4647,6 +4653,11 @@ impl InlineRuntime {
         self.concurrency.as_ref().map(ConcurrencyController::policy)
     }
 
+    /// Remote dispatchers own the durable worker queue and its result ledger.
+    pub fn uses_local_receipts(&self) -> bool {
+        self.dispatcher.local_receipts()
+    }
+
     /// Validate a delayed start without dispatching work. Freeze the caller's
     /// effective capabilities so another worker cannot widen them on dequeue.
     pub async fn prepare_queued_start(
@@ -5181,7 +5192,7 @@ impl InlineRuntime {
         input: OrchestrationValue,
         cancellation: &CancellationHandle,
         parallel: bool,
-        initial_checkpoint: Option<RunCheckpoint>,
+        mut initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
         resolution: Option<(String, ResolutionRequest)>,
         budget_override: Option<BudgetSnapshot>,
@@ -5785,7 +5796,36 @@ impl InlineRuntime {
                 admission.operations.clear();
                 admission.child_reservations.clear();
             }
-            let mut outcomes = if let Some(mut outcomes) = recovered.take() {
+            let mut outcomes = if let Some(mut batch) = recovered.take() {
+                if !batch.queued.is_empty() || !batch.settled.is_empty() {
+                    let mut budget = WaveBudget {
+                        steps,
+                        parent_slots: batch.outcomes.len() as u32,
+                        ledger: admission,
+                        revision: checkpoint_revision,
+                        durable: checkpoint_store.clone().zip(initial_checkpoint.clone()),
+                        dirty: false,
+                        staged_steps: Vec::new(),
+                    };
+                    if let Some((_, cp)) = &mut budget.durable {
+                        cp.fencing_token = fencing_token;
+                    }
+                    self.resume_queued(
+                        &mut batch,
+                        &mut budget,
+                        cancellation,
+                        deadline,
+                        &mut events,
+                    )
+                    .await?;
+                    if let Some((_, cp)) = budget.durable.take() {
+                        initial_checkpoint = Some(cp);
+                    }
+                    checkpoint_revision = budget.revision;
+                    steps = budget.steps;
+                    admission = budget.ledger;
+                }
+                let mut outcomes = batch.outcomes;
                 // Legacy active records may predate per-node deadlines. Bind
                 // them to the effective admission before persisting a wait.
                 for (_, ctx, _, _) in outcomes.iter_mut().flatten() {
@@ -5890,6 +5930,9 @@ impl InlineRuntime {
                         dirty: false,
                         staged_steps: Vec::new(),
                     };
+                    if let Some((_, cp)) = &mut budget.durable {
+                        cp.fencing_token = fencing_token;
+                    }
                     let results = self
                         .execute_batch(
                             &retry,
@@ -6274,7 +6317,7 @@ impl InlineRuntime {
                             outcome: ActiveNodeOutcome::InFlight,
                         })
                         .collect();
-                    let checkpoint = make_checkpoint(
+                    let mut checkpoint = make_checkpoint(
                         &budget.ledger,
                         &run_id,
                         &self.flow,
@@ -6290,6 +6333,7 @@ impl InlineRuntime {
                         CheckpointStatus::InFlight { node_ids: ready },
                         None,
                     );
+                    self.initial_tickets(&mut checkpoint, store, &prepared);
                     budget.durable = Some((store.clone(), checkpoint));
                     budget.dirty = true;
                 }
@@ -6772,7 +6816,7 @@ impl InlineRuntime {
         cp: &RunCheckpoint,
         capabilities: &CapabilitySet,
         store: Option<&dyn CheckpointStore>,
-    ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
+    ) -> Result<node_queue::Recovered, RuntimeError> {
         let CheckpointStatus::InFlight { node_ids } = &cp.status else {
             unreachable!()
         };
@@ -6793,6 +6837,8 @@ impl InlineRuntime {
             return Err(unknown());
         }
         let mut outcomes = Vec::with_capacity(node_ids.len());
+        let mut queued = vec![];
+        let mut settled = vec![];
         let mut steps = BTreeSet::new();
         for (id, active) in node_ids.iter().zip(&cp.active_nodes) {
             let ctx = &active.context;
@@ -6822,8 +6868,40 @@ impl InlineRuntime {
                 .as_ref()
                 .and_then(|a| a.operations.get(&ctx.step_id));
             retry::bind(&active.node, ctx, executor.as_ref(), saved, true)?;
+            let state = if let Some(ticket) = cp
+                .admission
+                .as_ref()
+                .and_then(|a| a.dispatch_queue.get(&ctx.step_id))
+            {
+                if ticket.attempt != ctx.attempt
+                    || ticket.position as usize != outcomes.len()
+                    || !self.uses_local_receipts()
+                {
+                    return Err(unknown());
+                }
+                let queue = store.and_then(|s| s.dispatch_queue()).ok_or_else(unknown)?;
+                Some((
+                    ticket,
+                    queue.state(ctx, ticket).await.map_err(|_| unknown())?,
+                ))
+            } else {
+                None
+            };
             let outcome = if let Some(failure) = retry::scheduled_failure(cp, active)? {
                 failure
+            } else if let Some((ticket, DispatchState::Queued)) = &state {
+                if ticket.settled {
+                    return Err(unknown());
+                }
+                queued.push((outcomes.len(), (*ticket).clone()));
+                NodeOutcome::Unknown {
+                    operation_id: ctx.step_id.clone(),
+                    reason: "awaiting dispatch".into(),
+                }
+            } else if let Some((ticket, DispatchState::Finished(receipt))) = state {
+                let outcome = receipt.outcome.clone();
+                settled.push((outcomes.len(), ticket.clone(), receipt));
+                outcome
             } else {
                 match self.dispatcher.recover(cp, active).await? {
                     Some(receipt) => receipt,
@@ -6846,7 +6924,11 @@ impl InlineRuntime {
         {
             return Err(unknown());
         }
-        Ok(outcomes)
+        Ok(node_queue::Recovered {
+            outcomes,
+            queued,
+            settled,
+        })
     }
 
     async fn execute_batch(
@@ -6940,7 +7022,9 @@ impl InlineRuntime {
                     pending.push((index, attempt, at));
                     continue;
                 }
-                if let (1, wave::BatchStart::Initial(prepared)) = (attempt, &start) {
+                if let (true, wave::BatchStart::Initial(prepared)) =
+                    (attempt == original.attempt, &start)
+                {
                     let initial = &prepared[index];
                     self.recheck_node(node, &initial.context)?;
                     if let Some(saved) = budget.ledger.operations.get(&original.step_id) {
@@ -7027,7 +7111,9 @@ impl InlineRuntime {
             }
             let mut starts = Vec::new();
             for (_, _, ctx, _) in &round {
-                if ctx.attempt > 1 {
+                if ctx.attempt > 1
+                    && !matches!(&start,wave::BatchStart::Initial(items) if items.iter().any(|a|a.context.step_id==ctx.step_id && a.context.attempt==ctx.attempt))
+                {
                     let event = OrchestrationEvent {
                         event_id: node_event_id(&ctx.step_id, ctx.attempt, "started"),
                         run_id: ctx.run_id.clone(),
@@ -7043,16 +7129,55 @@ impl InlineRuntime {
                     starts.push(event);
                 }
             }
+            if let (Some((store, cp)), Some(controller)) = (&mut budget.durable, &self.concurrency)
+            {
+                if store.store.dispatch_queue().is_some() && self.uses_local_receipts() {
+                    if let Some(a) = cp.admission.as_mut() {
+                        for (i, _, ctx, (cost, steps)) in &round {
+                            if ctx.attempt > 1
+                                && a.dispatch_queue
+                                    .get(&ctx.step_id)
+                                    .is_none_or(|t| t.attempt != ctx.attempt)
+                            {
+                                let req = controller.validate(&jobs[*i].0)?;
+                                let timeout =
+                                    controller.policy().class_limits[&req.class].queue_timeout_ms;
+                                let pos = cp
+                                    .active_nodes
+                                    .iter()
+                                    .position(|item| item.context.step_id == ctx.step_id)
+                                    .ok_or_else(|| node_queue::uncertain(ctx))?;
+                                a.dispatch_queue.insert(
+                                    ctx.step_id.clone(),
+                                    DispatchTicket {
+                                        settled: false,
+                                        position: pos as u32,
+                                        attempt: ctx.attempt,
+                                        expires_unix_ms: now_unix_ms().saturating_add(timeout),
+                                        reserved: *cost,
+                                        child_steps: *steps,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             budget.flush().await?;
             for event in starts {
                 self.record(events, event).await?;
             }
             let limits = &budget.ledger.budget;
             let available = limits.max_concurrency - limits.active_concurrency;
+            let ledger = &*budget;
             let results = join_all(round.iter().map(|(idx, executor, context, _)| {
                 let node = &jobs[*idx].0;
                 let ticket = match (&mut start, context.attempt, &self.concurrency) {
-                    (wave::BatchStart::Initial(prepared), 1, _) => Ok(prepared[*idx].ticket.take()),
+                    (wave::BatchStart::Initial(prepared), attempt, _)
+                        if attempt == prepared[*idx].context.attempt =>
+                    {
+                        Ok(prepared[*idx].ticket.take())
+                    }
                     (_, _, Some(controller)) => controller
                         .enqueue([(node, context)], available)
                         .map(|mut tickets| tickets.pop()),
@@ -7061,22 +7186,44 @@ impl InlineRuntime {
                 async move {
                     let mut held = match ticket {
                         Ok(ticket) => ticket,
-                        Err(err) => return (Err(err), false),
+                        Err(err) => return Ok((Err(err), false, None)),
                     };
                     if let Some(t) = &mut held {
                         if let Err(err) = t.wait(context, cancellation, deadline).await {
-                            return (Err(err), false);
+                            return Ok((Err(err), false, None));
+                        }
+                    }
+                    let bound = node_queue::BoundDispatch::new(ledger, context)?;
+                    if let Some(bound) = &bound {
+                        if !bound.begin(context).await? {
+                            return Ok((
+                                Err(RuntimeError::Backpressure {
+                                    node: node.id.clone(),
+                                }),
+                                false,
+                                None,
+                            ));
                         }
                     }
                     let result = self
                         .dispatch_attempt(node, executor, context, cancellation, deadline)
                         .await;
+                    let meter = match (bound, &result) {
+                        (Some(bound), Ok(value)) => Some(
+                            bound
+                                .finish(context, node, executor.as_ref(), value)
+                                .await?,
+                        ),
+                        _ => None,
+                    };
                     drop(held);
-                    (result, true)
+                    Ok::<_, RuntimeError>((result, true, meter))
                 }
             }))
-            .await;
-            for ((index, executor, context, (reserved, child_steps)), (result, admitted)) in
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+            for ((index, executor, context, (reserved, child_steps)), (result, admitted, meter)) in
                 round.into_iter().zip(results)
             {
                 let node = &jobs[index].0;
@@ -7103,28 +7250,42 @@ impl InlineRuntime {
                     Err(error) => Err(error),
                     Ok(Attempt::Break(value)) => {
                         let settled = if let NodeOutcome::Completed { output, .. } = &value {
-                            let used = executor.usage(node, &context, output, reserved);
+                            let (used, actual) = meter.unwrap_or_else(|| {
+                                (
+                                    executor.usage(node, &context, output, reserved),
+                                    executor.child_steps(),
+                                )
+                            });
                             budget.ledger.child_reservations.remove(&context.step_id);
-                            budget.settle(
-                                &node.id,
-                                reserved,
-                                used,
-                                child_steps,
-                                executor.child_steps(),
-                            )
+                            budget.settle(&node.id, reserved, used, child_steps, actual)
                         } else if matches!(&value, NodeOutcome::Failed(_))
                             && node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
                         {
                             // Preserve the reservation until the operation is reconciled.
                             Ok(())
-                        } else if let (NodeOutcome::Failed(_), Some((used, actual))) =
-                            (&value, executor.failed_child_usage())
-                        {
+                        } else if let (NodeOutcome::Failed(_), Some((used, actual))) = (
+                            &value,
+                            match meter {
+                                Some((cost, steps)) => steps.map(|s| (cost, s)),
+                                None => executor.failed_child_usage(),
+                            },
+                        ) {
                             budget.ledger.child_reservations.remove(&context.step_id);
                             budget.settle(&node.id, reserved, used, child_steps, Some(actual))
                         } else {
                             Ok(())
                         };
+                        if settled.is_ok()
+                            && (matches!(value, NodeOutcome::Completed { .. })
+                                || matches!(value, NodeOutcome::Failed(_))
+                                    && child_steps > 0
+                                    && !budget
+                                        .ledger
+                                        .child_reservations
+                                        .contains_key(&context.step_id))
+                        {
+                            budget.mark_settled(&context);
+                        }
                         settled.map(|()| (node.clone(), context, value, executor))
                     }
                 };

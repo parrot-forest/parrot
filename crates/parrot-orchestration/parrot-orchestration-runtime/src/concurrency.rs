@@ -281,6 +281,21 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
+    pub(super) fn expires_unix_ms(&self) -> u64 {
+        now_unix_ms().saturating_add(
+            self.expires
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        )
+    }
+
+    pub(super) fn clamp_expiry(&mut self, end: u64) {
+        let remaining = Duration::from_millis(end.saturating_sub(now_unix_ms()));
+        if let Some(earlier) = Instant::now().checked_add(remaining) {
+            self.expires = self.expires.min(earlier);
+        }
+    }
+
     pub async fn wait(
         &mut self,
         ctx: &NodeContext,

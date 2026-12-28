@@ -1,6 +1,8 @@
 use super::*;
 #[path = "history.rs"]
 mod history;
+#[path = "node_queue.rs"]
+mod node_queue;
 #[path = "start_queue.rs"]
 mod start_queue;
 use parrot_orchestration_core::{
@@ -115,6 +117,7 @@ fn runtime_graph(
         let first = n.with_resource("cpu", 1).unwrap();
         let mut second = first.clone();
         second.id = "step-b".into();
+        second.max_attempts = 2;
         second.metadata.insert(
             "parrot.auth.resource".into(),
             OrchestrationValue::text("step"),

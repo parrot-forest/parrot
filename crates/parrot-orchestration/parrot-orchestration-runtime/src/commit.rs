@@ -33,7 +33,7 @@ impl std::ops::Deref for RunEvents {
 
 /// Shared only by the sequential checkpoint writes for one execution.
 pub(super) struct CheckpointWriter {
-    store: Arc<dyn CheckpointStore>,
+    pub(super) store: Arc<dyn CheckpointStore>,
     cursor: AtomicUsize,
     original_len: usize,
     bus: Option<EventBus>,

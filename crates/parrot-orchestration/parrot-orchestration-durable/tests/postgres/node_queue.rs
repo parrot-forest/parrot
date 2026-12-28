@@ -1,0 +1,272 @@
+use super::*;
+use parrot_orchestration_core::{EventKind, OrchestrationEvent};
+use parrot_orchestration_runtime::{OutboxProjection, OutboxRecord};
+
+struct ReceiptNode {
+    pool: sqlx::PgPool,
+    exit: bool,
+    receipts: bool,
+}
+#[async_trait::async_trait]
+impl NodeExecutor for ReceiptNode {
+    fn reservation(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+    ) -> parrot_orchestration_runtime::ResourceCost {
+        parrot_orchestration_runtime::ResourceCost {
+            cost_micros: 4,
+            ..Default::default()
+        }
+    }
+    fn usage(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &OrchestrationValue,
+        _: parrot_orchestration_runtime::ResourceCost,
+    ) -> parrot_orchestration_runtime::ResourceCost {
+        parrot_orchestration_runtime::ResourceCost {
+            cost_micros: 1,
+            ..Default::default()
+        }
+    }
+    async fn execute(&self, n: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+        sqlx::query("insert into dispatch_test_effects(app,node) values ($1,$2)")
+            .bind(&ctx.application_id)
+            .bind(&n.id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        if self.exit {
+            std::process::exit(81)
+        }
+        if std::env::var("PARROT_EXIT_NODE").as_deref() == Ok("83")
+            && n.id == "step-b"
+            && ctx.attempt == 1
+        {
+            return Err(NodeError::Failed("transient".into()));
+        }
+        ReplaceNode.execute(n, ctx).await
+    }
+    async fn recover_attempt(
+        &self,
+        n: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        if !self.receipts {
+            return Ok(None);
+        }
+        let present: bool = sqlx::query_scalar(
+            "select exists(select from dispatch_test_effects where app=$1 and node=$2)",
+        )
+        .bind(&ctx.application_id)
+        .bind(&n.id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert!(
+            present,
+            "an undispatched step was treated as already dispatched"
+        );
+        Ok(Some(ReplaceNode.execute(n, ctx.clone()).await.unwrap()))
+    }
+}
+
+struct ExitOnCommit;
+impl OutboxProjection for ExitOnCommit {
+    fn project(
+        &self,
+        _: &str,
+        event: &OrchestrationEvent,
+    ) -> Result<Vec<OutboxRecord>, RuntimeError> {
+        if event.kind == EventKind::NodeCompleted {
+            std::process::exit(std::env::var("PARROT_EXIT_NODE").unwrap().parse().unwrap())
+        }
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn node_queue_process_recovery() {
+    const CHILD: &str = "PARROT_DISPATCH_QUEUE_CRASH";
+    let tenant = "tenant-a";
+    if let Ok(app) = std::env::var(CHILD) {
+        let pool = PgPoolOptions::new()
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let db = PostgresAtomicDurableStore::new(
+            pool.clone(),
+            DurableNamespace::new(app, "runtime", tenant, "run-1"),
+        );
+        let executor = Arc::new(ReceiptNode {
+            pool,
+            exit: std::env::var("PARROT_EXIT_NODE").unwrap() == "81",
+            receipts: false,
+        });
+        let owner = class_owner_projected(&db, tenant, executor, 1, Some(Arc::new(ExitOnCommit)))
+            .await
+            .unwrap();
+        panic!(
+            "unexpected result {:?}",
+            start(owner, tenant, "run-1", 1).await
+        );
+    }
+    for exit in [81, 82, 83, 84, 85] {
+        let Some(db) = store().await else { return };
+        let app = &db.namespace().application_id;
+        sqlx::query("create table if not exists dispatch_test_effects(app text not null,node text not null)")
+            .execute(db.pool()).await.unwrap();
+        authorize(&db, tenant).await;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "production::node_queue::node_queue_process_recovery",
+                "--nocapture",
+            ])
+            .env(CHILD, app)
+            .env("PARROT_EXIT_NODE", exit.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cp = db.load("run-1").await.unwrap().unwrap();
+        assert!(matches!(cp.status, CheckpointStatus::InFlight { .. }));
+        let tickets = &cp.admission.as_ref().unwrap().dispatch_queue;
+        assert_eq!(tickets.len(), 2);
+        for (i, a) in cp.active_nodes.iter().enumerate() {
+            assert_eq!(tickets[&a.context.step_id].position, i as u32);
+        }
+        let (queued,done):(i64,i64)=sqlx::query_as("select count(*) filter (where claimed_by is null),
+            count(*) filter(where result is not null) from orchestration_node_attempts where application_id=$1")
+            .bind(app).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            (queued, done),
+            match exit {
+                81 => (1, 0),
+                82 | 84 | 85 => (0, 2),
+                _ => (0, 3),
+            }
+        );
+        let stop = CancellationHandle::new();
+        timeout(Duration::from_secs(4), async {
+            while db.production_usage(tenant).await.unwrap().global_slots != 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut unknown = (*class_owner(
+            &db,
+            tenant,
+            Arc::new(ReceiptNode {
+                pool: db.pool().clone(),
+                exit: false,
+                receipts: false,
+            }),
+            1,
+        )
+        .await
+        .unwrap())
+        .clone();
+        if exit >= 84 {
+            let sql = if exit == 84 {
+                "delete from orchestration_node_attempts where application_id=$1 and step_id='run-1:step:2'"
+            } else {
+                "update orchestration_node_attempts set result='{}' where application_id=$1 and step_id='run-1:step:2'"
+            };
+            assert_eq!(
+                sqlx::query(sql)
+                    .bind(app)
+                    .execute(db.pool())
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+        }
+        let mut report = unknown.recover_page(&stop).await.unwrap().pop().unwrap();
+        if exit >= 84 {
+            assert!(
+                matches!(
+                    report.status,
+                    RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+                ),
+                "{:?}",
+                report.status
+            );
+            assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+            let count: i64 =
+                sqlx::query_scalar("select count(*) from dispatch_test_effects where app=$1")
+                    .bind(app)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(count, 2);
+            continue;
+        }
+        if exit == 81 {
+            assert!(
+                matches!(
+                    report.status,
+                    RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+                ),
+                "{:?}",
+                report.status
+            );
+            assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+            let mut next = (*class_owner(
+                &db,
+                tenant,
+                Arc::new(ReceiptNode {
+                    pool: db.pool().clone(),
+                    exit: false,
+                    receipts: true,
+                }),
+                1,
+            )
+            .await
+            .unwrap())
+            .clone();
+            report = next.recover_page(&stop).await.unwrap().pop().unwrap();
+        }
+        assert!(
+            matches!(&report.status,RecoveryStatus::Completed(r) if r.steps==2),
+            "{:?}",
+            report.status
+        );
+        let writes:Vec<(String,i64)>=sqlx::query_as("select node,count(*) from dispatch_test_effects where app=$1 group by node order by node")
+            .bind(app).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            writes,
+            vec![
+                ("step".into(), 1),
+                ("step-b".into(), if exit == 83 { 2 } else { 1 })
+            ]
+        );
+        let final_cp = db.load("run-1").await.unwrap().unwrap();
+        assert!(final_cp.completed);
+        assert_eq!(
+            final_cp.admission.unwrap().budget.consumed_cost_micros,
+            match exit {
+                81 => 5,
+                82 => 2,
+                _ => 6,
+            },
+            "exit {exit}"
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "select count(*) from orchestration_node_attempts where application_id=$1",
+        )
+        .bind(app)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+    }
+}

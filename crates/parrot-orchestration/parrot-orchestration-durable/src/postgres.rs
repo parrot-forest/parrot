@@ -26,6 +26,7 @@ mod history;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
 mod inbox;
+mod node_queue;
 pub use inbox::PostgresExternalEventInbox;
 mod workflow;
 pub use workflow::external::signed::{
@@ -192,6 +193,13 @@ create index if not exists orchestration_work_pending
   where result is null;
 create index if not exists orchestration_work_claimed
   on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
+create table if not exists orchestration_node_attempts (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  step_id text not null, attempt bigint not null, binding bytea not null, expires bigint not null,
+  claimed_by bigint, result bytea, result_digest bytea,
+  primary key(application_id,runtime_id,tenant_id,run_id,step_id,attempt),
+  check ((result is null)=(result_digest is null) and (result is null or claimed_by is not null))
+);
 create table if not exists orchestration_starts (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   flow_id text not null, flow_version text not null,
@@ -244,6 +252,7 @@ pub struct PostgresAtomicDurableStore {
     namespace: DurableNamespace,
     control: Option<parrot_orchestration_runtime::CancellationHandle>,
     start_claim: Option<start_queue::Claim>,
+    local_dispatch: bool,
 }
 
 enum ClaimRow {
@@ -262,6 +271,7 @@ impl PostgresAtomicDurableStore {
             namespace,
             control: None,
             start_claim: None,
+            local_dispatch: false,
         }
     }
 
@@ -861,6 +871,9 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             self.insert_effect(&mut tx, effect).await?;
         }
         let signal = self.settle_control(&mut tx, &request.checkpoint).await?;
+        if self.local_dispatch {
+            self.stage_nodes(&mut tx, &request.checkpoint).await?;
+        }
         if production && current.is_none() {
             self.commit_start(&mut tx).await?;
         }
@@ -874,6 +887,13 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for PostgresAtomicDurableStore {
+    fn dispatch_queue(&self) -> Option<&dyn parrot_orchestration_runtime::DispatchQueue> {
+        if self.local_dispatch {
+            Some(self)
+        } else {
+            None
+        }
+    }
     fn atomic_store(&self) -> Option<&dyn parrot_orchestration_runtime::RuntimeAtomicStore> {
         Some(self)
     }
