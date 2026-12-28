@@ -21,7 +21,8 @@ mod tests {
     use parrot_orchestration_parrot_adapter::{
         ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
         ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamJournal, ActorStreamServer,
-        ChannelStreamSink, StreamChunk, StreamSink, StreamSinkError,
+        ActorTellJournal, ActorTellOutcome, ActorTellReceipt, ChannelStreamSink, StreamChunk,
+        StreamSink, StreamSinkError,
     };
     use parrot_orchestration_runtime::{
         CancellationHandle, DurableNamespace, NodeError, NodeExecutor,
@@ -119,6 +120,33 @@ mod tests {
         }
 
         async fn handle(&self, request: ActorNodeRequest) -> ActorResult<ActorNodeResponse> {
+            if request.idempotency_key.starts_with("actor-tell-v1-") {
+                let root = self.ledger.parent().unwrap();
+                let journal = tell_journal(root);
+                let claim = journal
+                    .claim(&request)
+                    .await
+                    .unwrap()
+                    .expect("exclusive claim");
+                let receipt = claim
+                    .receipt("invoice-123", ActorTellOutcome::Completed)
+                    .unwrap();
+                // One durable insert models the entire business commit, including its receipt.
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(root.join(&request.idempotency_key))
+                    .unwrap();
+                serde_json::to_writer(&mut file, &receipt).unwrap();
+                file.sync_all().unwrap();
+                if request.run_id == "lost-reply" {
+                    std::process::exit(72);
+                }
+                claim.settle(&receipt).await.unwrap();
+                return Ok(ActorNodeResponse {
+                    output: OrchestrationValue::Null,
+                });
+            }
             let first = self.record(&request.operation_id).map_err(|error| {
                 ActorError::MessageHandlingError(format!("operation ledger: {error}"))
             })?;
@@ -505,6 +533,9 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replay_child() {
+        if let Some(root) = std::env::var_os("PARROT_ACTOR_TELL_RECOVERY") {
+            return recover_tell(Path::new(&root)).await;
+        }
         if let Ok(root) = std::env::var("PARROT_ACTOR_BOUND_RECOVERY") {
             return recover_bound_stream(Path::new(&root)).await;
         }
@@ -521,6 +552,136 @@ mod tests {
         let store = journal(&root);
         check_replay(store, id).await;
         fs::write(root.join("recovered"), b"ok").unwrap();
+    }
+
+    fn tell_journal(root: &Path) -> ActorTellJournal {
+        ActorTellJournal::new(
+            Arc::new(FileAtomicDurableStore::new(root.join("tell"))),
+            "tenant-a",
+            "actor-federation",
+            "remote-runtime",
+            &format!("parrot://{TARGET_ID}/target"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_tell_reconciles_business_commit_after_target_exit_without_redispatch() {
+        use parrot_orchestration_core::NodeOutcome;
+        use parrot_orchestration_runtime::{CheckpointStore, RunContextOverrides, RuntimeError};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut child, addr) = spawn_target(root, 7);
+        let source = source_for(7, addr, root).await;
+        let remote = source
+            .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+            .unwrap();
+        let adapter = Arc::new(
+            ActorNodeAdapter::remote_tell(remote)
+                .with_durable_tell(tell_journal(root))
+                .unwrap(),
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                adapter.execute(&node(), context()).await.unwrap(),
+                NodeOutcome::Completed {
+                    output: OrchestrationValue::Null,
+                    ..
+                }
+            ));
+        }
+        let engine = runtime(adapter.clone());
+        let store = Arc::new(FileAtomicDurableStore::new(root.join("runtime")));
+        let result = engine
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "lost-reply",
+                OrchestrationValue::text("charge"),
+                &CancellationHandle::new(),
+                false,
+                parrot_orchestration_core::BudgetSnapshot::new(20, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant-a".into(),
+                    ..Default::default()
+                },
+                store.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(RuntimeError::Unknown { .. })),
+            "{result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert_eq!(status.code(), Some(72));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cp = store.load("lost-reply").await.unwrap().unwrap();
+        let ctx = cp.active_nodes[0].context.clone();
+        assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+        assert!(
+            matches!(adapter.execute(&node(),ctx.clone()).await.unwrap(),
+            NodeOutcome::Unknown{operation_id,..} if operation_id==format!("{}:{}",ctx.run_id,ctx.step_id))
+        );
+        source.shutdown().await.unwrap();
+        drop(child);
+        let recovery = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::durable_replay_child", "--nocapture"])
+            .env("PARROT_ACTOR_TELL_RECOVERY", root)
+            .output()
+            .unwrap();
+        assert!(
+            recovery.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recovery.stderr)
+        );
+        assert!(store.load("lost-reply").await.unwrap().unwrap().completed);
+        assert!(matches!(
+            adapter.execute(&node(), ctx).await.unwrap(),
+            NodeOutcome::Completed {
+                output: OrchestrationValue::Null,
+                ..
+            }
+        ));
+    }
+
+    async fn recover_tell(root: &Path) {
+        use parrot_orchestration_runtime::CheckpointStore;
+        let store = Arc::new(FileAtomicDurableStore::new(root.join("runtime")));
+        let cp = store.load("lost-reply").await.unwrap().unwrap();
+        let ctx = &cp.active_nodes[0].context;
+        let journal = Arc::new(tell_journal(root));
+        let engine = runtime(journal.clone());
+        assert!(engine.ready_resolution(&cp).await.unwrap().is_none());
+        assert!(matches!(
+            journal.execute(&node(), ctx.clone()).await,
+            Err(NodeError::NonRetryable(_))
+        ));
+        let read = |ctx: &NodeContext| -> ActorTellReceipt {
+            let path = root.join(journal.ledger_key(&node(), ctx).unwrap());
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        assert!(journal
+            .reconcile(&node(), ctx, &read(&context()))
+            .await
+            .is_err());
+        let receipt = read(ctx);
+        assert_eq!(receipt.reference(), "invoice-123");
+        for _ in 0..2 {
+            journal.reconcile(&node(), ctx, &receipt).await.unwrap();
+        }
+        assert!(engine.has_ready_receipt(&cp).await.unwrap());
+        let result = engine
+            .resume_ready_checkpoint(cp, &CancellationHandle::new(), false, store, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.output, OrchestrationValue::Null);
     }
 
     fn runtime(adapter: Arc<dyn NodeExecutor>) -> parrot_orchestration_runtime::InlineRuntime {

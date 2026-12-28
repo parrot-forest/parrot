@@ -387,6 +387,7 @@ impl ActorNodeAdapter {
         factory: impl Fn(&ActorStreamId) -> Arc<dyn StreamSink> + Send + Sync + 'static,
     ) -> Self {
         self.mode = ActorCallMode::Stream;
+        self.tell_journal = None;
         self.durable = None;
         self.stream_sink = None;
         self.incremental = Some(Arc::new(factory));

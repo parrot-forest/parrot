@@ -523,6 +523,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal/operation.rs
+644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/tell.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/authority.rs

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod stream;
+mod tell;
 pub use stream::journal::{
     ActorStreamJournal, ActorStreamProgress, ActorStreamRecovery, ActorStreamRecoveryError,
     JournaledStreamSink,
@@ -24,6 +25,7 @@ pub use stream::{
     ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamServer,
     ChannelStreamSink,
 };
+pub use tell::{ActorTellClaim, ActorTellJournal, ActorTellOutcome, ActorTellReceipt};
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
@@ -510,6 +512,7 @@ pub struct ActorNodeAdapter {
     stream_sink: Option<Arc<dyn StreamSink>>,
     incremental: Option<Arc<stream::SinkFactory>>,
     durable: Option<stream::journal::Subscription>,
+    tell_journal: Option<ActorTellJournal>,
 }
 
 impl Clone for ActorNodeAdapter {
@@ -522,6 +525,7 @@ impl Clone for ActorNodeAdapter {
             stream_sink: self.stream_sink.clone(),
             incremental: self.incremental.clone(),
             durable: self.durable.clone(),
+            tell_journal: self.tell_journal.clone(),
         }
     }
 }
@@ -536,6 +540,7 @@ impl ActorNodeAdapter {
             stream_sink: None,
             incremental: None,
             durable: None,
+            tell_journal: None,
         }
     }
 
@@ -556,6 +561,7 @@ impl ActorNodeAdapter {
     }
 
     pub fn with_stream(mut self) -> Self {
+        self.tell_journal = None;
         self.durable = None;
         self.incremental = None;
         self.mode = ActorCallMode::Stream;
@@ -663,6 +669,7 @@ fn classify_tell_delivery(
 struct PendingExchange<'a> {
     adapter: &'a ActorNodeAdapter,
     operation_id: Option<String>,
+    offered: Option<tell::Binding>,
     replied: &'a AtomicBool,
 }
 
@@ -675,10 +682,19 @@ impl PendingExchange<'_> {
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let adapter = self.adapter.clone();
+        let offered = self.offered.take();
         Some(runtime.spawn(async move {
-            adapter
-                .cancel_operation(notify.then_some(operation_id), reason)
-                .await;
+            let withdraw = async {
+                if let (Some(journal), Some(binding)) = (&adapter.tell_journal, offered) {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), journal.withdraw(binding))
+                            .await;
+                }
+            };
+            tokio::join!(
+                withdraw,
+                adapter.cancel_operation(notify.then_some(operation_id), reason)
+            );
         }))
     }
 }
@@ -697,6 +713,9 @@ impl NodeExecutor for ActorNodeAdapter {
         ctx: &NodeContext,
         operation: &str,
     ) -> Result<ResolutionProof, RuntimeError> {
+        if let Some(journal) = &self.tell_journal {
+            return journal.resolution_proof(node, ctx, operation).await;
+        }
         let Some(subscription) = &self.durable else {
             return Ok(ResolutionProof::External);
         };
@@ -713,6 +732,9 @@ impl NodeExecutor for ActorNodeAdapter {
         node: &NodeSpec,
         ctx: &NodeContext,
     ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        if let Some(journal) = &self.tell_journal {
+            return journal.recover_attempt(node, ctx).await;
+        }
         let Some(subscription) = &self.durable else {
             return Ok(None);
         };
@@ -800,9 +822,10 @@ impl ActorNodeAdapter {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let now = now_unix_ms();
-        let timeout = [
+        let mut timeout = [
             self.timeout,
             node.timeout_ms.map(Duration::from_millis),
+            self.tell_journal.as_ref().map(|_| Duration::from_secs(30)),
             context
                 .deadline_unix_ms
                 .map(|d| Duration::from_millis(d.saturating_sub(now))),
@@ -858,7 +881,13 @@ impl ActorNodeAdapter {
                 _ => return uncertain(),
             }
         }
-        let request = ActorNodeRequest {
+        let intent = self
+            .tell_journal
+            .as_ref()
+            .map(|journal| journal.intent(node, &context))
+            .transpose()
+            .map_err(|_| NodeError::NonRetryable("invalid durable tell scope".into()))?;
+        let mut request = ActorNodeRequest {
             application_id: context.application_id,
             flow_version: context.flow_version,
             run_id: context.run_id,
@@ -882,10 +911,44 @@ impl ActorNodeAdapter {
                 .run_stream(request, factory.as_ref(), cancellation, nonce)
                 .await;
         }
+        let mut offered = None;
+        if let (Some(journal), Some(intent)) = (&self.tell_journal, intent) {
+            let remaining = || {
+                Duration::from_millis(
+                    deadline_unix_ms
+                        .unwrap_or_default()
+                        .saturating_sub(now_unix_ms()),
+                )
+            };
+            if remaining().is_zero() {
+                return Ok(tell::unknown(&operation_id));
+            }
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Ok(tell::unknown(&operation_id)),
+                result = tokio::time::timeout(remaining(),journal.offer(&mut request,intent)) => result,
+            };
+            match result {
+                Ok(Ok(tell::Admission::Dispatch(binding))) => offered = Some(binding),
+                Ok(Ok(tell::Admission::Replay(outcome))) => return Ok(outcome),
+                _ => return Ok(tell::unknown(&operation_id)),
+            }
+            let left = remaining();
+            if left.is_zero() || cancellation.is_cancelled() {
+                if let Some(binding) = offered.take() {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), journal.withdraw(binding))
+                            .await;
+                }
+                return Ok(tell::unknown(&operation_id));
+            }
+            timeout = Some(left);
+        }
         let mut ask_timed_out = false;
         let mut pending = PendingExchange {
             adapter: self,
             operation_id: Some(operation_id.clone()),
+            offered,
             replied,
         };
         let exchange = self.exchange(request, timeout, replied, &mut ask_timed_out);
@@ -896,6 +959,9 @@ impl ActorNodeAdapter {
             _ = cancellation.cancelled() => {
                 if let Some(delivery) = pending.cancel("orchestration cancellation") {
                     let _ = delivery.await;
+                }
+                if self.tell_journal.is_some() {
+                    return Ok(tell::unknown(&operation_id));
                 }
                 return Err(NodeError::Cancelled);
             }
@@ -914,6 +980,25 @@ impl ActorNodeAdapter {
             }
         }
         pending.operation_id = None;
+        if let Some(journal) = &self.tell_journal {
+            // A handler return, including a transport error after execution,
+            // cannot decide the business outcome.
+            if let Some(binding) = pending.offered.take() {
+                let left = deadline_unix_ms
+                    .unwrap_or_default()
+                    .saturating_sub(now_unix_ms());
+                if left > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => (),
+                        receipt = tokio::time::timeout(Duration::from_millis(left),journal.decision(&binding)) => {
+                            if let Ok(Some(outcome)) = receipt { return Ok(outcome); }
+                        }
+                    }
+                }
+            }
+            return Ok(tell::unknown(&operation_id));
+        }
         result.unwrap_or_else(|| {
             Ok(NodeOutcome::Unknown {
                 operation_id,
