@@ -1191,6 +1191,11 @@ impl WorkflowRuntime {
         &self.definition
     }
 
+    /// The lowered graph and registered executors for a shared control plane.
+    pub fn inline_runtime(&self) -> &InlineRuntime {
+        &self.runtime
+    }
+
     pub async fn run_durable<S, I>(
         &self,
         idempotency_key: impl Into<String>,

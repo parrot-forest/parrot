@@ -58,10 +58,10 @@ impl Schema {
 
     pub(crate) fn accepts(&self, value: &Datum) -> bool {
         match (self, value) {
+            (Self::I64, Datum::Number(n)) => n.as_integer().is_ok_and(|v| i64::try_from(v).is_ok()),
+            (Self::F64, Datum::Number(crate::Number::Inexact(n))) => n.is_finite(),
+            (Self::Rational, Datum::Number(crate::Number::Exact(_))) => true,
             (Self::Portable, _)
-            | (Self::I64, Datum::Number(_))
-            | (Self::F64, Datum::Number(_))
-            | (Self::Rational, Datum::Number(_))
             | (Self::Text, Datum::String(_))
             | (Self::Symbol, Datum::Symbol(_))
             | (Self::Bool, Datum::Boolean(_))
@@ -133,8 +133,24 @@ impl Contract {
         self.output.validate(0)
     }
 
-    pub(crate) fn check(&self, schema: &Schema, value: &Datum) -> Result<()> {
-        crate::value::bounded(value, self.max_nodes, self.max_bytes)?;
+    pub(crate) fn check(
+        &self,
+        schema: &Schema,
+        value: &Datum,
+        profile: crate::ProtocolProfile,
+    ) -> Result<()> {
+        match profile {
+            crate::ProtocolProfile::PortableV1 => {
+                crate::value::bounded(value, self.max_nodes, self.max_bytes)?
+            }
+            crate::ProtocolProfile::PortableSExpr1 => {
+                parrot_scheme_rust::verify_datum_pure(value, 32, self.max_nodes, self.max_bytes)
+                    .map_err(|_| Error::Limit)?;
+                if crate::render_portable_sexpr(value)?.len() > self.max_bytes {
+                    return Err(Error::Limit);
+                }
+            }
+        }
         if schema.accepts(value) {
             Ok(())
         } else {

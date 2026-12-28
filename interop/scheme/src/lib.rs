@@ -554,7 +554,11 @@ impl Context {
                 .filter(|op| op.mode == mode)
                 .ok_or(Error::Denied)?;
 
-            op.contract.check(&op.contract.input, &value)?;
+            op.contract.check(
+                &op.contract.input,
+                &value,
+                self.runtime.options.protocol_profile,
+            )?;
             let permit = op
                 .permits
                 .clone()
@@ -592,7 +596,11 @@ impl Context {
         if self.remaining().is_err() {
             return Err(Error::OutcomeUnknown);
         }
-        op.contract.check(&op.contract.output, &result)?;
+        op.contract.check(
+            &op.contract.output,
+            &result,
+            self.runtime.options.protocol_profile,
+        )?;
         Ok(result)
     }
 }

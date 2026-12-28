@@ -24,6 +24,66 @@ fn number(i: i64) -> Datum {
 }
 
 #[tokio::test]
+async fn component_contracts_honor_profile_numeric_types_and_quotas() -> Result<()> {
+    use parrot_scheme::{HostOptions, ProtocolProfile, parse_portable_sexpr};
+    let registry = || -> Result<Registry> {
+        let mut registry = Registry::new();
+        for (key, shape) in [
+            ("app.int/v1", Schema::I64),
+            ("app.float/v1", Schema::F64),
+            ("app.rational/v1", Schema::Rational),
+            ("app.data/v1", Schema::Portable),
+        ] {
+            let contract = Contract {
+                input: shape.clone(),
+                output: shape,
+                max_nodes: 3,
+                max_bytes: 32,
+                ..Default::default()
+            };
+            registry.function(Binding::new(key, contract), Ok)?;
+        }
+        Ok(registry)
+    };
+    let rational = parse_portable_sexpr("1/3")?;
+    let default = registry()?.build();
+    let legacy = default.scope(&["app.rational/v1"], deadline())?;
+    assert!(
+        legacy
+            .invoke("app.rational/v1", rational.clone())
+            .await
+            .is_err()
+    );
+    let host = registry()?.build_with_options(
+        HostOptions::default().with_protocol_profile(ProtocolProfile::PortableSExpr1),
+    )?;
+    let ctx = host.scope(
+        &[
+            "app.int/v1",
+            "app.float/v1",
+            "app.rational/v1",
+            "app.data/v1",
+        ],
+        deadline(),
+    )?;
+    assert_eq!(
+        ctx.invoke("app.rational/v1", rational.clone()).await?,
+        rational
+    );
+    for (key, invalid) in [
+        ("app.int/v1", rational.clone()),
+        ("app.int/v1", parse_portable_sexpr("9223372036854775808")?),
+        ("app.float/v1", rational),
+        ("app.rational/v1", Datum::Number(Number::Inexact(0.5))),
+        ("app.data/v1", list(vec![number(1), number(2), number(3)])),
+        ("app.data/v1", Datum::String("x".repeat(33))),
+    ] {
+        assert!(ctx.invoke(key, invalid).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn records_validate_order_limits_and_return_types_across_vm() -> Result<()> {
     let mut reg = Registry::new();
     let shape = Schema::Record(vec![

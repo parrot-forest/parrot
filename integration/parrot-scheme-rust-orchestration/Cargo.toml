@@ -22,6 +22,13 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+parrot-agent-core = { path = "../../crates/parrot-agent/parrot-agent-core" }
+parrot-agent-runtime = { path = "../../crates/parrot-agent/parrot-agent-runtime" }
+parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
+parrot-decision-runtime = { path = "../../crates/parrot-decision/parrot-decision-runtime" }
+parrot-orchestration-agent-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-agent-adapter" }
+parrot-workflow-core = { path = "../../crates/parrot-workflow/parrot-workflow-core" }
+parrot-workflow-runtime = { path = "../../crates/parrot-workflow/parrot-workflow-runtime" }
 parrot-orchestration-durable = { path = "../../crates/parrot-orchestration/parrot-orchestration-durable" }
 tempfile = "3"
 

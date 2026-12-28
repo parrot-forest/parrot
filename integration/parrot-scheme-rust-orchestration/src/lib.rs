@@ -6,6 +6,8 @@
 //! through JSON or creates an OS thread per call.
 
 #[cfg(test)]
+mod control;
+#[cfg(test)]
 mod durable;
 
 #[cfg(test)]
