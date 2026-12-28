@@ -52,6 +52,18 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    fn bind_schemas(
+        &self,
+        schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, RuntimeError> {
+        Ok(self.executor.bind_schemas(schemas)?.map(|executor| {
+            Arc::new(Self {
+                executor,
+                compensation_stack: self.compensation_stack.clone(),
+            }) as Arc<dyn NodeExecutor>
+        }))
+    }
+
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         Some(Arc::new(Self {
             executor: self.executor.child_attempt()?,
@@ -919,6 +931,13 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    fn bind_schemas(
+        &self,
+        schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, RuntimeError> {
+        self.executor.bind_schemas(schemas)
+    }
+
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         self.executor.child_attempt()
     }
@@ -959,10 +978,52 @@ impl NodeExecutor for CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for HumanTaskNode {
+    fn bind_schemas(
+        &self,
+        schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, RuntimeError> {
+        Ok(Some(Arc::new(BoundHumanTask(self.clone(), schemas))))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
         context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.execute_registered(node, context, &Default::default())
+            .await
+    }
+}
+
+struct BoundHumanTask(
+    HumanTaskNode,
+    Arc<parrot_orchestration_core::SchemaRegistry>,
+);
+
+#[async_trait]
+impl NodeExecutor for BoundHumanTask {
+    fn bind_schemas(
+        &self,
+        schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, RuntimeError> {
+        self.0.bind_schemas(schemas)
+    }
+
+    async fn execute(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.0.execute_registered(node, context, &self.1).await
+    }
+}
+
+impl HumanTaskNode {
+    async fn execute_registered(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+        schemas: &parrot_orchestration_core::SchemaRegistry,
     ) -> Result<NodeOutcome, NodeError> {
         let task_id = match &node.config {
             OrchestrationValue::Map(map) => match map.get("task_id") {
@@ -1034,9 +1095,11 @@ impl NodeExecutor for HumanTaskNode {
                 ));
             }
             if let Some(result) = record.result {
-                node.output_schema.validate(&result).map_err(|error| {
-                    NodeError::NonRetryable(format!("invalid human task result: {error}"))
-                })?;
+                schemas
+                    .validate(&node.output_schema, &result)
+                    .map_err(|error| {
+                        NodeError::NonRetryable(format!("invalid human task result: {error}"))
+                    })?;
                 return Ok(NodeOutcome::Completed {
                     output: result,
                     state_patch: None,

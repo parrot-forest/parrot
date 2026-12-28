@@ -14,6 +14,189 @@ fn order(price: OrchestrationValue) -> OrchestrationValue {
 }
 
 #[tokio::test]
+async fn decision_table_cache_and_replay_share_frozen_order_schema() {
+    use parrot_decision_core::{
+        CachedDecision, ConflictStrategy, DecisionAuditRecord, DecisionCache, DecisionOutcome,
+        DecisionPolicyRegistry, DecisionTable, DecisionTableRow, DefaultInputAdapter,
+        InMemoryDecisionCache, InputAdaptationContext, PolicyStatus, RedactionPolicy,
+        SchemaChecker,
+    };
+    use parrot_decision_runtime::DecisionNodeExecutor;
+    let compiled = Arc::new(
+        SchemeSchema::compile("order", 1, "(record (prices (list integer)) (paid bool))").unwrap(),
+    );
+    let mut schemas = SchemaRegistry::default();
+    let key = schemas
+        .register_validator(compiled.clone(), CompatibilityMode::Exact, vec![])
+        .unwrap();
+    schemas.freeze(&key).unwrap();
+    let good = order(OrchestrationValue::Integer(7));
+    let bad = order(OrchestrationValue::text("7"));
+    let schema = compiled.descriptor().clone();
+    let mut table = DecisionTable {
+        id: "orders".into(),
+        version: "v1".into(),
+        input_schema: schema.clone(),
+        output_schema: schema.clone(),
+        columns: vec!["paid".into()],
+        rows: vec![DecisionTableRow {
+            id: "paid".into(),
+            priority: 1,
+            values: vec![OrchestrationValue::Bool(true)],
+            output: good.clone(),
+        }],
+        default_output: order(OrchestrationValue::Integer(0)),
+    };
+    assert!(table.to_ruleset().is_err());
+    let executor =
+        DecisionNodeExecutor::from_table_with_registry(table.clone(), Arc::new(schemas.clone()))
+            .unwrap();
+    table.default_output = bad.clone();
+    assert!(table.to_ruleset_with_registry(&schemas).is_err());
+    let input = executor
+        .adapt_input(
+            &DefaultInputAdapter,
+            good.clone(),
+            InputAdaptationContext {
+                tenant_id: "shop".into(),
+                source: "scheme".into(),
+                request_id: "1".into(),
+                logical_time: 1,
+            },
+        )
+        .unwrap();
+    assert!(executor.evaluate(&bad).is_err());
+    let expected = executor.evaluate_input(&input);
+    let cache = InMemoryDecisionCache::default();
+    let mut forged = expected.clone();
+    let DecisionOutcome::Decided { result, .. } = &mut forged else {
+        panic!("valid order rejected")
+    };
+    assert_eq!(result.output, good);
+    result.output = bad.clone();
+    cache
+        .put(
+            executor.cache_key(&input, None).unwrap(),
+            CachedDecision {
+                outcome: forged,
+                expires_at: 99,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        executor.evaluate_cached(&input, None, &cache, 1, 50),
+        expected
+    );
+    let mut tampered = input.clone();
+    tampered.digest.clear();
+    assert!(matches!(
+        executor.evaluate_input(&tampered),
+        DecisionOutcome::Unknown(_)
+    ));
+    let rules = executor.rules();
+    let strategy = ConflictStrategy::FirstMatch;
+    let record = rules
+        .record_with_registry(&good, strategy, &schemas)
+        .unwrap();
+    assert_eq!(
+        rules
+            .replay_with_registry(&record, strategy, &schemas)
+            .unwrap()
+            .output,
+        good
+    );
+    let registered = DecisionPolicyRegistry::default()
+        .register_with_registry(rules.clone(), PolicyStatus::Active, &schemas)
+        .unwrap();
+    let audit = DecisionAuditRecord::from_evaluation_with_registry(
+        "shop",
+        "trace",
+        &input,
+        None,
+        rules,
+        &good,
+        2,
+        &RedactionPolicy::default(),
+        &schemas,
+    )
+    .unwrap();
+    assert_eq!(registered.digest, audit.policy_digest);
+    let checker = SchemaChecker::new(schema.clone(), schema.clone()).with_action_arguments(schema);
+    assert!(checker.check_action_registered(&good, &schemas).is_ok());
+    assert!(checker.check_action_registered(&bad, &schemas).is_err());
+    let runtime = runtime(Arc::new(executor));
+    let bound = runtime
+        .clone()
+        .with_schema_registry(Arc::new(schemas.clone()))
+        .unwrap();
+    schemas.retire(&key).unwrap();
+    assert!(runtime.with_schema_registry(Arc::new(schemas)).is_err());
+    assert_eq!(bound.run("order", good.clone()).await.unwrap().output, good);
+}
+
+#[tokio::test]
+async fn approved_records_use_deployment_schema_snapshot() {
+    use parrot_workflow_core::{
+        HumanTaskRecord, HumanTaskStatus, HumanTaskStore, MemoryHumanTaskStore,
+    };
+    use parrot_workflow_runtime::HumanTaskNode;
+    let compiled = Arc::new(
+        SchemeSchema::compile("order", 1, "(record (prices (list integer)) (paid bool))").unwrap(),
+    );
+    let mut schemas = SchemaRegistry::default();
+    let key = schemas
+        .register_validator(compiled.clone(), CompatibilityMode::Exact, vec![])
+        .unwrap();
+    schemas.freeze(&key).unwrap();
+    for (price, accepted) in [
+        (OrchestrationValue::Integer(7), true),
+        (OrchestrationValue::text("7"), false),
+    ] {
+        let task = Arc::new(MemoryHumanTaskStore::default());
+        task.create(HumanTaskRecord {
+            task_id: "approve".into(),
+            run_id: "order".into(),
+            tenant_id: String::new(),
+            assignee: "reviewer".into(),
+            candidate_groups: vec![],
+            title: "approve".into(),
+            input: OrchestrationValue::Null,
+            status: HumanTaskStatus::Approved,
+            due_unix_ms: None,
+            version: 1,
+            result: Some(order(price.clone())),
+        })
+        .await
+        .unwrap();
+        let mut flow = runtime(Arc::new(MemoryNode::new(|ctx| Ok(ctx.input))))
+            .flow()
+            .clone();
+        flow.nodes[0].output_schema = compiled.descriptor().clone();
+        let runner = InlineRuntime::new(
+            "billing",
+            "runtime",
+            flow,
+            NodeRegistry::default().with_executor(
+                "scheme.node",
+                Arc::new(HumanTaskNode {
+                    task_id: "approve".into(),
+                    store: Some(task),
+                }),
+            ),
+        )
+        .unwrap()
+        .with_schema_registry(Arc::new(schemas.clone()))
+        .unwrap();
+        let result = runner.run("order", OrchestrationValue::Null).await;
+        if accepted {
+            assert_eq!(result.unwrap().output, order(price));
+        } else {
+            assert!(matches!(result, Err(RuntimeError::NodeFailed { .. })));
+        }
+    }
+}
+
+#[tokio::test]
 async fn vm_authored_schema_checks_records_before_execution_and_replay() {
     let mut registry = Registry::new();
     registry

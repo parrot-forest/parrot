@@ -1,6 +1,8 @@
 //! Deterministic decision contracts built on the orchestration value model.
 
-use parrot_orchestration_core::{BudgetSnapshot, OrchestrationValue, SchemaDescriptor};
+use parrot_orchestration_core::{
+    BudgetSnapshot, OrchestrationValue, SchemaDescriptor, SchemaRegistry,
+};
 use serde::de::DeserializeOwned;
 use sha2::Digest;
 use std::collections::BTreeMap;
@@ -168,13 +170,42 @@ impl DecisionAuditRecord {
         logical_time: u64,
         redaction: &RedactionPolicy,
     ) -> Result<Self, DecisionError> {
+        Self::from_evaluation_with_registry(
+            tenant_id,
+            trace_id,
+            input,
+            snapshot,
+            rules,
+            output,
+            logical_time,
+            redaction,
+            &SchemaRegistry::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_evaluation_with_registry(
+        tenant_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        input: &DecisionInput,
+        snapshot: Option<&FactSnapshot>,
+        rules: &RuleSet,
+        output: &OrchestrationValue,
+        logical_time: u64,
+        redaction: &RedactionPolicy,
+        schemas: &SchemaRegistry,
+    ) -> Result<Self, DecisionError> {
+        input.validate_registered(&rules.input_schema, schemas)?;
+        schemas
+            .validate(&rules.output_schema, output)
+            .map_err(|e| DecisionError::InvalidOutput(e.to_string()))?;
         let (redacted_output, redacted_fields) = redaction.redact(output);
         Ok(Self {
             tenant_id: tenant_id.into(),
             trace_id: trace_id.into(),
             policy_id: rules.id.clone(),
             policy_version: rules.version.clone(),
-            policy_digest: rules.canonical_digest()?,
+            policy_digest: rules.canonical_digest_with_registry(schemas)?,
             input_digest: input.digest.clone(),
             snapshot_digest: snapshot.map(|snapshot| snapshot.digest.clone()),
             output_digest: canonical_value_digest(&redacted_output)?,
@@ -212,22 +243,44 @@ impl SchemaChecker {
     }
 
     pub fn check_input(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
-        self.input
-            .validate(value)
+        self.check_input_registered(value, &SchemaRegistry::default())
+    }
+    pub fn check_input_registered(
+        &self,
+        value: &OrchestrationValue,
+        schemas: &SchemaRegistry,
+    ) -> Result<(), DecisionError> {
+        schemas
+            .validate(&self.input, value)
             .map_err(|error| DecisionError::InvalidInput(error.to_string()))
     }
 
     pub fn check_output(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
-        self.output
-            .validate(value)
+        self.check_output_registered(value, &SchemaRegistry::default())
+    }
+    pub fn check_output_registered(
+        &self,
+        value: &OrchestrationValue,
+        schemas: &SchemaRegistry,
+    ) -> Result<(), DecisionError> {
+        schemas
+            .validate(&self.output, value)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))
     }
 
     pub fn check_action(&self, value: &OrchestrationValue) -> Result<(), DecisionError> {
-        self.action_arguments
-            .as_ref()
-            .ok_or_else(|| DecisionError::InvalidOutput("action schema is not configured".into()))?
-            .validate(value)
+        self.check_action_registered(value, &SchemaRegistry::default())
+    }
+    pub fn check_action_registered(
+        &self,
+        value: &OrchestrationValue,
+        schemas: &SchemaRegistry,
+    ) -> Result<(), DecisionError> {
+        let schema = self.action_arguments.as_ref().ok_or_else(|| {
+            DecisionError::InvalidOutput("action schema is not configured".into())
+        })?;
+        schemas
+            .validate(schema, value)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))
     }
 }
@@ -288,6 +341,14 @@ impl DecisionInput {
 
     /// Recheck the ingress binding before trusting a deserialized cache key.
     pub fn validate_for(&self, schema: &SchemaDescriptor) -> Result<(), DecisionError> {
+        self.validate_registered(schema, &SchemaRegistry::default())
+    }
+
+    pub fn validate_registered(
+        &self,
+        schema: &SchemaDescriptor,
+        schemas: &SchemaRegistry,
+    ) -> Result<(), DecisionError> {
         if &self.schema != schema
             || self.context.tenant_id.trim().is_empty()
             || self.context.source.trim().is_empty()
@@ -298,13 +359,25 @@ impl DecisionInput {
                 "invalid decision input binding".into(),
             ));
         }
-        schema
-            .validate(&self.value)
+        schemas
+            .validate(schema, &self.value)
             .map_err(|error| DecisionError::InvalidInput(error.to_string()))
     }
 }
 
 pub trait DecisionInputAdapter: Send + Sync {
+    fn adapt_registered(
+        &self,
+        value: OrchestrationValue,
+        schema: SchemaDescriptor,
+        context: InputAdaptationContext,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionInput, DecisionError> {
+        let input = self.adapt(value, schema.clone(), context)?;
+        input.validate_registered(&schema, schemas)?;
+        Ok(input)
+    }
+
     fn adapt(
         &self,
         value: OrchestrationValue,
@@ -326,6 +399,16 @@ impl DecisionInputAdapter for DefaultInputAdapter {
         schema: SchemaDescriptor,
         context: InputAdaptationContext,
     ) -> Result<DecisionInput, DecisionError> {
+        self.adapt_registered(value, schema, context, &SchemaRegistry::default())
+    }
+
+    fn adapt_registered(
+        &self,
+        value: OrchestrationValue,
+        schema: SchemaDescriptor,
+        context: InputAdaptationContext,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionInput, DecisionError> {
         if context.tenant_id.trim().is_empty()
             || context.source.trim().is_empty()
             || context.request_id.trim().is_empty()
@@ -334,8 +417,8 @@ impl DecisionInputAdapter for DefaultInputAdapter {
                 "tenant, source and request_id are required".into(),
             ));
         }
-        schema
-            .validate(&value)
+        schemas
+            .validate(&schema, &value)
             .map_err(|error| DecisionError::InvalidInput(error.to_string()))?;
         let digest = canonical_value_digest(&value)?;
         Ok(DecisionInput {
@@ -1870,7 +1953,15 @@ impl DecisionPolicyRegistry {
         rules: RuleSet,
         status: PolicyStatus,
     ) -> Result<RegisteredPolicy, DecisionError> {
-        let digest = rules.canonical_digest()?;
+        self.register_with_registry(rules, status, &SchemaRegistry::default())
+    }
+    pub fn register_with_registry(
+        &self,
+        rules: RuleSet,
+        status: PolicyStatus,
+        schemas: &SchemaRegistry,
+    ) -> Result<RegisteredPolicy, DecisionError> {
+        let digest = rules.canonical_digest_with_registry(schemas)?;
         let policy = RegisteredPolicy {
             rules: rules.clone(),
             status,
@@ -2407,6 +2498,12 @@ fn redact_value(
 
 impl DecisionTable {
     pub fn validate(&self) -> Result<(), DecisionError> {
+        self.validate_with_registry(&SchemaRegistry::default())
+    }
+    pub fn validate_with_registry(&self, schemas: &SchemaRegistry) -> Result<(), DecisionError> {
+        schemas
+            .admit(&self.input_schema)
+            .map_err(|e| DecisionError::InvalidInput(e.to_string()))?;
         if self.id.trim().is_empty() {
             return Err(DecisionError::EmptyId);
         }
@@ -2437,12 +2534,12 @@ impl DecisionTable {
                     expected: self.columns.len(),
                 });
             }
-            self.output_schema
-                .validate(&row.output)
+            schemas
+                .validate(&self.output_schema, &row.output)
                 .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         }
-        self.output_schema
-            .validate(&self.default_output)
+        schemas
+            .validate(&self.output_schema, &self.default_output)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         Ok(())
     }
@@ -2451,7 +2548,14 @@ impl DecisionTable {
     /// conflict resolution, predicate budgets, explanations and replay
     /// behavior identical for tables and hand-authored rules.
     pub fn to_ruleset(&self) -> Result<RuleSet, DecisionError> {
-        self.validate()?;
+        self.to_ruleset_with_registry(&SchemaRegistry::default())
+    }
+
+    pub fn to_ruleset_with_registry(
+        &self,
+        schemas: &SchemaRegistry,
+    ) -> Result<RuleSet, DecisionError> {
+        self.validate_with_registry(schemas)?;
         let rules = self
             .rows
             .iter()
@@ -2496,7 +2600,14 @@ impl RuleSet {
     /// Stable digest of the validated policy. The digest is based on the
     /// canonical JSON representation and is suitable for replay/audit keys.
     pub fn canonical_digest(&self) -> Result<String, DecisionError> {
-        self.validate()?;
+        self.canonical_digest_with_registry(&SchemaRegistry::default())
+    }
+
+    pub fn canonical_digest_with_registry(
+        &self,
+        schemas: &SchemaRegistry,
+    ) -> Result<String, DecisionError> {
+        self.validate_with_registry(schemas)?;
         let bytes = serde_json::to_vec(self).map_err(|error| {
             DecisionError::Probability(format!("policy serialization failed: {error}"))
         })?;
@@ -2506,6 +2617,12 @@ impl RuleSet {
     }
 
     pub fn validate(&self) -> Result<(), DecisionError> {
+        self.validate_with_registry(&SchemaRegistry::default())
+    }
+    pub fn validate_with_registry(&self, schemas: &SchemaRegistry) -> Result<(), DecisionError> {
+        schemas
+            .admit(&self.input_schema)
+            .map_err(|e| DecisionError::InvalidInput(e.to_string()))?;
         if self.id.trim().is_empty() {
             return Err(DecisionError::EmptyId);
         }
@@ -2520,12 +2637,12 @@ impl RuleSet {
             if !ids.insert(rule.id.clone()) {
                 return Err(DecisionError::DuplicateRule(rule.id.clone()));
             }
-            self.output_schema
-                .validate(&rule.output)
+            schemas
+                .validate(&self.output_schema, &rule.output)
                 .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         }
-        self.output_schema
-            .validate(&self.default_output)
+        schemas
+            .validate(&self.output_schema, &self.default_output)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         Ok(())
     }
@@ -2549,12 +2666,29 @@ impl RuleSet {
         max_predicate_nodes: usize,
         max_predicate_depth: usize,
     ) -> Result<DecisionResult, DecisionError> {
-        self.validate()?;
+        self.evaluate_registered(
+            input,
+            strategy,
+            max_predicate_nodes,
+            max_predicate_depth,
+            &SchemaRegistry::default(),
+        )
+    }
+
+    pub fn evaluate_registered(
+        &self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+        max_predicate_nodes: usize,
+        max_predicate_depth: usize,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionResult, DecisionError> {
+        self.validate_with_registry(schemas)?;
         if max_predicate_nodes == 0 || max_predicate_depth == 0 {
             return Err(DecisionError::PredicateBudgetExceeded);
         }
-        self.input_schema
-            .validate(input)
+        schemas
+            .validate(&self.input_schema, input)
             .map_err(|error| DecisionError::InvalidInput(error.to_string()))?;
         let mut rules = self.rules.iter().collect::<Vec<_>>();
         if !matches!(strategy, ConflictStrategy::FirstMatch) {
@@ -2639,8 +2773,8 @@ impl RuleSet {
                 &self.default_output,
             ),
         };
-        self.output_schema
-            .validate(&output)
+        schemas
+            .validate(&self.output_schema, &output)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
         Ok(DecisionResult {
             output,
@@ -2661,8 +2795,18 @@ impl RuleSet {
         input: &OrchestrationValue,
         strategy: ConflictStrategy,
     ) -> Result<ShadowEvaluation, DecisionError> {
-        let primary = self.evaluate_with(input, strategy)?;
-        let candidate_result = candidate.evaluate_with(input, strategy)?;
+        self.shadow_with_registry(candidate, input, strategy, &SchemaRegistry::default())
+    }
+    pub fn shadow_with_registry(
+        &self,
+        candidate: &Self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+        schemas: &SchemaRegistry,
+    ) -> Result<ShadowEvaluation, DecisionError> {
+        let primary = self.evaluate_registered(input, strategy, 4096, 128, schemas)?;
+        let candidate_result =
+            candidate.evaluate_registered(input, strategy, 4096, 128, schemas)?;
         Ok(ShadowEvaluation {
             primary_policy_id: self.id.clone(),
             primary_policy_version: self.version.clone(),
@@ -2681,11 +2825,19 @@ impl RuleSet {
         input: &OrchestrationValue,
         strategy: ConflictStrategy,
     ) -> Result<DecisionRecord, DecisionError> {
+        self.record_with_registry(input, strategy, &SchemaRegistry::default())
+    }
+    pub fn record_with_registry(
+        &self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionRecord, DecisionError> {
         Ok(DecisionRecord {
             policy_id: self.id.clone(),
             policy_version: self.version.clone(),
             input: input.clone(),
-            result: self.evaluate_with(input, strategy)?,
+            result: self.evaluate_registered(input, strategy, 4096, 128, schemas)?,
         })
     }
 
@@ -2694,10 +2846,18 @@ impl RuleSet {
         record: &DecisionRecord,
         strategy: ConflictStrategy,
     ) -> Result<DecisionResult, DecisionError> {
+        self.replay_with_registry(record, strategy, &SchemaRegistry::default())
+    }
+    pub fn replay_with_registry(
+        &self,
+        record: &DecisionRecord,
+        strategy: ConflictStrategy,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionResult, DecisionError> {
         if record.policy_id != self.id || record.policy_version != self.version {
             return Err(DecisionError::ReplayMismatch);
         }
-        let result = self.evaluate_with(&record.input, strategy)?;
+        let result = self.evaluate_registered(&record.input, strategy, 4096, 128, schemas)?;
         if result != record.result {
             return Err(DecisionError::ReplayMismatch);
         }
@@ -2705,8 +2865,15 @@ impl RuleSet {
     }
 
     pub fn diff(&self, other: &Self) -> Result<DecisionDiff, DecisionError> {
-        self.validate()?;
-        other.validate()?;
+        self.diff_with_registry(other, &SchemaRegistry::default())
+    }
+    pub fn diff_with_registry(
+        &self,
+        other: &Self,
+        schemas: &SchemaRegistry,
+    ) -> Result<DecisionDiff, DecisionError> {
+        self.validate_with_registry(schemas)?;
+        other.validate_with_registry(schemas)?;
         if self.id != other.id {
             return Err(DecisionError::ReplayMismatch);
         }

@@ -12,7 +12,7 @@ use parrot_decision_core::{
     RuleSet, UnknownOutcome, UnknownReason,
 };
 use parrot_orchestration_core::{
-    EventKind, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue,
+    EventKind, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, SchemaRegistry,
 };
 use parrot_orchestration_runtime::{
     CancellationHandle, EventCursor, EventPage, EventStore, NodeError, NodeExecutor,
@@ -1500,7 +1500,9 @@ fn audit_record_from_payload(
     })
 }
 
+#[derive(Clone)]
 pub struct DecisionNodeExecutor {
+    schemas: Arc<SchemaRegistry>,
     rules: Arc<RuleSet>,
     policy_digest: String,
     metrics: Option<Arc<DecisionMetrics>>,
@@ -1511,8 +1513,16 @@ pub struct DecisionNodeExecutor {
 
 impl DecisionNodeExecutor {
     pub fn new(rules: RuleSet) -> Result<Self, parrot_decision_core::DecisionError> {
-        let policy_digest = rules.canonical_digest()?;
+        Self::new_with_registry(rules, Arc::default())
+    }
+
+    pub fn new_with_registry(
+        rules: RuleSet,
+        schemas: Arc<SchemaRegistry>,
+    ) -> Result<Self, parrot_decision_core::DecisionError> {
+        let policy_digest = rules.canonical_digest_with_registry(&schemas)?;
         Ok(Self {
+            schemas,
             rules: Arc::new(rules),
             policy_digest,
             metrics: None,
@@ -1528,6 +1538,13 @@ impl DecisionNodeExecutor {
     /// shared.
     pub fn from_table(table: DecisionTable) -> Result<Self, parrot_decision_core::DecisionError> {
         Self::new(table.to_ruleset()?)
+    }
+
+    pub fn from_table_with_registry(
+        table: DecisionTable,
+        schemas: Arc<SchemaRegistry>,
+    ) -> Result<Self, parrot_decision_core::DecisionError> {
+        Self::new_with_registry(table.to_ruleset_with_registry(&schemas)?, schemas)
     }
 
     pub fn with_strategy(mut self, strategy: ConflictStrategy) -> Self {
@@ -1554,11 +1571,15 @@ impl DecisionNodeExecutor {
         &self,
         input: &parrot_orchestration_core::OrchestrationValue,
     ) -> Result<DecisionResult, parrot_decision_core::DecisionError> {
+        let evaluate = || {
+            self.rules
+                .evaluate_registered(input, self.strategy, 4096, 128, &self.schemas)
+        };
         let Some(metrics) = &self.metrics else {
-            return self.rules.evaluate_with(input, self.strategy);
+            return evaluate();
         };
         let start = std::time::Instant::now();
-        let result = self.rules.evaluate_with(input, self.strategy);
+        let result = evaluate();
         metrics.record_latency(start.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
         metrics.record_evaluation(&result);
         result
@@ -1573,7 +1594,14 @@ impl DecisionNodeExecutor {
         value: parrot_orchestration_core::OrchestrationValue,
         context: InputAdaptationContext,
     ) -> Result<DecisionInput, parrot_decision_core::DecisionError> {
-        adapter.adapt(value, self.rules.input_schema.clone(), context)
+        let input = adapter.adapt_registered(
+            value,
+            self.rules.input_schema.clone(),
+            context,
+            &self.schemas,
+        )?;
+        input.validate_registered(&self.rules.input_schema, &self.schemas)?;
+        Ok(input)
     }
 
     pub fn evaluate_outcome(
@@ -1606,6 +1634,15 @@ impl DecisionNodeExecutor {
     }
 
     pub fn evaluate_input(&self, input: &DecisionInput) -> DecisionOutcome {
+        if let Err(error) = input.validate_registered(&self.rules.input_schema, &self.schemas) {
+            return DecisionOutcome::Unknown(UnknownOutcome {
+                reason: UnknownReason::SchemaMismatch,
+                retryable: false,
+                explanation: error.to_string(),
+                input_digest: None,
+                snapshot_id: None,
+            });
+        }
         self.evaluate_outcome(&input.value)
     }
 
@@ -1616,7 +1653,7 @@ impl DecisionNodeExecutor {
         input: &DecisionInput,
         snapshot: Option<&FactSnapshot>,
     ) -> Result<DecisionCacheKey, parrot_decision_core::DecisionError> {
-        input.validate_for(&self.rules.input_schema)?;
+        input.validate_registered(&self.rules.input_schema, &self.schemas)?;
         if let Some(snapshot) = snapshot {
             if snapshot.tenant_id != input.context.tenant_id {
                 return Err(parrot_decision_core::DecisionError::Snapshot(
@@ -1658,7 +1695,20 @@ impl DecisionNodeExecutor {
                 })
             }
         };
-        if let Some(cached) = cache.get(&key, now).filter(|v| v.expires_at > now) {
+        if let Some(cached) = cache.get(&key, now).filter(|v| {
+            v.expires_at > now
+                && match &v.outcome {
+                    DecisionOutcome::Decided { result, actions } => {
+                        actions.is_empty()
+                            && result.explanation.policy_version == self.rules.version
+                            && self
+                                .schemas
+                                .validate(&self.rules.output_schema, &result.output)
+                                .is_ok()
+                    }
+                    DecisionOutcome::Unknown(_) => true,
+                }
+        }) {
             if let Some(metrics) = &self.metrics {
                 metrics.record_cache_hit();
             }
@@ -1716,9 +1766,11 @@ impl DecisionNodeExecutor {
         context: ProbabilityRequestContext,
     ) -> Result<ProbabilityResult, parrot_decision_core::DecisionError> {
         context.validate()?;
-        self.rules.input_schema.validate(&input).map_err(|error| {
-            parrot_decision_core::DecisionError::InvalidInput(error.to_string())
-        })?;
+        self.schemas
+            .validate(&self.rules.input_schema, &input)
+            .map_err(|error| {
+                parrot_decision_core::DecisionError::InvalidInput(error.to_string())
+            })?;
         if max_samples == 0 || max_samples > context.budget.steps_remaining() {
             return Err(parrot_decision_core::DecisionError::Probability(
                 "probability request exceeds the outer sample budget".into(),
@@ -1744,6 +1796,21 @@ impl DecisionNodeExecutor {
 
 #[async_trait]
 impl NodeExecutor for DecisionNodeExecutor {
+    fn bind_schemas(
+        &self,
+        schemas: Arc<SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, parrot_orchestration_runtime::RuntimeError> {
+        self.rules
+            .validate_with_registry(&schemas)
+            .map_err(|error| {
+                parrot_orchestration_runtime::RuntimeError::InvalidInput(error.to_string())
+            })?;
+        Ok(Some(Arc::new(Self {
+            schemas,
+            ..self.clone()
+        })))
+    }
+
     fn interrupted_operation_id(
         &self,
         node: &NodeSpec,

@@ -93,6 +93,15 @@ pub enum RuntimeError {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    /// Return a deployment-local executor when application code validates
+    /// values internally. A shared registry must never be mutated in place.
+    fn bind_schemas(
+        &self,
+        _schemas: Arc<SchemaRegistry>,
+    ) -> Result<Option<Arc<dyn NodeExecutor>>, RuntimeError> {
+        Ok(None)
+    }
+
     /// A child owns its usage receipt for one dispatch attempt. Unspecified
     /// dimensions borrow the parent's currently available balance.
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
@@ -3908,6 +3917,11 @@ impl InlineRuntime {
     ) -> Result<Self, RuntimeError> {
         self.schemas = schemas;
         self.admit_schemas()?;
+        for executor in Arc::make_mut(&mut self.registry.executors).values_mut() {
+            if let Some(bound) = executor.bind_schemas(self.schemas.clone())? {
+                *executor = bound;
+            }
+        }
         Ok(self)
     }
 

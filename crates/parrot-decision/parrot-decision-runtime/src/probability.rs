@@ -89,9 +89,8 @@ impl DecisionNodeExecutor {
         if max_samples == 0 {
             return Err(invalid("invalid or exhausted probability budget"));
         }
-        self.rules
-            .input_schema
-            .validate(&context.input)
+        self.schemas
+            .validate(&self.rules.input_schema, &context.input)
             .map_err(|e| invalid(&e.to_string()))?;
         let identity = format!("{}:{}", context.run_id, context.step_id);
         Ok((
@@ -110,7 +109,7 @@ impl DecisionNodeExecutor {
                 deadline_unix_ms: context.deadline_unix_ms,
                 budget: context.budget.clone(),
                 idempotency_key: Some(identity),
-                replay_digest: Some(self.rules.canonical_digest()?),
+                replay_digest: Some(self.policy_digest.clone()),
             },
         ))
     }
