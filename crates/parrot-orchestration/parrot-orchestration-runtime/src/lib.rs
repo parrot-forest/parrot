@@ -2816,6 +2816,8 @@ pub struct CommandEnvelope {
 pub struct CommandResult {
     pub command_id: String,
     pub run_id: RunId,
+    /// An accepted control signal says nothing about completion. Query
+    /// [`OrchestrationControlPlane::inspect`] for the committed run state.
     pub status: RunStatus,
     pub checkpoint_version: u64,
     pub event_sequence: u64,
@@ -3889,7 +3891,7 @@ impl MemoryControlPlane {
                 CommandResult {
                     command_id: envelope.command_id.clone(),
                     run_id,
-                    status: RunStatus::Cancelled,
+                    status: RunStatus::Accepted,
                     checkpoint_version: 0,
                     event_sequence: 0,
                 }
@@ -3907,7 +3909,7 @@ impl MemoryControlPlane {
                 CommandResult {
                     command_id: envelope.command_id.clone(),
                     run_id,
-                    status: RunStatus::Paused,
+                    status: RunStatus::Accepted,
                     checkpoint_version: 0,
                     event_sequence: 0,
                 }
@@ -9450,7 +9452,7 @@ mod tests {
         assert!(reclaimed[0].fencing_token > claimed.fencing_token);
     }
 
-    fn control_plane_fixture() -> (MemoryControlPlane, CommandEnvelope) {
+    pub(super) fn control_plane_fixture() -> (MemoryControlPlane, CommandEnvelope) {
         let runtime = InlineRuntime::new(
             "app",
             "runtime",

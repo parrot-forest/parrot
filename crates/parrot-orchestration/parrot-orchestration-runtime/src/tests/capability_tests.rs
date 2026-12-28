@@ -266,6 +266,8 @@ async fn online_policy_blocks_control_replay_and_reads_but_allows_cancel() {
         },
     };
     let result = plane.submit(envelope.clone()).await.unwrap();
+    assert_eq!(result.status, RunStatus::Accepted);
+    assert!(handle.is_paused());
     assert_eq!(plane.submit(envelope.clone()).await.unwrap(), result);
     source.publish(&scope, 1, None).await.unwrap();
     assert!(matches!(
@@ -281,7 +283,9 @@ async fn online_policy_blocks_control_replay_and_reads_but_allows_cancel() {
         run_id: "live".into(),
         reason: "revoke".into(),
     };
-    plane.submit(envelope).await.unwrap();
+    let receipt = plane.submit(envelope.clone()).await.unwrap();
+    assert_eq!(receipt.status, RunStatus::Accepted);
+    assert_eq!(plane.submit(envelope).await.unwrap(), receipt);
     assert!(handle.is_cancelled());
 }
 

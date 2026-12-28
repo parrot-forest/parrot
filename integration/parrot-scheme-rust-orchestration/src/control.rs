@@ -1095,9 +1095,13 @@ async fn scheme_cancel_preserves_unknown_until_authorized_resolution() {
     tokio::time::timeout(Duration::from_secs(2), barrier.started.notified())
         .await
         .unwrap();
-    ctx.invoke("script.cancel/v1", args(r#"("42" "c" "lost reply")"#))
-        .await
-        .unwrap();
+    let cancel = args(r#"("42" "c" "lost reply")"#);
+    assert_eq!(
+        ctx.invoke("script.cancel/v1", cancel.clone())
+            .await
+            .unwrap(),
+        Datum::String("accepted".into())
+    );
     assert_eq!(
         observe(&ctx, "unknown").await,
         args(r#"("unknown" #f ("charge-1"))"#)
@@ -1120,6 +1124,11 @@ async fn scheme_cancel_preserves_unknown_until_authorized_resolution() {
         observe(&ctx, "completed").await,
         args(r#"("completed" "paid" ())"#)
     );
+    assert_eq!(
+        ctx.invoke("script.cancel/v1", cancel).await.unwrap(),
+        Datum::String("accepted".into())
+    );
+    observe(&ctx, "completed").await;
     assert_eq!(barrier.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1153,11 +1162,17 @@ async fn scheme_pause_at_node_boundary_and_resume_once() {
     tokio::time::timeout(Duration::from_secs(2), barrier.started.notified())
         .await
         .unwrap();
-    ctx.invoke("script.pause/v1", args(r#"("42" "p" "check")"#))
-        .await
-        .unwrap();
+    let pause = args(r#"("42" "p" "check")"#);
+    assert_eq!(
+        ctx.invoke("script.pause/v1", pause.clone()).await.unwrap(),
+        Datum::String("accepted".into())
+    );
     barrier.release.notify_one();
     observe(&ctx, "paused").await;
+    assert_eq!(
+        ctx.invoke("script.pause/v1", pause).await.unwrap(),
+        Datum::String("accepted".into())
+    );
     ctx.invoke("script.resume/v1", args(r#"("42" "r")"#))
         .await
         .unwrap();

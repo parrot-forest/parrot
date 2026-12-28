@@ -147,13 +147,25 @@ impl CommandJournal {
                         return Err(ControlPlaneError::DeadlineExceeded);
                     }
                     return match receipt {
-                        Receipt::Success(result) if result.command_id == *id => {
+                        Receipt::Success(mut result) if result.command_id == *id => {
                             if !matches!(&envelope.command, RunCommand::Cancel { .. }) {
                                 plane.check_live_tenant(&envelope.tenant_id).await?;
                             }
                             plane
                                 .ensure_run_tenant(&envelope.tenant_id, &result.run_id)
                                 .await?;
+                            // Old writers recorded the requested state before a checkpoint.
+                            // Translate only that legacy shape after verifying the original bytes.
+                            if result.checkpoint_version == 0
+                                && result.event_sequence == 0
+                                && matches!(
+                                    (&envelope.command, result.status),
+                                    (RunCommand::Cancel { .. }, RunStatus::Cancelled)
+                                        | (RunCommand::Pause { .. }, RunStatus::Paused)
+                                )
+                            {
+                                result.status = RunStatus::Accepted;
+                            }
                             Ok(result)
                         }
                         Receipt::Success(_) => Err(journal_error()),
@@ -205,5 +217,69 @@ impl CommandJournal {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn control_signal_replay_preserves_journal_and_committed_receipts() {
+        for (command, status) in [
+            (
+                RunCommand::Pause {
+                    run_id: "run".into(),
+                    reason: "review".into(),
+                },
+                RunStatus::Paused,
+            ),
+            (
+                RunCommand::Cancel {
+                    run_id: "run".into(),
+                    reason: "stop".into(),
+                },
+                RunStatus::Cancelled,
+            ),
+        ] {
+            for version in [0, 7] {
+                let (plane, mut request) = crate::tests::control_plane_fixture();
+                let log = Arc::new(MemoryEventStore::default());
+                let plane = plane.with_command_journal(log.clone(), "r1").unwrap();
+                plane.remember_binding("tenant", "run").await.unwrap();
+                plane
+                    .cancellations
+                    .lock()
+                    .await
+                    .insert("run".into(), CancellationHandle::new());
+                request.command = command.clone();
+                let mut old = plane.submit(request.clone()).await.unwrap();
+                assert_eq!(old.status, RunStatus::Accepted);
+                plane.cancellations.lock().await.clear();
+
+                // Simulate a pre-upgrade writer, including the event identity.
+                old.status = status;
+                old.checkpoint_version = version;
+                old.event_sequence = version;
+                let (stream, original) = {
+                    let mut streams = log.events.write().await;
+                    let (id, events) = streams.iter_mut().next().unwrap();
+                    events[1] = record(
+                        id,
+                        &events[0].event_id,
+                        EventKind::CommandSettled,
+                        &Receipt::Success(old.clone()),
+                    )
+                    .unwrap();
+                    (id.clone(), events.clone())
+                };
+                let replayed = plane.submit(request).await.unwrap();
+                if version == 0 {
+                    old.status = RunStatus::Accepted;
+                }
+                assert_eq!(replayed, old);
+                assert_eq!(log.read(&stream).await.unwrap(), original);
+            }
+        }
     }
 }
