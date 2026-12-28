@@ -43,6 +43,17 @@ pub enum TransitionCondition {
     OutputExists,
     /// Selected only for a confirmed failure after local retries are exhausted.
     OnFailure,
+    /// A fresh attempt receives the original input after a confirmed failure.
+    RetryOnFailure {
+        attempt: u32,
+        backoff_ms: u64,
+    },
+}
+
+impl TransitionCondition {
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::OnFailure | Self::RetryOnFailure { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -110,6 +121,8 @@ pub enum FlowError {
     DuplicateTransition { from: String, to: String },
     #[error("node {0} has multiple failure routes")]
     AmbiguousFailureRoute(String),
+    #[error("invalid retry edge from {0}")]
+    InvalidRetryEdge(String),
     #[error("cycles are not allowed")]
     Cycle,
     #[error("max steps must be non-zero")]
@@ -197,9 +210,39 @@ impl FlowDefinition {
                     to: transition.to.clone(),
                 });
             }
-            if transition.condition == TransitionCondition::OnFailure
-                && !failure_routes.insert(&transition.from)
+            if let TransitionCondition::RetryOnFailure {
+                attempt,
+                backoff_ms,
+            } = transition.condition
             {
+                let previous = self
+                    .transitions
+                    .iter()
+                    .find_map(|edge| match edge.condition {
+                        TransitionCondition::RetryOnFailure { attempt, .. }
+                            if edge.to == transition.from =>
+                        {
+                            Some(attempt)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                if previous.checked_add(1) != Some(attempt)
+                    || attempt > self.policies.max_steps
+                    || backoff_ms >= self.policies.max_wall_time_ms
+                    || backoff_ms > i64::MAX as u64
+                    || self.policies.allow_cycles
+                    || self
+                        .transitions
+                        .iter()
+                        .filter(|edge| edge.to == transition.to)
+                        .count()
+                        != 1
+                {
+                    return Err(FlowError::InvalidRetryEdge(transition.from.clone()));
+                }
+            }
+            if transition.condition.is_failure() && !failure_routes.insert(&transition.from) {
                 return Err(FlowError::AmbiguousFailureRoute(transition.from.clone()));
             }
         }

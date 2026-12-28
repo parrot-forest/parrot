@@ -3467,6 +3467,114 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn retry_child_keeps_input_and_successors_after_restartable_failures() {
+        use parrot_orchestration_core::{TransitionCondition, TransitionSpec};
+        use parrot_orchestration_runtime::MemoryNode;
+        use parrot_workflow_core::{SubflowFailurePolicy, SubflowRetrySafety};
+        let definition = |id: &str, nodes| WorkflowDefinition {
+            id: id.into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: id.into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes,
+                transitions: vec![],
+                policies: ExecutionPolicies::default(),
+            },
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        };
+        let mut parent = definition(
+            "parent",
+            vec![
+                node("call", SUBFLOW, OrchestrationValue::Null),
+                node("finish", "finish", OrchestrationValue::Null),
+            ],
+        );
+        parent.flow.transitions.push(TransitionSpec {
+            from: "call".into(),
+            to: "finish".into(),
+            condition: TransitionCondition::Always,
+        });
+        let retry = |max_attempts, safety| {
+            parent.clone().with_subflow_failure_policy(
+                "call",
+                SubflowFailurePolicy::Retry {
+                    max_attempts,
+                    backoff_ms: 1,
+                    safety,
+                },
+            )
+        };
+        for attempts in [0, 1, 65, u32::MAX] {
+            assert!(retry(attempts, SubflowRetrySafety::ReadOnly).is_err());
+        }
+        assert!(retry(
+            2,
+            SubflowRetrySafety::Idempotent {
+                business_key: " ".into()
+            }
+        )
+        .is_err());
+        let plan = retry(4, SubflowRetrySafety::ReadOnly).unwrap();
+        let mut corrupt = plan.flow.clone();
+        let edge = corrupt
+            .transitions
+            .iter_mut()
+            .find(|e| e.condition.is_failure())
+            .unwrap();
+        edge.condition = TransitionCondition::RetryOnFailure {
+            attempt: 3,
+            backoff_ms: 1,
+        };
+        assert!(corrupt.validate().is_err());
+        for target in [1i64, 2, 4] {
+            let work = MemoryNode::new(move |ctx| {
+                assert_eq!(ctx.input, OrchestrationValue::text("original"));
+                if ctx.metadata["parrot.workflow.retry.attempt"]
+                    == OrchestrationValue::Integer(target)
+                {
+                    Ok(OrchestrationValue::text("ok"))
+                } else {
+                    Err("temporary".into())
+                }
+            });
+            let child = WorkflowRuntime::new(
+                definition(
+                    "child",
+                    vec![node("work", "work", OrchestrationValue::Null)],
+                ),
+                NodeRegistry::default().with_executor("work", Arc::new(work)),
+            )
+            .unwrap();
+            let finish = MemoryNode::new(|ctx| {
+                assert_eq!(ctx.input, OrchestrationValue::text("ok"));
+                Ok(OrchestrationValue::text("complete"))
+            });
+            let rt = WorkflowRuntime::new(
+                plan.clone(),
+                NodeRegistry::default()
+                    .with_executor(SUBFLOW, Arc::new(SubflowNode::new(Arc::new(child))))
+                    .with_executor("finish", Arc::new(finish)),
+            )
+            .unwrap();
+            let result = rt
+                .run("p", OrchestrationValue::text("original"))
+                .await
+                .unwrap();
+            assert_eq!(result.output, OrchestrationValue::text("complete"));
+            assert_eq!(result.steps, 2 * target as u32 + 1);
+        }
+    }
+
+    #[tokio_orchestration::test]
     async fn failure_route_selects_only_confirmed_inline_failures() {
         use parrot_orchestration_runtime::MemoryNode;
         use parrot_workflow_core::SubflowFailurePolicy::{Fail, Route};

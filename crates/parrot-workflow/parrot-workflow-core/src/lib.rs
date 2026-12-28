@@ -861,6 +861,19 @@ pub enum SubflowFailurePolicy {
     Route {
         node_id: String,
     },
+    Retry {
+        max_attempts: u32,
+        backoff_ms: u64,
+        safety: SubflowRetrySafety,
+    },
+}
+
+/// A new child run has a new run id. A write must be deduplicated by a
+/// business key shared by every attempt, never by the child run id.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SubflowRetrySafety {
+    ReadOnly,
+    Idempotent { business_key: String },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1042,7 +1055,7 @@ impl WorkflowDefinition {
             .flow
             .transitions
             .iter()
-            .find(|edge| edge.from == id && edge.condition == TransitionCondition::OnFailure)
+            .find(|edge| edge.from == id && edge.condition.is_failure())
         {
             if matches!(&policy,SubflowFailurePolicy::Route{node_id} if node_id==&edge.to) {
                 return Ok(self);
@@ -1050,6 +1063,102 @@ impl WorkflowDefinition {
             return Err(WorkflowError::Graph(
                 "conflicting child failure policy".into(),
             ));
+        }
+        if let SubflowFailurePolicy::Retry {
+            max_attempts,
+            backoff_ms,
+            safety,
+        } = &policy
+        {
+            if !(2..=64).contains(max_attempts)
+                || *max_attempts > self.flow.policies.max_steps
+                || self.flow.policies.allow_cycles
+                || *backoff_ms >= self.flow.policies.max_wall_time_ms
+            {
+                return Err(WorkflowError::Graph("invalid child retry bounds".into()));
+            }
+            let node = self
+                .flow
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == id)
+                .ok_or_else(|| WorkflowError::Graph("missing child".into()))?;
+            if node.max_attempts != 1
+                || node
+                    .metadata
+                    .keys()
+                    .any(|k| k.starts_with("parrot.workflow.retry."))
+            {
+                return Err(WorkflowError::Graph(
+                    "conflicting child retry configuration".into(),
+                ));
+            }
+            let safety = match safety {
+                SubflowRetrySafety::ReadOnly => "read_only",
+                SubflowRetrySafety::Idempotent { business_key } => {
+                    if business_key.trim().is_empty()
+                        || business_key.len() > 1024
+                        || business_key.chars().any(char::is_control)
+                    {
+                        return Err(WorkflowError::Graph("invalid child business key".into()));
+                    }
+                    node.metadata.insert(
+                        "parrot.workflow.retry.business_key".into(),
+                        OrchestrationValue::text(business_key.clone()),
+                    );
+                    "idempotent"
+                }
+            };
+            node.metadata.insert(
+                "parrot.workflow.retry.safety".into(),
+                OrchestrationValue::text(safety),
+            );
+            node.metadata.insert(
+                "parrot.workflow.retry.source".into(),
+                OrchestrationValue::text(id),
+            );
+            node.metadata.insert(
+                "parrot.workflow.retry.attempt".into(),
+                OrchestrationValue::Integer(1),
+            );
+            let template = node.clone();
+            let success: Vec<_> = self
+                .flow
+                .transitions
+                .iter()
+                .filter(|e| e.from == id)
+                .cloned()
+                .collect();
+            let mut previous = id.to_string();
+            for attempt in 2..=*max_attempts {
+                let mut next = template.clone();
+                next.id = format!("{id}::retry::{attempt}");
+                if self.flow.node(&next.id).is_some() {
+                    return Err(WorkflowError::Graph(
+                        "reserved retry node already exists".into(),
+                    ));
+                }
+                next.metadata.insert(
+                    "parrot.workflow.retry.attempt".into(),
+                    OrchestrationValue::Integer(attempt.into()),
+                );
+                self.flow.transitions.push(TransitionSpec {
+                    from: previous,
+                    to: next.id.clone(),
+                    condition: TransitionCondition::RetryOnFailure {
+                        attempt,
+                        backoff_ms: *backoff_ms,
+                    },
+                });
+                self.flow
+                    .transitions
+                    .extend(success.iter().cloned().map(|mut edge| {
+                        edge.from = next.id.clone();
+                        edge
+                    }));
+                previous = next.id.clone();
+                self.flow.nodes.push(next);
+            }
         }
         if let SubflowFailurePolicy::Route { node_id } = policy {
             if node_id.trim().is_empty() || node_id == id {

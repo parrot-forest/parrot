@@ -4415,6 +4415,11 @@ impl InlineRuntime {
         // A partial Join can still receive inputs. Validate each stored value
         // now and the combined input only once its predecessors have finished.
         for (id, values) in &cp.pending {
+            if self.retry_due(id, &cp.events)?.is_some() && values.len() != 1 {
+                return Err(RuntimeError::InvalidInput(
+                    "retry requires one input".into(),
+                ));
+            }
             for value in values {
                 value
                     .validate(self.value_limits)
@@ -5404,13 +5409,17 @@ impl InlineRuntime {
                     .await?;
                 }
                 let routed = match &error {
-                    RuntimeError::NodeFailed { message, .. } => self.route_failure(
-                        &active.context,
-                        "node_failed",
-                        message,
-                        &mut pending,
-                        &mut completed_nodes,
-                    ),
+                    RuntimeError::NodeFailed { message, .. } => {
+                        self.route_failure(
+                            &active.context,
+                            "node_failed",
+                            message,
+                            &mut pending,
+                            &mut completed_nodes,
+                            &mut events,
+                        )
+                        .await?
+                    }
                     _ => false,
                 };
                 if !routed {
@@ -5785,7 +5794,38 @@ impl InlineRuntime {
                         .await?;
                     }
                 }
-                let (ready, skipped) = self.ready_nodes(&pending, &completed_nodes, parallel);
+                let (mut ready, skipped) = self.ready_nodes(&pending, &completed_nodes, parallel);
+                let now = now_unix_ms();
+                let mut earliest = None;
+                let mut runnable = Vec::new();
+                for id in ready {
+                    match self.retry_due(&id, &events.values)? {
+                        Some(due) if due > now => {
+                            earliest = Some(earliest.map_or(due, |old: u64| old.min(due)));
+                        }
+                        _ => runnable.push(id),
+                    }
+                }
+                ready = runnable;
+                if let Some(due) = earliest.filter(|_| {
+                    ready.is_empty()
+                        && skipped.is_empty()
+                        && !cancellation.is_cancelled()
+                        && Instant::now() < deadline
+                }) {
+                    let mut pause = cancellation.subscribe_pause();
+                    if *pause.borrow_and_update() {
+                        continue;
+                    }
+                    let wait = std::time::Duration::from_millis(due - now)
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    tokio_orchestration::select! {
+                        _=tokio_orchestration::time::sleep(wait)=>{},
+                        _=cancellation.cancelled()=>{},
+                        _=pause.changed()=>{},
+                    }
+                    continue;
+                }
                 if let Err(error) = self.check_limits(
                     &run_id,
                     cancellation,
@@ -5832,6 +5872,7 @@ impl InlineRuntime {
                     }
                     return Err(error);
                 }
+                let advanced = !skipped.is_empty();
                 for node_id in skipped {
                     completed_nodes.insert(node_id.clone());
                     self.record(
@@ -5848,6 +5889,9 @@ impl InlineRuntime {
                     .await?;
                 }
                 if ready.is_empty() {
+                    if advanced {
+                        continue;
+                    }
                     if !self.flow.policies.allow_cycles
                         && completed_nodes.len() >= self.flow.nodes.len()
                     {
@@ -6241,13 +6285,17 @@ impl InlineRuntime {
                             },
                         )
                         .await?;
-                        if self.route_failure(
-                            &context,
-                            &failure.code,
-                            &failure.message,
-                            &mut pending,
-                            &mut completed_nodes,
-                        ) {
+                        if self
+                            .route_failure(
+                                &context,
+                                &failure.code,
+                                &failure.message,
+                                &mut pending,
+                                &mut completed_nodes,
+                                &mut events,
+                            )
+                            .await?
+                        {
                             continue;
                         }
                         stopped = Some(RuntimeError::NodeFailed {
@@ -6845,37 +6893,138 @@ impl InlineRuntime {
 
     // This path is reserved for confirmed application failures. Admission,
     // transport and cancellation errors must not start a fallback action.
-    fn route_failure(
+    async fn route_failure(
         &self,
         ctx: &NodeContext,
         code: &str,
         message: &str,
         pending: &mut BTreeMap<String, Vec<OrchestrationValue>>,
         completed: &mut BTreeSet<String>,
-    ) -> bool {
-        let Some(edge) = self.flow.transitions.iter().find(|edge| {
-            edge.from == ctx.node_id && edge.condition == TransitionCondition::OnFailure
-        }) else {
-            return false;
+        events: &mut RunEvents,
+    ) -> Result<bool, RuntimeError> {
+        let Some(edge) = self
+            .flow
+            .transitions
+            .iter()
+            .find(|edge| edge.from == ctx.node_id && edge.condition.is_failure())
+        else {
+            return Ok(false);
         };
-        let input = OrchestrationValue::Map(BTreeMap::from([
-            (
-                "node_id".into(),
-                OrchestrationValue::text(ctx.node_id.clone()),
-            ),
-            (
-                "step_id".into(),
-                OrchestrationValue::text(ctx.step_id.clone()),
-            ),
-            ("code".into(), OrchestrationValue::text(code)),
-            ("message".into(), OrchestrationValue::text(message)),
-        ]));
+        let input = if let TransitionCondition::RetryOnFailure {
+            attempt,
+            backoff_ms,
+        } = edge.condition
+        {
+            let at = now_unix_ms();
+            let Some(due) = at.checked_add(backoff_ms).filter(|due| {
+                *due <= i64::MAX as u64 && ctx.deadline_unix_ms.is_none_or(|d| *due < d)
+            }) else {
+                return Ok(false);
+            };
+            self.record(
+                events,
+                OrchestrationEvent {
+                    run_id: ctx.run_id.clone(),
+                    step_id: Some(ctx.step_id.clone()),
+                    node_id: Some(ctx.node_id.clone()),
+                    event_id: node_event_id(&ctx.step_id, ctx.attempt, "retry-edge"),
+                    kind: EventKind::NodeRetryScheduled,
+                    payload: Some(OrchestrationValue::Map(BTreeMap::from([
+                        ("target".into(), OrchestrationValue::text(edge.to.clone())),
+                        (
+                            "attempt".into(),
+                            OrchestrationValue::Integer(attempt.into()),
+                        ),
+                        (
+                            "scheduled_unix_ms".into(),
+                            OrchestrationValue::Integer(at as i64),
+                        ),
+                        (
+                            "due_unix_ms".into(),
+                            OrchestrationValue::Integer(due as i64),
+                        ),
+                    ]))),
+                },
+            )
+            .await?;
+            ctx.input.clone()
+        } else {
+            OrchestrationValue::Map(BTreeMap::from([
+                (
+                    "node_id".into(),
+                    OrchestrationValue::text(ctx.node_id.clone()),
+                ),
+                (
+                    "step_id".into(),
+                    OrchestrationValue::text(ctx.step_id.clone()),
+                ),
+                ("code".into(), OrchestrationValue::text(code)),
+                ("message".into(), OrchestrationValue::text(message)),
+            ]))
+        };
         if input.validate(self.value_limits).is_err() {
-            return false;
+            return Ok(false);
         }
         completed.insert(ctx.node_id.clone());
         pending.entry(edge.to.clone()).or_default().push(input);
-        true
+        Ok(true)
+    }
+
+    fn retry_due(
+        &self,
+        target: &str,
+        events: &[OrchestrationEvent],
+    ) -> Result<Option<u64>, RuntimeError> {
+        use OrchestrationValue as V;
+        let Some(edge) = self.flow.transitions.iter().find(|e| {
+            e.to == target && matches!(e.condition, TransitionCondition::RetryOnFailure { .. })
+        }) else {
+            return Ok(None);
+        };
+        let invalid =
+            || RuntimeError::InvalidInput("missing or inconsistent retry edge schedule".into());
+        let TransitionCondition::RetryOnFailure {
+            attempt,
+            backoff_ms,
+        } = edge.condition
+        else {
+            return Err(invalid());
+        };
+        let mut schedules = events.iter().filter_map(|e| {
+            let V::Map(data) = e.payload.as_ref()? else {
+                return None;
+            };
+            (e.kind == EventKind::NodeRetryScheduled
+                && e.node_id.as_ref() == Some(&edge.from)
+                && matches!(data.get("target"),Some(V::Text(id)) if id==target))
+            .then_some((e, data))
+        });
+        let (schedule, data) = schedules.next().ok_or_else(invalid)?;
+        if schedule.step_id.is_none()
+            || !events
+                .iter()
+                .take_while(|e| e.event_id != schedule.event_id)
+                .any(|e| {
+                    e.node_id == schedule.node_id
+                        && e.step_id == schedule.step_id
+                        && e.run_id == schedule.run_id
+                        && e.kind == EventKind::NodeFailed
+                })
+        {
+            return Err(invalid());
+        }
+        let number = |key: &str| match data.get(key) {
+            Some(V::Integer(v)) => u64::try_from(*v).map_err(|_| invalid()),
+            _ => Err(invalid()),
+        };
+        let due = number("due_unix_ms")?;
+        if schedules.next().is_some()
+            || number("attempt")? != u64::from(attempt)
+            || number("scheduled_unix_ms")?.checked_add(backoff_ms) != Some(due)
+        {
+            return Err(invalid());
+        }
+        Ok(Some(due))
     }
 
     fn ready_nodes(
@@ -7032,7 +7181,7 @@ fn condition_matches(condition: &TransitionCondition, output: &OrchestrationValu
         TransitionCondition::Always => true,
         TransitionCondition::OutputEquals(expected) => output == expected,
         TransitionCondition::OutputExists => !matches!(output, OrchestrationValue::Null),
-        TransitionCondition::OnFailure => false,
+        TransitionCondition::OnFailure | TransitionCondition::RetryOnFailure { .. } => false,
     }
 }
 

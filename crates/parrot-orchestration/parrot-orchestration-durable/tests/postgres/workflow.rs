@@ -689,13 +689,14 @@ fn independent_with(
     PostgresRunSupervisor,
     PostgresAtomicDurableStore,
 ) {
-    independent_with_route(db, executor, None)
+    independent_with_policy(db, executor, None, None)
 }
 
-fn independent_with_route(
+fn independent_with_policy(
     db: &PostgresAtomicDurableStore,
     executor: Option<Arc<dyn NodeExecutor>>,
     handler: Option<Arc<dyn NodeExecutor>>,
+    policy: Option<parrot_workflow_core::SubflowFailurePolicy>,
 ) -> (
     PostgresRunSupervisor,
     PostgresRunSupervisor,
@@ -747,13 +748,21 @@ fn independent_with_route(
     spec.id = "order".into();
     let mut graph = flow(spec);
     let mut registry = NodeRegistry::default().with_executor(SUBFLOW, Arc::new(parent_node));
-    if let Some(handler) = handler {
+    let policy = if let Some(handler) = handler {
         let mut fallback = review();
         fallback.id = "recover".into();
         fallback.kind = "catch".into();
         fallback.input_schema.kind = SchemaKind::Any;
         fallback.input_schema.id = "error".into();
         graph.nodes.push(fallback);
+        registry = registry.with_executor("catch", handler);
+        Some(parrot_workflow_core::SubflowFailurePolicy::Route {
+            node_id: "recover".into(),
+        })
+    } else {
+        policy
+    };
+    if let Some(policy) = policy {
         let definition = WorkflowDefinition {
             id: "orders".into(),
             version: 1,
@@ -765,15 +774,9 @@ fn independent_with_route(
             subflows: vec![],
             compensation: Default::default(),
         }
-        .with_subflow_failure_policy(
-            "order",
-            parrot_workflow_core::SubflowFailurePolicy::Route {
-                node_id: "recover".into(),
-            },
-        )
+        .with_subflow_failure_policy("order", policy)
         .unwrap();
         graph = definition.lower().unwrap();
-        registry = registry.with_executor("catch", handler);
     }
     let parent_runtime =
         InlineRuntime::new(&ns.application_id, "runtime", graph, registry).unwrap();
@@ -800,6 +803,246 @@ fn independent_with_route(
 }
 
 #[tokio::test]
+async fn retry_child_restart_keeps_schedule() {
+    retry_interruption(false).await
+}
+#[tokio::test]
+async fn retry_child_cancel_during_backoff() {
+    retry_interruption(true).await
+}
+
+async fn retry_interruption(cancel: bool) {
+    use parrot_orchestration_runtime::MemoryNode;
+    use parrot_workflow_core::{SubflowFailurePolicy, SubflowRetrySafety};
+    use std::time::Duration;
+    let Some(db) = store().await else { return };
+    let deploy = || {
+        independent_with_policy(
+            &db,
+            Some(Arc::new(MemoryNode::new(|_| Err("declined".into())))),
+            None,
+            Some(SubflowFailurePolicy::Retry {
+                max_attempts: 2,
+                backoff_ms: 1500,
+                safety: SubflowRetrySafety::ReadOnly,
+            }),
+        )
+    };
+    let (mut owner, mut worker, _) = deploy();
+    let stop = CancellationHandle::new();
+    start_order(&owner, &stop).await;
+    let child_record = worker
+        .recover_subflow_page(&stop)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(child_record.status, SubflowStatus::Failed);
+    let interrupt = async {
+        loop {
+            let cp = db.load("run-1").await.unwrap().unwrap();
+            if cp.pending.contains_key("order::retry::2") {
+                assert_eq!(cp.status, CheckpointStatus::InProgress);
+                if cancel {
+                    db.submit_control("orders", 1, cp.checkpoint_version, &parent_cancel())
+                        .await
+                        .unwrap();
+                } else {
+                    stop.cancel();
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (page, ()) = tokio::join!(owner.recover_page(&stop), interrupt);
+        page.unwrap();
+    })
+    .await
+    .unwrap();
+    drop(owner);
+    let fresh = CancellationHandle::new();
+    let (mut next, mut child_worker, _) = deploy();
+    if cancel {
+        let cp = db.load("run-1").await.unwrap().unwrap();
+        assert_eq!(cp.status, CheckpointStatus::Cancelled);
+        assert!(child_worker
+            .recover_subflow_page(&fresh)
+            .await
+            .unwrap()
+            .is_empty());
+    } else {
+        tokio::time::sleep(Duration::from_millis(2050)).await;
+        let page = tokio::time::timeout(Duration::from_millis(1200), next.recover_page(&fresh))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        let cp = db.load("run-1").await.unwrap().unwrap();
+        assert_eq!(
+            cp.events
+                .iter()
+                .filter(|e| e.kind == EventKind::NodeRetryScheduled)
+                .count(),
+            1
+        );
+        assert!(
+            matches!(cp.status, CheckpointStatus::Waiting { .. }),
+            "{page:?}"
+        );
+        let page = child_worker.recover_subflow_page(&fresh).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].child_run_id, "run-1/subflow/order::retry::2");
+        assert!(child_worker
+            .recover_subflow_page(&fresh)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn retry_child_success_skips_unused_attempts() {
+    retry_child(0, false).await
+}
+
+#[tokio::test]
+async fn retry_child_recovers_first_failure() {
+    retry_child(1, false).await
+}
+
+#[tokio::test]
+async fn retry_child_stops_at_limit() {
+    retry_child(3, false).await
+}
+
+#[tokio::test]
+async fn retry_child_unknown_never_starts_a_second_attempt() {
+    retry_child(0, true).await
+}
+
+async fn retry_child(failures: usize, unknown: bool) {
+    use parrot_workflow_core::{SubflowFailurePolicy, SubflowRetrySafety};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Work {
+        calls: AtomicUsize,
+        failures: usize,
+        unknown: bool,
+    }
+    #[async_trait::async_trait]
+    impl NodeExecutor for Work {
+        async fn execute(
+            &self,
+            _: &NodeSpec,
+            ctx: NodeContext,
+        ) -> Result<NodeOutcome, parrot_orchestration_runtime::NodeError> {
+            let i = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(ctx.input, OrchestrationValue::text("order"));
+            assert_eq!(
+                ctx.metadata["parrot.workflow.retry.business_key"],
+                OrchestrationValue::text("stable-order")
+            );
+            assert_eq!(
+                ctx.metadata["parrot.workflow.retry.attempt"],
+                OrchestrationValue::Integer((i + 1) as i64)
+            );
+            if self.unknown {
+                return Ok(NodeOutcome::Unknown {
+                    operation_id: "payment".into(),
+                    reason: "lost".into(),
+                });
+            }
+            if i < self.failures {
+                return Err(parrot_orchestration_runtime::NodeError::Failed(
+                    "declined".into(),
+                ));
+            }
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::text("done"),
+                state_patch: None,
+            })
+        }
+    }
+    let Some(db) = store().await else { return };
+    let work = Arc::new(Work {
+        calls: AtomicUsize::default(),
+        failures,
+        unknown,
+    });
+    let deploy = || {
+        independent_with_policy(
+            &db,
+            Some(work.clone()),
+            None,
+            Some(SubflowFailurePolicy::Retry {
+                max_attempts: 3,
+                backoff_ms: 25,
+                safety: SubflowRetrySafety::Idempotent {
+                    business_key: "stable-order".into(),
+                },
+            }),
+        )
+    };
+    let stop = CancellationHandle::new();
+    start_order(&deploy().0, &stop).await;
+    let attempts = (failures + 1).min(3);
+    for i in 1..=attempts {
+        let (_, mut worker, _) = deploy();
+        let mut children = worker.recover_subflow_page(&stop).await.unwrap();
+        assert_eq!(children.len(), 1);
+        let receipt = children.pop().unwrap();
+        let id = if i == 1 {
+            child().child_run_id
+        } else {
+            format!("{}::retry::{i}", child().child_run_id)
+        };
+        assert_eq!(receipt.child_run_id, id);
+        let (mut parent, _, _) = deploy();
+        if unknown {
+            assert_eq!(receipt.status, SubflowStatus::Running);
+            assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+            worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+            assert_eq!(work.calls.load(Ordering::SeqCst), 1);
+            return;
+        }
+        let before = std::time::Instant::now();
+        let result = parent.recover_page(&stop).await.unwrap();
+        assert_eq!(result.len(), 1);
+        if i < attempts {
+            assert!(before.elapsed() >= std::time::Duration::from_millis(24));
+            assert!(
+                matches!(
+                    result[0].status,
+                    RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+                ),
+                "{result:?}"
+            );
+        }
+    }
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(work.calls.load(Ordering::SeqCst), attempts);
+    assert_eq!(cp.steps, 2 * attempts as u32);
+    assert_eq!(
+        cp.admission.as_ref().unwrap().budget.consumed_bytes,
+        7 * attempts as u64
+    );
+    assert_eq!(
+        cp.events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeRetryScheduled)
+            .count(),
+        attempts - 1
+    );
+    if failures == 3 {
+        assert!(matches!(cp.status, CheckpointStatus::Failed { .. }));
+    } else {
+        assert_eq!(cp.output, Some(OrchestrationValue::text("done")));
+    }
+    assert!(deploy().0.recover_page(&stop).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn failure_route_is_recovered_from_a_child_receipt_once() {
     use parrot_orchestration_runtime::MemoryNode;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -818,10 +1061,11 @@ async fn failure_route_is_recovered_from_a_child_receipt_once() {
         Ok(OrchestrationValue::text("handled"))
     }));
     let deploy = || {
-        independent_with_route(
+        independent_with_policy(
             &db,
             Some(Arc::new(MemoryNode::new(|_| Err("denied".into())))),
             Some(handler.clone()),
+            None,
         )
     };
     let (parent, worker, _) = deploy();
