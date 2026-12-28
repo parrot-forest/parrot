@@ -20,6 +20,15 @@ pub struct ActorStreamId {
 }
 
 impl ActorStreamId {
+    /// Capture the invocation before passing the command to the stream server.
+    /// Business handlers use this identity to persist a stream receipt.
+    pub fn from_command(command: &ActorStreamCommand) -> Self {
+        match command {
+            ActorStreamCommand::Open { nonce, request } => Self::new(request, *nonce),
+            ActorStreamCommand::Next { id, .. } | ActorStreamCommand::Cancel { id } => id.clone(),
+        }
+    }
+
     fn new(request: &ActorNodeRequest, nonce: [u8; 16]) -> Self {
         Self {
             tenant_id: request.tenant_id.clone(),

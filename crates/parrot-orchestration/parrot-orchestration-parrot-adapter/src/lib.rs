@@ -18,8 +18,8 @@ use std::time::Duration;
 mod stream;
 mod tell;
 pub use stream::journal::{
-    ActorStreamJournal, ActorStreamProgress, ActorStreamRecovery, ActorStreamRecoveryError,
-    JournaledStreamSink,
+    ActorStreamJournal, ActorStreamManifest, ActorStreamOutcome, ActorStreamProgress,
+    ActorStreamReceipt, ActorStreamRecovery, ActorStreamRecoveryError, JournaledStreamSink,
 };
 pub use stream::{
     ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamServer,
@@ -876,6 +876,20 @@ impl ActorNodeAdapter {
                     return Ok(NodeOutcome::Completed {
                         output,
                         state_patch: None,
+                    })
+                }
+                Ok(Ok(Some(ResolutionProof::Stopped { cause, .. }))) => {
+                    return Ok(match cause {
+                        parrot_orchestration_runtime::ResolutionStop::Cancelled => {
+                            NodeOutcome::Cancelled
+                        }
+                        parrot_orchestration_runtime::ResolutionStop::Failed(code) => {
+                            NodeOutcome::Failed(NodeFailure {
+                                message: code.clone(),
+                                code,
+                                retryable: false,
+                            })
+                        }
                     })
                 }
                 _ => return uncertain(),

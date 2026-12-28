@@ -2,6 +2,7 @@
 use super::*;
 use crate::{ActorNodeAdapter, NodeContext, NodeSpec, ResolutionProof};
 use crate::{NodeError, NodeExecutor, NodeOutcome, ResourceCost, RuntimeError};
+use parrot_orchestration_runtime::ResolutionStop;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -136,6 +137,16 @@ impl Subscription {
         let Some(id) = self.lookup(actor, node, ctx).await? else {
             return Ok(ResolutionProof::Pending);
         };
+        let source = match self.journal.producer(&id).await? {
+            Some(Producer::Stopped(cause)) => {
+                return Ok(ResolutionProof::Stopped {
+                    cause,
+                    metering: None,
+                })
+            }
+            Some(Producer::Frames(source)) => source,
+            None => return Ok(ResolutionProof::Pending),
+        };
         let Some(ack) = self
             .journal
             .load(&id, &key_for(&id, &self.consumer)?)
@@ -146,7 +157,6 @@ impl Subscription {
         let Some(summary) = ack.output else {
             return Ok(ResolutionProof::Pending);
         };
-        let source = self.journal.progress(&id).await?;
         if source.next_sequence != ack.checkpoint_version
             || source.summary.as_ref() != Some(&summary)
         {
@@ -206,7 +216,7 @@ impl ActorNodeAdapter {
     }
 }
 
-/// Read-only replacement for a durable stream node during recovery. It has
+/// Recovery-only replacement for a durable stream node. It has
 /// no ActorRef and cannot open a producer, even if the peer becomes reachable.
 #[derive(Clone)]
 pub struct ActorStreamRecovery {
@@ -234,6 +244,30 @@ impl ActorStreamRecovery {
         })
     }
 
+    /// Look up the original invocation for an authenticated ledger query.
+    pub async fn invocation(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<ActorStreamId, DurableError> {
+        self.subscription
+            .lookup(&self.actor, node, ctx)
+            .await?
+            .ok_or_else(invalid)
+    }
+
+    /// Import a trusted business decision without opening the producer.
+    /// Successful output still requires consumer replay and acknowledgement.
+    pub async fn reconcile(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        receipt: &ActorStreamReceipt,
+    ) -> Result<(), DurableError> {
+        let id = self.invocation(node, ctx).await?;
+        self.subscription.journal.reconcile(&id, receipt).await
+    }
+
     /// Replay a bounded page after current authorization has been checked.
     pub async fn replay_stream(
         &self,
@@ -243,10 +277,7 @@ impl ActorStreamRecovery {
         factory: impl FnOnce(&ActorStreamId) -> Arc<dyn StreamSink>,
     ) -> Result<ActorStreamProgress, ActorStreamRecoveryError> {
         let sub = &self.subscription;
-        let id = sub
-            .lookup(&self.actor, node, ctx)
-            .await?
-            .ok_or_else(invalid)?;
+        let id = self.invocation(node, ctx).await?;
         sub.journal
             .replay(&id, &sub.consumer, factory(&id), limit)
             .await
@@ -287,6 +318,18 @@ impl NodeExecutor for ActorStreamRecovery {
                 output,
                 state_patch: None,
             }),
+            ResolutionProof::Stopped {
+                cause: ResolutionStop::Cancelled,
+                ..
+            } => Some(NodeOutcome::Cancelled),
+            ResolutionProof::Stopped {
+                cause: ResolutionStop::Failed(code),
+                ..
+            } => Some(NodeOutcome::Failed(crate::NodeFailure {
+                message: code.clone(),
+                code,
+                retryable: false,
+            })),
             _ => None,
         })
     }

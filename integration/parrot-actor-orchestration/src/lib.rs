@@ -24,6 +24,9 @@ mod tests {
         ActorTellJournal, ActorTellOutcome, ActorTellReceipt, ChannelStreamSink, StreamChunk,
         StreamSink, StreamSinkError,
     };
+    use parrot_orchestration_parrot_adapter::{
+        ActorStreamManifest, ActorStreamOutcome, ActorStreamReceipt, ActorStreamRecovery,
+    };
     use parrot_orchestration_runtime::{
         CancellationHandle, DurableNamespace, NodeError, NodeExecutor,
     };
@@ -60,10 +63,41 @@ mod tests {
     impl DurableService {
         async fn stream(&self, command: ActorStreamCommand) -> ActorStreamFrame {
             let ledger = self.ledger.clone();
+            let id = ActorStreamId::from_command(&command);
             self.streams
                 .handle(command, move |request| {
+                    if let Some(decision) = request.run_id.strip_prefix("partial-") {
+                        let decision = match decision {
+                            "success" => {
+                                ActorStreamOutcome::Completed(OrchestrationValue::text("charged"))
+                            }
+                            "failed" => ActorStreamOutcome::Failed {
+                                code: "declined".into(),
+                            },
+                            "cancel" => ActorStreamOutcome::Cancelled,
+                            _ => panic!("unknown decision"),
+                        };
+                        let mut manifest = ActorStreamManifest::new(&id).unwrap();
+                        manifest.record(&request.input).unwrap();
+                        let first =
+                            futures::stream::once(
+                                async move { ActorStreamItem::Chunk(request.input) },
+                            );
+                        let last = futures::stream::once(async move {
+                            let receipt = manifest.receipt("external-operation", decision).unwrap();
+                            let mut file = OpenOptions::new()
+                                .create_new(true)
+                                .write(true)
+                                .open(ledger.with_extension("receipt"))
+                                .unwrap();
+                            serde_json::to_writer(&mut file, &(id, receipt)).unwrap();
+                            file.sync_all().unwrap();
+                            std::process::exit(73)
+                        });
+                        return futures::StreamExt::boxed(futures::StreamExt::chain(first, last));
+                    }
                     let guard = ProducerGuard(ledger.with_extension("released"));
-                    futures::stream::unfold(
+                    futures::StreamExt::boxed(futures::stream::unfold(
                         (0, request, ledger, guard),
                         |(index, request, ledger, guard)| async move {
                             if index == 0 {
@@ -98,7 +132,7 @@ mod tests {
                             fs::write(ledger.with_extension("pull"), b"waiting").unwrap();
                             std::future::pending().await
                         },
-                    )
+                    ))
                 })
                 .await
         }
@@ -533,6 +567,13 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replay_child() {
+        if let Some(root) = std::env::var_os("PARROT_ACTOR_PARTIAL_RECOVERY") {
+            return recover_partial(
+                Path::new(&root),
+                &std::env::var("PARROT_ACTOR_PARTIAL_RUN").unwrap(),
+            )
+            .await;
+        }
         if let Some(root) = std::env::var_os("PARROT_ACTOR_TELL_RECOVERY") {
             return recover_tell(Path::new(&root)).await;
         }
@@ -704,6 +745,172 @@ mod tests {
             NodeRegistry::default().with_executor("actor.remote", adapter),
         )
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_stream_business_receipt_resumes_success_failure_and_cancel() {
+        use parrot_orchestration_runtime::{
+            CheckpointStatus, CheckpointStore, RunContextOverrides, RuntimeError,
+        };
+        for run in ["partial-success", "partial-failed", "partial-cancel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut child, addr) = spawn_target(root, 8);
+            let source = source_for(8, addr, root).await;
+            let remote = source
+                .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+                .unwrap();
+            let sink = Arc::new(Consumer::default());
+            let target = sink.clone();
+            let adapter = Arc::new(
+                ActorNodeAdapter::new(Box::new(remote))
+                    .with_durable_stream(journal(root), "primary", move |_| target.clone())
+                    .unwrap(),
+            );
+            let engine = runtime(adapter.clone());
+            let store = Arc::new(FileAtomicDurableStore::new(root.join("runtime")));
+            let result = engine
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    run,
+                    OrchestrationValue::text("input"),
+                    &CancellationHandle::new(),
+                    false,
+                    parrot_orchestration_core::BudgetSnapshot::new(20, 60_000),
+                    RunContextOverrides {
+                        tenant_id: "tenant-a".into(),
+                        ..Default::default()
+                    },
+                    store.clone(),
+                )
+                .await;
+            assert!(
+                matches!(&result, Err(RuntimeError::Unknown { .. })),
+                "{result:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        assert_eq!(status.code(), Some(73));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let cp = store.load(run).await.unwrap().unwrap();
+            let ctx = &cp.active_nodes[0].context;
+            assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+            assert_eq!(sink.chunks.lock().unwrap().len(), 1);
+            source.shutdown().await.unwrap();
+            drop(child);
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::durable_replay_child", "--nocapture"])
+                .env("PARROT_ACTOR_PARTIAL_RECOVERY", root)
+                .env("PARROT_ACTOR_PARTIAL_RUN", run)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{run}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let final_cp = store.load(run).await.unwrap().unwrap();
+            let outcome = adapter.execute(&node(), ctx.clone()).await.unwrap();
+            use parrot_orchestration_core::NodeOutcome;
+            assert!(matches!(
+                (run, final_cp.status, outcome),
+                (
+                    "partial-success",
+                    CheckpointStatus::Completed,
+                    NodeOutcome::Completed { .. }
+                ) | (
+                    "partial-failed",
+                    CheckpointStatus::Failed { .. },
+                    NodeOutcome::Failed(_)
+                ) | (
+                    "partial-cancel",
+                    CheckpointStatus::Cancelled,
+                    NodeOutcome::Cancelled
+                )
+            ));
+            assert_eq!(sink.chunks.lock().unwrap().len(), 1);
+        }
+    }
+
+    async fn recover_partial(root: &Path, run: &str) {
+        use parrot_orchestration_runtime::{CheckpointStore, RuntimeError};
+        let store = Arc::new(FileAtomicDurableStore::new(root.join("runtime")));
+        let cp = store.load(run).await.unwrap().unwrap();
+        let ctx = &cp.active_nodes[0].context;
+        let recovery = Arc::new(
+            ActorStreamRecovery::new(
+                format!("parrot://{TARGET_ID}/target"),
+                journal(root),
+                "primary",
+            )
+            .unwrap(),
+        );
+        let engine = runtime(recovery.clone());
+        let (id, receipt): (ActorStreamId, ActorStreamReceipt) =
+            serde_json::from_slice(&fs::read(root.join("operation-ledger.receipt")).unwrap())
+                .unwrap();
+        assert_eq!(recovery.invocation(&node(), ctx).await.unwrap(), id);
+        let mut modified = ctx.clone();
+        modified.input = OrchestrationValue::Null;
+        assert!(recovery
+            .reconcile(&node(), &modified, &receipt)
+            .await
+            .is_err());
+        assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+        let n = node();
+        let peer = ActorStreamRecovery::new(
+            format!("parrot://{TARGET_ID}/target"),
+            journal(root),
+            "primary",
+        )
+        .unwrap();
+        let (a, b) = tokio::join!(
+            recovery.reconcile(&n, ctx, &receipt),
+            peer.reconcile(&n, ctx, &receipt)
+        );
+        a.unwrap();
+        b.unwrap();
+        recovery.reconcile(&n, ctx, &receipt).await.unwrap();
+        let sink = Arc::new(Consumer::default());
+        if run == "partial-success" {
+            assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+            for _ in 0..2 {
+                recovery
+                    .replay_stream(&node(), ctx, 1, |_| sink.clone())
+                    .await
+                    .unwrap();
+            }
+            let chunks = sink.chunks.lock().unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert!(chunks[0].is_final);
+            assert_eq!(chunks[0].sequence, 1);
+            assert_eq!(chunks[0].content, OrchestrationValue::text("charged"));
+        } else {
+            assert!(recovery
+                .replay_stream(&node(), ctx, 1, |_| sink.clone())
+                .await
+                .is_err());
+            assert!(sink.chunks.lock().unwrap().is_empty());
+        }
+        assert!(engine.has_ready_receipt(&cp).await.unwrap());
+        let result = engine
+            .resume_ready_checkpoint(cp, &CancellationHandle::new(), false, store, None)
+            .await;
+        assert!(
+            matches!(
+                (run, &result),
+                ("partial-success", Ok(Some(_)))
+                    | ("partial-failed", Err(RuntimeError::NodeFailed { .. }))
+                    | ("partial-cancel", Err(RuntimeError::Cancelled(_)))
+            ),
+            "{run}: {result:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

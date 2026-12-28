@@ -14,8 +14,11 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod operation;
+mod receipt;
 pub use operation::ActorStreamRecovery;
 pub(crate) use operation::Subscription;
+use receipt::Producer;
+pub use receipt::{ActorStreamManifest, ActorStreamOutcome, ActorStreamReceipt};
 
 trait Store: AtomicDurableStore + CheckpointStore + EventStore {}
 impl<T: AtomicDurableStore + CheckpointStore + EventStore> Store for T {}
@@ -194,21 +197,14 @@ impl ActorStreamJournal {
 
     /// Read the high water mark without polling the actor, even after it exits.
     pub async fn progress(&self, id: &ActorStreamId) -> Result<ActorStreamProgress, DurableError> {
-        let row = self
-            .load(id, &stream_key(id))
-            .await?
-            .ok_or_else(|| DurableError::Unknown {
+        match self.producer(id).await? {
+            Some(Producer::Frames(progress)) => Ok(progress),
+            Some(Producer::Stopped(_)) => Err(DurableError::Conflict),
+            None => Err(DurableError::Unknown {
                 operation_id: id.operation_id.clone(),
                 reason: "stream admission not confirmed".into(),
-            })?;
-        let next_sequence = row.checkpoint_version - 1;
-        if row.completed && next_sequence == 0 {
-            return Err(DurableError::Conflict);
+            }),
         }
-        Ok(ActorStreamProgress {
-            next_sequence,
-            summary: row.output,
-        })
     }
 
     /// One live delivery per invocation and consumer. Resume interrupted
@@ -426,7 +422,7 @@ mod tests {
     use parrot_orchestration_runtime::MemoryAtomicDurableStore;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn id() -> ActorStreamId {
+    pub(super) fn id() -> ActorStreamId {
         ActorStreamId {
             tenant_id: "tenant".into(),
             application_id: "app".into(),
