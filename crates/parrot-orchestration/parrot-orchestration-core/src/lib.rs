@@ -31,10 +31,9 @@ pub type RunId = String;
 pub type NodeId = String;
 pub type StepId = String;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapabilitySet {
     pub names: std::collections::BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<CapabilityPolicy>,
 }
 

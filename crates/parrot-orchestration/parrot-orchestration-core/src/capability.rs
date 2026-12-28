@@ -194,3 +194,79 @@ impl CapabilitySet {
         Ok(scoped)
     }
 }
+
+// Binary v1 was one sequence of UTF-8 names. A scoped frame contains a
+// single non-UTF-8 record, so v1 peers cannot mistake it for a plain grant.
+const SCOPED: &[u8] = b"\xffparrot.grants.v1\0";
+
+#[derive(Serialize)]
+struct GrantsRef<'a> {
+    names: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a CapabilityPolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantsOwned {
+    names: BTreeSet<String>,
+    policy: Option<CapabilityPolicy>,
+}
+
+impl Serialize for CapabilitySet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let value = GrantsRef {
+            names: &self.names,
+            policy: self.policy.as_ref(),
+        };
+        if s.is_human_readable() {
+            return value.serialize(s);
+        }
+        let Some(policy) = &self.policy else {
+            return self.names.serialize(s);
+        };
+        policy.validate().map_err(serde::ser::Error::custom)?;
+        let mut payload = SCOPED.to_vec();
+        serde_json::to_writer(&mut payload, &value).map_err(serde::ser::Error::custom)?;
+        vec![payload].serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapabilitySet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = if d.is_human_readable() {
+            GrantsOwned::deserialize(d)?
+        } else {
+            let fields = Vec::<Vec<u8>>::deserialize(d)?;
+            if let Some(payload) = fields.first().and_then(|v| v.strip_prefix(SCOPED)) {
+                if fields.len() != 1 {
+                    return Err(D::Error::custom("mixed capability formats"));
+                }
+                let scoped: GrantsOwned =
+                    serde_json::from_slice(payload).map_err(D::Error::custom)?;
+                if scoped.policy.is_none() {
+                    return Err(D::Error::custom("missing capability policy"));
+                }
+                scoped
+            } else {
+                let names = fields
+                    .into_iter()
+                    .map(String::from_utf8)
+                    .collect::<Result<_, _>>()
+                    .map_err(D::Error::custom)?;
+                GrantsOwned {
+                    names,
+                    policy: None,
+                }
+            }
+        };
+        if let Some(p) = &value.policy {
+            p.validate().map_err(D::Error::custom)?;
+        }
+        Ok(Self {
+            names: value.names,
+            policy: value.policy,
+        })
+    }
+}

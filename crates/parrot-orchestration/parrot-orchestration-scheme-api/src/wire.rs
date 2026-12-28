@@ -231,6 +231,50 @@ mod tests {
     }
 
     #[test]
+    fn capability_binary_preserves_legacy_layout_and_prevents_policy_downgrade() {
+        use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy};
+        #[derive(Serialize, Deserialize)]
+        struct Old {
+            names: std::collections::BTreeSet<String>,
+        }
+        let mut h = header();
+        let legacy = Old {
+            names: h.capabilities.names.clone(),
+        };
+        let config = bincode::config::standard();
+        let bytes = bincode::serde::encode_to_vec(&legacy, config).unwrap();
+        assert_eq!(
+            bytes,
+            bincode::serde::encode_to_vec(&h.capabilities, config).unwrap()
+        );
+        assert_eq!(
+            bincode::serde::decode_from_slice::<CapabilitySet, _>(&bytes, config).unwrap(),
+            (h.capabilities.clone(), bytes.len())
+        );
+        h.capabilities = CapabilitySet::scoped(CapabilityPolicy {
+            policy_version: "2026".into(),
+            delegations_used: 0,
+            denies: vec![],
+            grants: vec![CapabilityGrant {
+                name: "read".into(),
+                tenant_id: "acme".into(),
+                resource: Some("order".into()),
+                operations: ["lookup".into()].into(),
+                expires_unix_ms: Some(300),
+                delegation_depth: 1,
+            }],
+        })
+        .unwrap();
+        let scoped = bincode::serde::encode_to_vec(&h.capabilities, config).unwrap();
+        assert!(bincode::serde::decode_from_slice::<Old, _>(&scoped, config).is_err());
+        let envelope = SchemeWireEnvelope::new(h, b"1/3".to_vec()).unwrap();
+        assert_eq!(
+            SchemeWireEnvelope::decode(&envelope.encode().unwrap(), 7).unwrap(),
+            envelope
+        );
+    }
+
+    #[test]
     fn round_trip_rejects_every_truncation_or_payload_change() {
         let mut envelope = SchemeWireEnvelope::new(header(), b"1/3".to_vec()).unwrap();
         let mut frame = envelope.encode().unwrap();
