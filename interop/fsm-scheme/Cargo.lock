@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-scheme"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "parrot-api",
  "parrot-remote",

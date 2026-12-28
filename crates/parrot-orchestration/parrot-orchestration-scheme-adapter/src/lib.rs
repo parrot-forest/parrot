@@ -432,9 +432,10 @@ async fn deliver_resident(
 ) -> Result<NodeOutcome, NodeError> {
     let deadline = context.deadline_unix_ms;
     let expired = || deadline.is_some_and(|end| now_unix_ms() >= end);
-    let mut generation = next_generation.load(Ordering::Relaxed);
-    let unknown = |generation, reason| NodeOutcome::Unknown {
-        operation_id: format!("{}:{}:{generation}", context.run_id, context.step_id),
+    // A generation fences VM delivery. It must not change the business
+    // reconciliation key across attempts or a resident restart.
+    let unknown = |reason| NodeOutcome::Unknown {
+        operation_id: format!("{}:{}", context.run_id, context.step_id),
         reason,
     };
     if cancellation.is_cancelled() {
@@ -442,7 +443,6 @@ async fn deliver_resident(
     }
     if expired() {
         return Ok(unknown(
-            generation,
             "SchemeActor deadline expired before admission".into(),
         ));
     }
@@ -482,7 +482,7 @@ async fn deliver_resident(
             if expired() || actor.is_stopped() {
                 return Ok(None);
             }
-            generation = next_generation.load(Ordering::Relaxed).max(
+            let generation = next_generation.load(Ordering::Relaxed).max(
                 actor
                     .generation()
                     .checked_add(1)
@@ -512,14 +512,10 @@ async fn deliver_resident(
         }
     };
     if expired() {
-        return Ok(unknown(
-            generation,
-            "SchemeActor execution deadline expired".into(),
-        ));
+        return Ok(unknown("SchemeActor execution deadline expired".into()));
     }
     let Some(reply) = result else {
         return Ok(unknown(
-            generation,
             "SchemeActor stopped or deadline expired; reconcile before restart".into(),
         ));
     };
@@ -538,13 +534,10 @@ async fn deliver_resident(
             })
         }
         Status::Cancelled => Err(NodeError::Cancelled),
-        Status::Stopped | Status::Busy | Status::Waiting => Ok(unknown(
-            generation,
-            format!(
-                "SchemeActor returned {:?}; explicit restart/reconcile required",
-                reply.status
-            ),
-        )),
+        Status::Stopped | Status::Busy | Status::Waiting => Ok(unknown(format!(
+            "SchemeActor returned {:?}; explicit restart/reconcile required",
+            reply.status
+        ))),
         Status::Failed => {
             let Some(error) = reply.error else {
                 return Err(NodeError::NonRetryable(
@@ -553,7 +546,7 @@ async fn deliver_resident(
             };
             match error.kind {
                 ErrorKind::Cancelled | ErrorKind::Interrupted => Err(NodeError::Cancelled),
-                ErrorKind::HostTimeout => Ok(unknown(generation, error.to_string())),
+                ErrorKind::HostTimeout => Ok(unknown(error.to_string())),
                 _ => Err(NodeError::NonRetryable(error.to_string())),
             }
         }
@@ -1949,8 +1942,31 @@ mod tests {
         assert!(matches!(
             outcome,
             NodeOutcome::Unknown { operation_id, reason }
-                if operation_id.ends_with(":1") && reason.contains("deadline")
+                if operation_id == "run:step" && reason.contains("deadline")
         ));
+    }
+
+    #[tokio::test]
+    async fn resident_unknown_identity_survives_restart_and_generation_changes() {
+        let node = counter_node().await;
+        let spec = node_spec();
+        for attempt in 1..=2 {
+            let mut ctx = node_context();
+            ctx.attempt = attempt;
+            ctx.input = OrchestrationValue::text("hold");
+            ctx.deadline_unix_ms = Some(now_unix_ms() + 50);
+            let interrupted = node.execute(&spec, ctx).await.unwrap();
+            assert!(!node.is_running().await);
+            let stopped = node.execute(&spec, node_context()).await.unwrap();
+            for outcome in [interrupted, stopped] {
+                assert!(
+                    matches!(outcome, NodeOutcome::Unknown { ref operation_id, .. }
+                    if operation_id == "run:step"),
+                    "{outcome:?}"
+                );
+            }
+            node.restart().await.unwrap();
+        }
     }
 
     #[tokio::test]
