@@ -174,6 +174,13 @@ impl PostgresRunSupervisor {
                 and r.run_id collate \"C\">$5 and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
                 and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
                 and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
+                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown') and exists(
+                    select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                    join orchestration_workflow_receipts e on
+                    e.application_id=r.application_id and e.runtime_id=r.runtime_id
+                    and e.tenant_id=r.tenant_id and e.run_id=r.run_id and e.resumable
+                    and ((e.kind='approval' and e.object_id=a#>>'{outcome,Waiting,wait,key}')
+                      or (e.kind='subflow' and e.object_id=a#>>'{outcome,Unknown,operation_id}'))))
                   or (r.checkpoint->>'status'='Paused' and exists(
                     select 1 from orchestration_run_commands c where c.application_id=r.application_id
                     and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
@@ -297,7 +304,7 @@ impl PostgresRunSupervisor {
                         CheckpointStatus::InProgress | CheckpointStatus::InFlight { .. }
                     ) | (Action::Resume | Action::Recover, CheckpointStatus::Paused)
                         | (
-                            Action::Resolve(..),
+                            Action::Resolve(..) | Action::Recover,
                             CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
                         )
                 )
@@ -327,6 +334,19 @@ impl PostgresRunSupervisor {
             let context = RunContextOverrides {
                 fencing_token: fence,
                 ..Default::default()
+            };
+            let action = if matches!(action, Action::Recover)
+                && matches!(
+                    cp.status,
+                    CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+                ) {
+                match self.runtime.ready_resolution(&cp).await {
+                    Ok(Some((operation, output))) => Action::Resolve(operation, output),
+                    Ok(None) => return RecoveryStatus::Superseded,
+                    Err(error) => return RecoveryStatus::Runtime(error),
+                }
+            } else {
+                action
             };
             if let Action::Resolve(operation, output) = action {
                 return outcome(

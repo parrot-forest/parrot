@@ -101,8 +101,25 @@ pub enum RuntimeError {
     },
 }
 
+/// Only a ready, application-owned receipt may trigger automatic resolution.
+pub enum ResolutionProof {
+    External,
+    Pending,
+    Ready(OrchestrationValue),
+}
+
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    /// Read only. Never dispatch a new operation while resolving a prior one.
+    async fn resolution_proof(
+        &self,
+        _node: &NodeSpec,
+        _ctx: &NodeContext,
+        _operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        Ok(ResolutionProof::External)
+    }
+
     /// Return a durable receipt for this attempt without invoking the operation.
     /// Only a dispatcher that delegates recovery to local executors uses this.
     async fn recover_attempt(
@@ -4719,6 +4736,53 @@ impl InlineRuntime {
         .map(|(result, _)| result)
     }
 
+    /// Inspect a leased checkpoint for one confirmed application receipt.
+    /// Normal resolution admission rechecks the proof before committing.
+    pub async fn ready_resolution(
+        &self,
+        cp: &RunCheckpoint,
+    ) -> Result<Option<(String, OrchestrationValue)>, RuntimeError> {
+        if cp.flow_id != self.flow.id || cp.flow_version != self.flow.version || cp.completed {
+            return Err(RuntimeError::InvalidInput(
+                "resolution flow mismatch".into(),
+            ));
+        }
+        for active in &cp.active_nodes {
+            let operation = match &active.outcome {
+                ActiveNodeOutcome::Waiting { wait } => &wait.key,
+                ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id,
+                _ => continue,
+            };
+            let ctx = &active.context;
+            if ctx.run_id != cp.run_id
+                || ctx.node_id != active.node.id
+                || ctx.application_id != self.application_id
+                || ctx.runtime_id != self.runtime_id
+                || ctx.flow_version != cp.flow_version
+                || !self.flow.nodes.contains(&active.node)
+                || cp
+                    .admission
+                    .as_ref()
+                    .is_none_or(|a| a.context.tenant_id != ctx.tenant_id)
+            {
+                return Err(RuntimeError::InvalidInput(
+                    "resolution context mismatch".into(),
+                ));
+            }
+            let executor = self
+                .registry
+                .get(&active.node.kind)
+                .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            if let ResolutionProof::Ready(output) = executor
+                .resolution_proof(&active.node, ctx, operation)
+                .await?
+            {
+                return Ok(Some((operation.clone(), output)));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn resume_from_checkpoint(
         &self,
         checkpoint: RunCheckpoint,
@@ -5125,11 +5189,24 @@ impl InlineRuntime {
                 })?;
             let active = active_nodes.remove(active_index);
             self.validate_resolution_output(&active.node, &resolved_output)?;
+            let executor = self
+                .registry
+                .get(&active.node.kind)
+                .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            match executor
+                .resolution_proof(&active.node, &active.context, &operation_id)
+                .await?
+            {
+                ResolutionProof::External => {}
+                ResolutionProof::Ready(value) if value == resolved_output => {}
+                _ => {
+                    return Err(RuntimeError::NodeFailed {
+                        node: active.node.id.clone(),
+                        message: "missing or mismatched application receipt".into(),
+                    })
+                }
+            }
             if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
-                let executor = self
-                    .registry
-                    .get(&active.node.kind)
-                    .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
                 let saved = admission.operations.get(&active.context.step_id);
                 retry::bind(
                     &active.node,

@@ -19,8 +19,8 @@ use parrot_orchestration_core::{
 };
 use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore, InlineRuntime,
-    NodeError, NodeExecutor, NodeRegistry, ResourceCost, RunCheckpoint, RunContextOverrides,
-    RunResult, RuntimeError, TimerRecord, TimerStore,
+    NodeError, NodeExecutor, NodeRegistry, ResolutionProof, ResourceCost, RunCheckpoint,
+    RunContextOverrides, RunResult, RuntimeError, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
     CompensationEntry, CompensationStack, CompensationStateStore, ExternalEventInbox,
@@ -560,6 +560,58 @@ impl SubflowNode {
 
 #[async_trait]
 impl NodeExecutor for SubflowNode {
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        let operation = format!("{}/subflow/{}", ctx.run_id, ctx.node_id);
+        Ok(match self.resolution_proof(node, ctx, &operation).await? {
+            ResolutionProof::Ready(output) => Some(NodeOutcome::Completed {
+                output,
+                state_patch: None,
+            }),
+            ResolutionProof::Pending => Some(NodeOutcome::Unknown {
+                operation_id: operation,
+                reason: "child receipt pending".into(),
+            }),
+            ResolutionProof::External => None,
+        })
+    }
+    async fn resolution_proof(
+        &self,
+        _node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        let Some(store) = &self.relationships else {
+            return Ok(ResolutionProof::External);
+        };
+        store
+            .validate_parent(ctx)
+            .map_err(RuntimeError::InvalidInput)?;
+        if operation != format!("{}/subflow/{}", ctx.run_id, ctx.node_id) {
+            return Err(RuntimeError::InvalidInput("wrong child operation".into()));
+        }
+        let Some(record) = store
+            .get(operation)
+            .await
+            .map_err(RuntimeError::InvalidInput)?
+        else {
+            return Ok(ResolutionProof::Pending);
+        };
+        if record.parent_run_id != ctx.run_id
+            || record.parent_node_id != ctx.node_id
+            || record.parent_budget_version != ctx.state.version
+            || record.child_run_id != operation
+        {
+            return Err(RuntimeError::InvalidInput("wrong child receipt".into()));
+        }
+        match (record.status, record.result, record.error) {
+            (SubflowStatus::Completed, Some(output), None) => Ok(ResolutionProof::Ready(output)),
+            _ => Ok(ResolutionProof::Pending),
+        }
+    }
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         Some(Arc::new(Self {
             receipt: OnceLock::new(),
@@ -605,6 +657,9 @@ impl NodeExecutor for SubflowNode {
         let child_run_id = format!("{}/subflow/{}", context.run_id, context.node_id);
         // Reconciliation must still work after the child deployment is retired.
         if let Some(store) = &self.relationships {
+            store
+                .validate_parent(&context)
+                .map_err(NodeError::NonRetryable)?;
             if let Some(record) = store.get(&child_run_id).await.map_err(NodeError::Failed)? {
                 return self.recover_existing(record, &context, child_run_id);
             }
@@ -943,6 +998,14 @@ impl NodeExecutor for CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for HumanTaskNode {
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        self.proof(node, ctx, operation, &Default::default()).await
+    }
     fn bind_schemas(
         &self,
         schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
@@ -955,7 +1018,7 @@ impl NodeExecutor for HumanTaskNode {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.execute_registered(node, context, &Default::default())
+        self.execute_registered(node, context, &Default::default(), true)
             .await
     }
 }
@@ -967,6 +1030,28 @@ struct BoundHumanTask(
 
 #[async_trait]
 impl NodeExecutor for BoundHumanTask {
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        if self.0.store.is_none() {
+            return Ok(None);
+        }
+        self.0
+            .execute_registered(node, ctx.clone(), &self.1, false)
+            .await
+            .map(Some)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))
+    }
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        self.0.proof(node, ctx, operation, &self.1).await
+    }
     fn bind_schemas(
         &self,
         schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
@@ -979,24 +1064,55 @@ impl NodeExecutor for BoundHumanTask {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.0.execute_registered(node, context, &self.1).await
+        self.0
+            .execute_registered(node, context, &self.1, true)
+            .await
     }
 }
 
 impl HumanTaskNode {
+    async fn proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+        schemas: &parrot_orchestration_core::SchemaRegistry,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        if self.store.is_none() {
+            return Ok(ResolutionProof::External);
+        }
+        if self.task_key(node) != operation {
+            return Err(RuntimeError::InvalidInput(
+                "wrong approval operation".into(),
+            ));
+        }
+        match self
+            .execute_registered(node, ctx.clone(), schemas, false)
+            .await
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?
+        {
+            NodeOutcome::Completed { output, .. } => Ok(ResolutionProof::Ready(output)),
+            _ => Ok(ResolutionProof::Pending),
+        }
+    }
+
+    fn task_key(&self, node: &NodeSpec) -> String {
+        if let OrchestrationValue::Map(map) = &node.config {
+            if let Some(OrchestrationValue::Text(value)) = map.get("task_id") {
+                return value.clone();
+            }
+        }
+        self.task_id.clone()
+    }
+
     async fn execute_registered(
         &self,
         node: &NodeSpec,
         context: NodeContext,
         schemas: &parrot_orchestration_core::SchemaRegistry,
+        create: bool,
     ) -> Result<NodeOutcome, NodeError> {
-        let task_id = match &node.config {
-            OrchestrationValue::Map(map) => match map.get("task_id") {
-                Some(OrchestrationValue::Text(value)) => value.clone(),
-                _ => self.task_id.clone(),
-            },
-            _ => self.task_id.clone(),
-        };
+        let task_id = self.task_key(node);
         if let Some(store) = &self.store {
             let record = HumanTaskRecord {
                 task_id: task_id.clone(),
@@ -1023,9 +1139,23 @@ impl HumanTaskNode {
                 version: 0,
                 result: None,
             };
-            let record = match store.get(&task_id).await.map_err(NodeError::Failed)? {
-                Some(existing) => existing,
-                None => store.create(record).await.map_err(NodeError::Failed)?,
+            let record = if create {
+                store
+                    .open_task(record, &context, &node.output_schema)
+                    .await
+                    .map_err(NodeError::NonRetryable)?
+            } else {
+                let Some(saved) = store
+                    .read_task(&record, &context, &node.output_schema)
+                    .await
+                    .map_err(NodeError::NonRetryable)?
+                else {
+                    return Ok(NodeOutcome::Waiting(WaitHandle {
+                        key: task_id,
+                        reason: "missing approval receipt".into(),
+                    }));
+                };
+                saved
             };
             // A shared store may index tasks by task_id alone. Check the
             // binding before exposing even a cancellation or expiry.

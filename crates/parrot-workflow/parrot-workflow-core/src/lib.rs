@@ -269,6 +269,28 @@ pub enum HumanTaskDecision {
 
 #[async_trait]
 pub trait HumanTaskStore: Send + Sync {
+    /// A recovery probe must not create a missing task.
+    async fn read_task(
+        &self,
+        task: &HumanTaskRecord,
+        _context: &parrot_orchestration_core::NodeContext,
+        _output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<Option<HumanTaskRecord>, String> {
+        self.get(&task.task_id).await
+    }
+    /// Bind workflow identity and output validation at first admission.
+    /// Existing adapters still validate the result in HumanTaskNode.
+    async fn open_task(
+        &self,
+        task: HumanTaskRecord,
+        _context: &parrot_orchestration_core::NodeContext,
+        _output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<HumanTaskRecord, String> {
+        match self.get(&task.task_id).await? {
+            Some(existing) => Ok(existing),
+            None => self.create(task).await,
+        }
+    }
     async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String>;
     async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String>;
     async fn complete(
@@ -402,6 +424,13 @@ pub enum SubflowCompletionCommand {
 
 #[async_trait]
 pub trait SubflowStore: Send + Sync {
+    /// A shared adapter must verify its namespace before reading a child.
+    fn validate_parent(
+        &self,
+        _parent: &parrot_orchestration_core::NodeContext,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Only the creator may start the child. Existing records are replayed or reconciled.
     async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String>;
     async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {

@@ -12,6 +12,8 @@ mod migration;
 mod supervisor;
 #[path = "postgres/worker.rs"]
 mod worker;
+#[path = "postgres/workflow.rs"]
+mod workflow;
 
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;

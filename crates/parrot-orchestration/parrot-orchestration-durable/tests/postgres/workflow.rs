@@ -1,0 +1,669 @@
+use super::*;
+use parrot_orchestration_core::{
+    NodeContext, NodeOutcome, NodeSpec, SchemaDescriptor, SchemaKind, SchemaSource,
+};
+use parrot_orchestration_durable::postgres::{PostgresWorkflowStore as Workflow, WorkflowReceipt};
+use parrot_orchestration_runtime::NodeExecutor;
+use parrot_workflow_core::{
+    activity::ActivityKey, compensation::*, CompensationEntry, CompensationStack,
+    CompensationStateStore, HumanTaskDecision, HumanTaskStatus, HumanTaskStore, SubflowRecord,
+    SubflowStatus, SubflowStore,
+};
+use parrot_workflow_runtime::HumanTaskNode;
+
+async fn reopen(ns: DurableNamespace) -> Workflow {
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    Workflow::new(PostgresAtomicDurableStore::new(pool, ns)).unwrap()
+}
+
+fn context(ns: &DurableNamespace) -> NodeContext {
+    NodeContext {
+        application_id: ns.application_id.clone(),
+        runtime_id: ns.runtime_id.clone(),
+        tenant_id: ns.tenant_id.clone(),
+        run_id: ns.run_id.clone(),
+        flow_version: 1,
+        step_id: "step".into(),
+        node_id: "review".into(),
+        attempt: 1,
+        state: RunState::new(OrchestrationValue::Null),
+        input: OrchestrationValue::text("order"),
+        metadata: Default::default(),
+        trace: Default::default(),
+        capabilities: Default::default(),
+        budget: Default::default(),
+        deadline_unix_ms: None,
+    }
+}
+
+fn review() -> NodeSpec {
+    let schema = SchemaDescriptor {
+        id: "text".into(),
+        version: 1,
+        source: SchemaSource::Native,
+        kind: SchemaKind::Text,
+    };
+    NodeSpec {
+        id: "review".into(),
+        kind: parrot_workflow_core::HUMAN_TASK.into(),
+        version: "1".into(),
+        input_schema: schema.clone(),
+        output_schema: schema,
+        config: OrchestrationValue::Map(BTreeMap::from([(
+            "assignee".into(),
+            OrchestrationValue::text("alice"),
+        )])),
+        execution: Default::default(),
+        timeout_ms: None,
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: Default::default(),
+    }
+}
+
+fn human(store: Workflow) -> HumanTaskNode {
+    HumanTaskNode {
+        task_id: "approve".into(),
+        store: Some(Arc::new(store)),
+    }
+}
+
+#[tokio::test]
+async fn approval_race_and_replay_require_the_original_scope_and_schema() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace().clone();
+    let a = Workflow::new(base.clone()).unwrap();
+    let b = reopen(ns.clone()).await;
+    let ctx = context(&ns);
+    let node = review();
+    assert!(matches!(
+        human(a.clone()).execute(&node, ctx.clone()).await.unwrap(),
+        NodeOutcome::Waiting(_)
+    ));
+    let yes = HumanTaskDecision::Approve {
+        output: OrchestrationValue::text("approved"),
+    };
+    let no = HumanTaskDecision::Reject {
+        output: OrchestrationValue::text("denied"),
+    };
+    for (tenant, actor, version, decision) in [
+        ("tenant-b", "alice", 0, yes.clone()),
+        ("tenant-a", "bob", 0, yes.clone()),
+        ("tenant-a", "alice", 1, yes.clone()),
+        (
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Approve {
+                output: OrchestrationValue::Null,
+            },
+        ),
+    ] {
+        assert!(b
+            .complete_once("approve", tenant, actor, version, decision, "op")
+            .await
+            .is_err());
+    }
+    assert!(a.approval_receipt("approve").await.unwrap().is_none());
+    let (one, two) = tokio::join!(
+        a.complete_once("approve", "tenant-a", "alice", 0, yes.clone(), "op1"),
+        b.complete_once("approve", "tenant-a", "alice", 0, no.clone(), "op2")
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    let (decision, operation, task) = match one {
+        Ok(t) => (yes, "op1", t),
+        Err(_) => (no, "op2", two.unwrap()),
+    };
+    assert_eq!(task.version, 1);
+    assert!(matches!(
+        task.status,
+        HumanTaskStatus::Approved | HumanTaskStatus::Rejected
+    ));
+    let c = reopen(ns.clone()).await;
+    assert_eq!(
+        c.complete_once(
+            "approve",
+            "tenant-a",
+            "alice",
+            0,
+            decision.clone(),
+            operation
+        )
+        .await
+        .unwrap(),
+        task
+    );
+    assert!(c
+        .complete_once("approve", "tenant-a", "alice", 0, decision, "new")
+        .await
+        .is_err());
+    assert!(
+        matches!(c.approval_receipt("approve").await.unwrap(),Some(WorkflowReceipt::HumanTask{task:ref saved,..}) if saved.as_ref()==&task)
+    );
+    assert!(
+        matches!(human(c.clone()).execute(&node,ctx.clone()).await.unwrap(),NodeOutcome::Completed{output,..} if Some(&output)==task.result.as_ref())
+    );
+    let mut changed = node.clone();
+    changed.output_schema.version = 2;
+    assert!(human(c.clone())
+        .execute(&changed, ctx.clone())
+        .await
+        .is_err());
+    let mut foreign = ctx.clone();
+    foreign.application_id.push('2');
+    assert!(human(c.clone()).execute(&node, foreign).await.is_err());
+    let mut other = ns.clone();
+    other.run_id = "other".into();
+    let isolated = reopen(other).await;
+    assert!(HumanTaskStore::get(&isolated, "approve")
+        .await
+        .unwrap()
+        .is_none());
+    let mut expired = ctx;
+    expired.deadline_unix_ms = Some(1);
+    let mut deadline = human(c.clone());
+    deadline.task_id = "deadline".into();
+    deadline.execute(&node, expired).await.unwrap();
+    assert!(c
+        .complete(
+            "deadline",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Cancel
+        )
+        .await
+        .is_err());
+}
+
+fn child() -> SubflowRecord {
+    SubflowRecord {
+        parent_run_id: "run-1".into(),
+        parent_node_id: "order".into(),
+        child_run_id: "run-1/subflow/order".into(),
+        parent_budget_version: 12,
+        status: SubflowStatus::Running,
+        error: None,
+        result: None,
+        usage: None,
+        child_steps: None,
+    }
+}
+
+#[tokio::test]
+async fn child_start_and_terminal_writes_serialize_across_pools() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace().clone();
+    let a = Workflow::new(base).unwrap();
+    let b = reopen(ns.clone()).await;
+    let mut record = child();
+    let (left, right) = tokio::join!(a.claim_start(child()), b.claim_start(child()));
+    assert_ne!(left.unwrap().1, right.unwrap().1);
+    let mut foreign = context(&ns);
+    foreign.tenant_id = "other".into();
+    assert!(b.validate_parent(&foreign).is_err());
+    let mut bad = record.clone();
+    bad.parent_budget_version += 1;
+    assert!(b.claim_start(bad).await.is_err());
+    record.status = SubflowStatus::Completed;
+    assert!(a.update(record.clone()).await.is_err());
+    record.result = Some(OrchestrationValue::text("confirmed"));
+    record.usage = Some(Default::default());
+    record.child_steps = Some(2);
+    let mut other = record.clone();
+    other.child_steps = Some(3);
+    let (left, right) = tokio::join!(a.update(record.clone()), b.update(other.clone()));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let expected = if left.is_ok() { record } else { other };
+    let c = reopen(ns).await;
+    assert_eq!(
+        SubflowStore::get(&c, &expected.child_run_id).await.unwrap(),
+        Some(expected.clone())
+    );
+    c.update(expected.clone()).await.unwrap();
+    assert_eq!(c.claim_start(child()).await.unwrap(), (expected, false));
+    assert!(c.update(child()).await.is_err());
+}
+
+fn scope(ns: &DurableNamespace) -> CompensationScope {
+    CompensationScope {
+        application_id: ns.application_id.clone(),
+        runtime_id: ns.runtime_id.clone(),
+        tenant_id: ns.tenant_id.clone(),
+        run_id: ns.run_id.clone(),
+        flow_version: 1,
+        policy: CompensationFailurePolicy::Stop,
+    }
+}
+fn entry(i: u64) -> CompensationEntry {
+    CompensationEntry {
+        source_activity_id: "order".into(),
+        compensation_node_id: "refund".into(),
+        completed_sequence: i,
+        input: OrchestrationValue::Integer(i as i64),
+    }
+}
+#[tokio::test]
+async fn compensation_dispatch_is_unique_and_pending_receipts_are_fenced() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace().clone();
+    let a = Workflow::new(base).unwrap();
+    let b = reopen(ns.clone()).await;
+    let s = scope(&ns);
+    let mut key = ActivityKey {
+        application_id: ns.application_id.clone(),
+        runtime_id: "runtime".into(),
+        tenant_id: "tenant-a".into(),
+        run_id: "run-1".into(),
+        activity_id: "order".into(),
+        step_id: "first".into(),
+        flow_version: 1,
+    };
+    a.register(key.clone(), entry(1)).await.unwrap();
+    b.register(key.clone(), entry(1)).await.unwrap();
+    assert!(b.register(key.clone(), entry(2)).await.is_err());
+    key.tenant_id = "other".into();
+    assert!(a.register(key, entry(2)).await.is_err());
+    a.push("run-1", entry(2)).await.unwrap();
+    let (x, y) = tokio::join!(a.claim(&s, true), b.claim(&s, true));
+    let claim = match (x.unwrap().action, y.unwrap().action) {
+        (CompensationAction::Dispatch(c), CompensationAction::Reconcile(r))
+        | (CompensationAction::Reconcile(r), CompensationAction::Dispatch(c)) => {
+            assert_eq!(c, r);
+            c
+        }
+        pair => panic!("{pair:?}"),
+    };
+    assert_eq!(claim.entry, entry(2));
+    assert!(a.clear("run-1").await.is_err());
+    assert!(b.pop("run-1").await.is_err());
+    a.record(
+        &claim,
+        CompensationReceipt::Pending {
+            operation_id: "refund-2".into(),
+            reason: "lost".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(b
+        .record(&claim, CompensationReceipt::Completed)
+        .await
+        .is_err());
+    let c = reopen(ns).await;
+    let CompensationAction::Reconcile(pending) = c.claim(&s, false).await.unwrap().action else {
+        panic!()
+    };
+    assert_eq!(pending.pending.as_ref().unwrap().0, "refund-2");
+    c.record(&pending, CompensationReceipt::Completed)
+        .await
+        .unwrap();
+    let CompensationAction::Dispatch(next) = b.claim(&s, false).await.unwrap().action else {
+        panic!()
+    };
+    assert_eq!(next.entry, entry(1));
+    c.record(&next, CompensationReceipt::Completed)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.claim(&s, false).await.unwrap().action,
+        CompensationAction::Finished
+    );
+    let mut terminal = parrot_workflow_core::CompensationRunRecord {
+        run_id: "run-1".into(),
+        status: parrot_workflow_core::CompensationRunStatus::Completed,
+        original_error: Some("order failed".into()),
+        attempted: 2,
+        failures: vec![],
+        updated_unix_ms: 1,
+    };
+    a.save(terminal.clone()).await.unwrap();
+    b.verify_terminal(&s, &terminal).await.unwrap();
+    terminal.attempted = 1;
+    assert!(c.save(terminal).await.is_err());
+}
+
+#[tokio::test]
+async fn missing_approval_receipt_must_not_reopen_the_task() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace();
+    let a = Workflow::new(base.clone()).unwrap();
+    human(a.clone())
+        .execute(&review(), context(ns))
+        .await
+        .unwrap();
+    a.complete("approve", "tenant-a", "alice", 0, HumanTaskDecision::Cancel)
+        .await
+        .unwrap();
+    let n = sqlx::query(
+        "delete from orchestration_workflow_receipts where application_id=$1 and kind='approval'",
+    )
+    .bind(&ns.application_id)
+    .execute(base.pool())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 1);
+    assert!(
+        HumanTaskStore::get(&a, "approve").await.is_err(),
+        "lost receipt exposed a pending approval"
+    );
+    assert!(a
+        .complete(
+            "approve",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Approve {
+                output: OrchestrationValue::text("double")
+            }
+        )
+        .await
+        .is_err());
+}
+
+use parrot_orchestration_core::{BudgetSnapshot, FlowDefinition};
+use parrot_orchestration_durable::postgres::{
+    PostgresRunSupervisor, RecoveryStatus, SupervisorPolicy,
+};
+use parrot_orchestration_runtime::{
+    CancellationHandle, InlineRuntime, NodeRegistry, ReplaceNode, RunContextOverrides, RuntimeError,
+};
+use parrot_workflow_core::{WorkflowDefinition, HUMAN_TASK, SUBFLOW};
+use parrot_workflow_runtime::{SubflowNode, WorkflowRuntime};
+
+fn flow(node: NodeSpec) -> FlowDefinition {
+    FlowDefinition {
+        id: "orders".into(),
+        version: 1,
+        input_schema: node.input_schema.clone(),
+        state_schema: node.input_schema.clone(),
+        output_schema: node.output_schema.clone(),
+        nodes: vec![node],
+        transitions: vec![],
+        policies: Default::default(),
+    }
+}
+
+fn child_node(store: Workflow) -> SubflowNode {
+    let mut node = review();
+    node.kind = "work".into();
+    let child = WorkflowRuntime::new(
+        WorkflowDefinition {
+            id: "orders".into(),
+            version: 1,
+            flow: flow(node.clone()),
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        },
+        NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode)),
+    )
+    .unwrap();
+    SubflowNode::new(Arc::new(child)).with_relationship_store(Arc::new(store))
+}
+
+fn supervisor(db: &PostgresAtomicDurableStore, subflow: bool) -> PostgresRunSupervisor {
+    let mut node = review();
+    let store = Workflow::new(db.clone()).unwrap();
+    let registry = if subflow {
+        node.id = "order".into();
+        node.kind = SUBFLOW.into();
+        NodeRegistry::default().with_executor(SUBFLOW, Arc::new(child_node(store)))
+    } else {
+        NodeRegistry::default().with_executor(HUMAN_TASK, Arc::new(human(store)))
+    };
+    let runtime = InlineRuntime::new(
+        &db.namespace().application_id,
+        "runtime",
+        flow(node),
+        registry,
+    )
+    .unwrap();
+    PostgresRunSupervisor::new(
+        db.pool().clone(),
+        "tenant-a",
+        runtime,
+        SupervisorPolicy {
+            owner: uuid::Uuid::new_v4().to_string(),
+            lease_ms: 2000,
+            poll_ms: 20,
+            page_size: 5,
+            parallel: false,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn supervised_workflow_receipt_after_process_exit() {
+    const CHILD: &str = "PARROT_WORKFLOW_RECEIPT_CHILD";
+    if let Ok(application) = std::env::var(CHILD) {
+        let ns = DurableNamespace::new(application, "runtime", "tenant-a", "run-1");
+        let worker = reopen(ns.clone()).await;
+        if std::env::var("RECEIPT_KIND").unwrap() == "subflow" {
+            let mut record = SubflowStore::get(&worker, &child().child_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            record.status = SubflowStatus::Completed;
+            record.result = Some(OrchestrationValue::text("confirmed"));
+            record.usage = Some(Default::default());
+            record.child_steps = Some(1);
+            worker.update(record).await.unwrap();
+        } else {
+            worker
+                .complete_once(
+                    "approve",
+                    "tenant-a",
+                    "alice",
+                    0,
+                    HumanTaskDecision::Approve {
+                        output: OrchestrationValue::text("confirmed"),
+                    },
+                    "op",
+                )
+                .await
+                .unwrap();
+        }
+        worker.push("run-1", entry(42)).await.unwrap();
+        assert!(matches!(
+            worker.claim(&scope(&ns), true).await.unwrap().action,
+            CompensationAction::Dispatch(_)
+        ));
+        std::process::exit(72)
+    }
+
+    for subflow in [false, true] {
+        let Some(base) = store().await else { return };
+        let ns = base.namespace().clone();
+        let workflow = Workflow::new(base.clone()).unwrap();
+        if subflow {
+            let mut record = child();
+            record.parent_budget_version = 0;
+            workflow.claim_start(record).await.unwrap();
+        }
+        let mut owner = supervisor(&base, subflow);
+        let stop = CancellationHandle::new();
+        let started = owner
+            .start(
+                "run-1",
+                OrchestrationValue::text("order"),
+                BudgetSnapshot::new(20, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant-a".into(),
+                    ..Default::default()
+                },
+                &CancellationHandle::new(),
+                &stop,
+            )
+            .await;
+        assert!(
+            matches!(
+                (&started, subflow),
+                (RecoveryStatus::Runtime(RuntimeError::Waiting { .. }), false)
+                    | (RecoveryStatus::Runtime(RuntimeError::Unknown { .. }), true)
+            ),
+            "{started:?}"
+        );
+        let cp = base.load("run-1").await.unwrap().unwrap();
+        assert!(owner.recover_page(&stop).await.unwrap().is_empty());
+        let operation = if subflow {
+            child().child_run_id
+        } else {
+            "approve".into()
+        };
+        let forged = owner
+            .resolve(
+                "run-1",
+                cp.checkpoint_version,
+                operation,
+                OrchestrationValue::text("forged"),
+                &stop,
+            )
+            .await;
+        assert!(matches!(forged, RecoveryStatus::Runtime(_)), "{forged:?}");
+        assert_eq!(base.load("run-1").await.unwrap().unwrap(), cp);
+        drop(owner);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workflow::supervised_workflow_receipt_after_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, &ns.application_id)
+            .env("RECEIPT_KIND", if subflow { "subflow" } else { "approval" })
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(72));
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let next = PostgresAtomicDurableStore::new(pool, ns.clone());
+        let recovered = Workflow::new(next.clone()).unwrap();
+        assert!(
+            matches!(recovered.claim(&scope(&ns),false).await.unwrap().action,CompensationAction::Reconcile(c) if c.entry==entry(42))
+        );
+        let mut successor = supervisor(&next, subflow);
+        let reports = successor.recover_page(&stop).await.unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            matches!(&reports[0].status,RecoveryStatus::Completed(r) if r.output==OrchestrationValue::text("confirmed")),
+            "{reports:?}"
+        );
+        assert!(successor.recover_page(&stop).await.unwrap().is_empty());
+        assert!(next.load("run-1").await.unwrap().unwrap().completed);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_child_uses_only_the_bound_receipt() {
+    let Some(base) = store().await else { return };
+    let mut ctx = context(base.namespace());
+    ctx.node_id = "order".into();
+    ctx.state.version = 12;
+    let store = Workflow::new(base.clone()).unwrap();
+    let executor = child_node(store.clone());
+    let mut spec = review();
+    spec.id = "order".into();
+    spec.kind = SUBFLOW.into();
+    assert!(matches!(
+        executor.recover_attempt(&spec, &ctx).await.unwrap(),
+        Some(NodeOutcome::Unknown { .. })
+    ));
+    assert!(SubflowStore::get(&store, &child().child_run_id)
+        .await
+        .unwrap()
+        .is_none());
+    let mut saved = child();
+    store.claim_start(saved.clone()).await.unwrap();
+    saved.status = SubflowStatus::Completed;
+    saved.result = Some(OrchestrationValue::text("settled"));
+    store.update(saved).await.unwrap();
+    let recovered = child_node(reopen(base.namespace().clone()).await);
+    assert!(
+        matches!(recovered.recover_attempt(&spec,&ctx).await.unwrap(),Some(NodeOutcome::Completed{output,..}) if output==OrchestrationValue::text("settled"))
+    );
+    ctx.state.version += 1;
+    assert!(recovered.recover_attempt(&spec, &ctx).await.is_err());
+}
+
+#[tokio::test]
+async fn duplicate_operation_rolls_back_and_cancelled_task_does_not_wake() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace();
+    let a = Workflow::new(base.clone()).unwrap();
+    let mut owner = supervisor(&base, false);
+    let stop = CancellationHandle::new();
+    let start = owner
+        .start(
+            "run-1",
+            OrchestrationValue::text("order"),
+            BudgetSnapshot::new(20, 60_000),
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &stop,
+        )
+        .await;
+    assert!(matches!(
+        start,
+        RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+    ));
+    a.complete_once(
+        "approve",
+        "tenant-a",
+        "alice",
+        0,
+        HumanTaskDecision::Cancel,
+        "op",
+    )
+    .await
+    .unwrap();
+    assert!(owner.recover_page(&stop).await.unwrap().is_empty());
+    let mut second = human(a.clone());
+    second.task_id = "second".into();
+    second.execute(&review(), context(ns)).await.unwrap();
+    assert!(a
+        .complete_once(
+            "second",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Cancel,
+            "op"
+        )
+        .await
+        .is_err());
+    let b = reopen(ns.clone()).await;
+    assert_eq!(
+        HumanTaskStore::get(&b, "second")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        0
+    );
+    assert!(b.approval_receipt("second").await.unwrap().is_none());
+    b.complete_once(
+        "second",
+        "tenant-a",
+        "alice",
+        0,
+        HumanTaskDecision::Cancel,
+        "op2",
+    )
+    .await
+    .unwrap();
+}

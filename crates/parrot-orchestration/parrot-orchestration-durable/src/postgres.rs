@@ -23,6 +23,8 @@ mod control;
 pub use authority::PostgresCapabilityAuthority;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
+mod workflow;
+pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
 mod supervisor;
 pub use supervisor::{PostgresRunSupervisor, RecoveryReport, RecoveryStatus, SupervisorPolicy};
 mod worker;
@@ -34,6 +36,21 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_workflow_records (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  run_id text not null, kind text not null, object_id text not null,
+  revision bigint not null check(revision > 0), body bytea not null, digest bytea not null,
+  primary key(application_id,runtime_id,tenant_id,run_id,kind,object_id)
+);
+create table if not exists orchestration_workflow_receipts (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  run_id text not null, kind text not null, object_id text not null,
+  operation_id text not null, body bytea not null,
+  resumable boolean not null,
+  created_at timestamptz not null default clock_timestamp(),
+  primary key(application_id,runtime_id,tenant_id,run_id,kind,object_id),
+  unique(application_id,runtime_id,tenant_id,run_id,kind,operation_id)
+);
 create table if not exists orchestration_policy_history (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   revision bigint not null check(revision > 0), version text, policy jsonb,
