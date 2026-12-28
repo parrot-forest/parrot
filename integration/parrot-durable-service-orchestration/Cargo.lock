@@ -318,6 +318,8 @@ dependencies = [
  "parrot-orchestration-core",
  "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
+ "parrot-workflow-core",
+ "parrot-workflow-runtime",
  "serde_json",
  "tempfile",
  "tokio",
@@ -367,6 +369,19 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "parrot-orchestration-core",
+ "serde",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "parrot-workflow-runtime"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "parrot-orchestration-core",
+ "parrot-orchestration-runtime",
+ "parrot-workflow-core",
  "serde",
  "thiserror",
  "tokio",

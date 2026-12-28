@@ -16,6 +16,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+parrot-workflow-core = { path = "../../crates/parrot-workflow/parrot-workflow-core" }
+parrot-workflow-runtime = { path = "../../crates/parrot-workflow/parrot-workflow-runtime" }
 parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
 parrot-decision-runtime = { path = "../../crates/parrot-decision/parrot-decision-runtime" }
 
