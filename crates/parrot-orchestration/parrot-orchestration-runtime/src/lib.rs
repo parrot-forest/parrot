@@ -3925,6 +3925,45 @@ impl InlineRuntime {
         Ok(self)
     }
 
+    /// Deploy another graph with the same executor bindings and runtime policy.
+    /// The caller is responsible for authorizing the submitted node definitions.
+    pub fn deploy_flow(&self, flow: FlowDefinition) -> Result<Self, RuntimeError> {
+        flow.validate()?;
+        if flow.entry_nodes().is_empty() {
+            return Err(RuntimeError::NoEntry);
+        }
+        if flow.policies.max_steps > self.flow.policies.max_steps
+            || flow.policies.max_wall_time_ms > self.flow.policies.max_wall_time_ms
+            || (flow.policies.allow_cycles && !self.flow.policies.allow_cycles)
+        {
+            return Err(RuntimeError::InvalidInput(
+                "deployment exceeds runtime policy".into(),
+            ));
+        }
+        for node in &flow.nodes {
+            if self.registry.get(&node.kind).is_none() {
+                return Err(RuntimeError::MissingExecutor(node.kind.clone()));
+            }
+            if let Some(name) = node
+                .required_capabilities
+                .names
+                .iter()
+                .find(|name| !self.capabilities.allows(name))
+            {
+                return Err(RuntimeError::CapabilityDenied {
+                    node: node.id.clone(),
+                    capability: name.clone(),
+                });
+            }
+        }
+        let runtime = Self {
+            flow: Arc::new(flow),
+            ..self.clone()
+        };
+        runtime.admit_schemas()?;
+        Ok(runtime)
+    }
+
     fn admit_schemas(&self) -> Result<(), RuntimeError> {
         let flow = &self.flow;
         for node in &flow.nodes {

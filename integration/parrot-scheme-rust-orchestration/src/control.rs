@@ -206,6 +206,144 @@ fn bind(runtime: &InlineRuntime) -> (Arc<MemoryControlPlane>, Arc<SchemeControl>
 }
 
 #[tokio::test]
+async fn scheme_composes_and_runs_a_tenant_scoped_graph() {
+    use parrot_orchestration_scheme_adapter::SchemeGraphHost;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let template = orders(calls.clone());
+    let catalog = Arc::new(
+        SchemeGraphHost::new(
+            "shop",
+            "operator",
+            template.inline_runtime().clone(),
+            BudgetSnapshot::new(10, 5000),
+            CapabilitySet::default(),
+            1,
+        )
+        .unwrap(),
+    );
+    let make_host = |tenant: &str| {
+        let mut registry = Registry::new();
+        catalog
+            .bind_deploy(&mut registry, "graph.deploy/v1")
+            .unwrap();
+        catalog
+            .bind_operation(&mut registry, "graph.start/v1", SchemeOperation::Start)
+            .unwrap();
+        catalog
+            .bind_operation(&mut registry, "graph.inspect/v1", SchemeOperation::Inspect)
+            .unwrap();
+        registry
+            .scheme(
+                "orders.build/v1",
+                &["graph.deploy/v1"],
+                r#"
+            (import (rnrs) (parrot actor) (parrot component))
+            (component-call "graph.deploy/v1"
+              (list "checkout" 1 '(("extract" "agent") ("review" "decision"))
+                    '(("extract" "review" "exists"))))"#,
+            )
+            .unwrap();
+        registry
+            .scheme(
+                "orders.start/v1",
+                &["graph.start/v1"],
+                r#"
+            (import (rnrs) (parrot actor) (parrot component))
+            (component-call "graph.start/v1" (list "checkout" 1 "42" "new" (request)))"#,
+            )
+            .unwrap();
+        let host = registry
+            .for_tenant_with_options(
+                tenant,
+                parrot_scheme::HostOptions::default()
+                    .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+            )
+            .unwrap();
+        let scope = host
+            .scope(
+                &[
+                    "graph.deploy/v1",
+                    "graph.start/v1",
+                    "graph.inspect/v1",
+                    "orders.build/v1",
+                    "orders.start/v1",
+                ],
+                Instant::now() + Duration::from_secs(20),
+            )
+            .unwrap();
+        (host, scope)
+    };
+    let (_host, ctx) = make_host("shop");
+    let (_other, other) = make_host("another");
+    let read = ctx.restrict(&["graph.inspect/v1"]).unwrap();
+    let inspect = args(r#"("checkout" 1 "42")"#);
+    assert!(read
+        .invoke("orders.build/v1", Datum::Boolean(false))
+        .await
+        .is_err());
+    assert!(other
+        .invoke("orders.build/v1", Datum::Boolean(false))
+        .await
+        .is_err());
+    for invalid in [
+        r#"("x" 1 (("a" "root")) ())"#,
+        r#"("x" 1 (("a" "agent") ("a" "decision")) ())"#,
+        r#"("x" 1 (("a" "agent")) (("a" "a")))"#,
+        r#"("x" 1 (("a" "agent")) (("a" "b")))"#,
+        r#"("x" 1 (("a" "agent" "admin")) ())"#,
+        r#"("x" 0 (("a" "agent")) ())"#,
+    ] {
+        assert!(
+            ctx.invoke("graph.deploy/v1", args(invalid)).await.is_err(),
+            "{invalid}"
+        );
+    }
+    assert_eq!(
+        ctx.invoke("orders.build/v1", Datum::Boolean(false))
+            .await
+            .unwrap(),
+        Datum::Boolean(true)
+    );
+    assert!(ctx
+        .invoke(
+            "graph.deploy/v1",
+            args(r#"("checkout" 1 (("a" "agent")) ())"#)
+        )
+        .await
+        .is_err());
+    assert!(ctx
+        .invoke(
+            "graph.deploy/v1",
+            args(r#"("checkout" 2 (("a" "agent")) ())"#)
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        ctx.invoke("orders.start/v1", Datum::String("paid".into()))
+            .await
+            .unwrap(),
+        Datum::String("accepted".into())
+    );
+    ctx.invoke("orders.build/v1", Datum::Boolean(false))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if read.invoke("graph.inspect/v1", inspect.clone()).await.ok()
+                == Some(args(r#"("completed" "approved" ())"#))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(other.invoke("graph.inspect/v1", inspect).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn scheme_drives_workflow_agent_and_decision_without_cross_tenant_access() {
     let calls = Arc::new(AtomicUsize::new(0));
     let workflow = orders(calls.clone());

@@ -125,7 +125,12 @@ impl SchemeControl {
         format!("scheme-{:x}", hash.finalize())
     }
 
-    async fn invoke(&self, ctx: Context, op: SchemeOperation, value: Datum) -> Result<Datum> {
+    pub(super) async fn invoke(
+        &self,
+        ctx: Context,
+        op: SchemeOperation,
+        value: Datum,
+    ) -> Result<Datum> {
         use SchemeOperation::*;
         let Datum::List(fields, None) = value else {
             return Err(Error::InvalidValue);
@@ -287,14 +292,14 @@ impl SchemeControl {
     }
 }
 
-fn identifier(value: &Datum) -> Result<&str> {
+pub(super) fn identifier(value: &Datum) -> Result<&str> {
     match value {
         Datum::String(s) if !s.trim().is_empty() && s.len() <= 1024 => Ok(s),
         _ => Err(Error::InvalidValue),
     }
 }
 
-fn natural(value: &Datum) -> Result<u64> {
+pub(super) fn natural(value: &Datum) -> Result<u64> {
     match value {
         Datum::Number(Number::Exact(n)) if n.is_integer() => {
             u64::try_from(n.numer()).map_err(|_| Error::InvalidValue)
