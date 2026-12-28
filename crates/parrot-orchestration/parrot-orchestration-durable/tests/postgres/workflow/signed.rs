@@ -336,7 +336,7 @@ async fn expired_first_proof_must_be_refreshed_before_parent_wakes() {
     assert_eq!(pending.status, SubflowStatus::Running);
     assert_eq!(
         writer.missing_external_receipts().await.unwrap(),
-        [r.clone()]
+        std::slice::from_ref(&r)
     );
     assert!(supervisor(&base, true)
         .recover_page(&CancellationHandle::new())
