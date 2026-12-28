@@ -385,6 +385,7 @@ impl HumanTaskNode {
 }
 
 pub struct SubflowNode {
+    receipt: OnceLock<ResourceCost>,
     runtime: Arc<WorkflowRuntime>,
     relationships: Option<Arc<dyn SubflowStore>>,
     versions: Option<Arc<WorkflowVersionRegistry>>,
@@ -393,6 +394,7 @@ pub struct SubflowNode {
 impl SubflowNode {
     pub fn new(runtime: Arc<WorkflowRuntime>) -> Self {
         Self {
+            receipt: OnceLock::new(),
             runtime,
             relationships: None,
             versions: None,
@@ -415,6 +417,29 @@ impl SubflowNode {
 
 #[async_trait]
 impl NodeExecutor for SubflowNode {
+    fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        Some(Arc::new(Self {
+            receipt: OnceLock::new(),
+            runtime: self.runtime.clone(),
+            relationships: self.relationships.clone(),
+            versions: self.versions.clone(),
+        }))
+    }
+
+    fn usage(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &OrchestrationValue,
+        reserved: ResourceCost,
+    ) -> ResourceCost {
+        self.receipt.get().copied().unwrap_or(reserved)
+    }
+
+    fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
+        Some(format!("{}/subflow/{}", ctx.run_id, ctx.node_id))
+    }
+
     async fn execute(
         &self,
         _node: &NodeSpec,
@@ -431,9 +456,10 @@ impl NodeExecutor for SubflowNode {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let child_run_id = format!("{}/subflow/{}", context.run_id, context.node_id);
+        // Reconciliation must still work after the child deployment is retired.
         if let Some(store) = &self.relationships {
-            if let Some(existing) = store.get(&child_run_id).await.map_err(NodeError::Failed)? {
-                return self.recover_existing(existing, &context, child_run_id);
+            if let Some(record) = store.get(&child_run_id).await.map_err(NodeError::Failed)? {
+                return self.recover_existing(record, &context, child_run_id);
             }
         }
         let (child_runtime, child_input) = self.resolve_target(node, &context).await?;
@@ -445,62 +471,36 @@ impl NodeExecutor for SubflowNode {
             status: SubflowStatus::Running,
             error: None,
             result: None,
+            usage: None,
         };
         if let Some(store) = &self.relationships {
-            let previously_admitted = store
-                .get(&child_run_id)
+            let (record, acquired) = store
+                .claim_start(relationship.clone())
                 .await
-                .map_err(NodeError::Failed)?
-                .is_some();
-            relationship = store.admit(relationship).await.map_err(NodeError::Failed)?;
-            match relationship.status {
-                SubflowStatus::Completed => {
-                    let Some(output) = relationship.result.clone() else {
-                        return Err(NodeError::Failed(
-                            "completed subflow record has no result".into(),
-                        ));
-                    };
-                    return Ok(NodeOutcome::Completed {
-                        output,
-                        state_patch: None,
-                    });
-                }
-                SubflowStatus::Failed => {
-                    return Ok(NodeOutcome::Failed(
-                        parrot_orchestration_core::NodeFailure {
-                            code: "workflow.subflow.failed".into(),
-                            message: relationship
-                                .error
-                                .unwrap_or_else(|| "child workflow failed".into()),
-                            retryable: false,
-                        },
-                    ));
-                }
-                SubflowStatus::Cancelled => return Ok(NodeOutcome::Cancelled),
-                SubflowStatus::Running if previously_admitted => {
-                    if relationship.parent_budget_version != context.state.version
-                        || relationship.result.is_some()
-                        || relationship.error.is_some()
-                    {
-                        return Err(NodeError::Failed(
-                            "running subflow record has inconsistent terminal fields".into(),
-                        ));
-                    }
-                    return Ok(NodeOutcome::Unknown {
-                        operation_id: child_run_id,
-                        reason: "child workflow is already running and requires reconciliation"
-                            .into(),
-                    });
-                }
-                SubflowStatus::Running => {}
+                .map_err(NodeError::NonRetryable)?;
+            if !acquired {
+                return self.recover_existing(record, &context, child_run_id);
             }
         }
+        let mut budget = context.budget;
+        // The synchronous child replaces the parent task in the same worker slot.
+        budget.release_concurrency();
+        let policy = &child_runtime.inline_runtime().flow().policies;
+        budget.max_steps = budget.steps_remaining().min(policy.max_steps);
+        budget.consumed_steps = 0;
+        budget.max_wall_time_ms = budget
+            .max_wall_time_ms
+            .saturating_sub(budget.consumed_wall_time_ms)
+            .min(policy.max_wall_time_ms);
+        budget.consumed_wall_time_ms = 0;
         let result = child_runtime
-            .run_with_cancel_and_context(
+            .inline_runtime()
+            .run_metered(
                 child_run_id.clone(),
                 child_input,
                 cancellation,
-                context.budget,
+                false,
+                budget,
                 RunContextOverrides {
                     tenant_id: context.tenant_id,
                     trace: context.trace,
@@ -513,17 +513,30 @@ impl NodeExecutor for SubflowNode {
             )
             .await;
         let result = match result {
-            Ok(result) => {
+            Ok((result, usage)) => {
                 if let Some(store) = &self.relationships {
-                    store
-                        .apply_completion(SubflowCompletionCommand::Completed {
-                            child_run_id: child_run_id.clone(),
-                            result: result.output.clone(),
-                        })
-                        .await
-                        .map_err(NodeError::Failed)?;
+                    relationship.status = SubflowStatus::Completed;
+                    relationship.result = Some(result.output.clone());
+                    relationship.usage = Some(usage);
+                    if let Err(error) = store.update(relationship).await {
+                        return Ok(NodeOutcome::Unknown {
+                            operation_id: child_run_id,
+                            reason: format!("child completion was not confirmed: {error}"),
+                        });
+                    }
                 }
+                let _ = self.receipt.set(usage);
                 result
+            }
+            Err(
+                error @ (RuntimeError::Unknown { .. }
+                | RuntimeError::Waiting { .. }
+                | RuntimeError::Suspended { .. }),
+            ) => {
+                return Ok(NodeOutcome::Unknown {
+                    operation_id: child_run_id,
+                    reason: error.to_string(),
+                });
             }
             Err(error) => {
                 if let Some(store) = &self.relationships {
@@ -564,8 +577,20 @@ impl SubflowNode {
         context: &NodeContext,
         child_run_id: String,
     ) -> Result<NodeOutcome, NodeError> {
+        if relationship.parent_run_id != context.run_id
+            || relationship.parent_node_id != context.node_id
+            || relationship.child_run_id != child_run_id
+            || relationship.parent_budget_version != context.state.version
+        {
+            return Err(NodeError::NonRetryable(
+                "subflow identity or budget version mismatch".into(),
+            ));
+        }
         match relationship.status {
             SubflowStatus::Completed => {
+                if let Some(usage) = relationship.usage {
+                    let _ = self.receipt.set(usage);
+                }
                 let Some(output) = relationship.result else {
                     return Err(NodeError::Failed(
                         "completed subflow record has no result".into(),
@@ -587,7 +612,7 @@ impl SubflowNode {
             )),
             SubflowStatus::Cancelled => Ok(NodeOutcome::Cancelled),
             SubflowStatus::Running => {
-                if relationship.parent_budget_version != context.state.version
+                if relationship.usage.is_some()
                     || relationship.result.is_some()
                     || relationship.error.is_some()
                 {
@@ -2738,6 +2763,101 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn subflow_charges_actual_usage_before_parent_continues() {
+        for (limit, explicit, allowed) in [(1, false, false), (2, true, true), (2, false, true)] {
+            let mut pay = node("pay", ACTIVITY, OrchestrationValue::Null);
+            for (key, amount) in [("external_calls", 1), ("bytes", 10), ("cost_micros", 20)] {
+                pay.metadata.insert(
+                    format!("parrot.budget.{key}"),
+                    OrchestrationValue::Integer(amount),
+                );
+            }
+            let mut child_def = wait_event_definition();
+            child_def.wait_events.clear();
+            child_def.flow.nodes = vec![pay.clone()];
+            child_def.flow.transitions.clear();
+            let child = Arc::new(
+                WorkflowRuntime::new(child_def.clone(), workflow_registry(Arc::new(Identity)))
+                    .unwrap(),
+            );
+            let mut child_node = node("child", SUBFLOW, OrchestrationValue::Null);
+            if explicit {
+                child_node.metadata.insert(
+                    "parrot.budget.external_calls".into(),
+                    OrchestrationValue::Integer(2),
+                );
+            }
+            let mut parent = child_def;
+            parent.flow.id = "parent".into();
+            parent.id = parent.flow.id.clone();
+            parent.flow.nodes = vec![child_node, pay];
+            parent.flow.transitions = vec![TransitionSpec {
+                from: "child".into(),
+                to: "pay".into(),
+                condition: parrot_orchestration_core::TransitionCondition::Always,
+            }];
+            let relationships = Arc::new(parrot_workflow_core::MemorySubflowStore::default());
+            let parent = WorkflowRuntime::new(
+                parent,
+                workflow_registry_with_subflow_store(
+                    Arc::new(Identity),
+                    child,
+                    relationships.clone(),
+                ),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let store = Arc::new(MemoryCheckpointStore::default());
+                let result = parent
+                    .run_with_cancel_and_budget_context_and_checkpoint(
+                        "run",
+                        OrchestrationValue::Null,
+                        &CancellationHandle::new(),
+                        BudgetSnapshot {
+                            max_external_calls: limit,
+                            max_bytes: 20,
+                            max_cost_micros: 40,
+                            ..BudgetSnapshot::new(10, 10000)
+                        },
+                        RunContextOverrides::default(),
+                        store.clone(),
+                    )
+                    .await;
+                assert_eq!(
+                    result.is_ok(),
+                    allowed,
+                    "limit={limit}, explicit={explicit}, err={:?}",
+                    result.err()
+                );
+                let cp = store.load("run").await.unwrap().unwrap();
+                let b = cp.admission.unwrap().budget;
+                assert_eq!(
+                    (
+                        b.consumed_external_calls,
+                        b.consumed_bytes,
+                        b.consumed_cost_micros
+                    ),
+                    (limit, u64::from(limit) * 10, u64::from(limit) * 20)
+                );
+                assert_eq!(cp.completed_nodes.contains("pay"), allowed);
+                let receipt = relationships
+                    .get("run/subflow/child")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    receipt.usage,
+                    Some(ResourceCost {
+                        external_calls: 1,
+                        bytes: 10,
+                        cost_micros: 20
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio_orchestration::test]
     async fn subflow_node_runs_a_child_workflow() {
         let child_definition = WorkflowDefinition {
             id: "child-flow".into(),
@@ -2911,6 +3031,7 @@ mod tests {
         let relationships = Arc::new(parrot_workflow_core::MemorySubflowStore::default());
         relationships
             .admit(SubflowRecord {
+                usage: None,
                 parent_run_id: "parent-run".into(),
                 parent_node_id: "child".into(),
                 child_run_id: "parent-run/subflow/child".into(),

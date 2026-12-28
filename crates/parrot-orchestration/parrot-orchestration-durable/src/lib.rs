@@ -1726,7 +1726,14 @@ impl FileSubflowStore {
 
 #[async_trait]
 impl SubflowStore for FileSubflowStore {
-    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {
+    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
+        if record.status != SubflowStatus::Running
+            || record.result.is_some()
+            || record.error.is_some()
+            || record.usage.is_some()
+        {
+            return Err("invalid initial subflow state".into());
+        }
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -1744,18 +1751,19 @@ impl SubflowStore for FileSubflowStore {
             .await
             .map_err(|error| error.to_string())?
         {
-            if existing.parent_run_id != record.parent_run_id
+            if existing.parent_budget_version != record.parent_budget_version
+                || existing.parent_run_id != record.parent_run_id
                 || existing.parent_node_id != record.parent_node_id
             {
                 return Err("subflow parent identity conflict".into());
             }
-            return Ok(existing);
+            return Ok((existing, false));
         }
         self.store
             .write(&path, &record)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(record)
+        Ok((record, true))
     }
 
     async fn update(&self, record: SubflowRecord) -> Result<(), String> {
@@ -1776,7 +1784,8 @@ impl SubflowStore for FileSubflowStore {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if existing.parent_run_id != record.parent_run_id
+        if existing.parent_budget_version != record.parent_budget_version
+            || existing.parent_run_id != record.parent_run_id
             || existing.parent_node_id != record.parent_node_id
         {
             return Err("subflow parent identity conflict".into());
@@ -3525,6 +3534,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subflow_start_has_one_owner_and_reopens_with_the_same_charge() {
+        let dir = tempdir().unwrap();
+        let mut record = SubflowRecord {
+            usage: None,
+            parent_run_id: "parent".into(),
+            parent_node_id: "node".into(),
+            child_run_id: "child".into(),
+            parent_budget_version: 7,
+            status: SubflowStatus::Running,
+            error: None,
+            result: None,
+        };
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let store = FileSubflowStore::new(dir.path());
+            let child = record.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store.claim_start(child).await.unwrap().1
+            }));
+        }
+        let mut owners = 0;
+        for task in tasks {
+            owners += usize::from(task.await.unwrap());
+        }
+        assert_eq!(owners, 1);
+        let initial = record.clone();
+        record.status = SubflowStatus::Completed;
+        record.result = Some(OrchestrationValue::text("receipt"));
+        record.usage = Some(parrot_orchestration_core::ResourceCost {
+            external_calls: 1,
+            bytes: 10,
+            cost_micros: 20,
+        });
+        FileSubflowStore::new(dir.path())
+            .update(record.clone())
+            .await
+            .unwrap();
+        let reopened = FileSubflowStore::new(dir.path());
+        assert_eq!(
+            reopened.claim_start(initial.clone()).await.unwrap(),
+            (record.clone(), false)
+        );
+        let mut stale = initial;
+        stale.parent_budget_version -= 1;
+        assert!(reopened.claim_start(stale).await.is_err());
+        record.usage = None;
+        assert!(reopened.update(record).await.is_err());
+    }
+
+    #[tokio::test]
     async fn workflow_file_stores_preserve_acl_completion_and_compensation_state() {
         let dir = tempdir().unwrap();
         let inbox = FileExternalEventInbox::new(dir.path());
@@ -3585,6 +3647,7 @@ mod tests {
 
         let subflows = FileSubflowStore::new(dir.path());
         let record = SubflowRecord {
+            usage: None,
             parent_run_id: "parent".into(),
             parent_node_id: "child".into(),
             child_run_id: "child-run".into(),

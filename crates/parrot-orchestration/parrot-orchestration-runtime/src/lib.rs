@@ -10,7 +10,8 @@
 extern crate tokio_orchestration as tokio;
 
 mod resources;
-pub use resources::{ResourceCost, RunAdmission};
+pub use parrot_orchestration_core::ResourceCost;
+pub use resources::RunAdmission;
 use resources::{RunBudget, WaveBudget};
 
 use async_trait::async_trait;
@@ -92,6 +93,12 @@ pub enum RuntimeError {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    /// A child owns its usage receipt for one dispatch attempt. Unspecified
+    /// dimensions borrow the parent's currently available balance.
+    fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        None
+    }
+
     /// Pure admission calculation. Deployment metadata may raise these limits.
     fn reservation(&self, _node: &NodeSpec, _context: &NodeContext) -> ResourceCost {
         ResourceCost::default()
@@ -3907,7 +3914,7 @@ impl InlineRuntime {
     fn admit_schemas(&self) -> Result<(), RuntimeError> {
         let flow = &self.flow;
         for node in &flow.nodes {
-            ResourceCost::for_node(node, ResourceCost::default())?;
+            resources::for_node(node, ResourceCost::default())?;
         }
         for schema in [&flow.input_schema, &flow.state_schema, &flow.output_schema]
             .into_iter()
@@ -4109,6 +4116,7 @@ impl InlineRuntime {
             None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     pub async fn run_parallel(
@@ -4129,6 +4137,7 @@ impl InlineRuntime {
             None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     pub async fn run_with_cancel(
@@ -4150,6 +4159,7 @@ impl InlineRuntime {
             None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     /// Runs a graph with a per-run budget that may be narrower than the flow
@@ -4188,6 +4198,7 @@ impl InlineRuntime {
             None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     /// Runs with host-supplied tenant, trace and deadline metadata. The
@@ -4202,6 +4213,21 @@ impl InlineRuntime {
         budget: BudgetSnapshot,
         context: RunContextOverrides,
     ) -> Result<RunResult, RuntimeError> {
+        self.run_metered(run_id, input, cancellation, parallel, budget, context)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Returns this invocation's additional usage, excluding the opening balance.
+    pub async fn run_metered(
+        &self,
+        run_id: impl Into<String>,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        budget: BudgetSnapshot,
+        context: RunContextOverrides,
+    ) -> Result<(RunResult, ResourceCost), RuntimeError> {
         if budget.max_steps == 0 || budget.max_wall_time_ms == 0 {
             return Err(RuntimeError::InvalidInput(
                 "run budget max_steps and max_wall_time_ms must be non-zero".into(),
@@ -4270,6 +4296,7 @@ impl InlineRuntime {
             Some(context),
         )
         .await
+        .map(|(result, _)| result)
     }
 
     pub async fn run_with_checkpoint_store(
@@ -4292,6 +4319,7 @@ impl InlineRuntime {
             None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     pub async fn resume_from_checkpoint(
@@ -4333,6 +4361,7 @@ impl InlineRuntime {
             Some(context),
         )
         .await
+        .map(|(result, _)| result)
     }
 
     /// Resolves a durable wait or unknown external operation with an
@@ -4388,6 +4417,7 @@ impl InlineRuntime {
             Some(context),
         )
         .await
+        .map(|(result, _)| result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4402,7 +4432,7 @@ impl InlineRuntime {
         resolution: Option<(String, OrchestrationValue)>,
         budget_override: Option<BudgetSnapshot>,
         context_overrides: Option<RunContextOverrides>,
-    ) -> Result<RunResult, RuntimeError> {
+    ) -> Result<(RunResult, ResourceCost), RuntimeError> {
         let budget_override = initial_checkpoint
             .as_ref()
             .and_then(|cp| cp.admission.as_ref().map(|a| a.budget.clone()))
@@ -4479,12 +4509,12 @@ impl InlineRuntime {
                 | CheckpointStatus::Unknown { .. } => {}
                 CheckpointStatus::Paused => {}
                 CheckpointStatus::Completed => {
-                    return checkpoint_result(checkpoint.clone()).ok_or_else(|| {
-                        RuntimeError::NodeFailed {
+                    return checkpoint_result(checkpoint.clone())
+                        .map(|r| (r, ResourceCost::default()))
+                        .ok_or_else(|| RuntimeError::NodeFailed {
                             node: run_id.clone(),
                             message: "completed checkpoint has no output".into(),
-                        }
-                    });
+                        });
                 }
                 CheckpointStatus::InProgress => {}
             }
@@ -5484,13 +5514,22 @@ impl InlineRuntime {
             )
             .await?;
         }
-        Ok(RunResult {
-            run_id,
-            output,
-            state,
-            steps,
-            events,
-        })
+        let usage = ResourceCost {
+            bytes: admission.budget.consumed_bytes - resources.consumed_bytes,
+            external_calls: admission.budget.consumed_external_calls
+                - resources.consumed_external_calls,
+            cost_micros: admission.budget.consumed_cost_micros - resources.consumed_cost_micros,
+        };
+        Ok((
+            RunResult {
+                run_id,
+                output,
+                state,
+                steps,
+                events,
+            },
+            usage,
+        ))
     }
 
     async fn execute_node(
@@ -5510,12 +5549,27 @@ impl InlineRuntime {
             }
             let mut context = context.clone();
             context.attempt = attempt;
-            let reservation = ResourceCost::for_node(node, executor.reservation(node, &context))?;
-            budget
-                .lock()
-                .await
-                .reserve(&mut context, reservation)
-                .await?;
+            let child = executor.child_attempt();
+            let delegated = child.is_some();
+            let executor = child.unwrap_or_else(|| executor.clone());
+            let mut reservation = resources::for_node(node, executor.reservation(node, &context))?;
+            {
+                let mut wave = budget.lock().await;
+                if delegated {
+                    let b = &wave.ledger.budget;
+                    if !node.metadata.contains_key("parrot.budget.bytes") {
+                        reservation.bytes = b.max_bytes - b.consumed_bytes;
+                    }
+                    if !node.metadata.contains_key("parrot.budget.external_calls") {
+                        reservation.external_calls =
+                            b.max_external_calls - b.consumed_external_calls;
+                    }
+                    if !node.metadata.contains_key("parrot.budget.cost_micros") {
+                        reservation.cost_micros = b.max_cost_micros - b.consumed_cost_micros;
+                    }
+                }
+                wave.reserve(&mut context, reservation, delegated).await?;
+            }
             if cancellation.is_cancelled() {
                 return Err(RuntimeError::Cancelled(context.run_id));
             }

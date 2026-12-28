@@ -80,33 +80,26 @@ impl RunAdmission {
     }
 }
 
-/// Maximum charge for one dispatch attempt. Zero denotes an unmetered dimension.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ResourceCost {
-    pub bytes: u64,
-    pub external_calls: u32,
-    pub cost_micros: u64,
-}
-
-impl ResourceCost {
-    pub(super) fn for_node(node: &NodeSpec, minimum: Self) -> Result<Self, RuntimeError> {
-        let invalid =
-            |field: &str| RuntimeError::InvalidInput(format!("invalid {field} for {}", node.id));
-        let amount = |field: &str| match node.metadata.get(field) {
-            None => Ok(0),
-            Some(OrchestrationValue::Integer(value)) => {
-                u64::try_from(*value).map_err(|_| invalid(field))
-            }
-            _ => Err(invalid(field)),
-        };
-        let calls = u32::try_from(amount("parrot.budget.external_calls")?)
-            .map_err(|_| invalid("external_calls"))?;
-        Ok(Self {
-            bytes: amount("parrot.budget.bytes")?.max(minimum.bytes),
-            external_calls: calls.max(minimum.external_calls),
-            cost_micros: amount("parrot.budget.cost_micros")?.max(minimum.cost_micros),
-        })
-    }
+pub(super) fn for_node(
+    node: &NodeSpec,
+    minimum: ResourceCost,
+) -> Result<ResourceCost, RuntimeError> {
+    let invalid =
+        |field: &str| RuntimeError::InvalidInput(format!("invalid {field} for {}", node.id));
+    let amount = |field: &str| match node.metadata.get(field) {
+        None => Ok(0),
+        Some(OrchestrationValue::Integer(value)) => {
+            u64::try_from(*value).map_err(|_| invalid(field))
+        }
+        _ => Err(invalid(field)),
+    };
+    let calls = u32::try_from(amount("parrot.budget.external_calls")?)
+        .map_err(|_| invalid("external_calls"))?;
+    Ok(ResourceCost {
+        bytes: amount("parrot.budget.bytes")?.max(minimum.bytes),
+        external_calls: calls.max(minimum.external_calls),
+        cost_micros: amount("parrot.budget.cost_micros")?.max(minimum.cost_micros),
+    })
 }
 
 #[derive(Clone)]
@@ -156,6 +149,7 @@ impl WaveBudget {
         &mut self,
         ctx: &mut NodeContext,
         cost: ResourceCost,
+        delegated: bool,
     ) -> Result<(), RuntimeError> {
         let current = self.ledger.checkpoint(ctx.budget.consumed_steps).budget;
         let mut next = current.clone();
@@ -175,13 +169,13 @@ impl WaveBudget {
         let concurrency = ctx.budget.active_concurrency;
         ctx.budget = current;
         ctx.budget.active_concurrency = concurrency;
-        if cost.bytes > 0 {
+        if delegated || cost.bytes > 0 {
             ctx.budget.max_bytes = next.consumed_bytes;
         }
-        if cost.external_calls > 0 {
+        if delegated || cost.external_calls > 0 {
             ctx.budget.max_external_calls = next.consumed_external_calls;
         }
-        if cost.cost_micros > 0 {
+        if delegated || cost.cost_micros > 0 {
             ctx.budget.max_cost_micros = next.consumed_cost_micros;
         }
         if cost == ResourceCost::default() {

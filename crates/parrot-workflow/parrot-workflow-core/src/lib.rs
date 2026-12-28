@@ -254,6 +254,9 @@ pub enum SubflowStatus {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubflowRecord {
+    /// Charged together with the terminal output. Legacy records lack a receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<parrot_orchestration_core::ResourceCost>,
     pub parent_run_id: String,
     pub parent_node_id: String,
     pub child_run_id: String,
@@ -285,7 +288,11 @@ pub enum SubflowCompletionCommand {
 
 #[async_trait]
 pub trait SubflowStore: Send + Sync {
-    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String>;
+    /// Only the creator may start the child. Existing records are replayed or reconciled.
+    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String>;
+    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {
+        self.claim_start(record).await.map(|(record, _)| record)
+    }
     async fn update(&self, record: SubflowRecord) -> Result<(), String>;
     async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String>;
 
@@ -310,11 +317,11 @@ pub trait SubflowStore: Send + Sync {
             .get(&child_run_id)
             .await?
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if matches!(
-            record.status,
-            SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
-        ) {
-            return Ok(());
+        if record.status != SubflowStatus::Running {
+            if record.status == status && record.result == result && record.error == error {
+                return Ok(());
+            }
+            return Err("conflicting terminal subflow command".into());
         }
         record.status = status;
         record.result = result;
@@ -330,18 +337,26 @@ pub struct MemorySubflowStore {
 
 #[async_trait]
 impl SubflowStore for MemorySubflowStore {
-    async fn admit(&self, record: SubflowRecord) -> Result<SubflowRecord, String> {
+    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
+        if record.status != SubflowStatus::Running
+            || record.result.is_some()
+            || record.error.is_some()
+            || record.usage.is_some()
+        {
+            return Err("invalid initial subflow state".into());
+        }
         let mut records = self.records.write().await;
         if let Some(existing) = records.get(&record.child_run_id) {
-            if existing.parent_run_id != record.parent_run_id
+            if existing.parent_budget_version != record.parent_budget_version
+                || existing.parent_run_id != record.parent_run_id
                 || existing.parent_node_id != record.parent_node_id
             {
                 return Err("subflow parent identity conflict".into());
             }
-            return Ok(existing.clone());
+            return Ok((existing.clone(), false));
         }
         records.insert(record.child_run_id.clone(), record.clone());
-        Ok(record)
+        Ok((record, true))
     }
 
     async fn update(&self, record: SubflowRecord) -> Result<(), String> {
@@ -349,7 +364,8 @@ impl SubflowStore for MemorySubflowStore {
         let existing = records
             .get_mut(&record.child_run_id)
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if existing.parent_run_id != record.parent_run_id
+        if existing.parent_budget_version != record.parent_budget_version
+            || existing.parent_run_id != record.parent_run_id
             || existing.parent_node_id != record.parent_node_id
         {
             return Err("subflow parent identity conflict".into());
@@ -1135,6 +1151,7 @@ mod tests {
     async fn subflow_store_is_idempotent_and_updates_terminal_result() {
         let store = MemorySubflowStore::default();
         let record = SubflowRecord {
+            usage: None,
             parent_run_id: "parent".into(),
             parent_node_id: "child".into(),
             child_run_id: "parent/subflow/child".into(),
@@ -1156,6 +1173,13 @@ mod tests {
             .apply_completion(SubflowCompletionCommand::Completed {
                 child_run_id: "parent/subflow/child".into(),
                 result: OrchestrationValue::text("ignored duplicate"),
+            })
+            .await
+            .unwrap_err();
+        store
+            .apply_completion(SubflowCompletionCommand::Completed {
+                child_run_id: "parent/subflow/child".into(),
+                result: OrchestrationValue::text("done"),
             })
             .await
             .unwrap();

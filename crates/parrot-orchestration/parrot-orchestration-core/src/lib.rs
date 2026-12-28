@@ -50,6 +50,14 @@ impl CapabilitySet {
     }
 }
 
+/// A reservation or settled charge for a node or nested run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResourceCost {
+    pub bytes: u64,
+    pub external_calls: u32,
+    pub cost_micros: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BudgetSnapshot {
     pub max_steps: u32,
