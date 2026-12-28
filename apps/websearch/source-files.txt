@@ -392,7 +392,9 @@
 644 crates/parrot-cpp-tls/src/lib.rs
 644 crates/parrot-cpp-tls/src/outbox.rs
 644 crates/parrot-decision/parrot-decision-core/Cargo.toml
+644 crates/parrot-decision/parrot-decision-core/src/compiled.rs
 644 crates/parrot-decision/parrot-decision-core/src/lib.rs
+644 crates/parrot-decision/parrot-decision-core/src/publication.rs
 644 crates/parrot-decision/parrot-decision-runtime/Cargo.toml
 644 crates/parrot-decision/parrot-decision-runtime/src/durable_audit.rs
 644 crates/parrot-decision/parrot-decision-runtime/src/durable_temporal.rs

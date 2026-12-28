@@ -13,6 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
+mod compiled;
+mod publication;
+pub use compiled::CompiledRuleSet;
+use publication::PolicyEntry;
+pub use publication::{PolicyExample, VerifiedPolicy};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Predicate {
@@ -1027,6 +1032,8 @@ pub enum RolloutTarget {
     Tenant(String),
     Application(String),
     Percentage(u8),
+    /// Explicit (tenant, application) pairs.
+    Allowlist(std::collections::BTreeSet<(String, String)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1943,7 +1950,8 @@ pub struct RegisteredPolicy {
 
 #[derive(Clone, Default)]
 pub struct DecisionPolicyRegistry {
-    policies: Arc<RwLock<BTreeMap<(String, String), RegisteredPolicy>>>,
+    policies: Arc<RwLock<BTreeMap<(String, String), PolicyEntry>>>,
+    require_examples: bool,
     kill_switches: Arc<RwLock<std::collections::BTreeSet<String>>>,
 }
 
@@ -1962,12 +1970,27 @@ impl DecisionPolicyRegistry {
         schemas: &SchemaRegistry,
     ) -> Result<RegisteredPolicy, DecisionError> {
         let digest = rules.canonical_digest_with_registry(schemas)?;
-        let policy = RegisteredPolicy {
-            rules: rules.clone(),
-            status,
-            digest,
-        };
-        let key = (rules.id, rules.version);
+        self.publish(
+            RegisteredPolicy {
+                rules,
+                status,
+                digest,
+            },
+            None,
+        )
+    }
+
+    fn publish(
+        &self,
+        policy: RegisteredPolicy,
+        verified: Option<VerifiedPolicy>,
+    ) -> Result<RegisteredPolicy, DecisionError> {
+        if self.require_examples && verified.is_none() {
+            return Err(DecisionError::PolicyConflict(
+                "production registration requires verified examples".into(),
+            ));
+        }
+        let key = (policy.rules.id.clone(), policy.rules.version.clone());
         let mut policies = self
             .policies
             .write()
@@ -1978,25 +2001,30 @@ impl DecisionPolicyRegistry {
                 key.0, key.1
             )));
         }
-        if status == PolicyStatus::Active {
-            for existing in policies
-                .values_mut()
-                .filter(|existing| existing.rules.id == policy.rules.id)
-            {
-                if existing.status == PolicyStatus::Active {
+        if policy.status == PolicyStatus::Active {
+            for entry in policies.values_mut() {
+                let existing = &mut entry.registration;
+                if existing.rules.id == policy.rules.id && existing.status == PolicyStatus::Active {
                     existing.status = PolicyStatus::Retired;
                 }
             }
         }
-        policies.insert(key, policy.clone());
+        policies.insert(
+            key,
+            PolicyEntry {
+                registration: policy.clone(),
+                verified,
+            },
+        );
         Ok(policy)
     }
 
     pub fn get(&self, policy_id: &str, version: &str) -> Option<RegisteredPolicy> {
-        self.policies
-            .read()
-            .ok()
-            .and_then(|policies| policies.get(&(policy_id.into(), version.into())).cloned())
+        self.policies.read().ok().and_then(|policies| {
+            policies
+                .get(&(policy_id.into(), version.into()))
+                .map(|entry| entry.registration.clone())
+        })
     }
 
     pub fn active(&self, policy_id: &str) -> Option<RegisteredPolicy> {
@@ -2007,6 +2035,7 @@ impl DecisionPolicyRegistry {
         self.policies.read().ok().and_then(|policies| {
             policies
                 .values()
+                .map(|entry| &entry.registration)
                 .find(|policy| {
                     policy.rules.id == policy_id && policy.status == PolicyStatus::Active
                 })
@@ -2028,10 +2057,16 @@ impl DecisionPolicyRegistry {
         let target = policies
             .get_mut(&key)
             .ok_or_else(|| DecisionError::PolicyNotFound(format!("{policy_id}@{version}")))?;
-        target.status = status;
-        let updated = target.clone();
+        if self.require_examples && target.verified.is_none() {
+            return Err(DecisionError::PolicyConflict(
+                "missing policy evidence".into(),
+            ));
+        }
+        target.registration.status = status;
+        let updated = target.registration.clone();
         if status == PolicyStatus::Active {
-            for policy in policies.values_mut() {
+            for entry in policies.values_mut() {
+                let policy = &mut entry.registration;
                 if policy.rules.id == policy_id
                     && policy.rules.version != version
                     && policy.status == PolicyStatus::Active
@@ -2084,6 +2119,14 @@ impl DecisionPolicyRegistry {
         application_id: &str,
         rollout: &PolicyRollout,
     ) -> Result<PolicySelection, DecisionError> {
+        if tenant_id.trim().is_empty()
+            || application_id.trim().is_empty()
+            || matches!(rollout.target, RolloutTarget::Percentage(101..))
+        {
+            return Err(DecisionError::PolicyConflict(
+                "invalid rollout scope or percentage".into(),
+            ));
+        }
         if rollout.policy_id != policy_id {
             return Err(DecisionError::PolicyNotFound(policy_id.into()));
         }
@@ -2113,6 +2156,9 @@ impl DecisionPolicyRegistry {
             RolloutTarget::Tenant(target) => target == tenant_id,
             RolloutTarget::Application(target) => target == application_id,
             RolloutTarget::Percentage(percent) => bucket < *percent,
+            RolloutTarget::Allowlist(entries) => {
+                entries.contains(&(tenant_id.to_owned(), application_id.to_owned()))
+            }
         };
         if !eligible {
             let active = self
@@ -2684,12 +2730,6 @@ impl RuleSet {
         schemas: &SchemaRegistry,
     ) -> Result<DecisionResult, DecisionError> {
         self.validate_with_registry(schemas)?;
-        if max_predicate_nodes == 0 || max_predicate_depth == 0 {
-            return Err(DecisionError::PredicateBudgetExceeded);
-        }
-        schemas
-            .validate(&self.input_schema, input)
-            .map_err(|error| DecisionError::InvalidInput(error.to_string()))?;
         let mut rules = self.rules.iter().collect::<Vec<_>>();
         if !matches!(strategy, ConflictStrategy::FirstMatch) {
             rules.sort_by(|left, right| {
@@ -2704,20 +2744,46 @@ impl RuleSet {
                     .then(left.id.cmp(&right.id))
             });
         }
-        let mut evaluated_rules = Vec::with_capacity(rules.len());
+        self.evaluate_ordered(
+            input,
+            strategy,
+            schemas,
+            (max_predicate_nodes, max_predicate_depth),
+            rules.into_iter().enumerate(),
+            |_, rule, remaining| {
+                Ok(predicate_matches_budget(
+                    &rule.predicate,
+                    input,
+                    0,
+                    remaining,
+                    max_predicate_depth,
+                )? == Some(true))
+            },
+        )
+    }
+
+    fn evaluate_ordered<'a>(
+        &'a self,
+        input: &OrchestrationValue,
+        strategy: ConflictStrategy,
+        schemas: &SchemaRegistry,
+        budget: (usize, usize),
+        order: impl ExactSizeIterator<Item = (usize, &'a Rule)>,
+        matches_rule: impl Fn(usize, &Rule, &mut usize) -> Result<bool, DecisionError>,
+    ) -> Result<DecisionResult, DecisionError> {
+        let (mut remaining_nodes, depth) = budget;
+        if remaining_nodes == 0 || depth == 0 {
+            return Err(DecisionError::PredicateBudgetExceeded);
+        }
+        schemas
+            .validate(&self.input_schema, input)
+            .map_err(|e| DecisionError::InvalidInput(e.to_string()))?;
+        let mut evaluated_rules = Vec::with_capacity(order.len());
         let mut matched = Vec::new();
         let mut output = None;
-        let mut remaining_nodes = max_predicate_nodes;
-        for rule in &rules {
+        for (i, rule) in order {
             evaluated_rules.push(rule.id.clone());
-            if predicate_matches_budget(
-                &rule.predicate,
-                input,
-                0,
-                &mut remaining_nodes,
-                max_predicate_depth,
-            )? == Some(true)
-            {
+            if matches_rule(i, rule, &mut remaining_nodes)? {
                 matched.push(RuleMatch {
                     rule_id: rule.id.clone(),
                     priority: rule.priority,

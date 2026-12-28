@@ -105,9 +105,61 @@ async fn decision_table_cache_and_replay_share_frozen_order_schema() {
             .output,
         good
     );
-    let registered = DecisionPolicyRegistry::default()
-        .register_with_registry(rules.clone(), PolicyStatus::Active, &schemas)
+    use parrot_decision_core::{
+        DecisionExplanation, DecisionResult, PolicyExample, PolicyRollout, RolloutTarget, RuleMatch,
+    };
+    let registry = DecisionPolicyRegistry::production();
+    let expected = DecisionResult {
+        output: good.clone(),
+        explanation: DecisionExplanation {
+            evaluated_rules: vec!["paid".into()],
+            matched: vec![RuleMatch {
+                rule_id: "paid".into(),
+                priority: 1,
+            }],
+            policy_version: "v1".into(),
+        },
+    };
+    let mut sample = PolicyExample {
+        id: "paid-order".into(),
+        input: bad.clone(),
+        expected,
+    };
+    assert!(registry
+        .register_verified(
+            rules.clone(),
+            PolicyStatus::Active,
+            strategy,
+            &schemas,
+            std::slice::from_ref(&sample)
+        )
+        .is_err());
+    assert!(registry.active("orders").is_none());
+    sample.input = good.clone();
+    let registered = registry
+        .register_verified(
+            rules.clone(),
+            PolicyStatus::Active,
+            strategy,
+            &schemas,
+            &[sample],
+        )
         .unwrap();
+    let rollout = PolicyRollout {
+        policy_id: "orders".into(),
+        version: "v1".into(),
+        target: RolloutTarget::Tenant("shop".into()),
+        salt: "x".into(),
+    };
+    let selection = registry
+        .select("orders", "shop", "checkout", &rollout)
+        .unwrap();
+    let receipt = registry
+        .admit_verified("shop", "checkout", &rollout, &selection)
+        .unwrap();
+    let approved = DecisionNodeExecutor::from_verified(&receipt);
+    assert_eq!(approved.evaluate(&good).unwrap(), record.result);
+    assert!(approved.evaluate(&bad).is_err());
     let audit = DecisionAuditRecord::from_evaluation_with_registry(
         "shop",
         "trace",

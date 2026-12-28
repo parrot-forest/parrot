@@ -1504,7 +1504,8 @@ fn audit_record_from_payload(
 pub struct DecisionNodeExecutor {
     schemas: Arc<SchemaRegistry>,
     rules: Arc<RuleSet>,
-    policy_digest: String,
+    compiled: parrot_decision_core::CompiledRuleSet,
+    verified_strategy: Option<ConflictStrategy>,
     metrics: Option<Arc<DecisionMetrics>>,
     strategy: ConflictStrategy,
     include_explanation: bool,
@@ -1520,16 +1521,42 @@ impl DecisionNodeExecutor {
         rules: RuleSet,
         schemas: Arc<SchemaRegistry>,
     ) -> Result<Self, parrot_decision_core::DecisionError> {
-        let policy_digest = rules.canonical_digest_with_registry(&schemas)?;
-        Ok(Self {
+        let compiled = parrot_decision_core::CompiledRuleSet::compile(rules, &schemas)?;
+        Ok(Self::build(compiled, schemas, None))
+    }
+
+    pub fn from_verified(policy: &parrot_decision_core::VerifiedPolicy) -> Self {
+        Self::build(
+            policy.compiled().clone(),
+            policy.schemas().clone(),
+            Some(policy.strategy()),
+        )
+    }
+
+    fn build(
+        compiled: parrot_decision_core::CompiledRuleSet,
+        schemas: Arc<SchemaRegistry>,
+        verified_strategy: Option<ConflictStrategy>,
+    ) -> Self {
+        Self {
             schemas,
-            rules: Arc::new(rules),
-            policy_digest,
+            rules: compiled.rules().clone(),
+            compiled,
+            verified_strategy,
             metrics: None,
-            strategy: ConflictStrategy::HighestPriority,
+            strategy: verified_strategy.unwrap_or(ConflictStrategy::HighestPriority),
             include_explanation: false,
             probability_backend: None,
-        })
+        }
+    }
+
+    fn check_strategy(&self) -> Result<(), parrot_decision_core::DecisionError> {
+        if self.verified_strategy.is_some_and(|s| self.strategy != s) {
+            return Err(parrot_decision_core::DecisionError::PolicyConflict(
+                "strategy differs from approved policy".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Constructs an application node from a declarative decision table. The
@@ -1572,8 +1599,9 @@ impl DecisionNodeExecutor {
         input: &parrot_orchestration_core::OrchestrationValue,
     ) -> Result<DecisionResult, parrot_decision_core::DecisionError> {
         let evaluate = || {
-            self.rules
-                .evaluate_registered(input, self.strategy, 4096, 128, &self.schemas)
+            self.check_strategy()?;
+            self.compiled
+                .evaluate(input, self.strategy, 4096, 128, &self.schemas)
         };
         let Some(metrics) = &self.metrics else {
             return evaluate();
@@ -1653,6 +1681,7 @@ impl DecisionNodeExecutor {
         input: &DecisionInput,
         snapshot: Option<&FactSnapshot>,
     ) -> Result<DecisionCacheKey, parrot_decision_core::DecisionError> {
+        self.check_strategy()?;
         input.validate_registered(&self.rules.input_schema, &self.schemas)?;
         if let Some(snapshot) = snapshot {
             if snapshot.tenant_id != input.context.tenant_id {
@@ -1666,7 +1695,7 @@ impl DecisionNodeExecutor {
             tenant_id: input.context.tenant_id.clone(),
             policy_id: self.rules.id.clone(),
             policy_version: self.rules.version.clone(),
-            input_digest: input.evaluation_digest(&self.policy_digest, self.strategy)?,
+            input_digest: input.evaluation_digest(self.compiled.digest(), self.strategy)?,
             snapshot_digest: snapshot.map(|s| s.digest.clone()),
         })
     }
@@ -1805,6 +1834,12 @@ impl NodeExecutor for DecisionNodeExecutor {
             .map_err(|error| {
                 parrot_orchestration_runtime::RuntimeError::InvalidInput(error.to_string())
             })?;
+        if self.verified_strategy.is_some() {
+            self.check_strategy().map_err(|e| {
+                parrot_orchestration_runtime::RuntimeError::InvalidInput(e.to_string())
+            })?;
+            return Ok(Some(Arc::new(self.clone())));
+        }
         Ok(Some(Arc::new(Self {
             schemas,
             ..self.clone()

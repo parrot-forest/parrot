@@ -109,7 +109,7 @@ impl DecisionNodeExecutor {
                 deadline_unix_ms: context.deadline_unix_ms,
                 budget: context.budget.clone(),
                 idempotency_key: Some(identity),
-                replay_digest: Some(self.policy_digest.clone()),
+                replay_digest: Some(self.compiled.digest().to_owned()),
             },
         ))
     }
