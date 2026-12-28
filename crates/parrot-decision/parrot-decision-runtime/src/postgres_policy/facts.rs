@@ -29,8 +29,8 @@ struct BoundSelection {
 /// A recovered decision never queries a live provider. Inputs are the exact
 /// values projected by the application, not a merge of arbitrary fact fields.
 pub struct PinnedDecision {
-    pinned: PinnedPolicy,
-    data: Data,
+    pub(super) pinned: PinnedPolicy,
+    pub(super) data: Data,
 }
 impl PinnedDecision {
     pub fn event(&self) -> &DecisionPolicySelected {
@@ -112,7 +112,7 @@ impl PostgresPolicyStore {
     }
 
     pub async fn fact_snapshot(&self, id: &str) -> Result<Option<FactSnapshot>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let value = self.read_snapshot(&mut tx, id).await?;
         tx.commit().await?;
         Ok(value)

@@ -14,8 +14,10 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 mod facts;
+mod shared_cache;
 use facts::FactMode;
 pub use facts::PinnedDecision;
+pub use shared_cache::{CacheRead, CacheResource, PostgresDecisionCache, PostgresFactProvider};
 
 /// Apply as a migration. Grant workers SELECT and selection INSERT. Grant
 /// publishers INSERT and head UPDATE, never UPDATE on immutable rows.
@@ -43,6 +45,19 @@ create table if not exists decision_fact_snapshots(
  digest text not null, body bytea not null,
  primary key(tenant,application,snapshot_id)
 );
+create table if not exists decision_cache_access(
+ scope text not null, access_key bytea not null, revision bigint not null check(revision>0),
+ enabled boolean not null, recorded_at timestamptz not null default clock_timestamp(),
+ primary key(scope,access_key,revision)
+);
+create table if not exists decision_shared_cache(
+ scope text not null, access_key bytea not null, entry_key bytea not null,
+ revision bigint not null, deployment bigint not null, expires_ms bigint not null,
+ body bytea not null, tag bytea not null check(octet_length(tag)=32),
+ primary key(scope,access_key,entry_key),
+ foreign key(scope,access_key,revision) references decision_cache_access(scope,access_key,revision)
+);
+create index if not exists decision_shared_cache_expiry on decision_shared_cache(scope,expires_ms);
 "#;
 
 #[derive(Debug, Error)]
@@ -55,6 +70,8 @@ pub enum PolicyStoreError {
     Untrusted,
     #[error("policy is disabled")]
     Disabled,
+    #[error("shared cache access denied or revoked")]
+    Denied,
     #[error("policy not deployed")]
     Missing,
     #[error("policy storage unavailable")]
@@ -163,6 +180,16 @@ pub struct PostgresPolicyStore {
 }
 
 impl PostgresPolicyStore {
+    // A lock can block behind a deployment or revocation. The statement
+    // after it must see that commit even on repeatable-read connections.
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
     pub fn new(
         pool: PgPool,
         tenant: &str,
@@ -316,7 +343,7 @@ impl PostgresPolicyStore {
                 return Err(Invalid);
             }
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin().await?;
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,37))")
             .bind(&self.scope)
             .execute(&mut *tx)
@@ -397,7 +424,7 @@ impl PostgresPolicyStore {
 
     /// Return the latest verified plan, including the emergency stop flag.
     pub async fn current(&self) -> Result<PolicyDeployment> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let head = self.head(&mut tx).await?;
         tx.commit().await?;
         Ok(head)
@@ -423,11 +450,23 @@ impl PostgresPolicyStore {
         create: bool,
         mode: FactMode<'_>,
     ) -> Result<(PinnedPolicy, Option<facts::Data>)> {
+        let mut tx = self.begin().await?;
+        let result = self.resolve_in(&mut tx, run, create, mode).await?;
+        tx.commit().await.map_err(|_| Unknown(run.into()))?;
+        Ok(result)
+    }
+
+    async fn resolve_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run: &str,
+        create: bool,
+        mode: FactMode<'_>,
+    ) -> Result<(PinnedPolicy, Option<facts::Data>)> {
         if !valid(run) {
             return Err(Invalid);
         }
-        let mut tx = self.pool.begin().await?;
-        let head = self.head(&mut tx).await?;
+        let head = self.head(tx).await?;
         if head.disabled {
             return Err(Disabled);
         }
@@ -436,7 +475,7 @@ impl PostgresPolicyStore {
         )
         .bind(&self.scope)
         .bind(run)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let (plan, saved) = match row {
             Some(row) => {
@@ -447,7 +486,7 @@ impl PostgresPolicyStore {
                 let plan = if rev == head.revision {
                     head
                 } else {
-                    self.load_plan(&mut tx, rev).await?
+                    self.load_plan(tx, rev).await?
                 };
                 (plan, Some(row.try_get::<Vec<u8>, _>("body")?))
             }
@@ -460,10 +499,7 @@ impl PostgresPolicyStore {
         let mut packages = Vec::with_capacity(2);
         for (version, binding) in &plan.versions {
             if binding.status == PolicyStatus::Active || version == &plan.rollout.version {
-                packages.push((
-                    binding.status,
-                    self.package(&mut tx, version, binding).await?,
-                ));
+                packages.push((binding.status, self.package(tx, version, binding).await?));
             }
         }
         // Cache the compiled evaluator only. Re-read and verify persisted
@@ -499,9 +535,7 @@ impl PostgresPolicyStore {
             package_sha256,
         };
         let pinned = PinnedPolicy { event, policy };
-        let (body, data) = self
-            .bind_facts(&mut tx, &pinned, mode, saved.as_deref())
-            .await?;
+        let (body, data) = self.bind_facts(tx, &pinned, mode, saved.as_deref()).await?;
         if let Some(bytes) = saved {
             if body != bytes {
                 return Err(Invalid);
@@ -515,18 +549,17 @@ impl PostgresPolicyStore {
             .bind(run)
             .bind(plan.revision)
             .bind(&body)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
             if n == 0 {
                 let winner:(i64,Vec<u8>)=sqlx::query_as("select revision,body from decision_policy_selected where scope=$1 and run_id=$2")
-                    .bind(&self.scope).bind(run).fetch_one(&mut *tx).await?;
+                    .bind(&self.scope).bind(run).fetch_one(&mut **tx).await?;
                 if winner != (plan.revision, body) {
                     return Err(Conflict);
                 }
             }
         }
-        tx.commit().await.map_err(|_| Unknown(run.into()))?;
         Ok((pinned, data))
     }
 }
