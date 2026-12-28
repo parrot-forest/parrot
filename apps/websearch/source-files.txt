@@ -460,6 +460,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/mcp_fact.rs
 644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/mcp_fact/recovery.rs
+644 crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/recovery.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-core/src/capability.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/event.rs
