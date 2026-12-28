@@ -115,6 +115,81 @@ async fn pending_child_keeps_reservation_until_metered_resolution() {
 }
 
 struct Interrupt(tokio::sync::Notify);
+
+#[tokio::test]
+async fn missing_parallel_receipt_identifies_original_operation_without_redispatch() {
+    struct Payment {
+        calls: AtomicUsize,
+        started: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl NodeExecutor for Payment {
+        fn interrupted_operation_id(&self, node: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some(format!("payment-{}", node.id))
+        }
+        async fn execute(&self, node: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if node.id == "b" {
+                self.started.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(NodeOutcome::Completed {
+                output: V::text(&node.id),
+                state_patch: None,
+            })
+        }
+        async fn recover_attempt(
+            &self,
+            node: &NodeSpec,
+            _: &NodeContext,
+        ) -> Result<Option<NodeOutcome>, RuntimeError> {
+            Ok((node.id == "a").then(|| NodeOutcome::Completed {
+                output: V::text("a"),
+                state_patch: None,
+            }))
+        }
+    }
+    let payment = Arc::new(Payment {
+        calls: AtomicUsize::new(0),
+        started: tokio::sync::Notify::new(),
+    });
+    let make = || {
+        InlineRuntime::new(
+            "app",
+            "rt",
+            graph("ok", Policy::MarkUnknown),
+            NodeRegistry::default().with_executor("probe", payment.clone()),
+        )
+        .unwrap()
+    };
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let cancel = CancellationHandle::new();
+    {
+        let rt = make();
+        tokio::select! {
+            result = rt.run_with_checkpoint_store("payments", V::Null, &cancel, true, store.clone()) => panic!("{result:?}"),
+            _ = payment.started.notified() => {},
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => panic!("payment stalled"),
+        }
+    }
+    let cp = store.load("payments").await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 2);
+    assert_eq!(cp.active_nodes[0].node.id, "a");
+    for _ in 0..2 {
+        let err = make()
+            .resume_from_checkpoint(cp.clone(), &cancel, true, store.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Unknown { node, operation_id, .. }
+            if node == "b" && operation_id == "payment-b"),
+            "{err:?}"
+        );
+        assert_eq!(store.load("payments").await.unwrap().unwrap(), cp);
+        assert_eq!(payment.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[async_trait::async_trait]
 impl NodeExecutor for Interrupt {
     async fn execute(&self, node: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {

@@ -52,10 +52,12 @@ pub trait DispatchQueue: Send + Sync {
     ) -> Result<(), DurableError>;
 }
 
-pub(super) fn uncertain(ctx: &NodeContext) -> RuntimeError {
+pub(super) fn uncertain(ctx: &NodeContext, binding: Option<&OperationBinding>) -> RuntimeError {
     RuntimeError::Unknown {
         node: ctx.node_id.clone(),
-        operation_id: format!("{}:in-flight", ctx.run_id),
+        operation_id: binding
+            .map(|b| b.operation_id.clone())
+            .unwrap_or_else(|| format!("{}:in-flight", ctx.run_id)),
         reason: "cannot confirm durable node dispatch or receipt".into(),
     }
 }
@@ -94,6 +96,7 @@ impl InlineRuntime {
 pub(super) struct BoundDispatch<'a> {
     queue: &'a dyn DispatchQueue,
     ticket: &'a DispatchTicket,
+    binding: Option<&'a OperationBinding>,
     revision: u64,
     fence: u64,
 }
@@ -110,13 +113,18 @@ impl<'a> BoundDispatch<'a> {
         else {
             return Ok(None);
         };
+        let binding = budget.ledger.operations.get(&ctx.step_id);
         if ctx.attempt != ticket.attempt {
-            return Err(uncertain(ctx));
+            return Err(uncertain(ctx, binding));
         }
-        let queue = store.store.dispatch_queue().ok_or_else(|| uncertain(ctx))?;
+        let queue = store
+            .store
+            .dispatch_queue()
+            .ok_or_else(|| uncertain(ctx, binding))?;
         Ok(Some(Self {
             queue,
             ticket,
+            binding,
             revision: budget.revision,
             fence: cp.fencing_token,
         }))
@@ -126,7 +134,7 @@ impl<'a> BoundDispatch<'a> {
         self.queue
             .claim(ctx, self.ticket, self.revision, self.fence)
             .await
-            .map_err(|_| uncertain(ctx))
+            .map_err(|_| uncertain(ctx, self.binding))
     }
 
     pub async fn finish(
@@ -174,7 +182,7 @@ impl<'a> BoundDispatch<'a> {
                 },
             )
             .await
-            .map_err(|_| uncertain(ctx))?;
+            .map_err(|_| uncertain(ctx, self.binding))?;
         Ok((usage, steps))
     }
 }
@@ -208,7 +216,7 @@ impl InlineRuntime {
                     && budget.ledger.child_reservations.remove(&ctx.step_id)
                         != Some((saved.reserved, saved.child_steps))
                 {
-                    return Err(uncertain(ctx));
+                    return Err(uncertain(ctx, budget.ledger.operations.get(&ctx.step_id)));
                 }
                 budget.settle(
                     &node.id,
@@ -241,7 +249,7 @@ impl InlineRuntime {
                 && budget.ledger.child_reservations.get(&ctx.step_id)
                     != Some(&(saved.reserved, saved.child_steps))
             {
-                return Err(uncertain(ctx));
+                return Err(uncertain(ctx, budget.ledger.operations.get(&ctx.step_id)));
             }
             jobs.push((node.clone(), base.clone(), ctx.clone()));
             prepared.push(wave::Allocation {

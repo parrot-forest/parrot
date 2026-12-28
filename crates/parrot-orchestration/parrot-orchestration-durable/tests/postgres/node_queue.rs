@@ -9,6 +9,10 @@ struct ReceiptNode {
 }
 #[async_trait::async_trait]
 impl NodeExecutor for ReceiptNode {
+    fn interrupted_operation_id(&self, node: &NodeSpec, _: &NodeContext) -> Option<String> {
+        Some(format!("payment-{}", node.id))
+    }
+
     fn reservation(
         &self,
         _: &NodeSpec,
@@ -210,8 +214,9 @@ async fn process_recovery(bounded: bool) {
         if exit >= 84 {
             assert!(
                 matches!(
-                    report.status,
-                    RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+                    &report.status,
+                    RecoveryStatus::Runtime(RuntimeError::Unknown { node, operation_id, .. })
+                        if node == "step-b" && operation_id == "payment-step-b"
                 ),
                 "{:?}",
                 report.status
@@ -229,8 +234,9 @@ async fn process_recovery(bounded: bool) {
         if exit == 81 {
             assert!(
                 matches!(
-                    report.status,
-                    RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+                    &report.status,
+                    RecoveryStatus::Runtime(RuntimeError::Unknown { node, operation_id, .. })
+                        if node == "step" && operation_id == "payment-step"
                 ),
                 "{:?}",
                 report.status

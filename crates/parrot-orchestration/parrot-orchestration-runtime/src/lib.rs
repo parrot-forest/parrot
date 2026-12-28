@@ -6930,6 +6930,9 @@ impl InlineRuntime {
                 .as_ref()
                 .and_then(|a| a.operations.get(&ctx.step_id));
             retry::bind(&active.node, ctx, executor.as_ref(), saved, true)?;
+            // Once the original intent is verified, identify the specific
+            // missing receipt even when earlier siblings already completed.
+            let missing_receipt = || node_queue::uncertain(ctx, saved);
             let state = if let Some(ticket) = cp
                 .admission
                 .as_ref()
@@ -6939,12 +6942,17 @@ impl InlineRuntime {
                     || ticket.position as usize != outcomes.len()
                     || !self.uses_local_receipts()
                 {
-                    return Err(unknown());
+                    return Err(missing_receipt());
                 }
-                let queue = store.and_then(|s| s.dispatch_queue()).ok_or_else(unknown)?;
+                let queue = store
+                    .and_then(|s| s.dispatch_queue())
+                    .ok_or_else(missing_receipt)?;
                 Some((
                     ticket,
-                    queue.state(ctx, ticket).await.map_err(|_| unknown())?,
+                    queue
+                        .state(ctx, ticket)
+                        .await
+                        .map_err(|_| missing_receipt())?,
                 ))
             } else {
                 None
@@ -6953,7 +6961,7 @@ impl InlineRuntime {
                 failure
             } else if let Some((ticket, DispatchState::Queued)) = &state {
                 if ticket.settled {
-                    return Err(unknown());
+                    return Err(missing_receipt());
                 }
                 queued.push((outcomes.len(), (*ticket).clone()));
                 NodeOutcome::Unknown {
@@ -6970,8 +6978,8 @@ impl InlineRuntime {
                     None if self.dispatcher.local_receipts() => executor
                         .recover_attempt(&active.node, ctx)
                         .await?
-                        .ok_or_else(unknown)?,
-                    None => return Err(unknown()),
+                        .ok_or_else(missing_receipt)?,
+                    None => return Err(missing_receipt()),
                 }
             };
             outcomes.push(Ok((active.node.clone(), ctx.clone(), outcome, executor)));
@@ -7208,7 +7216,9 @@ impl InlineRuntime {
                                     .active_nodes
                                     .iter()
                                     .position(|item| item.context.step_id == ctx.step_id)
-                                    .ok_or_else(|| node_queue::uncertain(ctx))?;
+                                    .ok_or_else(|| {
+                                        node_queue::uncertain(ctx, a.operations.get(&ctx.step_id))
+                                    })?;
                                 a.dispatch_queue.insert(
                                     ctx.step_id.clone(),
                                     DispatchTicket {
