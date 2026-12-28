@@ -191,6 +191,53 @@ def actor(args, env, root, index):
     return dict(roles=roles, crash_exit=71, ledger_entries=1, replayed_sequences=[1])
 
 
+def actor_receipt(args, env, root, index):
+    """Restart the journal between actor death and offline settlement."""
+    cases = ["lost-reply", "partial-success", "partial-cancel", "partial-failed"]
+    case = cases[(index // 2) % len(cases)]
+    origin = index % 2 == 0
+    cmd = [args.exe, "--exact", "tests::actor_federation_child", "--nocapture"]
+    store = {**env, "PARROT_ACTOR_STORE_ROOT": str(root / "journal")}
+    ledger = root / "operation-ledger"
+    roles = {}
+
+    def execute(action, address, away, extra=None, **settings):
+        lines = []
+        role = "business-" + action
+        roles[action] = run(args, env, address, "PARROT_ACTOR_STORE",
+                            {"PARROT_ACTOR_HANDOFF_ROLE": role,
+                             "PARROT_ACTOR_BUSINESS_RUN": case, **settings},
+                            "tests::durable_replay_child", "ACTOR_FINISHED " + role,
+                            away, extra, lines)
+        return lines
+
+    exit_code = 72 if case == "lost-reply" else 73
+    with service(cmd, store, root / "store.log", "STORE_READY") as address:
+        target = {**env, "PARROT_ACTOR_STORE": address,
+                  "PARROT_ACTOR_FEDERATION_READY": str(root / "ready"),
+                  "PARROT_ACTOR_FEDERATION_LEDGER": str(ledger)}
+        with service(cmd, target, root / "actor.log", "ACTOR_READY", exit_code) as actor_address:
+            lines = execute("dispatch", address, origin, {"PARROT_ACTOR_ENDPOINT": actor_address})
+            stale, = [int(s.split()[1]) for s in lines if s.startswith("STALE_VERSION ")]
+
+    # Only synthetic test receipts enter this isolated worker. No actor endpoint
+    # is available to recovery or verification, even on the dispatch host.
+    path, = [*root.glob("actor-tell-v1-*"), *root.glob("*.receipt")]
+    raw = path.read_bytes()
+    proof = json.loads(raw)
+    if case == "lost-reply":
+        proof = [path.name, proof]
+    with service(cmd, store, root / "restart.log", "STORE_READY") as address:
+        execute("recover", address, not origin, PARROT_ACTOR_BUSINESS_PROOF=json.dumps(proof))
+    with service(cmd, store, root / "verify.log", "STORE_READY") as address:
+        lines = execute("verify", address, origin, PARROT_ACTOR_STALE_VERSION=str(stale))
+        final, = [int(s.split()[1]) for s in lines if s.startswith("FINAL_VERSION ")]
+    if final <= stale or path.read_bytes() != raw:
+        raise RuntimeError("checkpoint did not advance or the business ledger changed")
+    return dict(run=case, roles=roles, crash_exit=exit_code, stale_version=stale,
+                final_version=final, ledger_sha256=hashlib.sha256(raw).hexdigest())
+
+
 def fsm(args, env, root, index):
     fault, code = ("after-commit", 72) if index % 4 < 2 else ("before-compute", 71)
     origin = index % 2 == 0
@@ -254,7 +301,7 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit", "temporal", "actor", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -270,7 +317,8 @@ def main():
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
                        "temporal": (temporal, AUDIT),
-                       "actor": (actor, ACTOR), "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
+                       "actor": (actor, ACTOR), "actor-receipt": (actor_receipt, ACTOR),
+                       "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
     if args.case in ("audit", "temporal", "fsm", "mcp"):
         contract = None
         if args.service_bin is None or (manifest == AUDIT and not args.local_bin):

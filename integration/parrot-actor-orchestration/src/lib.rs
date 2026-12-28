@@ -40,6 +40,8 @@ mod tests {
     use std::time::Duration;
 
     const TARGET_ID: &str = "parrot-actor-federation-target";
+    #[path = "handoff.rs"]
+    mod receipts;
 
     #[derive(Clone)]
     struct DurableService {
@@ -156,7 +158,10 @@ mod tests {
         async fn handle(&self, request: ActorNodeRequest) -> ActorResult<ActorNodeResponse> {
             if request.idempotency_key.starts_with("actor-tell-v1-") {
                 let root = self.ledger.parent().unwrap();
-                let journal = tell_journal(root);
+                let journal = match std::env::var("PARROT_ACTOR_STORE") {
+                    Ok(endpoint) => receipts::tell(receipts::client(endpoint)),
+                    Err(_) => tell_journal(root),
+                };
                 let claim = journal
                     .claim(&request)
                     .await
@@ -1135,6 +1140,9 @@ mod tests {
     }
 
     async fn handoff(role: &str) {
+        if let Some(action) = role.strip_prefix("business-") {
+            return receipts::run(action).await;
+        }
         use parrot_orchestration_core::NodeOutcome;
         let endpoint = std::env::var("PARROT_ACTOR_ENDPOINT").unwrap();
         let journal_at = |addr: String| {
@@ -1193,6 +1201,19 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_federation_child() {
+        if let Some(root) = std::env::var_os("PARROT_ACTOR_STORE_ROOT") {
+            let store = Arc::new(FileDurableServiceStore::new_scoped(root, &scope()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            println!("STORE_READY {}", listener.local_addr().unwrap());
+            std::io::stdout().flush().unwrap();
+            serve_tcp(
+                listener,
+                Arc::new(StoreBackedDurableService::new(store, scope())),
+            )
+            .await
+            .unwrap();
+            return;
+        }
         let (Some(ready), Some(ledger)) = (
             std::env::var_os("PARROT_ACTOR_FEDERATION_READY"),
             std::env::var_os("PARROT_ACTOR_FEDERATION_LEDGER"),
@@ -1201,7 +1222,9 @@ mod tests {
         };
         let ledger = PathBuf::from(ledger);
         let root = ledger.parent().unwrap();
-        let state = if std::env::var_os("PARROT_ACTOR_HANDOFF").is_some() {
+        let state = if let Ok(endpoint) = std::env::var("PARROT_ACTOR_STORE") {
+            ActorStreamJournal::new(receipts::client(endpoint))
+        } else if std::env::var_os("PARROT_ACTOR_HANDOFF").is_some() {
             let store = Arc::new(FileDurableServiceStore::new_scoped(
                 root.join("stream-store"),
                 &scope(),

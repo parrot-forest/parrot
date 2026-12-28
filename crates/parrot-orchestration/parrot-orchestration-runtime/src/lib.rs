@@ -4958,7 +4958,8 @@ impl InlineRuntime {
                 "run budget exceeds flow policy or has invalid consumption".into(),
             ));
         }
-        self.run_internal(
+        // Bound caller stack usage when a durable run is nested in an RPC worker.
+        Box::pin(self.run_internal(
             run_id.into(),
             input,
             cancellation,
@@ -4969,7 +4970,7 @@ impl InlineRuntime {
             Some(budget),
             Some(context),
             None,
-        )
+        ))
         .await
         .map(|(result, _)| result)
     }
@@ -5119,7 +5120,8 @@ impl InlineRuntime {
             .clone()
             .unwrap_or_else(|| checkpoint.state.value.clone());
         let context = merge_checkpoint_context(&checkpoint, context_override);
-        self.run_internal(
+        // Keep the scheduler out of nested receipt recovery futures.
+        Box::pin(self.run_internal(
             checkpoint.run_id.clone(),
             input,
             cancellation,
@@ -5130,7 +5132,7 @@ impl InlineRuntime {
             None,
             Some(context),
             None,
-        )
+        ))
         .await
         .map(|(result, _)| Some(result))
     }
