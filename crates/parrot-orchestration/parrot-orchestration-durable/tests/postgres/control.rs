@@ -170,6 +170,120 @@ async fn wait_for(db: &PostgresAtomicDurableStore, status: CheckpointStatus) -> 
 }
 
 #[tokio::test]
+async fn deployment_change_cannot_consume_paused_resume_command() {
+    use parrot_orchestration_core::{NodeRetryPolicy, SideEffectClass};
+    use parrot_orchestration_runtime::{DeploymentCatalog, NodeContract, RuntimeError};
+    let Some(db) = store().await else { return };
+    let other = remote(&db).await;
+    let build = |name: &str| {
+        let mut flow = runtime(&db).flow().clone();
+        flow.nodes[0] = flow.nodes[0]
+            .clone()
+            .with_retry_policy(NodeRetryPolicy {
+                effect: Some(SideEffectClass::Pure),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut catalog = DeploymentCatalog::default();
+        catalog
+            .register_executor(
+                "work",
+                "1",
+                NodeContract {
+                    implementation_id: name.into(),
+                    input_schema: flow.input_schema.clone(),
+                    output_schema: flow.output_schema.clone(),
+                    config_schema: SchemaDescriptor::native("config", 1, SchemaKind::Null).unwrap(),
+                    effect: SideEffectClass::Pure,
+                    execution: ExecutionProfile::Inline,
+                    required_capabilities: Default::default(),
+                },
+                Arc::new(ReplaceNode),
+            )
+            .unwrap();
+        catalog.register_flow(&flow).unwrap();
+        InlineRuntime::new(
+            &db.namespace().application_id,
+            "runtime",
+            flow,
+            catalog.into_registry(),
+        )
+        .unwrap()
+    };
+    let owner = PostgresRunSupervisor::new(
+        db.pool().clone(),
+        "tenant-a",
+        build("original"),
+        policy("first"),
+    )
+    .unwrap();
+    let local = CancellationHandle::new();
+    local.pause();
+    let stop = CancellationHandle::new();
+    let run = owner.start(
+        "run-1",
+        OrchestrationValue::text("test"),
+        BudgetSnapshot::new(10, 30000),
+        context(),
+        &local,
+        &stop,
+    );
+    let (result, cp) = tokio::join!(run, async {
+        let cp = wait_for(&other, CheckpointStatus::Paused).await;
+        stop.cancel();
+        cp
+    });
+    assert!(matches!(result, RecoveryStatus::Stopped));
+    assert!(cp.admission.as_ref().unwrap().deployment_digest.is_some());
+    let revision = cp.checkpoint_version;
+    let cmd = request(
+        "resume",
+        RunCommand::Resume {
+            run_id: "run-1".into(),
+        },
+    );
+    let receipt = other
+        .submit_control("flow", 1, revision, &cmd)
+        .await
+        .unwrap();
+    let live = CancellationHandle::new();
+    for (name, rt) in [
+        ("changed", build("replacement")),
+        ("unversioned", runtime(&db)),
+        ("correct", build("original")),
+    ] {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let mut next =
+            PostgresRunSupervisor::new(other.pool().clone(), "tenant-a", rt, policy(name)).unwrap();
+        let reports = next.recover_page(&live).await.unwrap();
+        assert_eq!(reports.len(), 1, "{name}");
+        let after = db.load("run-1").await.unwrap().unwrap();
+        if name == "correct" {
+            assert!(
+                matches!(reports[0].status, RecoveryStatus::Completed(_)),
+                "{reports:?}"
+            );
+            assert!(after.completed);
+            assert_eq!(after.steps, 1);
+            assert_eq!(after.output, Some(OrchestrationValue::text("test")));
+        } else {
+            assert!(
+                matches!(&reports[0].status,RecoveryStatus::Runtime(RuntimeError::InvalidInput(reason)) if reason.contains("deployment mismatch")),
+                "{reports:?}"
+            );
+            assert_eq!(after, cp);
+            assert_eq!(
+                other
+                    .submit_control("flow", 1, revision, &cmd)
+                    .await
+                    .unwrap(),
+                receipt
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn paused_handoff_only_wakes_for_durable_signal() {
     for cancelling in [false, true] {
         let Some(db) = store().await else { return };

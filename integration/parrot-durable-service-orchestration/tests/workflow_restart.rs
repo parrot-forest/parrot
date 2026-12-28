@@ -1,42 +1,82 @@
 //! Each phase runs in a fresh process, sharing only the durable directory.
 use parrot_orchestration_core::{
-    EventKind, ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec,
-    OrchestrationValue as Value, SchemaDescriptor, SchemaKind, SchemaSource, TransitionCondition,
-    TransitionSpec,
+    EventKind, ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeContext, NodeOutcome,
+    NodeRetryPolicy, NodeSpec, OrchestrationValue as Value, SchemaDescriptor, SchemaKind,
+    SchemaSource, SideEffectClass as Effect, TransitionCondition, TransitionSpec,
 };
 use parrot_orchestration_durable::{
     FileCheckpointStore, FileExternalEventInbox, FileIdempotencyStore,
 };
-use parrot_orchestration_runtime::{CheckpointStatus, CheckpointStore, ReplaceNode, RuntimeError};
+use parrot_orchestration_runtime::{
+    CheckpointStatus, CheckpointStore, DeploymentCatalog, NodeContract, NodeError, NodeExecutor,
+    ReplaceNode, RuntimeError,
+};
 use parrot_workflow_core::{
     ExternalEvent, ExternalEventClaim, ExternalEventInbox, WorkflowDefinition, ACTIVITY, WAIT_EVENT,
 };
-use parrot_workflow_runtime::{workflow_registry, WorkflowRuntime};
+use parrot_workflow_runtime::{ActivityNode, WaitEventNode, WorkflowRuntime};
 use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::Arc};
 
 const RUN: &str = "order-17";
 const PHASE: &str = "PARROT_TEST_WORKFLOW_PHASE";
 const ROOT: &str = "PARROT_TEST_WORKFLOW_ROOT";
 
-fn orders() -> WorkflowRuntime {
+struct Ship(std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl NodeExecutor for Ship {
+    fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
+        Some(format!("{}:ship", ctx.run_id))
+    }
+
+    async fn execute(&self, node: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+        assert_eq!(ctx.input, Value::text("settled"));
+        let cp = FileCheckpointStore::new(&self.0)
+            .load(&ctx.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let admission = cp.admission.unwrap();
+        assert!(admission.deployment_digest.is_some());
+        let op = self.interrupted_operation_id(node, &ctx).unwrap();
+        assert_eq!(admission.operations[&ctx.step_id].operation_id, op);
+        let mut file = fs::File::create_new(self.0.join("shipment")).expect("duplicate shipment");
+        std::io::Write::write_all(&mut file, op.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        ReplaceNode.execute(node, ctx).await
+    }
+}
+
+fn orders(root: &Path, changed: bool) -> WorkflowRuntime {
     let schema = || SchemaDescriptor {
         id: "order".into(),
         version: 1,
         source: SchemaSource::Native,
         kind: SchemaKind::Any,
     };
-    let node = |id: &str, kind: &str, config| NodeSpec {
-        id: id.into(),
-        kind: kind.into(),
-        version: "1".into(),
-        input_schema: schema(),
-        output_schema: schema(),
-        config,
-        execution: ExecutionProfile::Inline,
-        timeout_ms: None,
-        max_attempts: 1,
-        required_capabilities: Default::default(),
-        metadata: Default::default(),
+    let node = |id: &str, kind: &str, config| {
+        NodeSpec {
+            id: id.into(),
+            kind: kind.into(),
+            version: if id == "ship" { "2" } else { "1" }.into(),
+            input_schema: schema(),
+            output_schema: schema(),
+            config,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: None,
+            max_attempts: 1,
+            required_capabilities: Default::default(),
+            metadata: Default::default(),
+        }
+        .with_retry_policy(NodeRetryPolicy {
+            effect: Some(match id {
+                "ship" => Effect::ExternalWrite,
+                "payment" => Effect::ExternalRead,
+                _ => Effect::Pure,
+            }),
+            ..Default::default()
+        })
+        .unwrap()
     };
     let wait = Value::Map(BTreeMap::from([
         ("event_type".into(), Value::text("paid")),
@@ -87,11 +127,55 @@ fn orders() -> WorkflowRuntime {
         subflows: vec![],
         compensation: BTreeMap::new(),
     };
-    WorkflowRuntime::new(definition, workflow_registry(Arc::new(ReplaceNode))).unwrap()
+    let mut catalog = DeploymentCatalog::default();
+    let contract = |name: &str, kind, effect| NodeContract {
+        implementation_id: name.into(),
+        config_schema: SchemaDescriptor::native("config", 1, kind).unwrap(),
+        input_schema: schema(),
+        output_schema: schema(),
+        execution: ExecutionProfile::Inline,
+        required_capabilities: Default::default(),
+        effect,
+    };
+    catalog
+        .register_executor(
+            ACTIVITY,
+            "1",
+            contract("identity", SchemaKind::Null, Effect::Pure),
+            Arc::new(ActivityNode::new(Arc::new(ReplaceNode))),
+        )
+        .unwrap();
+    catalog
+        .register_executor(
+            ACTIVITY,
+            "2",
+            contract(
+                if changed { "changed" } else { "ship" },
+                SchemaKind::Null,
+                Effect::ExternalWrite,
+            ),
+            Arc::new(ActivityNode::new(Arc::new(Ship(root.to_path_buf())))),
+        )
+        .unwrap();
+    catalog
+        .register_executor(
+            WAIT_EVENT,
+            "1",
+            contract("payment", SchemaKind::Map, Effect::ExternalRead),
+            Arc::new(WaitEventNode {
+                event_type: "paid".into(),
+                correlation_key: RUN.into(),
+                inbox: None,
+            }),
+        )
+        .unwrap();
+    catalog.register_flow(&definition.lower().unwrap()).unwrap();
+    WorkflowRuntime::new(definition, catalog.into_registry()).unwrap()
 }
 
 async fn execute_phase(root: &Path, phase: &str) {
-    let workflow = orders();
+    let changed = phase.starts_with("changed");
+    let workflow = orders(root, changed);
     let checkpoints = Arc::new(FileCheckpointStore::new(root));
     let keys = Arc::new(FileIdempotencyStore::new(root));
     let inbox = FileExternalEventInbox::new(root);
@@ -153,8 +237,22 @@ async fn execute_phase(root: &Path, phase: &str) {
             checkpoints.clone(),
             keys,
         )
-        .await
-        .unwrap();
+        .await;
+    if changed {
+        assert!(
+            matches!(result,Err(RuntimeError::InvalidInput(ref reason)) if reason.contains("deployment mismatch")),
+            "{result:?}"
+        );
+        assert_eq!(before.completed, phase == "changed-after");
+        assert_eq!(root.join("shipment").exists(), before.completed);
+        assert_eq!(checkpoints.load(RUN).await.unwrap(), Some(before));
+        return;
+    }
+    let result = result.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("shipment")).unwrap(),
+        format!("{RUN}:ship")
+    );
     assert_eq!(
         result.output,
         Value::List(vec![Value::text("pending"), Value::text("settled")])
@@ -210,7 +308,15 @@ async fn order_survives_lost_ack_and_process_restart() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    for phase in ["start", "payment", "commit", "recover", "recover"] {
+    for phase in [
+        "start",
+        "payment",
+        "changed-before",
+        "commit",
+        "changed-after",
+        "recover",
+        "recover",
+    ] {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "order_survives_lost_ack_and_process_restart"])
             .env(ROOT, root.path())

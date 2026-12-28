@@ -181,6 +181,10 @@ pub enum FlowError {
     EmptyNodeId,
     #[error("node kind must not be empty")]
     EmptyNodeKind,
+    #[error("node {0} requires a nonempty version")]
+    EmptyNodeVersion(String),
+    #[error("node {0} timeout must be positive")]
+    ZeroTimeout(String),
     #[error("node {0} must allow at least one attempt")]
     ZeroAttempts(String),
     #[error("node {node} has invalid retry policy: {reason}")]
@@ -232,6 +236,12 @@ impl FlowDefinition {
             }
             if node.kind.trim().is_empty() {
                 return Err(FlowError::EmptyNodeKind);
+            }
+            if node.version.trim().is_empty() {
+                return Err(FlowError::EmptyNodeVersion(node.id.clone()));
+            }
+            if node.timeout_ms == Some(0) {
+                return Err(FlowError::ZeroTimeout(node.id.clone()));
             }
             if node.max_attempts == 0 {
                 return Err(FlowError::ZeroAttempts(node.id.clone()));

@@ -14,6 +14,8 @@ pub use authority::{
     AuthorityError, CapabilityAuthority, MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
 };
 mod command_journal;
+mod deployment;
+pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
 pub use commit::OutboxProjection;
 use commit::{CheckpointWriter, RunEvents};
@@ -2610,6 +2612,7 @@ async fn persist_checkpoint(
 
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
+    catalog: Option<Arc<DeploymentCatalog>>,
     executors: Arc<HashMap<String, Arc<dyn NodeExecutor>>>,
     commands: Option<Arc<dyn ApplicationCommandHandler>>,
 }
@@ -2638,6 +2641,11 @@ impl NodeRegistry {
         executor: Arc<dyn NodeExecutor>,
     ) -> Result<(), RuntimeError> {
         let kind = kind.into();
+        if self.catalog.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "use the deployment catalog to register versions".into(),
+            ));
+        }
         if self.executors.contains_key(&kind) {
             return Err(RuntimeError::NodeFailed {
                 node: kind,
@@ -2650,6 +2658,7 @@ impl NodeRegistry {
 
     /// Install or replace a binding when assembling a registry, for example
     /// to replace an inline timer with a durable one. Use `register` to reject duplicates.
+    /// Unversioned bindings never override a deployment catalog.
     pub fn with_executor(
         mut self,
         kind: impl Into<String>,
@@ -4244,6 +4253,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    deployment_digest: Option<[u8; 32]>,
     outbox_projection: Option<Arc<dyn OutboxProjection>>,
     authority: Option<Arc<dyn CapabilityAuthority>>,
     start_digest: Option<[u8; 32]>,
@@ -4270,12 +4280,16 @@ impl InlineRuntime {
         if flow.entry_nodes().is_empty() {
             return Err(RuntimeError::NoEntry);
         }
+        let application_id = application_id.into();
+        let runtime_id = runtime_id.into();
+        let deployment_digest = registry.deployment_digest(&application_id, &runtime_id, &flow)?;
         Ok(Self {
+            deployment_digest,
             start_digest: None,
             authority: None,
             outbox_projection: None,
-            application_id: application_id.into(),
-            runtime_id: runtime_id.into(),
+            application_id,
+            runtime_id,
             flow: Arc::new(flow),
             registry,
             schemas: Arc::default(),
@@ -4298,6 +4312,9 @@ impl InlineRuntime {
     ) -> Result<Self, RuntimeError> {
         self.schemas = schemas;
         self.admit_schemas()?;
+        if let Some(catalog) = &mut self.registry.catalog {
+            Arc::make_mut(catalog).bind_schemas(self.schemas.clone())?;
+        }
         for executor in Arc::make_mut(&mut self.registry.executors).values_mut() {
             if let Some(bound) = executor.bind_schemas(self.schemas.clone())? {
                 *executor = bound;
@@ -4322,9 +4339,7 @@ impl InlineRuntime {
             ));
         }
         for node in &flow.nodes {
-            if self.registry.get(&node.kind).is_none() {
-                return Err(RuntimeError::MissingExecutor(node.kind.clone()));
-            }
+            self.registry.executor_for(node)?;
             if let Some(name) = node
                 .required_capabilities
                 .names
@@ -4338,6 +4353,11 @@ impl InlineRuntime {
             }
         }
         let runtime = Self {
+            deployment_digest: self.registry.deployment_digest(
+                &self.application_id,
+                &self.runtime_id,
+                &flow,
+            )?,
             flow: Arc::new(flow),
             ..self.clone()
         };
@@ -4377,6 +4397,7 @@ impl InlineRuntime {
             }
         }
         for node in &flow.nodes {
+            self.admit_config(node)?;
             resources::for_node(node, ResourceCost::default())?;
         }
         for schema in [&flow.input_schema, &flow.state_schema, &flow.output_schema]
@@ -4406,6 +4427,7 @@ impl InlineRuntime {
 
     /// Check against the deployment, never a validator or policy in stored data.
     pub fn validate_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+        self.check_deployment(cp)?;
         if let Some((saved, tenant)) = cp.admission.as_ref().and_then(|a| {
             a.context
                 .capabilities
@@ -4883,6 +4905,7 @@ impl InlineRuntime {
         cp: &RunCheckpoint,
         include_stops: bool,
     ) -> Result<Option<(String, ResolutionProof)>, RuntimeError> {
+        self.validate_checkpoint(cp)?;
         if cp.flow_id != self.flow.id || cp.flow_version != self.flow.version || cp.completed {
             return Err(RuntimeError::InvalidInput(
                 "resolution flow mismatch".into(),
@@ -4910,10 +4933,7 @@ impl InlineRuntime {
                     "resolution context mismatch".into(),
                 ));
             }
-            let executor = self
-                .registry
-                .get(&active.node.kind)
-                .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            let executor = self.registry.executor_for(&active.node)?;
             let proof = executor
                 .resolution_proof(&active.node, ctx, operation)
                 .await?;
@@ -5080,6 +5100,7 @@ impl InlineRuntime {
         let atomic = checkpoint_store
             .as_ref()
             .is_some_and(|store| store.atomic_store().is_some());
+        self.require_checkpoint_for_writes(checkpoint_store.is_some())?;
         if self.outbox_projection.is_some() && !atomic {
             return Err(RuntimeError::InvalidInput(
                 "outbox projection requires an atomic checkpoint store".into(),
@@ -5239,6 +5260,7 @@ impl InlineRuntime {
                 ..context_overrides.clone()
             },
         );
+        admission.deployment_digest = self.deployment_digest;
         admission.start_digest = initial_checkpoint
             .as_ref()
             .and_then(|cp| cp.admission.as_ref()?.start_digest)
@@ -5368,10 +5390,7 @@ impl InlineRuntime {
                     message: "resolution operation id does not match active checkpoint node".into(),
                 })?;
             let active = active_nodes.remove(active_index);
-            let executor = self
-                .registry
-                .get(&active.node.kind)
-                .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            let executor = self.registry.executor_for(&active.node)?;
             let mismatch = || RuntimeError::NodeFailed {
                 node: active.node.id.clone(),
                 message: "missing or mismatched application receipt".into(),
@@ -6015,10 +6034,7 @@ impl InlineRuntime {
                     self.schemas
                         .validate(&node.input_schema, &input)
                         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-                    let executor = self
-                        .registry
-                        .get(&node.kind)
-                        .ok_or_else(|| RuntimeError::MissingExecutor(node.kind.clone()))?;
+                    let executor = self.registry.executor_for(node)?;
                     let step = steps + jobs.len() as u32 + 1;
                     let context = NodeContext {
                         application_id: self.application_id.clone(),
@@ -6061,6 +6077,20 @@ impl InlineRuntime {
                         },
                         deadline_unix_ms: run_deadline_unix_ms,
                     };
+                    jobs.push((node.clone(), executor, context));
+                }
+
+                let width = if parallel { available as usize } else { 1 };
+                if parallel {
+                    for batch in jobs.chunks_mut(width) {
+                        let active = resources.active_concurrency + batch.len() as u32;
+                        for (_, _, context) in batch {
+                            context.budget.active_concurrency = active;
+                        }
+                    }
+                }
+                self.stage_operations(&jobs, &mut admission)?;
+                for (node, _, context) in &jobs {
                     self.record(
                         &mut events,
                         OrchestrationEvent {
@@ -6069,7 +6099,7 @@ impl InlineRuntime {
                             step_id: Some(context.step_id.clone()),
                             node_id: Some(node.id.clone()),
                             kind: EventKind::NodeScheduled,
-                            payload: Some(input),
+                            payload: Some(context.input.clone()),
                         },
                     )
                     .await?;
@@ -6085,17 +6115,6 @@ impl InlineRuntime {
                         },
                     )
                     .await?;
-                    jobs.push((node.clone(), executor, context));
-                }
-
-                let width = if parallel { available as usize } else { 1 };
-                if parallel {
-                    for batch in jobs.chunks_mut(width) {
-                        let active = resources.active_concurrency + batch.len() as u32;
-                        for (_, _, context) in batch {
-                            context.budget.active_concurrency = active;
-                        }
-                    }
                 }
                 let durable = if let Some(store) = &checkpoint_store {
                     let active_nodes = jobs
@@ -6135,7 +6154,7 @@ impl InlineRuntime {
                     ledger: admission,
                     revision: checkpoint_revision,
                     durable,
-                    dirty: false,
+                    dirty: self.deployment_digest.is_some(),
                     staged_steps: Vec::new(),
                 };
                 let mut outcomes = Vec::with_capacity(jobs.len());
@@ -6633,10 +6652,7 @@ impl InlineRuntime {
             {
                 return Err(unknown());
             }
-            let executor = self
-                .registry
-                .get(&active.node.kind)
-                .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            let executor = self.registry.executor_for(&active.node)?;
             let saved = cp
                 .admission
                 .as_ref()
@@ -7417,6 +7433,7 @@ mod tests {
 
     mod capability_tests;
     mod commit_tests;
+    mod deployment_tests;
     mod retry_tests;
 
     struct FailingEventStore;

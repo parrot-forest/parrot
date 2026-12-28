@@ -24,6 +24,9 @@ pub struct RunAdmission {
     /// Parallel to checkpoint.pending for graphs with explicit edge priorities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_routes: Option<BTreeMap<String, Vec<PendingRoute>>>,
+    /// Application, runtime, graph and referenced executor contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_digest: Option<[u8; 32]>,
 }
 
 impl RunAdmission {
@@ -183,6 +186,7 @@ fn child_limit(node: &NodeSpec) -> Result<Option<u32>, RuntimeError> {
 
 #[derive(Clone)]
 pub(super) struct RunBudget {
+    pub deployment_digest: Option<[u8; 32]>,
     pub child_reservations: BTreeMap<String, (ResourceCost, u32)>,
     pub operations: BTreeMap<String, OperationBinding>,
     pub start_digest: Option<[u8; 32]>,
@@ -261,6 +265,7 @@ impl RunBudget {
 
     pub fn new(budget: BudgetSnapshot, start: Instant, context: RunContextOverrides) -> Self {
         Self {
+            deployment_digest: None,
             child_reservations: Default::default(),
             operations: BTreeMap::new(),
             start_digest: None,
@@ -280,6 +285,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            deployment_digest: self.deployment_digest,
             pending_routes: None,
             child_reservations: self.child_reservations.clone(),
             operations: self.operations.clone(),

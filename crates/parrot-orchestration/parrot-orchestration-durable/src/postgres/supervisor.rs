@@ -366,6 +366,9 @@ impl PostgresRunSupervisor {
             {
                 return RecoveryStatus::Storage(DurableError::Conflict);
             }
+            if let Err(error) = self.runtime.validate_checkpoint(&cp) {
+                return RecoveryStatus::Runtime(error);
+            }
             let pending = match db.pending_control(fence).await {
                 Ok(signal) => signal,
                 Err(e) => return RecoveryStatus::Storage(e),
@@ -676,6 +679,9 @@ impl PostgresRunSupervisor {
             OrchestrationValue::text(format!("{identity:x}")),
         );
         let verify = |child: &RunCheckpoint| -> Result<(), DurableError> {
+            self.runtime
+                .validate_checkpoint(child)
+                .map_err(|_| DurableError::Conflict)?;
             let admission = child.admission.as_ref().ok_or(DurableError::Conflict)?;
             let used = &admission.budget;
             if child.run_id != child_id
