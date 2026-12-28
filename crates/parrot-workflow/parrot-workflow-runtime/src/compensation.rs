@@ -22,6 +22,187 @@ pub struct CompensationRunner {
     state_store: Option<Arc<dyn CompensationStateStore>>,
 }
 
+fn policy(node: &NodeSpec) -> Result<CompensationFailurePolicy, String> {
+    use CompensationFailurePolicy::*;
+    match &node.config {
+        OrchestrationValue::Text(v) if v == "stop" => Ok(Stop),
+        OrchestrationValue::Text(v) if v == "continue" => Ok(Continue),
+        OrchestrationValue::Text(v) if v == "manual" => Ok(ManualIntervention),
+        _ => Err("invalid compensation policy".into()),
+    }
+}
+
+fn original(ctx: &NodeContext) -> Result<String, String> {
+    if let OrchestrationValue::Map(data) = &ctx.input {
+        if let (Some(OrchestrationValue::Text(source)), Some(OrchestrationValue::Text(message))) =
+            (data.get("node_id"), data.get("message"))
+        {
+            if ctx.node_id == format!("{source}::compensate") {
+                return Ok(message.clone());
+            }
+        }
+    }
+    Err("missing original child failure".into())
+}
+
+fn stopped(message: String) -> NodeOutcome {
+    NodeOutcome::Failed(parrot_orchestration_core::NodeFailure {
+        code: "workflow.subflow.compensated".into(),
+        message,
+        retryable: false,
+    })
+}
+
+fn result_message(cause: &str, failures: &[String], manual: bool) -> String {
+    if failures.is_empty() {
+        return cause.into();
+    }
+    let status = if manual {
+        "manual intervention"
+    } else {
+        "compensation failed"
+    };
+    format!("{cause}; {status}: {}", failures.join(", "))
+}
+
+#[async_trait]
+impl NodeExecutor for CompensationRunner {
+    fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
+        Some(format!("{}:compensation-stack", ctx.step_id))
+    }
+
+    async fn execute(&self, node: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+        self.execute_with_cancel(node, ctx, &CancellationHandle::new())
+            .await
+    }
+
+    async fn execute_with_cancel(
+        &self,
+        node: &NodeSpec,
+        ctx: NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        let cause = original(&ctx).map_err(NodeError::NonRetryable)?;
+        let mode = policy(node).map_err(NodeError::NonRetryable)?;
+        let run = ctx.run_id.clone();
+        if let Some(state) = &self.state_store {
+            match state.get(&run).await.map_err(NodeError::NonRetryable)? {
+                Some(saved) if saved.original_error.as_ref() != Some(&cause) => {
+                    return Err(NodeError::NonRetryable(
+                        "compensation cause conflict".into(),
+                    ))
+                }
+                Some(_) => {}
+                None => state
+                    .save(CompensationRunRecord {
+                        run_id: run.clone(),
+                        original_error: Some(cause.clone()),
+                        status: CompensationRunStatus::Pending,
+                        failures: vec![],
+                        attempted: 0,
+                        updated_unix_ms: now_unix_ms(),
+                    })
+                    .await
+                    .map_err(NodeError::NonRetryable)?,
+            }
+        }
+        let operation_id = format!("{}:compensation-stack", ctx.step_id);
+        match self.run(&run, ctx, cancellation, mode).await {
+            Ok(report) => {
+                let failures = report
+                    .failures
+                    .into_iter()
+                    .map(|f| f.reason)
+                    .collect::<Vec<_>>();
+                Ok(stopped(result_message(
+                    &cause,
+                    &failures,
+                    report.manual_intervention_required,
+                )))
+            }
+            Err(RuntimeError::NodeFailed { node, message })
+                if node != "workflow.compensation.store" =>
+            {
+                Ok(stopped(result_message(&cause, &[message], false)))
+            }
+            Err(RuntimeError::Unknown {
+                operation_id: downstream,
+                reason,
+                ..
+            }) => Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: format!("{downstream}: {reason}"),
+            }),
+            Err(e) => Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        let operation = format!("{}:compensation-stack", ctx.step_id);
+        match self.resolution_proof(node, ctx, &operation).await? {
+            ResolutionProof::Stopped {
+                cause: ResolutionStop::Failed(message),
+                ..
+            } => Ok(Some(stopped(message))),
+            _ => Ok(None),
+        }
+    }
+
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        if operation != format!("{}:compensation-stack", ctx.step_id) {
+            return Err(store_error("compensation operation mismatch".into()));
+        }
+        let Some(state) = &self.state_store else {
+            return Ok(ResolutionProof::Pending);
+        };
+        let Some(saved) = state.get(&ctx.run_id).await.map_err(store_error)? else {
+            return Ok(ResolutionProof::Pending);
+        };
+        let cause = original(ctx).map_err(store_error)?;
+        if saved.run_id != ctx.run_id || saved.original_error.as_ref() != Some(&cause) {
+            return Err(store_error("compensation cause conflict".into()));
+        }
+        if matches!(
+            saved.status,
+            CompensationRunStatus::Running | CompensationRunStatus::Pending
+        ) {
+            return Ok(ResolutionProof::Pending);
+        }
+        let scope = CompensationScope {
+            application_id: ctx.application_id.clone(),
+            runtime_id: ctx.runtime_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            flow_version: ctx.flow_version,
+            run_id: ctx.run_id.clone(),
+            policy: policy(node).map_err(store_error)?,
+        };
+        self.stack
+            .verify_terminal(&scope, &saved)
+            .await
+            .map_err(store_error)?;
+        Ok(ResolutionProof::Stopped {
+            cause: ResolutionStop::Failed(result_message(
+                &cause,
+                &saved.failures,
+                saved.status == CompensationRunStatus::ManualIntervention,
+            )),
+            metering: None,
+        })
+    }
+}
+
 fn store_error(message: String) -> RuntimeError {
     RuntimeError::NodeFailed {
         node: "workflow.compensation.store".into(),
@@ -31,10 +212,11 @@ fn store_error(message: String) -> RuntimeError {
 
 impl CompensationRunner {
     pub fn new(stack: Arc<dyn CompensationStack>, executor: Arc<dyn NodeExecutor>) -> Self {
+        let state_store = stack.state_store();
         Self {
             stack,
             executor,
-            state_store: None,
+            state_store,
         }
     }
 

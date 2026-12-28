@@ -30,6 +30,7 @@ pub enum WorkflowReceipt {
         task: Box<HumanTaskRecord>,
     },
     Subflow(SubflowRecord),
+    Compensation(CompensationRunRecord),
     RunCancelledTask {
         operation_id: String,
         command_id: String,
@@ -41,6 +42,7 @@ impl WorkflowReceipt {
         match self {
             Self::HumanTask { task, .. } => task.result.is_some(),
             Self::RunCancelledTask { .. } => true,
+            Self::Compensation(_) => true,
             Self::Subflow(child) => child.status != SubflowStatus::Running,
         }
     }
@@ -48,6 +50,7 @@ impl WorkflowReceipt {
         match self {
             Self::HumanTask { operation_id, .. } => operation_id,
             Self::RunCancelledTask { operation_id, .. } => operation_id,
+            Self::Compensation(record) => &record.run_id,
             Self::Subflow(child) => &child.child_run_id,
         }
     }
@@ -824,17 +827,26 @@ impl PostgresWorkflowStore {
     ) -> Result<R, String> {
         self.store.check_run(run).map_err(db)?;
         self.change::<Compensation, _>("compensation", run, |row, receipt, _| {
-            if receipt.is_some() {
-                return Err("unexpected compensation receipt".into());
-            }
             let data = row.get_or_insert_with(Compensation::default);
+            if receipt.is_some() && !matches!(receipt,Some(WorkflowReceipt::Compensation(saved)) if data.state.as_ref()==Some(saved)){
+                return Err("compensation receipt mismatch".into());
+            }
             if data.state.as_ref().is_some_and(|s| s.run_id != run) {
                 return Err("wrong compensation run".into());
             }
             if let CompensationLedger::Running { scope, .. } = &data.ledger {
                 self.check_scope(scope)?;
             }
-            apply(data)
+            let result=apply(data)?;
+            if let Some(saved)=&data.state {
+                if matches!(saved.status,CompensationRunStatus::Completed|CompensationRunStatus::Failed|CompensationRunStatus::ManualIntervention){
+                    if let CompensationLedger::Running{scope,..}=&data.ledger{
+                        data.ledger.verify_terminal(scope,saved)?;
+                        *receipt=Some(WorkflowReceipt::Compensation(saved.clone()));
+                    }
+                }
+            }
+            Ok(result)
         })
         .await
     }
@@ -865,6 +877,10 @@ impl PostgresWorkflowStore {
 
 #[async_trait]
 impl CompensationStack for PostgresWorkflowStore {
+    fn state_store(&self) -> Option<Arc<dyn CompensationStateStore>> {
+        Some(Arc::new(self.clone()))
+    }
+
     async fn verify_terminal(
         &self,
         scope: &CompensationScope,

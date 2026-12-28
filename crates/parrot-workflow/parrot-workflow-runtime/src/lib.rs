@@ -162,6 +162,7 @@ impl NodeExecutor for ActivityNode {
         node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
+        self.check_compensation_scope(node, &context)?;
         let result = self.executor.execute(node, context.clone()).await?;
         Ok(self.record_compensation(node, &context, result).await)
     }
@@ -172,6 +173,7 @@ impl NodeExecutor for ActivityNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
+        self.check_compensation_scope(node, &context)?;
         let result = self
             .executor
             .execute_with_cancel(node, context.clone(), cancellation)
@@ -181,6 +183,23 @@ impl NodeExecutor for ActivityNode {
 }
 
 impl ActivityNode {
+    fn check_compensation_scope(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<(), NodeError> {
+        if node
+            .metadata
+            .contains_key("parrot.workflow.auto_compensation")
+            && (self.compensation_stack.is_none() || ctx.tenant_id.trim().is_empty())
+        {
+            return Err(NodeError::NonRetryable(
+                "automatic compensation requires a tenant and a stack".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn compensation_target<'a>(
         &'a self,
         node: &'a NodeSpec,
@@ -1700,8 +1719,20 @@ impl WorkflowRuntime {
 }
 
 pub fn workflow_registry(activity: Arc<dyn NodeExecutor>) -> NodeRegistry {
+    let stack = Arc::new(parrot_workflow_core::MemoryCompensationStack::default());
     NodeRegistry::default()
-        .with_executor(ACTIVITY, Arc::new(ActivityNode::new(activity.clone())))
+        .with_executor(
+            ACTIVITY,
+            Arc::new(ActivityNode::new(activity.clone()).with_compensation_stack(stack.clone())),
+        )
+        .with_executor(
+            parrot_workflow_core::COMPENSATE_STACK,
+            Arc::new(
+                CompensationRunner::new(stack, activity.clone()).with_state_store(Arc::new(
+                    parrot_workflow_core::MemoryCompensationStateStore::default(),
+                )),
+            ),
+        )
         .with_executor(TIMER, Arc::new(TimerNode::default()))
         .with_executor(
             WAIT_EVENT,
@@ -1747,6 +1778,13 @@ pub fn workflow_registry_with_durable_stores(
             inbox: inbox.clone(),
             tasks: human_tasks.clone(),
         }))
+        .with_executor(
+            parrot_workflow_core::COMPENSATE_STACK,
+            Arc::new(CompensationRunner::new(
+                compensation_stack.clone(),
+                activity.clone(),
+            )),
+        )
         .with_executor(
             ACTIVITY,
             Arc::new(
@@ -3462,6 +3500,126 @@ mod tests {
                         cost_micros: 20
                     })
                 );
+            }
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn auto_compensation_only_runs_after_confirmed_child_failure() {
+        use parrot_orchestration_core::{TransitionCondition, TransitionSpec};
+        use parrot_orchestration_runtime::MemoryNode;
+        use parrot_workflow_core::SubflowFailurePolicy;
+        let definition = |id: &str, nodes| WorkflowDefinition {
+            id: id.into(),
+            version: 1,
+            flow: FlowDefinition {
+                id: id.into(),
+                version: 1,
+                input_schema: schema("input"),
+                state_schema: schema("state"),
+                output_schema: schema("output"),
+                nodes,
+                transitions: vec![],
+                policies: ExecutionPolicies::default(),
+            },
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        };
+        use CompensationFailurePolicy::{Continue, ManualIntervention, Stop};
+        for (fail, refund_error, policy) in [
+            (false, false, Stop),
+            (true, false, Continue),
+            (true, true, Continue),
+            (true, true, Stop),
+            (true, true, ManualIntervention),
+        ] {
+            let mut parent = definition(
+                "parent",
+                vec![
+                    node("a", ACTIVITY, OrchestrationValue::Map(Default::default())),
+                    node("b", ACTIVITY, OrchestrationValue::Map(Default::default())),
+                    node("call", SUBFLOW, OrchestrationValue::Null),
+                ],
+            );
+            parent.compensation =
+                BTreeMap::from([("a".into(), "undo-a".into()), ("b".into(), "undo-b".into())]);
+            for (from, to) in [("a", "b"), ("b", "call")] {
+                parent.flow.transitions.push(TransitionSpec {
+                    from: from.into(),
+                    to: to.into(),
+                    condition: TransitionCondition::Always,
+                });
+            }
+            let parent = parent
+                .with_subflow_failure_policy("call", SubflowFailurePolicy::Compensate { policy })
+                .unwrap();
+            let work = MemoryNode::new(move |_| {
+                if fail {
+                    Err("declined".into())
+                } else {
+                    Ok(OrchestrationValue::text("paid"))
+                }
+            });
+            let child = WorkflowRuntime::new(
+                definition(
+                    "child",
+                    vec![node("work", "work", OrchestrationValue::Null)],
+                ),
+                NodeRegistry::default().with_executor("work", Arc::new(work)),
+            )
+            .unwrap();
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = calls.clone();
+            let exec = MemoryNode::new(move |ctx| {
+                log.lock().unwrap().push(ctx.node_id.clone());
+                if ctx.node_id == "undo-b" && refund_error {
+                    return Err("refund rejected".into());
+                }
+                Ok(OrchestrationValue::text(ctx.node_id))
+            });
+            let rt = WorkflowRuntime::new(
+                parent,
+                workflow_registry_with_subflow(Arc::new(exec), Arc::new(child)),
+            )
+            .unwrap();
+            assert!(rt
+                .run("missing-tenant", OrchestrationValue::text("order"))
+                .await
+                .is_err());
+            assert!(calls.lock().unwrap().is_empty());
+            let result = rt
+                .run_with_cancel_and_context(
+                    "parent-1",
+                    OrchestrationValue::text("order"),
+                    &CancellationHandle::new(),
+                    BudgetSnapshot::new(50, 30000),
+                    RunContextOverrides {
+                        tenant_id: "tenant-a".into(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            if fail {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("declined"), "{error}");
+                assert_eq!(error.contains("refund rejected"), refund_error, "{error}");
+                assert_eq!(
+                    error.contains("manual intervention"),
+                    policy == ManualIntervention
+                );
+                let expected = if refund_error && policy != Continue {
+                    vec!["a", "b", "undo-b"]
+                } else {
+                    vec!["a", "b", "undo-b", "undo-a"]
+                };
+                assert_eq!(*calls.lock().unwrap(), expected);
+            } else {
+                assert_eq!(result.unwrap().output, OrchestrationValue::text("paid"));
+                assert_eq!(*calls.lock().unwrap(), vec!["a", "b"]);
             }
         }
     }

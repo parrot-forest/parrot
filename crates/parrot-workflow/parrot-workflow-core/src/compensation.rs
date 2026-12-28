@@ -109,6 +109,12 @@ impl CompensationLedger {
                         scope.policy == CompensationFailurePolicy::ManualIntervention
                             && !failures.is_empty()
                     }
+                    CompensationRunStatus::Failed => {
+                        !failures.is_empty()
+                            && (scope.policy == CompensationFailurePolicy::Stop
+                                || (scope.policy == CompensationFailurePolicy::Continue
+                                    && *confirmed as usize == entries.len()))
+                    }
                     _ => false,
                 } =>
             {

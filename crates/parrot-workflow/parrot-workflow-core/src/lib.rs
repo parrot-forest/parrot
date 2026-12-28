@@ -21,6 +21,7 @@ pub const TIMER: &str = "workflow.timer";
 pub const WAIT_EVENT: &str = "workflow.wait_event";
 pub const HUMAN_TASK: &str = "workflow.human_task";
 pub const SUBFLOW: &str = "workflow.subflow";
+pub const COMPENSATE_STACK: &str = "workflow.compensate_stack";
 pub const COMPENSATION: &str = "workflow.compensation";
 
 /// An external event is durable input to a waiting workflow. `event_id` is
@@ -597,6 +598,11 @@ impl CompensationRegistration {
 
 #[async_trait]
 pub trait CompensationStack: Send + Sync {
+    /// Use the same run-scoped backend for the projection when available.
+    fn state_store(&self) -> Option<Arc<dyn CompensationStateStore>> {
+        None
+    }
+
     async fn verify_terminal(
         &self,
         _scope: &CompensationScope,
@@ -860,6 +866,9 @@ pub enum SubflowFailurePolicy {
     Fail,
     Route {
         node_id: String,
+    },
+    Compensate {
+        policy: compensation::CompensationFailurePolicy,
     },
     Retry {
         max_attempts: u32,
@@ -1160,6 +1169,34 @@ impl WorkflowDefinition {
                 self.flow.nodes.push(next);
             }
         }
+        if let SubflowFailurePolicy::Compensate { policy } = &policy {
+            use compensation::CompensationFailurePolicy::*;
+            let target = format!("{id}::compensate");
+            let schema = parrot_orchestration_core::SchemaDescriptor::any("workflow.failure")
+                .map_err(|e| WorkflowError::Graph(e.to_string()))?;
+            self.flow.nodes.push(NodeSpec {
+                id: target.clone(),
+                kind: COMPENSATE_STACK.into(),
+                version: "1".into(),
+                input_schema: schema.clone(),
+                output_schema: schema,
+                execution: Default::default(),
+                timeout_ms: None,
+                max_attempts: 1,
+                required_capabilities: Default::default(),
+                metadata: Default::default(),
+                config: OrchestrationValue::text(match policy {
+                    Stop => "stop",
+                    Continue => "continue",
+                    ManualIntervention => "manual",
+                }),
+            });
+            self.flow.transitions.push(TransitionSpec {
+                from: id.into(),
+                to: target,
+                condition: TransitionCondition::OnFailure,
+            });
+        }
         if let SubflowFailurePolicy::Route { node_id } = policy {
             if node_id.trim().is_empty() || node_id == id {
                 return Err(WorkflowError::Graph("invalid child failure target".into()));
@@ -1170,7 +1207,7 @@ impl WorkflowDefinition {
                 condition: TransitionCondition::OnFailure,
             });
         }
-        self.lower()?;
+        self.flow = self.lower()?;
         Ok(self)
     }
 
@@ -1351,6 +1388,49 @@ impl WorkflowDefinition {
                         activity_id: source.clone(),
                     });
                 }
+            }
+        }
+        if flow.nodes.iter().any(|node| node.kind == COMPENSATE_STACK) {
+            use parrot_orchestration_core::TransitionCondition;
+            for node in flow
+                .nodes
+                .iter()
+                .filter(|node| node.kind == COMPENSATE_STACK)
+            {
+                let mut incoming = flow.transitions.iter().filter(|edge| edge.to == node.id);
+                if !incoming.next().is_some_and(|edge| {
+                    edge.condition == TransitionCondition::OnFailure
+                        && flow.node(&edge.from).is_some_and(|n| n.kind == SUBFLOW)
+                }) || incoming.next().is_some()
+                    || flow.transitions.iter().any(|edge| edge.from == node.id)
+                    || !matches!(&node.config,OrchestrationValue::Text(p) if matches!(p.as_str(),"stop"|"continue"|"manual"))
+                {
+                    return Err(WorkflowError::Graph(
+                        "invalid compensation failure edge".into(),
+                    ));
+                }
+            }
+            // Stack handlers are called by the runner, never as graph roots.
+            let targets: std::collections::BTreeSet<_> = self.compensation.values().collect();
+            if flow
+                .transitions
+                .iter()
+                .any(|e| targets.contains(&e.from) || targets.contains(&e.to))
+                || flow
+                    .nodes
+                    .iter()
+                    .any(|n| targets.contains(&n.id) && n.kind != COMPENSATION)
+            {
+                return Err(WorkflowError::Graph(
+                    "compensation handler also used as graph node".into(),
+                ));
+            }
+            flow.nodes.retain(|n| !targets.contains(&n.id));
+            for activity in flow.nodes.iter_mut().filter(|n| n.kind == ACTIVITY) {
+                activity.metadata.insert(
+                    "parrot.workflow.auto_compensation".into(),
+                    OrchestrationValue::Integer(1),
+                );
             }
         }
         flow.validate()

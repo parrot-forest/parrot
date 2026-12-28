@@ -203,6 +203,8 @@ impl PostgresRunSupervisor {
                     and e.tenant_id=r.tenant_id and e.run_id=r.run_id
                     and (e.resumable or e.kind='subflow')
                     and ((e.kind='approval' and e.object_id=a#>>'{outcome,Waiting,wait,key}')
+                      or (e.kind='compensation' and e.object_id=r.run_id and a#>>'{node,kind}'='workflow.compensate_stack'
+                          and a->'outcome' ? 'Unknown')
                       or (e.kind='subflow' and e.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}')))))
                   or (r.checkpoint->>'status'='Paused' and exists(
                     select 1 from orchestration_run_commands c where c.application_id=r.application_id

@@ -748,7 +748,13 @@ fn independent_with_policy(
     spec.id = "order".into();
     let mut graph = flow(spec);
     let mut registry = NodeRegistry::default().with_executor(SUBFLOW, Arc::new(parent_node));
-    let policy = if let Some(handler) = handler {
+    let policy = if matches!(
+        policy,
+        Some(parrot_workflow_core::SubflowFailurePolicy::Compensate { .. })
+    ) {
+        registry = registry.with_executor(parrot_workflow_core::COMPENSATE_STACK, handler.unwrap());
+        policy
+    } else if let Some(handler) = handler {
         let mut fallback = review();
         fallback.id = "recover".into();
         fallback.kind = "catch".into();
@@ -800,6 +806,105 @@ fn independent_with_policy(
         supervisor(child_runtime),
         child_db,
     )
+}
+
+#[tokio::test]
+async fn auto_compensation_recovers_pending_refund_without_reissue() {
+    use parrot_orchestration_runtime::{MemoryNode, NodeError};
+    use parrot_workflow_runtime::CompensationRunner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Refund(AtomicUsize, AtomicUsize);
+    #[async_trait::async_trait]
+    impl NodeExecutor for Refund {
+        async fn execute(&self, _: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+            assert_eq!(ctx.input, OrchestrationValue::Integer(1));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NodeOutcome::Unknown {
+                operation_id: "refund-1".into(),
+                reason: "missing acknowledgement".into(),
+            })
+        }
+        async fn recover_attempt(
+            &self,
+            _: &NodeSpec,
+            ctx: &NodeContext,
+        ) -> Result<Option<NodeOutcome>, RuntimeError> {
+            assert_eq!(ctx.step_id, "run-1:compensate:1");
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(NodeOutcome::Completed {
+                output: OrchestrationValue::Null,
+                state_patch: None,
+            }))
+        }
+    }
+    let Some(db) = store().await else { return };
+    let stack = Arc::new(Workflow::new(db.clone()).unwrap());
+    stack.push("run-1", entry(1)).await.unwrap();
+    let refund = Arc::new(Refund::default());
+    let runner = || Arc::new(CompensationRunner::new(stack.clone(), refund.clone()));
+    let deploy = || {
+        independent_with_policy(
+            &db,
+            Some(Arc::new(MemoryNode::new(|_| Err("declined".into())))),
+            Some(runner()),
+            Some(parrot_workflow_core::SubflowFailurePolicy::Compensate {
+                policy: CompensationFailurePolicy::Stop,
+            }),
+        )
+    };
+    let (mut parent, mut worker, _) = deploy();
+    let stop = CancellationHandle::new();
+    start_order(&parent, &stop).await;
+    worker.recover_subflow_page(&stop).await.unwrap();
+    let first = parent.recover_page(&stop).await.unwrap();
+    let checkpoint = db.load("run-1").await.unwrap().unwrap();
+    let CheckpointStatus::Unknown { operation_id, .. } = &checkpoint.status else {
+        panic!("{first:?}")
+    };
+    let fake = parent
+        .resolve(
+            "run-1",
+            checkpoint.checkpoint_version,
+            operation_id.clone(),
+            OrchestrationValue::text("success"),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            fake,
+            RecoveryStatus::Runtime(RuntimeError::NodeFailed { .. })
+        ),
+        "{fake:?}"
+    );
+    assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+    let ctx = checkpoint.active_nodes[0].context.clone();
+    let report = runner()
+        .run("run-1", ctx, &stop, CompensationFailurePolicy::Stop)
+        .await
+        .unwrap();
+    assert_eq!(report.attempted, 1);
+    let saved = CompensationStateStore::get(stack.as_ref(), "run-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.status,
+        parrot_workflow_core::CompensationRunStatus::Completed
+    );
+    assert!(saved.original_error.unwrap().contains("declined"));
+    let (mut next, _, _) = deploy();
+    let result = next.recover_page(&stop).await.unwrap();
+    assert_eq!(result.len(), 1);
+    let done = db.load("run-1").await.unwrap().unwrap();
+    assert!(
+        matches!(&done.status,CheckpointStatus::Failed{error,..} if error.message.contains("declined")),
+        "{result:?}"
+    );
+    assert!(next.recover_page(&stop).await.unwrap().is_empty());
+    assert_eq!(refund.0.load(Ordering::SeqCst), 1);
+    assert_eq!(refund.1.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
