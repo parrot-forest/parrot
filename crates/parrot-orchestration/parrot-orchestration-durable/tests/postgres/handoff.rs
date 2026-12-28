@@ -9,6 +9,26 @@ const RUN: &str = "run-1";
 const OWNER: &str = "same-worker";
 const LONG: u64 = 60_000;
 
+/// Launched only by the controller against its disposable Unix-socket cluster.
+#[tokio::test]
+#[ignore = "requires the isolated actor receipt failover controller"]
+async fn actor_receipt_service() {
+    let url = std::env::var("PARROT_TEST_ACTOR_PG_URL").unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .unwrap();
+    let ns = DurableNamespace::new("actor-federation", "remote-runtime", "tenant-a", "");
+    let store = PostgresAtomicDurableStore::new(pool, ns.clone());
+    store.migrate().await.unwrap();
+    let service = StoreBackedDurableService::new(Arc::new(store), ns);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("STORE_READY {}", listener.local_addr().unwrap());
+    std::io::stdout().flush().unwrap();
+    serve_tcp(listener, Arc::new(service)).await.unwrap();
+}
+
 async fn owner(db: &PostgresAtomicDurableStore) {
     db.migrate().await.unwrap();
     let run = db.acquire_run_lease(RUN, OWNER, LONG).await.unwrap();

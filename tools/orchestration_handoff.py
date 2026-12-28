@@ -191,13 +191,18 @@ def actor(args, env, root, index):
     return dict(roles=roles, crash_exit=71, ledger_entries=1, replayed_sequences=[1])
 
 
-def actor_receipt(args, env, root, index):
+def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
     """Restart the journal between actor death and offline settlement."""
     cases = ["lost-reply", "partial-success", "partial-cancel", "partial-failed"]
     case = cases[(index // 2) % len(cases)]
     origin = index % 2 == 0
     cmd = [args.exe, "--exact", "tests::actor_federation_child", "--nocapture"]
-    store = {**env, "PARROT_ACTOR_STORE_ROOT": str(root / "journal")}
+    def journal(stage):
+        if backend is not None:
+            return backend(stage)
+        store = {**env, "PARROT_ACTOR_STORE_ROOT": str(root / "journal")}
+        return service(cmd, store, root / f"{stage}.log", "STORE_READY")
+
     ledger = root / "operation-ledger"
     roles = {}
 
@@ -208,11 +213,11 @@ def actor_receipt(args, env, root, index):
                             {"PARROT_ACTOR_HANDOFF_ROLE": role,
                              "PARROT_ACTOR_BUSINESS_RUN": case, **settings},
                             "tests::durable_replay_child", "ACTOR_FINISHED " + role,
-                            away, extra, lines)
+                            away and not local_only, extra, lines)
         return lines
 
     exit_code = 72 if case == "lost-reply" else 73
-    with service(cmd, store, root / "store.log", "STORE_READY") as address:
+    with journal("store") as address:
         target = {**env, "PARROT_ACTOR_STORE": address,
                   "PARROT_ACTOR_FEDERATION_READY": str(root / "ready"),
                   "PARROT_ACTOR_FEDERATION_LEDGER": str(ledger)}
@@ -227,9 +232,9 @@ def actor_receipt(args, env, root, index):
     proof = json.loads(raw)
     if case == "lost-reply":
         proof = [path.name, proof]
-    with service(cmd, store, root / "restart.log", "STORE_READY") as address:
+    with journal("restart") as address:
         execute("recover", address, not origin, PARROT_ACTOR_BUSINESS_PROOF=json.dumps(proof))
-    with service(cmd, store, root / "verify.log", "STORE_READY") as address:
+    with journal("verify") as address:
         lines = execute("verify", address, origin, PARROT_ACTOR_STALE_VERSION=str(stale))
         final, = [int(s.split()[1]) for s in lines if s.startswith("FINAL_VERSION ")]
     if final <= stale or path.read_bytes() != raw:
