@@ -684,6 +684,44 @@ async fn process_exit_during_backoff_preserves_operation_and_due_time() {
     let active = &saved.active_nodes[0];
     let key = HeartbeatActivity::key(&active.context);
     let first = store.load_activity(&key).await.unwrap().unwrap();
+    struct ChangedOperation(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl parrot_orchestration_runtime::NodeExecutor for ChangedOperation {
+        fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some("different-payment-after-restart".into())
+        }
+        async fn execute(
+            &self,
+            _: &NodeSpec,
+            ctx: NodeContext,
+        ) -> Result<parrot_orchestration_core::NodeOutcome, parrot_orchestration_runtime::NodeError>
+        {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(parrot_orchestration_core::NodeOutcome::Completed {
+                output: ctx.input,
+                state_patch: None,
+            })
+        }
+    }
+    let changed = Arc::new(ChangedOperation(false.into()));
+    let replacement = InlineRuntime::new(
+        "billing",
+        "shared",
+        rt.flow().clone(),
+        workflow_registry(changed.clone()),
+    )
+    .unwrap();
+    let rejected = replacement
+        .resume_from_checkpoint(saved.clone(), &cancel, false, cp.clone())
+        .await;
+    assert!(
+        !changed.0.load(std::sync::atomic::Ordering::SeqCst),
+        "redispatched payment under another key: {rejected:?}"
+    );
+    assert!(
+        matches!(rejected,Err(RuntimeError::Unknown{operation_id,..}) if operation_id==first.operation_id)
+    );
+    assert_eq!(cp.load("retry").await.unwrap().unwrap(), saved);
     let ActiveNodeOutcome::RetryScheduled { due_unix_ms, .. } = active.outcome else {
         panic!()
     };

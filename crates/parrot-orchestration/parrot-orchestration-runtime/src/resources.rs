@@ -3,6 +3,9 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    /// Persisted before dispatch. Inactive steps are removed at the next boundary.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, OperationBinding>,
     /// Per-step checkpoint revision at dispatch. Siblings can finish before
     /// a different step retries at a newer revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -24,6 +27,14 @@ impl RunAdmission {
         flow: &FlowDefinition,
     ) -> Result<(), RuntimeError> {
         let b = &self.budget;
+        for (step, binding) in &self.operations {
+            let active = cp
+                .active_nodes
+                .iter()
+                .find(|a| &a.context.step_id == step)
+                .ok_or_else(|| RuntimeError::InvalidInput("orphan operation binding".into()))?;
+            binding.verify(&active.node, &active.context)?;
+        }
         if let Some(status) = &self.deferred_failure {
             if !matches!(
                 status,
@@ -111,6 +122,7 @@ pub(super) fn for_node(
 
 #[derive(Clone)]
 pub(super) struct RunBudget {
+    pub operations: BTreeMap<String, OperationBinding>,
     pub start_digest: Option<[u8; 32]>,
     pub budget: BudgetSnapshot,
     pub deferred_failure: Option<CheckpointStatus>,
@@ -121,6 +133,7 @@ pub(super) struct RunBudget {
 impl RunBudget {
     pub fn new(budget: BudgetSnapshot, start: Instant, context: RunContextOverrides) -> Self {
         Self {
+            operations: BTreeMap::new(),
             start_digest: None,
             budget,
             deferred_failure: None,
@@ -138,6 +151,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            operations: self.operations.clone(),
             dispatch_revisions: BTreeMap::new(),
             start_digest: self.start_digest,
             budget,
@@ -162,6 +176,7 @@ impl WaveBudget {
         ctx: &mut NodeContext,
         cost: ResourceCost,
         delegated: bool,
+        binding: Option<OperationBinding>,
     ) -> Result<(), RuntimeError> {
         let current = self.ledger.checkpoint(ctx.budget.consumed_steps).budget;
         let mut next = current.clone();
@@ -189,6 +204,16 @@ impl WaveBudget {
         }
         if delegated || cost.cost_micros > 0 {
             ctx.budget.max_cost_micros = next.consumed_cost_micros;
+        }
+        if let Some(binding) = binding {
+            if self
+                .ledger
+                .operations
+                .insert(ctx.step_id.clone(), binding)
+                .is_none()
+            {
+                self.dirty = true;
+            }
         }
         if let Some((_, cp)) = &mut self.durable {
             self.staged_steps.push(ctx.step_id.clone());

@@ -224,3 +224,43 @@ async fn deadline_rejects_backoff_without_charging_a_second_call() {
     assert_eq!(saved.admission.unwrap().budget.consumed_external_calls, 1);
     assert_eq!(*h.attempts.lock().await, [1]);
 }
+
+#[tokio::test]
+async fn operation_binding_rejects_missing_or_corrupt_intent_before_retry() {
+    let (rt, handler) = setup(
+        Policy {
+            effect: Some(Effect::Idempotent),
+            ..Policy::fixed(5000)
+        },
+        true,
+        1,
+    );
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let cancel = CancellationHandle::new();
+    let cp = tokio::select! {
+        cp=scheduled(&store)=>cp,
+        r=rt.run_with_checkpoint_store("backoff",OrchestrationValue::Null,&cancel,false,store.clone())=>panic!("{r:?}"),
+    };
+    for kind in 0..3 {
+        let mut bad = cp.clone();
+        let active = &mut bad.active_nodes[0];
+        let operations = &mut bad.admission.as_mut().unwrap().operations;
+        match kind {
+            0 => operations.clear(),
+            1 => active.context.input = OrchestrationValue::text("other"),
+            _ => {
+                operations
+                    .get_mut(&active.context.step_id)
+                    .unwrap()
+                    .operation_id = "replacement".into()
+            }
+        }
+        assert!(matches!(
+            rt.resume_from_checkpoint(bad, &cancel, false, store.clone())
+                .await,
+            Err(RuntimeError::InvalidInput(_))
+        ));
+        assert_eq!(store.load("backoff").await.unwrap().unwrap(), cp);
+        assert_eq!(*handler.attempts.lock().await, [1]);
+    }
+}

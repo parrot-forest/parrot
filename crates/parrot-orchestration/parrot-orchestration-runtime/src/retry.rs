@@ -7,30 +7,85 @@ fn invalid() -> RuntimeError {
     RuntimeError::InvalidInput("inconsistent retry schedule".into())
 }
 
-pub(super) fn operation(
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperationBinding {
+    pub operation_id: String,
+    intent: [u8; 32],
+}
+
+impl OperationBinding {
+    fn new(node: &NodeSpec, ctx: &NodeContext, id: String) -> Result<Self, RuntimeError> {
+        use sha2::{Digest, Sha256};
+        if id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+            return Err(RuntimeError::InvalidInput("invalid operation id".into()));
+        }
+        let encoded = serde_json::to_vec(&(
+            "parrot.operation.v1",
+            &id,
+            &ctx.application_id,
+            &ctx.runtime_id,
+            &ctx.tenant_id,
+            &ctx.run_id,
+            ctx.flow_version,
+            &ctx.step_id,
+            &ctx.node_id,
+            node,
+            &ctx.input,
+            &ctx.state,
+            &ctx.metadata,
+        ))
+        .map_err(|_| RuntimeError::InvalidInput("invalid operation intent".into()))?;
+        Ok(Self {
+            operation_id: id,
+            intent: Sha256::digest(encoded).into(),
+        })
+    }
+
+    pub fn verify(&self, node: &NodeSpec, ctx: &NodeContext) -> Result<(), RuntimeError> {
+        if Self::new(node, ctx, self.operation_id.clone())? != *self {
+            return Err(RuntimeError::InvalidInput(
+                "operation intent mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub(super) fn mismatch(&self, node: &NodeSpec) -> RuntimeError {
+        RuntimeError::Unknown {
+            node: node.id.clone(),
+            operation_id: self.operation_id.clone(),
+            reason: "operation id differs from the admitted operation".into(),
+        }
+    }
+}
+
+pub(super) fn bind(
     node: &NodeSpec,
     ctx: &NodeContext,
     executor: &dyn NodeExecutor,
-) -> Result<Option<String>, RuntimeError> {
+    saved: Option<&OperationBinding>,
+    resuming: bool,
+) -> Result<Option<OperationBinding>, RuntimeError> {
     let id = executor.interrupted_operation_id(node, ctx);
+    if let Some(original) = saved {
+        original.verify(node, ctx)?;
+        if id.as_ref() != Some(&original.operation_id) {
+            return Err(original.mismatch(node));
+        }
+        return Ok(Some(original.clone()));
+    }
     if matches!(
         node.retry_policy()?.effect,
         Some(
             SideEffectClass::Idempotent | SideEffectClass::ExternalWrite | SideEffectClass::Unknown
         )
-    ) {
-        let mut first = ctx.clone();
-        first.attempt = 1;
-        if id.as_deref().is_none_or(|k| {
-            k.trim().is_empty() || k.len() > 1024 || k.chars().any(char::is_control)
-        }) || (ctx.attempt > 1 && executor.interrupted_operation_id(node, &first) != id)
-        {
-            return Err(RuntimeError::InvalidInput(
-                "missing or unstable retry operation id".into(),
-            ));
-        }
+    ) && (id.is_none() || resuming)
+    {
+        return Err(RuntimeError::InvalidInput(
+            "missing durable operation id".into(),
+        ));
     }
-    Ok(id)
+    id.map(|value| OperationBinding::new(node, ctx, value))
+        .transpose()
 }
 
 fn event(ctx: &NodeContext, code: &str, at: u64, due: u64) -> OrchestrationEvent {

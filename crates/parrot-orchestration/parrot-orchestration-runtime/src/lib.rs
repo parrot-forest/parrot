@@ -16,6 +16,7 @@ pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
 use resources::{RunBudget, WaveBudget};
 use retry::Attempt;
+pub use retry::OperationBinding;
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -2470,8 +2471,12 @@ fn make_checkpoint(
     status: CheckpointStatus,
     output: Option<OrchestrationValue>,
 ) -> RunCheckpoint {
+    let mut snapshot = admission.checkpoint(steps);
+    snapshot
+        .operations
+        .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
     RunCheckpoint {
-        admission: Some(admission.checkpoint(steps)),
+        admission: Some(snapshot),
         run_id: run_id.to_owned(),
         flow_id: flow.id.clone(),
         flow_version: flow.version,
@@ -4825,6 +4830,12 @@ impl InlineRuntime {
             .as_ref()
             .and_then(|cp| cp.admission.as_ref()?.start_digest)
             .or(self.start_digest);
+        if let Some(saved) = initial_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.admission.as_ref())
+        {
+            admission.operations.clone_from(&saved.operations);
+        }
         let mut pending = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.pending.clone())
@@ -4942,6 +4953,19 @@ impl InlineRuntime {
                     .registry
                     .get(&active.node.kind)
                     .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+                let saved = admission.operations.get(&active.context.step_id);
+                retry::bind(
+                    &active.node,
+                    &active.context,
+                    executor.as_ref(),
+                    saved,
+                    true,
+                )?;
+                if let Some(binding) = saved {
+                    if binding.operation_id != operation_id {
+                        return Err(binding.mismatch(&active.node));
+                    }
+                }
                 executor
                     .confirm_resolution(
                         &active.node,
@@ -5117,6 +5141,9 @@ impl InlineRuntime {
             }
         {
             let recovering = recovered.is_some();
+            if !recovering {
+                admission.operations.clear();
+            }
             let mut outcomes = if let Some(mut outcomes) = recovered.take() {
                 // Legacy active records may predate per-node deadlines. Bind
                 // them to the effective admission before persisting a wait.
@@ -5958,6 +5985,11 @@ impl InlineRuntime {
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            let saved = cp
+                .admission
+                .as_ref()
+                .and_then(|a| a.operations.get(&ctx.step_id));
+            retry::bind(&active.node, ctx, executor.as_ref(), saved, true)?;
             let outcome = if let Some(failure) = retry::scheduled_failure(cp, active)? {
                 failure
             } else {
@@ -6051,10 +6083,20 @@ impl InlineRuntime {
                 let child = base.child_attempt();
                 let delegated = child.is_some();
                 let executor = child.unwrap_or_else(|| base.clone());
-                if let Err(error) = retry::operation(node, &context, executor.as_ref()) {
-                    outcomes.push((index, Err(error)));
-                    continue;
-                }
+                let binding = match retry::bind(
+                    node,
+                    &context,
+                    executor.as_ref(),
+                    budget.ledger.operations.get(&context.step_id),
+                    attempt > 1,
+                ) {
+                    Ok(value) => value,
+                    Err(error @ RuntimeError::Unknown { .. }) => return Err(error),
+                    Err(error) => {
+                        outcomes.push((index, Err(error)));
+                        continue;
+                    }
+                };
                 let reservation = resources::for_node(node, executor.reservation(node, &context))
                     .and_then(|mut cost| {
                         if delegated {
@@ -6070,7 +6112,7 @@ impl InlineRuntime {
                                 cost.cost_micros = b.max_cost_micros - b.consumed_cost_micros;
                             }
                         }
-                        budget.reserve(&mut context, cost, delegated)?;
+                        budget.reserve(&mut context, cost, delegated, binding)?;
                         Ok(cost)
                     });
                 match reservation {

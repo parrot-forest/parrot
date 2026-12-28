@@ -294,6 +294,9 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
     struct Slow;
     #[async_trait::async_trait]
     impl NodeExecutor for Slow {
+        fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some("bank-001".into())
+        }
         async fn execute(&self, _: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
             assert_eq!(ctx.input, OrchestrationValue::text("order"));
             tokio::time::sleep(std::time::Duration::from_millis(900)).await;
@@ -313,7 +316,13 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
         input_schema: schema.clone(),
         state_schema: schema.clone(),
         output_schema: schema,
-        nodes: vec![sample.node],
+        nodes: vec![sample
+            .node
+            .with_retry_policy(parrot_orchestration_core::NodeRetryPolicy {
+                effect: Some(parrot_orchestration_core::SideEffectClass::ExternalWrite),
+                ..Default::default()
+            })
+            .unwrap()],
         transitions: vec![],
         policies: Default::default(),
     };
@@ -321,8 +330,7 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
         &base.namespace().application_id,
         "runtime",
         flow,
-        NodeRegistry::default()
-            .with_executor("work", Arc::new(parrot_orchestration_runtime::ReplaceNode)),
+        NodeRegistry::default().with_executor("work", Arc::new(Slow)),
     )
     .unwrap()
     .with_dispatcher(Arc::new(PostgresQueueDispatcher {
@@ -355,8 +363,25 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
         })
         .await
         .unwrap();
+        let cp = store.load("orders-1").await.unwrap().unwrap();
+        let binding = &cp.admission.as_ref().unwrap().operations[&task.context.step_id];
+        assert_eq!(binding.operation_id, "bank-001");
+        binding.verify(&task.node, &task.context).unwrap();
+        let mut requeued = task.clone();
+        requeued.fencing_token = 0;
+        requeued.lease_expires_unix_ms = 0;
+        requeued.work_id.push_str("-copy");
+        for op in ["bank-001", "bank-002"] {
+            let mut wrong = route(9);
+            wrong.operation_id = Some(op.into());
+            assert!(matches!(
+                q.enqueue(&requeued, &wrong).await,
+                Err(WorkerError::Rejected(_))
+            ));
+        }
         let mut forged = task.clone();
         forged.context.input = OrchestrationValue::text("forged");
+        assert!(binding.verify(&forged.node, &forged.context).is_err());
         assert!(q
             .execute_claim(
                 "processor",

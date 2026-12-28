@@ -229,6 +229,21 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
         .map_err(|_| problem())?;
         let Some(row) = row else { return Ok(None) };
         let item: WorkItem = serde_json::from_value(row.get("item")).map_err(|_| problem())?;
+        if let Some(binding) = cp
+            .admission
+            .as_ref()
+            .and_then(|a| a.operations.get(&ctx.step_id))
+        {
+            binding.verify(&active.node, ctx).map_err(|_| problem())?;
+            if row.get::<Option<String>, _>("operation_id").as_ref() != Some(&binding.operation_id)
+            {
+                return Err(parrot_orchestration_runtime::RuntimeError::Unknown {
+                    node: active.node.id.clone(),
+                    operation_id: binding.operation_id.clone(),
+                    reason: "worker receipt operation differs from admission".into(),
+                });
+            }
+        }
         if item.context != *ctx
             || item.node != active.node
             || item.tenant_id != ctx.tenant_id
@@ -454,6 +469,30 @@ impl PostgresWorkerQueue {
             .bind(&self.app).bind(&self.runtime).bind(&item.tenant_id).bind(&item.run_id).bind(integer(item.checkpoint_version)?)
             .fetch_optional(&mut *tx).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
         let cp: RunCheckpoint = serde_json::from_value(cp).map_err(store)?;
+        if let Some(binding) = cp
+            .admission
+            .as_ref()
+            .and_then(|a| a.operations.get(&item.context.step_id))
+        {
+            if binding.verify(&item.node, &item.context).is_err()
+                || route.operation_id.as_ref() != Some(&binding.operation_id)
+                || work_identity(&item.context).map_err(store)? != item.work_id
+            {
+                return Err(reject("worker operation differs from checkpoint"));
+            }
+        } else if matches!(
+            item.node
+                .retry_policy()
+                .map_err(|_| reject("invalid retry policy"))?
+                .effect,
+            Some(
+                parrot_orchestration_core::SideEffectClass::Idempotent
+                    | parrot_orchestration_core::SideEffectClass::ExternalWrite
+                    | parrot_orchestration_core::SideEffectClass::Unknown
+            )
+        ) {
+            return Err(reject("worker operation binding missing"));
+        }
         if cp.run_id != item.run_id
             || cp.flow_version != item.context.flow_version
             || cp.completed
