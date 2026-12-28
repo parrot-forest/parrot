@@ -154,7 +154,8 @@ impl GraphRunner {
             let result = loop {
                 tokio::select! {
                     biased;
-                    _ = signal.wait_for(|s|s.cancelled) => break Err(interrupted(RuntimeError::Cancelled(id.clone()))),
+                    // Do not carry watch::Ref into the asynchronous journal read.
+                    _ = async { drop(signal.wait_for(|s|s.cancelled).await) } => break Err(interrupted(RuntimeError::Cancelled(id.clone()))),
                     _ = tokio::time::sleep_until(node_deadline) => break Err(interrupted(if node_deadline==deadline {
                         RuntimeError::WallTimeExceeded
                     } else {
