@@ -206,6 +206,156 @@ fn bind(runtime: &InlineRuntime) -> (Arc<MemoryControlPlane>, Arc<SchemeControl>
 }
 
 #[tokio::test]
+async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
+    use parrot::thread::{ThreadActorSystem, ThreadContext};
+    use parrot_api::{
+        actor::{Actor, ActorState, EmptyConfig},
+        address::ActorRef,
+        errors::ActorError,
+        types::{ActorResult, BoxedFuture, BoxedMessage},
+    };
+    use parrot_orchestration_parrot_adapter::{
+        ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
+    };
+    use parrot_orchestration_scheme_adapter::SchemeGraphHost;
+    struct ProcessOrders(Arc<AtomicUsize>);
+    impl Actor for ProcessOrders {
+        type Config = EmptyConfig;
+        type Context = ThreadContext<Self>;
+        fn state(&self) -> ActorState {
+            ActorState::Running
+        }
+        fn use_async_handler(&self) -> bool {
+            true
+        }
+        fn receive_message<'a>(
+            &'a mut self,
+            message: BoxedMessage,
+            _: &'a mut Self::Context,
+        ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+            Box::pin(async move {
+                let request = message
+                    .downcast::<ActorNodeRequest>()
+                    .map_err(|_| ActorError::MessageHandlingError("unexpected request".into()))?;
+                assert!(!request.idempotency_key.is_empty());
+                assert_eq!(request.input, OrchestrationValue::text("paid"));
+                let count = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Box::new(ActorNodeResponse {
+                    output: OrchestrationValue::text(format!("approved-{count}")),
+                }) as BoxedMessage)
+            })
+        }
+    }
+    let system = ThreadActorSystem::shared(Default::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let actor = system
+        .spawn_root_typed_thread(ProcessOrders(calls.clone()), EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()));
+    let mut flow = runtime(adapter.clone()).flow().clone();
+    flow.nodes[0].id = "billing".into();
+    flow.nodes[0].kind = "billing.actor".into();
+    flow.nodes[0].execution = ExecutionProfile::ParrotActor {
+        runtime_id: "shared".into(),
+    };
+    let template = InlineRuntime::new(
+        "shop",
+        "shared",
+        flow,
+        NodeRegistry::default().with_executor("billing.actor", adapter),
+    )
+    .unwrap();
+    let host = Arc::new(
+        SchemeGraphHost::new(
+            "shop",
+            "operator",
+            template,
+            BudgetSnapshot::new(10, 5000),
+            CapabilitySet::default(),
+            2,
+        )
+        .unwrap(),
+    );
+    let mut registry = Registry::new();
+    host.bind_deploy(&mut registry, "billing.deploy/v1")
+        .unwrap();
+    host.bind_operation(&mut registry, "billing.start/v1", SchemeOperation::Start)
+        .unwrap();
+    host.bind_operation(
+        &mut registry,
+        "billing.inspect/v1",
+        SchemeOperation::Inspect,
+    )
+    .unwrap();
+    registry
+        .scheme(
+            "billing.build/v1",
+            &["billing.deploy/v1"],
+            r#"
+        (import (rnrs) (parrot component) (parrot actor))
+        (component-call "billing.deploy/v1" (list (request) 1 '(("authorize" "billing")) '()))"#,
+        )
+        .unwrap();
+    let vm = registry
+        .for_tenant_with_options(
+            "shop",
+            parrot_scheme::HostOptions::default()
+                .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let ctx = vm
+        .scope(
+            &[
+                "billing.deploy/v1",
+                "billing.build/v1",
+                "billing.start/v1",
+                "billing.inspect/v1",
+            ],
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap();
+    assert!(ctx
+        .invoke(
+            "billing.deploy/v1",
+            args(r#"("other" 1 (("a" "billing.actor")) ())"#)
+        )
+        .await
+        .is_err());
+    for (index, name) in ["checkout", "renewal"].iter().enumerate() {
+        ctx.invoke("billing.build/v1", Datum::String(name.to_string()))
+            .await
+            .unwrap();
+        ctx.invoke(
+            "billing.start/v1",
+            args(&format!(r#"("{name}" 1 "42" "start" "paid")"#)),
+        )
+        .await
+        .unwrap();
+        let inspect = args(&format!(r#"("{name}" 1 "42")"#));
+        let expected = args(&format!(r#"("completed" "approved-{}" ())"#, index + 1));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if ctx
+                    .invoke("billing.inspect/v1", inspect.clone())
+                    .await
+                    .ok()
+                    .as_ref()
+                    == Some(&expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
 async fn scheme_composes_and_runs_a_tenant_scoped_graph() {
     use parrot_orchestration_scheme_adapter::SchemeGraphHost;
     let calls = Arc::new(AtomicUsize::new(0));
