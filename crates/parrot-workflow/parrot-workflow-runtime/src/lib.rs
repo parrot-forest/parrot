@@ -1,6 +1,10 @@
 //! Workflow nodes and runtime adapter.
 
 mod commands;
+mod migration;
+pub use migration::{
+    DurableMigrationError, MigrationPlan, MigrationReceipt, WorkflowMigrationRequest,
+};
 
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;
@@ -1008,6 +1012,14 @@ type WorkflowMigrationMap = Arc<RwLock<BTreeMap<String, MigrationEdges>>>;
 pub trait WorkflowCheckpointMigration: Send + Sync {
     fn source_version(&self) -> u64;
     fn target_version(&self) -> u64;
+    /// SHA-256 of the trusted migration artifact. Required for live migrations.
+    fn artifact_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// The identity mapping is implicit for nodes whose ids have not changed.
+    fn node_mapping(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     fn migrate(&self, checkpoint: RunCheckpoint) -> Result<RunCheckpoint, String>;
 }
 

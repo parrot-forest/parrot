@@ -20,6 +20,7 @@ pub enum EventKind {
     RunCancelled,
     RunCompleted,
     DecisionEvaluated,
+    MigrationApplied,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

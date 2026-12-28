@@ -384,6 +384,8 @@ dependencies = [
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]

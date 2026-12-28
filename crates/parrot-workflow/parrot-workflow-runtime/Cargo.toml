@@ -11,5 +11,7 @@ parrot-orchestration-core = { version = "0.1.1", path = "../../parrot-orchestrat
 parrot-orchestration-runtime = { version = "0.1.1", path = "../../parrot-orchestration/parrot-orchestration-runtime" }
 parrot-workflow-core = { version = "0.1.1", path = "../parrot-workflow-core" }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio-orchestration = { workspace = true }

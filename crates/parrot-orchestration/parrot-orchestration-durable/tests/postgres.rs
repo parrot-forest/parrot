@@ -2,6 +2,8 @@
 
 #[path = "postgres/handoff.rs"]
 mod handoff;
+#[path = "postgres/migration.rs"]
+mod migration;
 
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
@@ -856,6 +858,43 @@ async fn postgres_reconnect_preserves_fences_events_and_outbox() {
     recovered.release_fenced(&next).await.unwrap();
 }
 
+async fn start_postgres_replica(
+    ns: &DurableNamespace,
+    mode: &str,
+) -> (
+    tokio::process::Child,
+    DurableServiceClient<TcpDurableServiceTransport>,
+) {
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner",
+            "--nocapture",
+        ])
+        .env("PARROT_TEST_POSTGRES_REPLICA", mode)
+        .env("PARROT_TEST_POSTGRES_REPLICA_APP", &ns.application_id)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let endpoint = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(addr) = line.strip_prefix("READY ") {
+                return addr.to_owned();
+            }
+        }
+        panic!("replica exited before binding")
+    })
+    .await
+    .unwrap();
+    let client = DurableServiceClient::new(
+        Arc::new(TcpDurableServiceTransport::new(endpoint)),
+        ns.clone(),
+    );
+    (child, client)
+}
+
 #[tokio::test]
 async fn postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner() {
     const CHILD: &str = "PARROT_TEST_POSTGRES_REPLICA";
@@ -896,46 +935,9 @@ async fn postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owne
         return;
     }
 
-    async fn start(
-        ns: &DurableNamespace,
-        mode: &str,
-    ) -> (
-        tokio::process::Child,
-        DurableServiceClient<TcpDurableServiceTransport>,
-    ) {
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owner",
-                "--nocapture",
-            ])
-            .env(CHILD, mode)
-            .env(APP, &ns.application_id)
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let endpoint = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                if let Some(addr) = line.strip_prefix("READY ") {
-                    return addr.to_owned();
-                }
-            }
-            panic!("replica exited before binding")
-        })
-        .await
-        .unwrap();
-        let client = DurableServiceClient::new(
-            Arc::new(TcpDurableServiceTransport::new(endpoint)),
-            ns.clone(),
-        );
-        (child, client)
-    }
-
     let Some(store) = store().await else { return };
-    let (mut primary, a) = start(store.namespace(), "exit").await;
-    let (mut standby, b) = start(store.namespace(), "normal").await;
+    let (mut primary, a) = start_postgres_replica(store.namespace(), "exit").await;
+    let (mut standby, b) = start_postgres_replica(store.namespace(), "normal").await;
     let run = "run-1";
     a.save(checkpoint(run, 1, 7)).await.unwrap();
     let old = a.acquire_run_lease(run, "worker", 30_000).await.unwrap();
@@ -963,7 +965,7 @@ async fn postgres_tcp_replicas_reconcile_committed_reply_loss_and_fence_old_owne
     wait_for_expiry(&store, old.expires_unix_ms).await;
     let current = b.acquire_run_lease(run, "worker", 30_000).await.unwrap();
     assert_eq!(current.fencing_token, 9);
-    let (mut restarted, c) = start(store.namespace(), "normal").await;
+    let (mut restarted, c) = start_postgres_replica(store.namespace(), "normal").await;
     assert!(matches!(
         c.release_fenced(&old).await,
         Err(DurableError::Fenced)
