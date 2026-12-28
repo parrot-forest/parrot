@@ -19,7 +19,9 @@ pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
 pub use commit::OutboxProjection;
 use commit::{CheckpointWriter, RunEvents};
+mod join;
 mod loops;
+pub use join::{JoinReducer, JoinSelection, JoinState};
 mod resources;
 mod retry;
 mod scheduling;
@@ -2578,6 +2580,7 @@ fn make_checkpoint(
     let mut snapshot = admission.checkpoint(steps);
     snapshot.pending_routes.clone_from(&pending.routes);
     snapshot.loops.clone_from(&pending.loops.state);
+    snapshot.joins.clone_from(&pending.joins);
     snapshot
         .child_reservations
         .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
@@ -2619,6 +2622,7 @@ async fn persist_checkpoint(
 
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
+    reducers: Arc<BTreeMap<String, join::Binding>>,
     catalog: Option<Arc<DeploymentCatalog>>,
     executors: Arc<HashMap<String, Arc<dyn NodeExecutor>>>,
     commands: Option<Arc<dyn ApplicationCommandHandler>>,
@@ -4260,6 +4264,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    joins: join::JoinPlan,
     deployment_digest: Option<[u8; 32]>,
     outbox_projection: Option<Arc<dyn OutboxProjection>>,
     authority: Option<Arc<dyn CapabilityAuthority>>,
@@ -4291,6 +4296,7 @@ impl InlineRuntime {
         let runtime_id = runtime_id.into();
         let deployment_digest = registry.deployment_digest(&application_id, &runtime_id, &flow)?;
         Ok(Self {
+            joins: join::JoinPlan::new(&flow, &registry)?,
             deployment_digest,
             start_digest: None,
             authority: None,
@@ -4360,6 +4366,7 @@ impl InlineRuntime {
             }
         }
         let runtime = Self {
+            joins: join::JoinPlan::new(&flow, &self.registry)?,
             deployment_digest: self.registry.deployment_digest(
                 &self.application_id,
                 &self.runtime_id,
@@ -4497,6 +4504,7 @@ impl InlineRuntime {
             ));
         }
         PendingInputs::validate(cp, flow)?;
+        self.joins.validate(cp, flow)?;
         // A partial Join can still receive inputs. Validate each stored value
         // now and the combined input only once its predecessors have finished.
         for (id, values) in &cp.pending {
@@ -4511,6 +4519,7 @@ impl InlineRuntime {
                     .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
             }
             if !flow.policies.allow_cycles
+                && !self.joins.contains(id)
                 && flow
                     .transitions
                     .iter()
@@ -5281,7 +5290,8 @@ impl InlineRuntime {
                 .child_reservations
                 .clone_from(&saved.child_reservations);
         }
-        let mut pending = PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref())?;
+        let mut pending =
+            PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref(), &self.joins)?;
         let mut state = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.state.clone())
@@ -5563,6 +5573,9 @@ impl InlineRuntime {
                     terminal.push((active.node.id, resolved_output));
                 }
             }
+        }
+        if has_resolution {
+            self.joins.seal(&mut pending)?;
         }
         if has_resolution && !active_nodes.is_empty() {
             admission.deferred_failure = deferred;
@@ -5941,6 +5954,7 @@ impl InlineRuntime {
                     }
                     continue;
                 }
+                let mut join_inputs = BTreeMap::new();
                 if let Err(error) = self
                     .check_limits(
                         &run_id,
@@ -5950,6 +5964,18 @@ impl InlineRuntime {
                         ready.len(),
                     )
                     .and_then(|()| pending.loops.reserve(&ready, pending.routes.as_ref()))
+                    .and_then(|()| {
+                        self.joins.check_thresholds(
+                            &self.flow,
+                            &pending,
+                            &completed_nodes,
+                            &events.values,
+                        )
+                    })
+                    .and_then(|()| {
+                        self.prepare_joins(&mut pending, &ready)
+                            .map(|prepared| join_inputs = prepared)
+                    })
                 {
                     if matches!(error, RuntimeError::Cancelled(_)) {
                         self.record(
@@ -6040,7 +6066,9 @@ impl InlineRuntime {
                                 }
                             },
                         )?;
-                    let input = combine_inputs(values);
+                    let input = join_inputs
+                        .remove(&node_id)
+                        .unwrap_or_else(|| combine_inputs(values));
                     self.schemas
                         .validate(&node.input_schema, &input)
                         .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
@@ -6476,6 +6504,7 @@ impl InlineRuntime {
                     }
                 }
             }
+            self.joins.seal(&mut pending)?;
             // Commit the entire ready set before acknowledging any of its effects.
             // A crash between sibling commits must not erase unresolved operations.
             let failure = stopped
@@ -7031,6 +7060,10 @@ impl InlineRuntime {
             .iter()
             .find(|edge| edge.from == ctx.node_id && edge.condition.is_failure())
         else {
+            if self.joins.accepts_failure(&self.flow, &ctx.node_id) {
+                completed.insert(ctx.node_id.clone());
+                return Ok(true);
+            }
             return Ok(false);
         };
         let input = if let TransitionCondition::RetryOnFailure {
@@ -7193,7 +7226,10 @@ impl InlineRuntime {
                 .map(|edge| edge.from.as_str())
                 .collect::<Vec<_>>();
             let all_incoming_done = incoming.iter().all(|source| completed.contains(*source));
-            if pending.contains_key(&node.id) && all_incoming_done {
+            if pending
+                .get(&node.id)
+                .is_some_and(|values| self.joins.ready(&node.id, values.len(), all_incoming_done))
+            {
                 ready.push(node.id.clone());
                 if !parallel {
                     break;

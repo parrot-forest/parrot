@@ -133,6 +133,8 @@ impl SchemeGraphHost {
     /// Receives `(flow-id version ((node-id catalog-id) ...) ((from to [guard]) ...))`.
     /// A loop-enabled host also accepts an explicit header binding
     /// `(node-id catalog-id "loop" counter-key max-iterations allow-reentry?)`.
+    /// Joins use `(node-id catalog-id "join" mode [argument])`. A custom
+    /// reducer must be explicitly bound to this catalog node by the host.
     /// Repeating the same graph is idempotent. A changed graph needs a new version.
     pub fn bind_deploy(self: &Arc<Self>, registry: &mut Registry, key: &str) -> Result<()> {
         let host = self.clone();
@@ -250,6 +252,32 @@ impl SchemeGraphHost {
             spec.id = identifier(id)?.to_owned();
             match options {
                 [] => {}
+                [Datum::String(tag), Datum::String(mode), args @ ..] if tag == "join" => {
+                    use parrot_orchestration_core::JoinPolicy;
+                    let policy = match (mode.as_ref(), args) {
+                        ("all", []) => JoinPolicy::All,
+                        ("any", []) => JoinPolicy::Any,
+                        ("first-successful", []) => JoinPolicy::FirstSuccessful,
+                        ("quorum", [required]) => JoinPolicy::Quorum {
+                            required: u32::try_from(natural(required)?)
+                                .map_err(|_| Error::InvalidValue)?,
+                        },
+                        ("custom", [reducer]) => JoinPolicy::Custom {
+                            reducer_id: identifier(reducer)?.into(),
+                        },
+                        _ => return Err(Error::InvalidValue),
+                    };
+                    match spec.join_policy().map_err(|_| Error::InvalidValue)? {
+                        Some(cap) if cap != policy => return Err(Error::Denied),
+                        None if matches!(policy, JoinPolicy::Custom { .. }) => {
+                            return Err(Error::Denied)
+                        }
+                        _ => {}
+                    }
+                    spec = spec
+                        .with_join_policy(policy)
+                        .map_err(|_| Error::InvalidValue)?;
+                }
                 [Datum::String(tag), key, max, Datum::Boolean(reentry)] if tag == "loop" => {
                     if !template.policies.allow_cycles {
                         return Err(Error::Denied);

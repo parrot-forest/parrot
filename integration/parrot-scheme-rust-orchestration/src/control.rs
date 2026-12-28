@@ -998,7 +998,7 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
         (component-call "graph.deploy/v1"
           '("rules" 1 (("source" "scheme") ("equal" "scheme") ("exists" "scheme")
                        ("paid" "scheme") ("caught" "scheme") ("late" "scheme")
-                       ("early" "scheme") ("merged" "scheme"))
+                       ("early" "scheme") ("merged" "scheme" "join" "quorum" 2))
              (("source" "equal" "state-equals" "/a~1b/0" "match")
               ("source" "exists" "state-exists" "/flag")
               ("source" "paid" "event-accepted" "order.paid")
@@ -1040,6 +1040,8 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
     for bad in [
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "state-exists" "/a~9")))"#,
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "event-accepted" "")))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme") ("z" "scheme" "join" "quorum" 3)) (("x" "z") ("y" "z")))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme") ("z" "scheme" "join" "custom" "forbidden")) (("x" "z") ("y" "z")))"#,
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "priority" -1)))"#,
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "priority" 4294967296)))"#,
         r#"("bad" 1 (("x" "scheme") ("y" "scheme") ("z" "scheme")) (("x" "y" "priority" 1) ("x" "z" "priority" 1)))"#,

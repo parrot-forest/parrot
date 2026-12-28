@@ -8,18 +8,19 @@ pub struct PendingRoute {
 }
 
 impl PendingRoute {
-    fn key(&self) -> (OptionRank, &str) {
+    pub(super) fn key(&self) -> (OptionRank, &str) {
         (rank(self.priority), &self.source)
     }
 }
 
 // MAX is a valid explicit priority, so unspecified edges need a distinct rank.
-type OptionRank = u64;
+pub(super) type OptionRank = u64;
 fn rank(priority: Option<u32>) -> OptionRank {
     priority.map_or(u64::MAX, u64::from)
 }
 
 pub(super) struct PendingInputs {
+    pub joins: Option<JoinState>,
     pub loops: loops::LoopTracker,
     pub values: BTreeMap<String, Vec<OrchestrationValue>>,
     pub routes: Option<BTreeMap<String, Vec<PendingRoute>>>,
@@ -30,18 +31,23 @@ impl PendingInputs {
         flow: &FlowDefinition,
         input: &OrchestrationValue,
         saved: Option<&RunCheckpoint>,
+        joins: &join::JoinPlan,
     ) -> Result<Self, RuntimeError> {
         let loops = loops::LoopTracker::new(flow, saved)?;
         if let Some(cp) = saved {
             return Ok(Self {
+                joins: cp.admission.as_ref().and_then(|a| a.joins.clone()),
                 loops,
                 values: cp.pending.clone(),
                 routes: cp.admission.as_ref().and_then(|a| a.pending_routes.clone()),
             });
         }
-        let ranked =
-            loops.state.is_some() || flow.transitions.iter().any(|e| e.priority().is_some());
+        let joins = joins.initial();
+        let ranked = joins.is_some()
+            || loops.state.is_some()
+            || flow.transitions.iter().any(|e| e.priority().is_some());
         Ok(Self {
+            joins,
             loops,
             values: flow
                 .entry_nodes()
@@ -55,8 +61,9 @@ impl PendingInputs {
     pub fn validate(cp: &RunCheckpoint, flow: &FlowDefinition) -> Result<(), RuntimeError> {
         let invalid = || RuntimeError::InvalidInput("checkpoint pending route mismatch".into());
         let loops = loops::LoopTracker::new(flow, Some(cp))?;
-        let ranked =
-            loops.state.is_some() || flow.transitions.iter().any(|e| e.priority().is_some());
+        let ranked = cp.admission.as_ref().is_some_and(|a| a.joins.is_some())
+            || loops.state.is_some()
+            || flow.transitions.iter().any(|e| e.priority().is_some());
         let routes = cp
             .admission
             .as_ref()
@@ -95,7 +102,16 @@ impl PendingInputs {
         Ok(())
     }
 
+    pub fn sealed(&self, id: &str) -> bool {
+        self.joins
+            .as_ref()
+            .is_some_and(|j| j.selections.contains_key(id))
+    }
+
     pub fn push(&mut self, edge: &TransitionSpec, input: OrchestrationValue) {
+        if self.sealed(&edge.to) {
+            return;
+        }
         let inputs = self.values.entry(edge.to.clone()).or_default();
         if let Some(routes) = &mut self.routes {
             let sources = routes.entry(edge.to.clone()).or_default();

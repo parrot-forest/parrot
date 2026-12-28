@@ -7,6 +7,8 @@
 mod capability;
 mod event;
 mod graph;
+mod join;
+pub use join::JoinPolicy;
 mod loops;
 pub use loops::LoopPolicy;
 mod retry;

@@ -205,6 +205,8 @@ pub enum FlowError {
     Cycle,
     #[error("cycle bypasses all declared loop headers")]
     UnboundedLoop,
+    #[error("invalid join policy or predecessor set at {0}")]
+    InvalidJoin(String),
     #[error("invalid or misplaced loop policy on node {0}")]
     InvalidLoop(String),
     #[error("max steps must be non-zero")]
@@ -361,6 +363,7 @@ impl FlowDefinition {
             }
         }
         self.validate_loops()?;
+        self.validate_joins()?;
         let entries = self.entry_nodes();
         // A fully cyclic definition has no graph-theoretic zero-incoming
         // vertex. Runtime admission still requires an explicit entry node,
