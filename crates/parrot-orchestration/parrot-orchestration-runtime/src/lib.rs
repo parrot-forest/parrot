@@ -531,7 +531,7 @@ impl RunCheckpoint {
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
     /// A store exposing this capability owns both the event stream and the outbox.
-    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+    fn atomic_store(&self) -> Option<&dyn RuntimeAtomicStore> {
         None
     }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError>;
@@ -1146,6 +1146,10 @@ pub trait AtomicDurableStore: Send + Sync {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError>;
 }
 
+/// A transaction backend with a readable event log for recovery.
+pub trait RuntimeAtomicStore: AtomicDurableStore + EventStore {}
+impl<T: AtomicDurableStore + EventStore> RuntimeAtomicStore for T {}
+
 #[derive(Default, Clone)]
 pub struct MemoryAtomicDurableStore {
     state: Arc<RwLock<MemoryAtomicState>>,
@@ -1259,7 +1263,7 @@ impl MemoryAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for MemoryAtomicDurableStore {
-    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+    fn atomic_store(&self) -> Option<&dyn RuntimeAtomicStore> {
         Some(self)
     }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
@@ -4940,8 +4944,12 @@ impl InlineRuntime {
                 .map(|checkpoint| checkpoint.events.clone())
                 .unwrap_or_default(),
         };
-        let checkpoint_store =
-            checkpoint_store.map(|s| Arc::new(CheckpointWriter::new(self, s, events.len())));
+        let checkpoint_store = match checkpoint_store {
+            Some(s) => Some(Arc::new(
+                CheckpointWriter::new(self, s, initial_checkpoint.as_ref()).await?,
+            )),
+            None => None,
+        };
         let mut completed_nodes = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.completed_nodes.clone())

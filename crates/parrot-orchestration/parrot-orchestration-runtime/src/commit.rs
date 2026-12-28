@@ -35,18 +35,44 @@ impl std::ops::Deref for RunEvents {
 pub(super) struct CheckpointWriter {
     store: Arc<dyn CheckpointStore>,
     cursor: AtomicUsize,
+    original_len: usize,
     bus: Option<EventBus>,
     projection: Option<Arc<dyn OutboxProjection>>,
 }
 
 impl CheckpointWriter {
-    pub fn new(runtime: &InlineRuntime, store: Arc<dyn CheckpointStore>, cursor: usize) -> Self {
-        Self {
+    pub async fn new(
+        runtime: &InlineRuntime,
+        store: Arc<dyn CheckpointStore>,
+        initial: Option<&RunCheckpoint>,
+    ) -> Result<Self, RuntimeError> {
+        let original_len = initial.map_or(0, |cp| cp.events.len());
+        let mut cursor = original_len;
+        if let (Some(atomic), Some(cp)) = (store.atomic_store(), initial) {
+            let log = atomic.read(&cp.run_id).await.map_err(error)?;
+            if !cp.events.starts_with(&log) {
+                return Err(error(DurableError::Conflict));
+            }
+            cursor = log.len();
+            if cursor < original_len {
+                let stored = store
+                    .load(&cp.run_id)
+                    .await
+                    .map_err(error)?
+                    .ok_or_else(|| error(DurableError::Conflict))?;
+                if stored.checkpoint_version != cp.checkpoint_version || stored.events != cp.events
+                {
+                    return Err(error(DurableError::Conflict));
+                }
+            }
+        }
+        Ok(Self {
             store,
             cursor: AtomicUsize::new(cursor),
+            original_len,
             bus: runtime.event_bus.clone(),
             projection: runtime.outbox_projection.clone(),
-        }
+        })
     }
 
     pub async fn persist(
@@ -65,9 +91,10 @@ impl CheckpointWriter {
         };
         let offset = self.cursor.load(Ordering::Relaxed);
         let end = checkpoint.events.len();
+        // Backfill old history in the transaction without reissuing intents or bus notifications.
         let suffix = checkpoint
             .events
-            .get(offset..)
+            .get(offset.max(self.original_len)..)
             .ok_or_else(|| error(DurableError::Conflict))?;
         let mut effects = Vec::new();
         if let Some(projector) = &self.projection {
@@ -93,8 +120,8 @@ impl CheckpointWriter {
                 }
             }
         }
-        let events = suffix.to_vec();
-        let publish = self.bus.as_ref().map(|_| events.clone());
+        let events = checkpoint.events[offset..].to_vec();
+        let publish = self.bus.as_ref().map(|_| suffix.to_vec());
         atomic
             .commit(DurableCommitRequest {
                 checkpoint,

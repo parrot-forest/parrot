@@ -75,7 +75,7 @@ async fn order(
 struct LostAck(MemoryAtomicDurableStore);
 #[async_trait]
 impl CheckpointStore for LostAck {
-    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+    fn atomic_store(&self) -> Option<&dyn RuntimeAtomicStore> {
         Some(self)
     }
     async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
@@ -83,6 +83,15 @@ impl CheckpointStore for LostAck {
     }
     async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
         panic!("non-atomic save")
+    }
+}
+#[async_trait]
+impl EventStore for LostAck {
+    async fn read(&self, id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+        self.0.read(id).await
+    }
+    async fn append(&self, _: OrchestrationEvent) -> Result<(), DurableError> {
+        panic!("non-atomic append")
     }
 }
 #[async_trait]
@@ -186,4 +195,55 @@ async fn separate_sinks_and_legacy_outbox_are_rejected_before_start() {
         .await
         .unwrap();
     assert_eq!(result.events, store.events("order").await);
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_repair_preserves_history_without_projection_or_rebroadcast() {
+    let original = Arc::new(LostAck::default());
+    let rt = runtime().with_outbox_projection(Arc::new(Delivery));
+    assert!(matches!(
+        order(&rt, original.clone()).await,
+        Err(RuntimeError::Unknown { .. })
+    ));
+    let cp = original.load("order").await.unwrap().unwrap();
+    assert_eq!(cp.events.last().unwrap().kind, EventKind::NodeCompleted);
+    for count in [0, 2] {
+        let upgraded = Arc::new(MemoryAtomicDurableStore::default());
+        upgraded.save(cp.clone()).await.unwrap();
+        upgraded
+            .append_batch(cp.events[..count].to_vec())
+            .await
+            .unwrap();
+        let bus = EventBus::default();
+        let mut receiver = bus.subscribe();
+        let result = rt
+            .clone()
+            .with_event_bus(bus)
+            .resume_from_checkpoint(
+                cp.clone(),
+                &CancellationHandle::new(),
+                false,
+                upgraded.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upgraded.events("order").await, result.events);
+        assert!(upgraded.pending_effects().await.is_empty());
+        assert_eq!(receiver.try_recv().unwrap().kind, EventKind::RunCompleted);
+        assert!(receiver.try_recv().is_err());
+    }
+    let corrupt = Arc::new(MemoryAtomicDurableStore::default());
+    corrupt.save(cp.clone()).await.unwrap();
+    corrupt.append(cp.events[1].clone()).await.unwrap();
+    assert!(rt
+        .resume_from_checkpoint(
+            cp.clone(),
+            &CancellationHandle::new(),
+            false,
+            corrupt.clone()
+        )
+        .await
+        .is_err());
+    assert_eq!(corrupt.load("order").await.unwrap().unwrap(), cp);
+    assert_eq!(corrupt.events("order").await, vec![cp.events[1].clone()]);
 }

@@ -136,7 +136,7 @@ impl AtomicDurableStore for FileDurableServiceStore {
 
 #[async_trait]
 impl CheckpointStore for FileDurableServiceStore {
-    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+    fn atomic_store(&self) -> Option<&dyn parrot_orchestration_runtime::RuntimeAtomicStore> {
         Some(self)
     }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
@@ -462,7 +462,7 @@ impl FileAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for FileAtomicDurableStore {
-    fn atomic_store(&self) -> Option<&dyn AtomicDurableStore> {
+    fn atomic_store(&self) -> Option<&dyn parrot_orchestration_runtime::RuntimeAtomicStore> {
         Some(self)
     }
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
