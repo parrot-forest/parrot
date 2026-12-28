@@ -356,6 +356,106 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
 }
 
 #[tokio::test]
+async fn durable_catalog_process_exits_before_start_receipt() {
+    use parrot_orchestration_durable::FileIdempotencyStore;
+    use parrot_orchestration_runtime::{
+        DurableError, IdempotencyLease, IdempotencyStore, RunResult,
+    };
+    struct ExitOnCommit(FileIdempotencyStore, Arc<AtomicUsize>);
+    #[async_trait]
+    impl IdempotencyStore for ExitOnCommit {
+        async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, _: String, _: RunResult) -> Result<(), DurableError> {
+            panic!("unfenced put")
+        }
+        async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+            self.0.claim_lease(key).await
+        }
+        async fn put_lease(
+            &self,
+            _: &IdempotencyLease,
+            result: RunResult,
+        ) -> Result<(), DurableError> {
+            assert_eq!(result.output, OrchestrationValue::text("approved"));
+            assert_eq!(self.1.load(Ordering::SeqCst), 1);
+            std::process::exit(75);
+        }
+    }
+    const CHILD: &str = "PARROT_TEST_RECEIPT_EXIT_DIR";
+    let writer = std::env::var_os(CHILD);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = writer
+        .as_deref()
+        .map(std::path::Path::new)
+        .unwrap_or(temp.path());
+    let store = catalog_store(dir);
+    let ledger = FileIdempotencyStore::new(dir.join("receipts")).with_lease_ttl_ms(500);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = args(r#"("checkout" 1 "42" "new" "paid")"#);
+    if writer.is_some() {
+        let graph = catalog_template(calls.clone(), "operator", 1)
+            .with_durable_catalog(
+                "orders-1",
+                store.clone(),
+                store,
+                Arc::new(ExitOnCommit(ledger, calls)),
+            )
+            .await
+            .unwrap();
+        let (_host, ctx) = catalog_scope(Arc::new(graph), "shop");
+        ctx.invoke("graph.deploy/v1", args(CHECKOUT)).await.unwrap();
+        ctx.invoke("graph.start/v1", start).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        panic!("writer did not reach the receipt boundary");
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "control::durable_catalog_process_exits_before_start_receipt",
+            "--nocapture",
+        ])
+        .env(CHILD, dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let ledger = Arc::new(ledger);
+    for _ in 0..2 {
+        let graph = catalog_template(calls.clone(), "operator", 1)
+            .with_durable_catalog("orders-1", store.clone(), store.clone(), ledger.clone())
+            .await
+            .unwrap();
+        let (_host, ctx) = catalog_scope(Arc::new(graph), "shop");
+        assert_eq!(
+            ctx.invoke("graph.inspect/v1", args(r#"("checkout" 1 "42")"#))
+                .await
+                .unwrap(),
+            args(r#"("completed" "approved" ())"#)
+        );
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                match ctx.invoke("graph.start/v1", start.clone()).await {
+                    Ok(status) => {
+                        assert_eq!(status, Datum::String("completed".into()));
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn durable_catalog_restart_replays_completed_order_without_redeploy() {
     const ROOT: &str = "PARROT_TEST_GRAPH_CATALOG_DIR";
     if let Some(dir) = std::env::var_os(ROOT) {

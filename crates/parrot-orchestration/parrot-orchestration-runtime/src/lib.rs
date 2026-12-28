@@ -3322,7 +3322,12 @@ impl MemoryControlPlane {
         }
     }
 
-    async fn run_start(&self, request: RunRequest) -> Result<CommandResult, ControlPlaneError> {
+    async fn run_start(
+        &self,
+        request: RunRequest,
+        actor: &str,
+    ) -> Result<CommandResult, ControlPlaneError> {
+        use sha2::{Digest, Sha256};
         self.runtime
             .admit_input(&request.input)
             .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
@@ -3364,6 +3369,51 @@ impl MemoryControlPlane {
             .clone()
             .unwrap_or_else(|| request.request_id.clone());
         let key = scoped_idempotency_key(&request.tenant_id, &key);
+        // Retries may carry a fresh transport id, trace and deadline. Replaying a
+        // completion never extends the original deadline or re-enters execution.
+        let identity: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(&(
+                "parrot.start.v1",
+                actor,
+                &key,
+                &run_id,
+                &request.application_id,
+                &request.runtime_id,
+                &request.flow_id,
+                request.flow_version,
+                &request.input,
+                &request.metadata,
+                &request.budget,
+                &request.capabilities,
+                request.priority,
+            ))
+            .map_err(|_| ControlPlaneError::Rejected("invalid start intent".into()))?,
+        )
+        .into();
+        let completion = |cp: &RunCheckpoint| -> Result<CommandResult, ControlPlaneError> {
+            if !cp.completed
+                || cp.status != CheckpointStatus::Completed
+                || cp.run_id != run_id
+                || cp.flow_id != request.flow_id
+                || cp.flow_version != request.flow_version
+                || cp.input.as_ref() != Some(&request.input)
+                || cp.output.is_none()
+                || !cp.active_nodes.is_empty()
+                || !cp.admission.as_ref().is_some_and(|a| {
+                    a.start_digest == Some(identity) && a.context.tenant_id == request.tenant_id
+                })
+                || self.runtime.validate_checkpoint(cp).is_err()
+            {
+                return Err(ControlPlaneError::IdempotencyConflict(key.clone()));
+            }
+            Ok(CommandResult {
+                command_id: request.request_id.clone(),
+                run_id: run_id.clone(),
+                status: RunStatus::Completed,
+                checkpoint_version: cp.checkpoint_version,
+                event_sequence: cp.events.len() as u64,
+            })
+        };
         if let Some(existing) = self
             .idempotency
             .get(&key)
@@ -3379,23 +3429,14 @@ impl MemoryControlPlane {
                 .await
                 .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
                 .ok_or_else(|| ControlPlaneError::IdempotencyConflict(key.clone()))?;
-            if !checkpoint.completed
-                || checkpoint.status != CheckpointStatus::Completed
-                || checkpoint.run_id != run_id
-                || checkpoint.flow_id != request.flow_id
-                || checkpoint.flow_version != request.flow_version
-                || checkpoint.input.as_ref() != Some(&request.input)
-                || self.runtime.validate_checkpoint(&checkpoint).is_err()
+            if Some(&existing.output) != checkpoint.output.as_ref()
+                || existing.state != checkpoint.state
+                || existing.steps != checkpoint.steps
+                || existing.events != checkpoint.events
             {
                 return Err(ControlPlaneError::IdempotencyConflict(key));
             }
-            return Ok(CommandResult {
-                command_id: request.request_id,
-                run_id,
-                status: RunStatus::Completed,
-                checkpoint_version: checkpoint.checkpoint_version,
-                event_sequence: existing.events.len() as u64,
-            });
+            return completion(&checkpoint);
         }
         let Some(lease) = self
             .idempotency
@@ -3436,9 +3477,25 @@ impl MemoryControlPlane {
         }
         match self.checkpoints.load(&run_id).await {
             Ok(None) => {}
-            Ok(Some(_)) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(ControlPlaneError::IdempotencyConflict(key));
+            Ok(Some(cp)) => {
+                // A previous owner may have died after committing the final
+                // checkpoint but before publishing the fenced receipt.
+                let Ok(reply) = completion(&cp) else {
+                    let _ = self.idempotency.release_lease(&lease).await;
+                    return Err(ControlPlaneError::IdempotencyConflict(key));
+                };
+                let result = RunResult {
+                    run_id,
+                    output: cp.output.expect("completion checked output"),
+                    state: cp.state,
+                    steps: cp.steps,
+                    events: cp.events,
+                };
+                self.idempotency
+                    .put_lease(&lease, result)
+                    .await
+                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
+                return Ok(reply);
             }
             Err(error) => {
                 let _ = self.idempotency.release_lease(&lease).await;
@@ -3450,7 +3507,8 @@ impl MemoryControlPlane {
             .lock()
             .await
             .insert(run_id.clone(), cancellation.clone());
-        let runtime = self.runtime.clone();
+        let mut runtime = self.runtime.as_ref().clone();
+        runtime.start_digest = Some(identity);
         let checkpoints = self.checkpoints.clone();
         let idempotency = self.idempotency.clone();
         let cancellations = self.cancellations.clone();
@@ -3614,7 +3672,7 @@ impl MemoryControlPlane {
                         (deadline, None) | (None, deadline) => deadline,
                     };
                 request.trace = envelope.trace.clone();
-                self.run_start(request).await?
+                self.run_start(request, &envelope.actor_id).await?
             }
             RunCommand::Cancel { run_id, .. } => {
                 self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
@@ -3894,6 +3952,7 @@ impl OrchestrationControlPlane for MemoryControlPlane {
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    start_digest: Option<[u8; 32]>,
     application_id: String,
     runtime_id: String,
     flow: Arc<FlowDefinition>,
@@ -3918,6 +3977,7 @@ impl InlineRuntime {
             return Err(RuntimeError::NoEntry);
         }
         Ok(Self {
+            start_digest: None,
             application_id: application_id.into(),
             runtime_id: runtime_id.into(),
             flow: Arc::new(flow),
@@ -4660,6 +4720,10 @@ impl InlineRuntime {
                 ..context_overrides.clone()
             },
         );
+        admission.start_digest = initial_checkpoint
+            .as_ref()
+            .and_then(|cp| cp.admission.as_ref()?.start_digest)
+            .or(self.start_digest);
         let mut pending = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.pending.clone())
@@ -8777,6 +8841,58 @@ mod tests {
                 .completed
         );
         (control, command)
+    }
+
+    #[tokio_orchestration::test]
+    async fn control_admission_repairs_missing_receipt_only_for_original_start() {
+        let (control, original) = completed_control_run().await;
+        let before = control
+            .checkpoints
+            .load("control-run")
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = Arc::new(MemoryIdempotencyStore::default());
+        let restarted = MemoryControlPlane::new(control.runtime.as_ref().clone())
+            .with_checkpoint_store(control.checkpoints.clone())
+            .with_idempotency_store(fresh.clone());
+        for case in 0..5 {
+            let mut changed = original.clone();
+            changed.command_id = format!("changed-{case}");
+            let RunCommand::Start(request) = &mut changed.command else {
+                unreachable!()
+            };
+            match case {
+                0 => request.idempotency_key = Some("other".into()),
+                1 => request.input = OrchestrationValue::Null,
+                2 => changed.actor_id = "other".into(),
+                3 => request.priority += 1,
+                _ => request.budget.max_steps -= 1,
+            }
+            assert!(matches!(
+                restarted.submit(changed).await,
+                Err(ControlPlaneError::IdempotencyConflict(_))
+            ));
+        }
+        let key = scoped_idempotency_key("tenant", "idem-1");
+        assert!(fresh.get(&key).await.unwrap().is_none());
+        let reply = restarted.submit(original.clone()).await.unwrap();
+        assert_eq!(reply.status, RunStatus::Completed);
+        assert_eq!(reply.checkpoint_version, before.checkpoint_version);
+        let repaired = fresh.get(&key).await.unwrap().unwrap();
+        assert_eq!(repaired.events, before.events);
+        assert_eq!(Some(repaired.output), before.output);
+        assert_eq!(
+            control.checkpoints.load("control-run").await.unwrap(),
+            Some(before)
+        );
+        let mut changed = original;
+        changed.command_id = "new-id".into();
+        changed.actor_id = "other".into();
+        assert!(matches!(
+            restarted.submit(changed).await,
+            Err(ControlPlaneError::IdempotencyConflict(_))
+        ));
     }
 
     #[tokio_orchestration::test]

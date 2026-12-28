@@ -10,5 +10,7 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio-orchestration = { workspace = true }

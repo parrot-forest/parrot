@@ -1085,6 +1085,8 @@ dependencies = [
  "futures",
  "parrot-orchestration-core",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]

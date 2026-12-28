@@ -3,6 +3,9 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    /// Stable Start intent. Older or directly executed snapshots have no proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_digest: Option<[u8; 32]>,
     pub budget: BudgetSnapshot,
     pub context: RunContextOverrides,
     /// A sibling stopped while other external effects still need reconciliation.
@@ -104,6 +107,7 @@ pub(super) fn for_node(
 
 #[derive(Clone)]
 pub(super) struct RunBudget {
+    pub start_digest: Option<[u8; 32]>,
     pub budget: BudgetSnapshot,
     pub deferred_failure: Option<CheckpointStatus>,
     start: Instant,
@@ -113,6 +117,7 @@ pub(super) struct RunBudget {
 impl RunBudget {
     pub fn new(budget: BudgetSnapshot, start: Instant, context: RunContextOverrides) -> Self {
         Self {
+            start_digest: None,
             budget,
             deferred_failure: None,
             start,
@@ -129,6 +134,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            start_digest: self.start_digest,
             budget,
             deferred_failure: self.deferred_failure.clone(),
             context: self.context.clone(),
