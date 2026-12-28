@@ -97,9 +97,6 @@ create table if not exists orchestration_run_commands (
   receipt jsonb, created_at timestamptz not null default clock_timestamp(),
   primary key(application_id,runtime_id,tenant_id,command_id)
 );
-create unique index if not exists orchestration_pending_control
-  on orchestration_run_commands(application_id,runtime_id,tenant_id,run_id,signal)
-  where receipt is null;
 create table if not exists orchestration_events (
   application_id text not null,
   runtime_id text not null,
@@ -134,8 +131,6 @@ create table if not exists orchestration_outbox (
   delivered boolean not null default false,
   primary key (application_id, runtime_id, tenant_id, outbox_id)
 );
-create index if not exists orchestration_outbox_pending_idx
-  on orchestration_outbox (application_id, runtime_id, tenant_id, delivered, outbox_id);
 create table if not exists orchestration_idempotency (
   application_id text not null,
   runtime_id text not null,
@@ -173,8 +168,6 @@ create table if not exists orchestration_timers (
   fencing_token bigint not null default 0,
   primary key (application_id, runtime_id, tenant_id, timer_id)
 );
-create index if not exists orchestration_timers_due_idx
-  on orchestration_timers (application_id, runtime_id, tenant_id, due_unix_ms);
 create table if not exists orchestration_dispatch (
   application_id text not null, runtime_id text not null, policy jsonb not null,
   last_tenant text not null default '', remaining integer not null default 0,
@@ -195,12 +188,6 @@ create table if not exists orchestration_work (
   primary key(application_id, runtime_id, work_id),
   unique(application_id, runtime_id, tenant_id, run_id, revision, step_id)
 );
-alter table orchestration_work add column if not exists started boolean not null default false;
-create index if not exists orchestration_work_pending
-  on orchestration_work(application_id,runtime_id,tenant_id,priority desc,deadline,position)
-  where result is null;
-create index if not exists orchestration_work_claimed
-  on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
 create table if not exists orchestration_node_attempts (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   step_id text not null, attempt bigint not null, binding bytea not null, expires bigint not null,
@@ -218,8 +205,6 @@ create table if not exists orchestration_starts (
   primary key(application_id,runtime_id,tenant_id,run_id), unique(position),
   check ((status='queued')=(body is not null))
 );
-create index if not exists orchestration_starts_pending
-  on orchestration_starts(application_id,runtime_id,priority,position) where status='queued';
 create table if not exists orchestration_inbox (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   event_id text not null, event_type text not null, correlation_key text not null,
@@ -229,13 +214,45 @@ create table if not exists orchestration_inbox (
   primary key(application_id,runtime_id,tenant_id,event_id),
   unique(application_id,runtime_id,tenant_id,receipt)
 );
-create index if not exists orchestration_inbox_ready
-  on orchestration_inbox(application_id,runtime_id,tenant_id,event_type,correlation_key,position)
-  where not consumed;
--- IF NOT EXISTS alone still takes a table lock on a live lease writer.
--- Acquire the upgrade locks last, following the inbox -> lease commit order.
+-- Even IF NOT EXISTS takes table locks. On a fully migrated database skip
+-- DDL before it can deadlock a workflow writer holding inbox and command rows.
 do $upgrade$
 begin
+    if to_regclass('orchestration_pending_control') is null then
+        create unique index orchestration_pending_control
+          on orchestration_run_commands(application_id,runtime_id,tenant_id,run_id,signal)
+          where receipt is null;
+    end if;
+    if to_regclass('orchestration_outbox_pending_idx') is null then
+        create index orchestration_outbox_pending_idx
+          on orchestration_outbox (application_id, runtime_id, tenant_id, delivered, outbox_id);
+    end if;
+    if to_regclass('orchestration_timers_due_idx') is null then
+        create index orchestration_timers_due_idx
+          on orchestration_timers (application_id, runtime_id, tenant_id, due_unix_ms);
+    end if;
+    if not exists (select from pg_catalog.pg_attribute
+        where attrelid='orchestration_work'::regclass and attname='started' and not attisdropped) then
+        alter table orchestration_work add column started boolean not null default false;
+    end if;
+    if to_regclass('orchestration_work_pending') is null then
+        create index orchestration_work_pending
+          on orchestration_work(application_id,runtime_id,tenant_id,priority desc,deadline,position)
+          where result is null;
+    end if;
+    if to_regclass('orchestration_work_claimed') is null then
+        create index orchestration_work_claimed
+          on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
+    end if;
+    if to_regclass('orchestration_starts_pending') is null then
+        create index orchestration_starts_pending
+          on orchestration_starts(application_id,runtime_id,priority,position) where status='queued';
+    end if;
+    if to_regclass('orchestration_inbox_ready') is null then
+        create index orchestration_inbox_ready
+          on orchestration_inbox(application_id,runtime_id,tenant_id,event_type,correlation_key,position)
+          where not consumed;
+    end if;
     if not exists (select from pg_catalog.pg_attribute
         where attrelid='orchestration_leases'::regclass and attname='reserved_slots' and not attisdropped) then
         alter table orchestration_leases add column reserved_slots bigint not null default 0 check (reserved_slots >= 0);

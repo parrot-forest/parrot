@@ -651,6 +651,25 @@ async fn repeated_migration_does_not_wait_for_a_lease_writer() {
 }
 
 #[tokio::test]
+async fn repeated_migration_does_not_lock_active_workflow_writers() {
+    let Some(db) = store().await else { return };
+    let mut tx = db.pool().begin().await.unwrap();
+    sqlx::query(
+        "lock table orchestration_run_commands, orchestration_inbox,
+        orchestration_work, orchestration_timers, orchestration_starts,
+        orchestration_outbox in row exclusive mode",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let result = timeout(Duration::from_secs(2), db.migrate()).await;
+    tx.rollback().await.unwrap();
+    result
+        .expect("migration blocked on installed workflow schema")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn activation_does_not_strand_an_existing_namespace() {
     let Some(db) = store().await else { return };
     let tenant = "tenant-a";
