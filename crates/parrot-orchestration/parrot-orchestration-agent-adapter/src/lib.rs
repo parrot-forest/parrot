@@ -79,7 +79,7 @@ struct AgentActivityControl {
 }
 
 pub struct AgentActivity {
-    receipt: std::sync::OnceLock<ResourceCost>,
+    receipt: std::sync::OnceLock<(ResourceCost, u32)>,
     runner: Arc<GraphRunner>,
     controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
     media_uri_policy: Option<Arc<MediaUriPolicy>>,
@@ -495,7 +495,11 @@ impl NodeExecutor for AgentActivity {
         _: &OrchestrationValue,
         reserved: ResourceCost,
     ) -> ResourceCost {
-        self.receipt.get().copied().unwrap_or(reserved)
+        self.receipt.get().map(|r| r.0).unwrap_or(reserved)
+    }
+
+    fn child_steps(&self) -> Option<u32> {
+        self.receipt.get().map(|r| r.1)
     }
 
     async fn execute(
@@ -1056,11 +1060,14 @@ impl NodeExecutor for AgentActivity {
                 }
                 self.finish_run(&control_key, AgentActivityStatus::Completed, None);
                 let totals = usage.totals();
-                let _ = self.receipt.set(ResourceCost {
-                    external_calls: totals.calls as u32,
-                    bytes: totals.bytes,
-                    cost_micros: totals.cost_micros,
-                });
+                let _ = self.receipt.set((
+                    ResourceCost {
+                        external_calls: totals.calls as u32,
+                        bytes: totals.bytes,
+                        cost_micros: totals.cost_micros,
+                    },
+                    result.steps,
+                ));
                 output
             }
             Err(error) => {

@@ -2019,6 +2019,7 @@ impl SubflowStore for FileSubflowStore {
             || record.result.is_some()
             || record.error.is_some()
             || record.usage.is_some()
+            || record.child_steps.is_some()
         {
             return Err("invalid initial subflow state".into());
         }
@@ -3936,6 +3937,7 @@ mod tests {
     async fn subflow_start_has_one_owner_and_reopens_with_the_same_charge() {
         let dir = tempdir().unwrap();
         let mut record = SubflowRecord {
+            child_steps: None,
             usage: None,
             parent_run_id: "parent".into(),
             parent_node_id: "node".into(),
@@ -3964,11 +3966,17 @@ mod tests {
         let initial = record.clone();
         record.status = SubflowStatus::Completed;
         record.result = Some(OrchestrationValue::text("receipt"));
+        record.child_steps = Some(4);
         record.usage = Some(parrot_orchestration_core::ResourceCost {
             external_calls: 1,
             bytes: 10,
             cost_micros: 20,
         });
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy.as_object_mut().unwrap().remove("child_steps");
+        let legacy: SubflowRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.child_steps, None);
+        assert_eq!(legacy.usage, record.usage);
         FileSubflowStore::new(dir.path())
             .update(record.clone())
             .await
@@ -3981,6 +3989,9 @@ mod tests {
         let mut stale = initial;
         stale.parent_budget_version -= 1;
         assert!(reopened.claim_start(stale).await.is_err());
+        let mut changed = record.clone();
+        changed.child_steps = Some(1);
+        assert!(reopened.update(changed).await.is_err());
         record.usage = None;
         assert!(reopened.update(record).await.is_err());
     }
@@ -4046,6 +4057,7 @@ mod tests {
 
         let subflows = FileSubflowStore::new(dir.path());
         let record = SubflowRecord {
+            child_steps: None,
             usage: None,
             parent_run_id: "parent".into(),
             parent_node_id: "child".into(),

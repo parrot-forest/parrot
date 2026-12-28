@@ -139,6 +139,10 @@ impl NodeExecutor for ActivityNode {
         }))
     }
 
+    fn child_steps(&self) -> Option<u32> {
+        self.executor.child_steps()
+    }
+
     fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
         self.executor.reservation(node, context)
     }
@@ -524,7 +528,7 @@ impl HumanTaskNode {
 }
 
 pub struct SubflowNode {
-    receipt: OnceLock<ResourceCost>,
+    receipt: OnceLock<(ResourceCost, Option<u32>)>,
     runtime: Arc<WorkflowRuntime>,
     relationships: Option<Arc<dyn SubflowStore>>,
     versions: Option<Arc<WorkflowVersionRegistry>>,
@@ -572,7 +576,11 @@ impl NodeExecutor for SubflowNode {
         _: &OrchestrationValue,
         reserved: ResourceCost,
     ) -> ResourceCost {
-        self.receipt.get().copied().unwrap_or(reserved)
+        self.receipt.get().map(|r| r.0).unwrap_or(reserved)
+    }
+
+    fn child_steps(&self) -> Option<u32> {
+        self.receipt.get().and_then(|r| r.1)
     }
 
     fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
@@ -607,6 +615,7 @@ impl NodeExecutor for SubflowNode {
             .delegated()
             .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
         let mut relationship = SubflowRecord {
+            child_steps: None,
             parent_run_id: context.run_id.clone(),
             parent_node_id: context.node_id.clone(),
             child_run_id: child_run_id.clone(),
@@ -661,6 +670,7 @@ impl NodeExecutor for SubflowNode {
                     relationship.status = SubflowStatus::Completed;
                     relationship.result = Some(result.output.clone());
                     relationship.usage = Some(usage);
+                    relationship.child_steps = Some(result.steps);
                     if let Err(error) = store.update(relationship).await {
                         return Ok(NodeOutcome::Unknown {
                             operation_id: child_run_id,
@@ -668,7 +678,7 @@ impl NodeExecutor for SubflowNode {
                         });
                     }
                 }
-                let _ = self.receipt.set(usage);
+                let _ = self.receipt.set((usage, Some(result.steps)));
                 result
             }
             Err(
@@ -732,7 +742,7 @@ impl SubflowNode {
         match relationship.status {
             SubflowStatus::Completed => {
                 if let Some(usage) = relationship.usage {
-                    let _ = self.receipt.set(usage);
+                    let _ = self.receipt.set((usage, relationship.child_steps));
                 }
                 let Some(output) = relationship.result else {
                     return Err(NodeError::Failed(
@@ -756,6 +766,7 @@ impl SubflowNode {
             SubflowStatus::Cancelled => Ok(NodeOutcome::Cancelled),
             SubflowStatus::Running => {
                 if relationship.usage.is_some()
+                    || relationship.child_steps.is_some()
                     || relationship.result.is_some()
                     || relationship.error.is_some()
                 {
@@ -890,6 +901,10 @@ impl NodeExecutor for CompensationNode {
 
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         self.executor.child_attempt()
+    }
+
+    fn child_steps(&self) -> Option<u32> {
+        self.executor.child_steps()
     }
 
     fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
@@ -3118,7 +3133,12 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn subflow_charges_actual_usage_before_parent_continues() {
-        for (limit, explicit, allowed) in [(1, false, false), (2, true, true), (2, false, true)] {
+        for (limit, explicit, steps, allowed) in [
+            (2, false, 2, false),
+            (1, false, 10, false),
+            (2, true, 3, true),
+            (2, false, 10, true),
+        ] {
             let mut pay = node("pay", ACTIVITY, OrchestrationValue::Null);
             for (key, amount) in [("external_calls", 1), ("bytes", 10), ("cost_micros", 20)] {
                 pay.metadata.insert(
@@ -3171,7 +3191,7 @@ mod tests {
                             max_external_calls: limit,
                             max_bytes: 20,
                             max_cost_micros: 40,
-                            ..BudgetSnapshot::new(10, 10000)
+                            ..BudgetSnapshot::new(steps, 10000)
                         },
                         RunContextOverrides::default(),
                         store.clone(),
@@ -3185,13 +3205,16 @@ mod tests {
                 );
                 let cp = store.load("run").await.unwrap().unwrap();
                 let b = cp.admission.unwrap().budget;
+                assert_eq!(cp.steps, if allowed { 3 } else { 2 });
+                assert_eq!(b.consumed_steps, cp.steps);
+                let charged = if allowed { 2 } else { 1 };
                 assert_eq!(
                     (
                         b.consumed_external_calls,
                         b.consumed_bytes,
                         b.consumed_cost_micros
                     ),
-                    (limit, u64::from(limit) * 10, u64::from(limit) * 20)
+                    (charged, u64::from(charged) * 10, u64::from(charged) * 20)
                 );
                 assert_eq!(cp.completed_nodes.contains("pay"), allowed);
                 let receipt = relationships
@@ -3385,6 +3408,7 @@ mod tests {
         let relationships = Arc::new(parrot_workflow_core::MemorySubflowStore::default());
         relationships
             .admit(SubflowRecord {
+                child_steps: None,
                 usage: None,
                 parent_run_id: "parent-run".into(),
                 parent_node_id: "child".into(),

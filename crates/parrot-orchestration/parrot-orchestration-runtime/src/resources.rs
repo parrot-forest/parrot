@@ -111,6 +111,7 @@ pub(super) fn for_node(
         }
         _ => Err(invalid(field)),
     };
+    child_limit(node)?;
     let calls = u32::try_from(amount("parrot.budget.external_calls")?)
         .map_err(|_| invalid("external_calls"))?;
     Ok(ResourceCost {
@@ -118,6 +119,19 @@ pub(super) fn for_node(
         external_calls: calls.max(minimum.external_calls),
         cost_micros: amount("parrot.budget.cost_micros")?.max(minimum.cost_micros),
     })
+}
+
+fn child_limit(node: &NodeSpec) -> Result<Option<u32>, RuntimeError> {
+    match node.metadata.get("parrot.budget.child_steps") {
+        None => Ok(None),
+        Some(OrchestrationValue::Integer(n)) if *n > 0 && *n <= i64::from(u32::MAX) => {
+            Ok(Some(*n as u32))
+        }
+        _ => Err(RuntimeError::InvalidInput(format!(
+            "invalid child step limit for {}",
+            node.id
+        ))),
+    }
 }
 
 #[derive(Clone)]
@@ -163,6 +177,9 @@ impl RunBudget {
 
 /// A single writer stages each round before any of its nodes are dispatched.
 pub(super) struct WaveBudget {
+    /// Previous steps plus nested reservations, excluding this wave's parent nodes.
+    pub steps: u32,
+    pub parent_slots: u32,
     pub staged_steps: Vec<String>,
     pub dirty: bool,
     pub ledger: RunBudget,
@@ -173,11 +190,12 @@ pub(super) struct WaveBudget {
 impl WaveBudget {
     pub fn reserve(
         &mut self,
+        node: &NodeSpec,
         ctx: &mut NodeContext,
         cost: ResourceCost,
-        delegated: bool,
+        children_left: u32,
         binding: Option<OperationBinding>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<u32, RuntimeError> {
         let current = self.ledger.checkpoint(ctx.budget.consumed_steps).budget;
         let mut next = current.clone();
         let exhausted = |resource| RuntimeError::ResourceExhausted {
@@ -195,6 +213,23 @@ impl WaveBudget {
             .ok_or_else(|| exhausted("external_calls"))?;
         let concurrency = ctx.budget.active_concurrency;
         ctx.budget = current;
+        let delegated = children_left != 0;
+        let mut child_steps = 0;
+        if delegated {
+            let start = self
+                .steps
+                .checked_add(self.parent_slots)
+                .ok_or(RuntimeError::StepBudgetExceeded)?;
+            let available = ctx.budget.max_steps.saturating_sub(start);
+            child_steps = child_limit(node)?
+                .unwrap_or_else(|| available.div_ceil(children_left))
+                .min(available);
+            if child_steps == 0 {
+                return Err(RuntimeError::StepBudgetExceeded);
+            }
+            ctx.budget.consumed_steps = start;
+            ctx.budget.max_steps = start + child_steps;
+        }
         ctx.budget.active_concurrency = concurrency;
         if delegated || cost.bytes > 0 {
             ctx.budget.max_bytes = next.consumed_bytes;
@@ -234,12 +269,14 @@ impl WaveBudget {
         self.ledger.budget.consumed_bytes = next.consumed_bytes;
         self.ledger.budget.consumed_external_calls = next.consumed_external_calls;
         self.ledger.budget.consumed_cost_micros = next.consumed_cost_micros;
-        self.dirty |= cost != ResourceCost::default();
-        Ok(())
+        self.steps += child_steps;
+        self.dirty |= cost != ResourceCost::default() || child_steps > 0;
+        Ok(child_steps)
     }
 
     pub async fn flush(&mut self) -> Result<(), RuntimeError> {
         if let Some((store, cp)) = &mut self.durable {
+            cp.steps = self.steps;
             let mut admission = self.ledger.checkpoint(cp.steps);
             if let Some(previous) = &cp.admission {
                 admission
@@ -264,8 +301,13 @@ impl WaveBudget {
         node: &str,
         reserved: ResourceCost,
         used: ResourceCost,
+        child_steps: u32,
+        actual: Option<u32>,
     ) -> Result<(), RuntimeError> {
+        let actual = actual.unwrap_or(child_steps);
         if used.external_calls > reserved.external_calls
+            || actual > child_steps
+            || (child_steps != 0 && actual == 0)
             || used.bytes > reserved.bytes
             || used.cost_micros > reserved.cost_micros
         {
@@ -274,6 +316,7 @@ impl WaveBudget {
                 reason: "usage exceeds reservation".into(),
             });
         }
+        self.steps -= child_steps - actual;
         let b = &mut self.ledger.budget;
         b.consumed_external_calls -= reserved.external_calls - used.external_calls;
         b.consumed_bytes -= reserved.bytes - used.bytes;

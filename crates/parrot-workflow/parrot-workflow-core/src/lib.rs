@@ -365,6 +365,9 @@ pub enum SubflowStatus {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubflowRecord {
+    /// Includes nested children. Legacy completions keep their full reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_steps: Option<u32>,
     /// Charged together with the terminal output. Legacy records lack a receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<parrot_orchestration_core::ResourceCost>,
@@ -453,6 +456,7 @@ impl SubflowStore for MemorySubflowStore {
             || record.result.is_some()
             || record.error.is_some()
             || record.usage.is_some()
+            || record.child_steps.is_some()
         {
             return Err("invalid initial subflow state".into());
         }
@@ -1446,6 +1450,7 @@ mod tests {
     async fn subflow_store_is_idempotent_and_updates_terminal_result() {
         let store = MemorySubflowStore::default();
         let record = SubflowRecord {
+            child_steps: None,
             usage: None,
             parent_run_id: "parent".into(),
             parent_node_id: "child".into(),

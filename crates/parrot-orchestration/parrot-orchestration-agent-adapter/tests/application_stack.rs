@@ -306,6 +306,9 @@ async fn agent_usage_is_scoped_and_settled_in_parent_checkpoint() {
                 .admission
                 .unwrap()
                 .budget;
+            if result.is_ok() {
+                assert_eq!(b.consumed_steps, 2, "Agent node plus its parent activity");
+            }
             (
                 result.is_ok(),
                 b.consumed_external_calls,

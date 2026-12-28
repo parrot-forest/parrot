@@ -134,8 +134,14 @@ pub trait NodeExecutor: Send + Sync {
     }
 
     /// A child owns its usage receipt for one dispatch attempt. Unspecified
-    /// dimensions borrow the parent's currently available balance.
+    /// dimensions share the parent's available balance with ready siblings.
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        None
+    }
+
+    /// Actual steps, including descendants, for this successful child attempt.
+    /// Without a receipt the full delegated step allowance remains charged.
+    fn child_steps(&self) -> Option<u32> {
         None
     }
 
@@ -5344,6 +5350,8 @@ impl InlineRuntime {
                 }
                 if !retry.is_empty() {
                     let mut budget = WaveBudget {
+                        steps,
+                        parent_slots: outcomes.len() as u32,
                         ledger: admission,
                         revision: checkpoint_revision,
                         durable: checkpoint_store.clone().zip(initial_checkpoint.clone()),
@@ -5364,6 +5372,7 @@ impl InlineRuntime {
                         outcomes[index] = result;
                     }
                     checkpoint_revision = budget.revision;
+                    steps = budget.steps;
                     admission = budget.ledger;
                 }
                 outcomes
@@ -5665,6 +5674,8 @@ impl InlineRuntime {
                     None
                 };
                 let mut budget = WaveBudget {
+                    steps,
+                    parent_slots: jobs.len() as u32,
                     ledger: admission,
                     revision: checkpoint_revision,
                     durable,
@@ -5686,6 +5697,7 @@ impl InlineRuntime {
                     );
                 }
                 checkpoint_revision = budget.revision;
+                steps = budget.steps;
                 admission = budget.ledger;
                 outcomes
             };
@@ -6229,7 +6241,29 @@ impl InlineRuntime {
             }
             let now = Instant::now();
             let mut round = Vec::with_capacity(pending.len());
-            for (index, attempt, at) in std::mem::take(&mut pending) {
+            let ready: Vec<_> = std::mem::take(&mut pending)
+                .into_iter()
+                .map(|(index, attempt, at)| {
+                    let child = if at <= now && !cancellation.is_cancelled() && now < deadline {
+                        jobs[index].1.child_attempt()
+                    } else {
+                        None
+                    };
+                    (index, attempt, at, child)
+                })
+                .collect();
+            let mut children_left = ready
+                .iter()
+                .filter(|(_, _, _, child)| child.is_some())
+                .count() as u32;
+            for (index, attempt, at, child) in ready {
+                let shares = if child.is_some() {
+                    let n = children_left;
+                    children_left -= 1;
+                    n
+                } else {
+                    0
+                };
                 let (node, base, original) = &jobs[index];
                 if cancellation.is_cancelled() {
                     outcomes.push((index, Err(RuntimeError::Cancelled(original.run_id.clone()))));
@@ -6254,8 +6288,6 @@ impl InlineRuntime {
                     outcomes.push((index, Err(error)));
                     continue;
                 }
-                let child = base.child_attempt();
-                let delegated = child.is_some();
                 let executor = child.unwrap_or_else(|| base.clone());
                 let binding = match retry::bind(
                     node,
@@ -6273,21 +6305,29 @@ impl InlineRuntime {
                 };
                 let reservation = resources::for_node(node, executor.reservation(node, &context))
                     .and_then(|mut cost| {
-                        if delegated {
+                        if shares > 0 {
                             let b = &budget.ledger.budget;
                             if !node.metadata.contains_key("parrot.budget.bytes") {
-                                cost.bytes = b.max_bytes - b.consumed_bytes;
+                                cost.bytes = cost.bytes.max(
+                                    (b.max_bytes - b.consumed_bytes).div_ceil(u64::from(shares)),
+                                );
                             }
                             if !node.metadata.contains_key("parrot.budget.external_calls") {
-                                cost.external_calls =
-                                    b.max_external_calls - b.consumed_external_calls;
+                                cost.external_calls = cost.external_calls.max(
+                                    (b.max_external_calls - b.consumed_external_calls)
+                                        .div_ceil(shares),
+                                );
                             }
                             if !node.metadata.contains_key("parrot.budget.cost_micros") {
-                                cost.cost_micros = b.max_cost_micros - b.consumed_cost_micros;
+                                cost.cost_micros = cost.cost_micros.max(
+                                    (b.max_cost_micros - b.consumed_cost_micros)
+                                        .div_ceil(u64::from(shares)),
+                                );
                             }
                         }
-                        budget.reserve(&mut context, cost, delegated, binding)?;
-                        Ok(cost)
+                        let child_steps =
+                            budget.reserve(node, &mut context, cost, shares, binding)?;
+                        Ok((cost, child_steps))
                     });
                 match reservation {
                     Ok(cost) => round.push((index, executor, context, cost)),
@@ -6320,7 +6360,9 @@ impl InlineRuntime {
                 self.dispatch_attempt(&jobs[*idx].0, executor, context, cancellation, deadline)
             }))
             .await;
-            for ((index, executor, context, reserved), result) in round.into_iter().zip(results) {
+            for ((index, executor, context, (reserved, child_steps)), result) in
+                round.into_iter().zip(results)
+            {
                 let node = &jobs[index].0;
                 let outcome = match result {
                     Ok(Attempt::Continue(code)) => {
@@ -6337,7 +6379,13 @@ impl InlineRuntime {
                     Ok(Attempt::Break(value)) => {
                         let settled = if let NodeOutcome::Completed { output, .. } = &value {
                             let used = executor.usage(node, &context, output, reserved);
-                            budget.settle(&node.id, reserved, used)
+                            budget.settle(
+                                &node.id,
+                                reserved,
+                                used,
+                                child_steps,
+                                executor.child_steps(),
+                            )
                         } else {
                             Ok(())
                         };
@@ -7107,6 +7155,139 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("ok"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn child_step_reservations_cover_parallel_siblings_and_unknown() {
+        for invalid in [
+            OrchestrationValue::Integer(0),
+            OrchestrationValue::Integer(-1),
+            OrchestrationValue::Integer(i64::from(u32::MAX) + 1),
+            OrchestrationValue::text("1"),
+        ] {
+            let mut spec = node("child");
+            spec.metadata
+                .insert("parrot.budget.child_steps".into(), invalid);
+            assert!(matches!(
+                InlineRuntime::new(
+                    "app",
+                    "runtime",
+                    flow(vec![spec], vec![]),
+                    NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode))
+                )
+                .unwrap()
+                .run("invalid-limit", OrchestrationValue::Null)
+                .await,
+                Err(RuntimeError::InvalidInput(_))
+            ));
+        }
+        #[derive(Clone)]
+        struct Child(Arc<AtomicU64>, Option<u32>, bool);
+        #[async_trait]
+        impl NodeExecutor for Child {
+            fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+                Some(Arc::new(self.clone()))
+            }
+            fn child_steps(&self) -> Option<u32> {
+                self.1
+            }
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                ctx: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(ctx.budget.steps_remaining(), 2);
+                assert_eq!(
+                    ctx.budget.max_external_calls - ctx.budget.consumed_external_calls,
+                    2
+                );
+                assert_eq!(
+                    ctx.budget.max_cost_micros - ctx.budget.consumed_cost_micros,
+                    10
+                );
+                assert_eq!(ctx.budget.max_bytes - ctx.budget.consumed_bytes, 16);
+                if self.2 {
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id: ctx.node_id,
+                        reason: "reconcile".into(),
+                    });
+                }
+                Ok(NodeOutcome::Completed {
+                    output: ctx.input,
+                    state_patch: None,
+                })
+            }
+        }
+        for (limit, usage, unknown, expected, calls) in [
+            (6, Some(1), false, 4, 2),
+            (6, None, false, 6, 2),
+            (6, Some(1), true, 6, 2),
+            (2, Some(1), false, 0, 0),
+            (6, Some(3), false, 4, 2),
+            (6, Some(0), false, 4, 2),
+        ] {
+            let store = Arc::new(MemoryCheckpointStore::default());
+            let count = Arc::new(AtomicU64::new(0));
+            let mut nodes = vec![node("left"), node("right")];
+            for n in nodes.iter_mut().filter(|_| usage != Some(1)) {
+                n.metadata.insert(
+                    "parrot.budget.child_steps".into(),
+                    OrchestrationValue::Integer(2),
+                );
+            }
+            let runtime = InlineRuntime::new(
+                "app",
+                "runtime",
+                flow(nodes, vec![]),
+                NodeRegistry::default()
+                    .with_executor("replace", Arc::new(Child(count.clone(), usage, unknown))),
+            )
+            .unwrap();
+            let cancel = CancellationHandle::new();
+            let result = runtime
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    "children",
+                    OrchestrationValue::Null,
+                    &cancel,
+                    true,
+                    BudgetSnapshot {
+                        max_concurrency: 2,
+                        max_external_calls: 4,
+                        max_cost_micros: 20,
+                        max_bytes: 32,
+                        ..BudgetSnapshot::new(limit, 5000)
+                    },
+                    RunContextOverrides::default(),
+                    store.clone(),
+                )
+                .await;
+            let cp = store.load("children").await.unwrap().unwrap();
+            assert_eq!(cp.steps, expected, "{result:?}");
+            assert_eq!(
+                cp.admission.as_ref().unwrap().budget.consumed_steps,
+                expected
+            );
+            assert_eq!(count.load(Ordering::SeqCst), calls);
+            if unknown {
+                assert!(matches!(result, Err(RuntimeError::Unknown { .. })));
+                let replay = runtime
+                    .resume_from_checkpoint(cp, &cancel, true, store.clone())
+                    .await;
+                assert!(matches!(replay, Err(RuntimeError::Unknown { .. })));
+                assert_eq!(count.load(Ordering::SeqCst), calls);
+                assert_eq!(
+                    store.load("children").await.unwrap().unwrap().steps,
+                    expected
+                );
+            } else if limit == 2 {
+                assert!(matches!(result, Err(RuntimeError::StepBudgetExceeded)));
+            } else if matches!(usage, Some(0 | 3)) {
+                assert!(matches!(result, Err(RuntimeError::InvalidOutput { .. })));
+            } else {
+                assert_eq!(result.unwrap().steps, expected);
+            }
+        }
     }
 
     fn billed_node(id: &str) -> NodeSpec {
