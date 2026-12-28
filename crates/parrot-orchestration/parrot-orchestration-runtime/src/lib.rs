@@ -37,9 +37,10 @@ pub use scheduling::PendingRoute;
 use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, EventKind, ExecutionProfile, FlowDefinition, FlowError,
-    Metadata, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState,
-    SchemaRegistry, StatePatch, TraceContext, TransitionCondition, ValueLimits, WaitHandle,
+    BudgetSnapshot, CapabilitySet, EdgeErrorPolicy, EventKind, ExecutionProfile, FlowDefinition,
+    FlowError, Metadata, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent,
+    OrchestrationValue, RunState, SchemaRegistry, StatePatch, TraceContext, TransitionCondition,
+    ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4534,6 +4535,20 @@ impl InlineRuntime {
         }
         for active in &cp.active_nodes {
             self.recheck_node(&active.node, &active.context)?;
+            if active.node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown) {
+                let binding = cp
+                    .admission
+                    .as_ref()
+                    .and_then(|a| a.operations.get(&active.context.step_id))
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidInput("missing failure operation".into())
+                    })?;
+                if matches!(&active.outcome, ActiveNodeOutcome::Unknown { operation_id, .. }
+                            if *operation_id != binding.operation_id)
+                {
+                    return Err(binding.mismatch(&active.node));
+                }
+            }
             if flow.node(&active.node.id) != Some(&active.node)
                 || active.context.run_id != cp.run_id
             {
@@ -5723,6 +5738,11 @@ impl InlineRuntime {
                 let mut causes = Vec::new();
                 let mut indices = Vec::new();
                 for (node, ctx, outcome, executor) in outcomes.iter().flatten() {
+                    if matches!(outcome, NodeOutcome::Failed(_))
+                        && node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
+                    {
+                        continue;
+                    }
                     if !admission.child_reservations.contains_key(&ctx.step_id)
                         || !matches!(
                             outcome,
@@ -6214,6 +6234,32 @@ impl InlineRuntime {
                 admission = budget.ledger;
                 outcomes
             };
+            // Classify before sorting so a sibling failure cannot discard an
+            // unresolved write. A subsequent authoritative stop is final.
+            for (node, ctx, outcome, _) in outcomes.iter_mut().flatten() {
+                if node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
+                    && matches!(
+                        outcome,
+                        NodeOutcome::Failed(_) | NodeOutcome::Unknown { .. }
+                    )
+                {
+                    let binding = admission.operations.get(&ctx.step_id).ok_or_else(|| {
+                        RuntimeError::InvalidInput("missing failure operation".into())
+                    })?;
+                    if matches!(outcome, NodeOutcome::Failed(_)) {
+                        *outcome = NodeOutcome::Unknown {
+                            operation_id: binding.operation_id.clone(),
+                            reason: "failure requires operation reconciliation".into(),
+                        };
+                    } else if matches!(outcome, NodeOutcome::Unknown { operation_id, .. } if *operation_id != binding.operation_id)
+                    {
+                        *outcome = NodeOutcome::Unknown {
+                            operation_id: binding.operation_id.clone(),
+                            reason: "reported operation differs from admitted operation".into(),
+                        };
+                    }
+                }
+            }
             outcomes.sort_by_key(|outcome| match outcome {
                 Ok((_, _, NodeOutcome::Completed { .. }, _)) => 0,
                 Ok((_, _, NodeOutcome::Waiting(_), _))
@@ -6918,6 +6964,11 @@ impl InlineRuntime {
                                 child_steps,
                                 executor.child_steps(),
                             )
+                        } else if matches!(&value, NodeOutcome::Failed(_))
+                            && node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
+                        {
+                            // Preserve the reservation until the operation is reconciled.
+                            Ok(())
                         } else if let (NodeOutcome::Failed(_), Some((used, actual))) =
                             (&value, executor.failed_child_usage())
                         {
@@ -7054,6 +7105,18 @@ impl InlineRuntime {
         completed: &mut BTreeSet<String>,
         events: &mut RunEvents,
     ) -> Result<bool, RuntimeError> {
+        let source = self
+            .flow
+            .node(&ctx.node_id)
+            .ok_or_else(|| RuntimeError::InvalidInput("missing failure source".into()))?;
+        match source.failure_policy()? {
+            Some(EdgeErrorPolicy::Ignore) => {
+                completed.insert(ctx.node_id.clone());
+                return Ok(true);
+            }
+            Some(EdgeErrorPolicy::StopRun | EdgeErrorPolicy::MarkUnknown) => return Ok(false),
+            _ => {}
+        }
         let Some(edge) = self
             .flow
             .transitions

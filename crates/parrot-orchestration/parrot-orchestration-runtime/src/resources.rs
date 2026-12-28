@@ -411,6 +411,9 @@ impl WaveBudget {
             cp.steps = self.steps;
             let mut admission = self.ledger.checkpoint(cp.steps);
             if let Some(previous) = &cp.admission {
+                // Reserving resources changes the ledger, not the scheduler's choices.
+                admission.joins.clone_from(&previous.joins);
+                admission.loops.clone_from(&previous.loops);
                 admission
                     .pending_routes
                     .clone_from(&previous.pending_routes);

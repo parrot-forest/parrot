@@ -5,6 +5,76 @@ pub type FlowId = String;
 pub type FlowVersion = u64;
 pub type NodeTypeId = String;
 
+const FAILURE_POLICY: &str = "parrot.failure.v1";
+
+/// Disposition of confirmed business failures after local retries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EdgeErrorPolicy {
+    StopRun,
+    RouteTo { node_id: String },
+    Ignore,
+    MarkUnknown,
+}
+
+impl NodeSpec {
+    /// RouteTo is represented by the existing OnFailure edge in the graph.
+    pub fn failure_policy(&self) -> Result<Option<EdgeErrorPolicy>, FlowError> {
+        match self.metadata.get(FAILURE_POLICY) {
+            None => Ok(None),
+            Some(OrchestrationValue::Text(tag)) => match tag.as_str() {
+                "stop" => Ok(Some(EdgeErrorPolicy::StopRun)),
+                "ignore" => Ok(Some(EdgeErrorPolicy::Ignore)),
+                "unknown" => Ok(Some(EdgeErrorPolicy::MarkUnknown)),
+                _ => Err(FlowError::InvalidFailurePolicy(self.id.clone())),
+            },
+            _ => Err(FlowError::InvalidFailurePolicy(self.id.clone())),
+        }
+    }
+}
+
+impl FlowDefinition {
+    /// Select one failure disposition per source. This builder does not
+    /// silently replace retry or recovery edges supplied by the host.
+    pub fn with_error_policy(
+        mut self,
+        source: &str,
+        policy: EdgeErrorPolicy,
+    ) -> Result<Self, FlowError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == source)
+            .ok_or_else(|| FlowError::UnknownNode(source.into()))?;
+        if node.failure_policy()?.is_some()
+            || self
+                .transitions
+                .iter()
+                .any(|e| e.from == source && e.condition.is_failure())
+        {
+            return Err(FlowError::AmbiguousFailureRoute(source.into()));
+        }
+        let tag = match policy {
+            EdgeErrorPolicy::RouteTo { node_id } => {
+                if self.node(&node_id).is_none() {
+                    return Err(FlowError::UnknownNode(node_id));
+                }
+                self.transitions.push(TransitionSpec {
+                    from: source.into(),
+                    to: node_id,
+                    condition: TransitionCondition::OnFailure,
+                });
+                return Ok(self);
+            }
+            EdgeErrorPolicy::StopRun => "stop",
+            EdgeErrorPolicy::Ignore => "ignore",
+            EdgeErrorPolicy::MarkUnknown => "unknown",
+        };
+        node.metadata
+            .insert(FAILURE_POLICY.into(), OrchestrationValue::text(tag));
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionProfile {
     #[default]
@@ -195,6 +265,8 @@ pub enum FlowError {
     DuplicateTransition { from: String, to: String },
     #[error("node {0} has multiple failure routes")]
     AmbiguousFailureRoute(String),
+    #[error("node {0} has an invalid failure policy")]
+    InvalidFailurePolicy(String),
     #[error("invalid condition on edge {from}->{to}")]
     InvalidCondition { from: String, to: String },
     #[error("duplicate outgoing priority {priority} at {from}")]
@@ -287,6 +359,11 @@ impl FlowDefinition {
         }
         let mut edges = BTreeSet::new();
         let mut failure_routes = BTreeSet::new();
+        for node in &self.nodes {
+            if node.failure_policy()?.is_some() {
+                failure_routes.insert(&node.id);
+            }
+        }
         let mut priorities = BTreeSet::new();
         for transition in &self.transitions {
             if let Some(priority) = transition.priority() {

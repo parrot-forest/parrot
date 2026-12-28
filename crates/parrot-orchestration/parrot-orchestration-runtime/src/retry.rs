@@ -73,12 +73,16 @@ pub(super) fn bind(
         }
         return Ok(Some(original.clone()));
     }
-    if matches!(
-        node.retry_policy()?.effect,
-        Some(
-            SideEffectClass::Idempotent | SideEffectClass::ExternalWrite | SideEffectClass::Unknown
-        )
-    ) && (id.is_none() || resuming)
+    if (node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
+        || matches!(
+            node.retry_policy()?.effect,
+            Some(
+                SideEffectClass::Idempotent
+                    | SideEffectClass::ExternalWrite
+                    | SideEffectClass::Unknown
+            )
+        ))
+        && (id.is_none() || resuming)
     {
         return Err(RuntimeError::InvalidInput(
             "missing durable operation id".into(),

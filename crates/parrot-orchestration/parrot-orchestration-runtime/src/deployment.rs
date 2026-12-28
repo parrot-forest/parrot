@@ -208,6 +208,15 @@ impl InlineRuntime {
         &self,
         has_store: bool,
     ) -> Result<(), RuntimeError> {
+        if !has_store
+            && self
+                .flow
+                .nodes
+                .iter()
+                .any(|n| n.failure_policy() == Ok(Some(EdgeErrorPolicy::MarkUnknown)))
+        {
+            return Err(reject("MarkUnknown requires a checkpoint store"));
+        }
         if let Some(catalog) = &self.registry.catalog {
             if !has_store {
                 for node in &self.flow.nodes {
@@ -232,7 +241,11 @@ impl InlineRuntime {
         jobs: &[(NodeSpec, Arc<dyn NodeExecutor>, NodeContext)],
         ledger: &mut RunBudget,
     ) -> Result<(), RuntimeError> {
-        if self.registry.catalog.is_none() {
+        if self.registry.catalog.is_none()
+            && !jobs
+                .iter()
+                .any(|(node, _, _)| node.failure_policy() == Ok(Some(EdgeErrorPolicy::MarkUnknown)))
+        {
             return Ok(());
         }
         let mut keys = BTreeSet::new();

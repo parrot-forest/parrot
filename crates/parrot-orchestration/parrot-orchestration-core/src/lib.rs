@@ -19,8 +19,8 @@ mod value;
 pub use capability::{CapabilityGrant, CapabilityPolicy};
 pub use event::{EventId, EventKind, OrchestrationEvent};
 pub use graph::{
-    ExecutionPolicies, ExecutionProfile, FlowDefinition, FlowError, FlowId, FlowVersion, NodeSpec,
-    NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
+    EdgeErrorPolicy, ExecutionPolicies, ExecutionProfile, FlowDefinition, FlowError, FlowId,
+    FlowVersion, NodeSpec, NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
 };
 pub use retry::{NodeRetryPolicy, SideEffectClass};
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
