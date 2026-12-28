@@ -70,6 +70,23 @@ pub trait ExternalEventInbox: Send + Sync {
             }))
     }
 
+    /// Claim for a specific workflow step. Backends sharing a checkpoint
+    /// domain can bind the delivery to this attempt before returning it.
+    async fn claim_for_step(
+        &self,
+        ctx: &parrot_orchestration_core::NodeContext,
+        event_type: &str,
+        correlation_key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        self.claim(&ctx.tenant_id, event_type, correlation_key)
+            .await
+    }
+
+    /// A non-secret identity for the checkpoint's input acceptance event.
+    fn receipt_id(&self, _claim: &ExternalEventClaim) -> Option<String> {
+        None
+    }
+
     /// Confirm a durable claim. The default is a no-op for legacy stores.
     async fn ack(&self, _claim: &ExternalEventClaim) -> Result<(), String> {
         Ok(())

@@ -52,6 +52,10 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
+        self.executor.input_receipt_id(ctx).await
+    }
+
     fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
         self.executor
             .interrupted_operation_id(node, context)
@@ -351,6 +355,18 @@ impl WaitEventNode {
 
 #[async_trait]
 impl NodeExecutor for WaitEventNode {
+    async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
+        let Some(inbox) = &self.inbox else {
+            return Ok(None);
+        };
+        let access = Self::claim_access(inbox, ctx);
+        let slot = access.slot.lock().await;
+        let claim = slot
+            .as_ref()
+            .ok_or_else(|| NodeError::NonRetryable("missing wait event claim".into()))?;
+        Ok(inbox.receipt_id(claim))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -385,7 +401,7 @@ impl NodeExecutor for WaitEventNode {
             }
             if slot.is_none() {
                 *slot = inbox
-                    .claim(&context.tenant_id, &event_type, &correlation_key)
+                    .claim_for_step(&context, &event_type, &correlation_key)
                     .await
                     .map_err(NodeError::Failed)?;
             }
@@ -972,6 +988,10 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
+        self.executor.input_receipt_id(ctx).await
+    }
+
     fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
         self.executor.interrupted_operation_id(node, context)
     }

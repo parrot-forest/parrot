@@ -12,9 +12,329 @@ use parrot_orchestration_runtime::{
     MemoryControlPlane, OrchestrationControlPlane, ReplaceNode, RunCommand, RunContextOverrides,
     RunStatus, RuntimeError,
 };
+use parrot_orchestration_runtime::{CheckpointStore, DurableError, RunCheckpoint};
+use parrot_workflow_core::{ExternalEvent as Payment, ExternalEventInbox};
 use parrot_workflow_core::{HumanTaskStore, WorkflowDefinition, HUMAN_TASK, WAIT_EVENT};
 use parrot_workflow_runtime::{workflow_registry_with_durable_stores, WorkflowRuntime};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+struct ExitAfterCommit(FileCheckpointStore);
+
+#[async_trait::async_trait]
+impl CheckpointStore for ExitAfterCommit {
+    async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+        self.0.load(id).await
+    }
+    async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+        self.0.save(cp).await
+    }
+    async fn run_tenant(&self, id: &str) -> Result<Option<String>, DurableError> {
+        self.0.run_tenant(id).await
+    }
+    async fn compare_and_set_fenced(
+        &self,
+        id: &str,
+        version: u64,
+        fence: u64,
+        cp: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let stop = cp.completed_nodes.contains("input");
+        self.0
+            .compare_and_set_fenced(id, version, fence, cp)
+            .await?;
+        if stop {
+            std::process::exit(78);
+        }
+        Ok(())
+    }
+}
+
+fn payment() -> Payment {
+    Payment {
+        event_id: "charge".into(),
+        tenant_id: "tenant".into(),
+        event_type: "paid".into(),
+        correlation_key: "same-key".into(),
+        payload: Value::text("settled"),
+        occurred_unix_ms: 1,
+        source: "billing".into(),
+    }
+}
+
+#[tokio::test]
+async fn checkpointed_payment_survives_exit_before_ack_and_claim_expiry() {
+    const ROOT: &str = "PARROT_TEST_PAYMENT_EXIT_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = Path::new(&root);
+        FileExternalEventInbox::new(root)
+            .publish(payment())
+            .await
+            .unwrap();
+        let result = workflow(root, WAIT_EVENT)
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "one",
+                Value::text("pending"),
+                &CancellationHandle::new(),
+                BudgetSnapshot::new(10, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant".into(),
+                    ..Default::default()
+                },
+                Arc::new(ExitAfterCommit(FileCheckpointStore::new(root))),
+            )
+            .await;
+        panic!("did not interrupt: {result:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpointed_payment_survives_exit_before_ack_and_claim_expiry",
+            "--nocapture",
+        ])
+        .env(ROOT, root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(78),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let store = Arc::new(FileCheckpointStore::new(root));
+    let cp = store.load("one").await.unwrap().unwrap();
+    assert!(cp.completed_nodes.contains("input"));
+    assert_eq!(
+        cp.events
+            .iter()
+            .filter(
+                |event| event.kind == parrot_orchestration_core::EventKind::ExternalEventAccepted
+            )
+            .count(),
+        1
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let inbox = FileExternalEventInbox::new(root);
+    let path = std::fs::read_dir(root.join("checkpoints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = std::fs::read(&path).unwrap();
+    let mut corrupt = cp.clone();
+    corrupt
+        .events
+        .iter_mut()
+        .find(|event| event.kind == parrot_orchestration_core::EventKind::NodeCompleted)
+        .unwrap()
+        .payload = Some(Value::text("forged"));
+    std::fs::write(&path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+    assert!(inbox.claim("tenant", "paid", "same-key").await.is_err());
+    std::fs::write(path, saved).unwrap();
+    let mut erased = cp.clone();
+    erased.events.clear();
+    assert!(store.save(erased).await.is_err());
+    inbox.publish(payment()).await.unwrap();
+    assert!(
+        inbox
+            .claim("tenant", "paid", "same-key")
+            .await
+            .unwrap()
+            .is_none(),
+        "duplicate payment after checkpoint"
+    );
+    let result = workflow(root, WAIT_EVENT)
+        .inline_runtime()
+        .resume_from_checkpoint(cp, &CancellationHandle::new(), false, store.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.output, Value::text("settled"));
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|e| e.kind == parrot_orchestration_core::EventKind::NodeCompleted)
+            .count(),
+        1
+    );
+    assert!(store.load("one").await.unwrap().unwrap().completed);
+    assert!(!root.join("receipt.json").exists());
+}
+
+#[tokio::test]
+async fn checkpointed_payment_resolution_recovers_without_caller_receipt() {
+    const ROOT: &str = "PARROT_TEST_CONTROL_EXIT_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = Path::new(&root);
+        let op = wait(root, WAIT_EVENT, "one").await;
+        let plane = control(root, WAIT_EVENT)
+            .with_checkpoint_store(Arc::new(ExitAfterCommit(FileCheckpointStore::new(root))));
+        plane
+            .submit(command(
+                "publish",
+                RunCommand::AcceptExternalEvent {
+                    run_id: "one".into(),
+                    event: ExternalEvent {
+                        tenant_id: "tenant".into(),
+                        event_id: "charge".into(),
+                        event_type: "paid".into(),
+                        correlation_key: "same-key".into(),
+                        payload: Value::text("settled"),
+                    },
+                },
+            ))
+            .await
+            .unwrap();
+        panic!(
+            "expected exit during resolution: {:?}",
+            plane.submit(resolve("one", &op, "settled")).await
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpointed_payment_resolution_recovers_without_caller_receipt",
+            "--nocapture",
+        ])
+        .env(ROOT, root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(78),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let inbox = FileExternalEventInbox::new(root);
+    assert!(
+        inbox.publish(payment()).await.is_err(),
+        "same ID cannot change source and route"
+    );
+    assert!(inbox
+        .take("tenant", "paid", "same-key")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        std::fs::read_dir(root.join("workflow-event-claims"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_dir(root.join("workflow-consumed"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let store = Arc::new(FileCheckpointStore::new(root));
+    let cp = store.load("one").await.unwrap().unwrap();
+    let result = workflow(root, WAIT_EVENT)
+        .inline_runtime()
+        .resume_from_checkpoint(cp, &CancellationHandle::new(), false, store.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.output, Value::text("settled"));
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|e| e.kind == parrot_orchestration_core::EventKind::ExternalEventAccepted)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checkpointed_payment_rejects_wrong_owner_payload_and_expired_claim() {
+    use parrot_orchestration_core::{EventKind, OrchestrationEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = FileCheckpointStore::new(root);
+    let inbox = FileExternalEventInbox::new(root)
+        .with_checkpoint_binding()
+        .with_claim_ttl_ms(250);
+    wait(root, WAIT_EVENT, "one").await;
+    wait(root, WAIT_EVENT, "two").await;
+    let old = store.load("one").await.unwrap().unwrap();
+    let other = store.load("two").await.unwrap().unwrap();
+    let ctx = &old.active_nodes[0].context;
+    inbox.publish(payment()).await.unwrap();
+    let mut wrong = ctx.clone();
+    wrong.application_id = "another".into();
+    assert!(inbox
+        .claim_for_step(&wrong, "paid", "same-key")
+        .await
+        .is_err());
+    let claim = inbox
+        .claim_for_step(ctx, "paid", "same-key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(inbox.ack(&claim).await.is_err());
+    let complete = |before: &RunCheckpoint, value: &str| {
+        let mut cp = before.clone();
+        let step = cp.active_nodes.remove(0).context;
+        cp.checkpoint_version += 1;
+        cp.completed_nodes.insert("input".into());
+        cp.status = CheckpointStatus::InProgress;
+        for (kind, event_id, payload) in [
+            (
+                EventKind::ExternalEventAccepted,
+                claim.claim_id.clone(),
+                None,
+            ),
+            (
+                EventKind::NodeCompleted,
+                "done".into(),
+                Some(Value::text(value)),
+            ),
+        ] {
+            cp.events.push(OrchestrationEvent {
+                event_id,
+                run_id: cp.run_id.clone(),
+                node_id: Some(step.node_id.clone()),
+                step_id: Some(step.step_id.clone()),
+                kind,
+                payload,
+            })
+        }
+        cp
+    };
+    assert!(store
+        .compare_and_set("two", other.checkpoint_version, complete(&other, "settled"))
+        .await
+        .is_err());
+    assert!(store.save(complete(&old, "forged")).await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(store
+        .compare_and_set("one", old.checkpoint_version, complete(&old, "settled"))
+        .await
+        .is_err());
+    let fresh = inbox
+        .claim_for_step(ctx, "paid", "same-key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(claim.claim_id, fresh.claim_id);
+    assert!(store
+        .compare_and_set_fenced(
+            "one",
+            old.checkpoint_version,
+            old.fencing_token,
+            complete(&old, "settled")
+        )
+        .await
+        .is_err());
+    assert_eq!(store.load("one").await.unwrap().unwrap(), old);
+    assert_eq!(store.load("two").await.unwrap().unwrap(), other);
+    inbox.nack(&fresh).await.unwrap();
+}
 
 fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
     let schema = SchemaDescriptor {
@@ -66,7 +386,11 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
         workflow_registry_with_durable_stores(
             Arc::new(ReplaceNode),
             Arc::new(FileTimerStore::new(root)),
-            Arc::new(FileExternalEventInbox::new(root)),
+            Arc::new(
+                FileExternalEventInbox::new(root)
+                    .with_checkpoint_binding()
+                    .with_claim_ttl_ms(250),
+            ),
             Arc::new(FileHumanTaskStore::new(root)),
             Arc::new(FileCompensationStack::new(root)),
         ),

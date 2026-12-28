@@ -1183,6 +1183,88 @@ impl CompensationStateStore for FileCompensationStateStore {
 pub struct FileExternalEventInbox {
     store: FileStore,
     claim_ttl_ms: u64,
+    bind_checkpoint: bool,
+    consumer: Option<EventConsumer>,
+}
+
+const INPUT_PREFIX: &str = "parrot.workflow.receipt.v1:";
+
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
+struct EventConsumer {
+    application: String,
+    runtime: String,
+    run: String,
+    version: u64,
+    node: String,
+    step: String,
+    attempt: u32,
+}
+
+impl From<&parrot_orchestration_core::NodeContext> for EventConsumer {
+    fn from(ctx: &parrot_orchestration_core::NodeContext) -> Self {
+        Self {
+            application: ctx.application_id.clone(),
+            runtime: ctx.runtime_id.clone(),
+            run: ctx.run_id.clone(),
+            version: ctx.flow_version,
+            node: ctx.node_id.clone(),
+            step: ctx.step_id.clone(),
+            attempt: ctx.attempt,
+        }
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct StoredEventClaim {
+    #[serde(flatten)]
+    claim: ExternalEventClaim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consumer: Option<EventConsumer>,
+}
+
+impl StoredEventClaim {
+    fn matches_step(&self, cp: &RunCheckpoint) -> bool {
+        self.consumer.as_ref().is_some_and(|owner| {
+            cp.run_id == owner.run
+                && cp.flow_version == owner.version
+                && cp.active_nodes.iter().any(|n| {
+                    n.node.kind == parrot_workflow_core::WAIT_EVENT
+                        && n.node.id == owner.node
+                        && n.context.tenant_id == self.claim.event.tenant_id
+                        && &EventConsumer::from(&n.context) == owner
+                })
+        })
+    }
+
+    fn committed(&self, cp: &RunCheckpoint) -> bool {
+        use parrot_orchestration_core::EventKind;
+        let Some(owner) = &self.consumer else {
+            return false;
+        };
+        if cp.run_id != owner.run
+            || cp.flow_version != owner.version
+            || cp
+                .admission
+                .as_ref()
+                .is_none_or(|a| a.context.tenant_id != self.claim.event.tenant_id)
+        {
+            return false;
+        }
+        cp.events.windows(2).any(|pair| {
+            let (input, completed) = (&pair[0], &pair[1]);
+            input.kind == EventKind::ExternalEventAccepted
+                && input.event_id == self.claim.claim_id
+                && input.payload.is_none()
+                && input.run_id == owner.run
+                && input.node_id.as_ref() == Some(&owner.node)
+                && input.step_id.as_ref() == Some(&owner.step)
+                && completed.kind == EventKind::NodeCompleted
+                && completed.run_id == owner.run
+                && completed.node_id == input.node_id
+                && completed.step_id == input.step_id
+                && completed.payload.as_ref() == Some(&self.claim.event.payload)
+        })
+    }
 }
 
 #[derive(Serialize, serde::Deserialize, PartialEq)]
@@ -1210,6 +1292,8 @@ impl FileExternalEventInbox {
         Self {
             store: FileStore::new(root),
             claim_ttl_ms: EVENT_CLAIM_TTL_MS,
+            bind_checkpoint: false,
+            consumer: None,
         }
     }
 
@@ -1217,12 +1301,51 @@ impl FileExternalEventInbox {
         Self {
             store: FileStore::namespaced(root, &namespace.key()),
             claim_ttl_ms: EVENT_CLAIM_TTL_MS,
+            bind_checkpoint: false,
+            consumer: None,
         }
     }
 
     pub fn with_claim_ttl_ms(mut self, claim_ttl_ms: u64) -> Self {
         self.claim_ttl_ms = claim_ttl_ms.max(1);
         self
+    }
+
+    /// Bind workflow claims to a FileCheckpointStore in the same directory
+    /// and namespace. Direct claim/take callers keep their manual protocol.
+    pub fn with_checkpoint_binding(mut self) -> Self {
+        self.bind_checkpoint = true;
+        self
+    }
+
+    async fn is_committed(&self, record: &StoredEventClaim) -> Result<bool, String> {
+        let Some(owner) = &record.consumer else {
+            if record.claim.claim_id.starts_with(INPUT_PREFIX) {
+                return Err("missing checkpoint input owner".into());
+            }
+            return Ok(false);
+        };
+        let cp = self
+            .store
+            .read::<RunCheckpoint>(&self.store.path("checkpoints", &owner.run))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing checkpoint for workflow claim")?;
+        let committed = record.committed(&cp);
+        if cp.run_id != owner.run
+            || cp
+                .admission
+                .as_ref()
+                .is_none_or(|a| a.context.tenant_id != record.claim.event.tenant_id)
+            || (!committed
+                && cp
+                    .events
+                    .iter()
+                    .any(|e| e.event_id == record.claim.claim_id))
+        {
+            return Err("workflow input proof is inconsistent".into());
+        }
+        Ok(committed)
     }
 
     fn claim_path(&self, claim_id: &str) -> PathBuf {
@@ -1293,20 +1416,24 @@ impl FileExternalEventInbox {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Some(claim) = self
+            let Some(record) = self
                 .store
-                .read::<ExternalEventClaim>(&path)
+                .read::<StoredEventClaim>(&path)
                 .await
                 .map_err(|error| error.to_string())?
             else {
                 continue;
             };
-            if claim.event.tenant_id != tenant_id {
+            if record.claim.event.tenant_id != tenant_id {
                 continue;
             }
-            if path != self.claim_path(&claim.claim_id) {
+            if path != self.claim_path(&record.claim.claim_id) {
                 return Err("event claim path mismatch".into());
             }
+            if self.is_committed(&record).await? {
+                self.mark_consumed(&record.claim).await?;
+            }
+            let claim = record.claim;
             if let Some(marker) = self.consumed(&claim.event).await? {
                 if marker != ConsumedEvent::new(&claim)? {
                     return Err("consumed event has a conflicting claim".into());
@@ -1349,6 +1476,26 @@ impl FileExternalEventInbox {
 
 #[async_trait]
 impl ExternalEventInbox for FileExternalEventInbox {
+    async fn claim_for_step(
+        &self,
+        ctx: &parrot_orchestration_core::NodeContext,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        let mut inbox = self.clone();
+        if self.bind_checkpoint {
+            inbox.consumer = Some(EventConsumer::from(ctx));
+        }
+        inbox.claim(&ctx.tenant_id, kind, key).await
+    }
+
+    fn receipt_id(&self, claim: &ExternalEventClaim) -> Option<String> {
+        claim
+            .claim_id
+            .starts_with(INPUT_PREFIX)
+            .then(|| claim.claim_id.clone())
+    }
+
     async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
         let _guard = self.store.lock.lock().await;
         self.store
@@ -1442,16 +1589,36 @@ impl ExternalEventInbox for FileExternalEventInbox {
         if self.consumed(&event).await?.is_some() {
             return Err("consumed event is still queued".into());
         }
+        let prefix = if self.consumer.is_some() {
+            INPUT_PREFIX
+        } else {
+            ""
+        };
         let claim = ExternalEventClaim {
-            claim_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: format!("{prefix}{}", uuid::Uuid::new_v4()),
             event,
             expires_unix_ms: now_unix_ms().saturating_add(self.claim_ttl_ms),
         };
+        let record = StoredEventClaim {
+            claim: claim.clone(),
+            consumer: self.consumer.clone(),
+        };
+        if let Some(owner) = &record.consumer {
+            let cp = self
+                .store
+                .read::<RunCheckpoint>(&self.store.path("checkpoints", &owner.run))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("missing workflow checkpoint")?;
+            if !record.matches_step(&cp) {
+                return Err("workflow checkpoint step mismatch".into());
+            }
+        }
         // Persist the reservation before removing the event from the
         // available list. A crash between these writes leaves either the
         // original event or a durable claim that recovery can inspect.
         self.store
-            .write(&self.claim_path(&claim.claim_id), &claim)
+            .write(&self.claim_path(&claim.claim_id), &record)
             .await
             .map_err(|error| error.to_string())?;
         self.store
@@ -1480,15 +1647,20 @@ impl ExternalEventInbox for FileExternalEventInbox {
             };
         }
         let path = self.claim_path(&claim.claim_id);
-        let Some(existing) = self
+        let Some(record) = self
             .store
-            .read::<ExternalEventClaim>(&path)
+            .read::<StoredEventClaim>(&path)
             .await
             .map_err(|error| error.to_string())?
         else {
             return Err("unknown event claim".into());
         };
-        if existing != *claim || existing.expires_unix_ms <= now_unix_ms() {
+        let committed = self.is_committed(&record).await?;
+        let existing = record.claim;
+        if existing != *claim
+            || (!committed
+                && (record.consumer.is_some() || existing.expires_unix_ms <= now_unix_ms()))
+        {
             return Err("external event claim expired or mismatched".into());
         }
         self.mark_consumed(claim).await?;
@@ -1529,14 +1701,18 @@ impl ExternalEventInbox for FileExternalEventInbox {
             return Err("cannot release a consumed event".into());
         }
         let claim_path = self.claim_path(&claim.claim_id);
-        let Some(existing) = self
+        let Some(record) = self
             .store
-            .read::<ExternalEventClaim>(&claim_path)
+            .read::<StoredEventClaim>(&claim_path)
             .await
             .map_err(|error| error.to_string())?
         else {
             return Err("unknown event claim".into());
         };
+        if self.is_committed(&record).await? {
+            return Err("cannot release committed input".into());
+        }
+        let existing = record.claim;
         if existing != *claim || existing.expires_unix_ms <= now_unix_ms() {
             return Err("external event claim expired or mismatched".into());
         }
@@ -1878,6 +2054,73 @@ impl SubflowStore for FileSubflowStore {
 }
 
 impl FileCheckpointStore {
+    // The checkpoint lock is already held. Inbox recovery reads the atomically
+    // replaced checkpoint without taking that lock, so the reverse order is
+    // never needed. Hold the inbox lock until the new proof is durable.
+    async fn write_with_inputs(
+        &self,
+        path: &Path,
+        current: Option<&RunCheckpoint>,
+        cp: &RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        let previous = current.map_or(&[][..], |old| old.events.as_slice());
+        let is_input = |event: &parrot_orchestration_core::OrchestrationEvent| {
+            event.kind == parrot_orchestration_core::EventKind::ExternalEventAccepted
+                && event.event_id.starts_with(INPUT_PREFIX)
+        };
+        if previous.iter().any(is_input) && !cp.events.starts_with(previous) {
+            return Err(DurableError::Conflict);
+        }
+        let inputs = cp
+            .events
+            .iter()
+            .skip(if cp.events.starts_with(previous) {
+                previous.len()
+            } else {
+                0
+            })
+            .filter(|e| is_input(e))
+            .collect::<Vec<_>>();
+        if inputs.is_empty() {
+            self.store.write(path, cp).await?;
+            return Ok(());
+        }
+        let old = current.ok_or(DurableError::Conflict)?;
+        let admission = cp.admission.as_ref().ok_or(DurableError::Conflict)?;
+        let tenant = &admission.context.tenant_id;
+        if old.flow_id != cp.flow_id
+            || !cp.events.starts_with(previous)
+            || old.checkpoint_version.checked_add(1) != Some(cp.checkpoint_version)
+        {
+            return Err(DurableError::Conflict);
+        }
+        let _inbox = self
+            .store
+            .acquire_file_lock("workflow-events", tenant)
+            .await?;
+        let mut steps = std::collections::BTreeSet::new();
+        for event in inputs {
+            let id = &event.event_id;
+            let record = self
+                .store
+                .read::<StoredEventClaim>(&self.store.path("workflow-event-claims", id))
+                .await?
+                .ok_or(DurableError::Conflict)?;
+            if record.claim.claim_id != *id
+                || record.claim.event.tenant_id != *tenant
+                || !record.matches_step(old)
+                || !record.committed(cp)
+                || record.claim.expires_unix_ms <= now_unix_ms()
+                || !steps.insert(event.step_id.as_ref().ok_or(DurableError::Conflict)?)
+                || cp.events.iter().filter(|e| e.event_id == *id).count() != 1
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+        self.store.write(path, cp).await?;
+        Ok(())
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
@@ -1913,19 +2156,19 @@ impl CheckpointStore for FileCheckpointStore {
             .await
             .map_err(DurableError::from)?;
         let path = self.store.path("checkpoints", &checkpoint.run_id);
-        if self
+        let current = self
             .store
             .read::<RunCheckpoint>(&path)
             .await
-            .map_err(DurableError::from)?
+            .map_err(DurableError::from)?;
+        if current
+            .as_ref()
             .is_some_and(|current| current.fencing_token > checkpoint.fencing_token)
         {
             return Err(DurableError::Fenced);
         }
-        self.store
-            .write(&path, &checkpoint)
+        self.write_with_inputs(&path, current.as_ref(), &checkpoint)
             .await
-            .map_err(Into::into)
     }
 
     async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
@@ -2003,10 +2246,8 @@ impl CheckpointStore for FileCheckpointStore {
             return Err(DurableError::Fenced);
         }
         let checkpoint = checkpoint.for_cas(run_id, expected_version)?;
-        self.store
-            .write(&path, &checkpoint)
+        self.write_with_inputs(&path, current.as_ref(), &checkpoint)
             .await
-            .map_err(Into::into)
     }
 
     async fn compare_and_set_fenced(
@@ -2050,10 +2291,8 @@ impl CheckpointStore for FileCheckpointStore {
             return Err(DurableError::Conflict);
         }
         let checkpoint = checkpoint.for_cas(run_id, expected_version)?;
-        self.store
-            .write(&path, &checkpoint)
+        self.write_with_inputs(&path, current.as_ref(), &checkpoint)
             .await
-            .map_err(Into::into)
     }
 }
 

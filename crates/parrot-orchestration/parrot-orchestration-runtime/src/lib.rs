@@ -150,6 +150,12 @@ pub trait NodeExecutor: Send + Sync {
         None
     }
 
+    /// Non-secret identity of a reserved external input. The checkpoint
+    /// records its acceptance together with the matching completed step.
+    async fn input_receipt_id(&self, _ctx: &NodeContext) -> Result<Option<String>, NodeError> {
+        Ok(None)
+    }
+
     /// Runs after a completed node outcome has been durably recorded. Adapters
     /// use this hook for acknowledgements whose visibility must follow the
     /// checkpoint commit, such as an external workflow-event claim.
@@ -2810,6 +2816,10 @@ pub trait ApplicationCommandHandler: Send + Sync {
 
 #[async_trait]
 pub trait ResolutionReceipt: Send {
+    fn input_receipt_id(&self) -> Option<String> {
+        None
+    }
+
     /// Called only after the resolved checkpoint was committed. Unconfirmed
     /// claims remain recoverable by their store's expiry protocol.
     async fn acknowledge(self: Box<Self>) -> Result<(), RuntimeError>;
@@ -3200,6 +3210,27 @@ impl CheckpointStore for CheckpointStoreAdapter {
 
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
         self.0.save(checkpoint).await
+    }
+
+    async fn compare_and_set(
+        &self,
+        run: &str,
+        expected: u64,
+        cp: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        self.0.compare_and_set(run, expected, cp).await
+    }
+
+    async fn compare_and_set_fenced(
+        &self,
+        run: &str,
+        expected: u64,
+        fence: u64,
+        cp: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        self.0
+            .compare_and_set_fenced(run, expected, fence, cp)
+            .await
     }
 
     async fn bind_run_tenant(&self, run_id: &str, tenant_id: &str) -> Result<(), DurableError> {
@@ -4862,6 +4893,9 @@ impl InlineRuntime {
                 receipt = handler
                     .prepare_resolution(&active, &resolved_output)
                     .await?;
+                if let Some(id) = receipt.as_ref().and_then(|r| r.input_receipt_id()) {
+                    self.record_input(&mut events, &active.context, id).await?;
+                }
             }
             state = RunState {
                 value: resolved_output.clone(),
@@ -5470,6 +5504,16 @@ impl InlineRuntime {
                             updated_by: Some(node.id.clone()),
                         };
                         completed_nodes.insert(node.id.clone());
+                        if let Some(id) =
+                            executor.input_receipt_id(&context).await.map_err(|e| {
+                                RuntimeError::NodeFailed {
+                                    node: node.id.clone(),
+                                    message: e.to_string(),
+                                }
+                            })?
+                        {
+                            self.record_input(&mut events, &context, id).await?;
+                        }
                         self.record(
                             &mut events,
                             OrchestrationEvent {
@@ -6068,6 +6112,31 @@ impl InlineRuntime {
             return Err(RuntimeError::StepBudgetExceeded);
         }
         Ok(())
+    }
+
+    async fn record_input(
+        &self,
+        events: &mut Vec<OrchestrationEvent>,
+        ctx: &NodeContext,
+        id: String,
+    ) -> Result<(), RuntimeError> {
+        if id.is_empty() || events.iter().any(|e| e.event_id == id) {
+            return Err(RuntimeError::InvalidInput(
+                "invalid or reused input receipt".into(),
+            ));
+        }
+        self.record(
+            events,
+            OrchestrationEvent {
+                event_id: id,
+                run_id: ctx.run_id.clone(),
+                step_id: Some(ctx.step_id.clone()),
+                node_id: Some(ctx.node_id.clone()),
+                kind: EventKind::ExternalEventAccepted,
+                payload: None,
+            },
+        )
+        .await
     }
 
     async fn record(

@@ -241,7 +241,7 @@ impl ApplicationCommandHandler for WorkflowCommands {
                 let key = event_route(active);
                 let claim = self
                     .inbox
-                    .claim(tenant, kind, &key)
+                    .claim_for_step(&active.context, kind, &key)
                     .await
                     .map_err(fail)?
                     .ok_or_else(mismatch)?;
@@ -273,6 +273,10 @@ struct EventReceipt {
 
 #[async_trait]
 impl ResolutionReceipt for EventReceipt {
+    fn input_receipt_id(&self) -> Option<String> {
+        self.inbox.receipt_id(&self.claim)
+    }
+
     async fn acknowledge(self: Box<Self>) -> Result<(), RuntimeError> {
         self.inbox
             .ack(&self.claim)
