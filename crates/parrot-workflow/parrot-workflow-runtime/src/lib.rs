@@ -52,6 +52,33 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
+        self.executor
+            .interrupted_operation_id(node, context)
+            .or_else(|| {
+                self.compensation_target(node)
+                    .map(|_| Self::compensation_operation(context))
+            })
+    }
+
+    async fn on_commit(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.executor.on_commit(node, context, output).await
+    }
+
+    async fn on_abort(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.executor.on_abort(node, context, output).await
+    }
+
     fn bind_schemas(
         &self,
         schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
@@ -91,8 +118,7 @@ impl NodeExecutor for ActivityNode {
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
         let result = self.executor.execute(node, context.clone()).await?;
-        self.record_compensation(node, &context, &result).await?;
-        Ok(result)
+        Ok(self.record_compensation(node, &context, result).await)
     }
 
     async fn execute_with_cancel(
@@ -105,50 +131,65 @@ impl NodeExecutor for ActivityNode {
             .executor
             .execute_with_cancel(node, context.clone(), cancellation)
             .await?;
-        self.record_compensation(node, &context, &result).await?;
-        Ok(result)
+        Ok(self.record_compensation(node, &context, result).await)
     }
 }
 
 impl ActivityNode {
+    fn compensation_target<'a>(
+        &'a self,
+        node: &'a NodeSpec,
+    ) -> Option<(&'a dyn CompensationStack, &'a str)> {
+        let stack = self.compensation_stack.as_deref()?;
+        let OrchestrationValue::Map(config) = &node.config else {
+            return None;
+        };
+        let OrchestrationValue::Text(id) = config.get("compensation")? else {
+            return None;
+        };
+        (!id.is_empty()).then_some((stack, id))
+    }
+
+    fn compensation_operation(context: &NodeContext) -> String {
+        format!("{}:{}:compensation", context.run_id, context.step_id)
+    }
+
     async fn record_compensation(
         &self,
         node: &NodeSpec,
         context: &NodeContext,
-        outcome: &NodeOutcome,
-    ) -> Result<(), NodeError> {
-        let Some(stack) = &self.compensation_stack else {
-            return Ok(());
+        outcome: NodeOutcome,
+    ) -> NodeOutcome {
+        let Some((stack, compensation_node_id)) = self.compensation_target(node) else {
+            return outcome;
         };
-        let compensation_node_id = match &node.config {
-            OrchestrationValue::Map(map) => map.get("compensation").and_then(|value| match value {
-                OrchestrationValue::Text(value) if !value.is_empty() => Some(value.clone()),
-                _ => None,
-            }),
-            _ => None,
+        let NodeOutcome::Completed { output, .. } = &outcome else {
+            return outcome;
         };
-        let Some(compensation_node_id) = compensation_node_id else {
-            return Ok(());
-        };
-        if !matches!(outcome, NodeOutcome::Completed { .. }) {
-            return Ok(());
-        }
-        let input = match outcome {
-            NodeOutcome::Completed { output, .. } => output.clone(),
-            _ => unreachable!(),
-        };
-        stack
+        if stack
             .push(
                 &context.run_id,
                 CompensationEntry {
                     source_activity_id: node.id.clone(),
-                    compensation_node_id,
-                    input,
+                    compensation_node_id: compensation_node_id.into(),
+                    input: output.clone(),
                     completed_sequence: context.attempt as u64,
                 },
             )
             .await
-            .map_err(NodeError::Failed)
+            .is_err()
+        {
+            // The activity has already succeeded. Retrying it to repair an
+            // ambiguous stack write could repeat an external side effect.
+            return NodeOutcome::Unknown {
+                operation_id: self
+                    .executor
+                    .interrupted_operation_id(node, context)
+                    .unwrap_or_else(|| Self::compensation_operation(context)),
+                reason: "activity completed but compensation registration is unconfirmed".into(),
+            };
+        }
+        outcome
     }
 }
 
@@ -931,6 +972,28 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
+        self.executor.interrupted_operation_id(node, context)
+    }
+
+    async fn on_commit(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.executor.on_commit(node, context, output).await
+    }
+
+    async fn on_abort(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> Result<(), NodeError> {
+        self.executor.on_abort(node, context, output).await
+    }
+
     fn bind_schemas(
         &self,
         schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
@@ -1773,6 +1836,270 @@ mod tests {
             required_capabilities: Default::default(),
             metadata: BTreeMap::new(),
         }
+    }
+
+    #[derive(Default)]
+    struct Payment {
+        calls: Mutex<Vec<&'static str>>,
+        started: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl NodeExecutor for Payment {
+        fn interrupted_operation_id(&self, node: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some(format!("{}:order-1", node.id))
+        }
+
+        async fn execute(&self, _: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.calls.lock().await.push("dispatch");
+            if matches!(ctx.run_id.as_str(), "timeout" | "cancel") {
+                self.started.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(NodeOutcome::Completed {
+                output: ctx.input,
+                state_patch: None,
+            })
+        }
+
+        async fn on_commit(
+            &self,
+            _: &NodeSpec,
+            ctx: &NodeContext,
+            output: &OrchestrationValue,
+        ) -> Result<(), NodeError> {
+            assert_eq!(output, &ctx.input);
+            self.calls.lock().await.push("commit");
+            if ctx.run_id == "lost-ack" {
+                return Err(NodeError::NonRetryable("lost payment receipt".into()));
+            }
+            Ok(())
+        }
+
+        async fn on_abort(
+            &self,
+            _: &NodeSpec,
+            ctx: &NodeContext,
+            output: &OrchestrationValue,
+        ) -> Result<(), NodeError> {
+            assert_eq!(output, &ctx.input);
+            self.calls.lock().await.push("abort");
+            Ok(())
+        }
+    }
+
+    fn payment_runtime(kind: &str, payment: Arc<Payment>) -> InlineRuntime {
+        let mut spec = node("payment", kind, OrchestrationValue::Null);
+        spec.max_attempts = 2;
+        spec.timeout_ms = Some(50);
+        let mut flow = wait_event_definition().flow;
+        flow.nodes = vec![spec];
+        InlineRuntime::new("orders", "local", flow, workflow_registry(payment)).unwrap()
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_timeout_preserves_operation_without_retry() {
+        for kind in [ACTIVITY, COMPENSATION] {
+            let payment = Arc::new(Payment::default());
+            let store = Arc::new(MemoryCheckpointStore::default());
+            let result = payment_runtime(kind, payment.clone())
+                .run_with_checkpoint_store(
+                    "timeout",
+                    OrchestrationValue::text("order-1"),
+                    &CancellationHandle::new(),
+                    false,
+                    store.clone(),
+                )
+                .await;
+            assert_eq!(
+                *payment.calls.lock().await,
+                ["dispatch"],
+                "{kind}: {result:?}"
+            );
+            assert!(
+                matches!(result, Err(RuntimeError::Unknown { operation_id, .. })
+                if operation_id == "payment:order-1")
+            );
+            assert!(
+                matches!(store.load("timeout").await.unwrap().unwrap().status,
+                CheckpointStatus::Unknown { operation_id, .. } if operation_id == "payment:order-1")
+            );
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_commit_and_ack_failure_do_not_resend() {
+        for kind in [ACTIVITY, COMPENSATION] {
+            for run in ["success", "lost-ack"] {
+                let payment = Arc::new(Payment::default());
+                let store = Arc::new(MemoryCheckpointStore::default());
+                let result = payment_runtime(kind, payment.clone())
+                    .run_with_checkpoint_store(
+                        run,
+                        OrchestrationValue::text("order-1"),
+                        &CancellationHandle::new(),
+                        false,
+                        store,
+                    )
+                    .await;
+                assert_eq!(
+                    *payment.calls.lock().await,
+                    ["dispatch", "commit"],
+                    "{kind}"
+                );
+                if run == "success" {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(
+                        matches!(result, Err(RuntimeError::NodeFailed { message, .. })
+                        if message.contains("lost payment receipt"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_cancel_after_dispatch_keeps_operation() {
+        for kind in [ACTIVITY, COMPENSATION] {
+            let payment = Arc::new(Payment::default());
+            let runtime = payment_runtime(kind, payment.clone());
+            let cancel = CancellationHandle::new();
+            let until_started = async {
+                payment.started.notified().await;
+                cancel.cancel();
+            };
+            let (result, _) = tokio::join!(
+                runtime.run_with_checkpoint_store(
+                    "cancel",
+                    OrchestrationValue::Null,
+                    &cancel,
+                    false,
+                    Arc::new(MemoryCheckpointStore::default())
+                ),
+                tokio::time::timeout(Duration::from_secs(1), until_started)
+            );
+            assert!(cancel.is_cancelled());
+            assert!(
+                matches!(result, Err(RuntimeError::Unknown { operation_id, .. })
+                if operation_id == "payment:order-1"),
+                "{kind}"
+            );
+            assert_eq!(*payment.calls.lock().await, ["dispatch"]);
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_checkpoint_failure_aborts_after_dispatch() {
+        struct FailResult(MemoryCheckpointStore);
+        #[async_trait]
+        impl CheckpointStore for FailResult {
+            async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+                self.0.load(id).await
+            }
+            async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+                if cp.completed_nodes.contains("payment") {
+                    return Err(DurableError::Store("payment result write failed".into()));
+                }
+                self.0.save(cp).await
+            }
+        }
+
+        for kind in [ACTIVITY, COMPENSATION] {
+            let payment = Arc::new(Payment::default());
+            let result = payment_runtime(kind, payment.clone())
+                .run_with_checkpoint_store(
+                    "abort",
+                    OrchestrationValue::text("order-1"),
+                    &CancellationHandle::new(),
+                    false,
+                    Arc::new(FailResult(MemoryCheckpointStore::default())),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(RuntimeError::NodeFailed { message, .. })
+                if message.contains("payment result write failed"))
+            );
+            assert_eq!(*payment.calls.lock().await, ["dispatch", "abort"], "{kind}");
+        }
+    }
+
+    struct LostPush;
+    #[async_trait]
+    impl CompensationStack for LostPush {
+        async fn push(&self, _: &str, _: CompensationEntry) -> Result<(), String> {
+            Err("receipt lost".into())
+        }
+        async fn pop(&self, _: &str) -> Result<Option<CompensationEntry>, String> {
+            unreachable!()
+        }
+        async fn clear(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_compensation_fallback_is_scoped_to_the_step() {
+        let activity =
+            ActivityNode::new(Arc::new(Identity)).with_compensation_stack(Arc::new(LostPush));
+        let mut spec = node("payment", ACTIVITY, OrchestrationValue::Null);
+        let mut context = wait_context();
+        assert_eq!(activity.interrupted_operation_id(&spec, &context), None);
+        spec.config = OrchestrationValue::Map(BTreeMap::from([(
+            "compensation".into(),
+            OrchestrationValue::text("refund"),
+        )]));
+        let id = activity.interrupted_operation_id(&spec, &context).unwrap();
+        assert!(
+            matches!(activity.execute(&spec, context.clone()).await.unwrap(),
+            NodeOutcome::Unknown { operation_id, .. } if operation_id == id)
+        );
+        context.step_id.push_str("-next");
+        assert_ne!(
+            activity.interrupted_operation_id(&spec, &context).unwrap(),
+            id
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn payment_compensation_write_failure_requires_reconciliation() {
+        let payment = Arc::new(Payment::default());
+        let mut flow = wait_event_definition().flow;
+        let mut spec = node(
+            "payment",
+            ACTIVITY,
+            OrchestrationValue::Map(BTreeMap::from([(
+                "compensation".into(),
+                OrchestrationValue::text("refund"),
+            )])),
+        );
+        spec.max_attempts = 2;
+        flow.nodes = vec![spec];
+        let registry = workflow_registry_with_durable_stores(
+            payment.clone(),
+            Arc::new(MemoryTimerStore::default()),
+            Arc::new(RecordingInbox::default()),
+            Arc::new(parrot_workflow_core::MemoryHumanTaskStore::default()),
+            Arc::new(LostPush),
+        );
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let result = InlineRuntime::new("orders", "local", flow, registry)
+            .unwrap()
+            .run_with_checkpoint_store(
+                "push",
+                OrchestrationValue::text("order-1"),
+                &CancellationHandle::new(),
+                false,
+                store.clone(),
+            )
+            .await;
+        assert_eq!(*payment.calls.lock().await, ["dispatch"], "{result:?}");
+        assert!(
+            matches!(result, Err(RuntimeError::Unknown { operation_id, .. })
+            if operation_id == "payment:order-1")
+        );
+        assert!(matches!(store.load("push").await.unwrap().unwrap().status,
+            CheckpointStatus::Unknown { operation_id, .. } if operation_id == "payment:order-1"));
     }
 
     fn wait_event_definition() -> WorkflowDefinition {
