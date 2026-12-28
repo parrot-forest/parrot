@@ -19,6 +19,8 @@ parrot-remote = { version = "0.1", path = "../../parrot-remote", optional = true
 parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
 parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

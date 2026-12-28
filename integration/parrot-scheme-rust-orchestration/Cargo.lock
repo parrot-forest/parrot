@@ -1469,6 +1469,8 @@ dependencies = [
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]

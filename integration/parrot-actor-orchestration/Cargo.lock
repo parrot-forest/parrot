@@ -1106,6 +1106,8 @@ dependencies = [
  "parrot-orchestration-runtime",
  "parrot-remote",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]

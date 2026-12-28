@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod operation;
+pub use operation::ActorStreamRecovery;
+pub(crate) use operation::Subscription;
+
 trait Store: AtomicDurableStore + CheckpointStore + EventStore {}
 impl<T: AtomicDurableStore + CheckpointStore + EventStore> Store for T {}
 
@@ -44,6 +48,11 @@ fn stream_key(id: &ActorStreamId) -> String {
 }
 
 fn key_for(id: &ActorStreamId, consumer: &str) -> Result<String, DurableError> {
+    validate_consumer(consumer)?;
+    Ok(format!("{}-ack-{consumer}", stream_key(id)))
+}
+
+fn validate_consumer(consumer: &str) -> Result<(), DurableError> {
     if consumer.is_empty()
         || consumer.len() > 40
         || !consumer
@@ -52,7 +61,7 @@ fn key_for(id: &ActorStreamId, consumer: &str) -> Result<String, DurableError> {
     {
         return Err(DurableError::Store("invalid stream consumer name".into()));
     }
-    Ok(format!("{}-ack-{consumer}", stream_key(id)))
+    Ok(())
 }
 
 fn snapshot(id: &ActorStreamId, key: &str, version: u64, output: Option<Value>) -> RunCheckpoint {
@@ -448,9 +457,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct LoseReply {
+    pub(super) struct LoseReply {
         inner: MemoryAtomicDurableStore,
-        lose: AtomicBool,
+        pub(super) lose: AtomicBool,
     }
 
     #[async_trait]

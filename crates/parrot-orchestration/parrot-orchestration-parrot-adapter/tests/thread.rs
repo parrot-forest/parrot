@@ -1057,8 +1057,37 @@ async fn actor_tell_mailbox_acceptance_is_not_handler_completion() {
     system.shutdown_internal().await.unwrap();
 }
 
+struct HeldTell;
+
+#[async_trait]
+impl DeliveryReceiptProvider for HeldTell {
+    async fn deliver_with_receipt(
+        &self,
+        actor: &dyn ActorRef,
+        request: ActorNodeRequest,
+        _: Option<Duration>,
+    ) -> Result<DeliveryReceipt, ActorAdapterError> {
+        actor.deliver(Box::new(request)).await.unwrap();
+        std::future::pending().await
+    }
+}
+
 #[tokio::test]
 async fn graph_interruption_after_ask_admission_cancels_once_without_redispatch() {
+    graph_interruption("actor.ask").await;
+}
+
+#[tokio::test]
+async fn graph_interruption_after_tell_admission_cancels_once_without_redispatch() {
+    graph_interruption("actor.tell").await;
+}
+
+#[tokio::test]
+async fn graph_interruption_after_stream_admission_cancels_once_without_redispatch() {
+    graph_interruption("actor.stream").await;
+}
+
+async fn graph_interruption(kind: &str) {
     use parrot_orchestration_runtime::{ActiveNodeOutcome, CheckpointStore, MemoryCheckpointStore};
     for cancel in [false, true] {
         let system = ThreadActorSystem::shared(Default::default());
@@ -1076,7 +1105,14 @@ async fn graph_interruption_after_ask_admission_cancels_once_without_redispatch(
             )
             .await
             .unwrap();
-        let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()));
+        let adapter = ActorNodeAdapter::new(actor.clone_boxed());
+        let adapter = Arc::new(match kind {
+            "actor.tell" => adapter
+                .with_tell()
+                .with_delivery_receipt(Arc::new(HeldTell)),
+            "actor.stream" => adapter.with_stream(),
+            _ => adapter,
+        });
         let flow = FlowDefinition {
             id: "held".into(),
             version: 1,
@@ -1085,7 +1121,7 @@ async fn graph_interruption_after_ask_admission_cancels_once_without_redispatch(
             state_schema: schema("state"),
             nodes: vec![NodeSpec {
                 id: "held".into(),
-                kind: "actor.ask".into(),
+                kind: kind.into(),
                 version: "1".into(),
                 input_schema: schema("input"),
                 output_schema: schema("output"),
@@ -1105,7 +1141,7 @@ async fn graph_interruption_after_ask_admission_cancels_once_without_redispatch(
             "app",
             "thread",
             flow,
-            NodeRegistry::default().with_executor("actor.ask", adapter),
+            NodeRegistry::default().with_executor(kind, adapter),
         )
         .unwrap();
         let token = CancellationHandle::new();

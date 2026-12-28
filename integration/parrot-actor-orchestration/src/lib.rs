@@ -66,6 +66,14 @@ mod tests {
                         (0, request, ledger, guard),
                         |(index, request, ledger, guard)| async move {
                             if index == 0 {
+                                if request.run_id == "journal-run" {
+                                    let mut openings = OpenOptions::new()
+                                        .create(true)
+                                        .append(true)
+                                        .open(ledger.with_extension("count"))
+                                        .unwrap();
+                                    openings.write_all(b"1").unwrap();
+                                }
                                 fs::write(
                                     ledger.with_extension("opened"),
                                     request.operation_id.as_bytes(),
@@ -76,7 +84,8 @@ mod tests {
                                     (1, request, ledger, guard),
                                 ));
                             }
-                            if request.step_id == "durable-step" {
+                            if request.step_id == "durable-step" || request.run_id == "journal-run"
+                            {
                                 assert_eq!(index, 1);
                                 return Some((
                                     ActorStreamItem::Complete(OrchestrationValue::Bytes(vec![
@@ -496,6 +505,9 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replay_child() {
+        if let Ok(root) = std::env::var("PARROT_ACTOR_BOUND_RECOVERY") {
+            return recover_bound_stream(Path::new(&root)).await;
+        }
         if let Ok(role) = std::env::var("PARROT_ACTOR_HANDOFF_ROLE") {
             handoff(&role).await;
             println!("ACTOR_FINISHED {role}");
@@ -509,6 +521,204 @@ mod tests {
         let store = journal(&root);
         check_replay(store, id).await;
         fs::write(root.join("recovered"), b"ok").unwrap();
+    }
+
+    fn runtime(adapter: Arc<dyn NodeExecutor>) -> parrot_orchestration_runtime::InlineRuntime {
+        use parrot_orchestration_core::FlowDefinition;
+        use parrot_orchestration_runtime::{InlineRuntime, NodeRegistry};
+        let flow = FlowDefinition {
+            id: "bound-stream".into(),
+            version: 1,
+            nodes: vec![node()],
+            input_schema: schema("input"),
+            state_schema: schema("state"),
+            output_schema: schema("output"),
+            policies: Default::default(),
+            transitions: vec![],
+        };
+        InlineRuntime::new(
+            "actor-federation",
+            "remote-runtime",
+            flow,
+            NodeRegistry::default().with_executor("actor.remote", adapter),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_stream_concurrent_open_and_completed_retry_invoke_producer_once() {
+        use parrot_orchestration_core::NodeOutcome;
+        let root = tempfile::tempdir().unwrap();
+        let (child, addr) = spawn_target(root.path(), 7);
+        let source = source_for(7, addr, root.path()).await;
+        let sink = Arc::new(Consumer::default());
+        let client = || {
+            let target = sink.clone();
+            let remote = source
+                .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+                .unwrap();
+            ActorNodeAdapter::new(Box::new(remote))
+                .with_durable_stream(journal(root.path()), "primary", move |_| target.clone())
+                .unwrap()
+        };
+        let mut ctx = context();
+        ctx.run_id = "journal-run".into();
+        let (a, b) = (client(), client());
+        let spec = node();
+        let (first, second) =
+            tokio::join!(a.execute(&spec, ctx.clone()), b.execute(&spec, ctx.clone()));
+        let output = client().execute(&spec, ctx.clone()).await.unwrap();
+        assert!(matches!(output, NodeOutcome::Completed { .. }));
+        let results = [first.unwrap(), second.unwrap()];
+        assert!(results.contains(&output));
+        assert!(results
+            .iter()
+            .all(|r| r == &output || matches!(r, NodeOutcome::Unknown { .. })));
+        assert_eq!(
+            client().recover_attempt(&spec, &ctx).await.unwrap(),
+            Some(output)
+        );
+        assert_eq!(
+            fs::read(root.path().join("operation-ledger.count")).unwrap(),
+            b"1"
+        );
+        assert_eq!(sink.chunks.lock().unwrap().len(), 2);
+        drop(child);
+        source.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_stream_recovery_uses_only_runtime_checkpoint_and_journal() {
+        use parrot_orchestration_runtime::{CheckpointStore, RunContextOverrides, RuntimeError};
+        let root = tempfile::tempdir().unwrap();
+        let (child, addr) = spawn_target(root.path(), 6);
+        let source = source_for(6, addr, root.path()).await;
+        let remote = source
+            .remote_ref(&format!("parrot://{TARGET_ID}/target"))
+            .unwrap();
+        let sink = Arc::new(Consumer {
+            lose_close: true,
+            ..Default::default()
+        });
+        let target = sink.clone();
+        let adapter = Arc::new(
+            ActorNodeAdapter::new(Box::new(remote))
+                .with_durable_stream(journal(root.path()), "primary", move |_| target.clone())
+                .unwrap(),
+        );
+        let engine = runtime(adapter.clone());
+        let store = Arc::new(FileAtomicDurableStore::new(root.path().join("runtime")));
+        let result = engine
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "journal-run",
+                OrchestrationValue::text("input"),
+                &CancellationHandle::new(),
+                false,
+                parrot_orchestration_core::BudgetSnapshot::new(20, 60_000),
+                RunContextOverrides {
+                    tenant_id: "tenant-a".into(),
+                    ..Default::default()
+                },
+                store.clone(),
+            )
+            .await;
+        assert!(
+            matches!(&result,Err(RuntimeError::Unknown{reason,..}) if reason.contains("lost consumer close")),
+            "{result:?}"
+        );
+        let cp = store.load("journal-run").await.unwrap().unwrap();
+        assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+        let ctx = cp.active_nodes[0].context.clone();
+        let retried = adapter.execute(&node(), ctx).await.unwrap();
+        assert!(matches!(
+            retried,
+            parrot_orchestration_core::NodeOutcome::Unknown { .. }
+        ));
+        assert_eq!(sink.chunks.lock().unwrap().len(), 2);
+        drop(child);
+        source.shutdown().await.unwrap();
+        let recovery = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::durable_replay_child", "--nocapture"])
+            .env("PARROT_ACTOR_BOUND_RECOVERY", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            recovery.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recovery.stderr)
+        );
+        assert!(store.load("journal-run").await.unwrap().unwrap().completed);
+    }
+
+    async fn recover_bound_stream(root: &Path) {
+        use parrot_orchestration_runtime::CheckpointStore;
+        let store = Arc::new(FileAtomicDurableStore::new(root.join("runtime")));
+        let cp = store.load("journal-run").await.unwrap().unwrap();
+        let ctx = &cp.active_nodes[0].context;
+        use parrot_orchestration_parrot_adapter::ActorStreamRecovery;
+        let sink = Arc::new(Consumer::default());
+        let adapter = Arc::new(
+            ActorStreamRecovery::new(
+                format!("parrot://{TARGET_ID}/target"),
+                journal(root),
+                "primary",
+            )
+            .unwrap(),
+        );
+        let deliver = |_: &ActorStreamId| -> Arc<dyn StreamSink> { sink.clone() };
+        let engine = runtime(adapter.clone());
+        assert!(engine.ready_resolution(&cp).await.unwrap().is_none());
+        assert!(matches!(
+            adapter.execute(&node(), ctx.clone()).await,
+            Err(NodeError::NonRetryable(_))
+        ));
+        for (actor, consumer) in [
+            (format!("parrot://{TARGET_ID}/target"), "other"),
+            ("different".into(), "primary"),
+        ] {
+            let wrong = ActorStreamRecovery::new(actor, journal(root), consumer).unwrap();
+            assert!(wrong.replay_stream(&node(), ctx, 1, deliver).await.is_err());
+        }
+        for field in 0..5 {
+            let mut changed = ctx.clone();
+            match field {
+                0 => changed.input = OrchestrationValue::Null,
+                1 => changed.tenant_id.push('2'),
+                2 => changed.flow_version += 1,
+                3 => {
+                    changed.capabilities.names.insert("untrusted".into());
+                }
+                _ => changed.attempt += 1,
+            }
+            assert!(adapter
+                .replay_stream(&node(), &changed, 1, deliver)
+                .await
+                .is_err());
+        }
+        assert!(sink.chunks.lock().unwrap().is_empty());
+        let progress = adapter
+            .replay_stream(&node(), ctx, 1, deliver)
+            .await
+            .unwrap();
+        assert_eq!(progress.next_sequence, 2);
+        assert!(progress.summary.is_some());
+        assert_eq!(
+            adapter
+                .replay_stream(&node(), ctx, 1, deliver)
+                .await
+                .unwrap(),
+            progress
+        );
+        assert_eq!(sink.chunks.lock().unwrap().len(), 1);
+        assert_eq!(sink.chunks.lock().unwrap()[0].sequence, 1);
+        let (_, output) = engine.ready_resolution(&cp).await.unwrap().unwrap();
+        let result = engine
+            .resume_ready_checkpoint(cp, &CancellationHandle::new(), false, store, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.output, output);
+        assert_eq!(sink.chunks.lock().unwrap().len(), 1);
     }
 
     async fn check_replay(store: ActorStreamJournal, id: ActorStreamId) {

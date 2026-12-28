@@ -4,7 +4,6 @@
 //! This in-memory session table never reopens a producer on a missing continuation.
 use super::*;
 use futures::{Stream, StreamExt};
-use parrot_api::message::MessageId;
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -373,6 +372,13 @@ impl Drop for Guard {
     }
 }
 
+fn stream_output(summary: OrchestrationValue, last: i64) -> OrchestrationValue {
+    OrchestrationValue::Map(BTreeMap::from([
+        ("summary".into(), summary),
+        ("last_sequence".into(), OrchestrationValue::Integer(last)),
+    ]))
+}
+
 impl ActorNodeAdapter {
     /// Select credit-one streaming and a separate sink for each invocation.
     /// The target must support ActorStreamCommand. No aggregate fallback.
@@ -381,6 +387,7 @@ impl ActorNodeAdapter {
         factory: impl Fn(&ActorStreamId) -> Arc<dyn StreamSink> + Send + Sync + 'static,
     ) -> Self {
         self.mode = ActorCallMode::Stream;
+        self.durable = None;
         self.stream_sink = None;
         self.incremental = Some(Arc::new(factory));
         self
@@ -391,10 +398,15 @@ impl ActorNodeAdapter {
         request: ActorNodeRequest,
         factory: &SinkFactory,
         cancellation: &CancellationHandle,
+        nonce: [u8; 16],
     ) -> Result<NodeOutcome, NodeError> {
-        let nonce = *MessageId::new_v4().as_bytes();
         let id = ActorStreamId::new(&request, nonce);
-        let sink = factory(&id);
+        let mut sink = factory(&id);
+        if let Some(subscription) = &self.durable {
+            sink = subscription
+                .subscribe(&id, sink)
+                .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
+        }
         let mut guard = Guard(Some(Cleanup {
             actor: self.actor.clone_boxed(),
             sink: sink.clone(),
@@ -473,10 +485,7 @@ impl ActorNodeAdapter {
                     let Ok(last) = i64::try_from(sequence) else {
                         return unknown("stream sequence overflow".into());
                     };
-                    let output = OrchestrationValue::Map(BTreeMap::from([
-                        ("summary".into(), summary),
-                        ("last_sequence".into(), OrchestrationValue::Integer(last)),
-                    ]));
+                    let output = stream_output(summary, last);
                     return Ok(NodeOutcome::Completed {
                         output,
                         state_patch: None,
