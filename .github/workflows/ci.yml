@@ -1017,7 +1017,10 @@ jobs:
           CARGO_INCREMENTAL: '0'
           CARGO_BUILD_JOBS: '2'
           RUSTFLAGS: '-C debuginfo=0'
-        run: cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
+        run: |
+          cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
+          cargo test --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
+          cargo test --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
       - name: Verify synchronous replication and standby promotion
         env:
           CARGO_INCREMENTAL: '0'

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 mod journal;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub use journal::{Journal, JournalStatus, RunJournal};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,25 @@ struct ChildRunEnvelope {
 /// second child execution for the same parent node step.
 #[async_trait]
 pub trait ChildRunStore: Send + Sync {
+    /// A scoped ledger must reject a mismatched caller before any lookup.
+    fn validate_scope(
+        &self,
+        _application: &str,
+        _runtime: &str,
+        _tenant: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Bind the first admission to a digest of the admitted request. Scoped
+    /// multi-writer stores override this under the same lock as insertion.
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        _binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_with_status(record).await
+    }
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError>;
 
     /// Atomically reports whether this caller created the relationship record
@@ -90,8 +111,9 @@ pub trait ChildRunStore: Send + Sync {
                 actual,
             });
         }
+        let next = next_revision(actual)?;
         self.update(record).await?;
-        Ok(actual.saturating_add(1))
+        Ok(next)
     }
 
     /// Quarantines a terminal Completed record whose persisted payload fails
@@ -170,6 +192,8 @@ pub struct Checkpoint {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StoreError {
+    #[error("agent store commit outcome unknown for {0}")]
+    CommitUnknown(String),
     #[error("checkpoint not found for run {0}")]
     NotFound(String),
     #[error("checkpoint version conflict: expected {expected}, actual {actual}")]
@@ -264,22 +288,14 @@ impl ChildRunStore for MemoryStore {
         {
             return Err(StoreError::Failure("child run identity conflict".into()));
         }
-        if is_terminal_child_status(&existing.status) && existing.status != record.status {
-            return Err(StoreError::Failure(
-                "terminal child run status cannot regress".into(),
-            ));
-        }
-        *existing = record;
+        ensure_terminal_unchanged(existing, &record)?;
         let child_id = existing.child_run_id.clone();
         let mut revisions = self
             .child_revisions
             .lock()
             .expect("child revision mutex poisoned");
-        let next = revisions
-            .get(&child_id)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let next = next_revision(revisions.get(&child_id).copied().unwrap_or(0))?;
+        *existing = record;
         revisions.insert(child_id, next);
         Ok(())
     }
@@ -324,13 +340,9 @@ impl ChildRunStore for MemoryStore {
             });
         }
         ensure_child_identity(existing, &record)?;
-        if is_terminal_child_status(&existing.status) && existing.status != record.status {
-            return Err(StoreError::Failure(
-                "terminal child run status cannot regress".into(),
-            ));
-        }
+        ensure_terminal_unchanged(existing, &record)?;
+        let next = next_revision(actual)?;
         *existing = record;
-        let next = actual.saturating_add(1);
         revisions.insert(existing.child_run_id.clone(), next);
         Ok(next)
     }
@@ -361,8 +373,8 @@ impl ChildRunStore for MemoryStore {
                 "only a completed child can be quarantined as failed".into(),
             ));
         }
+        let next = next_revision(actual)?;
         *existing = record;
-        let next = actual.saturating_add(1);
         revisions.insert(existing.child_run_id.clone(), next);
         Ok(next)
     }
@@ -373,6 +385,24 @@ fn is_terminal_child_status(status: &ChildRunStatus) -> bool {
         status,
         ChildRunStatus::Completed | ChildRunStatus::Failed | ChildRunStatus::Cancelled
     )
+}
+
+fn next_revision(current: u64) -> Result<u64, StoreError> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Failure("child revision exhausted".into()))
+}
+
+fn ensure_terminal_unchanged(
+    existing: &ChildRunRecord,
+    record: &ChildRunRecord,
+) -> Result<(), StoreError> {
+    if is_terminal_child_status(&existing.status) && existing != record {
+        return Err(StoreError::Failure(
+            "terminal child run cannot be changed".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_child_identity(
@@ -744,12 +774,8 @@ impl ChildRunStore for FileStore {
         let path = self.path("child-run", &record.child_run_id);
         let (existing, revision) = self.read_child_record(&path)?;
         ensure_child_identity(&existing, &record)?;
-        if is_terminal_child_status(&existing.status) && existing.status != record.status {
-            return Err(StoreError::Failure(
-                "terminal child run status cannot regress".into(),
-            ));
-        }
-        self.write_child_record(&path, &record, revision.saturating_add(1))
+        ensure_terminal_unchanged(&existing, &record)?;
+        self.write_child_record(&path, &record, next_revision(revision)?)
     }
 
     async fn get(&self, child_run_id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
@@ -791,12 +817,8 @@ impl ChildRunStore for FileStore {
                 actual,
             });
         }
-        if is_terminal_child_status(&existing.status) && existing.status != record.status {
-            return Err(StoreError::Failure(
-                "terminal child run status cannot regress".into(),
-            ));
-        }
-        let next = actual.saturating_add(1);
+        ensure_terminal_unchanged(&existing, &record)?;
+        let next = next_revision(actual)?;
         self.write_child_record(&path, &record, next)?;
         Ok(next)
     }
@@ -821,7 +843,7 @@ impl ChildRunStore for FileStore {
                 "only a completed child can be quarantined as failed".into(),
             ));
         }
-        let next = actual.saturating_add(1);
+        let next = next_revision(actual)?;
         self.write_child_record(&path, &record, next)?;
         Ok(next)
     }

@@ -2,6 +2,55 @@ use super::*;
 use parrot_agent_durable::{Journal, JournalStatus as Status, RunJournal};
 
 impl GraphRunner {
+    /// Read a completed sequential run without re-entering any executor.
+    pub async fn completed_journal_output(
+        &self,
+        id: &str,
+        input: &AgentValue,
+        metadata: &Metadata,
+    ) -> Result<Option<AgentValue>, RuntimeError> {
+        let Some(store) = &self.journal else {
+            return Ok(None);
+        };
+        let run = match store.restore(id).await {
+            Ok(run) => run,
+            Err(parrot_agent_durable::StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if run.status != Status::Completed {
+            return Ok(None);
+        }
+        let output = &run.checkpoint.state.value;
+        if run.graph != *self.graph
+            || run.checkpoint.run_id != id
+            || run.checkpoint.graph_version != self.graph.version
+            || run.next.is_some()
+            || run.checkpoint.version == 0
+            || !matches!(run.events.first(),Some(AgentEvent::RunStarted{run_id,input:old,metadata:saved,..}) if run_id==id && old==input && saved==metadata)
+            || !matches!(run.events.last(),Some(AgentEvent::RunCompleted{run_id,output:value,event_id}) if run_id==id && output==value && Some(event_id)==run.checkpoint.last_event_id.as_ref())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "completed agent journal does not match child admission".into(),
+            ));
+        }
+        self.graph
+            .output_schema
+            .validate(output)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        Ok(Some(output.clone()))
+    }
+
+    pub fn validate_journal_scope(
+        &self,
+        app: &str,
+        runtime: &str,
+        tenant: &str,
+    ) -> Result<(), RuntimeError> {
+        if let Some(store) = &self.journal {
+            store.validate_journal_scope(app, runtime, tenant)?;
+        }
+        Ok(())
+    }
     pub fn with_journal(mut self, store: Arc<dyn RunJournal>) -> Self {
         self.journal = Some(store);
         self

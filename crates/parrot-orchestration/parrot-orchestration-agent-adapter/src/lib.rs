@@ -521,6 +521,22 @@ impl NodeExecutor for AgentActivity {
         }
         let control_key = Self::control_key(&context);
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        if let Some(store) = &self.child_runs {
+            store
+                .validate_scope(
+                    &context.application_id,
+                    &context.runtime_id,
+                    &context.tenant_id,
+                )
+                .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
+        }
+        self.runner
+            .validate_journal_scope(
+                &context.application_id,
+                &context.runtime_id,
+                &context.tenant_id,
+            )
+            .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
         let now_ms = now_unix_ms();
         if context
             .deadline_unix_ms
@@ -689,14 +705,81 @@ impl NodeExecutor for AgentActivity {
             result: None,
         };
         if let Some(store) = &self.child_runs {
-            let admission = store
-                .admit_with_status(child_record)
-                .await
-                .map_err(|error| NodeError::Failed(error.to_string()))?;
+            use sha2::{Digest, Sha256};
+            let binding = Sha256::digest(
+                serde_json::to_vec(&(
+                    "parrot-agent-child-v1",
+                    context.flow_version,
+                    self.runner.graph(),
+                    &input,
+                    &overrides.metadata,
+                ))
+                .map_err(|e| NodeError::NonRetryable(e.to_string()))?,
+            )
+            .into();
+            let admission = match store.admit_bound(child_record, binding).await {
+                Ok(admission) => admission,
+                Err(error @ parrot_agent_durable::StoreError::CommitUnknown(_)) => {
+                    return Ok(terminal_persistence_unknown(
+                        self,
+                        &control_key,
+                        &operation_id,
+                        AgentActivityError::ChildRunPersistence(error.to_string()),
+                    ));
+                }
+                Err(e) => {
+                    self.finish_run(
+                        &control_key,
+                        AgentActivityStatus::Failed,
+                        Some(e.to_string()),
+                    );
+                    return Err(NodeError::NonRetryable(e.to_string()));
+                }
+            };
             match admission {
                 ChildRunAdmission::Created(record) => child_record = record,
                 ChildRunAdmission::Existing(record) => match record.status {
                     ChildRunStatus::Running => {
+                        match self
+                            .runner
+                            .completed_journal_output(&child_run_id, &input, &overrides.metadata)
+                            .await
+                        {
+                            Ok(Some(value)) => {
+                                let output = from_agent_value(value.clone())
+                                    .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
+                                let mut done = record;
+                                done.status = ChildRunStatus::Completed;
+                                done.result = Some(value);
+                                let commit = async {
+                                    let revision = store.revision(&child_run_id).await?;
+                                    store.update_if_revision(done, revision).await
+                                }
+                                .await;
+                                if let Err(e) = commit {
+                                    return Ok(terminal_persistence_unknown(
+                                        self,
+                                        &control_key,
+                                        &operation_id,
+                                        AgentActivityError::ChildRunPersistence(e.to_string()),
+                                    ));
+                                }
+                                self.finish_run(&control_key, AgentActivityStatus::Completed, None);
+                                return Ok(NodeOutcome::Completed {
+                                    output,
+                                    state_patch: None,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return Ok(terminal_persistence_unknown(
+                                    self,
+                                    &control_key,
+                                    &operation_id,
+                                    AgentActivityError::ChildRunPersistence(e.to_string()),
+                                ))
+                            }
+                        }
                         let reason = "Agent child run is already admitted; completion must be reconciled before retry";
                         self.finish_run(
                             &control_key,
@@ -889,6 +972,18 @@ impl NodeExecutor for AgentActivity {
                 return Err(NodeError::Cancelled);
             }
         };
+        if let Err(parrot_agent_runtime::RuntimeError::Storage(
+            parrot_agent_durable::StoreError::CommitUnknown(id),
+        )) = &result
+        {
+            guard.finished = true;
+            return Ok(terminal_persistence_unknown(
+                self,
+                &control_key,
+                &operation_id,
+                AgentActivityError::ChildRunPersistence(format!("unknown journal commit for {id}")),
+            ));
+        }
         let pending = agent_cancellation.pending_provider(&child_run_id);
         if let Some(error) = pending.as_ref().or_else(|| {
             result.as_ref().err().filter(|error| {

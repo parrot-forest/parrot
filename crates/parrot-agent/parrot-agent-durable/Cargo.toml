@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 description = "Checkpoint and event store contracts for Parrot Agent"
 
 [dependencies]
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 async-trait = { workspace = true }
 parrot-agent-core = { version = "0.1.1", path = "../parrot-agent-core" }
 serde = { workspace = true }
@@ -15,3 +16,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 tokio = { workspace = true }
+
+[features]
+default = []
+postgres = ["dep:sqlx"]

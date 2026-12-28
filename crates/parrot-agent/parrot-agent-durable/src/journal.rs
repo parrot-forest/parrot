@@ -128,6 +128,14 @@ impl Journal {
 
 #[async_trait]
 pub trait RunJournal: Send + Sync {
+    fn validate_journal_scope(
+        &self,
+        _application: &str,
+        _runtime: &str,
+        _tenant: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
     async fn restore(&self, id: &str) -> Result<Journal, StoreError>;
     async fn commit(&self, run: &mut Journal) -> Result<(), StoreError>;
 }

@@ -180,6 +180,7 @@
 644 crates/parrot-agent/parrot-agent-durable/Cargo.toml
 644 crates/parrot-agent/parrot-agent-durable/src/journal.rs
 644 crates/parrot-agent/parrot-agent-durable/src/lib.rs
+644 crates/parrot-agent/parrot-agent-durable/src/postgres.rs
 644 crates/parrot-agent/parrot-agent-mcp/Cargo.toml
 644 crates/parrot-agent/parrot-agent-mcp/src/lib.rs
 644 crates/parrot-agent/parrot-agent-mcp/src/streamable.rs

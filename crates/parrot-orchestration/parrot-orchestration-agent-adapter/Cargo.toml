@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 description = "Agent application adapter for Parrot orchestration"
 
 [dependencies]
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 async-trait = { workspace = true }
 parrot-agent-core = { version = "0.1.1", path = "../../parrot-agent/parrot-agent-core" }
 parrot-agent-durable = { version = "0.1.1", path = "../../parrot-agent/parrot-agent-durable" }
@@ -20,6 +21,10 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[features]
+default = []
+postgres = ["parrot-agent-durable/postgres", "dep:sqlx"]
 
 [dev-dependencies]
 parrot-decision-core = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-core" }

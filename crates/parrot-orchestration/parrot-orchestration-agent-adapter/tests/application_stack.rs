@@ -27,6 +27,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "postgres")]
+#[path = "application_stack/postgres.rs"]
+mod postgres;
+
 fn orchestration_schema(id: &str) -> SchemaDescriptor {
     SchemaDescriptor {
         id: id.into(),

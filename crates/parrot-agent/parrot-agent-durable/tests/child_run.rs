@@ -159,3 +159,51 @@ async fn completed_child_can_only_be_quarantined_with_revision_cas() {
         ChildRunStatus::Failed
     );
 }
+
+async fn check_terminal_payload(store: &dyn ChildRunStore) {
+    let mut done = store.admit(record()).await.unwrap();
+    done.status = ChildRunStatus::Completed;
+    done.result = Some(AgentValue::Text("verified".into()));
+    assert_eq!(store.update_if_revision(done.clone(), 0).await.unwrap(), 1);
+    let mut other = done.clone();
+    other.result = Some(AgentValue::Text("changed".into()));
+    assert!(store.update_if_revision(other.clone(), 1).await.is_err());
+    assert!(store.update(other).await.is_err());
+    assert_eq!(
+        store.get(&done.child_run_id).await.unwrap(),
+        Some(done.clone())
+    );
+    assert_eq!(store.revision(&done.child_run_id).await.unwrap(), 1);
+}
+#[tokio::test]
+async fn memory_terminal_payload_is_immutable() {
+    check_terminal_payload(&MemoryStore::default()).await;
+}
+#[tokio::test]
+async fn file_terminal_payload_is_immutable() {
+    let dir = tempfile::tempdir().unwrap();
+    check_terminal_payload(&FileStore::open(dir.path()).unwrap()).await;
+}
+
+#[tokio::test]
+async fn exhausted_child_revision_cannot_be_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = record();
+    initial.child_run_id = "legacy".into();
+    let envelope = serde_json::json!({"revision":u64::MAX,"record":initial});
+    std::fs::write(
+        dir.path().join("child-run-6c6567616379.json"),
+        serde_json::to_vec(&envelope).unwrap(),
+    )
+    .unwrap();
+    let store = FileStore::open_existing(dir.path()).unwrap();
+    let mut done = initial.clone();
+    done.status = ChildRunStatus::Cancelled;
+    assert!(store
+        .update_if_revision(done.clone(), u64::MAX)
+        .await
+        .is_err());
+    assert!(store.update(done).await.is_err());
+    assert_eq!(store.revision("legacy").await.unwrap(), u64::MAX);
+    assert_eq!(store.get("legacy").await.unwrap(), Some(initial));
+}
