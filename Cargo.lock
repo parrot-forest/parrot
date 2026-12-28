@@ -2659,6 +2659,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "parrot-orchestration-scheme-ffi"
+version = "0.1.1"
+dependencies = [
+ "parrot-orchestration-scheme-adapter",
+]
+
+[[package]]
 name = "parrot-remote"
 version = "0.1.2"
 dependencies = [

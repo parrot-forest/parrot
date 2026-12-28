@@ -10,6 +10,7 @@ keywords = ["orchestration", "scheme", "interop", "parrot"]
 categories = ["asynchronous", "concurrency"]
 
 [features]
+native = []
 durable-service = ["dep:parrot-orchestration-durable"]
 
 [dependencies]

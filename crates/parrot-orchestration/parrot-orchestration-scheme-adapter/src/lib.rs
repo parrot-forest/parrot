@@ -34,6 +34,8 @@ pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
 mod continuation_admission;
 mod control;
 mod graph;
+#[cfg(feature = "native")]
+pub mod native;
 mod schema;
 pub use continuation_admission::{
     commit_continuation, replay_stored_continuation, SchemeContinuationAdmission,

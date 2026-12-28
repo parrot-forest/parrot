@@ -38,7 +38,9 @@ class ArchiveTests(unittest.TestCase):
 
     def test_complete_plan_excludes_private_runtime_and_demos(self):
         names = list(archives.release_plan())
-        self.assertEqual(len(names), 38)
+        self.assertEqual(len(names), 39)
+        self.assertLess(names.index('parrot-orchestration-scheme-adapter'),
+                        names.index('parrot-orchestration-scheme-ffi'))
         self.assertTrue(all(name.startswith('parrot-') for name in names))
         self.assertLess(names.index('parrot-actor'), names.index('parrot-app'))
         self.assertLess(names.index('parrot-scheme-derive'), names.index('parrot-scheme'))

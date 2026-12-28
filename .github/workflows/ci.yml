@@ -716,6 +716,9 @@ jobs:
           fi
       - name: Run the external orchestration Scheme consumer fixture
         run: cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Compile and run the standalone C consumer against the Scheme dynamic library
+        if: matrix.profile == 'debug' && matrix.features == 'default'
+        run: sh integration/parrot-scheme-rust-orchestration/native/check.sh
       - name: Run the canonical Scheme orchestration adapter tests
         env:
           CARGO_INCREMENTAL: '0'

@@ -37,6 +37,7 @@ members = [
     "crates/parrot-orchestration/parrot-orchestration-agent-adapter",
     "crates/parrot-orchestration/parrot-orchestration-scheme-api",
     "crates/parrot-orchestration/parrot-orchestration-scheme-adapter",
+    "crates/parrot-orchestration/parrot-orchestration-scheme-ffi",
     "crates/parrot-orchestration/parrot-orchestration-fsm-adapter",
     "apps/crawler-lab",
     "apps/crawler-lab/core",

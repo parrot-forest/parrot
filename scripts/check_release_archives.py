@@ -53,6 +53,7 @@ MANIFESTS = {
     'parrot-decision-runtime': 'crates/parrot-decision/parrot-decision-runtime/Cargo.toml',
     'parrot-orchestration-scheme-api': 'crates/parrot-orchestration/parrot-orchestration-scheme-api/Cargo.toml',
     'parrot-orchestration-scheme-adapter': 'crates/parrot-orchestration/parrot-orchestration-scheme-adapter/Cargo.toml',
+    'parrot-orchestration-scheme-ffi': 'crates/parrot-orchestration/parrot-orchestration-scheme-ffi/Cargo.toml',
     'parrot-orchestration-parrot-adapter': 'crates/parrot-orchestration/parrot-orchestration-parrot-adapter/Cargo.toml',
     'parrot-orchestration-agent-adapter': 'crates/parrot-orchestration/parrot-orchestration-agent-adapter/Cargo.toml',
     'parrot-fsm-core': 'crates/parrot-fsm/parrot-fsm-core/Cargo.toml',

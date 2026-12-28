@@ -1,0 +1,13 @@
+[package]
+name = "parrot-orchestration-scheme-ffi"
+version = "0.1.1"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Native C entry points for Parrot orchestration Scheme nodes"
+repository = "https://github.com/parrot-forest/parrot"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+parrot-orchestration-scheme-adapter = { version = "0.1.1", path = "../parrot-orchestration-scheme-adapter", features = ["native"] }

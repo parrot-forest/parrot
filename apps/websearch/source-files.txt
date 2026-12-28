@@ -552,11 +552,14 @@
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/durable_continuation/service.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/graph.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/native.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/schema.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/src/compatibility.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs
+644 crates/parrot-orchestration/parrot-orchestration-scheme-ffi/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-scheme-ffi/src/lib.rs
 644 crates/parrot-remote/Cargo.toml
 644 crates/parrot-remote/examples/directory_client.rs
 644 crates/parrot-remote/examples/directory_read.rs
