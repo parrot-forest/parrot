@@ -20,6 +20,23 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 struct ExitAfterCommit(FileCheckpointStore);
 
+async fn wait_for_claim_expiry(root: &Path) {
+    let path = std::fs::read_dir(root.join("workflow-event-claims"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let claim: parrot_workflow_core::ExternalEventClaim =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let expiry = std::time::UNIX_EPOCH + std::time::Duration::from_millis(claim.expires_unix_ms);
+    let remaining = expiry
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default();
+    tokio::time::sleep(remaining + std::time::Duration::from_millis(5)).await;
+    assert!(std::time::SystemTime::now() >= expiry);
+}
+
 #[async_trait::async_trait]
 impl CheckpointStore for ExitAfterCommit {
     async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
@@ -114,7 +131,7 @@ async fn checkpointed_payment_survives_exit_before_ack_and_claim_expiry() {
             .count(),
         1
     );
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    wait_for_claim_expiry(root).await;
     let inbox = FileExternalEventInbox::new(root);
     let path = std::fs::read_dir(root.join("checkpoints"))
         .unwrap()
@@ -209,7 +226,7 @@ async fn checkpointed_payment_resolution_recovers_without_caller_receipt() {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    wait_for_claim_expiry(root).await;
     let inbox = FileExternalEventInbox::new(root);
     assert!(
         inbox.publish(payment()).await.is_err(),
@@ -258,7 +275,7 @@ async fn checkpointed_payment_rejects_wrong_owner_payload_and_expired_claim() {
     let store = FileCheckpointStore::new(root);
     let inbox = FileExternalEventInbox::new(root)
         .with_checkpoint_binding()
-        .with_claim_ttl_ms(250);
+        .with_claim_ttl_ms(2_000);
     wait(root, WAIT_EVENT, "one").await;
     wait(root, WAIT_EVENT, "two").await;
     let old = store.load("one").await.unwrap().unwrap();
@@ -311,7 +328,7 @@ async fn checkpointed_payment_rejects_wrong_owner_payload_and_expired_claim() {
         .await
         .is_err());
     assert!(store.save(complete(&old, "forged")).await.is_err());
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    wait_for_claim_expiry(root).await;
     assert!(store
         .compare_and_set("one", old.checkpoint_version, complete(&old, "settled"))
         .await
@@ -389,7 +406,7 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
             Arc::new(
                 FileExternalEventInbox::new(root)
                     .with_checkpoint_binding()
-                    .with_claim_ttl_ms(250),
+                    .with_claim_ttl_ms(2_000),
             ),
             Arc::new(FileHumanTaskStore::new(root)),
             Arc::new(FileCompensationStack::new(root)),
