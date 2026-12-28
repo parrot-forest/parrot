@@ -14,6 +14,8 @@ pub use authority::{
     AuthorityError, CapabilityAuthority, MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
 };
 mod command_journal;
+mod concurrency;
+pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
 mod deployment;
 pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
@@ -62,6 +64,8 @@ pub enum NodeError {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("admission queue full or expired for node {node}")]
+    Backpressure { node: String },
     #[error(transparent)]
     Flow(#[from] FlowError),
     #[error("flow has no entry node")]
@@ -533,6 +537,7 @@ pub enum CheckpointStatus {
 impl CheckpointStatus {
     fn failure(run: &str, error: &RuntimeError) -> Self {
         let (node, code) = match error {
+            RuntimeError::Backpressure { node } => (node.as_str(), "backpressure"),
             RuntimeError::Cancelled(_) => return Self::Cancelled,
             RuntimeError::ResourceExhausted { node, resource } => (node.as_str(), *resource),
             RuntimeError::InvalidOutput { node, .. } => (node.as_str(), "invalid_output"),
@@ -560,6 +565,9 @@ impl CheckpointStatus {
         match self {
             Self::Cancelled => Some(RuntimeError::Cancelled(run.to_owned())),
             Self::Failed { node_id, error } => Some(match error.code.as_str() {
+                "backpressure" => RuntimeError::Backpressure {
+                    node: node_id.clone(),
+                },
                 "step_budget" => RuntimeError::StepBudgetExceeded,
                 "invalid_output" => RuntimeError::InvalidOutput {
                     node: node_id.clone(),
@@ -569,18 +577,18 @@ impl CheckpointStatus {
                 "node_timeout" => RuntimeError::NodeTimeout {
                     node: node_id.clone(),
                 },
-                "bytes" | "external_calls" | "cost_micros" | "loop_iterations" | "loop_reentry" => {
-                    RuntimeError::ResourceExhausted {
-                        node: node_id.clone(),
-                        resource: match error.code.as_str() {
-                            "bytes" => "bytes",
-                            "external_calls" => "external_calls",
-                            "loop_iterations" => "loop_iterations",
-                            "loop_reentry" => "loop_reentry",
-                            _ => "cost_micros",
-                        },
-                    }
-                }
+                "bytes" | "external_calls" | "cost_micros" | "loop_iterations" | "loop_reentry"
+                | "concurrency" => RuntimeError::ResourceExhausted {
+                    node: node_id.clone(),
+                    resource: match error.code.as_str() {
+                        "bytes" => "bytes",
+                        "external_calls" => "external_calls",
+                        "concurrency" => "concurrency",
+                        "loop_iterations" => "loop_iterations",
+                        "loop_reentry" => "loop_reentry",
+                        _ => "cost_micros",
+                    },
+                },
                 _ => RuntimeError::NodeFailed {
                     node: node_id.clone(),
                     message: error.message.clone(),
@@ -4266,6 +4274,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    concurrency: Option<ConcurrencyController>,
     joins: join::JoinPlan,
     deployment_digest: Option<[u8; 32]>,
     outbox_projection: Option<Arc<dyn OutboxProjection>>,
@@ -4299,6 +4308,7 @@ impl InlineRuntime {
         let deployment_digest = registry.deployment_digest(&application_id, &runtime_id, &flow)?;
         Ok(Self {
             joins: join::JoinPlan::new(&flow, &registry)?,
+            concurrency: None,
             deployment_digest,
             start_digest: None,
             authority: None,
@@ -4369,11 +4379,7 @@ impl InlineRuntime {
         }
         let runtime = Self {
             joins: join::JoinPlan::new(&flow, &self.registry)?,
-            deployment_digest: self.registry.deployment_digest(
-                &self.application_id,
-                &self.runtime_id,
-                &flow,
-            )?,
+            deployment_digest: self.resource_digest(&flow, self.concurrency.as_ref())?,
             flow: Arc::new(flow),
             ..self.clone()
         };
@@ -4414,6 +4420,13 @@ impl InlineRuntime {
         }
         for node in &flow.nodes {
             self.admit_config(node)?;
+            if let Some(controller) = &self.concurrency {
+                controller.validate(node)?;
+            } else if node.resource_request()?.is_some() {
+                return Err(RuntimeError::InvalidInput(
+                    "declared resources require a concurrency controller".into(),
+                ));
+            }
             resources::for_node(node, ResourceCost::default())?;
         }
         for schema in [&flow.input_schema, &flow.state_schema, &flow.output_schema]
@@ -4615,6 +4628,18 @@ impl InlineRuntime {
     pub fn with_capabilities(mut self, capabilities: CapabilitySet) -> Self {
         self.capabilities = capabilities;
         self
+    }
+
+    pub fn with_concurrency(
+        mut self,
+        controller: ConcurrencyController,
+    ) -> Result<Self, RuntimeError> {
+        for node in &self.flow.nodes {
+            controller.validate(node)?;
+        }
+        self.deployment_digest = self.resource_digest(&self.flow, Some(&controller))?;
+        self.concurrency = Some(controller);
+        Ok(self)
     }
 
     pub fn with_dispatcher(mut self, dispatcher: Arc<dyn ExecutionDispatcher>) -> Self {
@@ -6086,10 +6111,20 @@ impl InlineRuntime {
                     }
 
                     self.stage_operations(&jobs, &mut budget.ledger)?;
-                    let prepared = budget.allocate_initial(&jobs)?;
+                    let mut prepared = budget.allocate_initial(&jobs)?;
+                    let width = if let Some(controller) = &self.concurrency {
+                        let tickets = controller
+                            .enqueue(jobs.iter().map(|(node, _, ctx)| (node, ctx)), available)?;
+                        for (allocation, ticket) in prepared.iter_mut().zip(tickets) {
+                            allocation.ticket = Some(ticket);
+                        }
+                        jobs.len().max(1)
+                    } else {
+                        width
+                    };
                     Ok((jobs, prepared, width))
                 })();
-                let (jobs, prepared, width) = match planned {
+                let (jobs, mut prepared, width) = match planned {
                     Ok(plan) => plan,
                     Err(error) => {
                         pending.loops.state = prior_loops;
@@ -6226,7 +6261,7 @@ impl InlineRuntime {
                 }
                 budget.flush().await?;
                 let mut outcomes = Vec::with_capacity(jobs.len());
-                for (batch, reservations) in jobs.chunks(width).zip(prepared.chunks(width)) {
+                for (batch, reservations) in jobs.chunks(width).zip(prepared.chunks_mut(width)) {
                     outcomes.extend(
                         self.execute_batch(
                             batch,
@@ -6787,15 +6822,15 @@ impl InlineRuntime {
         deadline: Instant,
         budget: &mut WaveBudget,
         events: &mut RunEvents,
-        start: wave::BatchStart<'_>,
+        mut start: wave::BatchStart<'_>,
     ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
         // Reserve before dispatch. A sibling's reservation or retry must never
         // advance the fencing revision under a still-running worker.
         let mut pending = Vec::new();
         let mut outcomes = Vec::with_capacity(jobs.len());
         let now = Instant::now();
-        let recovered_codes = match start {
-            wave::BatchStart::Recovery(codes) => codes,
+        let recovered_codes = match &start {
+            wave::BatchStart::Recovery(codes) => *codes,
             wave::BatchStart::Initial(_) => &[],
         };
         for (i, (node, _, ctx)) in jobs.iter().enumerate() {
@@ -6978,14 +7013,42 @@ impl InlineRuntime {
             for event in starts {
                 self.record(events, event).await?;
             }
+            let limits = &budget.ledger.budget;
+            let available = limits.max_concurrency - limits.active_concurrency;
             let results = join_all(round.iter().map(|(idx, executor, context, _)| {
-                self.dispatch_attempt(&jobs[*idx].0, executor, context, cancellation, deadline)
+                let node = &jobs[*idx].0;
+                let ticket = match (&mut start, context.attempt, &self.concurrency) {
+                    (wave::BatchStart::Initial(prepared), 1, _) => Ok(prepared[*idx].ticket.take()),
+                    (_, _, Some(controller)) => controller
+                        .enqueue([(node, context)], available)
+                        .map(|mut tickets| tickets.pop()),
+                    _ => Ok(None),
+                };
+                async move {
+                    let mut held = match ticket {
+                        Ok(ticket) => ticket,
+                        Err(err) => return (Err(err), false),
+                    };
+                    if let Some(t) = &mut held {
+                        if let Err(err) = t.wait(context, cancellation, deadline).await {
+                            return (Err(err), false);
+                        }
+                    }
+                    let result = self
+                        .dispatch_attempt(node, executor, context, cancellation, deadline)
+                        .await;
+                    drop(held);
+                    (result, true)
+                }
             }))
             .await;
-            for ((index, executor, context, (reserved, child_steps)), result) in
+            for ((index, executor, context, (reserved, child_steps)), (result, admitted)) in
                 round.into_iter().zip(results)
             {
                 let node = &jobs[index].0;
+                if !admitted {
+                    budget.release_queued(&context, reserved, child_steps)?;
+                }
                 let outcome = match result {
                     Ok(Attempt::Continue(code)) => {
                         match self
@@ -7597,6 +7660,7 @@ mod tests {
 
     mod capability_tests;
     mod commit_tests;
+    mod concurrency_tests;
     mod deployment_tests;
     mod retry_tests;
     mod wave_tests;

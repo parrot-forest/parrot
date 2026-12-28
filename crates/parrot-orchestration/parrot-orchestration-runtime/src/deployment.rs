@@ -177,10 +177,59 @@ impl NodeRegistry {
 }
 
 impl InlineRuntime {
+    pub(super) fn resource_digest(
+        &self,
+        flow: &FlowDefinition,
+        controller: Option<&ConcurrencyController>,
+    ) -> Result<Option<[u8; 32]>, RuntimeError> {
+        let catalog =
+            self.registry
+                .deployment_digest(&self.application_id, &self.runtime_id, flow)?;
+        match controller {
+            None => Ok(catalog),
+            Some(c) => digest(&(
+                "parrot.resources.v1",
+                &self.application_id,
+                &self.runtime_id,
+                flow,
+                catalog,
+                c.policy(),
+            ))
+            .map(Some),
+        }
+    }
+
+    pub(super) fn validate_production_graph(&self) -> Result<(), RuntimeError> {
+        let mut fanout = BTreeSet::new();
+        let mut incoming = BTreeSet::new();
+        let mut parallel = self.flow.entry_nodes().len() > 1;
+        for edge in &self.flow.transitions {
+            if !edge.condition.is_failure() && !fanout.insert(&edge.from) {
+                parallel = true;
+            }
+            if !self.flow.policies.allow_cycles
+                && !incoming.insert(&edge.to)
+                && !self.joins.contains(&edge.to)
+            {
+                return Err(reject(format!(
+                    "production requires an explicit join at {}",
+                    edge.to
+                )));
+            }
+        }
+        if parallel && self.concurrency.is_none() {
+            return Err(reject(
+                "parallel production flows require a concurrency controller",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check that the complete graph has explicit, versioned host bindings
     /// and that the scoped policy authorizes every declared node.
     pub async fn validate_production(&self, tenant: &str) -> Result<(), RuntimeError> {
-        if self.deployment_digest.is_none()
+        if self.registry.catalog.is_none()
+            || self.deployment_digest.is_none()
             || self.authority.is_none()
             || self.capabilities.policy.is_none()
         {
@@ -188,6 +237,7 @@ impl InlineRuntime {
                 "production requires a deployment catalog, scoped capabilities and live authority",
             ));
         }
+        self.validate_production_graph()?;
         self.admit_schemas()?;
         let caps = self.capabilities.for_tenant(tenant);
         self.check_live(tenant, &caps, "deployment").await?;

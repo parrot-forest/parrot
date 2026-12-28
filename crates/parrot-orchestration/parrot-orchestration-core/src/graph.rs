@@ -267,6 +267,8 @@ pub enum FlowError {
     AmbiguousFailureRoute(String),
     #[error("node {0} has an invalid failure policy")]
     InvalidFailurePolicy(String),
+    #[error("node {0} has an invalid resource request")]
+    InvalidResource(String),
     #[error("invalid condition on edge {from}->{to}")]
     InvalidCondition { from: String, to: String },
     #[error("duplicate outgoing priority {priority} at {from}")]
@@ -325,6 +327,7 @@ impl FlowDefinition {
                 return Err(FlowError::ZeroAttempts(node.id.clone()));
             }
             node.retry_policy()?;
+            node.resource_request()?;
             match &node.execution {
                 ExecutionProfile::TokioTask { pool } if pool.trim().is_empty() => {
                     return Err(FlowError::InvalidExecutionProfile {

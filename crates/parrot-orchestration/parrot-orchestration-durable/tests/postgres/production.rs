@@ -79,6 +79,16 @@ fn runtime(
     executor: Arc<dyn NodeExecutor>,
     strict: bool,
 ) -> InlineRuntime {
+    runtime_graph(db, tenant, executor, strict, false)
+}
+
+fn runtime_graph(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    executor: Arc<dyn NodeExecutor>,
+    strict: bool,
+    parallel: bool,
+) -> InlineRuntime {
     let schema = SchemaDescriptor::any("any").unwrap();
     let effect = SideEffectClass::Pure;
     let n = NodeSpec {
@@ -99,13 +109,25 @@ fn runtime(
         ..Default::default()
     })
     .unwrap();
+    let nodes = if parallel {
+        let first = n.with_resource("cpu", 1).unwrap();
+        let mut second = first.clone();
+        second.id = "step-b".into();
+        second.metadata.insert(
+            "parrot.auth.resource".into(),
+            OrchestrationValue::text("step"),
+        );
+        vec![first, second]
+    } else {
+        vec![n]
+    };
     let flow = FlowDefinition {
         id: "test".into(),
         version: 1,
         input_schema: schema.clone(),
         output_schema: schema.clone(),
         state_schema: schema.clone(),
-        nodes: vec![n],
+        nodes,
         transitions: vec![],
         policies: Default::default(),
     };
@@ -217,6 +239,50 @@ fn rejects_wrong_backend_unsafe_renewal_and_unbounded_limits() {
         }
         assert!(invalid.validate().is_err());
     }
+}
+
+#[tokio::test]
+async fn parallel_profile_requires_and_executes_with_resource_controller() {
+    use parrot_orchestration_runtime::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy};
+    let Some(db) = store().await else { return };
+    let tenant = "tenant-a";
+    authorize(&db, tenant).await;
+    let rt = runtime_graph(&db, tenant, Arc::new(ReplaceNode), true, true);
+    let build =
+        |rt| PostgresRunSupervisor::production(db.pool().clone(), tenant, rt, "worker", config());
+    let rejected = build(rt.clone()).await.err().expect("missing controller");
+    assert!(
+        rejected.to_string().contains("concurrency controller"),
+        "{rejected:?}"
+    );
+    let c = ConcurrencyController::new(ConcurrencyPolicy {
+        global_limit: 3,
+        per_runtime_limit: 2,
+        per_tenant_limit: 2,
+        per_run_limit: 2,
+        queue_capacity: 2,
+        class_limits: std::collections::BTreeMap::from([(
+            "cpu".into(),
+            ClassPolicy {
+                limit: 1,
+                queue_capacity: 1,
+                queue_timeout_ms: 5000,
+                priority: 0,
+            },
+        )]),
+    })
+    .unwrap();
+    let owner = Arc::new(
+        build(rt.with_concurrency(c.clone()).unwrap())
+            .await
+            .unwrap(),
+    );
+    let result = start(owner, tenant, "two", 2).await;
+    assert!(
+        matches!(&result,RecoveryStatus::Completed(r) if r.steps==2),
+        "{result:?}"
+    );
+    assert_eq!(c.usage(), Default::default());
 }
 
 #[tokio::test]

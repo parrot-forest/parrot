@@ -317,6 +317,19 @@ pub(super) struct WaveBudget {
 }
 
 impl WaveBudget {
+    pub fn release_queued(
+        &mut self,
+        ctx: &NodeContext,
+        reserved: ResourceCost,
+        child_steps: u32,
+    ) -> Result<(), RuntimeError> {
+        if child_steps > 0 {
+            self.ledger.release_unstarted_child(ctx, &mut self.steps)
+        } else {
+            self.settle(&ctx.node_id, reserved, ResourceCost::default(), 0, None)
+        }
+    }
+
     pub fn reserve(
         &mut self,
         ctx: &mut NodeContext,

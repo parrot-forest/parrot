@@ -4,6 +4,7 @@ use super::*;
 pub(super) type Job = (NodeSpec, Arc<dyn NodeExecutor>, NodeContext);
 
 pub(super) struct Allocation {
+    pub ticket: Option<concurrency::Ticket>,
     pub executor: Arc<dyn NodeExecutor>,
     pub context: NodeContext,
     pub cost: ResourceCost,
@@ -11,7 +12,7 @@ pub(super) struct Allocation {
 }
 
 pub(super) enum BatchStart<'a> {
-    Initial(&'a [Allocation]),
+    Initial(&'a mut [Allocation]),
     Recovery(&'a [String]),
 }
 
@@ -127,6 +128,7 @@ impl WaveBudget {
             self.reserve(&mut context, quote.cost, quote.steps, quote.binding)?;
             self.staged_steps.push(ctx.step_id.clone());
             prepared.push(Allocation {
+                ticket: None,
                 executor: quote.executor,
                 context,
                 cost: quote.cost,

@@ -467,6 +467,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-core/src/join.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/loops.rs
+644 crates/parrot-orchestration/parrot-orchestration-core/src/resource.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/retry.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry.rs
@@ -500,6 +501,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/authority.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/command_journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/commit.rs
+644 crates/parrot-orchestration/parrot-orchestration-runtime/src/concurrency.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/deployment.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/join.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs
@@ -509,6 +511,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/scheduling.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/capability_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/commit_tests.rs
+644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/concurrency_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/deployment_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/retry_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/tests/wave_tests.rs
