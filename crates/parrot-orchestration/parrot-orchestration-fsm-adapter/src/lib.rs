@@ -2622,10 +2622,16 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_fsm_backend_reconciles_unknown_after_fencing_lease_expires() {
-        let store = Arc::new(
-            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(2),
+        let store = parrot_orchestration_runtime::MemoryIdempotencyStore::default();
+        // Expire only the original attempt. The new owner shares the ledger
+        // but needs a normal lease to persist the confirmed receipt.
+        let original = DurableFsmBackend::new(
+            Arc::new(ReconciliationBackend),
+            Arc::new(store.clone().with_lease_ttl_ms(100)),
+            "decision",
         );
-        let backend = DurableFsmBackend::new(Arc::new(ReconciliationBackend), store, "decision");
+        let backend =
+            DurableFsmBackend::new(Arc::new(ReconciliationBackend), Arc::new(store), "decision");
         let request = FsmRequest {
             operation: FsmOperation::Transition,
             machine_id: "orders".into(),
@@ -2640,9 +2646,10 @@ mod tests {
             idempotency_key: "operation-reconcile".into(),
             metadata: serde_json::json!({}),
         };
-        let unknown = backend.execute(request.clone()).await.unwrap();
+        let unknown = original.execute(request.clone()).await.unwrap();
         assert!(unknown.unknown);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(backend.reconcile(&request).await.unwrap().unknown);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let recovered = backend.reconcile(&request).await.unwrap();
         assert!(!recovered.unknown);
         assert_eq!(recovered.output["value"], "recovered");
@@ -2652,13 +2659,16 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_fsm_backend_releases_unknown_reconciliation_lease_for_next_pass() {
-        let store = Arc::new(
-            parrot_orchestration_runtime::MemoryIdempotencyStore::default().with_lease_ttl_ms(2),
-        );
+        let store = parrot_orchestration_runtime::MemoryIdempotencyStore::default();
         let inner = Arc::new(RetryingReconciliationBackend {
             attempts: std::sync::atomic::AtomicUsize::new(0),
         });
-        let backend = DurableFsmBackend::new(inner.clone(), store, "decision");
+        let original = DurableFsmBackend::new(
+            inner.clone(),
+            Arc::new(store.clone().with_lease_ttl_ms(100)),
+            "decision",
+        );
+        let backend = DurableFsmBackend::new(inner.clone(), Arc::new(store), "decision");
         let request = FsmRequest {
             operation: FsmOperation::Transition,
             machine_id: "orders".into(),
@@ -2673,8 +2683,8 @@ mod tests {
             idempotency_key: "operation-reconcile-retry".into(),
             metadata: serde_json::json!({}),
         };
-        assert!(backend.execute(request.clone()).await.unwrap().unknown);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(original.execute(request.clone()).await.unwrap().unknown);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         for _ in 0..3 {
             let inconclusive = backend.reconcile(&request).await.unwrap();
             assert!(inconclusive.unknown);
