@@ -3970,6 +3970,20 @@ impl InlineRuntime {
             .as_ref()
             .map(|budget| budget.consumed_wall_time_ms)
             .unwrap_or(0);
+        let resources = budget_override.unwrap_or_else(|| BudgetSnapshot {
+            max_concurrency: if parallel { max_steps } else { 1 },
+            ..BudgetSnapshot::new(max_steps, max_wall_time_ms)
+        });
+        if resources.active_concurrency >= resources.max_concurrency
+            || resources.consumed_bytes > resources.max_bytes
+            || resources.consumed_external_calls > resources.max_external_calls
+            || resources.consumed_cost_micros > resources.max_cost_micros
+        {
+            return Err(RuntimeError::InvalidInput(
+                "resource budget is overspent or has no available concurrency".into(),
+            ));
+        }
+        let available = resources.max_concurrency - resources.active_concurrency;
         if let Some(checkpoint) = &initial_checkpoint {
             if checkpoint.flow_id != self.flow.id || checkpoint.flow_version != self.flow.version {
                 return Err(RuntimeError::CheckpointFlowMismatch {
@@ -4511,14 +4525,7 @@ impl InlineRuntime {
                         max_wall_time_ms,
                         consumed_wall_time_ms: consumed_wall_time_ms
                             .saturating_add(started_at.elapsed().as_millis() as u64),
-                        max_concurrency: if parallel { max_steps } else { 1 },
-                        active_concurrency: if parallel { 1 } else { 0 },
-                        max_bytes: u64::MAX,
-                        consumed_bytes: 0,
-                        max_external_calls: u32::MAX,
-                        consumed_external_calls: 0,
-                        max_cost_micros: u64::MAX,
-                        consumed_cost_micros: 0,
+                        ..resources.clone()
                     },
                     trace: TraceContext {
                         trace_id: if context_overrides.trace.trace_id.is_empty() {
@@ -4564,6 +4571,14 @@ impl InlineRuntime {
             }
 
             let outcomes = if parallel {
+                // Persist the entire ready set. Limiting the ready set itself
+                // would lose sibling waits when the first batch suspends.
+                for batch in jobs.chunks_mut(available as usize) {
+                    let active = resources.active_concurrency + batch.len() as u32;
+                    for (_, _, context) in batch {
+                        context.budget.active_concurrency = active;
+                    }
+                }
                 if let Some(store) = &checkpoint_store {
                     let active_nodes = jobs
                         .iter()
@@ -4596,16 +4611,22 @@ impl InlineRuntime {
                     )
                     .await?;
                 }
-                join_all(jobs.iter().map(|(node, executor, context)| {
-                    self.execute_node(
-                        node,
-                        executor.clone(),
-                        context.clone(),
-                        cancellation.clone(),
-                        deadline,
-                    )
-                }))
-                .await
+                let mut results = Vec::with_capacity(jobs.len());
+                for batch in jobs.chunks(available as usize) {
+                    results.extend(
+                        join_all(batch.iter().map(|(node, executor, context)| {
+                            self.execute_node(
+                                node,
+                                executor.clone(),
+                                context.clone(),
+                                cancellation.clone(),
+                                deadline,
+                            )
+                        }))
+                        .await,
+                    );
+                }
+                results
             } else {
                 if let Some(store) = &checkpoint_store {
                     let active_nodes = jobs
@@ -5740,6 +5761,83 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn node_inherits_resource_limits_and_consumption_from_parent() {
+        let budget = BudgetSnapshot {
+            max_concurrency: 4,
+            active_concurrency: 2,
+            max_bytes: 2048,
+            consumed_bytes: 2000,
+            max_external_calls: 3,
+            consumed_external_calls: 2,
+            max_cost_micros: 1000,
+            consumed_cost_micros: 998,
+            ..BudgetSnapshot::new(10, 5000)
+        };
+        let expected = budget.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node("child")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |ctx| {
+                    assert_eq!(ctx.budget.max_bytes, expected.max_bytes);
+                    assert_eq!(ctx.budget.consumed_bytes, expected.consumed_bytes);
+                    assert_eq!(ctx.budget.max_external_calls, expected.max_external_calls);
+                    assert_eq!(
+                        ctx.budget.consumed_external_calls,
+                        expected.consumed_external_calls
+                    );
+                    assert_eq!(ctx.budget.max_cost_micros, expected.max_cost_micros);
+                    assert_eq!(
+                        ctx.budget.consumed_cost_micros,
+                        expected.consumed_cost_micros
+                    );
+                    assert_eq!(ctx.budget.max_concurrency, expected.max_concurrency);
+                    assert_eq!(ctx.budget.active_concurrency, expected.active_concurrency);
+                    Ok(OrchestrationValue::Null)
+                })),
+            ),
+        )
+        .unwrap();
+        let run = |budget| async {
+            runtime
+                .run_with_cancel_and_budget(
+                    "resource",
+                    OrchestrationValue::Null,
+                    &CancellationHandle::new(),
+                    false,
+                    budget,
+                )
+                .await
+        };
+        run(budget.clone()).await.unwrap();
+        for invalid in [
+            BudgetSnapshot {
+                consumed_cost_micros: 1001,
+                ..budget.clone()
+            },
+            BudgetSnapshot {
+                consumed_bytes: 2049,
+                ..budget.clone()
+            },
+            BudgetSnapshot {
+                consumed_external_calls: 4,
+                ..budget.clone()
+            },
+            BudgetSnapshot {
+                active_concurrency: 5,
+                ..budget
+            },
+        ] {
+            assert!(matches!(
+                run(invalid).await,
+                Err(RuntimeError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[tokio_orchestration::test]
     async fn host_context_overrides_reach_node_context() {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let seen_for_node = seen.clone();
@@ -5920,6 +6018,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, RuntimeError::InvalidInput(_)));
+    }
+
+    #[tokio_orchestration::test]
+    async fn parallel_ready_batch_respects_remaining_parent_capacity() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = observed.clone();
+        let runtime = InlineRuntime::new(
+            "app",
+            "inline",
+            flow(vec![node("a"), node("b"), node("c")], vec![]),
+            NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(move |ctx| {
+                    captured.lock().unwrap().push(ctx.budget.active_concurrency);
+                    Ok(OrchestrationValue::text(ctx.node_id))
+                })),
+            ),
+        )
+        .unwrap();
+        let result = runtime
+            .run_with_cancel_and_budget(
+                "limited",
+                OrchestrationValue::Null,
+                &CancellationHandle::new(),
+                true,
+                BudgetSnapshot {
+                    max_concurrency: 3,
+                    active_concurrency: 1,
+                    ..BudgetSnapshot::new(10, 5000)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.steps, 3);
+        assert_eq!(*observed.lock().unwrap(), [3, 3, 2]);
     }
 
     #[tokio_orchestration::test]
