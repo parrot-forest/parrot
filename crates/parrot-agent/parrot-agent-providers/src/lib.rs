@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 mod adapters;
 mod gateway;
+mod remote_stream;
 pub use adapters::{GatewayCodec, HttpProvider, JsonGateway, RemoteProvider};
 pub use gateway::{GatewayFrame, GatewayStreamCodec, JsonLinesGateway};
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
@@ -10,6 +11,7 @@ use parrot_agent_provider_api::{
     FinishReason, ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
     ProviderEvent, ProviderId, Usage,
 };
+pub use remote_stream::{ProviderStreamCommand, ProviderStreamReply, ProviderStreamServer};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

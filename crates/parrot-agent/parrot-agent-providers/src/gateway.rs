@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::Sender;
 
 pub(super) const MIME: &str = "application/x-ndjson";
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// One NDJSON record. Sequence numbers start at zero and include usage records.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -66,6 +66,37 @@ fn advance(used: &mut Usage, next: &Usage) -> Result<(), ProviderError> {
     Ok(())
 }
 
+pub(super) fn validate_event(
+    event: &ProviderEvent,
+    provider: &str,
+    request: &str,
+    used: &mut Usage,
+) -> Result<(), ProviderError> {
+    match event {
+        ProviderEvent::Delta {
+            request_id,
+            content,
+        } if request_id == request => content
+            .validate(Default::default())
+            .map_err(|_| invalid())?,
+        ProviderEvent::Usage(usage) => advance(used, usage)?,
+        ProviderEvent::Completed(reply)
+            if reply.request_id == request && reply.provider_id == provider =>
+        {
+            reply
+                .message
+                .validate(Default::default())
+                .map_err(|_| invalid())?;
+            if let Some(value) = &reply.structured {
+                value.validate(Default::default()).map_err(|_| invalid())?;
+            }
+            advance(used, &reply.usage)?;
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
 pub(super) async fn receive(
     mut response: reqwest::Response,
     codec: &dyn GatewayStreamCodec,
@@ -121,32 +152,11 @@ pub(super) async fn receive(
                 return Err(invalid());
             }
             sequence += 1;
-            match &frame.event {
-                ProviderEvent::Delta {
-                    request_id,
-                    content,
-                } if request_id == request => {
-                    content
-                        .validate(Default::default())
-                        .map_err(|_| invalid())?;
-                }
-                ProviderEvent::Usage(usage) => advance(&mut used, usage)?,
-                ProviderEvent::Completed(reply)
-                    if reply.request_id == request && reply.provider_id == provider =>
-                {
-                    reply
-                        .message
-                        .validate(Default::default())
-                        .map_err(|_| invalid())?;
-                    if let Some(value) = &reply.structured {
-                        value.validate(Default::default()).map_err(|_| invalid())?;
-                    }
-                    advance(&mut used, &reply.usage)?;
-                    // Do not expose a terminal response before a clean HTTP end.
-                    terminal = Some(frame.event);
-                    continue;
-                }
-                _ => return Err(invalid()),
+            validate_event(&frame.event, provider, request, &mut used)?;
+            if matches!(frame.event, ProviderEvent::Completed(_)) {
+                // Do not expose a terminal response before a clean HTTP end.
+                terminal = Some(frame.event);
+                continue;
             }
             tx.send(frame.event)
                 .await

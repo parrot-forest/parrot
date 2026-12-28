@@ -5,7 +5,13 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Provider registry, routing and test providers for Parrot Agent"
 
+[features]
+default = []
+remote = ["dep:parrot-remote", "dep:parrot-api-derive", "parrot-api/remote"]
+
 [dependencies]
+parrot-remote = { version = "0.1", path = "../../parrot-remote", optional = true }
+parrot-api-derive = { version = "0.1.2", path = "../../parrot-api-derive", optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -17,4 +23,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
 tokio = { workspace = true }

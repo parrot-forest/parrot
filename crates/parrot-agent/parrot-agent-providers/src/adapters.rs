@@ -290,6 +290,16 @@ pub struct RemoteProvider {
 }
 #[async_trait]
 impl Provider for RemoteProvider {
+    fn default_timeout(&self) -> Option<Duration> {
+        Some(self.timeout)
+    }
+    async fn stream_into(
+        &self,
+        request: ModelRequest,
+        tx: Sender<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        remote_stream::receive(self, request, tx).await
+    }
     fn id(&self) -> &str {
         &self.id
     }
