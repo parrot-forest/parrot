@@ -11,7 +11,9 @@ use parrot_orchestration_runtime::{
     BudgetDelta, CancellationHandle, ExecutionDispatcher, NodeError, NodeExecutor,
 };
 use std::{sync::Arc, time::Duration};
+mod activity;
 mod service;
+pub use activity::ClaimedActivityStore;
 pub use service::{WorkerServicePolicy, WorkerShutdownReport};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -157,25 +159,31 @@ impl WorkerQueue for PostgresWorkerQueue {
             return Err(reject("zero lease"));
         }
         let mut tx = self.pool.begin().await.map_err(store)?;
-        let (row, now) = self.active(&mut tx, id, token).await?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(store)?;
+        let (row, _) = self.active(&mut tx, id, token).await?;
         if row.get::<Option<serde_json::Value>, _>("result").is_some() {
             return Err(WorkerError::StaleWorker);
         }
         let mut item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+        let now = self.authorize(&mut tx, &item).await?;
         if self.cancel_pending(&mut tx, &item).await? {
             return Err(WorkerError::StaleWorker);
         }
         let expires: i64 = sqlx::query_scalar(
             "update orchestration_work set expires=least(deadline,greatest(expires,$4))
-           where application_id=$1 and runtime_id=$2 and work_id=$3 returning expires",
+           where application_id=$1 and runtime_id=$2 and work_id=$3
+             and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint returning expires",
         )
         .bind(&self.app)
         .bind(&self.runtime)
         .bind(id)
         .bind(now + integer(ttl.min(self.policy.lease_ms.into()))?)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(store)?;
+        .map_err(store)?.ok_or(WorkerError::StaleWorker)?;
         commit(tx, id).await?;
         item.fencing_token = token;
         item.lease_expires_unix_ms = expires as u64;
@@ -753,7 +761,7 @@ impl PostgresWorkerQueue {
 
     /// Lock the work row and its live checkpoint before testing the clock.
     async fn active(&self, tx: &mut Tx<'_>, id: &str, token: u64) -> Result<(PgRow, i64)> {
-        let row=sqlx::query("select w.* from orchestration_work w join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+        let row=sqlx::query("select w.*,r.fencing_token as run_fence from orchestration_work w join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
              where w.application_id=$1 and w.runtime_id=$2 and work_id=$3 and fence=$4 and owner is not null and w.revision=r.checkpoint_version
              for update of w for share of r")
             .bind(&self.app).bind(&self.runtime).bind(id).bind(integer(token)?)
@@ -779,6 +787,10 @@ impl PostgresWorkerQueue {
         acknowledge: bool,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(store)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(store)?;
         let (row, _) = self
             .active(&mut tx, &result.work_id, result.fencing_token)
             .await?;
@@ -819,6 +831,7 @@ impl PostgresWorkerQueue {
                 Err(reject("conflicting work result"))
             };
         }
+        self.authorize(&mut tx, &item).await?;
         let rows=sqlx::query("update orchestration_work set result=$4, acknowledged=$5,
             expires=case when $5 then 0 else expires end where application_id=$1 and runtime_id=$2 and work_id=$3
             and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")

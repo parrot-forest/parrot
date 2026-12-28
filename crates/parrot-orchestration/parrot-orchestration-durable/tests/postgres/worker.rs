@@ -1,4 +1,6 @@
 use super::*;
+#[path = "worker_activity.rs"]
+mod activity_claim;
 #[path = "worker_shutdown.rs"]
 mod shutdown;
 use parrot_orchestration_core::{
@@ -1094,6 +1096,30 @@ async fn scoped_item(base: &PostgresAtomicDurableStore, id: &str) -> WorkItem {
         .unwrap();
 
     task
+}
+
+#[tokio::test]
+async fn revoked_claim_cannot_renew_or_commit_new_results() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 5000).await;
+    let task = scoped_item(&base, "revoked-active").await;
+    let admin = PostgresCapabilityAuthority::new(base.pool().clone());
+    let scope = PolicyScope::new(&base.namespace().application_id, "runtime", "a");
+    admin
+        .publish(&scope, 0, task.context.capabilities.policy.clone())
+        .await
+        .unwrap();
+    q.enqueue(&task, &route(1)).await.unwrap();
+    let claimed = q.poll(&descriptor("worker"), 1).await.unwrap().remove(0);
+    admin.publish(&scope, 1, None).await.unwrap();
+    let renewed = q.renew(&claimed.work_id, claimed.fencing_token, 5000).await;
+    let committed = q.finish("worker", &done(&claimed)).await;
+    assert!(
+        renewed.is_err() && committed.is_err(),
+        "revoked worker renewed={} committed={}",
+        renewed.is_ok(),
+        committed.is_ok()
+    );
 }
 
 #[tokio::test]

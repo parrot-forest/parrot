@@ -95,6 +95,30 @@ impl PostgresWorkerQueue {
         policy: WorkerServicePolicy,
         stop: &CancellationHandle,
     ) -> Result<WorkerShutdownReport> {
+        self.serve_worker_with(
+            descriptor,
+            |item| registry.executor_for(&item.node).map_err(store),
+            dispatcher,
+            policy,
+            stop,
+        )
+        .await
+    }
+
+    /// Build an executor per claim, e.g. a HeartbeatActivity with a fenced
+    /// activity_store. Binding must not dispatch work or perform side effects.
+    pub async fn serve_worker_with<F>(
+        &self,
+        descriptor: &WorkerDescriptor,
+        bind: F,
+        dispatcher: &dyn ExecutionDispatcher,
+        policy: WorkerServicePolicy,
+        stop: &CancellationHandle,
+    ) -> Result<WorkerShutdownReport>
+    where
+        F: Fn(&WorkItem) -> Result<Arc<dyn NodeExecutor>> + Send + Sync,
+    {
+        let bind = &bind;
         let worker = descriptor.worker_id.as_str();
         let width = descriptor.max_concurrency as usize;
         if worker.trim().is_empty()
@@ -151,7 +175,7 @@ impl PostgresWorkerQueue {
             let failed = error.is_some();
             for item in batch {
                 pending.push(async move {
-                    let binding = registry.executor_for(&item.node);
+                    let binding = bind(&item);
                     if stop.is_cancelled() || failed || binding.is_err() {
                         let mut tx = self.pool.begin().await.map_err(store)?;
                         self.return_unstarted(&mut tx, worker, &item).await?;
@@ -163,7 +187,7 @@ impl PostgresWorkerQueue {
                     self.execute_controlled(
                         worker,
                         &item,
-                        binding.map_err(store)?,
+                        binding?,
                         dispatcher,
                         drain,
                         Some((stop, policy.shutdown_grace)),
