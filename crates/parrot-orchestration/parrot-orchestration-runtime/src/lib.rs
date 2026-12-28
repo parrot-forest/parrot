@@ -1,4 +1,10 @@
 //! Runtime for orchestration graphs that can run without a Parrot Actor System.
+//!
+//! # Normalize text with an inline memory node
+//!
+//! ```rust
+#![doc = include_str!("../examples/normalize.rs")]
+//! ```
 
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;

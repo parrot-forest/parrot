@@ -23,6 +23,7 @@ PATHS = [
     ":(glob)crates/**/Cargo.toml", ":(glob)crates/**/src/**/*.rs",
     ":(glob)apps/*/Cargo.toml", ":(glob)apps/*/src/**/*.rs",
     ":(glob)crates/*/benches/**/*.rs", ":(glob)crates/*/examples/**",
+    "crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs",
     "apps/crawler-lab/core", "apps/crawler-lab/dylib",
     "tools/federation-lab", "tools/parrot-obs",
     "crates/parrot-remote/tests/raft_callback_fork.rs", "crates/parrot-api-consumer-tests/tests",

@@ -913,6 +913,8 @@ jobs:
           rustup target add wasm32-wasip1
           cargo check --locked --target wasm32-unknown-unknown -p parrot-fsm-core -p parrot-orchestration-core
           cargo check --locked --target wasm32-wasip1 -p parrot-fsm-core -p parrot-orchestration-core
+      - name: Execute the inline orchestration tutorial as a Rust doctest
+        run: cargo test --locked -p parrot-orchestration-runtime --doc
       - name: Run the exact workspace all-targets matrix
         env:
           CARGO_INCREMENTAL: '0'
@@ -963,6 +965,13 @@ jobs:
           EXPECTED_DOCS: ${{ steps.docs.outputs.revision }}
         run: |
           test "$(git -C docs rev-parse HEAD)" = "$EXPECTED_DOCS"
+          python3 - <<'PY'
+          from pathlib import Path
+          example = Path("crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs").read_text()
+          tutorial = Path("docs/PARROT_ORCHESTRATION_TUTORIAL.md").read_text()
+          if f"```rust\n{example}```" not in tutorial:
+              raise SystemExit("The inline tutorial no longer matches the tested example")
+          PY
           if ! python3 tools/progress_tracker.py --root . check > "$RUNNER_TEMP/progress-check.log" 2>&1; then
             echo "::error::Pinned progress validation failed. Run tools/progress_tracker.py --root . check with the pinned docs checkout."
             exit 1
