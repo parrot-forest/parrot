@@ -625,7 +625,7 @@ impl PostgresWorkerQueue {
         let cp:serde_json::Value=sqlx::query_scalar("select checkpoint from orchestration_runs where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and checkpoint_version=$5 for share")
             .bind(&self.app).bind(&self.runtime).bind(&item.tenant_id).bind(&item.run_id).bind(integer(item.checkpoint_version)?)
             .fetch_optional(&mut *tx).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
-        let cp: RunCheckpoint = serde_json::from_value(cp).map_err(store)?;
+        let (cp, _) = history::header(cp).map_err(store)?;
         if let Some(binding) = cp
             .admission
             .as_ref()

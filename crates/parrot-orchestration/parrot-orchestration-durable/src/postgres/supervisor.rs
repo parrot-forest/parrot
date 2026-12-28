@@ -40,6 +40,7 @@ pub enum RecoveryStatus {
 
 /// Only runs enrolled in database fencing participate. A plain checkpoint
 /// with no lease row is never taken away from an embedded runtime.
+#[derive(Clone)]
 pub struct PostgresRunSupervisor {
     production: Option<ProductionConfig>,
     pool: PgPool,
@@ -47,6 +48,7 @@ pub struct PostgresRunSupervisor {
     runtime: InlineRuntime,
     policy: SupervisorPolicy,
     after: String,
+    archive_after: String,
     after_child: (String, String),
     receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
     bound_run: Option<String>,
@@ -103,6 +105,7 @@ impl PostgresRunSupervisor {
             runtime,
             policy,
             after: String::new(),
+            archive_after: String::new(),
             after_child: Default::default(),
             receipt_lookup: None,
             bound_run: None,
@@ -301,9 +304,71 @@ impl PostgresRunSupervisor {
         Ok(reports)
     }
 
+    /// Archive one page of expired production runs, one transaction per run.
+    pub async fn archive_completed_page(&mut self) -> Result<ArchiveReport, DurableError> {
+        let config = self.production.as_ref().ok_or(DurableError::Conflict)?;
+        self.runtime
+            .validate_production(&self.tenant)
+            .await
+            .map_err(|e| DurableError::Store(e.to_string()))?;
+        let flow = self.runtime.flow();
+        let ids=sqlx::query_scalar::<_,String>(
+            "select run_id from orchestration_runs r where application_id=$1 and runtime_id=$2 and tenant_id=$3
+            and run_id collate \"C\">$4 and ($5::text is null or run_id=$5)
+            and checkpoint->>'flow_id'=$6 and checkpoint->>'flow_version'=$7
+            and checkpoint @> '{\"completed\":true,\"status\":\"Completed\"}'
+            and checkpoint->'active_nodes'='[]'::jsonb and checkpoint->'events' ? 'cursor_v1'
+            and extract(epoch from clock_timestamp()-updated_at)>=($8::bigint*86400)
+            and not exists(select from orchestration_events e where e.application_id=$1 and e.runtime_id=$2
+                and e.tenant_id=$3 and e.run_id=r.run_id and e.sequence=0 and e.event ? 'segment_v1')
+            order by run_id collate \"C\" limit $9")
+            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
+            .bind(&self.archive_after).bind(self.bound_run.as_deref()).bind(&flow.id).bind(flow.version.to_string())
+            .bind(i64::from(config.event_cursor_retention_days)).bind(i64::from(self.policy.page_size))
+            .fetch_all(&self.pool).await.map_err(sql_error)?;
+        let last = ids.len() < self.policy.page_size as usize;
+        let mut total = ArchiveReport::default();
+        for id in ids {
+            self.archive_after.clone_from(&id);
+            let db = self.backend(&id, &CancellationHandle::new());
+            let part = db.archive_run(config, &flow.id, flow.version).await?;
+            total.runs += part.runs;
+            total.events += part.events;
+            total.segments += part.segments;
+        }
+        if last {
+            self.archive_after.clear();
+        }
+        Ok(total)
+    }
+
     /// Backpressure from the report consumer delays the next scan. No lease
     /// is held while a report waits for channel capacity.
     pub async fn serve(
+        &mut self,
+        stop: &CancellationHandle,
+        reports: tokio::sync::mpsc::Sender<RecoveryReport>,
+    ) -> Result<(), DurableError> {
+        if self.production.is_none() {
+            return self.serve_recovery(stop, reports).await;
+        }
+        let mut archive = self.clone();
+        let errors = reports.clone();
+        tokio::select! {
+            result=self.serve_recovery(stop,reports)=>result,
+            result=async move {
+                loop {
+                    if let Err(e)=archive.archive_completed_page().await {
+                        let report=RecoveryReport {run_id:archive.archive_after.clone(),status:RecoveryStatus::Storage(e)};
+                        if errors.send(report).await.is_err(){return Ok(())}
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }=>result,
+        }
+    }
+
+    async fn serve_recovery(
         &mut self,
         stop: &CancellationHandle,
         reports: tokio::sync::mpsc::Sender<RecoveryReport>,

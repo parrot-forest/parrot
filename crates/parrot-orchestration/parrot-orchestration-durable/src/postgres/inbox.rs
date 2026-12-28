@@ -216,11 +216,19 @@ impl PostgresAtomicDurableStore {
         tx: &mut Transaction<'_, Postgres>,
         run: &str,
     ) -> Result<RunCheckpoint, DurableError> {
+        Ok(self.prior_input_header(tx, run).await?.0)
+    }
+
+    async fn prior_input_header(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run: &str,
+    ) -> Result<(RunCheckpoint, Option<history::History>), DurableError> {
         let ns = &self.namespace;
         let raw=sqlx::query_scalar("select checkpoint from orchestration_runs where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
             .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
-        serde_json::from_value(raw).map_err(json_error)
+        history::header(raw)
     }
 
     // Caller owns the run lock. A failed checkpoint, lease or outbox write
@@ -237,12 +245,24 @@ impl PostgresAtomicDurableStore {
             return Ok(());
         }
         let ns = &self.namespace;
-        let old = self.prior_input_checkpoint(tx, &cp.run_id).await?;
-        if !cp.events.starts_with(&old.events) || cp.flow_id != old.flow_id {
+        let (old, reference) = self.prior_input_header(tx, &cp.run_id).await?;
+        if old.run_id != cp.run_id || cp.flow_id != old.flow_id {
             return Err(DurableError::Conflict);
         }
+        let offset = match reference {
+            Some(history) => {
+                history.verify(
+                    cp.events
+                        .get(..history.count)
+                        .ok_or(DurableError::Conflict)?,
+                )?;
+                history.count
+            }
+            None if cp.events.starts_with(&old.events) => old.events.len(),
+            None => return Err(DurableError::Conflict),
+        };
         let mut steps = std::collections::BTreeSet::new();
-        for event in &cp.events[old.events.len()..] {
+        for event in &cp.events[offset..] {
             if !input(event) {
                 continue;
             }

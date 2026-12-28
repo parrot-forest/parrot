@@ -141,8 +141,7 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
-        let cp: RunCheckpoint =
-            serde_json::from_value(checkpoint).map_err(|_| DurableError::Conflict)?;
+        let (cp, _) = history::header(checkpoint)?;
         match (signal, &cp.status) {
             (
                 "cancel" | "pause",
@@ -203,10 +202,7 @@ impl PostgresAtomicDurableStore {
                    and tenant_id=$3 and run_id=$4 for update")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&id)
                 .fetch_optional(&mut **tx).await.map_err(sql_error)?;
-            let saved = saved
-                .map(serde_json::from_value::<RunCheckpoint>)
-                .transpose()
-                .map_err(|_| DurableError::Conflict)?;
+            let saved = saved.map(history::header).transpose()?.map(|(cp, _)| cp);
             let digest =
                 Sha256::digest(serde_json::to_vec(&start).map_err(|_| DurableError::Conflict)?);
             if let Some(child) = &saved {

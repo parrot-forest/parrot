@@ -1,4 +1,6 @@
 use super::*;
+#[path = "history.rs"]
+mod history;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilityGrant, CapabilityPolicy, CapabilitySet, ExecutionProfile,
     FlowDefinition, NodeContext, NodeOutcome, NodeRetryPolicy, NodeSpec, SchemaDescriptor,

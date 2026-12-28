@@ -22,7 +22,9 @@ mod authority;
 mod production;
 pub use production::{ProductionConfig, ProductionUsage};
 mod control;
+mod history;
 pub use authority::PostgresCapabilityAuthority;
+pub use history::ArchiveReport;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
 mod workflow;
@@ -102,6 +104,13 @@ create table if not exists orchestration_events (
   event jsonb not null,
   primary key (application_id, runtime_id, tenant_id, run_id, sequence),
   unique (application_id, runtime_id, tenant_id, event_id)
+);
+create table if not exists orchestration_event_segments (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  start_sequence bigint not null check(start_sequence>=0), event_count integer not null check(event_count>0),
+  body bytea not null, digest bytea not null check(octet_length(digest)=32),
+  archived_at timestamptz not null default clock_timestamp(),
+  primary key(application_id,runtime_id,tenant_id,run_id,start_sequence)
 );
 create table if not exists orchestration_outbox (
   application_id text not null,
@@ -545,10 +554,17 @@ impl PostgresAtomicDurableStore {
         let Some(row) = self.load_row(run_id).await? else {
             return Ok(None);
         };
-        let mut checkpoint: RunCheckpoint = row
+        let raw = row
             .try_get::<serde_json::Value, _>("checkpoint")
-            .map_err(sql_error)
-            .and_then(|value| serde_json::from_value(value).map_err(json_error))?;
+            .map_err(sql_error)?;
+        let (mut checkpoint, history) = history::header(raw)?;
+        if checkpoint.run_id != run_id {
+            return Err(DurableError::Conflict);
+        }
+        if let Some(reference) = history {
+            checkpoint.events = self.read_history(run_id, Some(reference.count)).await?;
+            reference.verify(&checkpoint.events)?;
+        }
         checkpoint.checkpoint_version = db_u64(
             row.try_get::<i64, _>("checkpoint_version")
                 .map_err(sql_error)?,
@@ -563,27 +579,7 @@ impl PostgresAtomicDurableStore {
 
     pub async fn read_events(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
         self.check_run(run_id)?;
-        let rows = sqlx::query(
-            "select event from orchestration_events
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4
-             order by sequence",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(run_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(sql_error)?;
-        rows.into_iter()
-            .map(|row| {
-                serde_json::from_value(
-                    row.try_get::<serde_json::Value, _>("event")
-                        .map_err(sql_error)?,
-                )
-                .map_err(json_error)
-            })
-            .collect()
+        self.read_history(run_id, None).await
     }
 
     async fn insert_effect(
@@ -688,7 +684,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, run_id).await?;
         let current = sqlx::query(
-            "select checkpoint_version, fencing_token from orchestration_runs
+            "select checkpoint_version, fencing_token, checkpoint->'events' as history from orchestration_runs
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4 for update",
         )
         .bind(&self.namespace.application_id)
@@ -718,9 +714,24 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
 
-        let request = request.prepare()?;
+        let previous = current
+            .as_ref()
+            .map(|r| r.try_get::<Option<serde_json::Value>, _>("history"))
+            .transpose()
+            .map_err(sql_error)?
+            .flatten();
+        let production = self.production_enabled(&mut tx).await?;
+        if production && self.control.is_none() {
+            return Err(DurableError::Fenced);
+        }
+        let compact = production || previous.as_ref().is_some_and(serde_json::Value::is_object);
+        if compact && current.is_some() && self.has_archive(&mut tx, run_id).await? {
+            return Err(DurableError::Conflict);
+        }
+        let mut request = request.prepare()?;
         self.consume_inputs(&mut tx, &request.checkpoint).await?;
-        let run_id = request.checkpoint.run_id.as_str();
+        let run = request.checkpoint.run_id.clone();
+        let run_id = run.as_str();
         let revision = i64::try_from(request.checkpoint.checkpoint_version)
             .map_err(|_| DurableError::Conflict)?;
         let fence = i64::try_from(request.fencing_token).map_err(|_| DurableError::Conflict)?;
@@ -777,7 +788,12 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
 
-        let checkpoint_value = serde_json::to_value(&request.checkpoint).map_err(json_error)?;
+        // The compact header and its event suffix must commit together.
+        let checkpoint_value = if compact {
+            history::encode(&mut request.checkpoint, previous, event_count, &new_events)?
+        } else {
+            serde_json::to_value(&request.checkpoint).map_err(json_error)?
+        };
         sqlx::query(
             "insert into orchestration_runs
               (application_id, runtime_id, tenant_id, run_id, checkpoint_version, fencing_token, checkpoint)
@@ -862,6 +878,9 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         let run_id = checkpoint.run_id.clone();
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, &run_id).await?;
+        if self.production_enabled(&mut tx).await? {
+            return Err(DurableError::Fenced);
+        }
         let current = sqlx::query(
             "select fencing_token from orchestration_runs
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4 for update",
@@ -926,6 +945,9 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, run_id).await?;
+        if self.production_enabled(&mut tx).await? {
+            return Err(DurableError::Fenced);
+        }
         let current = sqlx::query(
             "select checkpoint_version, fencing_token from orchestration_runs
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4 for update",
@@ -1047,7 +1069,7 @@ impl EventStore for PostgresAtomicDurableStore {
             });
         }
         let rows = sqlx::query(
-            "select sequence,event from orchestration_events
+            "select sequence,event_id,event from orchestration_events
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4
                and sequence >= $5 order by sequence limit $6",
         )
@@ -1071,17 +1093,9 @@ impl EventStore for PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             }
         }
-        let events = rows
-            .into_iter()
-            .take(limit)
-            .map(|row| {
-                serde_json::from_value(
-                    row.try_get::<serde_json::Value, _>("event")
-                        .map_err(sql_error)?,
-                )
-                .map_err(json_error)
-            })
-            .collect::<Result<Vec<OrchestrationEvent>, DurableError>>()?;
+        let events = self
+            .decode_page(run_id, rows.into_iter().take(limit))
+            .await?;
         Ok(EventPage {
             events,
             next: has_more.then(|| EventCursor {

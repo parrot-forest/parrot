@@ -23,7 +23,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 
 [features]
 default = []
-postgres = ["dep:sqlx", "dep:ring", "dep:futures"]
+postgres = ["dep:sqlx", "dep:ring", "dep:futures", "serde_json/float_roundtrip"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
