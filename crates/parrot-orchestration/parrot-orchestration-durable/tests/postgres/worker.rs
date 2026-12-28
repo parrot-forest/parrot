@@ -644,6 +644,9 @@ async fn parallel_scenario(stop: Interrupt) {
 async fn worker_restart_recovers_committed_result_without_redispatch() {
     use parrot_orchestration_core::FlowDefinition;
     use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
+    use parrot_orchestration_durable::postgres::{
+        PostgresRunSupervisor, RecoveryStatus, SupervisorPolicy,
+    };
     use parrot_orchestration_runtime::{
         CancellationHandle, ExecutionDispatcher, InlineRuntime, NodeError, NodeExecutor,
         NodeRegistry, ReplaceNode, RunContextOverrides,
@@ -730,19 +733,35 @@ async fn worker_restart_recovers_committed_result_without_redispatch() {
     .unwrap();
     let backend = Arc::new(tenant_store(&base, "a", "checkout"));
     let cancel = CancellationHandle::new();
+    let stop = CancellationHandle::new();
+    let supervisor = |runtime, owner: &str| {
+        PostgresRunSupervisor::new(
+            base.pool().clone(),
+            "a",
+            runtime,
+            SupervisorPolicy {
+                owner: owner.into(),
+                lease_ms: 600,
+                poll_ms: 25,
+                page_size: 4,
+                parallel: true,
+            },
+        )
+        .unwrap()
+    };
     if writer.is_some() {
         let runtime = runtime.with_dispatcher(Arc::new(ExitAfterReceipt(dispatcher)));
-        let parent = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+        let writer = supervisor(runtime, "writer");
+        let parent = writer.start(
             "checkout",
             OrchestrationValue::text("unprocessed"),
-            &cancel,
-            true,
             BudgetSnapshot::new(8, 30000),
             RunContextOverrides {
                 tenant_id: "a".into(),
                 ..Default::default()
             },
-            backend.clone(),
+            &cancel,
+            &stop,
         );
         let worker = async {
             loop {
@@ -762,13 +781,25 @@ async fn worker_restart_recovers_committed_result_without_redispatch() {
     let runtime = runtime.with_dispatcher(Arc::new(dispatcher));
     let snapshot = backend.load("checkout").await.unwrap().unwrap();
     assert!(matches!(snapshot.status, CheckpointStatus::InFlight { .. }));
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        runtime.resume_from_checkpoint(snapshot.clone(), &cancel, true, backend.clone()),
-    )
+    assert!(snapshot.fencing_token > 0);
+    let mut reader = supervisor(runtime.clone(), "reader");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let listen = async {
+        let report = rx.recv().await.unwrap();
+        stop.cancel();
+        report
+    };
+    let (res, report) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(reader.serve(&stop, tx), listen)
+    })
     .await
-    .unwrap()
     .unwrap();
+    res.unwrap();
+    assert_eq!(report.run_id, "checkout");
+    let result = match report.status {
+        RecoveryStatus::Completed(result) => *result,
+        wrong => panic!("recovery failed {wrong:?}"),
+    };
     assert_eq!(result.output, OrchestrationValue::text("done"));
     assert_eq!(result.steps, 1);
     assert_eq!(
@@ -780,6 +811,13 @@ async fn worker_restart_recovers_committed_result_without_redispatch() {
         1
     );
     let committed = backend.load("checkout").await.unwrap().unwrap();
+    assert!(committed.fencing_token > snapshot.fencing_token);
+    assert_eq!(backend.read("checkout").await.unwrap(), committed.events);
+    assert!(reader
+        .recover_page(&CancellationHandle::new())
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(committed.status, CheckpointStatus::Completed);
     assert!(runtime
         .resume_from_checkpoint(snapshot, &cancel, true, backend.clone())
@@ -1191,4 +1229,29 @@ async fn worker_online_policy_revoked_before_poll_never_delivers_input() {
         q.poll(&descriptor("worker"), 1).await.unwrap()[0].work_id,
         other.work_id
     );
+}
+
+#[tokio::test]
+async fn worker_supervisor_old_controller_must_not_enqueue_after_takeover() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 5000).await;
+    let mut task = item(&base, "a", "handoff", None).await;
+    let db = tenant_store(&base, "a", "handoff");
+    let old = db.acquire_run_lease("handoff", "old", 5000).await.unwrap();
+    let mut cp = db.load("handoff").await.unwrap().unwrap();
+    cp.fencing_token = old.fencing_token;
+    cp.checkpoint_version += 1;
+    task.checkpoint_version = cp.checkpoint_version;
+    db.compare_and_set_fenced("handoff", 1, old.fencing_token, cp)
+        .await
+        .unwrap();
+    db.release_fenced(&old).await.unwrap();
+    let new = db.acquire_run_lease("handoff", "new", 5000).await.unwrap();
+    assert!(new.fencing_token > old.fencing_token);
+    let result = q.enqueue(&task, &route(1)).await;
+    assert!(
+        matches!(result, Err(WorkerError::StaleWorker)),
+        "old generation queued: {result:?}"
+    );
+    assert!(q.poll(&descriptor("target"), 1).await.unwrap().is_empty());
 }

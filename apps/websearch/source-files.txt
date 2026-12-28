@@ -471,6 +471,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/authority.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/inbox.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/supervisor.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/worker.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/Cargo.toml

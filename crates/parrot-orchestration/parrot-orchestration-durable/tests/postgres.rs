@@ -8,6 +8,8 @@ mod handoff;
 mod inbox;
 #[path = "postgres/migration.rs"]
 mod migration;
+#[path = "postgres/supervisor.rs"]
+mod supervisor;
 #[path = "postgres/worker.rs"]
 mod worker;
 

@@ -564,6 +564,14 @@ impl PostgresWorkerQueue {
             return Err(reject("invalid worker admission"));
         }
         let mut tx = self.pool.begin().await.map_err(store)?;
+        let backend = PostgresAtomicDurableStore::new(
+            self.pool.clone(),
+            DurableNamespace::new(&self.app, &self.runtime, &item.tenant_id, &item.run_id),
+        );
+        backend
+            .lock_run(&mut tx, &item.run_id)
+            .await
+            .map_err(store)?;
         self.lock(&mut tx).await?;
         self.authorize(&mut tx, item).await?;
         let encoded = serde_json::to_value(item).map_err(store)?;
@@ -640,6 +648,14 @@ impl PostgresWorkerQueue {
         if rows != 1 {
             return Err(reject("duplicate checkpoint step"));
         }
+        // A new controller may already own the lease without advancing this checkpoint.
+        backend
+            .verify_run_lease(&mut tx, &item.run_id, Some(integer(cp.fencing_token)?))
+            .await
+            .map_err(|e| match e {
+                DurableError::Fenced => WorkerError::StaleWorker,
+                other => store(other),
+            })?;
         commit(tx, &item.work_id).await
     }
 

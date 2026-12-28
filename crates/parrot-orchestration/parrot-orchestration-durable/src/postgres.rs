@@ -22,6 +22,8 @@ mod authority;
 pub use authority::PostgresCapabilityAuthority;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
+mod supervisor;
+pub use supervisor::{PostgresRunSupervisor, RecoveryReport, RecoveryStatus, SupervisorPolicy};
 mod worker;
 pub use worker::{
     DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
@@ -1371,26 +1373,13 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
     }
 }
 
-#[async_trait]
-impl LeaseStore for PostgresAtomicDurableStore {
-    async fn acquire_run_lease(
-        &self,
-        run_id: &str,
-        owner: &str,
-        ttl_ms: u64,
-    ) -> Result<Lease, DurableError> {
-        PostgresAtomicDurableStore::acquire_run_lease(self, run_id, owner, ttl_ms).await
-    }
-
-    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
-        PostgresAtomicDurableStore::release_fenced(self, lease).await
-    }
-
-    async fn acquire(
+impl PostgresAtomicDurableStore {
+    // Check the scanned revision under the same lock that serializes the first run write.
+    async fn acquire_guarded(
         &self,
         key: String,
         owner: String,
-        _now_unix_ms: u64,
+        expected: Option<i64>,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         self.check_namespace()?;
@@ -1403,8 +1392,8 @@ impl LeaseStore for PostgresAtomicDurableStore {
         let floor = if let Some(run_id) = run {
             self.check_run(run_id)?;
             self.lock_run(&mut tx, run_id).await?;
-            sqlx::query_scalar::<_, i64>(
-                "select fencing_token from orchestration_runs
+            let saved = sqlx::query_as::<_, (i64, i64)>(
+                "select fencing_token,checkpoint_version from orchestration_runs
                  where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4",
             )
             .bind(&self.namespace.application_id)
@@ -1413,8 +1402,26 @@ impl LeaseStore for PostgresAtomicDurableStore {
             .bind(run_id)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(sql_error)?
-            .unwrap_or(0)
+            .map_err(sql_error)?;
+            if let Some(revision) = expected {
+                let matches = match saved {
+                    Some((_, version)) => revision > 0 && revision == version,
+                    None => revision == 0,
+                };
+                if !matches {
+                    return Err(DurableError::Conflict);
+                }
+                if revision > 0 {
+                    let enrolled:bool=sqlx::query_scalar("select exists(select 1 from orchestration_leases
+                        where application_id=$1 and runtime_id=$2 and tenant_id=$3 and lease_key=$4)")
+                        .bind(&self.namespace.application_id).bind(&self.namespace.runtime_id)
+                        .bind(&self.namespace.tenant_id).bind(&key).fetch_one(&mut *tx).await.map_err(sql_error)?;
+                    if !enrolled {
+                        return Err(DurableError::Conflict);
+                    }
+                }
+            }
+            saved.map_or(0, |(token, _)| token)
         } else {
             0
         };
@@ -1456,6 +1463,32 @@ impl LeaseStore for PostgresAtomicDurableStore {
                 "lease fencing token",
             )?,
         })
+    }
+}
+
+#[async_trait]
+impl LeaseStore for PostgresAtomicDurableStore {
+    async fn acquire_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        PostgresAtomicDurableStore::acquire_run_lease(self, run_id, owner, ttl_ms).await
+    }
+
+    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
+        PostgresAtomicDurableStore::release_fenced(self, lease).await
+    }
+
+    async fn acquire(
+        &self,
+        key: String,
+        owner: String,
+        _now_unix_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Lease, DurableError> {
+        self.acquire_guarded(key, owner, None, ttl_ms).await
     }
 
     async fn renew(
