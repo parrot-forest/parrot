@@ -829,7 +829,9 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
         ) -> Result<NodeOutcome, NodeError> {
             use OrchestrationValue as V;
             if node.id != "source" {
-                if node.id == "caught" {
+                if node.id == "merged" {
+                    assert_eq!(ctx.input, V::List(vec![V::text("late"), V::text("early")]));
+                } else if node.id == "caught" {
                     assert!(matches!(&ctx.input,V::Map(m) if m["code"]==V::text("declined")));
                 } else {
                     assert_eq!(ctx.input, V::text("order.paid"));
@@ -884,11 +886,16 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
         (import (rnrs) (parrot actor) (parrot component))
         (component-call "graph.deploy/v1"
           '("rules" 1 (("source" "scheme") ("equal" "scheme") ("exists" "scheme")
-                       ("paid" "scheme") ("caught" "scheme"))
+                       ("paid" "scheme") ("caught" "scheme") ("late" "scheme")
+                       ("early" "scheme") ("merged" "scheme"))
              (("source" "equal" "state-equals" "/a~1b/0" "match")
               ("source" "exists" "state-exists" "/flag")
               ("source" "paid" "event-accepted" "order.paid")
-              ("source" "caught" "failure"))))"#,
+              ("source" "caught" "priority" 7 "failure")
+              ("source" "late" "priority" 20 "state-equals" "/a~1b/0" "ranked")
+              ("source" "early" "priority" 0 "state-equals" "/a~1b/0" "ranked")
+              ("early" "merged" "priority" 5)
+              ("late" "merged" "priority" 1))))"#,
         )
         .unwrap();
     registry
@@ -922,6 +929,9 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
     for bad in [
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "state-exists" "/a~9")))"#,
         r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "event-accepted" "")))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "priority" -1)))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme")) (("x" "y" "priority" 4294967296)))"#,
+        r#"("bad" 1 (("x" "scheme") ("y" "scheme") ("z" "scheme")) (("x" "y" "priority" 1) ("x" "z" "priority" 1)))"#,
     ] {
         assert!(ctx.invoke("graph.deploy/v1", args(bad)).await.is_err());
     }
@@ -936,6 +946,7 @@ async fn scheme_routes_state_event_and_failure_in_one_graph() {
         ("exists", "exists"),
         ("event", "paid"),
         ("failed", "caught"),
+        ("ranked", "merged"),
         ("plain", "order.paid"),
     ] {
         assert_eq!(

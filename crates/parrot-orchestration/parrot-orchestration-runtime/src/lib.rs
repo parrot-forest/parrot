@@ -19,11 +19,14 @@ pub use commit::OutboxProjection;
 use commit::{CheckpointWriter, RunEvents};
 mod resources;
 mod retry;
+mod scheduling;
 pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
 use resources::{RunBudget, WaveBudget};
 use retry::Attempt;
 pub use retry::OperationBinding;
+use scheduling::PendingInputs;
+pub use scheduling::PendingRoute;
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -2554,7 +2557,7 @@ fn make_checkpoint(
     flow: &FlowDefinition,
     input: &OrchestrationValue,
     state: &RunState,
-    pending: &BTreeMap<String, Vec<OrchestrationValue>>,
+    pending: &PendingInputs,
     completed_nodes: &BTreeSet<String>,
     terminal: &[(String, OrchestrationValue)],
     events: &[OrchestrationEvent],
@@ -2565,6 +2568,7 @@ fn make_checkpoint(
     output: Option<OrchestrationValue>,
 ) -> RunCheckpoint {
     let mut snapshot = admission.checkpoint(steps);
+    snapshot.pending_routes.clone_from(&pending.routes);
     snapshot
         .child_reservations
         .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
@@ -2583,7 +2587,7 @@ fn make_checkpoint(
         steps,
         completed: matches!(status, CheckpointStatus::Completed),
         input: Some(input.clone()),
-        pending: pending.clone(),
+        pending: pending.values.clone(),
         completed_nodes: completed_nodes.clone(),
         terminal: terminal.to_vec(),
         events: events.to_vec(),
@@ -4344,7 +4348,7 @@ impl InlineRuntime {
     fn admit_schemas(&self) -> Result<(), RuntimeError> {
         let flow = &self.flow;
         for edge in &flow.transitions {
-            match &edge.condition {
+            match edge.condition.predicate() {
                 TransitionCondition::EventAccepted { event_type }
                     if event_type.len() > self.value_limits.max_encoded_bytes =>
                 {
@@ -4361,7 +4365,7 @@ impl InlineRuntime {
                 _ => {}
             }
             if let TransitionCondition::StateEquals { path, .. }
-            | TransitionCondition::StateExists { path } = &edge.condition
+            | TransitionCondition::StateExists { path } = edge.condition.predicate()
             {
                 if path.len() > self.value_limits.max_encoded_bytes
                     || path.bytes().filter(|b| *b == b'/').count() > self.value_limits.max_depth
@@ -4463,6 +4467,7 @@ impl InlineRuntime {
                 "checkpoint refers to an undeployed node".into(),
             ));
         }
+        PendingInputs::validate(cp, flow)?;
         // A partial Join can still receive inputs. Validate each stored value
         // now and the combined input only once its predecessors have finished.
         for (id, values) in &cp.pending {
@@ -5247,16 +5252,7 @@ impl InlineRuntime {
                 .child_reservations
                 .clone_from(&saved.child_reservations);
         }
-        let mut pending = initial_checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.pending.clone())
-            .unwrap_or_else(|| {
-                self.flow
-                    .entry_nodes()
-                    .into_iter()
-                    .map(|entry| (entry.id.clone(), vec![input.clone()]))
-                    .collect()
-            });
+        let mut pending = PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref());
         let mut state = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.state.clone())
@@ -5665,7 +5661,7 @@ impl InlineRuntime {
 
         while recovered.is_some()
             || if self.flow.policies.allow_cycles {
-                !pending.is_empty()
+                !pending.values.is_empty()
             } else {
                 completed_nodes.len() < self.flow.nodes.len()
             }
@@ -5879,7 +5875,12 @@ impl InlineRuntime {
                         .await?;
                     }
                 }
-                let (mut ready, skipped) = self.ready_nodes(&pending, &completed_nodes, parallel);
+                let (mut ready, skipped) = self.ready_nodes(
+                    &pending.values,
+                    &completed_nodes,
+                    parallel || pending.routes.is_some(),
+                );
+                pending.order(&mut ready);
                 let now = now_unix_ms();
                 let mut earliest = None;
                 let mut runnable = Vec::new();
@@ -5892,6 +5893,9 @@ impl InlineRuntime {
                     }
                 }
                 ready = runnable;
+                if !parallel {
+                    ready.truncate(1);
+                }
                 if let Some(due) = earliest.filter(|_| {
                     ready.is_empty()
                         && skipped.is_empty()
@@ -6972,15 +6976,12 @@ impl InlineRuntime {
         output: &OrchestrationValue,
         state: &RunState,
         event: Option<&str>,
-        pending: &mut BTreeMap<String, Vec<OrchestrationValue>>,
+        pending: &mut PendingInputs,
     ) -> bool {
         let mut traversed = false;
         for edge in self.flow.transitions.iter().filter(|e| e.from == source) {
             if edge.condition.matches_success(output, &state.value, event) {
-                pending
-                    .entry(edge.to.clone())
-                    .or_default()
-                    .push(output.clone());
+                pending.push(edge, output.clone());
                 traversed = true;
             }
         }
@@ -6994,7 +6995,7 @@ impl InlineRuntime {
         ctx: &NodeContext,
         code: &str,
         message: &str,
-        pending: &mut BTreeMap<String, Vec<OrchestrationValue>>,
+        pending: &mut PendingInputs,
         completed: &mut BTreeSet<String>,
         events: &mut RunEvents,
     ) -> Result<bool, RuntimeError> {
@@ -7009,7 +7010,7 @@ impl InlineRuntime {
         let input = if let TransitionCondition::RetryOnFailure {
             attempt,
             backoff_ms,
-        } = edge.condition
+        } = *edge.condition.predicate()
         {
             let at = now_unix_ms();
             let Some(due) = at.checked_add(backoff_ms).filter(|due| {
@@ -7062,7 +7063,7 @@ impl InlineRuntime {
             return Ok(false);
         }
         completed.insert(ctx.node_id.clone());
-        pending.entry(edge.to.clone()).or_default().push(input);
+        pending.push(edge, input);
         Ok(true)
     }
 
@@ -7073,7 +7074,11 @@ impl InlineRuntime {
     ) -> Result<Option<u64>, RuntimeError> {
         use OrchestrationValue as V;
         let Some(edge) = self.flow.transitions.iter().find(|e| {
-            e.to == target && matches!(e.condition, TransitionCondition::RetryOnFailure { .. })
+            e.to == target
+                && matches!(
+                    e.condition.predicate(),
+                    TransitionCondition::RetryOnFailure { .. }
+                )
         }) else {
             return Ok(None);
         };
@@ -7082,7 +7087,7 @@ impl InlineRuntime {
         let TransitionCondition::RetryOnFailure {
             attempt,
             backoff_ms,
-        } = edge.condition
+        } = *edge.condition.predicate()
         else {
             return Err(invalid());
         };
@@ -9654,6 +9659,249 @@ mod tests {
                 Err(RuntimeError::InvalidInput(_))
             ));
         }
+    }
+
+    #[tokio_orchestration::test]
+    async fn priority_routes_confirmed_failure_then_retries_original_input() {
+        use OrchestrationValue as V;
+        struct Reject;
+        #[async_trait]
+        impl NodeExecutor for Reject {
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                ctx: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                assert_eq!(ctx.input, V::text("original"));
+                Ok(NodeOutcome::Failed(
+                    parrot_orchestration_core::NodeFailure {
+                        code: "declined".into(),
+                        message: "declined".into(),
+                        retryable: false,
+                    },
+                ))
+            }
+        }
+        let mut start = node("start");
+        start.kind = "reject".into();
+        let mut next = node("retry");
+        next.kind = "reject".into();
+        let edge = |from: &str, to: &str, condition| {
+            TransitionSpec {
+                from: from.into(),
+                to: to.into(),
+                condition,
+            }
+            .with_priority(0)
+        };
+        let definition = flow(
+            vec![node("other"), start, next, node("handle")],
+            vec![
+                edge(
+                    "start",
+                    "retry",
+                    TransitionCondition::RetryOnFailure {
+                        attempt: 2,
+                        backoff_ms: 0,
+                    },
+                ),
+                edge("retry", "handle", TransitionCondition::OnFailure),
+            ],
+        );
+        let registry = NodeRegistry::default()
+            .with_executor("reject", Arc::new(Reject))
+            .with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(|ctx| {
+                    if ctx.node_id == "handle" {
+                        assert_eq!(ctx.input.at_pointer("/node_id"), Some(&V::text("retry")));
+                        assert_eq!(ctx.input.at_pointer("/code"), Some(&V::text("declined")));
+                    }
+                    Ok(ctx.input)
+                })),
+            );
+        let rt = InlineRuntime::new("app", "inline", definition, registry).unwrap();
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let result = rt
+            .run_with_checkpoint_store(
+                "fail",
+                V::text("original"),
+                &CancellationHandle::new(),
+                false,
+                store.clone(),
+            )
+            .await
+            .unwrap();
+        let scheduled = result
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeScheduled)
+            .map(|e| e.node_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(scheduled, ["other", "start", "retry", "handle"]);
+        assert_eq!(
+            result
+                .events
+                .iter()
+                .filter(|e| e.kind == EventKind::NodeRetryScheduled)
+                .count(),
+            1
+        );
+        rt.validate_checkpoint(&store.load("fail").await.unwrap().unwrap())
+            .unwrap();
+    }
+
+    #[tokio_orchestration::test]
+    async fn priority_orders_dispatch_and_join_by_selected_edges() {
+        use OrchestrationValue as V;
+        let edge = |a: &str, b: &str| TransitionSpec {
+            from: a.into(),
+            to: b.into(),
+            condition: TransitionCondition::Always,
+        };
+        let definition = flow(
+            vec![node("root"), node("a"), node("b"), node("z"), node("join")],
+            vec![
+                edge("root", "a"),
+                edge("root", "b").with_priority(u32::MAX),
+                edge("root", "z").with_priority(0),
+                edge("a", "join").with_priority(4),
+                edge("b", "join").with_priority(1),
+                edge("z", "join").with_priority(4),
+            ],
+        );
+        for parallel in [false, true] {
+            let registry = NodeRegistry::default().with_executor(
+                "replace",
+                Arc::new(MemoryNode::new(|ctx| {
+                    Ok(if ctx.node_id == "join" {
+                        ctx.input
+                    } else {
+                        V::text(ctx.node_id)
+                    })
+                })),
+            );
+            let rt = InlineRuntime::new("app", "inline", definition.clone(), registry).unwrap();
+            let result = rt
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    "order",
+                    V::Null,
+                    &CancellationHandle::new(),
+                    parallel,
+                    BudgetSnapshot {
+                        max_concurrency: 3,
+                        ..BudgetSnapshot::new(10, 60000)
+                    },
+                    RunContextOverrides::default(),
+                    Arc::new(MemoryCheckpointStore::default()),
+                )
+                .await
+                .unwrap();
+            let scheduled = result
+                .events
+                .iter()
+                .filter(|e| e.kind == EventKind::NodeScheduled)
+                .map(|e| e.node_id.as_deref().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(scheduled, ["root", "z", "b", "a", "join"]);
+            assert_eq!(
+                result.output,
+                V::List(vec![V::text("b"), V::text("a"), V::text("z")])
+            );
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn priority_retains_actual_routes_across_wait_and_rejects_corruption() {
+        use OrchestrationValue as V;
+        struct Wait;
+        #[async_trait]
+        impl NodeExecutor for Wait {
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                _: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                Ok(NodeOutcome::Waiting(WaitHandle {
+                    key: "resume".into(),
+                    reason: "wait".into(),
+                }))
+            }
+        }
+        let mut wait = node("wait");
+        wait.kind = "wait".into();
+        let edge = |a: &str, b: &str, rank| {
+            TransitionSpec {
+                from: a.into(),
+                to: b.into(),
+                condition: TransitionCondition::Always,
+            }
+            .with_priority(rank)
+        };
+        let mut not_taken = edge("wait", "a", 0);
+        not_taken.condition = TransitionCondition::OutputEquals(V::text("other"));
+        let definition = flow(
+            vec![node("root"), node("a"), node("b"), wait],
+            vec![
+                edge("root", "a", 30),
+                edge("root", "b", 20),
+                edge("root", "wait", 1),
+                not_taken.with_priority(0),
+            ],
+        );
+        let rt = InlineRuntime::new(
+            "app",
+            "inline",
+            definition,
+            NodeRegistry::default()
+                .with_executor("replace", Arc::new(ReplaceNode))
+                .with_executor("wait", Arc::new(Wait)),
+        )
+        .unwrap();
+        let store = Arc::new(MemoryCheckpointStore::default());
+        let cancel = CancellationHandle::new();
+        let result = rt
+            .run_with_checkpoint_store("order", V::text("input"), &cancel, false, store.clone())
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeError::Waiting { .. })),
+            "{result:?}"
+        );
+        let cp = store.load("order").await.unwrap().unwrap();
+        assert_eq!(cp.pending.len(), 2);
+        rt.validate_checkpoint(&cp).unwrap();
+        let mut missing = cp.clone();
+        missing.admission = None;
+        assert!(rt.validate_checkpoint(&missing).is_err());
+        for i in 0..4 {
+            let mut bad = cp.clone();
+            let saved = &mut bad.admission.as_mut().unwrap().pending_routes;
+            match i {
+                0 => *saved = None,
+                1 => saved.as_mut().unwrap().get_mut("a").unwrap()[0].source = "unknown".into(),
+                2 => saved.as_mut().unwrap().get_mut("b").unwrap()[0].priority = Some(0),
+                _ => bad.pending.get_mut("a").unwrap().push(V::Null),
+            }
+            assert!(rt.validate_checkpoint(&bad).is_err());
+        }
+        let result = rt
+            .resume_from_checkpoint_with_resolution(
+                cp,
+                "resume",
+                V::text("done"),
+                &cancel,
+                false,
+                store,
+            )
+            .await
+            .unwrap();
+        let scheduled = result
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeScheduled)
+            .map(|e| e.node_id.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(scheduled, ["root", "wait", "b", "a"]);
     }
 
     #[tokio_orchestration::test]

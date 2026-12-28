@@ -21,6 +21,9 @@ pub struct RunAdmission {
     /// A sibling stopped while other external effects still need reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_failure: Option<CheckpointStatus>,
+    /// Parallel to checkpoint.pending for graphs with explicit edge priorities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_routes: Option<BTreeMap<String, Vec<PendingRoute>>>,
 }
 
 impl RunAdmission {
@@ -277,6 +280,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            pending_routes: None,
             child_reservations: self.child_reservations.clone(),
             operations: self.operations.clone(),
             dispatch_revisions: BTreeMap::new(),
@@ -395,6 +399,9 @@ impl WaveBudget {
             cp.steps = self.steps;
             let mut admission = self.ledger.checkpoint(cp.steps);
             if let Some(previous) = &cp.admission {
+                admission
+                    .pending_routes
+                    .clone_from(&previous.pending_routes);
                 admission
                     .dispatch_revisions
                     .clone_from(&previous.dispatch_revisions);
@@ -524,9 +531,9 @@ mod tests {
         }
         let mut old = serde_json::to_value(ledger.checkpoint(steps)).unwrap();
         old.as_object_mut().unwrap().remove("child_reservations");
-        assert!(serde_json::from_value::<RunAdmission>(old)
-            .unwrap()
-            .child_reservations
-            .is_empty());
+        assert!(old.get("pending_routes").is_none());
+        let restored = serde_json::from_value::<RunAdmission>(old).unwrap();
+        assert!(restored.child_reservations.is_empty());
+        assert!(restored.pending_routes.is_none());
     }
 }

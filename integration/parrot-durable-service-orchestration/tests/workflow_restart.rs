@@ -49,14 +49,31 @@ fn orders() -> WorkflowRuntime {
         state_schema: schema(),
         output_schema: schema(),
         nodes: vec![
+            node("open", ACTIVITY, Value::Null),
+            node("audit", ACTIVITY, Value::Null),
             node("payment", WAIT_EVENT, wait),
             node("ship", ACTIVITY, Value::Null),
         ],
-        transitions: vec![TransitionSpec {
-            from: "payment".into(),
-            to: "ship".into(),
-            condition: TransitionCondition::Always,
-        }],
+        transitions: vec![
+            TransitionSpec {
+                from: "open".into(),
+                to: "audit".into(),
+                condition: TransitionCondition::Always,
+            }
+            .with_priority(30),
+            TransitionSpec {
+                from: "open".into(),
+                to: "payment".into(),
+                condition: TransitionCondition::Always,
+            }
+            .with_priority(1),
+            TransitionSpec {
+                from: "payment".into(),
+                to: "ship".into(),
+                condition: TransitionCondition::Always,
+            }
+            .with_priority(10),
+        ],
         policies: ExecutionPolicies::default(),
     };
     let definition = WorkflowDefinition {
@@ -97,6 +114,15 @@ async fn execute_phase(root: &Path, phase: &str) {
     let before = checkpoints.load(RUN).await.unwrap().unwrap();
     let receipt = root.join("receipt.json");
     if phase == "payment" {
+        let routes = before
+            .admission
+            .as_ref()
+            .unwrap()
+            .pending_routes
+            .as_ref()
+            .unwrap();
+        assert_eq!(routes["audit"][0].priority, Some(30));
+        assert_eq!(routes["audit"][0].source, "open");
         let CheckpointStatus::Waiting { wait, .. } = before.status else {
             panic!("not waiting")
         };
@@ -129,7 +155,19 @@ async fn execute_phase(root: &Path, phase: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(result.output, Value::text("settled"));
+    assert_eq!(
+        result.output,
+        Value::List(vec![Value::text("pending"), Value::text("settled")])
+    );
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeScheduled)
+            .map(|e| e.node_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["open", "payment", "ship", "audit"]
+    );
     let after = checkpoints.load(RUN).await.unwrap().unwrap();
     assert!(after.completed);
     assert_eq!(

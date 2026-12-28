@@ -252,6 +252,13 @@ impl SchemeGraphHost {
             let [from, to, condition @ ..] = list(edge)? else {
                 return Err(Error::InvalidValue);
             };
+            let (priority, condition) = match condition {
+                [Datum::String(tag), rank, rest @ ..] if tag == "priority" => (
+                    Some(u32::try_from(natural(rank)?).map_err(|_| Error::InvalidValue)?),
+                    rest,
+                ),
+                other => (None, other),
+            };
             let condition = match condition {
                 [] => TransitionCondition::Always,
                 [Datum::String(test)] if test == "exists" => TransitionCondition::OutputExists,
@@ -283,10 +290,14 @@ impl SchemeGraphHost {
                 }
                 _ => return Err(Error::InvalidValue),
             };
-            flow.transitions.push(TransitionSpec {
+            let transition = TransitionSpec {
                 from: identifier(from)?.to_owned(),
                 to: identifier(to)?.to_owned(),
                 condition,
+            };
+            flow.transitions.push(match priority {
+                Some(rank) => transition.with_priority(rank),
+                None => transition,
             });
         }
         let runtime = self

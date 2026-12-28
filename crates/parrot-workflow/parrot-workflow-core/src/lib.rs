@@ -1399,7 +1399,7 @@ impl WorkflowDefinition {
             {
                 let mut incoming = flow.transitions.iter().filter(|edge| edge.to == node.id);
                 if !incoming.next().is_some_and(|edge| {
-                    edge.condition == TransitionCondition::OnFailure
+                    *edge.condition.predicate() == TransitionCondition::OnFailure
                         && flow.node(&edge.from).is_some_and(|n| n.kind == SUBFLOW)
                 }) || incoming.next().is_some()
                     || flow.transitions.iter().any(|edge| edge.from == node.id)

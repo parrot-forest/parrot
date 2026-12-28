@@ -58,6 +58,11 @@ pub enum TransitionCondition {
         attempt: u32,
         backoff_ms: u64,
     },
+    /// Appended to preserve existing variant indices. Nesting is invalid.
+    Prioritized {
+        priority: u32,
+        when: Box<TransitionCondition>,
+    },
 }
 
 impl TransitionCondition {
@@ -69,7 +74,8 @@ impl TransitionCondition {
         state: &OrchestrationValue,
         event: Option<&str>,
     ) -> bool {
-        match self {
+        match self.predicate() {
+            Self::Prioritized { .. } => false,
             Self::Always => true,
             Self::OutputEquals(expected) => expected == output,
             Self::OutputExists => !matches!(output, OrchestrationValue::Null),
@@ -81,7 +87,17 @@ impl TransitionCondition {
     }
 
     pub fn is_failure(&self) -> bool {
-        matches!(self, Self::OnFailure | Self::RetryOnFailure { .. })
+        matches!(
+            self.predicate(),
+            Self::OnFailure | Self::RetryOnFailure { .. }
+        )
+    }
+
+    pub fn predicate(&self) -> &Self {
+        match self {
+            Self::Prioritized { when, .. } => when,
+            other => other,
+        }
     }
 }
 
@@ -90,6 +106,31 @@ pub struct TransitionSpec {
     pub from: String,
     pub to: String,
     pub condition: TransitionCondition,
+}
+
+impl TransitionSpec {
+    /// Lower numbers dispatch first. This does not suppress other matching edges.
+    pub fn with_priority(mut self, priority: u32) -> Self {
+        match &mut self.condition {
+            TransitionCondition::Prioritized {
+                priority: current, ..
+            } => *current = priority,
+            _ => {
+                self.condition = TransitionCondition::Prioritized {
+                    priority,
+                    when: Box::new(self.condition),
+                }
+            }
+        }
+        self
+    }
+
+    pub fn priority(&self) -> Option<u32> {
+        match self.condition {
+            TransitionCondition::Prioritized { priority, .. } => Some(priority),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,6 +193,8 @@ pub enum FlowError {
     AmbiguousFailureRoute(String),
     #[error("invalid condition on edge {from}->{to}")]
     InvalidCondition { from: String, to: String },
+    #[error("duplicate outgoing priority {priority} at {from}")]
+    DuplicatePriority { from: String, priority: u32 },
     #[error("invalid retry edge from {0}")]
     InvalidRetryEdge(String),
     #[error("cycles are not allowed")]
@@ -228,8 +271,18 @@ impl FlowDefinition {
         }
         let mut edges = BTreeSet::new();
         let mut failure_routes = BTreeSet::new();
+        let mut priorities = BTreeSet::new();
         for transition in &self.transitions {
-            let valid = match &transition.condition {
+            if let Some(priority) = transition.priority() {
+                if !priorities.insert((&transition.from, priority)) {
+                    return Err(FlowError::DuplicatePriority {
+                        from: transition.from.clone(),
+                        priority,
+                    });
+                }
+            }
+            let valid = match transition.condition.predicate() {
+                TransitionCondition::Prioritized { .. } => false,
                 TransitionCondition::StateEquals { path, .. }
                 | TransitionCondition::StateExists { path } => {
                     OrchestrationValue::valid_pointer(path)
@@ -260,12 +313,12 @@ impl FlowDefinition {
             if let TransitionCondition::RetryOnFailure {
                 attempt,
                 backoff_ms,
-            } = transition.condition
+            } = *transition.condition.predicate()
             {
                 let previous = self
                     .transitions
                     .iter()
-                    .find_map(|edge| match edge.condition {
+                    .find_map(|edge| match *edge.condition.predicate() {
                         TransitionCondition::RetryOnFailure { attempt, .. }
                             if edge.to == transition.from =>
                         {
@@ -453,6 +506,64 @@ mod tests {
                 value: V::Null,
             };
             assert_eq!(condition.matches_success(&V::Null, &state, None), expected);
+        }
+    }
+
+    #[test]
+    fn priority_keeps_legacy_edge_encoding_and_failure_predicates() {
+        let old = serde_json::json!({"from":"a", "to":"b", "condition":"OnFailure"});
+        let edge: TransitionSpec = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(edge.priority(), None);
+        assert_eq!(serde_json::to_value(&edge).unwrap(), old);
+        let ranked = edge.with_priority(0);
+        let decoded: TransitionSpec =
+            serde_json::from_slice(&serde_json::to_vec(&ranked).unwrap()).unwrap();
+        assert_eq!(decoded, ranked);
+        assert!(decoded.condition.is_failure());
+        let mut definition = flow(vec![node("a"), node("b")], vec![decoded]);
+        definition.transitions[0].condition = TransitionCondition::Prioritized {
+            priority: 1,
+            when: Box::new(TransitionCondition::RetryOnFailure {
+                attempt: 3,
+                backoff_ms: 0,
+            }),
+        };
+        assert!(matches!(
+            definition.validate(),
+            Err(FlowError::InvalidRetryEdge(_))
+        ));
+    }
+
+    #[test]
+    fn priority_validates_predicate_and_scope() {
+        let edge = |to: &str| TransitionSpec {
+            from: "a".into(),
+            to: to.into(),
+            condition: TransitionCondition::Always,
+        };
+        let mut f = flow(
+            vec![node("a"), node("b"), node("c")],
+            vec![edge("b").with_priority(1), edge("c").with_priority(1)],
+        );
+        assert!(matches!(
+            f.validate(),
+            Err(FlowError::DuplicatePriority { .. })
+        ));
+        f.transitions[1] = edge("c").with_priority(1).with_priority(2);
+        assert_eq!(f.transitions[1].priority(), Some(2));
+        f.validate().unwrap();
+        for when in [
+            TransitionCondition::StateExists { path: "~".into() },
+            edge("c").with_priority(3).condition,
+        ] {
+            f.transitions[1].condition = TransitionCondition::Prioritized {
+                priority: 2,
+                when: Box::new(when),
+            };
+            assert!(matches!(
+                f.validate(),
+                Err(FlowError::InvalidCondition { .. })
+            ));
         }
     }
 
