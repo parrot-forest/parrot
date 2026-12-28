@@ -13,6 +13,7 @@ parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration
 parrot-workflow-core = { version = "0.1.1", path = "../../parrot-workflow/parrot-workflow-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 uuid = { version = "1", features = ["v4"] }

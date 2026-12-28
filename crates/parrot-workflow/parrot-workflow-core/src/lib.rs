@@ -87,22 +87,71 @@ pub trait ExternalEventInbox: Send + Sync {
 /// event ids are idempotent.
 #[derive(Clone, Default)]
 pub struct MemoryExternalEventInbox {
-    events: Arc<tokio_orchestration::sync::RwLock<Vec<ExternalEvent>>>,
+    state: Arc<tokio_orchestration::sync::Mutex<InboxState>>,
+}
+
+#[derive(Default)]
+struct InboxState {
+    ready: Vec<ExternalEvent>,
+    claimed: BTreeMap<String, ExternalEventClaim>,
+    consumed: BTreeMap<(String, String), ExternalEventClaim>,
+}
+
+impl ExternalEvent {
+    fn key(&self) -> (String, String) {
+        (self.tenant_id.clone(), self.event_id.clone())
+    }
+}
+
+impl InboxState {
+    fn reserve(
+        &mut self,
+        tenant: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Some(position) = self.ready.iter().position(|event| {
+            event.tenant_id == tenant && event.event_type == kind && event.correlation_key == key
+        }) else {
+            return Ok(None);
+        };
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "event claim id exhausted")?;
+        Ok(Some(ExternalEventClaim {
+            claim_id: format!("memory:{id}"),
+            event: self.ready.remove(position),
+            expires_unix_ms: u64::MAX,
+        }))
+    }
 }
 
 #[async_trait]
 impl ExternalEventInbox for MemoryExternalEventInbox {
     async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
-        let mut events = self.events.write().await;
-        if let Some(existing) = events.iter().find(|existing| {
-            existing.tenant_id == event.tenant_id && existing.event_id == event.event_id
-        }) {
+        let mut state = self.state.lock().await;
+        if let Some(existing) = state
+            .consumed
+            .get(&event.key())
+            .map(|claim| &claim.event)
+            .or_else(|| {
+                state
+                    .ready
+                    .iter()
+                    .chain(state.claimed.values().map(|c| &c.event))
+                    .find(|existing| {
+                        existing.tenant_id == event.tenant_id && existing.event_id == event.event_id
+                    })
+            })
+        {
             if existing != &event {
                 return Err("external event id already has a different payload".into());
             }
             return Ok(());
         }
-        events.push(event);
+        state.ready.push(event);
         Ok(())
     }
 
@@ -112,13 +161,51 @@ impl ExternalEventInbox for MemoryExternalEventInbox {
         event_type: &str,
         correlation_key: &str,
     ) -> Result<Option<ExternalEvent>, String> {
-        let mut events = self.events.write().await;
-        let position = events.iter().position(|event| {
-            event.tenant_id == tenant_id
-                && event.event_type == event_type
-                && event.correlation_key == correlation_key
-        });
-        Ok(position.map(|index| events.remove(index)))
+        let mut state = self.state.lock().await;
+        let Some(claim) = state.reserve(tenant_id, event_type, correlation_key)? else {
+            return Ok(None);
+        };
+        let event = claim.event.clone();
+        state.consumed.insert(event.key(), claim);
+        Ok(Some(event))
+    }
+
+    async fn claim(
+        &self,
+        tenant: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<ExternalEventClaim>, String> {
+        let mut state = self.state.lock().await;
+        let Some(claim) = state.reserve(tenant, kind, key)? else {
+            return Ok(None);
+        };
+        state.claimed.insert(claim.claim_id.clone(), claim.clone());
+        Ok(Some(claim))
+    }
+
+    async fn ack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let key = claim.event.key();
+        if state.consumed.get(&key) == Some(claim) {
+            return Ok(());
+        }
+        if state.claimed.get(&claim.claim_id) != Some(claim) {
+            return Err("stale or mismatched event claim".into());
+        }
+        state.claimed.remove(&claim.claim_id);
+        state.consumed.insert(key, claim.clone());
+        Ok(())
+    }
+
+    async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if state.claimed.get(&claim.claim_id) != Some(claim) {
+            return Err("stale or mismatched event claim".into());
+        }
+        state.claimed.remove(&claim.claim_id);
+        state.ready.push(claim.event.clone());
+        Ok(())
     }
 }
 
@@ -1000,6 +1087,36 @@ mod tests {
                 id: "timeout".into()
             })
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn external_event_inbox_rejects_stale_ack_and_committed_id_reuse() {
+        let inbox = MemoryExternalEventInbox::default();
+        let event = ExternalEvent {
+            event_id: "payment".into(),
+            tenant_id: "a".into(),
+            event_type: "paid".into(),
+            correlation_key: "order".into(),
+            payload: OrchestrationValue::text("paid"),
+            occurred_unix_ms: 1,
+            source: "billing".into(),
+        };
+        inbox.publish(event.clone()).await.unwrap();
+        let first = inbox.claim("a", "paid", "order").await.unwrap().unwrap();
+        inbox.publish(event.clone()).await.unwrap();
+        assert!(inbox.claim("a", "paid", "order").await.unwrap().is_none());
+        inbox.nack(&first).await.unwrap();
+        let second = inbox.claim("a", "paid", "order").await.unwrap().unwrap();
+        assert_ne!(first.claim_id, second.claim_id);
+        assert!(inbox.ack(&first).await.is_err());
+        inbox.ack(&second).await.unwrap();
+        inbox.ack(&second).await.unwrap();
+        assert!(inbox.nack(&second).await.is_err());
+        inbox.publish(event.clone()).await.unwrap();
+        assert!(inbox.take("a", "paid", "order").await.unwrap().is_none());
+        let mut conflict = event;
+        conflict.payload = OrchestrationValue::Null;
+        assert!(inbox.publish(conflict).await.is_err());
     }
 
     #[tokio_orchestration::test]

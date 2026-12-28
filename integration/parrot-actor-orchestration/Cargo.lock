@@ -1086,6 +1086,7 @@ dependencies = [
  "parrot-workflow-core",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "uuid",
