@@ -160,6 +160,8 @@ impl SchemeControl {
                     CheckpointStatus::Unknown { .. } => RunStatus::Unknown,
                     CheckpointStatus::Paused => RunStatus::Paused,
                     CheckpointStatus::Completed => RunStatus::Completed,
+                    CheckpointStatus::Failed { .. } => RunStatus::Failed,
+                    CheckpointStatus::Cancelled => RunStatus::Cancelled,
                 };
                 let keys = cp
                     .active_nodes

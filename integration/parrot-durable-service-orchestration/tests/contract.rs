@@ -33,6 +33,7 @@ mod tests {
 
     fn checkpoint(version: u64, fencing_token: u64) -> RunCheckpoint {
         RunCheckpoint {
+            admission: None,
             run_id: RUN.into(),
             flow_id: "flow".into(),
             flow_version: 1,

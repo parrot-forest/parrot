@@ -30,6 +30,7 @@ fn database_url() -> Option<String> {
 
 fn checkpoint(run_id: &str, version: u64, fencing_token: u64) -> RunCheckpoint {
     RunCheckpoint {
+        admission: None,
         run_id: run_id.into(),
         flow_id: "flow".into(),
         flow_version: 1,

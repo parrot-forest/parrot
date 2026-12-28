@@ -116,6 +116,7 @@ fn candidate() -> (
 fn base() -> DurableCommitRequest {
     DurableCommitRequest {
         checkpoint: RunCheckpoint {
+            admission: None,
             run_id: "run".into(),
             flow_id: "flow".into(),
             flow_version: 1,

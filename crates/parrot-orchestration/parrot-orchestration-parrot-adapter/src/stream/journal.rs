@@ -58,6 +58,7 @@ fn key_for(id: &ActorStreamId, consumer: &str) -> Result<String, DurableError> {
 fn snapshot(id: &ActorStreamId, key: &str, version: u64, output: Option<Value>) -> RunCheckpoint {
     let completed = output.is_some();
     RunCheckpoint {
+        admission: None,
         run_id: key.into(),
         flow_id: "actor-stream".into(),
         flow_version: 1,

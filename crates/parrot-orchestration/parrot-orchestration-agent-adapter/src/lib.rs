@@ -18,7 +18,7 @@ use parrot_agent_runtime::{CancellationFlag as AgentCancellationFlag, GraphRunne
 use parrot_orchestration_core::{
     MediaReference, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue,
 };
-use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
+use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor, ResourceCost};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -460,6 +460,13 @@ impl AgentActivity {
 
 #[async_trait]
 impl NodeExecutor for AgentActivity {
+    fn reservation(&self, _node: &NodeSpec, _context: &NodeContext) -> ResourceCost {
+        ResourceCost {
+            external_calls: 1,
+            ..Default::default()
+        }
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,

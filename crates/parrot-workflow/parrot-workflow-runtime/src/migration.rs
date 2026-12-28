@@ -172,6 +172,7 @@ impl Step {
             .map(|(id, inputs)| (mapped(id), inputs.len()))
             .collect();
         if before.run_id != after.run_id
+            || before.admission != after.admission
             || before.flow_id != after.flow_id
             || before.checkpoint_version != after.checkpoint_version
             || before.fencing_token != after.fencing_token

@@ -229,6 +229,7 @@ async fn migration_uses_only_its_own_workflow_and_target_scheme_schema() {
         }
     }
     let mut cp = RunCheckpoint {
+        admission: None,
         run_id: "run".into(),
         flow_id: "returns".into(),
         flow_version: 1,

@@ -2913,6 +2913,7 @@ mod tests {
             Box::new(FileCheckpointStore::new(dir.path())),
         ];
         let checkpoint = RunCheckpoint {
+            admission: None,
             run_id: "cas".into(),
             flow_id: "flow".into(),
             flow_version: 1,
@@ -2982,6 +2983,7 @@ mod tests {
         ));
         first
             .save(RunCheckpoint {
+                admission: None,
                 run_id: "cas".into(),
                 flow_id: "flow".into(),
                 flow_version: 1,
@@ -3002,6 +3004,7 @@ mod tests {
             .await
             .unwrap();
         let make_next = || RunCheckpoint {
+            admission: None,
             run_id: "cas".into(),
             flow_id: "flow".into(),
             flow_version: 1,
@@ -3060,6 +3063,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let checkpoint = FileCheckpointStore::new(dir.path());
         let unknown = RunCheckpoint {
+            admission: None,
             run_id: "unknown-run".into(),
             flow_id: "flow".into(),
             flow_version: 7,
@@ -3833,6 +3837,7 @@ mod tests {
         ) {
             let run = "atomic-run";
             let checkpoint = RunCheckpoint {
+                admission: None,
                 run_id: run.into(),
                 flow_id: "flow".into(),
                 flow_version: 1,
@@ -3946,6 +3951,7 @@ mod tests {
             payload: None,
         };
         let checkpoint = RunCheckpoint {
+            admission: None,
             run_id: "atomic-run".into(),
             flow_id: "flow".into(),
             flow_version: 1,

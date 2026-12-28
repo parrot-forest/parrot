@@ -477,6 +477,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-runtime/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-runtime/src/resources.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/continuation_admission.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/continuation_admission/tests.rs

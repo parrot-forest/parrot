@@ -7,7 +7,7 @@ use parrot_api::types::BoxedActorRef;
 use parrot_orchestration_core::{
     MediaReference, MediaValue, NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationValue,
 };
-use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
+use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor, ResourceCost};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -682,6 +682,13 @@ impl Drop for PendingAsk<'_> {
 
 #[async_trait]
 impl NodeExecutor for ActorNodeAdapter {
+    fn reservation(&self, _node: &NodeSpec, _context: &NodeContext) -> ResourceCost {
+        ResourceCost {
+            external_calls: 1,
+            ..Default::default()
+        }
+    }
+
     fn interrupted_operation_id(&self, _node: &NodeSpec, context: &NodeContext) -> Option<String> {
         (self.mode == ActorCallMode::Ask).then(|| format!("{}:{}", context.run_id, context.step_id))
     }

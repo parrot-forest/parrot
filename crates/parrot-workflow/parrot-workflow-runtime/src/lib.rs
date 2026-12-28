@@ -16,8 +16,8 @@ use parrot_orchestration_core::{
 };
 use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStore, DurableRuntime, IdempotencyStore, InlineRuntime,
-    NodeError, NodeExecutor, NodeRegistry, RunCheckpoint, RunContextOverrides, RunResult,
-    RuntimeError, TimerRecord, TimerStore,
+    NodeError, NodeExecutor, NodeRegistry, ResourceCost, RunCheckpoint, RunContextOverrides,
+    RunResult, RuntimeError, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
     CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
@@ -52,6 +52,20 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
+        self.executor.reservation(node, context)
+    }
+
+    fn usage(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+        reserved: ResourceCost,
+    ) -> ResourceCost {
+        self.executor.usage(node, context, output, reserved)
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -873,6 +887,20 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
+        self.executor.reservation(node, context)
+    }
+
+    fn usage(
+        &self,
+        node: &NodeSpec,
+        context: &NodeContext,
+        output: &OrchestrationValue,
+        reserved: ResourceCost,
+    ) -> ResourceCost {
+        self.executor.usage(node, context, output, reserved)
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -2088,6 +2116,7 @@ mod tests {
 
     fn migration_checkpoint() -> RunCheckpoint {
         RunCheckpoint {
+            admission: None,
             run_id: "migration-run".into(),
             flow_id: "versioned-flow".into(),
             flow_version: 1,

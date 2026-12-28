@@ -358,6 +358,7 @@ fn runtime_error_code(error: &RuntimeError) -> &'static str {
         RuntimeError::Cancelled(_) => "cancelled",
         RuntimeError::WallTimeExceeded => "wall-time-exceeded",
         RuntimeError::StepBudgetExceeded => "step-budget-exceeded",
+        RuntimeError::ResourceExhausted { .. } => "resource-budget-exceeded",
         RuntimeError::CapabilityDenied { .. } => "capability-denied",
         RuntimeError::Waiting { .. } => "waiting",
         RuntimeError::Paused(_) => "paused",

@@ -1,0 +1,231 @@
+use super::*;
+
+/// Authority retained even at a pause boundary where there is no active node.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RunAdmission {
+    pub budget: BudgetSnapshot,
+    pub context: RunContextOverrides,
+    /// A sibling stopped while other external effects still need reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_failure: Option<CheckpointStatus>,
+}
+
+impl RunAdmission {
+    pub(super) fn validate(
+        &self,
+        cp: &RunCheckpoint,
+        flow: &FlowDefinition,
+    ) -> Result<(), RuntimeError> {
+        let b = &self.budget;
+        if let Some(status) = &self.deferred_failure {
+            if !matches!(
+                status,
+                CheckpointStatus::Failed { .. } | CheckpointStatus::Cancelled
+            ) || !matches!(
+                cp.status,
+                CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+            ) || cp.active_nodes.is_empty()
+                || cp.completed
+                || cp.output.is_some()
+            {
+                return Err(RuntimeError::InvalidInput(
+                    "invalid deferred failure".into(),
+                ));
+            }
+        }
+        if b.max_steps == 0
+            || b.max_steps > flow.policies.max_steps
+            || b.consumed_steps != cp.steps
+            || b.consumed_steps > b.max_steps
+            || b.max_wall_time_ms == 0
+            || b.max_wall_time_ms > flow.policies.max_wall_time_ms
+            || b.consumed_wall_time_ms > b.max_wall_time_ms
+            || b.active_concurrency >= b.max_concurrency
+            || b.consumed_bytes > b.max_bytes
+            || b.consumed_external_calls > b.max_external_calls
+            || b.consumed_cost_micros > b.max_cost_micros
+            || self.context.deadline_unix_ms.is_none()
+            || self.context.capabilities.is_none()
+            || self.context.initial_state.is_some()
+            || self.context.fencing_token != 0
+        {
+            return Err(RuntimeError::InvalidInput(
+                "invalid checkpoint admission".into(),
+            ));
+        }
+        for node in &cp.active_nodes {
+            let ctx = &node.context;
+            self.validate_override(&RunContextOverrides {
+                tenant_id: ctx.tenant_id.clone(),
+                deadline_unix_ms: ctx.deadline_unix_ms,
+                capabilities: Some(ctx.capabilities.clone()),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_override(&self, next: &RunContextOverrides) -> Result<(), RuntimeError> {
+        let saved = &self.context;
+        if next.tenant_id != saved.tenant_id
+            || next.deadline_unix_ms.is_none()
+            || next.deadline_unix_ms > saved.deadline_unix_ms
+            || !matches!((&saved.capabilities, &next.capabilities), (Some(a),Some(b)) if b.names.is_subset(&a.names))
+        {
+            return Err(RuntimeError::InvalidInput(
+                "resume cannot change tenant, extend deadline or widen capabilities".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Maximum charge for one dispatch attempt. Zero denotes an unmetered dimension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResourceCost {
+    pub bytes: u64,
+    pub external_calls: u32,
+    pub cost_micros: u64,
+}
+
+impl ResourceCost {
+    pub(super) fn for_node(node: &NodeSpec, minimum: Self) -> Result<Self, RuntimeError> {
+        let invalid =
+            |field: &str| RuntimeError::InvalidInput(format!("invalid {field} for {}", node.id));
+        let amount = |field: &str| match node.metadata.get(field) {
+            None => Ok(0),
+            Some(OrchestrationValue::Integer(value)) => {
+                u64::try_from(*value).map_err(|_| invalid(field))
+            }
+            _ => Err(invalid(field)),
+        };
+        let calls = u32::try_from(amount("parrot.budget.external_calls")?)
+            .map_err(|_| invalid("external_calls"))?;
+        Ok(Self {
+            bytes: amount("parrot.budget.bytes")?.max(minimum.bytes),
+            external_calls: calls.max(minimum.external_calls),
+            cost_micros: amount("parrot.budget.cost_micros")?.max(minimum.cost_micros),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RunBudget {
+    pub budget: BudgetSnapshot,
+    pub deferred_failure: Option<CheckpointStatus>,
+    start: Instant,
+    context: RunContextOverrides,
+}
+
+impl RunBudget {
+    pub fn new(budget: BudgetSnapshot, start: Instant, context: RunContextOverrides) -> Self {
+        Self {
+            budget,
+            deferred_failure: None,
+            start,
+            context,
+        }
+    }
+
+    pub fn checkpoint(&self, steps: u32) -> RunAdmission {
+        let mut budget = self.budget.clone();
+        budget.consumed_steps = steps;
+        budget.consumed_wall_time_ms = budget.max_wall_time_ms.min(
+            budget
+                .consumed_wall_time_ms
+                .saturating_add(self.start.elapsed().as_millis() as u64),
+        );
+        RunAdmission {
+            budget,
+            deferred_failure: self.deferred_failure.clone(),
+            context: self.context.clone(),
+        }
+    }
+}
+
+/// A single writer for the current ready set. The lock covers the CAS and
+/// accounting only. No user code or external dispatch runs under it.
+pub(super) struct WaveBudget {
+    pub ledger: RunBudget,
+    pub revision: u64,
+    pub durable: Option<(Arc<dyn CheckpointStore>, RunCheckpoint)>,
+}
+
+impl WaveBudget {
+    pub async fn reserve(
+        &mut self,
+        ctx: &mut NodeContext,
+        cost: ResourceCost,
+    ) -> Result<(), RuntimeError> {
+        let current = self.ledger.checkpoint(ctx.budget.consumed_steps).budget;
+        let mut next = current.clone();
+        let exhausted = |resource| RuntimeError::ResourceExhausted {
+            node: ctx.node_id.clone(),
+            resource,
+        };
+        next.consume_bytes(cost.bytes)
+            .map_err(|_| exhausted("bytes"))?;
+        next.consume_cost(cost.cost_micros)
+            .map_err(|_| exhausted("cost_micros"))?;
+        next.consumed_external_calls = next
+            .consumed_external_calls
+            .checked_add(cost.external_calls)
+            .filter(|n| *n <= next.max_external_calls)
+            .ok_or_else(|| exhausted("external_calls"))?;
+        let concurrency = ctx.budget.active_concurrency;
+        ctx.budget = current;
+        ctx.budget.active_concurrency = concurrency;
+        if cost.bytes > 0 {
+            ctx.budget.max_bytes = next.consumed_bytes;
+        }
+        if cost.external_calls > 0 {
+            ctx.budget.max_external_calls = next.consumed_external_calls;
+        }
+        if cost.cost_micros > 0 {
+            ctx.budget.max_cost_micros = next.consumed_cost_micros;
+        }
+        if cost == ResourceCost::default() {
+            return Ok(());
+        }
+        let mut candidate = self.ledger.clone();
+        candidate.budget.consumed_bytes = next.consumed_bytes;
+        candidate.budget.consumed_external_calls = next.consumed_external_calls;
+        candidate.budget.consumed_cost_micros = next.consumed_cost_micros;
+        if let Some((store, cp)) = &mut self.durable {
+            let mut staged = cp.clone();
+            let active = staged
+                .active_nodes
+                .iter_mut()
+                .find(|a| a.context.step_id == ctx.step_id)
+                .ok_or_else(|| RuntimeError::InvalidInput("missing active reservation".into()))?;
+            active.context = ctx.clone();
+            staged.admission = Some(candidate.checkpoint(staged.steps));
+            persist_checkpoint(store, staged.clone(), &mut self.revision).await?;
+            *cp = staged;
+        }
+        self.ledger = candidate;
+        Ok(())
+    }
+
+    pub fn settle(
+        &mut self,
+        node: &str,
+        reserved: ResourceCost,
+        used: ResourceCost,
+    ) -> Result<(), RuntimeError> {
+        if used.external_calls > reserved.external_calls
+            || used.bytes > reserved.bytes
+            || used.cost_micros > reserved.cost_micros
+        {
+            return Err(RuntimeError::InvalidOutput {
+                node: node.into(),
+                reason: "usage exceeds reservation".into(),
+            });
+        }
+        let b = &mut self.ledger.budget;
+        b.consumed_external_calls -= reserved.external_calls - used.external_calls;
+        b.consumed_bytes -= reserved.bytes - used.bytes;
+        b.consumed_cost_micros -= reserved.cost_micros - used.cost_micros;
+        Ok(())
+    }
+}

@@ -81,6 +81,7 @@ pub(super) fn state_checkpoint(
     payload: String,
 ) -> RunCheckpoint {
     RunCheckpoint {
+        admission: None,
         run_id: key.into(),
         flow_id: flow.into(),
         flow_version: 1,
