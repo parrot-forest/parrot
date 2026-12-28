@@ -403,6 +403,27 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
 
 #[tokio::test]
 async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
+    parallel_scenario(Interrupt::Never).await;
+}
+
+#[tokio::test]
+async fn worker_restart_verifies_partial_and_different_dispatch_revisions() {
+    parallel_scenario(Interrupt::DuringRetry).await;
+}
+
+#[tokio::test]
+async fn worker_restart_retries_only_failed_branch() {
+    parallel_scenario(Interrupt::BeforeRetry).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Interrupt {
+    Never,
+    BeforeRetry,
+    DuringRetry,
+}
+
+async fn parallel_scenario(stop: Interrupt) {
     use parrot_orchestration_core::{FlowDefinition, NodeFailure};
     use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
     use parrot_orchestration_runtime::{
@@ -459,22 +480,22 @@ async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
         },
         store.clone(),
     );
-    let worker = async {
-        let claim = async |count: usize| {
-            let mut tasks = Vec::new();
-            for _ in 0..150 {
-                tasks.extend(
-                    q.poll(&descriptor("both"), count - tasks.len())
-                        .await
-                        .unwrap(),
-                );
-                if tasks.len() == count {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+    let claim = async |count: usize| {
+        let mut tasks = Vec::new();
+        for _ in 0..150 {
+            tasks.extend(
+                q.poll(&descriptor("both"), count - tasks.len())
+                    .await
+                    .unwrap(),
+            );
+            if tasks.len() == count {
+                break;
             }
-            tasks
-        };
+            tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+        }
+        tasks
+    };
+    let worker = async {
         let mut tasks = claim(2).await;
         assert_eq!(tasks.len(), 2, "expected both siblings to remain claimable");
         tasks.sort_by_key(|w| w.node.id.clone());
@@ -499,6 +520,9 @@ async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
                 .checkpoint_version,
             revision
         );
+        if stop == Interrupt::BeforeRetry {
+            return done(&tasks[1]);
+        }
         q.finish("both", &done(&tasks[1])).await.unwrap();
         let retry = claim(1).await.remove(0);
         assert_eq!(retry.node.id, "left");
@@ -510,9 +534,75 @@ async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
             output: OrchestrationValue::text("retry-ok"),
             state_patch: None,
         };
-        q.finish("both", &accepted).await.unwrap();
+        if stop == Interrupt::Never {
+            q.finish("both", &accepted).await.unwrap();
+        }
+        accepted
     };
-    let (result, _) = tokio::join!(parent, worker);
+    let result = if stop == Interrupt::BeforeRetry {
+        let last = tokio::select! {
+            v=worker=>v,
+            result=parent=>panic!("early return: {result:?}"),
+        };
+        q.finish("both", &last).await.unwrap();
+        let cp = store.load("parallel").await.unwrap().unwrap();
+        let recovery = runtime.resume_from_checkpoint(cp, &cancel, true, store.clone());
+        let run_retry = async {
+            let retry = claim(1).await.remove(0);
+            assert_eq!(retry.node.id, "left");
+            assert_eq!(retry.context.attempt, 2);
+            assert_eq!(retry.context.budget.max_external_calls, 3);
+            let mut receipt = done(&retry);
+            receipt.outcome = NodeOutcome::Completed {
+                output: OrchestrationValue::text("retry-ok"),
+                state_patch: None,
+            };
+            q.finish("both", &receipt).await.unwrap();
+        };
+        tokio::join!(recovery, run_retry).0
+    } else if stop == Interrupt::DuringRetry {
+        // Drop the dispatcher after it has staged a new attempt, but before
+        // the worker publishes its response. The other sibling is complete.
+        let last = tokio::select! {
+            receipt=worker=>receipt,
+            value=parent=>panic!("unexpected early result {value:?}"),
+        };
+        let cp = store.load("parallel").await.unwrap().unwrap();
+        let revisions = &cp.admission.as_ref().unwrap().dispatch_revisions;
+        assert_eq!(revisions.len(), 2);
+        assert_ne!(
+            revisions[&cp.active_nodes[0].context.step_id],
+            revisions[&cp.active_nodes[1].context.step_id]
+        );
+        assert!(matches!(
+            runtime
+                .resume_from_checkpoint(cp.clone(), &cancel, true, store.clone())
+                .await,
+            Err(parrot_orchestration_runtime::RuntimeError::Unknown { .. })
+        ));
+        assert_eq!(store.load("parallel").await.unwrap(), Some(cp.clone()));
+        q.finish("both", &last).await.unwrap();
+        let mut forged = cp.clone();
+        forged
+            .admission
+            .as_mut()
+            .unwrap()
+            .dispatch_revisions
+            .clear();
+        assert!(runtime
+            .resume_from_checkpoint(forged, &cancel, true, store.clone())
+            .await
+            .is_err());
+        assert_eq!(store.load("parallel").await.unwrap(), Some(cp.clone()));
+        let (first, second) = tokio::join!(
+            runtime.resume_from_checkpoint(cp.clone(), &cancel, true, store.clone()),
+            runtime.resume_from_checkpoint(cp, &cancel, true, store.clone()),
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+        first.or(second)
+    } else {
+        tokio::join!(parent, worker).0
+    };
     assert_eq!(
         result.unwrap().output,
         OrchestrationValue::List(vec![
@@ -523,6 +613,240 @@ async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
     let cp = store.load("parallel").await.unwrap().unwrap();
     assert_eq!(cp.status, CheckpointStatus::Completed);
     assert_eq!(cp.admission.unwrap().budget.consumed_external_calls, 3);
+}
+
+#[tokio::test]
+async fn worker_restart_recovers_committed_result_without_redispatch() {
+    use parrot_orchestration_core::FlowDefinition;
+    use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
+    use parrot_orchestration_runtime::{
+        CancellationHandle, ExecutionDispatcher, InlineRuntime, NodeError, NodeExecutor,
+        NodeRegistry, ReplaceNode, RunContextOverrides,
+    };
+    const CHILD: &str = "PARROT_WORKER_RECEIPT_EXIT_APP";
+    struct ExitAfterReceipt(PostgresQueueDispatcher);
+    #[async_trait::async_trait]
+    impl ExecutionDispatcher for ExitAfterReceipt {
+        async fn dispatch(
+            &self,
+            profile: &ExecutionProfile,
+            executor: Arc<dyn NodeExecutor>,
+            node: &NodeSpec,
+            context: NodeContext,
+            cancel: &CancellationHandle,
+        ) -> Result<NodeOutcome, NodeError> {
+            let result = self
+                .0
+                .dispatch(profile, executor, node, context, cancel)
+                .await?;
+            assert!(matches!(result, NodeOutcome::Completed { .. }));
+            std::process::exit(77)
+        }
+    }
+    let writer = std::env::var(CHILD).ok();
+    let base = if let Some(app) = &writer {
+        let pool = PgPoolOptions::new()
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", "a", "checkout"),
+        )
+    } else {
+        let Some(base) = store().await else { return };
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::worker_restart_recovers_committed_result_without_redispatch",
+                "--nocapture",
+            ])
+            .env(CHILD, &base.namespace().application_id)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(77),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        base
+    };
+    let q = queue(&base, 5000).await;
+    let sample = item(
+        &base,
+        "a",
+        if writer.is_some() { "first" } else { "second" },
+        None,
+    )
+    .await;
+    let schema = sample.node.input_schema.clone();
+    let flow = FlowDefinition {
+        id: "checkout".into(),
+        version: 1,
+        input_schema: schema.clone(),
+        state_schema: schema.clone(),
+        output_schema: schema,
+        nodes: vec![sample.node],
+        transitions: vec![],
+        policies: Default::default(),
+    };
+    let dispatcher = PostgresQueueDispatcher {
+        queue: q.clone(),
+        priority: 1,
+        resource: "cpu".into(),
+    };
+    let runtime = InlineRuntime::new(
+        &base.namespace().application_id,
+        "runtime",
+        flow,
+        NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode)),
+    )
+    .unwrap();
+    let backend = Arc::new(tenant_store(&base, "a", "checkout"));
+    let cancel = CancellationHandle::new();
+    if writer.is_some() {
+        let runtime = runtime.with_dispatcher(Arc::new(ExitAfterReceipt(dispatcher)));
+        let parent = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+            "checkout",
+            OrchestrationValue::text("unprocessed"),
+            &cancel,
+            true,
+            BudgetSnapshot::new(8, 30000),
+            RunContextOverrides {
+                tenant_id: "a".into(),
+                ..Default::default()
+            },
+            backend.clone(),
+        );
+        let worker = async {
+            loop {
+                if let Some(task) = q.poll(&descriptor("processor"), 1).await.unwrap().pop() {
+                    q.finish("processor", &done(&task)).await.unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(parent, worker)
+        })
+        .await;
+        panic!("unexpected writer return {result:?}");
+    }
+    let runtime = runtime.with_dispatcher(Arc::new(dispatcher));
+    let snapshot = backend.load("checkout").await.unwrap().unwrap();
+    assert!(matches!(snapshot.status, CheckpointStatus::InFlight { .. }));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        runtime.resume_from_checkpoint(snapshot.clone(), &cancel, true, backend.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("done"));
+    assert_eq!(result.steps, 1);
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::NodeCompleted)
+            .count(),
+        1
+    );
+    let committed = backend.load("checkout").await.unwrap().unwrap();
+    assert_eq!(committed.status, CheckpointStatus::Completed);
+    assert!(runtime
+        .resume_from_checkpoint(snapshot, &cancel, true, backend.clone())
+        .await
+        .is_err());
+    let again = runtime
+        .resume_from_checkpoint(committed.clone(), &cancel, true, backend.clone())
+        .await
+        .unwrap();
+    assert_eq!(again, result);
+    assert_eq!(backend.load("checkout").await.unwrap().unwrap(), committed);
+    assert!(q.poll(&descriptor("other"), 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn worker_restart_keeps_expired_payment_for_explicit_resolution() {
+    use parrot_orchestration_core::FlowDefinition;
+    use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
+    use parrot_orchestration_runtime::{
+        CancellationHandle, InlineRuntime, NodeRegistry, ReplaceNode, RuntimeError,
+    };
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 200).await;
+    let mut task = item(&base, "a", "payment", None).await;
+    task.work_id = serde_json::to_string(&("a", "payment", "step", 1)).unwrap();
+    let mut routing = route(0);
+    routing.operation_id = Some("bank-operation".into());
+    q.enqueue(&task, &routing).await.unwrap();
+    let claimed = q.poll(&descriptor("dead"), 1).await.unwrap().remove(0);
+    let schema = task.node.input_schema.clone();
+    let flow = FlowDefinition {
+        id: "flow".into(),
+        version: 1,
+        input_schema: schema.clone(),
+        state_schema: schema.clone(),
+        output_schema: schema,
+        nodes: vec![task.node],
+        transitions: vec![],
+        policies: Default::default(),
+    };
+    let runtime = InlineRuntime::new(
+        &base.namespace().application_id,
+        "runtime",
+        flow,
+        NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode)),
+    )
+    .unwrap()
+    .with_dispatcher(Arc::new(PostgresQueueDispatcher {
+        queue: q.clone(),
+        priority: 0,
+        resource: "cpu".into(),
+    }));
+    let backend = Arc::new(tenant_store(&base, "a", "payment"));
+    let cancel = CancellationHandle::new();
+    let cp = backend.load("payment").await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let recovered = runtime
+        .resume_from_checkpoint(cp, &cancel, true, backend.clone())
+        .await;
+    assert!(
+        matches!(&recovered,Err(RuntimeError::Unknown{operation_id,..}) if operation_id=="bank-operation"),
+        "{recovered:?}"
+    );
+    assert!(q.finish("dead", &done(&claimed)).await.is_err());
+    assert!(q.poll(&descriptor("other"), 1).await.unwrap().is_empty());
+    let cp = backend.load("payment").await.unwrap().unwrap();
+    assert!(
+        matches!(&cp.status,CheckpointStatus::Unknown{operation_id,..} if operation_id=="bank-operation")
+    );
+    assert!(runtime
+        .resume_from_checkpoint_with_resolution(
+            cp.clone(),
+            "other",
+            OrchestrationValue::text("paid"),
+            &cancel,
+            true,
+            backend.clone()
+        )
+        .await
+        .is_err());
+    let result = runtime
+        .resume_from_checkpoint_with_resolution(
+            cp,
+            "bank-operation",
+            OrchestrationValue::text("paid"),
+            &cancel,
+            true,
+            backend,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("paid"));
 }
 
 #[tokio::test]

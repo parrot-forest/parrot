@@ -179,6 +179,85 @@ pub struct PostgresQueueDispatcher {
 
 #[async_trait]
 impl ExecutionDispatcher for PostgresQueueDispatcher {
+    async fn recover(
+        &self,
+        cp: &RunCheckpoint,
+        active: &parrot_orchestration_runtime::ActiveNode,
+    ) -> std::result::Result<Option<NodeOutcome>, parrot_orchestration_runtime::RuntimeError> {
+        let ctx = &active.context;
+        let problem = || parrot_orchestration_runtime::RuntimeError::Unknown {
+            node: active.node.id.clone(),
+            operation_id: format!("{}:in-flight", cp.run_id),
+            reason: "cannot verify durable worker receipt".into(),
+        };
+        if ctx.application_id != self.queue.app
+            || ctx.runtime_id != self.queue.runtime
+            || ctx.tenant_id.is_empty()
+            || ctx.run_id != cp.run_id
+            || ctx.node_id != active.node.id
+        {
+            return Ok(None);
+        }
+        let revision = cp
+            .admission
+            .as_ref()
+            .and_then(|a| a.dispatch_revisions.get(&ctx.step_id))
+            .copied()
+            .unwrap_or(cp.checkpoint_version);
+        if revision == 0 || revision > cp.checkpoint_version {
+            return Ok(None);
+        }
+        let id = work_identity(ctx).map_err(|_| problem())?;
+        let row = sqlx::query(
+            "select w.item,w.fence,w.result,w.operation_id from orchestration_work w
+            join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+            where w.application_id=$1 and w.runtime_id=$2 and w.tenant_id=$3 and w.run_id=$4
+            and w.work_id=$5 and w.step_id=$6 and w.revision=$7 and r.checkpoint_version=$8
+            and w.fence>0 and (w.result is not null or (w.operation_id is not null and w.owner is not null
+            and w.expires<=floor(extract(epoch from clock_timestamp())*1000)::bigint)) for share of w",
+        )
+        .bind(&self.queue.app)
+        .bind(&self.queue.runtime)
+        .bind(&ctx.tenant_id)
+        .bind(&cp.run_id)
+        .bind(&id)
+        .bind(&ctx.step_id)
+        .bind(integer(revision).map_err(|_| problem())?)
+        .bind(integer(cp.checkpoint_version).map_err(|_| problem())?)
+        .fetch_optional(&self.queue.pool)
+        .await
+        .map_err(|_| problem())?;
+        let Some(row) = row else { return Ok(None) };
+        let item: WorkItem = serde_json::from_value(row.get("item")).map_err(|_| problem())?;
+        if item.context != *ctx
+            || item.node != active.node
+            || item.tenant_id != ctx.tenant_id
+            || item.work_id != id
+            || item.run_id != cp.run_id
+            || item.checkpoint_version != revision
+        {
+            return Err(problem());
+        }
+        let Some(value) = row.get::<Option<serde_json::Value>, _>("result") else {
+            let operation_id = row
+                .get::<Option<String>, _>("operation_id")
+                .ok_or_else(problem)?;
+            return Ok(Some(NodeOutcome::Unknown {
+                operation_id,
+                reason: "worker lease expired before a receipt was committed".into(),
+            }));
+        };
+        let result: WorkResult = serde_json::from_value(value).map_err(|_| problem())?;
+        if result.work_id != id
+            || result.run_id != cp.run_id
+            || result.expected_checkpoint_version != revision
+            || result.fencing_token != row.get::<i64, _>("fence") as u64
+        {
+            return Err(problem());
+        }
+        Ok(Some(result.outcome))
+    }
+
     async fn dispatch(
         &self,
         _: &ExecutionProfile,
@@ -219,9 +298,7 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
         if saved != ctx {
             return Err(reject("worker admission changed"));
         }
-        let work_id =
-            serde_json::to_string(&(&ctx.tenant_id, &ctx.run_id, &ctx.step_id, ctx.attempt))
-                .map_err(|_| reject("invalid worker identity"))?;
+        let work_id = work_identity(&ctx).map_err(|_| reject("invalid worker identity"))?;
         let operation_id = executor.interrupted_operation_id(node, &ctx);
         let item = WorkItem {
             work_id: work_id.clone(),
@@ -263,6 +340,10 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
             }
         }
     }
+}
+
+fn work_identity(ctx: &NodeContext) -> serde_json::Result<String> {
+    serde_json::to_string(&(&ctx.tenant_id, &ctx.run_id, &ctx.step_id, ctx.attempt))
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;

@@ -3,6 +3,10 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    /// Per-step checkpoint revision at dispatch. Siblings can finish before
+    /// a different step retries at a newer revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dispatch_revisions: BTreeMap<String, u64>,
     /// Stable Start intent. Older or directly executed snapshots have no proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_digest: Option<[u8; 32]>,
@@ -134,6 +138,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            dispatch_revisions: BTreeMap::new(),
             start_digest: self.start_digest,
             budget,
             deferred_failure: self.deferred_failure.clone(),
@@ -144,6 +149,7 @@ impl RunBudget {
 
 /// A single writer stages each round before any of its nodes are dispatched.
 pub(super) struct WaveBudget {
+    pub staged_steps: Vec<String>,
     pub dirty: bool,
     pub ledger: RunBudget,
     pub revision: u64,
@@ -185,6 +191,7 @@ impl WaveBudget {
             ctx.budget.max_cost_micros = next.consumed_cost_micros;
         }
         if let Some((_, cp)) = &mut self.durable {
+            self.staged_steps.push(ctx.step_id.clone());
             let active = cp
                 .active_nodes
                 .iter_mut()
@@ -203,13 +210,23 @@ impl WaveBudget {
     }
 
     pub async fn flush(&mut self) -> Result<(), RuntimeError> {
-        if self.dirty {
-            if let Some((store, cp)) = &mut self.durable {
-                cp.admission = Some(self.ledger.checkpoint(cp.steps));
+        if let Some((store, cp)) = &mut self.durable {
+            let mut admission = self.ledger.checkpoint(cp.steps);
+            if let Some(previous) = &cp.admission {
+                admission
+                    .dispatch_revisions
+                    .clone_from(&previous.dispatch_revisions);
+            }
+            let next = self.revision.saturating_add(u64::from(self.dirty));
+            for step in self.staged_steps.drain(..) {
+                admission.dispatch_revisions.insert(step, next);
+            }
+            cp.admission = Some(admission);
+            if self.dirty {
                 persist_checkpoint(store, cp.clone(), &mut self.revision).await?;
             }
-            self.dirty = false;
         }
+        self.dirty = false;
         Ok(())
     }
 
