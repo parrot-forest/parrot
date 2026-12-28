@@ -5683,24 +5683,66 @@ impl InlineRuntime {
                 let mut causes = Vec::new();
                 let mut indices = Vec::new();
                 for (node, ctx, outcome, executor) in outcomes.iter().flatten() {
-                    if let NodeOutcome::Completed { output, .. } = outcome {
-                        if admission.child_reservations.contains_key(&ctx.step_id) {
-                            if let Some(id) = executor.interrupted_operation_id(node, ctx) {
-                                if let ResolutionProof::Metered {
-                                    output: proof,
-                                    usage,
-                                    steps: actual,
-                                } = executor.resolution_proof(node, ctx, &id).await?
-                                {
-                                    if &proof != output {
-                                        return Err(RuntimeError::InvalidInput(
-                                            "child recovery receipt mismatch".into(),
-                                        ));
-                                    }
-                                    admission.settle_child(ctx, &mut steps, usage, actual)?;
-                                }
+                    if !admission.child_reservations.contains_key(&ctx.step_id)
+                        || !matches!(
+                            outcome,
+                            NodeOutcome::Completed { .. }
+                                | NodeOutcome::Failed(_)
+                                | NodeOutcome::Cancelled
+                        )
+                    {
+                        continue;
+                    }
+                    let Some(id) = executor.interrupted_operation_id(node, ctx) else {
+                        continue;
+                    };
+                    let proof = executor.resolution_proof(node, ctx, &id).await?;
+                    match (outcome, proof) {
+                        (
+                            NodeOutcome::Completed { output, .. },
+                            ResolutionProof::Metered {
+                                output: saved,
+                                usage,
+                                steps: actual,
+                            },
+                        ) if output == &saved => {
+                            admission.settle_child(ctx, &mut steps, usage, actual)?
+                        }
+                        (
+                            NodeOutcome::Failed(failure),
+                            ResolutionProof::Stopped {
+                                cause: ResolutionStop::Failed(saved),
+                                metering: Some((usage, actual)),
+                            },
+                        ) if failure.message == saved => {
+                            admission.settle_child(ctx, &mut steps, usage, actual)?
+                        }
+                        (
+                            NodeOutcome::Cancelled,
+                            ResolutionProof::Stopped {
+                                cause: ResolutionStop::Cancelled,
+                                metering: Some((usage, actual)),
+                            },
+                        ) => {
+                            if actual == 0 && usage == ResourceCost::default() {
+                                admission.release_unstarted_child(ctx, &mut steps)?;
+                            } else {
+                                admission.settle_child(ctx, &mut steps, usage, actual)?;
                             }
                         }
+                        (
+                            _,
+                            ResolutionProof::Metered { .. }
+                            | ResolutionProof::Stopped {
+                                metering: Some(_), ..
+                            },
+                        ) => {
+                            return Err(RuntimeError::InvalidInput(
+                                "child recovery receipt mismatch".into(),
+                            ))
+                        }
+                        // No authoritative meter. Retain the reservation.
+                        _ => {}
                     }
                 }
                 for (i, entry) in outcomes.iter().enumerate() {

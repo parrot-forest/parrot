@@ -569,6 +569,74 @@ async fn supervised_workflow_receipt_after_process_exit() {
 }
 
 #[tokio::test]
+async fn failed_child_metering_reopens_with_immutable_usage() {
+    use parrot_orchestration_core::ResourceCost;
+    use parrot_orchestration_runtime::{MemoryNode, ResolutionProof, ResolutionStop};
+    let Some(base) = store().await else { return };
+    let mut ctx = context(base.namespace());
+    ctx.state.value = OrchestrationValue::text("pending");
+    ctx.budget = BudgetSnapshot {
+        max_external_calls: 5,
+        max_bytes: 50,
+        max_cost_micros: 100,
+        ..BudgetSnapshot::new(10, 60_000)
+    };
+    let mut pay = review();
+    pay.kind = "pay".into();
+    for (k, v) in [("external_calls", 1), ("bytes", 10), ("cost_micros", 20)] {
+        pay.metadata
+            .insert(format!("parrot.budget.{k}"), OrchestrationValue::Integer(v));
+    }
+    let runtime = WorkflowRuntime::new(
+        WorkflowDefinition {
+            id: "orders".into(),
+            version: 1,
+            flow: flow(pay),
+            activities: vec![],
+            timers: vec![],
+            wait_events: vec![],
+            human_tasks: vec![],
+            subflows: vec![],
+            compensation: Default::default(),
+        },
+        NodeRegistry::default()
+            .with_executor("pay", Arc::new(MemoryNode::new(|_| Err("declined".into())))),
+    )
+    .unwrap();
+    let writer = SubflowNode::new(Arc::new(runtime))
+        .with_relationship_store(Arc::new(Workflow::new(base.clone()).unwrap()));
+    let mut spec = review();
+    spec.kind = SUBFLOW.into();
+    spec.config = OrchestrationValue::Null;
+    let NodeOutcome::Failed(failure) = writer.execute(&spec, ctx.clone()).await.unwrap() else {
+        panic!("child did not fail");
+    };
+    drop(writer);
+    let id = format!("{}/subflow/{}", ctx.run_id, ctx.node_id);
+    let reader = reopen(base.namespace().clone()).await;
+    let recovered = child_node(reader.clone());
+    let proof = recovered.resolution_proof(&spec, &ctx, &id).await.unwrap();
+    let expected = ResourceCost {
+        external_calls: 1,
+        bytes: 10,
+        cost_micros: 20,
+    };
+    assert!(matches!(proof, ResolutionProof::Stopped {
+        cause: ResolutionStop::Failed(reason), metering: Some((used, 1))
+    } if reason == failure.message && used == expected));
+    let saved = SubflowStore::get(&reader, &id).await.unwrap().unwrap();
+    let mut forged = saved.clone();
+    forged.usage = Some(ResourceCost::default());
+    assert!(reader.update(forged).await.is_err());
+    assert_eq!(
+        SubflowStore::get(&reader, &id).await.unwrap().unwrap(),
+        saved
+    );
+    ctx.state.version += 1;
+    assert!(recovered.resolution_proof(&spec, &ctx, &id).await.is_err());
+}
+
+#[tokio::test]
 async fn interrupted_child_uses_only_the_bound_receipt() {
     let Some(base) = store().await else { return };
     let mut ctx = context(base.namespace());

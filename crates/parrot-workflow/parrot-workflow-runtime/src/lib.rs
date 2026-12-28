@@ -846,18 +846,29 @@ impl NodeExecutor for SubflowNode {
             }
             Err(error) => {
                 if let Some(store) = &self.relationships {
-                    let command = if matches!(error, RuntimeError::Cancelled(_)) {
-                        SubflowCompletionCommand::Cancelled {
-                            child_run_id: child_run_id.clone(),
-                            reason: error.to_string(),
-                        }
+                    let write = if let Some((usage, steps)) = failed_usage {
+                        // The terminal record is immutable. Store its charge in
+                        // the same write, before exposing the failure to a parent.
+                        relationship.status = SubflowStatus::Failed;
+                        relationship.error = Some(error.to_string());
+                        relationship.usage = Some(usage);
+                        relationship.child_steps = Some(steps);
+                        store.update(relationship).await
                     } else {
-                        SubflowCompletionCommand::Failed {
-                            child_run_id: child_run_id.clone(),
-                            error: error.to_string(),
-                        }
+                        let command = if matches!(error, RuntimeError::Cancelled(_)) {
+                            SubflowCompletionCommand::Cancelled {
+                                child_run_id: child_run_id.clone(),
+                                reason: error.to_string(),
+                            }
+                        } else {
+                            SubflowCompletionCommand::Failed {
+                                child_run_id: child_run_id.clone(),
+                                error: error.to_string(),
+                            }
+                        };
+                        store.apply_completion(command).await
                     };
-                    if let Err(reason) = store.apply_completion(command).await {
+                    if let Err(reason) = write {
                         return Ok(NodeOutcome::Unknown {
                             operation_id: child_run_id,
                             reason,
@@ -920,15 +931,20 @@ impl SubflowNode {
                     state_patch: None,
                 })
             }
-            SubflowStatus::Failed => Ok(NodeOutcome::Failed(
-                parrot_orchestration_core::NodeFailure {
-                    code: "workflow.subflow.failed".into(),
-                    message: relationship
-                        .error
-                        .unwrap_or_else(|| "child workflow failed".into()),
-                    retryable: false,
-                },
-            )),
+            SubflowStatus::Failed => {
+                if let (Some(usage), Some(steps)) = (relationship.usage, relationship.child_steps) {
+                    let _ = self.receipt.set((usage, Some(steps)));
+                }
+                Ok(NodeOutcome::Failed(
+                    parrot_orchestration_core::NodeFailure {
+                        code: "workflow.subflow.failed".into(),
+                        message: relationship
+                            .error
+                            .unwrap_or_else(|| "child workflow failed".into()),
+                        retryable: false,
+                    },
+                ))
+            }
             SubflowStatus::Cancelled => Ok(NodeOutcome::Cancelled),
             SubflowStatus::Running => {
                 if relationship.usage.is_some()
@@ -3743,6 +3759,138 @@ mod tests {
                 .unwrap();
             assert_eq!(result.output, OrchestrationValue::text("complete"));
             assert_eq!(result.steps, 2 * target as u32 + 1);
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn failed_child_metering_survives_interrupted_parent_and_replay() {
+        use parrot_orchestration_runtime::MemoryNode;
+        use parrot_workflow_core::{MemorySubflowStore, SubflowFailurePolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Interrupted(Arc<MemoryCheckpointStore>);
+        #[async_trait]
+        impl CheckpointStore for Interrupted {
+            async fn load(&self, id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+                self.0.load(id).await
+            }
+            async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+                if cp.completed_nodes.contains("child") {
+                    return Err(DurableError::Store("parent interrupted".into()));
+                }
+                self.0.save(cp).await
+            }
+        }
+        let mut pay = node("pay", "pay", OrchestrationValue::Null);
+        for (key, amount) in [("external_calls", 1), ("bytes", 10), ("cost_micros", 20)] {
+            pay.metadata.insert(
+                format!("parrot.budget.{key}"),
+                OrchestrationValue::Integer(amount),
+            );
+        }
+        let mut def = wait_event_definition();
+        def.wait_events.clear();
+        def.flow.transitions.clear();
+        def.flow.nodes = vec![pay];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let pay = MemoryNode::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err("declined".into())
+        });
+        let child = WorkflowRuntime::new(
+            def.clone(),
+            NodeRegistry::default().with_executor("pay", Arc::new(pay)),
+        )
+        .unwrap();
+        def.flow.id = "parent".into();
+        def.id = def.flow.id.clone();
+        def.flow.nodes = vec![
+            node("child", SUBFLOW, OrchestrationValue::Null),
+            node("catch", "catch", OrchestrationValue::Null),
+        ];
+        let def = def
+            .with_subflow_failure_policy(
+                "child",
+                SubflowFailurePolicy::Route {
+                    node_id: "catch".into(),
+                },
+            )
+            .unwrap();
+        let records = Arc::new(MemorySubflowStore::default());
+        let parent = WorkflowRuntime::new(
+            def,
+            NodeRegistry::default()
+                .with_executor(
+                    SUBFLOW,
+                    Arc::new(
+                        SubflowNode::new(Arc::new(child)).with_relationship_store(records.clone()),
+                    ),
+                )
+                .with_executor(
+                    "catch",
+                    Arc::new(MemoryNode::new(|_| Ok(OrchestrationValue::text("caught")))),
+                ),
+        )
+        .unwrap();
+        for interrupt in [true, false] {
+            let store = Arc::new(MemoryCheckpointStore::default());
+            let checkpoint: Arc<dyn CheckpointStore> = if interrupt {
+                Arc::new(Interrupted(store.clone()))
+            } else {
+                store.clone()
+            };
+            let result = parent
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    "run",
+                    OrchestrationValue::Null,
+                    &CancellationHandle::new(),
+                    BudgetSnapshot {
+                        max_external_calls: 5,
+                        max_bytes: 50,
+                        max_cost_micros: 100,
+                        ..BudgetSnapshot::new(10, 60000)
+                    },
+                    Default::default(),
+                    checkpoint,
+                )
+                .await;
+            let receipt = records.get("run/subflow/child").await.unwrap().unwrap();
+            assert_eq!(receipt.status, SubflowStatus::Failed);
+            assert_eq!(receipt.child_steps, Some(1));
+            assert_eq!(
+                receipt.usage,
+                Some(ResourceCost {
+                    external_calls: 1,
+                    bytes: 10,
+                    cost_micros: 20
+                })
+            );
+            let result = if interrupt {
+                assert!(matches!(result, Err(RuntimeError::NodeFailed { message, .. }) if message.contains("parent interrupted")));
+                let cp = store.load("run").await.unwrap().unwrap();
+                parent.inline_runtime().resume_from_checkpoint(cp, &CancellationHandle::new(), false, store.clone()).await
+            } else { result }.unwrap();
+            assert_eq!(result.output, OrchestrationValue::text("caught"));
+            assert_eq!(result.steps, 3);
+            let budget = store
+                .load("run")
+                .await
+                .unwrap()
+                .unwrap()
+                .admission
+                .unwrap()
+                .budget;
+            assert_eq!(
+                (
+                    budget.consumed_steps,
+                    budget.consumed_external_calls,
+                    budget.consumed_bytes,
+                    budget.consumed_cost_micros
+                ),
+                (3, 1, 10, 20)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
     }
 
