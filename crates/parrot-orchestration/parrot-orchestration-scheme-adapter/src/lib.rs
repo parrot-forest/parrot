@@ -213,10 +213,8 @@ impl NodeExecutor for SchemeNode {
 
 /// A node backed by a resident canonical `parrot_scheme::SchemeActor`.
 ///
-/// The actor owns one VM and is shared through an async mutex. Each delivery
-/// gets a monotonically increasing generation. Cancellation sends the actor's
-/// native `Command::Cancel` for the admitted generation before returning to the
-/// orchestration runtime, so the adapter never silently replays the input.
+/// Only admitted deliveries advance the actor's generation. Interruption of
+/// an active VM retires that interaction while the owner still holds the lock.
 pub struct ResidentSchemeNode {
     actor: Arc<tokio::sync::Mutex<SchemeActor>>,
     next_generation: Arc<AtomicU64>,
@@ -322,14 +320,11 @@ impl RestartableSchemeNode {
     }
 
     pub async fn is_running(&self) -> bool {
-        self.actor.lock().await.is_some()
-    }
-
-    async fn cancel_generation(&self, generation: u64) {
-        let mut slot = self.actor.lock().await;
-        if let Some(actor) = slot.as_mut() {
-            let _ = actor.handle_command(Command::Cancel { generation }).await;
-        }
+        self.actor
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|actor| !actor.is_stopped())
     }
 }
 
@@ -350,122 +345,15 @@ impl NodeExecutor for RestartableSchemeNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let message = self
-            .input_projection
-            .input(&context.input)
-            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
-        let run_id = context.run_id.clone();
-        let step_id = context.step_id.clone();
-        let operation_id = format!("{run_id}:{step_id}:{generation}");
-        if context
-            .deadline_unix_ms
-            .is_some_and(|deadline| deadline <= now_unix_ms())
-        {
-            self.cancel_generation(generation).await;
-            return Ok(NodeOutcome::Unknown {
-                operation_id,
-                reason: "restartable SchemeActor deadline expired before admission".into(),
-            });
-        }
-        let actor = self.actor.clone();
-        let sender = run_id.clone();
-        let reply_to = step_id.clone();
-        let trace_id = context.trace.trace_id.clone();
-        let delivery = async move {
-            let mut slot = actor.lock().await;
-            let Some(actor) = slot.as_mut() else {
-                return (Status::Stopped, None, None);
-            };
-            let reply = actor
-                .handle_command(Command::Deliver {
-                    generation,
-                    message,
-                    sender: Some(sender),
-                    reply_to: Some(reply_to),
-                    trace_id: Some(trace_id),
-                })
-                .await;
-            if reply.status == Status::Stopped {
-                let _ = slot.take();
-            }
-            (reply.status, reply.datum, reply.error)
-        };
-        let deadline = context
-            .deadline_unix_ms
-            .map(|value| Duration::from_millis(value.saturating_sub(now_unix_ms())));
-        let result = if let Some(deadline) = deadline {
-            match tokio::time::timeout(
-                deadline,
-                futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled())),
-            )
-            .await
-            {
-                Ok(futures::future::Either::Left((result, _))) => result,
-                Ok(futures::future::Either::Right((_, _))) => {
-                    self.cancel_generation(generation).await;
-                    return Err(NodeError::Cancelled);
-                }
-                Err(_) => {
-                    self.cancel_generation(generation).await;
-                    return Ok(NodeOutcome::Unknown {
-                        operation_id,
-                        reason: "restartable SchemeActor execution deadline expired".into(),
-                    });
-                }
-            }
-        } else {
-            match futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled()))
-                .await
-            {
-                futures::future::Either::Left((result, _)) => result,
-                futures::future::Either::Right((_, _)) => {
-                    self.cancel_generation(generation).await;
-                    return Err(NodeError::Cancelled);
-                }
-            }
-        };
-        match result {
-            (Status::Succeeded, datum, _) => {
-                let output = datum
-                    .as_ref()
-                    .map(|value| self.output_projection.output(value))
-                    .transpose()
-                    .map_err(|error| NodeError::NonRetryable(error.to_string()))?
-                    .unwrap_or(OrchestrationValue::Null);
-                Ok(NodeOutcome::Completed {
-                    output,
-                    state_patch: None,
-                })
-            }
-            (Status::Cancelled, _, _) => Err(NodeError::Cancelled),
-            (Status::Stopped | Status::Busy | Status::Waiting, _, _) => Ok(NodeOutcome::Unknown {
-                operation_id,
-                reason:
-                    "SchemeActor stopped or did not complete; explicit restart/reconcile required"
-                        .into(),
-            }),
-            (Status::Failed, _, Some(error)) if error.kind == ErrorKind::HostTimeout => {
-                Ok(NodeOutcome::Unknown {
-                    operation_id,
-                    reason: error.to_string(),
-                })
-            }
-            (Status::Failed, _, Some(error))
-                if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Interrupted) =>
-            {
-                Err(NodeError::Cancelled)
-            }
-            (Status::Failed, _, Some(error)) => Err(NodeError::NonRetryable(error.to_string())),
-            (Status::Failed, _, None) => Err(NodeError::NonRetryable(
-                "SchemeActor failed without a structured error".into(),
-            )),
-            (status, _, error) => Err(NodeError::NonRetryable(
-                error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| format!("SchemeActor returned {status:?}")),
-            )),
-        }
+        deliver_resident(
+            ResidentTarget::Restartable(&self.actor),
+            &self.next_generation,
+            &self.input_projection,
+            &self.output_projection,
+            context,
+            cancellation,
+        )
+        .await
     }
 }
 
@@ -498,21 +386,16 @@ impl ResidentSchemeNode {
     pub fn actor(&self) -> &Arc<tokio::sync::Mutex<SchemeActor>> {
         &self.actor
     }
-
-    async fn cancel_generation(&self, generation: u64) {
-        let mut actor = self.actor.lock().await;
-        let _ = actor.handle_command(Command::Cancel { generation }).await;
-    }
 }
 
 #[async_trait]
 impl NodeExecutor for ResidentSchemeNode {
     async fn execute(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: NodeContext,
     ) -> Result<NodeOutcome, NodeError> {
-        self.execute_with_cancel(_node, context, &CancellationHandle::new())
+        self.execute_with_cancel(node, context, &CancellationHandle::new())
             .await
     }
 
@@ -522,110 +405,166 @@ impl NodeExecutor for ResidentSchemeNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let message = self
-            .input_projection
-            .input(&context.input)
-            .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
-        let run_id = context.run_id.clone();
-        let step_id = context.step_id.clone();
-        if context
-            .deadline_unix_ms
-            .is_some_and(|deadline| deadline <= now_unix_ms())
-        {
-            self.cancel_generation(generation).await;
-            return Ok(NodeOutcome::Unknown {
-                operation_id: format!("{run_id}:{step_id}:{generation}"),
-                reason: "resident SchemeActor execution deadline expired".into(),
-            });
-        }
-        let deadline_duration = context
-            .deadline_unix_ms
-            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now_unix_ms())));
-        let actor = self.actor.clone();
-        let delivery_run_id = run_id.clone();
-        let delivery_step_id = step_id.clone();
-        let delivery = async move {
-            let mut actor = actor.lock().await;
-            actor
-                .handle_command(Command::Deliver {
-                    generation,
-                    message,
-                    sender: Some(delivery_run_id),
-                    reply_to: Some(delivery_step_id),
-                    trace_id: Some(context.trace.trace_id.clone()),
-                })
-                .await
-        };
-        let wait_for_delivery = async {
-            futures::future::select(Box::pin(delivery), Box::pin(cancellation.cancelled())).await
-        };
-        let reply = if let Some(deadline) = deadline_duration {
-            match tokio::time::timeout(deadline, wait_for_delivery).await {
-                Ok(futures::future::Either::Left((reply, _))) => reply,
-                Ok(futures::future::Either::Right((_, _))) => {
-                    self.cancel_generation(generation).await;
-                    return Err(NodeError::Cancelled);
-                }
-                Err(_) => {
-                    self.cancel_generation(generation).await;
-                    return Ok(NodeOutcome::Unknown {
-                        operation_id: format!("{run_id}:{step_id}:{generation}"),
-                        reason: "resident SchemeActor execution deadline expired".into(),
-                    });
-                }
-            }
-        } else {
-            match wait_for_delivery.await {
-                futures::future::Either::Left((reply, _)) => reply,
-                futures::future::Either::Right((_, _)) => {
-                    self.cancel_generation(generation).await;
-                    return Err(NodeError::Cancelled);
-                }
-            }
-        };
-        match reply.status {
-            Status::Succeeded => {
-                let output = reply
-                    .datum
-                    .as_ref()
-                    .map(|value| self.output_projection.output(value))
-                    .transpose()
-                    .map_err(|error| NodeError::NonRetryable(error.to_string()))?
-                    .unwrap_or(OrchestrationValue::Null);
-                Ok(NodeOutcome::Completed {
-                    output,
-                    state_patch: None,
-                })
-            }
-            Status::Cancelled => Err(NodeError::Cancelled),
-            Status::Busy | Status::Waiting => Ok(NodeOutcome::Unknown {
-                operation_id: format!("{run_id}:{step_id}:{generation}"),
-                reason: format!("resident SchemeActor returned {:?}", reply.status),
-            }),
-            Status::Failed => {
-                let Some(error) = reply.error else {
-                    return Err(NodeError::NonRetryable(
-                        "resident SchemeActor returned Failed without a structured error".into(),
-                    ));
-                };
-                match error.kind {
-                    ErrorKind::Cancelled | ErrorKind::Interrupted => Err(NodeError::Cancelled),
-                    ErrorKind::HostTimeout => Ok(NodeOutcome::Unknown {
-                        operation_id: format!("{run_id}:{step_id}:{generation}"),
-                        reason: error.to_string(),
-                    }),
-                    _ => Err(NodeError::NonRetryable(error.to_string())),
-                }
-            }
-            status => Err(NodeError::NonRetryable(
-                reply
-                    .error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| format!("resident SchemeActor returned {status:?}")),
-            )),
-        }
+        deliver_resident(
+            ResidentTarget::Fixed(&self.actor),
+            &self.next_generation,
+            &self.input_projection,
+            &self.output_projection,
+            context,
+            cancellation,
+        )
+        .await
     }
+}
+
+enum ResidentTarget<'a> {
+    Fixed(&'a tokio::sync::Mutex<SchemeActor>),
+    Restartable(&'a tokio::sync::Mutex<Option<SchemeActor>>),
+}
+
+async fn deliver_resident(
+    target: ResidentTarget<'_>,
+    next_generation: &AtomicU64,
+    input_projection: &SchemeProjection,
+    output_projection: &SchemeProjection,
+    context: NodeContext,
+    cancellation: &CancellationHandle,
+) -> Result<NodeOutcome, NodeError> {
+    let deadline = context.deadline_unix_ms;
+    let expired = || deadline.is_some_and(|end| now_unix_ms() >= end);
+    let mut generation = next_generation.load(Ordering::Relaxed);
+    let unknown = |generation, reason| NodeOutcome::Unknown {
+        operation_id: format!("{}:{}:{generation}", context.run_id, context.step_id),
+        reason,
+    };
+    if cancellation.is_cancelled() {
+        return Err(NodeError::Cancelled);
+    }
+    if expired() {
+        return Ok(unknown(
+            generation,
+            "SchemeActor deadline expired before admission".into(),
+        ));
+    }
+    let message = input_projection
+        .input(&context.input)
+        .map_err(|error| NodeError::NonRetryable(error.to_string()))?;
+    let deadline_elapsed = async {
+        match deadline {
+            Some(end) => {
+                tokio::time::sleep(Duration::from_millis(end.saturating_sub(now_unix_ms()))).await
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    // Dropping a queued lock future has no effect on the actor. Once admitted,
+    // the VM owner handles interruption synchronously, before releasing the lock.
+    let result = {
+        let delivery = async {
+            let mut fixed;
+            let mut restartable;
+            let actor = match target {
+                ResidentTarget::Fixed(lock) => {
+                    fixed = lock.lock().await;
+                    &mut *fixed
+                }
+                ResidentTarget::Restartable(lock) => {
+                    restartable = lock.lock().await;
+                    let Some(actor) = restartable.as_mut() else {
+                        return Ok(None);
+                    };
+                    actor
+                }
+            };
+            if cancellation.is_cancelled() {
+                return Err(NodeError::Cancelled);
+            }
+            if expired() || actor.is_stopped() {
+                return Ok(None);
+            }
+            generation = next_generation.load(Ordering::Relaxed).max(
+                actor
+                    .generation()
+                    .checked_add(1)
+                    .ok_or_else(generation_exhausted)?,
+            );
+            next_generation.store(
+                generation.checked_add(1).ok_or_else(generation_exhausted)?,
+                Ordering::Relaxed,
+            );
+            Ok(Some(
+                actor
+                    .handle_command(Command::Deliver {
+                        generation,
+                        message,
+                        sender: Some(context.run_id.clone()),
+                        reply_to: Some(context.step_id.clone()),
+                        trace_id: Some(context.trace.trace_id.clone()),
+                    })
+                    .await,
+            ))
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
+            _ = deadline_elapsed => None,
+            result = delivery => result?,
+        }
+    };
+    if expired() {
+        return Ok(unknown(
+            generation,
+            "SchemeActor execution deadline expired".into(),
+        ));
+    }
+    let Some(reply) = result else {
+        return Ok(unknown(
+            generation,
+            "SchemeActor stopped or deadline expired; reconcile before restart".into(),
+        ));
+    };
+    match reply.status {
+        Status::Succeeded => {
+            let output = reply
+                .datum
+                .as_ref()
+                .map(|value| output_projection.output(value))
+                .transpose()
+                .map_err(|error| NodeError::NonRetryable(error.to_string()))?
+                .unwrap_or(OrchestrationValue::Null);
+            Ok(NodeOutcome::Completed {
+                output,
+                state_patch: None,
+            })
+        }
+        Status::Cancelled => Err(NodeError::Cancelled),
+        Status::Stopped | Status::Busy | Status::Waiting => Ok(unknown(
+            generation,
+            format!(
+                "SchemeActor returned {:?}; explicit restart/reconcile required",
+                reply.status
+            ),
+        )),
+        Status::Failed => {
+            let Some(error) = reply.error else {
+                return Err(NodeError::NonRetryable(
+                    "SchemeActor failed without a structured error".into(),
+                ));
+            };
+            match error.kind {
+                ErrorKind::Cancelled | ErrorKind::Interrupted => Err(NodeError::Cancelled),
+                ErrorKind::HostTimeout => Ok(unknown(generation, error.to_string())),
+                _ => Err(NodeError::NonRetryable(error.to_string())),
+            }
+        }
+        status => Err(NodeError::NonRetryable(format!(
+            "SchemeActor returned {status:?}"
+        ))),
+    }
+}
+
+fn generation_exhausted() -> NodeError {
+    NodeError::NonRetryable("SchemeActor generation exhausted".into())
 }
 
 /// Explicit conversion between orchestration values and canonical Scheme
@@ -1818,6 +1757,152 @@ mod tests {
             capability_from_reference(&registry, &reference, HandleKind::Actor),
             Err(SchemeAdapterError::WrongCapability)
         ));
+    }
+
+    #[tokio::test]
+    async fn resident_queue_deadline_does_not_wait_for_cancel_lock() {
+        let (actor, _backend) = SchemeActor::start_local(
+            Default::default(),
+            "queue.ss",
+            "(import (rnrs) (parrot actor)) (define (handle-message msg) msg)",
+        )
+        .await
+        .unwrap();
+        let node = ResidentSchemeNode::new(actor);
+        let held = node.actor().lock().await;
+        let spec = node_spec();
+        let mut ctx = node_context();
+        ctx.deadline_unix_ms = Some(now_unix_ms() + 30);
+        let result = tokio::time::timeout(Duration::from_secs(1), node.execute(&spec, ctx))
+            .await
+            .expect("deadline waited for a busy actor")
+            .unwrap();
+        assert!(matches!(result, NodeOutcome::Unknown { .. }));
+        drop(held);
+        assert!(matches!(
+            node.execute(&spec, node_context()).await,
+            Ok(NodeOutcome::Completed { .. })
+        ));
+    }
+
+    const COUNTER: &str = "(import (rnrs) (parrot actor))
+        (define n 0)
+        (define (handle-message msg)
+          (set! n (+ n 1))
+          (if (equal? msg \"hold\") (let loop () (loop)) n))";
+
+    async fn counter_node() -> RestartableSchemeNode {
+        RestartableSchemeNode::start(
+            SchemeActorConfig {
+                slice: 64,
+                ..Default::default()
+            },
+            parrot_scheme::LocalActorBackend::new(),
+            "counter.ss",
+            COUNTER,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_resident_uses_actor_generation_and_never_wraps() {
+        let (actor, _backend) = SchemeActor::start_local(Default::default(), "shared.ss", COUNTER)
+            .await
+            .unwrap();
+        let first = ResidentSchemeNode::new(actor);
+        let second = ResidentSchemeNode::from_shared_actor(first.actor().clone());
+        let spec = node_spec();
+        for (expected, node) in [(1, &first), (2, &second), (3, &first)] {
+            assert!(matches!(
+                node.execute(&spec, node_context()).await,
+                Ok(NodeOutcome::Completed { output: OrchestrationValue::Integer(n), .. })
+                    if n == expected
+            ));
+        }
+        first.next_generation.store(u64::MAX, Ordering::Relaxed);
+        assert!(matches!(first.execute(&spec, node_context()).await,
+                         Err(NodeError::NonRetryable(message)) if message.contains("generation")));
+        assert_eq!(first.actor().lock().await.generation(), 3);
+        assert!(matches!(
+            second.execute(&spec, node_context()).await,
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::Integer(4),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn restartable_queue_cancellation_does_not_deliver_or_cancel_another_generation() {
+        let node = counter_node().await;
+        let spec = node_spec();
+        let cancel = CancellationHandle::new();
+        let held = node.actor.lock().await;
+        let mut waiting = node.execute_with_cancel(&spec, node_context(), &cancel);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), waiting).await,
+            Ok(Err(NodeError::Cancelled))
+        ));
+        drop(held);
+        assert!(matches!(
+            node.execute_with_cancel(&spec, node_context(), &cancel)
+                .await,
+            Err(NodeError::Cancelled)
+        ));
+        assert!(matches!(
+            node.execute(&spec, node_context()).await,
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::Integer(1),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn restartable_interrupted_delivery_retires_vm_until_explicit_restart() {
+        let node = counter_node().await;
+        let spec = node_spec();
+        for mode in ["drop", "cancel", "deadline"] {
+            let mut ctx = node_context();
+            ctx.input = OrchestrationValue::text("hold");
+            if mode == "deadline" {
+                ctx.deadline_unix_ms = Some(now_unix_ms() + 50);
+            }
+            let cancel = CancellationHandle::new();
+            let mut pending = node.execute_with_cancel(&spec, ctx, &cancel);
+            assert!(futures::poll!(&mut pending).is_pending());
+            assert!(node.actor.try_lock().is_err());
+            match mode {
+                "drop" => drop(pending),
+                "cancel" => {
+                    cancel.cancel();
+                    assert!(matches!(
+                        tokio::time::timeout(Duration::from_secs(1), pending).await,
+                        Ok(Err(NodeError::Cancelled))
+                    ));
+                }
+                _ => assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(1), pending).await,
+                    Ok(Ok(NodeOutcome::Unknown { .. }))
+                )),
+            }
+            assert!(!node.is_running().await, "{mode} kept a partial VM alive");
+            assert!(matches!(
+                node.execute(&spec, node_context()).await,
+                Ok(NodeOutcome::Unknown { .. })
+            ));
+            node.restart().await.unwrap();
+            assert!(matches!(
+                node.execute(&spec, node_context()).await,
+                Ok(NodeOutcome::Completed {
+                    output: OrchestrationValue::Integer(1),
+                    ..
+                })
+            ));
+        }
     }
 
     #[tokio::test]

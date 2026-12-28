@@ -151,6 +151,25 @@ pub struct SchemeActor {
     stopped: bool,
 }
 
+// The registry is lent to the VM for the duration of one invocation.
+// If its future is dropped at a yield or host await, neither the partial
+// interaction nor a fresh, empty registry may handle the next message.
+struct ResidentInvocation<'a> {
+    slot: &'a mut Option<Vm>,
+    context: Option<ActiveSliceContext>,
+}
+
+impl Drop for ResidentInvocation<'_> {
+    fn drop(&mut self) {
+        if let Some(mut context) = self.context.take() {
+            if let Some(mut vm) = self.slot.take() {
+                vm.cancel();
+            }
+            context.registry.retire_all();
+        }
+    }
+}
+
 impl SchemeActor {
     /// Spawn a resident Scheme Actor initialized with `script` (which may define
     /// `(actor-started!)`, `(handle-message msg)`, and `(actor-stopped!)`).
@@ -259,6 +278,11 @@ impl SchemeActor {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped || self.vm.is_none()
+    }
+
+    /// Last accepted command generation, including deliveries by other owners.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn is_procedure_bound(&mut self, name: &str) -> bool {
@@ -418,23 +442,30 @@ impl SchemeActor {
         let (tx, mut rx) = mpsc::channel(self.config.max_concurrent_outbound.max(1));
         let deadline = Instant::now() + self.config.default_timeout;
         let registry = std::mem::take(&mut self.registry);
-        let mut slice_ctx = Some(ActiveSliceContext {
-            self_path: self.config.path.clone(),
-            input,
-            sender,
-            reply_to,
-            trace_id,
-            capabilities: self.config.capabilities,
-            deadline,
-            explicit_reply: None,
-            registry,
-            pending_tx: tx,
-            counters: None,
-        });
+        let mut invocation = ResidentInvocation {
+            slot: &mut self.vm,
+            context: Some(ActiveSliceContext {
+                self_path: self.config.path.clone(),
+                input,
+                sender,
+                reply_to,
+                trace_id,
+                capabilities: self.config.capabilities,
+                deadline,
+                explicit_reply: None,
+                registry,
+                pending_tx: tx,
+                counters: None,
+            }),
+        };
+        let Some(vm) = invocation.slot.as_mut() else {
+            return Reply::state(self.generation, Status::Stopped);
+        };
+        let slice_ctx = &mut invocation.context;
 
         let result = loop {
             let step = {
-                let _guard = SliceGuard::enter(&mut slice_ctx);
+                let _guard = SliceGuard::enter(slice_ctx);
                 vm.run_slice(self.config.slice)
             };
             match step {
@@ -523,7 +554,9 @@ impl SchemeActor {
             }
         };
 
-        if let Some(ctx) = slice_ctx {
+        if !vm.is_running()
+            && let Some(ctx) = slice_ctx.take()
+        {
             self.registry = ctx.registry;
         }
         result
