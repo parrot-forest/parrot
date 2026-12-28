@@ -60,6 +60,12 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_operation_authorities (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  revision bigint not null check(revision>0), public_keys jsonb,
+  recorded_at timestamptz not null default clock_timestamp(),
+  primary key(application_id,runtime_id,tenant_id,revision)
+);
 create table if not exists orchestration_operation_receipts (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   step_id text not null, attempt bigint not null check(attempt>0), operation_id text not null,
@@ -827,7 +833,10 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, run_id).await?;
         let current = sqlx::query(
-            "select checkpoint_version, fencing_token, checkpoint->'events' as history from orchestration_runs
+            "select checkpoint_version, fencing_token, checkpoint->'events' as history,
+               exists(select from orchestration_operation_receipts
+                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4) as has_receipts
+             from orchestration_runs
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4 for update",
         )
         .bind(&self.namespace.application_id)
@@ -872,6 +881,17 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         let mut request = request.prepare()?;
+        let receipt_expiry = if current
+            .as_ref()
+            .map(|r| r.try_get::<bool, _>("has_receipts"))
+            .transpose()
+            .map_err(sql_error)?
+            .unwrap_or(false)
+        {
+            self.settlement_expiry(&mut tx, &request.checkpoint).await?
+        } else {
+            None
+        };
         self.consume_inputs(&mut tx, &request.checkpoint).await?;
         let run = request.checkpoint.run_id.clone();
         let run_id = run.as_str();
@@ -1001,6 +1021,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         self.publish_checkpoint(&mut tx, &request.checkpoint, &new_events)
             .await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
+        operation_receipts::check_expiry(&mut tx, receipt_expiry).await?;
         self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
             .await?;
         self.apply_control(signal.as_deref());
@@ -1080,6 +1101,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
                 return Err(DurableError::Fenced);
             }
         }
+        let receipt_expiry = self.settlement_expiry(&mut tx, &checkpoint).await?;
         self.consume_inputs(&mut tx, &checkpoint).await?;
         sqlx::query(
             "insert into orchestration_runs
@@ -1103,6 +1125,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .map_err(sql_error)?;
         let signal = self.settle_control(&mut tx, &checkpoint).await?;
         self.verify_run_lease(&mut tx, &run_id, Some(fence)).await?;
+        operation_receipts::check_expiry(&mut tx, receipt_expiry).await?;
         self.finish_write(tx, "save", &run_id, checkpoint.checkpoint_version)
             .await?;
         self.apply_control(signal.as_deref());
@@ -1160,6 +1183,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
             return Err(DurableError::Fenced);
         }
         let fence = sql_i64_u64(checkpoint.fencing_token, "checkpoint fencing token")?;
+        let receipt_expiry = self.settlement_expiry(&mut tx, &checkpoint).await?;
         self.consume_inputs(&mut tx, &checkpoint).await?;
         sqlx::query(
             "insert into orchestration_runs
@@ -1186,6 +1210,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         .map_err(sql_error)?;
         let signal = self.settle_control(&mut tx, &checkpoint).await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
+        operation_receipts::check_expiry(&mut tx, receipt_expiry).await?;
         self.finish_write(tx, "cas", run_id, checkpoint.checkpoint_version)
             .await?;
         self.apply_control(signal.as_deref());

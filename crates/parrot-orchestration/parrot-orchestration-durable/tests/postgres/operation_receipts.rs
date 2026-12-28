@@ -12,15 +12,14 @@ fn signer(seed: u8) -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
 }
 fn ledger(db: &PostgresAtomicDurableStore, seed: u8) -> Ledger {
+    Ledger::new(db.clone(), keys(seed)).unwrap()
+}
+fn keys(seed: u8) -> ExternalReceiptKeys {
     let public = |s| signer(s).public_key().as_ref().try_into().unwrap();
-    Ledger::new(
-        db.clone(),
-        ExternalReceiptKeys {
-            result: public(seed),
-            charge: public(2),
-        },
-    )
-    .unwrap()
+    ExternalReceiptKeys {
+        result: public(seed),
+        charge: public(2),
+    }
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -65,6 +64,9 @@ fn cost(n: u64) -> ResourceCost {
 struct Payment {
     ledger: Ledger,
     calls: AtomicUsize,
+    pause: std::sync::atomic::AtomicBool,
+    verified: Notify,
+    resume: Notify,
 }
 
 pub(super) fn queued_ledger(pool: sqlx::PgPool, ctx: &NodeContext) -> Ledger {
@@ -114,16 +116,36 @@ pub(super) async fn submit_after_crash(db: &PostgresAtomicDurableStore) {
 }
 #[async_trait::async_trait]
 impl NodeExecutor for Payment {
+    async fn confirm_resolution(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &str,
+        _: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.verified.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
+    }
     fn reservation(&self, _: &NodeSpec, _: &NodeContext) -> ResourceCost {
         cost(40)
     }
-    fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
-        Some("pay".into())
+    fn interrupted_operation_id(&self, n: &NodeSpec, _: &NodeContext) -> Option<String> {
+        Some(
+            if n.id == "step-b" {
+                "pay-second"
+            } else {
+                "pay"
+            }
+            .into(),
+        )
     }
-    async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+    async fn execute(&self, n: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(NodeOutcome::Unknown {
-            operation_id: "pay".into(),
+            operation_id: self.interrupted_operation_id(n, &ctx).unwrap(),
             reason: "lost reply".into(),
         })
     }
@@ -145,10 +167,7 @@ impl NodeExecutor for Payment {
 }
 async fn pending(db: &PostgresAtomicDurableStore) -> (Arc<Payment>, Key) {
     authorize(db, "tenant-a").await;
-    let pay = Arc::new(Payment {
-        ledger: ledger(db, 1),
-        calls: AtomicUsize::new(0),
-    });
+    let pay = payment(ledger(db, 1));
     let initial = supervisor(db, "tenant-a", "first", pay.clone()).await;
     let status = start(initial, "tenant-a", "run-1", 1).await;
     assert!(
@@ -161,6 +180,285 @@ async fn pending(db: &PostgresAtomicDurableStore) -> (Arc<Payment>, Key) {
     let cp = db.load("run-1").await.unwrap().unwrap();
     let a = &cp.active_nodes[0];
     (pay, Key::new(&a.node, &a.context, "pay").unwrap())
+}
+fn payment(ledger: Ledger) -> Arc<Payment> {
+    Arc::new(Payment {
+        ledger,
+        calls: AtomicUsize::new(0),
+        pause: Default::default(),
+        verified: Notify::new(),
+        resume: Notify::new(),
+    })
+}
+
+fn reissue(original: &Signed, seed: u8, revision: u64) -> Signed {
+    let signature = signer(seed)
+        .sign(&original.statement.signing_bytes_at(revision).unwrap())
+        .as_ref()
+        .to_vec();
+    Signed {
+        statement: original.statement.clone(),
+        signature,
+    }
+}
+
+#[tokio::test]
+async fn managed_rollover_rejects_stale_clients_and_legacy_signatures() {
+    let Some(db) = store().await else { return };
+    let (old, k) = pending(&db).await;
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let a = &cp.active_nodes[0];
+    let result = signed(&k, Fact::Completed(OrchestrationValue::text("paid")));
+    let charge = signed(&k, Fact::Charge(cost(7)));
+    old.ledger.record(&result).await.unwrap();
+    old.ledger.record(&charge).await.unwrap();
+    assert_eq!(Ledger::authority(&db).await.unwrap(), (0, None));
+    assert!(Ledger::managed(db.clone()).await.is_err());
+    assert!(Ledger::revise_authority(&db, 0, Some(keys(2)))
+        .await
+        .is_err());
+    let (l, r) = tokio::join!(
+        Ledger::revise_authority(&db, 0, Some(keys(3))),
+        Ledger::revise_authority(&db, 0, Some(keys(3)))
+    );
+    assert!(matches!(
+        (l, r),
+        (Ok(1), Err(DurableError::Conflict)) | (Err(DurableError::Conflict), Ok(1))
+    ));
+    assert!(matches!(
+        old.ledger.proof(&a.node, &a.context, "pay").await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        old.ledger.record(&result).await,
+        Err(DurableError::Fenced)
+    ));
+    let first = Ledger::managed(db.clone()).await.unwrap();
+    assert_eq!(first.revision(), 1);
+    assert!(first.record(&result).await.is_err());
+    let one = reissue(&result, 3, 1);
+    first.record(&one).await.unwrap();
+    assert!(first.proof(&a.node, &a.context, "pay").await.is_err());
+    first.record(&reissue(&charge, 2, 1)).await.unwrap();
+    assert!(matches!(
+        first.proof(&a.node, &a.context, "pay").await.unwrap(),
+        ResolutionProof::Metered { .. }
+    ));
+    assert_eq!(
+        Ledger::revise_authority(&db, 1, Some(keys(3)))
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(matches!(
+        first.record(&one).await,
+        Err(DurableError::Fenced)
+    ));
+    let second = Ledger::managed(db.clone()).await.unwrap();
+    assert!(second.record(&one).await.is_err());
+    assert!(second.proof(&a.node, &a.context, "pay").await.is_err());
+    second.record(&reissue(&result, 3, 2)).await.unwrap();
+    second.record(&reissue(&charge, 2, 2)).await.unwrap();
+    assert!(matches!(
+        second.proof(&a.node, &a.context, "pay").await.unwrap(),
+        ResolutionProof::Metered { .. }
+    ));
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+}
+
+#[tokio::test]
+async fn independent_revocation_between_proof_and_commit_blocks_settlement() {
+    const CHILD: &str = "PARROT_RECEIPT_REVOKE_APP";
+    if let Ok(app) = std::env::var(CHILD) {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let admin = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", "tenant-a", ""),
+        );
+        assert_eq!(Ledger::revise_authority(&admin, 1, None).await.unwrap(), 2);
+        return;
+    }
+    let Some(db) = store().await else { return };
+    let (original, k) = pending(&db).await;
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let a = &cp.active_nodes[0];
+    Ledger::revise_authority(&db, 0, Some(keys(1)))
+        .await
+        .unwrap();
+    let pay = payment(Ledger::managed(db.clone()).await.unwrap());
+    let result = signed(&k, Fact::Completed(OrchestrationValue::text("paid")));
+    let charge = signed(&k, Fact::Charge(cost(7)));
+    pay.ledger.record(&reissue(&result, 1, 1)).await.unwrap();
+    pay.ledger.record(&reissue(&charge, 2, 1)).await.unwrap();
+    let mut owner = (*supervisor(&db, "tenant-a", "revoke", pay.clone()).await)
+        .clone()
+        .with_recovery_window(1)
+        .unwrap();
+    pay.pause.store(true, Ordering::SeqCst);
+    let stop = CancellationHandle::new();
+    let revoke = async {
+        timeout(Duration::from_secs(4), pay.verified.notified())
+            .await
+            .unwrap();
+        let app = k.application.clone();
+        let result=tokio::task::spawn_blocking(move|| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","production::operation_receipts::independent_revocation_between_proof_and_commit_blocks_settlement","--nocapture"])
+            .env(CHILD,app).output().unwrap()).await.unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(Ledger::authority(&db).await.unwrap(), (2, None));
+        pay.resume.notify_one();
+    };
+    let (reports, _) = tokio::join!(owner.recover_page(&stop), revoke);
+    let reports = reports.unwrap();
+    assert!(
+        matches!(&reports[..],[r] if !matches!(r.status,RecoveryStatus::Completed(_))),
+        "{reports:?}"
+    );
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+    assert!(Ledger::managed(db.clone()).await.is_err());
+    assert!(matches!(
+        pay.ledger.proof(&a.node, &a.context, "pay").await,
+        Err(DurableError::Fenced)
+    ));
+    Ledger::revise_authority(&db, 2, Some(keys(1)))
+        .await
+        .unwrap();
+    let new = payment(Ledger::managed(db.clone()).await.unwrap());
+    assert!(new.ledger.proof(&a.node, &a.context, "pay").await.is_err());
+    new.ledger.record(&reissue(&result, 1, 3)).await.unwrap();
+    new.ledger.record(&reissue(&charge, 2, 3)).await.unwrap();
+    let mut current = (*supervisor(&db, "tenant-a", "fresh", new.clone()).await).clone();
+    let done = current.recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&done[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))),
+        "{done:?}"
+    );
+    assert_eq!(
+        db.load("run-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .admission
+            .unwrap()
+            .budget
+            .consumed_cost_micros,
+        7
+    );
+    assert_eq!(original.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pay.calls.load(Ordering::SeqCst) + new.calls.load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pending_sibling_retains_its_charge_during_managed_settlement() {
+    let Some(db) = store().await else { return };
+    authorize(&db, "tenant-a").await;
+    Ledger::revise_authority(&db, 0, Some(keys(1)))
+        .await
+        .unwrap();
+    let pay = payment(Ledger::managed(db.clone()).await.unwrap());
+    let owner = class_owner(&db, "tenant-a", pay.clone(), 2).await.unwrap();
+    let status = start(owner.clone(), "tenant-a", "run-1", 2).await;
+    assert!(
+        matches!(
+            status,
+            RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+        ),
+        "{status:?}"
+    );
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 2);
+    let mut later = None;
+    for a in &cp.active_nodes {
+        let op = pay.interrupted_operation_id(&a.node, &a.context).unwrap();
+        let key = Key::new(&a.node, &a.context, &op).unwrap();
+        let amount = if op == "pay" { 7 } else { 3 };
+        let statement = |fact| {
+            let mut s = signed(&key, fact).statement;
+            s.transaction = format!("txn-{op}");
+            s
+        };
+        let charge = statement(Fact::Charge(cost(amount)));
+        let output = statement(Fact::Completed(OrchestrationValue::text(&op)));
+        pay.ledger
+            .record(&reissue(&sign(charge, 2), 2, 1))
+            .await
+            .unwrap();
+        let result = reissue(&sign(output, 1), 1, 1);
+        if op == "pay" {
+            pay.ledger.record(&result).await.unwrap()
+        } else {
+            later = Some(result)
+        }
+    }
+    let mut owner = (*owner).clone().with_recovery_window(1).unwrap();
+    let stop = CancellationHandle::new();
+    let first = owner.recover_page(&stop).await.unwrap();
+    let middle = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(middle.active_nodes.len(), 1, "{first:?}");
+    assert_eq!(middle.active_nodes[0].node.id, "step-b");
+    assert_eq!(middle.admission.unwrap().budget.consumed_cost_micros, 47);
+    assert!(owner.recover_page(&stop).await.unwrap().is_empty());
+    pay.ledger.record(&later.unwrap()).await.unwrap();
+    let last = owner.recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&last[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))),
+        "{last:?}"
+    );
+    let end = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(end.admission.unwrap().budget.consumed_cost_micros, 10);
+    assert_eq!(pay.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn expiry_between_proof_and_commit_blocks_settlement() {
+    let Some(db) = store().await else { return };
+    let (pay, k) = pending(&db).await;
+    let mut owner = (*supervisor(&db, "tenant-a", "expiry", pay.clone()).await).clone();
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let mut statement = signed(&k, Fact::Completed(OrchestrationValue::text("paid"))).statement;
+    statement.expires_unix_ms = now() + 1000;
+    pay.ledger
+        .record(&sign(statement.clone(), 1))
+        .await
+        .unwrap();
+    pay.ledger
+        .record(&signed(&k, Fact::Charge(cost(7))))
+        .await
+        .unwrap();
+    pay.pause.store(true, Ordering::SeqCst);
+    let stop = CancellationHandle::new();
+    let delay = async {
+        timeout(Duration::from_secs(3), pay.verified.notified())
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(
+            statement.expires_unix_ms.saturating_sub(now()) + 20,
+        ))
+        .await;
+        pay.resume.notify_one();
+    };
+    let (reports, _) = tokio::join!(owner.recover_page(&stop), delay);
+    let reports = reports.unwrap();
+    assert!(
+        matches!(&reports[..],[r] if !matches!(r.status,RecoveryStatus::Completed(_))),
+        "{reports:?}"
+    );
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+    statement.expires_unix_ms = now() + 60_000;
+    pay.ledger.record(&sign(statement, 1)).await.unwrap();
+    let resumed = owner.recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&resumed[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))),
+        "{resumed:?}"
+    );
+    assert_eq!(pay.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

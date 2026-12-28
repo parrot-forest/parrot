@@ -5,6 +5,8 @@ use parrot_orchestration_runtime::{ActiveNodeOutcome, ResolutionProof, Resolutio
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+mod authority;
+pub(super) use authority::check_expiry;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationReceiptKey {
@@ -74,6 +76,11 @@ fn identifier(value: &str) -> bool {
 
 impl OperationStatement {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, DurableError> {
+        self.signing_bytes_at(0)
+    }
+
+    /// Version zero is reserved for existing locally pinned deployments.
+    pub fn signing_bytes_at(&self, revision: u64) -> Result<Vec<u8>, DurableError> {
         if !identifier(&self.transaction)
             || self.expires_unix_ms <= self.issued_unix_ms
             || self.expires_unix_ms - self.issued_unix_ms > 300_000
@@ -87,7 +94,11 @@ impl OperationStatement {
             OperationFact::Failed(code) if !identifier(code) => return Err(DurableError::Conflict),
             _ => {}
         }
-        serde_json::to_vec(&("parrot.operation-receipt.v1", self)).map_err(json_error)
+        if revision == 0 {
+            serde_json::to_vec(&("parrot.operation-receipt.v1", self)).map_err(json_error)
+        } else {
+            serde_json::to_vec(&("parrot.operation-receipt.v2", revision, self)).map_err(json_error)
+        }
     }
 }
 
@@ -101,6 +112,7 @@ pub struct SignedOperationFact {
 pub struct PostgresOperationReceipts {
     db: PostgresAtomicDurableStore,
     keys: ExternalReceiptKeys,
+    revision: u64,
 }
 
 impl PostgresOperationReceipts {
@@ -112,7 +124,11 @@ impl PostgresOperationReceipts {
         if keys.result == keys.charge || keys.result == [0; 32] || keys.charge == [0; 32] {
             return Err(DurableError::Conflict);
         }
-        Ok(Self { db, keys })
+        Ok(Self {
+            db,
+            keys,
+            revision: 0,
+        })
     }
 
     fn scope(&self, k: &OperationReceiptKey) -> Result<(), DurableError> {
@@ -142,7 +158,7 @@ impl PostgresOperationReceipts {
             self.keys.result
         };
         UnparsedPublicKey::new(&ED25519, public)
-            .verify(&s.signing_bytes()?, &proof.signature)
+            .verify(&s.signing_bytes_at(self.revision)?, &proof.signature)
             .map_err(|_| DurableError::Conflict)
     }
 
@@ -219,6 +235,7 @@ impl PostgresOperationReceipts {
         self.verify(k, incoming, charge)?;
         let mut tx = self.db.pool.begin().await.map_err(sql_error)?;
         self.db.lock_run(&mut tx, &k.run).await?;
+        self.require_current(&mut tx).await?;
         let (mut pair, _) = Self::read(&mut tx, k).await?;
         for prior in pair.iter().flatten() {
             if prior.statement.key != *k || prior.statement.transaction != s.transaction {
@@ -231,7 +248,8 @@ impl PostgresOperationReceipts {
                 return Ok(());
             }
             if previous.statement.fact != s.fact
-                || previous.statement.expires_unix_ms >= s.expires_unix_ms
+                || (previous.statement.expires_unix_ms >= s.expires_unix_ms
+                    && self.verify(k, previous, charge).is_ok())
             {
                 return Err(DurableError::Conflict);
             }
@@ -319,13 +337,18 @@ impl PostgresOperationReceipts {
         let key = OperationReceiptKey::new(node, ctx, operation)?;
         self.scope(&key)?;
         let mut tx = self.db.pool.begin().await.map_err(sql_error)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_error)?;
+        self.require_current(&mut tx).await?;
         let (pair, now) = Self::read(&mut tx, &key).await?;
-        tx.commit().await.map_err(sql_error)?;
         let [Some(result), Some(charge)] = pair else {
             return Ok(ResolutionProof::Pending);
         };
         self.verify(&key, &result, false)?;
         self.verify(&key, &charge, true)?;
+        tx.commit().await.map_err(sql_error)?;
         if result.statement.transaction != charge.statement.transaction {
             return Err(DurableError::Conflict);
         }
