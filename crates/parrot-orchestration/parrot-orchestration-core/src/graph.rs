@@ -203,6 +203,10 @@ pub enum FlowError {
     InvalidRetryEdge(String),
     #[error("cycles are not allowed")]
     Cycle,
+    #[error("cycle bypasses all declared loop headers")]
+    UnboundedLoop,
+    #[error("invalid or misplaced loop policy on node {0}")]
+    InvalidLoop(String),
     #[error("max steps must be non-zero")]
     ZeroStepBudget,
     #[error("max wall time must be non-zero")]
@@ -356,9 +360,7 @@ impl FlowDefinition {
                 return Err(FlowError::AmbiguousFailureRoute(transition.from.clone()));
             }
         }
-        if !self.policies.allow_cycles && has_cycle(&ids, &self.transitions) {
-            return Err(FlowError::Cycle);
-        }
+        self.validate_loops()?;
         let entries = self.entry_nodes();
         // A fully cyclic definition has no graph-theoretic zero-incoming
         // vertex. Runtime admission still requires an explicit entry node,
@@ -408,36 +410,6 @@ impl FlowDefinition {
     pub fn node(&self, id: &str) -> Option<&NodeSpec> {
         self.nodes.iter().find(|node| node.id == id)
     }
-}
-
-fn has_cycle(ids: &BTreeSet<&str>, edges: &[TransitionSpec]) -> bool {
-    fn visit(
-        id: &str,
-        edges: &[TransitionSpec],
-        visiting: &mut BTreeSet<String>,
-        visited: &mut BTreeSet<String>,
-    ) -> bool {
-        if visiting.contains(id) {
-            return true;
-        }
-        if visited.contains(id) {
-            return false;
-        }
-        visiting.insert(id.to_owned());
-        for edge in edges.iter().filter(|edge| edge.from == id) {
-            if visit(&edge.to, edges, visiting, visited) {
-                return true;
-            }
-        }
-        visiting.remove(id);
-        visited.insert(id.to_owned());
-        false
-    }
-
-    let mut visiting = BTreeSet::new();
-    let mut visited = BTreeSet::new();
-    ids.iter()
-        .any(|id| visit(id, edges, &mut visiting, &mut visited))
 }
 
 #[cfg(test)]
@@ -648,6 +620,14 @@ mod tests {
         );
         assert_eq!(cyclic.validate(), Err(FlowError::Cycle));
         cyclic.policies.allow_cycles = true;
+        assert_eq!(cyclic.validate(), Err(FlowError::UnboundedLoop));
+        cyclic.nodes[0] = node("a")
+            .with_loop_policy(crate::LoopPolicy {
+                max_iterations: 3,
+                counter_key: "visits".into(),
+                allow_reentry: false,
+            })
+            .unwrap();
         assert!(cyclic.validate().is_ok());
     }
 

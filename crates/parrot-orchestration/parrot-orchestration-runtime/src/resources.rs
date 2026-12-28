@@ -3,6 +3,8 @@ use super::*;
 /// Authority retained even at a pause boundary where there is no active node.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loops: Option<LoopState>,
     /// Unsettled child allocations keyed by the parent's unique step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_reservations: BTreeMap<String, (ResourceCost, u32)>,
@@ -285,6 +287,7 @@ impl RunBudget {
                 .saturating_add(self.start.elapsed().as_millis() as u64),
         );
         RunAdmission {
+            loops: None,
             deployment_digest: self.deployment_digest,
             pending_routes: None,
             child_reservations: self.child_reservations.clone(),

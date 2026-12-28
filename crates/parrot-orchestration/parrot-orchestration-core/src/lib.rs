@@ -7,6 +7,8 @@
 mod capability;
 mod event;
 mod graph;
+mod loops;
+pub use loops::LoopPolicy;
 mod retry;
 mod schema;
 mod schema_registry;

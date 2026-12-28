@@ -131,6 +131,8 @@ impl SchemeGraphHost {
     }
 
     /// Receives `(flow-id version ((node-id catalog-id) ...) ((from to [guard]) ...))`.
+    /// A loop-enabled host also accepts an explicit header binding
+    /// `(node-id catalog-id "loop" counter-key max-iterations allow-reentry?)`.
     /// Repeating the same graph is idempotent. A changed graph needs a new version.
     pub fn bind_deploy(self: &Arc<Self>, registry: &mut Registry, key: &str) -> Result<()> {
         let host = self.clone();
@@ -231,7 +233,7 @@ impl SchemeGraphHost {
             ..template.clone()
         };
         for node in nodes {
-            let [id, binding] = list(node)? else {
+            let [id, binding, options @ ..] = list(node)? else {
                 return Err(Error::InvalidValue);
             };
             let mut spec = template
@@ -246,6 +248,37 @@ impl SchemeGraphHost {
                 return Err(Error::Denied);
             }
             spec.id = identifier(id)?.to_owned();
+            match options {
+                [] => {}
+                [Datum::String(tag), key, max, Datum::Boolean(reentry)] if tag == "loop" => {
+                    if !template.policies.allow_cycles {
+                        return Err(Error::Denied);
+                    }
+                    let policy = parrot_orchestration_core::LoopPolicy {
+                        counter_key: identifier(key)?.into(),
+                        max_iterations: u32::try_from(natural(max)?)
+                            .map_err(|_| Error::InvalidValue)?,
+                        allow_reentry: *reentry,
+                    };
+                    if policy.max_iterations > self.budget.steps_remaining()
+                        || policy.max_iterations > template.policies.max_steps
+                        || spec
+                            .loop_policy()
+                            .map_err(|_| Error::InvalidValue)?
+                            .is_some_and(|cap| {
+                                policy.max_iterations > cap.max_iterations
+                                    || policy.counter_key != cap.counter_key
+                                    || (policy.allow_reentry && !cap.allow_reentry)
+                            })
+                    {
+                        return Err(Error::Denied);
+                    }
+                    spec = spec
+                        .with_loop_policy(policy)
+                        .map_err(|_| Error::InvalidValue)?;
+                }
+                _ => return Err(Error::InvalidValue),
+            }
             flow.nodes.push(spec);
         }
         for edge in edges {

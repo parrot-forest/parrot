@@ -806,6 +806,117 @@ async fn durable_catalog_lost_ack_corruption_and_revocation() {
 }
 
 #[tokio::test]
+async fn scheme_loop_header_obeys_host_budget_and_exits() {
+    use parrot_orchestration_core::{NodeContext, NodeOutcome, OrchestrationValue as V};
+    use parrot_orchestration_runtime::NodeError;
+    use parrot_orchestration_scheme_adapter::SchemeGraphHost;
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    #[async_trait]
+    impl NodeExecutor for Count {
+        async fn execute(&self, node: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            let done = node.id == "repeat" && self.0.fetch_add(1, Ordering::SeqCst) > 0;
+            Ok(NodeOutcome::Completed {
+                output: V::text(if done { "done" } else { "next" }),
+                state_patch: None,
+            })
+        }
+    }
+    let counter = Arc::new(Count::default());
+    let mut template = runtime(counter.clone()).flow().clone();
+    template.policies.allow_cycles = true;
+    let runner = InlineRuntime::new(
+        "scheme-consumer",
+        "shared-scheme-runtime",
+        template,
+        NodeRegistry::default().with_executor("scheme.node", counter.clone()),
+    )
+    .unwrap();
+    let host = Arc::new(
+        SchemeGraphHost::new(
+            "shop",
+            "operator",
+            runner,
+            BudgetSnapshot::new(8, 3000),
+            CapabilitySet::default(),
+            1,
+        )
+        .unwrap(),
+    );
+    let mut registry = Registry::new();
+    host.bind_deploy(&mut registry, "graph.deploy/v1").unwrap();
+    host.bind_operation(&mut registry, "graph.start/v1", SchemeOperation::Start)
+        .unwrap();
+    host.bind_operation(&mut registry, "graph.inspect/v1", SchemeOperation::Inspect)
+        .unwrap();
+    registry
+        .scheme(
+            "test.deploy/v1",
+            &["graph.deploy/v1"],
+            r#"
+        (import (rnrs) (parrot actor) (parrot component))
+        (component-call "graph.deploy/v1"
+            '("cycle" 1 (("source" "scheme") ("repeat" "scheme" "loop" "visits" 2 #f))
+               (("source" "repeat") ("repeat" "repeat" "equals" "next"))))"#,
+        )
+        .unwrap();
+    let service = registry
+        .for_tenant_with_options(
+            "shop",
+            parrot_scheme::HostOptions::default()
+                .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let ctx = service
+        .scope(
+            &[
+                "graph.deploy/v1",
+                "test.deploy/v1",
+                "graph.start/v1",
+                "graph.inspect/v1",
+            ],
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap();
+    for options in ["", r#""loop" "visits" 0 #f"#, r#""loop" "visits" 9 #f"#] {
+        let definition =
+            format!(r#"("bad" 1 (("a" "scheme") ("b" "scheme" {options})) (("a" "b") ("b" "b")))"#);
+        assert!(ctx
+            .invoke("graph.deploy/v1", args(&definition))
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        ctx.invoke("test.deploy/v1", Datum::Boolean(false))
+            .await
+            .unwrap(),
+        Datum::Boolean(true)
+    );
+    assert_eq!(
+        ctx.invoke(
+            "graph.start/v1",
+            args(r#"("cycle" 1 "order" "order" "start")"#)
+        )
+        .await
+        .unwrap(),
+        Datum::String("accepted".into())
+    );
+    let query = args(r#"("cycle" 1 "order")"#);
+    let expected = args(r#"("completed" "done" ())"#);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if ctx.invoke("graph.inspect/v1", query.clone()).await.ok() == Some(expected.clone()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn scheme_routes_state_event_and_failure_in_one_graph() {
     use parrot_orchestration_core::{NodeContext, NodeFailure, NodeOutcome, StatePatch};
     use parrot_orchestration_runtime::{AcceptedInput, NodeError};

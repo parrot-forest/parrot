@@ -20,6 +20,7 @@ fn rank(priority: Option<u32>) -> OptionRank {
 }
 
 pub(super) struct PendingInputs {
+    pub loops: loops::LoopTracker,
     pub values: BTreeMap<String, Vec<OrchestrationValue>>,
     pub routes: Option<BTreeMap<String, Vec<PendingRoute>>>,
 }
@@ -29,30 +30,33 @@ impl PendingInputs {
         flow: &FlowDefinition,
         input: &OrchestrationValue,
         saved: Option<&RunCheckpoint>,
-    ) -> Self {
+    ) -> Result<Self, RuntimeError> {
+        let loops = loops::LoopTracker::new(flow, saved)?;
         if let Some(cp) = saved {
-            return Self {
+            return Ok(Self {
+                loops,
                 values: cp.pending.clone(),
                 routes: cp.admission.as_ref().and_then(|a| a.pending_routes.clone()),
-            };
+            });
         }
-        Self {
+        let ranked =
+            loops.state.is_some() || flow.transitions.iter().any(|e| e.priority().is_some());
+        Ok(Self {
+            loops,
             values: flow
                 .entry_nodes()
                 .into_iter()
                 .map(|entry| (entry.id.clone(), vec![input.clone()]))
                 .collect(),
-            routes: flow
-                .transitions
-                .iter()
-                .any(|e| e.priority().is_some())
-                .then(BTreeMap::new),
-        }
+            routes: ranked.then(BTreeMap::new),
+        })
     }
 
     pub fn validate(cp: &RunCheckpoint, flow: &FlowDefinition) -> Result<(), RuntimeError> {
         let invalid = || RuntimeError::InvalidInput("checkpoint pending route mismatch".into());
-        let ranked = flow.transitions.iter().any(|e| e.priority().is_some());
+        let loops = loops::LoopTracker::new(flow, Some(cp))?;
+        let ranked =
+            loops.state.is_some() || flow.transitions.iter().any(|e| e.priority().is_some());
         let routes = cp
             .admission
             .as_ref()

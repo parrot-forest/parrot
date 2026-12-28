@@ -19,9 +19,11 @@ pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
 pub use commit::OutboxProjection;
 use commit::{CheckpointWriter, RunEvents};
+mod loops;
 mod resources;
 mod retry;
 mod scheduling;
+pub use loops::LoopState;
 pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
 use resources::{RunBudget, WaveBudget};
@@ -563,14 +565,18 @@ impl CheckpointStatus {
                 "node_timeout" => RuntimeError::NodeTimeout {
                     node: node_id.clone(),
                 },
-                "bytes" | "external_calls" | "cost_micros" => RuntimeError::ResourceExhausted {
-                    node: node_id.clone(),
-                    resource: match error.code.as_str() {
-                        "bytes" => "bytes",
-                        "external_calls" => "external_calls",
-                        _ => "cost_micros",
-                    },
-                },
+                "bytes" | "external_calls" | "cost_micros" | "loop_iterations" | "loop_reentry" => {
+                    RuntimeError::ResourceExhausted {
+                        node: node_id.clone(),
+                        resource: match error.code.as_str() {
+                            "bytes" => "bytes",
+                            "external_calls" => "external_calls",
+                            "loop_iterations" => "loop_iterations",
+                            "loop_reentry" => "loop_reentry",
+                            _ => "cost_micros",
+                        },
+                    }
+                }
                 _ => RuntimeError::NodeFailed {
                     node: node_id.clone(),
                     message: error.message.clone(),
@@ -2571,6 +2577,7 @@ fn make_checkpoint(
 ) -> RunCheckpoint {
     let mut snapshot = admission.checkpoint(steps);
     snapshot.pending_routes.clone_from(&pending.routes);
+    snapshot.loops.clone_from(&pending.loops.state);
     snapshot
         .child_reservations
         .retain(|step, _| active_nodes.iter().any(|a| &a.context.step_id == step));
@@ -5274,7 +5281,7 @@ impl InlineRuntime {
                 .child_reservations
                 .clone_from(&saved.child_reservations);
         }
-        let mut pending = PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref());
+        let mut pending = PendingInputs::new(&self.flow, &input, initial_checkpoint.as_ref())?;
         let mut state = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.state.clone())
@@ -5895,7 +5902,7 @@ impl InlineRuntime {
                     }
                 }
                 let (mut ready, skipped) = self.ready_nodes(
-                    &pending.values,
+                    &pending,
                     &completed_nodes,
                     parallel || pending.routes.is_some(),
                 );
@@ -5934,13 +5941,16 @@ impl InlineRuntime {
                     }
                     continue;
                 }
-                if let Err(error) = self.check_limits(
-                    &run_id,
-                    cancellation,
-                    deadline,
-                    max_steps.saturating_sub(steps),
-                    ready.len(),
-                ) {
+                if let Err(error) = self
+                    .check_limits(
+                        &run_id,
+                        cancellation,
+                        deadline,
+                        max_steps.saturating_sub(steps),
+                        ready.len(),
+                    )
+                    .and_then(|()| pending.loops.reserve(&ready, pending.routes.as_ref()))
+                {
                     if matches!(error, RuntimeError::Cancelled(_)) {
                         self.record(
                             &mut events,
@@ -7146,15 +7156,19 @@ impl InlineRuntime {
 
     fn ready_nodes(
         &self,
-        pending: &BTreeMap<String, Vec<OrchestrationValue>>,
+        inputs: &PendingInputs,
         completed: &BTreeSet<String>,
         parallel: bool,
     ) -> (Vec<String>, Vec<String>) {
+        let pending = &inputs.values;
         if self.flow.policies.allow_cycles {
             let mut ready = Vec::new();
             for node_id in pending.keys() {
                 let blocked = self.flow.transitions.iter().any(|edge| {
-                    edge.to == *node_id && edge.from != *node_id && pending.contains_key(&edge.from)
+                    edge.to == *node_id
+                        && edge.from != *node_id
+                        && pending.contains_key(&edge.from)
+                        && !inputs.loops.internal(node_id, &edge.from)
                 });
                 if !blocked {
                     ready.push(node_id.clone());
@@ -9963,6 +9977,13 @@ mod tests {
             ],
         );
         definition.policies.allow_cycles = true;
+        definition.nodes[1] = node("loop")
+            .with_loop_policy(parrot_orchestration_core::LoopPolicy {
+                counter_key: "visits".into(),
+                max_iterations: 5,
+                allow_reentry: false,
+            })
+            .unwrap();
         definition.policies.max_steps = 3;
         let runtime = InlineRuntime::new(
             "app",
