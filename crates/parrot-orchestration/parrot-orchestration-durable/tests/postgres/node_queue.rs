@@ -64,6 +64,7 @@ impl NodeExecutor for ReceiptNode {
         }
         if self.measured {
             return Ok(operation_receipts::queued_ledger(self.pool.clone(), ctx)
+                .await
                 .recover_attempt(n, ctx, &format!("payment-{}", n.id))
                 .await
                 .unwrap());
@@ -94,6 +95,7 @@ impl NodeExecutor for ReceiptNode {
             return Ok(ResolutionProof::External);
         }
         Ok(operation_receipts::queued_ledger(self.pool.clone(), ctx)
+            .await
             .proof(node, ctx, operation)
             .await
             .unwrap())
@@ -116,15 +118,15 @@ impl OutboxProjection for ExitOnCommit {
 
 #[tokio::test]
 async fn node_queue_process_recovery() {
-    process_recovery(false).await
+    process_recovery(false, false).await
 }
 
 #[tokio::test]
 async fn bounded_process_recovery() {
-    process_recovery(true).await
+    process_recovery(true, false).await
 }
 
-async fn process_recovery(bounded: bool) {
+pub(super) async fn process_recovery(bounded: bool, pull: bool) {
     const CHILD: &str = "PARROT_DISPATCH_QUEUE_CRASH";
     let tenant = "tenant-a";
     if let Ok(app) = std::env::var(CHILD) {
@@ -151,6 +153,9 @@ async fn process_recovery(bounded: bool) {
         );
     }
     for exit in [81, 82, 83, 84, 85] {
+        if pull && exit != 81 {
+            continue;
+        }
         let Some(db) = store().await else { return };
         let app = &db.namespace().application_id;
         let mut tx = db.pool().begin().await.unwrap();
@@ -282,10 +287,21 @@ async fn process_recovery(bounded: bool) {
             .unwrap())
             .clone();
             if bounded {
-                operation_receipts::submit_after_crash(&db).await;
                 next = next.with_recovery_window(1).unwrap();
             }
-            report = next.recover_page(&stop).await.unwrap().pop().unwrap();
+            if pull {
+                #[cfg(feature = "receipt-http")]
+                {
+                    report = operation_receipts::lookup::pull_after_crash(&db, next, &stop).await;
+                }
+                #[cfg(not(feature = "receipt-http"))]
+                unreachable!();
+            } else {
+                if bounded {
+                    operation_receipts::submit_after_crash(&db).await;
+                }
+                report = next.recover_page(&stop).await.unwrap().pop().unwrap();
+            }
         }
         assert!(
             matches!(&report.status,RecoveryStatus::Completed(r) if r.steps==2),

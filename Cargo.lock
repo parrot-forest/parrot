@@ -2555,6 +2555,7 @@ dependencies = [
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
  "parrot-workflow-runtime",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",

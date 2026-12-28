@@ -7,6 +7,9 @@ use parrot_orchestration_durable::postgres::{
 use parrot_orchestration_runtime::{ResolutionProof, ResourceCost};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "receipt-http")]
+#[path = "operation_lookup.rs"]
+pub(super) mod lookup;
 
 fn signer(seed: u8) -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
@@ -69,19 +72,21 @@ struct Payment {
     resume: Notify,
 }
 
-pub(super) fn queued_ledger(pool: sqlx::PgPool, ctx: &NodeContext) -> Ledger {
-    ledger(
-        &PostgresAtomicDurableStore::new(
-            pool,
-            DurableNamespace::new(
-                &ctx.application_id,
-                &ctx.runtime_id,
-                &ctx.tenant_id,
-                &ctx.run_id,
-            ),
+pub(super) async fn queued_ledger(pool: sqlx::PgPool, ctx: &NodeContext) -> Ledger {
+    let db = PostgresAtomicDurableStore::new(
+        pool,
+        DurableNamespace::new(
+            &ctx.application_id,
+            &ctx.runtime_id,
+            &ctx.tenant_id,
+            &ctx.run_id,
         ),
-        1,
-    )
+    );
+    if Ledger::authority(&db).await.unwrap().0 > 0 {
+        Ledger::managed(db).await.unwrap()
+    } else {
+        ledger(&db, 1)
+    }
 }
 
 pub(super) async fn submit_after_crash(db: &PostgresAtomicDurableStore) {

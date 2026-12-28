@@ -58,6 +58,7 @@ pub struct PostgresRunSupervisor {
     recovery_page_size: Option<usize>,
     after_child: (String, String),
     receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
+    operation_routes: Vec<operation_receipts::Route>,
     bound_run: Option<String>,
 }
 
@@ -119,6 +120,7 @@ impl PostgresRunSupervisor {
             recovery_page_size: None,
             after_child: Default::default(),
             receipt_lookup: None,
+            operation_routes: Vec::new(),
             bound_run: None,
         })
     }
@@ -202,6 +204,35 @@ impl PostgresRunSupervisor {
             return Err(DurableError::Conflict);
         }
         self.receipt_lookup = Some((source, timeout));
+        Ok(self)
+    }
+
+    /// Poll signed business and billing facts for this exact executor contract.
+    /// Requires managed authorities and a NodeExecutor that reads their proof.
+    pub fn with_operation_receipt_lookup(
+        mut self,
+        kind: &str,
+        version: &str,
+        source: Arc<dyn OperationReceiptLookup>,
+        timeout: Duration,
+    ) -> Result<Self, DurableError> {
+        if self.production.is_none()
+            || timeout.is_zero()
+            || kind.trim().is_empty()
+            || version.trim().is_empty()
+            || self
+                .operation_routes
+                .iter()
+                .any(|r| r.kind == kind && r.version == version)
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.operation_routes.push(operation_receipts::Route {
+            kind: kind.into(),
+            version: version.into(),
+            source,
+            timeout,
+        });
         Ok(self)
     }
 
@@ -360,6 +391,12 @@ impl PostgresRunSupervisor {
                       and o.step_id=a#>>'{context,step_id}' and o.attempt::text=a#>>'{context,attempt}'
                       and o.operation_id=a#>>'{outcome,Unknown,operation_id}'
                       and o.result is not null and o.charge is not null))
+                  or (cardinality($14::text[])>0 and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
+                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                       join unnest($14::text[],$15::text[]) route(kind,version)
+                         on route.kind=a#>>'{node,kind}' and route.version=a#>>'{node,version}'
+                       where a->'outcome' ? 'Unknown'
+                         and r.checkpoint->'admission'->'operations'->(a#>>'{context,step_id}') ? 'reservation'))
                   or ($10::boolean and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
                     and exists(select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
                       where a#>>'{node,kind}'=$11 and a->'outcome' ? 'Unknown'))
@@ -390,6 +427,8 @@ impl PostgresRunSupervisor {
             .bind(self.bound_run.as_deref())
             .bind(self.receipt_lookup.is_some()).bind(parrot_workflow_core::SUBFLOW)
             .bind(parrot_workflow_core::TIMER).bind(parrot_workflow_core::WAIT_EVENT)
+            .bind(self.operation_routes.iter().map(|r|r.kind.as_str()).collect::<Vec<_>>())
+            .bind(self.operation_routes.iter().map(|r|r.version.as_str()).collect::<Vec<_>>())
             .fetch_all(&self.pool).await.map_err(sql_error)?;
         let last_page = candidates.len() < self.policy.page_size as usize;
         let mut reports = Vec::with_capacity(candidates.len());
@@ -819,6 +858,34 @@ impl PostgresRunSupervisor {
                 fencing_token: fence,
                 ..Default::default()
             };
+            let mut lookup_error = None;
+            if matches!(action, Action::Recover)
+                && !self.operation_routes.is_empty()
+                && matches!(
+                    cp.status,
+                    CheckpointStatus::InFlight { .. }
+                        | CheckpointStatus::Waiting { .. }
+                        | CheckpointStatus::Unknown { .. }
+                )
+            {
+                if let Err(error) = PostgresOperationReceipts::lookup_missing(
+                    &db,
+                    &cp,
+                    &self.operation_routes,
+                    fence,
+                    stop,
+                )
+                .await
+                {
+                    if matches!(cp.status, CheckpointStatus::InFlight { .. }) {
+                        return RecoveryStatus::Storage(error);
+                    }
+                    lookup_error = Some(error);
+                }
+                if stop.is_cancelled() {
+                    return RecoveryStatus::Stopped;
+                }
+            }
             if matches!(action, Action::Recover)
                 && matches!(
                     cp.status,
@@ -833,7 +900,6 @@ impl PostgresRunSupervisor {
                     },
                     None => None,
                 };
-                let mut lookup_error = None;
                 if let Some((source, timeout)) = lookup {
                     let workflow = match PostgresWorkflowStore::new((*db).clone()) {
                         Ok(store) => store.with_schemas(runtime.schema_registry()),

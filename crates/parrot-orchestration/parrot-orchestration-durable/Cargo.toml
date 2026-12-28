@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 description = "File-backed durable stores for Parrot orchestration"
 
 [dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"], optional = true }
 async-trait = { workspace = true }
 futures = { workspace = true, optional = true }
 libc = "0.2"
@@ -22,6 +23,7 @@ uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 
 [features]
+receipt-http = ["postgres", "dep:reqwest"]
 default = []
 postgres = ["dep:sqlx", "dep:ring", "dep:futures", "serde_json/float_roundtrip"]
 

@@ -6,7 +6,14 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 mod authority;
+mod lookup;
+pub(super) use lookup::Route;
+pub use lookup::{OperationReceiptLookup, OperationReceiptQuery};
+#[cfg(feature = "receipt-http")]
+mod http;
 pub(super) use authority::check_expiry;
+#[cfg(feature = "receipt-http")]
+pub use http::HttpOperationReceiptLookup;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationReceiptKey {
@@ -228,6 +235,14 @@ impl PostgresOperationReceipts {
     /// Record one signed fact. Only the two authorities may renew an expired
     /// fact, and the transaction identity and business data must stay identical.
     pub async fn record(&self, incoming: &SignedOperationFact) -> Result<(), DurableError> {
+        self.record_inner(incoming, None).await
+    }
+
+    async fn record_inner(
+        &self,
+        incoming: &SignedOperationFact,
+        fence: Option<u64>,
+    ) -> Result<(), DurableError> {
         let s = &incoming.statement;
         let k = &s.key;
         self.scope(k)?;
@@ -288,6 +303,11 @@ impl PostgresOperationReceipts {
         .rows_affected();
         if n != 1 {
             return Err(DurableError::Conflict);
+        }
+        if let Some(token) = fence {
+            self.db
+                .verify_run_lease(&mut tx, &k.run, Some(sql_i64_u64(token, "lease")?))
+                .await?;
         }
         self.db
             .finish_write(tx, "operation-receipt", &k.operation, u64::from(k.attempt))
