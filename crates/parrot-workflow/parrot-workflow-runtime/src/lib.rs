@@ -926,6 +926,26 @@ impl NodeExecutor for HumanTaskNode {
                 Some(existing) => existing,
                 None => store.create(record).await.map_err(NodeError::Failed)?,
             };
+            // A shared store may index tasks by task_id alone. Check the
+            // binding before exposing even a cancellation or expiry.
+            if record.task_id != task_id
+                || record.tenant_id != context.tenant_id
+                || record.run_id != context.run_id
+                || record.input != context.input
+            {
+                return Err(NodeError::NonRetryable(
+                    "human task does not belong to this request".into(),
+                ));
+            }
+            let decided = matches!(
+                record.status,
+                HumanTaskStatus::Approved | HumanTaskStatus::Rejected
+            );
+            if decided != record.result.is_some() {
+                return Err(NodeError::NonRetryable(
+                    "human task status and result disagree".into(),
+                ));
+            }
             if record.status == HumanTaskStatus::Cancelled {
                 return Ok(NodeOutcome::Cancelled);
             }
@@ -939,6 +959,9 @@ impl NodeExecutor for HumanTaskNode {
                 ));
             }
             if let Some(result) = record.result {
+                node.output_schema.validate(&result).map_err(|error| {
+                    NodeError::NonRetryable(format!("invalid human task result: {error}"))
+                })?;
                 return Ok(NodeOutcome::Completed {
                     output: result,
                     state_patch: None,
@@ -2421,6 +2444,77 @@ mod tests {
     }
 
     #[tokio_orchestration::test]
+    async fn human_task_recovery_rejects_foreign_and_inconsistent_results() {
+        use parrot_workflow_core::MemoryHumanTaskStore;
+        let spec = node("approval", HUMAN_TASK, OrchestrationValue::Null);
+        let context = wait_context();
+        let approved = HumanTaskRecord {
+            task_id: "approval".into(),
+            run_id: context.run_id.clone(),
+            tenant_id: context.tenant_id.clone(),
+            assignee: "alice".into(),
+            candidate_groups: vec![],
+            title: "approval".into(),
+            input: context.input.clone(),
+            status: HumanTaskStatus::Approved,
+            due_unix_ms: None,
+            version: 1,
+            result: Some(OrchestrationValue::text("confidential")),
+        };
+        for (case, record) in [
+            (
+                "tenant",
+                HumanTaskRecord {
+                    tenant_id: "foreign".into(),
+                    ..approved.clone()
+                },
+            ),
+            (
+                "run",
+                HumanTaskRecord {
+                    run_id: "other".into(),
+                    ..approved.clone()
+                },
+            ),
+            (
+                "input",
+                HumanTaskRecord {
+                    input: OrchestrationValue::Integer(42),
+                    ..approved.clone()
+                },
+            ),
+            (
+                "pending",
+                HumanTaskRecord {
+                    status: HumanTaskStatus::Created,
+                    ..approved.clone()
+                },
+            ),
+            (
+                "missing result",
+                HumanTaskRecord {
+                    result: None,
+                    ..approved
+                },
+            ),
+        ] {
+            let store = Arc::new(MemoryHumanTaskStore::default());
+            store.create(record).await.unwrap();
+            let human = HumanTaskNode {
+                task_id: "approval".into(),
+                store: Some(store),
+            };
+            assert!(
+                matches!(
+                    human.execute(&spec, context.clone()).await,
+                    Err(NodeError::NonRetryable(_))
+                ),
+                "accepted mismatched {case}"
+            );
+        }
+    }
+
+    #[tokio_orchestration::test]
     async fn waiting_nodes_claim_inbox_events_and_human_task_results() {
         let context = wait_context();
         let inbox = Arc::new(parrot_workflow_core::MemoryExternalEventInbox::default());
@@ -2478,8 +2572,15 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            human.execute(&task, context).await.unwrap(),
+            human.execute(&task, context.clone()).await.unwrap(),
             NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("approved")
+        ));
+        let mut incompatible = task;
+        incompatible.output_schema =
+            SchemaDescriptor::native("approval", 1, SchemaKind::Bool).unwrap();
+        assert!(matches!(
+            human.execute(&incompatible, context).await,
+            Err(NodeError::NonRetryable(_))
         ));
     }
 
