@@ -69,7 +69,49 @@ pub enum ValueError {
     MediaSource,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Numeric {
+    Integer(i128),
+    Float(f64),
+}
+
+impl Numeric {
+    pub(crate) fn from_json(value: &serde_json::Value) -> Option<Self> {
+        value
+            .as_i64()
+            .map(|i| Self::Integer(i.into()))
+            .or_else(|| value.as_u64().map(|i| Self::Integer(i.into())))
+            .or_else(|| value.as_f64().filter(|v| v.is_finite()).map(Self::Float))
+    }
+
+    pub(crate) fn compare(self, other: Self) -> std::cmp::Ordering {
+        use Numeric::{Float, Integer};
+        match (self, other) {
+            (Integer(i), Integer(j)) => i.cmp(&j),
+            (Float(x), Float(y)) => x.partial_cmp(&y).expect("finite numbers"),
+            // Only i64 and u64 integers enter here. Even a saturating cast of a
+            // very large float to i128 remains strictly beyond their range.
+            (Integer(i), Float(f)) => i
+                .cmp(&(f as i128))
+                .then_with(|| 0.0_f64.partial_cmp(&f.fract()).expect("finite fraction")),
+            (Float(_), Integer(_)) => other.compare(self).reverse(),
+        }
+    }
+}
+
 impl OrchestrationValue {
+    pub(crate) fn numeric(&self) -> Option<Numeric> {
+        match self {
+            Self::Integer(i) => Some(Numeric::Integer((*i).into())),
+            Self::Number(n) if n.is_finite() => Some(Numeric::Float(*n)),
+            _ => None,
+        }
+    }
+
+    /// Order finite numbers without rounding large integers to f64.
+    pub fn numeric_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.numeric()?.compare(other.numeric()?))
+    }
     pub(crate) fn valid_pointer(path: &str) -> bool {
         if path.is_empty() {
             return true;

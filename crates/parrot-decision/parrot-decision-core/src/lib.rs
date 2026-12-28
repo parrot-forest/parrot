@@ -332,7 +332,7 @@ impl DecisionInput {
         strategy: ConflictStrategy,
     ) -> Result<String, DecisionError> {
         canonical_digest(&(
-            "parrot.decision.cache.v2",
+            "parrot.decision.cache.v3",
             policy_digest,
             strategy,
             &self.digest,
@@ -2716,7 +2716,8 @@ impl RuleSet {
                 0,
                 &mut remaining_nodes,
                 max_predicate_depth,
-            )? {
+            )? == Some(true)
+            {
                 matched.push(RuleMatch {
                     rule_id: rule.id.clone(),
                     priority: rule.priority,
@@ -2959,93 +2960,100 @@ fn select_override_output(
         .unwrap_or_else(|| default_output.clone())
 }
 
+/// A missing fact or unsupported ordering is not a negative answer.
+/// Only True selects a rule. Use Exists for explicit absence checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredicateTruth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Predicate {
+    pub fn evaluate_truth(
+        &self,
+        input: &OrchestrationValue,
+        max_nodes: usize,
+        max_depth: usize,
+    ) -> Result<PredicateTruth, DecisionError> {
+        let mut remaining = max_nodes;
+        Ok(
+            match predicate_matches_budget(self, input, 0, &mut remaining, max_depth)? {
+                Some(true) => PredicateTruth::True,
+                Some(false) => PredicateTruth::False,
+                None => PredicateTruth::Unknown,
+            },
+        )
+    }
+}
+
 fn predicate_matches_budget(
     predicate: &Predicate,
     input: &OrchestrationValue,
     depth: usize,
     remaining_nodes: &mut usize,
     max_depth: usize,
-) -> Result<bool, DecisionError> {
+) -> Result<Option<bool>, DecisionError> {
     if depth > max_depth || *remaining_nodes == 0 {
         return Err(DecisionError::PredicateBudgetExceeded);
     }
     *remaining_nodes -= 1;
+    let mut child =
+        |p: &Predicate| predicate_matches_budget(p, input, depth + 1, remaining_nodes, max_depth);
     Ok(match predicate {
-        Predicate::Always => true,
-        Predicate::Equals { path, value } => value_at_path(input, path) == Some(value),
+        Predicate::Always => Some(true),
+        Predicate::Equals { path, value } => value_at_path(input, path).map(|v| v == value),
         Predicate::LessThan { path, value } => value_at_path(input, path)
-            .zip(Some(value))
-            .is_some_and(|(left, right)| {
-                compare_values(left, right).is_some_and(|ordering| ordering.is_lt())
-            }),
+            .and_then(|v| compare_values(v, value))
+            .map(|order| order.is_lt()),
         Predicate::GreaterThan { path, value } => value_at_path(input, path)
-            .zip(Some(value))
-            .is_some_and(|(left, right)| {
-                compare_values(left, right).is_some_and(|ordering| ordering.is_gt())
-            }),
-        Predicate::Exists { path } => value_at_path(input, path).is_some(),
-        Predicate::In { path, values } => value_at_path(input, path)
-            .is_some_and(|actual| values.iter().any(|candidate| candidate == actual)),
+            .and_then(|v| compare_values(v, value))
+            .map(|order| order.is_gt()),
+        Predicate::Exists { path } => Some(value_at_path(input, path).is_some()),
+        Predicate::In { path, values } => {
+            value_at_path(input, path).map(|actual| values.contains(actual))
+        }
         Predicate::Contains { path, value } => {
-            value_at_path(input, path).is_some_and(|actual| match actual {
-                OrchestrationValue::List(values) => {
-                    values.iter().any(|candidate| candidate == value)
+            value_at_path(input, path).and_then(|actual| match (actual, value) {
+                (OrchestrationValue::List(values), needle) => Some(values.contains(needle)),
+                (OrchestrationValue::Text(text), OrchestrationValue::Text(needle)) => {
+                    Some(text.contains(needle))
                 }
-                OrchestrationValue::Text(text) => {
-                    matches!(value, OrchestrationValue::Text(needle) if text.contains(needle))
-                }
-                _ => false,
+                _ => None,
             })
         }
-        Predicate::StartsWith { path, prefix } => value_at_path(input, path).is_some_and(
-            |actual| matches!(actual, OrchestrationValue::Text(text) if text.starts_with(prefix)),
-        ),
-        Predicate::Length { path, min, max } => value_at_path(input, path).is_some_and(|actual| {
+        Predicate::StartsWith { path, prefix } => {
+            value_at_path(input, path).and_then(|actual| match actual {
+                OrchestrationValue::Text(text) => Some(text.starts_with(prefix)),
+                _ => None,
+            })
+        }
+        Predicate::Length { path, min, max } => value_at_path(input, path).and_then(|actual| {
             let length = match actual {
                 OrchestrationValue::Text(text) => text.chars().count() as u64,
                 OrchestrationValue::Bytes(bytes) => bytes.len() as u64,
                 OrchestrationValue::List(values) => values.len() as u64,
                 OrchestrationValue::Map(values) => values.len() as u64,
-                _ => return false,
+                _ => return None,
             };
-            min.is_none_or(|minimum| length >= minimum)
-                && max.is_none_or(|maximum| length <= maximum)
+            Some(
+                min.is_none_or(|minimum| length >= minimum)
+                    && max.is_none_or(|maximum| length <= maximum),
+            )
         }),
-        Predicate::All(predicates) => {
-            let mut matched = true;
-            for predicate in predicates {
-                if !predicate_matches_budget(
-                    predicate,
-                    input,
-                    depth + 1,
-                    remaining_nodes,
-                    max_depth,
-                )? {
-                    matched = false;
-                    break;
+        Predicate::All(predicates) | Predicate::Any(predicates) => {
+            let all = matches!(predicate, Predicate::All(_));
+            let mut result = Some(all);
+            for p in predicates {
+                match child(p)? {
+                    Some(value) if value != all => return Ok(Some(value)),
+                    None => result = None,
+                    _ => {}
                 }
             }
-            matched
+            result
         }
-        Predicate::Any(predicates) => {
-            let mut matched = false;
-            for predicate in predicates {
-                if predicate_matches_budget(
-                    predicate,
-                    input,
-                    depth + 1,
-                    remaining_nodes,
-                    max_depth,
-                )? {
-                    matched = true;
-                    break;
-                }
-            }
-            matched
-        }
-        Predicate::Not(predicate) => {
-            !predicate_matches_budget(predicate, input, depth + 1, remaining_nodes, max_depth)?
-        }
+        Predicate::Not(predicate) => child(predicate)?.map(|b| !b),
     })
 }
 
@@ -3054,20 +3062,8 @@ fn compare_values(
     right: &OrchestrationValue,
 ) -> Option<std::cmp::Ordering> {
     match (left, right) {
-        (OrchestrationValue::Integer(left), OrchestrationValue::Integer(right)) => {
-            Some(left.cmp(right))
-        }
-        (OrchestrationValue::Number(left), OrchestrationValue::Number(right)) => {
-            left.partial_cmp(right)
-        }
-        (OrchestrationValue::Integer(left), OrchestrationValue::Number(right)) => {
-            (*left as f64).partial_cmp(right)
-        }
-        (OrchestrationValue::Number(left), OrchestrationValue::Integer(right)) => {
-            left.partial_cmp(&(*right as f64))
-        }
         (OrchestrationValue::Text(left), OrchestrationValue::Text(right)) => Some(left.cmp(right)),
-        _ => None,
+        _ => left.numeric_cmp(right),
     }
 }
 

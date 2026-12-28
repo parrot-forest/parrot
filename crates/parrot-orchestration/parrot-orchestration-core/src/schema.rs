@@ -1,4 +1,4 @@
-use crate::OrchestrationValue;
+use crate::{value::Numeric, OrchestrationValue};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SchemaSource {
@@ -263,34 +263,19 @@ fn validate_json_schema(schema: &serde_json::Value, value: &OrchestrationValue) 
                 return Err(());
             }
         }
-        OrchestrationValue::Integer(number) => {
+        OrchestrationValue::Integer(_) | OrchestrationValue::Number(_) => {
+            let number = value.numeric().ok_or(())?;
             if object
                 .get("minimum")
-                .and_then(serde_json::Value::as_f64)
-                .map(|min| (*number as f64) < min)
-                .unwrap_or(false)
+                .and_then(Numeric::from_json)
+                .is_some_and(|min| number.compare(min).is_lt())
                 || object
                     .get("maximum")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|max| (*number as f64) > max)
-                    .unwrap_or(false)
+                    .and_then(Numeric::from_json)
+                    .is_some_and(|max| number.compare(max).is_gt())
             {
                 return Err(());
             }
-        }
-        OrchestrationValue::Number(number)
-            if object
-                .get("minimum")
-                .and_then(serde_json::Value::as_f64)
-                .map(|min| *number < min)
-                .unwrap_or(false)
-                || object
-                    .get("maximum")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|max| *number > max)
-                    .unwrap_or(false) =>
-        {
-            return Err(())
         }
         _ => {}
     }
@@ -396,10 +381,10 @@ fn validate_json_schema_definition(schema: &serde_json::Value) -> Result<(), Sch
         }
     }
     if let (Some(minimum), Some(maximum)) = (
-        object.get("minimum").and_then(serde_json::Value::as_f64),
-        object.get("maximum").and_then(serde_json::Value::as_f64),
+        object.get("minimum").and_then(Numeric::from_json),
+        object.get("maximum").and_then(Numeric::from_json),
     ) {
-        if minimum > maximum {
+        if minimum.compare(maximum).is_gt() {
             return Err(SchemaError::InvalidJsonDefinition(
                 "minimum must not exceed maximum".into(),
             ));
