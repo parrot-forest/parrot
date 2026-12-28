@@ -203,6 +203,122 @@ async fn file_task_rejects_bypass_and_only_one_controller_can_commit() {
 }
 
 #[tokio::test]
+async fn journal_replays_original_event_and_resolution_after_process_exit() {
+    use parrot_orchestration_durable::{FileEventStore, FileIdempotencyStore};
+    use parrot_orchestration_runtime::ControlPlaneError;
+    const CHILD: &str = "PARROT_WORKFLOW_COMMAND_JOURNAL_ROOT";
+    let temp = tempfile::tempdir().unwrap();
+    let writer = std::env::var_os(CHILD);
+    let root = writer.as_deref().map(Path::new).unwrap_or(temp.path());
+    let open = |revision: &str| {
+        control(root, WAIT_EVENT)
+            .with_idempotency_store(Arc::new(FileIdempotencyStore::new(root)))
+            .with_command_journal(Arc::new(FileEventStore::new(root)), revision)
+            .unwrap()
+    };
+    let publish = command(
+        "payment",
+        RunCommand::AcceptExternalEvent {
+            run_id: "order".into(),
+            event: ExternalEvent {
+                event_id: "payment-1".into(),
+                tenant_id: "tenant".into(),
+                event_type: "paid".into(),
+                correlation_key: "same-key".into(),
+                payload: Value::text("settled"),
+            },
+        },
+    );
+    if writer.is_some() {
+        let op = wait(root, WAIT_EVENT, "order").await;
+        let plane = open("v1");
+        let accepted = plane.submit(publish).await.unwrap();
+        assert_eq!(accepted.status, RunStatus::Waiting);
+        let resolved = plane
+            .submit(resolve("order", &op, "settled"))
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, RunStatus::Completed);
+        println!(
+            "receipt {} {} {} {} {}",
+            op,
+            accepted.checkpoint_version,
+            accepted.event_sequence,
+            resolved.checkpoint_version,
+            resolved.event_sequence
+        );
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "journal_replays_original_event_and_resolution_after_process_exit",
+            "--nocapture",
+        ])
+        .env(CHILD, root)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let log = String::from_utf8(child.stdout).unwrap();
+    let receipt = log
+        .lines()
+        .find_map(|l| l.strip_prefix("receipt "))
+        .unwrap();
+    let fields: Vec<_> = receipt.split_whitespace().collect();
+    let plane = open("v1");
+    let accepted = plane.submit(publish.clone()).await.unwrap();
+    assert_eq!(accepted.status, RunStatus::Waiting);
+    let completed = plane
+        .submit(resolve("order", fields[0], "settled"))
+        .await
+        .unwrap();
+    assert_eq!(completed.status, RunStatus::Completed);
+    assert_eq!(
+        receipt,
+        format!(
+            "{} {} {} {} {}",
+            fields[0],
+            accepted.checkpoint_version,
+            accepted.event_sequence,
+            completed.checkpoint_version,
+            completed.event_sequence
+        )
+    );
+    let mut changed = publish.clone();
+    changed.actor_id = "other".into();
+    assert!(matches!(
+        plane.submit(changed).await,
+        Err(ControlPlaneError::Rejected(_))
+    ));
+    let mut altered = publish.clone();
+    altered.command = RunCommand::Cancel {
+        run_id: "order".into(),
+        reason: "stop".into(),
+    };
+    assert!(matches!(
+        plane.submit(altered).await,
+        Err(ControlPlaneError::IdempotencyConflict(_))
+    ));
+    assert!(matches!(
+        open("v2").submit(publish.clone()).await,
+        Err(ControlPlaneError::Rejected(_))
+    ));
+    let mut expired = publish;
+    expired.deadline_unix_ms = Some(0);
+    assert!(matches!(
+        plane.submit(expired).await,
+        Err(ControlPlaneError::DeadlineExceeded)
+    ));
+    let cp = plane.inspect("tenant", "order").await.unwrap().checkpoint;
+    assert_eq!(cp.checkpoint_version, completed.checkpoint_version);
+    assert_eq!(cp.output, Some(Value::text("settled")));
+}
+
+#[tokio::test]
 async fn file_event_survives_reopen_and_cannot_cross_runs_or_change_payload() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -277,7 +277,12 @@ impl SchemeGraphHost {
         let source = if let Some(catalog) = &self.catalog {
             plane = plane
                 .with_checkpoint_store(catalog.checkpoints.clone())
-                .with_idempotency_store(catalog.idempotency.clone());
+                .with_idempotency_store(catalog.idempotency.clone())
+                .with_command_journal(
+                    catalog.events.clone(),
+                    &format!("{:x}", Sha256::digest(catalog.policy)),
+                )
+                .map_err(|_| Error::InvalidValue)?;
             Some(encode_portable_datum(value).map_err(|_| Error::InvalidValue)?)
         } else {
             None

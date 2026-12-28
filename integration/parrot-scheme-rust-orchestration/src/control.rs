@@ -426,6 +426,7 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         String::from_utf8_lossy(&child.stderr)
     );
     let ledger = Arc::new(ledger);
+    let mut attempt = 0;
     for _ in 0..2 {
         let graph = catalog_template(calls.clone(), "operator", 1)
             .with_durable_catalog("orders-1", store.clone(), store.clone(), ledger.clone())
@@ -440,7 +441,11 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         );
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
-                match ctx.invoke("graph.start/v1", start.clone()).await {
+                attempt += 1;
+                let retry = args(&format!(
+                    r#"("checkout" 1 "42" "reconcile-{attempt}" "paid")"#
+                ));
+                match ctx.invoke("graph.start/v1", retry).await {
                     Ok(status) => {
                         assert_eq!(status, Datum::String("completed".into()));
                         break;
@@ -488,6 +493,7 @@ async fn durable_catalog_restart_replays_completed_order_without_redeploy() {
             .await
             .unwrap();
             // Observe the durable completion receipt through a fresh control plane.
+            let mut attempt = 0;
             tokio::time::timeout(Duration::from_secs(6), async {
                 loop {
                     let probe = catalog_template(calls.clone(), "operator", 1)
@@ -500,7 +506,9 @@ async fn durable_catalog_restart_replays_completed_order_without_redeploy() {
                         .await
                         .unwrap();
                     let (_host, probe) = catalog_scope(Arc::new(probe), "shop");
-                    if probe.invoke("graph.start/v1", start.clone()).await.ok()
+                    attempt += 1;
+                    let retry = args(&format!(r#"("checkout" 1 "42" "probe-{attempt}" "paid")"#));
+                    if probe.invoke("graph.start/v1", retry).await.ok()
                         == Some(Datum::String("completed".into()))
                     {
                         break;
@@ -518,6 +526,15 @@ async fn durable_catalog_restart_replays_completed_order_without_redeploy() {
             );
             assert_eq!(
                 ctx.invoke("graph.start/v1", start).await.unwrap(),
+                Datum::String("accepted".into())
+            );
+            assert_eq!(
+                ctx.invoke(
+                    "graph.start/v1",
+                    args(r#"("checkout" 1 "42" "retry" "paid")"#)
+                )
+                .await
+                .unwrap(),
                 Datum::String("completed".into())
             );
             assert!(ctx

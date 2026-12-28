@@ -22,6 +22,8 @@ pub enum EventKind {
     DecisionEvaluated,
     MigrationApplied,
     GraphDeployed,
+    CommandClaimed,
+    CommandSettled,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

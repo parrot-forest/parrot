@@ -328,7 +328,9 @@ fn map_error(error: ControlPlaneError) -> Error {
     match error {
         ControlPlaneError::RunNotFound(_) => Error::Denied,
         ControlPlaneError::DeadlineExceeded => Error::Deadline,
-        ControlPlaneError::Durable(_) => Error::OutcomeUnknown,
+        ControlPlaneError::Durable(_) | ControlPlaneError::OutcomeUnknown(_) => {
+            Error::OutcomeUnknown
+        }
         ControlPlaneError::Rejected(_) => Error::Component("command rejected".into()),
         ControlPlaneError::IdempotencyConflict(_) => {
             Error::Component("idempotency conflict".into())

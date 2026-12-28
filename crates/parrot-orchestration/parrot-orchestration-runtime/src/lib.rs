@@ -9,6 +9,7 @@
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;
 
+mod command_journal;
 mod resources;
 pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
@@ -2767,6 +2768,8 @@ pub struct RunInspection {
 
 #[derive(Debug, Error)]
 pub enum ControlPlaneError {
+    #[error("control-plane outcome unknown for command {0}")]
+    OutcomeUnknown(String),
     #[error("control-plane command rejected: {0}")]
     Rejected(String),
     #[error("control-plane command timed out")]
@@ -3224,6 +3227,7 @@ pub struct MemoryControlPlane {
     local_idempotency: Option<MemoryIdempotencyStore>,
     idempotency_lease_ttl_ms: u64,
     commands: Arc<Mutex<HashMap<String, CommandSlot>>>,
+    journal: Option<Arc<command_journal::CommandJournal>>,
     cancellations: Arc<Mutex<HashMap<RunId, CancellationHandle>>>,
     tenants: Arc<Mutex<HashMap<RunId, RunBinding>>>,
 }
@@ -3238,6 +3242,7 @@ impl MemoryControlPlane {
             local_idempotency: Some(local),
             idempotency_lease_ttl_ms: 60_000,
             commands: Arc::new(Mutex::new(HashMap::new())),
+            journal: None,
             cancellations: Arc::new(Mutex::new(HashMap::new())),
             tenants: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -3847,6 +3852,15 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             return Err(ControlPlaneError::Rejected(
                 "command_id and tenant_id are required".into(),
             ));
+        }
+        if envelope
+            .deadline_unix_ms
+            .is_some_and(|deadline| deadline <= now_unix_ms())
+        {
+            return Err(ControlPlaneError::DeadlineExceeded);
+        }
+        if let Some(journal) = &self.journal {
+            return journal.submit(self, envelope).await;
         }
         // Serialize retries of this command only. A resolution may run user
         // code, so never hold the entire ledger across its execution.
@@ -8841,6 +8855,80 @@ mod tests {
                 .completed
         );
         (control, command)
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_journal_fences_concurrent_claims_and_recovers_lost_replies() {
+        #[derive(Default)]
+        struct Faults {
+            store: MemoryEventStore,
+            claimed: tokio::sync::Notify,
+            resume: tokio::sync::Notify,
+            writes: AtomicU64,
+            corrupt: std::sync::atomic::AtomicBool,
+        }
+        impl AtomicEventStore for Faults {}
+        #[async_trait]
+        impl EventStore for Faults {
+            async fn append(&self, _: OrchestrationEvent) -> Result<(), DurableError> {
+                panic!("unconditional write");
+            }
+            async fn read(&self, id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+                let mut events = self.store.read(id).await?;
+                if self.corrupt.load(Ordering::SeqCst) {
+                    events[1].payload = None;
+                }
+                Ok(events)
+            }
+            async fn append_batch_if(
+                &self,
+                id: &str,
+                seq: u64,
+                events: Vec<OrchestrationEvent>,
+            ) -> Result<(), DurableError> {
+                self.store.append_batch_if(id, seq, events).await?;
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                if seq == 0 {
+                    self.claimed.notify_one();
+                    self.resume.notified().await;
+                }
+                Err(DurableError::Unknown {
+                    operation_id: id.into(),
+                    reason: "ack lost".into(),
+                })
+            }
+        }
+        let log = Arc::new(Faults::default());
+        let (control, command) = control_plane_fixture();
+        let other = MemoryControlPlane::new(control.runtime.as_ref().clone())
+            .with_checkpoint_store(control.checkpoints.clone())
+            .with_command_journal(log.clone(), "r1")
+            .unwrap();
+        let control = control.with_command_journal(log.clone(), "r1").unwrap();
+        let request = command.clone();
+        let owner = tokio::spawn(async move { control.submit(request).await });
+        tokio::time::timeout(Duration::from_secs(3), log.claimed.notified())
+            .await
+            .unwrap();
+        assert!(
+            matches!(other.submit(command.clone()).await,Err(ControlPlaneError::OutcomeUnknown(id)) if id==command.command_id)
+        );
+        assert!(other
+            .checkpoints
+            .load("control-run")
+            .await
+            .unwrap()
+            .is_none());
+        log.resume.notify_one();
+        let receipt = owner.await.unwrap().unwrap();
+        assert_eq!(receipt.status, RunStatus::Accepted);
+        assert_eq!(other.submit(command.clone()).await.unwrap(), receipt);
+        assert_eq!(log.writes.load(Ordering::SeqCst), 2);
+        log.corrupt.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            other.submit(command).await,
+            Err(ControlPlaneError::Durable(_))
+        ));
     }
 
     #[tokio_orchestration::test]
