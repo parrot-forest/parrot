@@ -97,6 +97,7 @@ impl ProductionConfig {
 }
 
 pub(super) struct Admission<'a> {
+    pub queued: Option<&'a start_queue::Claim>,
     pub config: &'a ProductionConfig,
     pub runtime: &'a InlineRuntime,
     pub budget: Option<&'a BudgetSnapshot>,
@@ -287,6 +288,12 @@ impl PostgresAtomicDurableStore {
             .bind(&ns.application_id).bind(&ns.runtime_id).fetch_optional(&mut **tx).await.map_err(sql_error)?;
         if pinned != Some(config.pinned(request.runtime)?) {
             return Err(DurableError::Fenced);
+        }
+        if request.budget.is_some()
+            && request.runtime.concurrency_policy().is_some()
+            && !self.start_turn(tx, request.queued, request.runtime).await?
+        {
+            return Ok(None);
         }
         let restored;
         let budget = if let Some(b) = request.budget {

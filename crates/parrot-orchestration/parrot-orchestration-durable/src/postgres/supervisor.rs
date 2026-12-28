@@ -5,6 +5,7 @@ use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStatus, InlineRuntime, RunContextOverrides, RuntimeError,
 };
 use std::{sync::Arc, time::Duration};
+mod queued;
 
 #[derive(Clone, Debug)]
 pub struct SupervisorPolicy {
@@ -160,9 +161,24 @@ impl PostgresRunSupervisor {
         id: &str,
         input: OrchestrationValue,
         budget: BudgetSnapshot,
+        context: RunContextOverrides,
+        cancel: &CancellationHandle,
+        stop: &CancellationHandle,
+    ) -> RecoveryStatus {
+        self.start_inner(id, input, budget, context, cancel, stop, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(
+        &self,
+        id: &str,
+        input: OrchestrationValue,
+        budget: BudgetSnapshot,
         mut context: RunContextOverrides,
         cancel: &CancellationHandle,
         stop: &CancellationHandle,
+        queued: Option<&start_queue::Claim>,
     ) -> RecoveryStatus {
         if !self.accepts(id)
             || id.trim().is_empty()
@@ -175,8 +191,9 @@ impl PostgresRunSupervisor {
             return RecoveryStatus::Stopped;
         }
         let signal = CancellationHandle::new();
-        let db = self.backend(id, &signal);
-        let lease = match self.acquire(&db, id, 0, Some(&budget)).await {
+        let mut db = self.backend(id, &signal);
+        Arc::make_mut(&mut db).start_claim = queued.cloned();
+        let lease = match self.acquire(&db, id, 0, Some(&budget), queued).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -210,6 +227,7 @@ impl PostgresRunSupervisor {
         id: &str,
         expected: i64,
         budget: Option<&BudgetSnapshot>,
+        queued: Option<&start_queue::Claim>,
     ) -> Result<Lease, RecoveryStatus> {
         if self.production.is_some() {
             self.runtime
@@ -225,6 +243,7 @@ impl PostgresRunSupervisor {
             self.production
                 .as_ref()
                 .map(|config| production::Admission {
+                    queued,
                     config,
                     runtime: &self.runtime,
                     budget,
@@ -355,8 +374,23 @@ impl PostgresRunSupervisor {
         }
         let mut archive = self.clone();
         let errors = reports.clone();
+        let queue = self.clone();
+        let starts = reports.clone();
         tokio::select! {
             result=self.serve_recovery(stop,reports)=>result,
+            result=async move {
+                loop {
+                    let report=match queue.dispatch_queued_start(stop).await {
+                        Ok(value)=>value,
+                        Err(error)=>Some(RecoveryReport{run_id:queue.bound_run.clone().unwrap_or_default(),status:RecoveryStatus::Storage(error)}),
+                    };
+                    let delay=report.as_ref().is_none_or(|r|!matches!(r.status,RecoveryStatus::Completed(_)));
+                    if let Some(report)=report{
+                        if starts.send(report).await.is_err(){return Ok(())}
+                    }
+                    if delay{tokio::time::sleep(Duration::from_millis(queue.policy.poll_ms.into())).await;}
+                }
+            }=>result,
             result=async move {
                 loop {
                     if let Err(e)=archive.archive_completed_page().await {
@@ -445,7 +479,7 @@ impl PostgresRunSupervisor {
         }
         let signal = CancellationHandle::new();
         let db = self.backend(id, &signal);
-        let lease = match self.acquire(&db, id, revision, None).await {
+        let lease = match self.acquire(&db, id, revision, None, None).await {
             Ok(v) => v,
             Err(e) => return e,
         };

@@ -34,7 +34,9 @@ pub use workflow::external::signed::{
 };
 pub use workflow::external::{ExternalSubflowKey, ExternalSubflowPart, ExternalSubflowResult};
 pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
+mod start_queue;
 mod supervisor;
+pub use start_queue::{StartState, StartTicket};
 pub use supervisor::{PostgresRunSupervisor, RecoveryReport, RecoveryStatus, SupervisorPolicy};
 mod worker;
 pub use worker::{
@@ -190,6 +192,18 @@ create index if not exists orchestration_work_pending
   where result is null;
 create index if not exists orchestration_work_claimed
   on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
+create table if not exists orchestration_starts (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  flow_id text not null, flow_version text not null,
+  position bigint generated always as identity, priority bigint not null, classes text[] not null,
+  expires bigint not null, deadline bigint not null, digest bytea not null, body bytea,
+  seal bytea not null,
+  status text not null check(status in ('queued','started','cancelled','expired','rejected')),
+  primary key(application_id,runtime_id,tenant_id,run_id), unique(position),
+  check ((status='queued')=(body is not null))
+);
+create index if not exists orchestration_starts_pending
+  on orchestration_starts(application_id,runtime_id,priority,position) where status='queued';
 create table if not exists orchestration_inbox (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   event_id text not null, event_type text not null, correlation_key text not null,
@@ -229,6 +243,7 @@ pub struct PostgresAtomicDurableStore {
     pool: PgPool,
     namespace: DurableNamespace,
     control: Option<parrot_orchestration_runtime::CancellationHandle>,
+    start_claim: Option<start_queue::Claim>,
 }
 
 enum ClaimRow {
@@ -246,6 +261,7 @@ impl PostgresAtomicDurableStore {
             pool,
             namespace,
             control: None,
+            start_claim: None,
         }
     }
 
@@ -845,6 +861,9 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             self.insert_effect(&mut tx, effect).await?;
         }
         let signal = self.settle_control(&mut tx, &request.checkpoint).await?;
+        if production && current.is_none() {
+            self.commit_start(&mut tx).await?;
+        }
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
         self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
             .await?;

@@ -4647,6 +4647,35 @@ impl InlineRuntime {
         self.concurrency.as_ref().map(ConcurrencyController::policy)
     }
 
+    /// Validate a delayed start without dispatching work. Freeze the caller's
+    /// effective capabilities so another worker cannot widen them on dequeue.
+    pub async fn prepare_queued_start(
+        &self,
+        input: &OrchestrationValue,
+        context: &mut RunContextOverrides,
+    ) -> Result<[u8; 32], RuntimeError> {
+        self.validate_production(&context.tenant_id).await?;
+        self.admit_input(input)?;
+        let state = context.initial_state.as_ref().unwrap_or(input);
+        for value in context.metadata.values().chain(std::iter::once(state)) {
+            value
+                .validate(self.value_limits)
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        }
+        self.schemas
+            .validate(&self.flow.state_schema, state)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        let caps = self
+            .capabilities
+            .admit_tenant(&context.tenant_id, context.capabilities.as_ref())
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        self.check_live(&context.tenant_id, &caps, "admission")
+            .await?;
+        context.capabilities = Some(caps);
+        self.deployment_digest
+            .ok_or_else(|| RuntimeError::InvalidInput("missing deployment".into()))
+    }
+
     pub fn with_dispatcher(mut self, dispatcher: Arc<dyn ExecutionDispatcher>) -> Self {
         self.dispatcher = dispatcher;
         self

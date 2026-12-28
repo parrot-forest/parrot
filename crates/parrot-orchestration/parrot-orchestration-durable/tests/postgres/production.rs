@@ -1,6 +1,8 @@
 use super::*;
 #[path = "history.rs"]
 mod history;
+#[path = "start_queue.rs"]
+mod start_queue;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilityGrant, CapabilityPolicy, CapabilitySet, ExecutionProfile,
     FlowDefinition, NodeContext, NodeOutcome, NodeRetryPolicy, NodeSpec, SchemaDescriptor,
@@ -347,6 +349,16 @@ async fn class_owner(
     executor: Arc<dyn NodeExecutor>,
     limit: u32,
 ) -> Result<Arc<PostgresRunSupervisor>, DurableError> {
+    class_owner_projected(db, tenant, executor, limit, None).await
+}
+
+async fn class_owner_projected(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    executor: Arc<dyn NodeExecutor>,
+    limit: u32,
+    projection: Option<Arc<dyn parrot_orchestration_runtime::OutboxProjection>>,
+) -> Result<Arc<PostgresRunSupervisor>, DurableError> {
     use parrot_orchestration_runtime::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy};
     let controller = ConcurrencyController::new(ConcurrencyPolicy {
         global_limit: 3,
@@ -365,9 +377,12 @@ async fn class_owner(
         )]),
     })
     .unwrap();
-    let rt = runtime_graph(db, tenant, executor, true, true)
+    let mut rt = runtime_graph(db, tenant, executor, true, true)
         .with_concurrency(controller)
         .unwrap();
+    if let Some(projection) = projection {
+        rt = rt.with_outbox_projection(projection);
+    }
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&database_url().unwrap())
