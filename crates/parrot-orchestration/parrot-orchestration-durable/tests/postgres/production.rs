@@ -1,0 +1,522 @@
+use super::*;
+use parrot_orchestration_core::{
+    BudgetSnapshot, CapabilityGrant, CapabilityPolicy, CapabilitySet, ExecutionProfile,
+    FlowDefinition, NodeContext, NodeOutcome, NodeRetryPolicy, NodeSpec, SchemaDescriptor,
+    SideEffectClass,
+};
+use parrot_orchestration_durable::postgres::{
+    PostgresCapabilityAuthority, PostgresRunSupervisor, ProductionConfig, RecoveryStatus,
+    SupervisorPolicy,
+};
+use parrot_orchestration_runtime::{
+    CancellationHandle, DeploymentCatalog, InlineRuntime, NodeContract, NodeError, NodeExecutor,
+    NodeRegistry, PolicyScope, ReplaceNode, RunContextOverrides, RuntimeError,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout, Duration},
+};
+
+fn config() -> ProductionConfig {
+    serde_json::from_value(serde_json::json!({
+        "profile":"durable-production","durable":"postgres","worker_count":2,
+        "lease_ttl_ms":900,"lease_renew_interval_ms":250,"event_cursor_retention_days":7,
+        "max_global_concurrency":3,"max_tenant_concurrency":2
+    }))
+    .unwrap()
+}
+
+fn policy(tenant: &str) -> CapabilityPolicy {
+    CapabilityPolicy {
+        policy_version: "one".into(),
+        grants: vec![CapabilityGrant {
+            name: "work".into(),
+            tenant_id: tenant.into(),
+            resource: Some("step".into()),
+            operations: BTreeSet::from(["work".into()]),
+            expires_unix_ms: None,
+            delegation_depth: 0,
+        }],
+        denies: vec![],
+        delegations_used: 0,
+    }
+}
+
+fn scope(db: &PostgresAtomicDurableStore, tenant: &str) -> PolicyScope {
+    PolicyScope::new(&db.namespace().application_id, "runtime", tenant)
+}
+
+async fn authorize(db: &PostgresAtomicDurableStore, tenant: &str) {
+    PostgresCapabilityAuthority::new(db.pool().clone())
+        .publish(&scope(db, tenant), 0, Some(policy(tenant)))
+        .await
+        .unwrap();
+}
+
+#[derive(Default)]
+struct Gate {
+    calls: AtomicUsize,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for Gate {
+    async fn execute(&self, n: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        ReplaceNode.execute(n, ctx).await
+    }
+}
+
+fn runtime(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    executor: Arc<dyn NodeExecutor>,
+    strict: bool,
+) -> InlineRuntime {
+    let schema = SchemaDescriptor::any("any").unwrap();
+    let effect = SideEffectClass::Pure;
+    let n = NodeSpec {
+        id: "step".into(),
+        kind: "work".into(),
+        version: "1".into(),
+        input_schema: schema.clone(),
+        output_schema: schema.clone(),
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::Inline,
+        timeout_ms: None,
+        max_attempts: 1,
+        required_capabilities: CapabilitySet::default().grant("work"),
+        metadata: Default::default(),
+    }
+    .with_retry_policy(NodeRetryPolicy {
+        effect: Some(effect),
+        ..Default::default()
+    })
+    .unwrap();
+    let flow = FlowDefinition {
+        id: "test".into(),
+        version: 1,
+        input_schema: schema.clone(),
+        output_schema: schema.clone(),
+        state_schema: schema.clone(),
+        nodes: vec![n],
+        transitions: vec![],
+        policies: Default::default(),
+    };
+    let registry = if strict {
+        let mut catalog = DeploymentCatalog::default();
+        catalog
+            .register_executor(
+                "work",
+                "1",
+                NodeContract {
+                    implementation_id: "worker".into(),
+                    input_schema: schema.clone(),
+                    output_schema: schema.clone(),
+                    config_schema: schema,
+                    execution: ExecutionProfile::Inline,
+                    effect,
+                    required_capabilities: BTreeSet::from(["work".into()]),
+                },
+                executor,
+            )
+            .unwrap();
+        catalog.register_flow(&flow).unwrap();
+        catalog.into_registry()
+    } else {
+        NodeRegistry::default().with_executor("work", executor)
+    };
+    InlineRuntime::new(&db.namespace().application_id, "runtime", flow, registry)
+        .unwrap()
+        .with_capabilities(CapabilitySet::scoped(policy(tenant)).unwrap())
+}
+
+async fn supervisor(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    owner: &str,
+    executor: Arc<dyn NodeExecutor>,
+) -> Arc<PostgresRunSupervisor> {
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    Arc::new(
+        PostgresRunSupervisor::production(
+            pool,
+            tenant,
+            runtime(db, tenant, executor, true),
+            owner,
+            config(),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn start(
+    owner: Arc<PostgresRunSupervisor>,
+    tenant: &str,
+    id: &str,
+    width: u32,
+) -> RecoveryStatus {
+    owner
+        .start(
+            id,
+            OrchestrationValue::text("input"),
+            BudgetSnapshot {
+                max_concurrency: width,
+                ..BudgetSnapshot::new(50, 30000)
+            },
+            RunContextOverrides {
+                tenant_id: tenant.into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &CancellationHandle::new(),
+        )
+        .await
+}
+
+fn full(result: RecoveryStatus) {
+    assert!(
+        matches!(
+            result,
+            RecoveryStatus::Runtime(RuntimeError::ResourceExhausted {
+                resource: "production concurrency",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn rejects_wrong_backend_unsafe_renewal_and_unbounded_limits() {
+    let mut value = serde_json::to_value(config()).unwrap();
+    value["typo"] = true.into();
+    assert!(serde_json::from_value::<ProductionConfig>(value).is_err());
+    for index in 0..8 {
+        let mut invalid = config();
+        match index {
+            0 => invalid.durable = "memory".into(),
+            1 => invalid.worker_count = 0,
+            2 => invalid.lease_renew_interval_ms = 0,
+            3 => invalid.lease_renew_interval_ms = 301,
+            4 => invalid.max_tenant_concurrency = 4,
+            5 => invalid.max_tenant_concurrency = 0,
+            6 => invalid.event_cursor_retention_days = 0,
+            _ => invalid.profile = "inline-dev".into(),
+        }
+        assert!(invalid.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn profile_requires_authority_catalog_and_blocks_legacy_writers() {
+    let Some(db) = store().await else { return };
+    let tenant = "tenant-a";
+    let gate = Arc::new(Gate::default());
+    let build = |strict, cfg| {
+        PostgresRunSupervisor::production(
+            db.pool().clone(),
+            tenant,
+            runtime(&db, tenant, gate.clone(), strict),
+            "worker",
+            cfg,
+        )
+    };
+    assert!(build(true, config()).await.is_err());
+    authorize(&db, tenant).await;
+    assert!(build(false, config()).await.is_err());
+    let owner = Arc::new(build(true, config()).await.unwrap());
+    let mut mismatch = config();
+    mismatch.max_global_concurrency = 4;
+    assert!(build(true, mismatch).await.is_err());
+    let legacy = PostgresRunSupervisor::new(
+        db.pool().clone(),
+        tenant,
+        runtime(&db, tenant, gate.clone(), true),
+        SupervisorPolicy {
+            owner: "legacy".into(),
+            lease_ms: 1000,
+            poll_ms: 20,
+            page_size: 1,
+            parallel: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        start(Arc::new(legacy), tenant, "run-1", 1).await,
+        RecoveryStatus::Storage(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        db.save(checkpoint("run-1", 1, 0)).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(db.load("run-1").await.unwrap().is_none());
+    PostgresCapabilityAuthority::new(db.pool().clone())
+        .publish(&scope(&db, tenant), 1, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        start(owner, tenant, "run-1", 1).await,
+        RecoveryStatus::Runtime(RuntimeError::CapabilityDenied { .. })
+    ));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recovery_reserves_saved_width_before_consuming_pause() {
+    let Some(db) = store().await else { return };
+    let tenant = "tenant-a";
+    authorize(&db, tenant).await;
+    let original = supervisor(&db, tenant, "original", Arc::new(ReplaceNode)).await;
+    let local = CancellationHandle::new();
+    local.pause();
+    let stop = CancellationHandle::new();
+    let job = original.start(
+        "run-1",
+        OrchestrationValue::text("resume"),
+        BudgetSnapshot {
+            max_concurrency: 2,
+            ..BudgetSnapshot::new(10, 30000)
+        },
+        RunContextOverrides {
+            tenant_id: tenant.into(),
+            ..Default::default()
+        },
+        &local,
+        &stop,
+    );
+    let (status, checkpoint) = tokio::join!(job, async {
+        let cp = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(cp) = db.load("run-1").await.unwrap() {
+                    if cp.status == CheckpointStatus::Paused {
+                        break cp;
+                    }
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.cancel();
+        cp
+    });
+    assert!(matches!(status, RecoveryStatus::Stopped));
+    sleep(Duration::from_millis(1100)).await;
+    let gate = Arc::new(Gate::default());
+    let busy = supervisor(&db, tenant, "busy", gate.clone()).await;
+    let job = tokio::spawn(start(busy, tenant, "unrelated", 1));
+    timeout(Duration::from_secs(4), gate.entered.notified())
+        .await
+        .unwrap();
+    let next = supervisor(&db, tenant, "next", Arc::new(ReplaceNode)).await;
+    let signal = CancellationHandle::new();
+    full(
+        next.resume_paused("run-1", checkpoint.checkpoint_version, &signal)
+            .await,
+    );
+    assert_eq!(db.load("run-1").await.unwrap().as_ref(), Some(&checkpoint));
+    gate.release.notify_one();
+    assert!(matches!(job.await.unwrap(), RecoveryStatus::Completed(_)));
+    let result = next
+        .resume_paused("run-1", checkpoint.checkpoint_version, &signal)
+        .await;
+    assert!(
+        matches!(&result,RecoveryStatus::Completed(r) if r.output==OrchestrationValue::text("resume")),
+        "{result:?}"
+    );
+    assert_eq!(db.production_usage("next").await.unwrap().global_slots, 0);
+}
+
+#[tokio::test]
+async fn worker_limit_is_shared_even_across_tenants_and_pools() {
+    let Some(db) = store().await else { return };
+    let (a, b) = ("tenant-a", "tenant-b");
+    authorize(&db, a).await;
+    authorize(&db, b).await;
+    let gate = Arc::new(Gate::default());
+    let first = supervisor(&db, a, "host", gate.clone()).await;
+    let second = supervisor(&db, b, "host", gate.clone()).await;
+    let job_a = tokio::spawn(start(first, a, "run-a", 1));
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let job_b = tokio::spawn(start(second, b, "run-b", 1));
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(db.production_usage("host").await.unwrap().owner_runs, 2);
+    let same = supervisor(&db, a, "host", Arc::new(ReplaceNode)).await;
+    full(start(same, a, "run-c", 1).await);
+    let independent = supervisor(&db, a, "independent", Arc::new(ReplaceNode)).await;
+    assert!(matches!(
+        start(independent, a, "run-c", 1).await,
+        RecoveryStatus::Completed(_)
+    ));
+    gate.release.notify_waiters();
+    assert!(matches!(job_a.await.unwrap(), RecoveryStatus::Completed(_)));
+    assert!(matches!(job_b.await.unwrap(), RecoveryStatus::Completed(_)));
+}
+
+#[tokio::test]
+async fn activation_does_not_strand_an_existing_namespace() {
+    let Some(db) = store().await else { return };
+    let tenant = "tenant-a";
+    authorize(&db, tenant).await;
+    let cp = checkpoint("run-1", 1, 0);
+    db.save(cp.clone()).await.unwrap();
+    let profile = PostgresRunSupervisor::production(
+        db.pool().clone(),
+        tenant,
+        runtime(&db, tenant, Arc::new(ReplaceNode), true),
+        "host",
+        config(),
+    )
+    .await;
+    assert!(matches!(profile, Err(DurableError::Conflict)));
+    assert_eq!(db.load("run-1").await.unwrap(), Some(cp));
+    assert!(db.production_usage("host").await.is_err());
+}
+
+#[tokio::test]
+async fn concurrent_tenants_share_weighted_slots_and_renewal() {
+    let Some(db) = store().await else { return };
+    let (a, b) = ("tenant-a", "tenant-b");
+    authorize(&db, a).await;
+    authorize(&db, b).await;
+    let gate = Arc::new(Gate::default());
+    let first = supervisor(&db, a, "first", gate.clone()).await;
+    let second = supervisor(&db, a, "second", Arc::new(ReplaceNode)).await;
+    let other = supervisor(&db, b, "other", Arc::new(ReplaceNode)).await;
+    let job = tokio::spawn(start(first, a, "run-1", 2));
+    timeout(Duration::from_secs(4), gate.entered.notified())
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(1200)).await;
+    let usage = db.production_usage("first").await.unwrap();
+    assert_eq!(
+        (usage.global_slots, usage.tenant_slots, usage.owner_runs),
+        (2, 2, 1)
+    );
+    full(start(second.clone(), a, "run-2", 1).await);
+    full(start(other.clone(), b, "run-2", 2).await);
+    assert!(matches!(
+        start(other, b, "run-2", 1).await,
+        RecoveryStatus::Completed(_)
+    ));
+    gate.release.notify_one();
+    assert!(matches!(job.await.unwrap(), RecoveryStatus::Completed(_)));
+    assert_eq!(db.production_usage("first").await.unwrap().global_slots, 0);
+    assert!(matches!(
+        start(second, a, "run-2", 2).await,
+        RecoveryStatus::Completed(_)
+    ));
+}
+
+#[tokio::test]
+async fn crashed_process_holds_capacity_until_database_expiry() {
+    const CHILD: &str = "PARROT_QUOTA_CHILD_APP";
+    let tenant = "tenant-a";
+    if let Ok(app) = std::env::var(CHILD) {
+        struct Crash;
+        #[async_trait::async_trait]
+        impl NodeExecutor for Crash {
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                _: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                std::process::exit(73)
+            }
+        }
+        let pool = PgPoolOptions::new()
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let db = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", tenant, "run-1"),
+        );
+        let child = supervisor(&db, tenant, "exiting", Arc::new(Crash)).await;
+        panic!(
+            "unexpected result {:?}",
+            start(child, tenant, "run-1", 2).await
+        );
+    }
+    let Some(db) = store().await else { return };
+    authorize(&db, tenant).await;
+    let next = supervisor(&db, tenant, "next", Arc::new(ReplaceNode)).await;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "production::crashed_process_holds_capacity_until_database_expiry",
+            "--nocapture",
+        ])
+        .env(CHILD, &db.namespace().application_id)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let original = db.load("run-1").await.unwrap().unwrap();
+    assert!(matches!(original.status, CheckpointStatus::InFlight { .. }));
+    assert_eq!(
+        db.production_usage("exiting").await.unwrap().tenant_slots,
+        2
+    );
+    full(start(next.clone(), tenant, "next", 1).await);
+    timeout(Duration::from_secs(5), async {
+        while db.production_usage("exiting").await.unwrap().global_slots > 0 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        start(next, tenant, "next", 2).await,
+        RecoveryStatus::Completed(_)
+    ));
+    assert_eq!(db.load("run-1").await.unwrap(), Some(original));
+}
+
+#[tokio::test]
+async fn competing_pools_admit_one_then_reclaim_abandoned_slots() {
+    let Some(db) = store().await else { return };
+    let tenant = "tenant-a";
+    authorize(&db, tenant).await;
+    let gate = Arc::new(Gate::default());
+    let mut jobs = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let worker = supervisor(&db, tenant, &format!("worker-{i}"), gate.clone()).await;
+        jobs.spawn(async move { start(worker, tenant, &format!("run-{i}"), 2).await });
+    }
+    timeout(Duration::from_secs(5), async {
+        gate.entered.notified().await;
+        for _ in 0..5 {
+            full(jobs.join_next().await.unwrap().unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    jobs.shutdown().await;
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(db.production_usage("next").await.unwrap().global_slots, 0);
+    let next = supervisor(&db, tenant, "next", Arc::new(ReplaceNode)).await;
+    assert!(matches!(
+        start(next, tenant, "next", 2).await,
+        RecoveryStatus::Completed(_)
+    ));
+}

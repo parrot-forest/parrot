@@ -41,6 +41,7 @@ pub enum RecoveryStatus {
 /// Only runs enrolled in database fencing participate. A plain checkpoint
 /// with no lease row is never taken away from an embedded runtime.
 pub struct PostgresRunSupervisor {
+    production: Option<ProductionConfig>,
     pool: PgPool,
     tenant: String,
     runtime: InlineRuntime,
@@ -52,6 +53,33 @@ pub struct PostgresRunSupervisor {
 }
 
 impl PostgresRunSupervisor {
+    /// Pins the production configuration across all owners and tenants in
+    /// this application/runtime namespace. Requires an already migrated pool.
+    pub async fn production(
+        pool: PgPool,
+        tenant: &str,
+        runtime: InlineRuntime,
+        owner: impl Into<String>,
+        config: ProductionConfig,
+    ) -> Result<Self, DurableError> {
+        config.validate()?;
+        let runtime = runtime
+            .with_capability_authority(Arc::new(PostgresCapabilityAuthority::new(pool.clone())));
+        let policy = SupervisorPolicy {
+            owner: owner.into(),
+            lease_ms: config.lease_ttl_ms,
+            poll_ms: config.lease_renew_interval_ms.min(250),
+            page_size: 64,
+            parallel: true,
+        };
+        let mut supervisor = Self::new(pool, tenant, runtime, policy)?;
+        config
+            .activate(&supervisor.pool, &supervisor.runtime, tenant)
+            .await?;
+        supervisor.production = Some(config);
+        Ok(supervisor)
+    }
+
     pub fn new(
         pool: PgPool,
         tenant: &str,
@@ -69,6 +97,7 @@ impl PostgresRunSupervisor {
             return Err(DurableError::Conflict);
         }
         Ok(Self {
+            production: None,
             pool,
             tenant: tenant.into(),
             runtime,
@@ -144,7 +173,7 @@ impl PostgresRunSupervisor {
         }
         let signal = CancellationHandle::new();
         let db = self.backend(id, &signal);
-        let lease = match self.acquire(&db, id, 0).await {
+        let lease = match self.acquire(&db, id, 0, Some(&budget)).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -177,12 +206,26 @@ impl PostgresRunSupervisor {
         db: &PostgresAtomicDurableStore,
         id: &str,
         expected: i64,
+        budget: Option<&BudgetSnapshot>,
     ) -> Result<Lease, RecoveryStatus> {
+        if self.production.is_some() {
+            self.runtime
+                .validate_production(&self.tenant)
+                .await
+                .map_err(RecoveryStatus::Runtime)?;
+        }
         db.acquire_guarded(
             format!("{RUN_LEASE_PREFIX}{id}"),
             self.policy.owner.clone(),
             Some(expected),
             u64::from(self.policy.lease_ms),
+            self.production
+                .as_ref()
+                .map(|config| production::Admission {
+                    config,
+                    budget,
+                    parallel: self.policy.parallel,
+                }),
         )
         .await
         .map_err(|e| {
@@ -191,6 +234,12 @@ impl PostgresRunSupervisor {
             } else {
                 RecoveryStatus::Storage(e)
             }
+        })?
+        .ok_or_else(|| {
+            RecoveryStatus::Runtime(RuntimeError::ResourceExhausted {
+                node: id.into(),
+                resource: "production concurrency",
+            })
         })
     }
 
@@ -330,7 +379,7 @@ impl PostgresRunSupervisor {
         }
         let signal = CancellationHandle::new();
         let db = self.backend(id, &signal);
-        let lease = match self.acquire(&db, id, revision).await {
+        let lease = match self.acquire(&db, id, revision, None).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -477,7 +526,11 @@ impl PostgresRunSupervisor {
         work: impl std::future::Future<Output = RecoveryStatus>,
     ) -> RecoveryStatus {
         let ttl = u64::from(self.policy.lease_ms);
-        let tick = Duration::from_millis(ttl / 3);
+        let tick = Duration::from_millis(
+            self.production
+                .as_ref()
+                .map_or(ttl / 3, |config| u64::from(config.lease_renew_interval_ms)),
+        );
         let mut pauses = local.subscribe_pause();
         if *pauses.borrow_and_update() {
             db.apply_control(Some("pause"));

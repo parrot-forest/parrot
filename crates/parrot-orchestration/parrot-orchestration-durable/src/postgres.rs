@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 
 mod activity;
 mod authority;
+mod production;
+pub use production::{ProductionConfig, ProductionUsage};
 mod control;
 pub use authority::PostgresCapabilityAuthority;
 mod inbox;
@@ -133,6 +135,13 @@ create table if not exists orchestration_leases (
   fencing_token bigint not null,
   expires_unix_ms bigint not null,
   primary key (application_id, runtime_id, tenant_id, lease_key)
+);
+alter table orchestration_leases add column if not exists reserved_slots bigint not null default 0 check (reserved_slots >= 0);
+create index if not exists orchestration_active_slots on orchestration_leases(application_id,runtime_id)
+    where reserved_slots > 0;
+create table if not exists orchestration_production (
+  application_id text not null, runtime_id text not null, config jsonb not null,
+  primary key(application_id,runtime_id)
 );
 create table if not exists orchestration_timers (
   application_id text not null,
@@ -409,7 +418,7 @@ impl PostgresAtomicDurableStore {
         }
         let mut tx = self.lock_claim(ClaimRow::Lease, &lease.key).await?;
         let result = sqlx::query(
-            "update orchestration_leases set expires_unix_ms = 0
+            "update orchestration_leases set expires_unix_ms = 0, reserved_slots = 0
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
                and lease_key = $4 and owner = $5 and fencing_token = $6
                and expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
@@ -457,7 +466,7 @@ impl PostgresAtomicDurableStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(sql_error)?;
-        if active == Some(false) {
+        if active == Some(false) || (active.is_none() && self.production_enabled(tx).await?) {
             Err(DurableError::Fenced)
         } else {
             Ok(())
@@ -1446,7 +1455,8 @@ impl PostgresAtomicDurableStore {
         owner: String,
         expected: Option<i64>,
         ttl_ms: u64,
-    ) -> Result<Lease, DurableError> {
+        admission: Option<production::Admission<'_>>,
+    ) -> Result<Option<Lease>, DurableError> {
         self.check_namespace()?;
         if key.trim().is_empty() || owner.trim().is_empty() {
             return Err(DurableError::Conflict);
@@ -1454,6 +1464,7 @@ impl PostgresAtomicDurableStore {
         let ttl = checked_ttl(ttl_ms)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         let run = key.strip_prefix(RUN_LEASE_PREFIX);
+        let mut slots = 0i64;
         let floor = if let Some(run_id) = run {
             self.check_run(run_id)?;
             self.lock_run(&mut tx, run_id).await?;
@@ -1486,6 +1497,14 @@ impl PostgresAtomicDurableStore {
                     }
                 }
             }
+            if let Some(request) = admission {
+                let Some(reserved) = self.admit_slots(&mut tx, &owner, request).await? else {
+                    return Ok(None);
+                };
+                slots = reserved;
+            } else if self.production_enabled(&mut tx).await? {
+                return Err(DurableError::Fenced);
+            }
             saved.map_or(0, |(token, _)| token)
         } else {
             0
@@ -1493,9 +1512,10 @@ impl PostgresAtomicDurableStore {
         let initial = floor.checked_add(1).ok_or(DurableError::Fenced)?;
         let row = sqlx::query(
             "insert into orchestration_leases as l
-             (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms)
-             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6)
+             (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms, reserved_slots)
+             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6, $9)
              on conflict (application_id, runtime_id, tenant_id, lease_key) do update set
+               reserved_slots = excluded.reserved_slots,
                owner = excluded.owner, fencing_token = greatest(l.fencing_token + 1, excluded.fencing_token),
                expires_unix_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6
              where l.expires_unix_ms <= floor(extract(epoch from clock_timestamp()) * 1000)::bigint
@@ -1510,12 +1530,13 @@ impl PostgresAtomicDurableStore {
         .bind(ttl)
         .bind(initial)
         .bind(run.is_none())
+        .bind(slots)
         .fetch_optional(&mut *tx)
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
         self.finish_write(tx, "acquire", &key, 0).await?;
-        Ok(Lease {
+        Ok(Some(Lease {
             key,
             owner,
             expires_unix_ms: db_u64(
@@ -1527,7 +1548,7 @@ impl PostgresAtomicDurableStore {
                 row.try_get::<i64, _>("fencing_token").map_err(sql_error)?,
                 "lease fencing token",
             )?,
-        })
+        }))
     }
 }
 
@@ -1553,7 +1574,9 @@ impl LeaseStore for PostgresAtomicDurableStore {
         _now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
-        self.acquire_guarded(key, owner, None, ttl_ms).await
+        self.acquire_guarded(key, owner, None, ttl_ms, None)
+            .await?
+            .ok_or(DurableError::Conflict)
     }
 
     async fn renew(

@@ -177,6 +177,33 @@ impl NodeRegistry {
 }
 
 impl InlineRuntime {
+    /// Check that the complete graph has explicit, versioned host bindings
+    /// and that the scoped policy authorizes every declared node.
+    pub async fn validate_production(&self, tenant: &str) -> Result<(), RuntimeError> {
+        if self.deployment_digest.is_none()
+            || self.authority.is_none()
+            || self.capabilities.policy.is_none()
+        {
+            return Err(reject(
+                "production requires a deployment catalog, scoped capabilities and live authority",
+            ));
+        }
+        self.admit_schemas()?;
+        let caps = self.capabilities.for_tenant(tenant);
+        self.check_live(tenant, &caps, "deployment").await?;
+        for node in &self.flow.nodes {
+            caps.for_node(node, tenant, now_unix_ms()).map_err(
+                |parrot_orchestration_core::CapabilityError::Denied(capability)| {
+                    RuntimeError::CapabilityDenied {
+                        node: node.id.clone(),
+                        capability,
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn require_checkpoint_for_writes(
         &self,
         has_store: bool,
