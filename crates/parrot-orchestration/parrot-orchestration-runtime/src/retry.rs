@@ -11,6 +11,14 @@ fn invalid() -> RuntimeError {
 pub struct OperationBinding {
     pub operation_id: String,
     intent: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation: Option<OperationReservation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OperationReservation {
+    cost: ResourceCost,
+    digest: [u8; 32],
 }
 
 impl OperationBinding {
@@ -38,14 +46,65 @@ impl OperationBinding {
         Ok(Self {
             operation_id: id,
             intent: Sha256::digest(encoded).into(),
+            reservation: None,
         })
     }
 
     pub fn verify(&self, node: &NodeSpec, ctx: &NodeContext) -> Result<(), RuntimeError> {
-        if Self::new(node, ctx, self.operation_id.clone())? != *self {
+        if Self::new(node, ctx, self.operation_id.clone())?.intent != self.intent {
             return Err(RuntimeError::InvalidInput(
                 "operation intent mismatch".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Amount still held for the current ordinary (non-child) attempt.
+    /// Older checkpoints do not supply evidence for a refund.
+    pub fn reserved_usage(&self) -> Option<ResourceCost> {
+        self.reservation.as_ref().map(|r| r.cost)
+    }
+
+    fn reservation_digest(
+        &self,
+        ctx: &NodeContext,
+        cost: ResourceCost,
+    ) -> Result<[u8; 32], RuntimeError> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(
+            "parrot.operation-reservation.v1",
+            self.intent,
+            ctx.attempt,
+            &ctx.budget,
+            cost,
+        ))
+        .map_err(|_| invalid())?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        ctx: &NodeContext,
+        cost: ResourceCost,
+    ) -> Result<(), RuntimeError> {
+        self.reservation = Some(OperationReservation {
+            cost,
+            digest: self.reservation_digest(ctx, cost)?,
+        });
+        Ok(())
+    }
+
+    pub(super) fn clear_reservation(&mut self) {
+        self.reservation = None;
+    }
+
+    pub(super) fn verify_reservation(&self, ctx: &NodeContext) -> Result<(), RuntimeError> {
+        if let Some(r) = &self.reservation {
+            if self.reservation_digest(ctx, r.cost)? != r.digest {
+                return Err(RuntimeError::InvalidInput(
+                    "invalid operation reservation".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -114,6 +114,31 @@ impl RunAdmission {
                 .find(|a| &a.context.step_id == step)
                 .ok_or_else(|| RuntimeError::InvalidInput("orphan operation binding".into()))?;
             binding.verify(&active.node, &active.context)?;
+            binding.verify_reservation(&active.context)?;
+            if let Some(cost) = binding.reserved_usage() {
+                let invalid =
+                    || RuntimeError::InvalidInput("invalid outstanding operation usage".into());
+                if self.child_reservations.contains_key(step)
+                    || self
+                        .dispatch_queue
+                        .get(step)
+                        .is_some_and(|t| t.settled || t.child_steps != 0 || t.reserved != cost)
+                {
+                    return Err(invalid());
+                }
+                available.consumed_bytes = available
+                    .consumed_bytes
+                    .checked_sub(cost.bytes)
+                    .ok_or_else(invalid)?;
+                available.consumed_external_calls = available
+                    .consumed_external_calls
+                    .checked_sub(cost.external_calls)
+                    .ok_or_else(invalid)?;
+                available.consumed_cost_micros = available
+                    .consumed_cost_micros
+                    .checked_sub(cost.cost_micros)
+                    .ok_or_else(invalid)?;
+            }
         }
         if let Some(status) = &self.deferred_failure {
             if !matches!(
@@ -227,44 +252,54 @@ pub(super) struct RunBudget {
 }
 
 impl RunBudget {
-    pub fn release_unstarted_child(
+    pub fn release_unstarted(
         &mut self,
         ctx: &NodeContext,
         steps: &mut u32,
     ) -> Result<(), RuntimeError> {
-        self.apply_child_usage(ctx, steps, ResourceCost::default(), 0)
+        self.apply_usage(ctx, steps, ResourceCost::default(), 0)
     }
 
-    pub fn settle_child(
+    pub fn settle_receipt(
         &mut self,
         ctx: &NodeContext,
         steps: &mut u32,
         used: ResourceCost,
         actual: u32,
     ) -> Result<(), RuntimeError> {
-        if actual == 0 {
+        if actual == 0 && self.child_reservations.contains_key(&ctx.step_id) {
             return Err(RuntimeError::InvalidOutput {
                 node: ctx.node_id.clone(),
                 reason: "invalid child usage receipt".into(),
             });
         }
-        self.apply_child_usage(ctx, steps, used, actual)
+        self.apply_usage(ctx, steps, used, actual)
     }
 
-    fn apply_child_usage(
+    fn apply_usage(
         &mut self,
         ctx: &NodeContext,
         steps: &mut u32,
         used: ResourceCost,
         actual: u32,
     ) -> Result<(), RuntimeError> {
-        let Some(&(reserved, held)) = self.child_reservations.get(&ctx.step_id) else {
+        let allocation = self
+            .child_reservations
+            .get(&ctx.step_id)
+            .copied()
+            .or_else(|| {
+                self.operations
+                    .get(&ctx.step_id)
+                    .and_then(OperationBinding::reserved_usage)
+                    .map(|cost| (cost, 0))
+            });
+        let Some((reserved, held)) = allocation else {
             // Legacy checkpoints do not prove the allocation. Keep the charge.
             return Ok(());
         };
         let invalid = || RuntimeError::InvalidOutput {
             node: ctx.node_id.clone(),
-            reason: "invalid child usage receipt".into(),
+            reason: "invalid metered receipt".into(),
         };
         if actual > held
             || used.bytes > reserved.bytes
@@ -290,6 +325,9 @@ impl RunBudget {
         self.budget = b;
         *steps = next_steps;
         self.child_reservations.remove(&ctx.step_id);
+        if let Some(binding) = self.operations.get_mut(&ctx.step_id) {
+            binding.clear_reservation();
+        }
         Ok(())
     }
 
@@ -351,7 +389,7 @@ impl WaveBudget {
         child_steps: u32,
     ) -> Result<(), RuntimeError> {
         if child_steps > 0 {
-            self.ledger.release_unstarted_child(ctx, &mut self.steps)
+            self.ledger.release_unstarted(ctx, &mut self.steps)
         } else {
             self.settle(&ctx.node_id, reserved, ResourceCost::default(), 0, None)
         }
@@ -407,15 +445,14 @@ impl WaveBudget {
         if delegated || cost.cost_micros > 0 {
             ctx.budget.max_cost_micros = next.consumed_cost_micros;
         }
-        if let Some(binding) = binding {
-            if self
-                .ledger
-                .operations
-                .insert(ctx.step_id.clone(), binding)
-                .is_none()
-            {
-                self.dirty = true;
+        if let Some(mut binding) = binding {
+            if !delegated {
+                binding.reserve(ctx, cost)?;
+            } else {
+                binding.clear_reservation();
             }
+            self.dirty |= self.ledger.operations.get(&ctx.step_id) != Some(&binding);
+            self.ledger.operations.insert(ctx.step_id.clone(), binding);
         }
         if let Some((_, cp)) = &mut self.durable {
             self.staged_steps.push(ctx.step_id.clone());
@@ -582,7 +619,9 @@ mod tests {
                 },
             ),
         ] {
-            assert!(ledger.settle_child(&ctx, &mut steps, usage, count).is_err());
+            assert!(ledger
+                .settle_receipt(&ctx, &mut steps, usage, count)
+                .is_err());
             assert_eq!(steps, 20);
             assert_eq!(ledger.child_reservations.len(), 2);
             assert_eq!(ledger.budget, before);
@@ -593,7 +632,7 @@ mod tests {
             external_calls: 1,
         };
         for _ in 0..2 {
-            ledger.settle_child(&ctx, &mut steps, usage, 1).unwrap();
+            ledger.settle_receipt(&ctx, &mut steps, usage, 1).unwrap();
             assert_eq!(steps, 12);
             assert_eq!(ledger.child_reservations.len(), 1);
             assert_eq!(ledger.budget.consumed_cost_micros, 54);

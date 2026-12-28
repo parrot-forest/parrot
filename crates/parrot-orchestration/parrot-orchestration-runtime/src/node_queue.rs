@@ -288,6 +288,9 @@ impl InlineRuntime {
 impl WaveBudget {
     /// A sibling retry may checkpoint this refund before the wave completes.
     pub(super) fn mark_settled(&mut self, ctx: &NodeContext) {
+        if let Some(binding) = self.ledger.operations.get_mut(&ctx.step_id) {
+            binding.clear_reservation();
+        }
         if let Some(ticket) = self
             .durable
             .as_mut()

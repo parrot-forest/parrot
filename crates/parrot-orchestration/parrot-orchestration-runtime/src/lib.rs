@@ -132,6 +132,8 @@ pub enum ResolutionProof {
     External,
     Pending,
     Ready(OrchestrationValue),
+    /// Usage for the exact admitted operation. Ordinary operations have zero
+    /// child steps. Delegated operations report their measured child steps.
     Metered {
         output: OrchestrationValue,
         usage: ResourceCost,
@@ -5598,9 +5600,9 @@ impl InlineRuntime {
                         && actual == 0
                         && usage == ResourceCost::default()
                     {
-                        admission.release_unstarted_child(&active.context, &mut steps)?;
+                        admission.release_unstarted(&active.context, &mut steps)?;
                     } else {
-                        admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                        admission.settle_receipt(&active.context, &mut steps, usage, actual)?;
                     }
                 }
                 let (error, kind) = match cause {
@@ -5664,7 +5666,7 @@ impl InlineRuntime {
                         usage,
                         steps: actual,
                     } => {
-                        admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                        admission.settle_receipt(&active.context, &mut steps, usage, actual)?;
                         output
                     }
                     _ => return Err(mismatch()),
@@ -5905,7 +5907,12 @@ impl InlineRuntime {
                     {
                         continue;
                     }
-                    if !admission.child_reservations.contains_key(&ctx.step_id)
+                    if (!admission.child_reservations.contains_key(&ctx.step_id)
+                        && admission
+                            .operations
+                            .get(&ctx.step_id)
+                            .and_then(OperationBinding::reserved_usage)
+                            .is_none())
                         || !matches!(
                             outcome,
                             NodeOutcome::Completed { .. }
@@ -5928,7 +5935,7 @@ impl InlineRuntime {
                                 steps: actual,
                             },
                         ) if output == &saved => {
-                            admission.settle_child(ctx, &mut steps, usage, actual)?
+                            admission.settle_receipt(ctx, &mut steps, usage, actual)?
                         }
                         (
                             NodeOutcome::Failed(failure),
@@ -5937,7 +5944,7 @@ impl InlineRuntime {
                                 metering: Some((usage, actual)),
                             },
                         ) if failure.message == saved => {
-                            admission.settle_child(ctx, &mut steps, usage, actual)?
+                            admission.settle_receipt(ctx, &mut steps, usage, actual)?
                         }
                         (
                             NodeOutcome::Cancelled,
@@ -5947,9 +5954,9 @@ impl InlineRuntime {
                             },
                         ) => {
                             if actual == 0 && usage == ResourceCost::default() {
-                                admission.release_unstarted_child(ctx, &mut steps)?;
+                                admission.release_unstarted(ctx, &mut steps)?;
                             } else {
-                                admission.settle_child(ctx, &mut steps, usage, actual)?;
+                                admission.settle_receipt(ctx, &mut steps, usage, actual)?;
                             }
                         }
                         (
@@ -5960,7 +5967,7 @@ impl InlineRuntime {
                             },
                         ) => {
                             return Err(RuntimeError::InvalidInput(
-                                "child recovery receipt mismatch".into(),
+                                "operation recovery receipt mismatch".into(),
                             ))
                         }
                         // No authoritative meter. Retain the reservation.

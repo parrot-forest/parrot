@@ -49,6 +49,9 @@ fn graph(mode: &str, policy: Policy) -> FlowDefinition {
 struct Probe(AtomicUsize);
 
 struct Child;
+
+#[path = "failure_policy/operation_usage.rs"]
+mod operation_usage;
 #[async_trait::async_trait]
 impl NodeExecutor for Child {
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {

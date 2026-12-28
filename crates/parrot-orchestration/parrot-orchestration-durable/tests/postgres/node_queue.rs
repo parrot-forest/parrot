@@ -6,6 +6,7 @@ struct ReceiptNode {
     pool: sqlx::PgPool,
     exit: bool,
     receipts: bool,
+    measured: bool,
 }
 #[async_trait::async_trait]
 impl NodeExecutor for ReceiptNode {
@@ -75,6 +76,30 @@ impl NodeExecutor for ReceiptNode {
         );
         Ok(Some(ReplaceNode.execute(n, ctx.clone()).await.unwrap()))
     }
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<parrot_orchestration_runtime::ResolutionProof, RuntimeError> {
+        use parrot_orchestration_runtime::ResolutionProof;
+        assert_eq!(operation, format!("payment-{}", node.id));
+        if !self.measured {
+            return Ok(ResolutionProof::External);
+        }
+        let NodeOutcome::Completed { output, .. } = self.recover_attempt(node, ctx).await?.unwrap()
+        else {
+            unreachable!()
+        };
+        Ok(ResolutionProof::Metered {
+            output,
+            usage: parrot_orchestration_runtime::ResourceCost {
+                cost_micros: 1,
+                ..Default::default()
+            },
+            steps: 0,
+        })
+    }
 }
 
 struct ExitOnCommit;
@@ -117,6 +142,7 @@ async fn process_recovery(bounded: bool) {
             pool,
             exit: std::env::var("PARROT_EXIT_NODE").unwrap() == "81",
             receipts: false,
+            measured: false,
         });
         let owner = class_owner_projected(&db, tenant, executor, 1, Some(Arc::new(ExitOnCommit)))
             .await
@@ -185,6 +211,7 @@ async fn process_recovery(bounded: bool) {
                 pool: db.pool().clone(),
                 exit: false,
                 receipts: false,
+                measured: false,
             }),
             1,
         )
@@ -249,6 +276,7 @@ async fn process_recovery(bounded: bool) {
                     pool: db.pool().clone(),
                     exit: false,
                     receipts: true,
+                    measured: bounded,
                 }),
                 1,
             )
@@ -279,6 +307,7 @@ async fn process_recovery(bounded: bool) {
         assert_eq!(
             final_cp.admission.unwrap().budget.consumed_cost_micros,
             match exit {
+                81 if bounded => 2,
                 81 => 5,
                 82 => 2,
                 _ => 6,
