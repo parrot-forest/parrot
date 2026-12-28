@@ -169,17 +169,45 @@ pub struct WaitEventNode {
     pub inbox: Option<Arc<dyn ExternalEventInbox>>,
 }
 
-#[derive(Clone)]
-struct PendingEventClaim {
-    inbox: Arc<dyn ExternalEventInbox>,
-    claim: parrot_workflow_core::ExternalEventClaim,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EventClaimKey {
+    inbox: usize,
+    application: String,
+    runtime: String,
+    version: u64,
+    tenant: String,
+    run: String,
+    node: String,
+    step: String,
+    attempt: u32,
 }
 
-type PendingEventClaims = Arc<Mutex<BTreeMap<String, PendingEventClaim>>>;
+type ClaimSlot = Arc<Mutex<Option<parrot_workflow_core::ExternalEventClaim>>>;
+type EventClaims = BTreeMap<EventClaimKey, (std::sync::Weak<dyn ExternalEventInbox>, ClaimSlot)>;
 
-fn pending_event_claims() -> &'static PendingEventClaims {
-    static CLAIMS: OnceLock<PendingEventClaims> = OnceLock::new();
-    CLAIMS.get_or_init(|| Arc::new(Mutex::new(BTreeMap::new())))
+fn pending_event_claims() -> &'static std::sync::Mutex<EventClaims> {
+    static CLAIMS: OnceLock<std::sync::Mutex<EventClaims>> = OnceLock::new();
+    CLAIMS.get_or_init(Default::default)
+}
+
+// Do not hold the directory lock across user inbox calls. The weak owner keeps
+// the allocation identity unique without retaining a discarded inbox.
+struct ClaimAccess {
+    key: EventClaimKey,
+    slot: ClaimSlot,
+}
+
+impl Drop for ClaimAccess {
+    fn drop(&mut self) {
+        let mut claims = pending_event_claims()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&self.slot) == 2
+            && self.slot.try_lock().is_ok_and(|value| value.is_none())
+        {
+            claims.remove(&self.key);
+        }
+    }
 }
 
 impl WaitEventNode {
@@ -192,42 +220,51 @@ impl WaitEventNode {
         format!("{node_id}:{event_type}:{correlation_key}")
     }
 
-    fn claim_key(context: &NodeContext) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            context.tenant_id, context.run_id, context.node_id, context.step_id
-        )
+    fn claim_access(inbox: &Arc<dyn ExternalEventInbox>, context: &NodeContext) -> ClaimAccess {
+        let key = EventClaimKey {
+            inbox: Arc::as_ptr(inbox) as *const () as usize,
+            application: context.application_id.clone(),
+            runtime: context.runtime_id.clone(),
+            version: context.flow_version,
+            tenant: context.tenant_id.clone(),
+            run: context.run_id.clone(),
+            node: context.node_id.clone(),
+            step: context.step_id.clone(),
+            attempt: context.attempt,
+        };
+        let mut claims = pending_event_claims()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        claims.retain(|_, (owner, _)| owner.strong_count() != 0);
+        let slot = claims
+            .entry(key.clone())
+            .or_insert_with(|| (Arc::downgrade(inbox), ClaimSlot::default()))
+            .1
+            .clone();
+        ClaimAccess { key, slot }
     }
 
-    async fn commit_claim(
-        &self,
-        context: &NodeContext,
-        output: &OrchestrationValue,
-    ) -> Result<(), NodeError> {
-        let key = Self::claim_key(context);
-        let Some(pending) = pending_event_claims().lock().await.remove(&key) else {
+    async fn finish_claim(&self, context: &NodeContext, committed: bool) -> Result<(), NodeError> {
+        let Some(inbox) = &self.inbox else {
             return Ok(());
         };
-        if let Err(error) = pending.inbox.ack(&pending.claim).await {
-            pending_event_claims().lock().await.insert(key, pending);
-            return Err(NodeError::Failed(format!(
-                "external event acknowledgement failed after checkpoint commit: {error}; output={output:?}"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn abort_claim(&self, context: &NodeContext) -> Result<(), NodeError> {
-        let key = Self::claim_key(context);
-        let Some(pending) = pending_event_claims().lock().await.remove(&key) else {
+        let access = Self::claim_access(inbox, context);
+        let mut slot = access.slot.lock().await;
+        let Some(claim) = slot.as_ref() else {
             return Ok(());
         };
-        if let Err(error) = pending.inbox.nack(&pending.claim).await {
-            pending_event_claims().lock().await.insert(key, pending);
-            return Err(NodeError::Failed(format!(
-                "external event claim release failed: {error}"
-            )));
+        if committed {
+            inbox.ack(claim).await.map_err(|error| {
+                NodeError::Failed(format!(
+                    "external event acknowledgement failed after checkpoint commit: {error}"
+                ))
+            })?;
+        } else {
+            inbox.nack(claim).await.map_err(|error| {
+                NodeError::Failed(format!("external event claim release failed: {error}"))
+            })?;
         }
+        *slot = None;
         Ok(())
     }
 }
@@ -253,26 +290,33 @@ impl NodeExecutor for WaitEventNode {
             _ => (self.event_type.clone(), self.correlation_key.clone()),
         };
         if let Some(inbox) = &self.inbox {
-            let claim_key = Self::claim_key(&context);
-            let pending = pending_event_claims().lock().await.get(&claim_key).cloned();
-            let claim = match pending {
-                Some(pending) => Some(pending.claim),
-                None => inbox
+            let access = Self::claim_access(inbox, &context);
+            let mut slot = access.slot.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|claim| claim.expires_unix_ms <= now_unix_ms())
+            {
+                *slot = None;
+            }
+            if slot.is_none() {
+                *slot = inbox
                     .claim(&context.tenant_id, &event_type, &correlation_key)
                     .await
-                    .map_err(NodeError::Failed)?,
-            };
-            if let Some(claim) = claim {
-                let event = claim.event.clone();
-                pending_event_claims().lock().await.insert(
-                    claim_key,
-                    PendingEventClaim {
-                        inbox: inbox.clone(),
-                        claim,
-                    },
-                );
+                    .map_err(NodeError::Failed)?;
+            }
+            if let Some(claim) = slot.as_ref() {
+                let event = &claim.event;
+                if event.tenant_id != context.tenant_id
+                    || event.event_type != event_type
+                    || event.correlation_key != correlation_key
+                    || claim.expires_unix_ms <= now_unix_ms()
+                {
+                    return Err(NodeError::Failed(
+                        "external event scope or expiry mismatch".into(),
+                    ));
+                }
                 return Ok(NodeOutcome::Completed {
-                    output: event.payload,
+                    output: event.payload.clone(),
                     state_patch: None,
                 });
             }
@@ -287,9 +331,9 @@ impl NodeExecutor for WaitEventNode {
         &self,
         _node: &NodeSpec,
         context: &NodeContext,
-        output: &OrchestrationValue,
+        _output: &OrchestrationValue,
     ) -> Result<(), NodeError> {
-        self.commit_claim(context, output).await
+        self.finish_claim(context, true).await
     }
 
     async fn on_abort(
@@ -298,7 +342,7 @@ impl NodeExecutor for WaitEventNode {
         context: &NodeContext,
         _output: &OrchestrationValue,
     ) -> Result<(), NodeError> {
-        self.abort_claim(context).await
+        self.finish_claim(context, false).await
     }
 }
 
@@ -2305,9 +2349,8 @@ mod tests {
         assert!(stack.pop("manual-run").await.unwrap().is_some());
     }
 
-    #[tokio_orchestration::test]
-    async fn waiting_nodes_claim_inbox_events_and_human_task_results() {
-        let context = NodeContext {
+    fn wait_context() -> NodeContext {
+        NodeContext {
             application_id: "workflow".into(),
             runtime_id: "runtime".into(),
             flow_version: 1,
@@ -2323,7 +2366,63 @@ mod tests {
             budget: Default::default(),
             trace: Default::default(),
             deadline_unix_ms: None,
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn external_event_claims_do_not_cross_inboxes_or_application_scopes() {
+        let spec = node("wait", WAIT_EVENT, OrchestrationValue::Null);
+        let mut ctx = wait_context();
+        ctx.run_id = "isolated-events".into();
+        let mut other = ctx.clone();
+        other.application_id = "second-application".into();
+        let first = Arc::new(RecordingInbox::default());
+        let second = Arc::new(RecordingInbox::default());
+        let make = |inbox| WaitEventNode {
+            event_type: "order.paid".into(),
+            correlation_key: "order-1".into(),
+            inbox: Some(inbox),
         };
+        let a = make(first.clone());
+        let b = make(second.clone());
+        let mut event = paid_event();
+        first.publish(event.clone()).await.unwrap();
+        event.payload = OrchestrationValue::text("second");
+        second.publish(event).await.unwrap();
+        assert!(matches!(a.execute(&spec, ctx.clone()).await.unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("paid")));
+        assert!(matches!(b.execute(&spec, ctx.clone()).await.unwrap(),
+            NodeOutcome::Completed { output, .. } if output == OrchestrationValue::text("second")));
+        assert!(matches!(
+            a.execute(&spec, other.clone()).await.unwrap(),
+            NodeOutcome::Waiting(_)
+        ));
+        a.on_abort(&spec, &other, &OrchestrationValue::Null)
+            .await
+            .unwrap();
+        assert_eq!(first.claims.read().await.len(), 1);
+        b.on_abort(&spec, &ctx, &OrchestrationValue::Null)
+            .await
+            .unwrap();
+        a.on_commit(&spec, &ctx, &OrchestrationValue::text("paid"))
+            .await
+            .unwrap();
+        assert!(first.claims.read().await.is_empty());
+        assert!(second.claims.read().await.is_empty());
+        assert_eq!(
+            second
+                .take("tenant", "order.paid", "order-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            OrchestrationValue::text("second")
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn waiting_nodes_claim_inbox_events_and_human_task_results() {
+        let context = wait_context();
         let inbox = Arc::new(parrot_workflow_core::MemoryExternalEventInbox::default());
         inbox
             .publish(parrot_workflow_core::ExternalEvent {
