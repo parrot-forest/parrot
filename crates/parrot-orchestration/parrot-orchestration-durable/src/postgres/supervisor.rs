@@ -53,6 +53,7 @@ pub struct PostgresRunSupervisor {
     after: String,
     archive_after: String,
     payload_after: Option<String>,
+    feed_after: Option<String>,
     retention: Option<retention::Binding>,
     recovery_page_size: Option<usize>,
     after_child: (String, String),
@@ -113,6 +114,7 @@ impl PostgresRunSupervisor {
             after: String::new(),
             archive_after: String::new(),
             payload_after: None,
+            feed_after: None,
             retention: None,
             recovery_page_size: None,
             after_child: Default::default(),
@@ -156,6 +158,7 @@ impl PostgresRunSupervisor {
             .await?;
         self.retention = Some(binding);
         self.payload_after = None;
+        self.feed_after = None;
         self.archive_after.clear();
         Ok(self)
     }
@@ -165,6 +168,13 @@ impl PostgresRunSupervisor {
     pub fn with_payload_retention(mut self) -> Result<Self, DurableError> {
         self.retention.as_ref().ok_or(DurableError::Conflict)?;
         self.payload_after = Some(String::new());
+        Ok(self)
+    }
+
+    /// Enable lifecycle feed retention after binding the external archive.
+    pub fn with_feed_retention(mut self) -> Result<Self, DurableError> {
+        self.retention.as_ref().ok_or(DurableError::Conflict)?;
+        self.feed_after = Some(String::new());
         Ok(self)
     }
 
@@ -492,6 +502,55 @@ impl PostgresRunSupervisor {
         Ok(total)
     }
 
+    /// Export at most one continuous feed segment per run on this page.
+    pub async fn archive_feed_page(&mut self) -> Result<ArchiveReport, DurableError> {
+        let config = self.production.as_ref().ok_or(DurableError::Conflict)?;
+        let after = self.feed_after.as_ref().ok_or(DurableError::Conflict)?;
+        let policy = &self
+            .retention
+            .as_ref()
+            .ok_or(DurableError::Conflict)?
+            .policy;
+        self.runtime
+            .validate_production(&self.tenant)
+            .await
+            .map_err(|e| DurableError::Store(e.to_string()))?;
+        let flow = self.runtime.flow();
+        let ids=sqlx::query_scalar::<_,String>(
+            r#"select run_id from orchestration_runs r where application_id=$1 and runtime_id=$2 and tenant_id=$3
+            and run_id collate "C">$4 and ($5::text is null or run_id=$5)
+            and checkpoint->>'flow_id'=$6 and checkpoint->>'flow_version'=$7
+            and (checkpoint ? 'checkpoint_v1' or checkpoint @> '{"completed":true,"status":"Completed"}')
+            and extract(epoch from clock_timestamp()-updated_at)>=($8::bigint*86400)
+            and exists(select from orchestration_event_segments s where s.application_id=$1 and s.runtime_id=$2
+                and s.tenant_id=$3 and s.run_id=r.run_id and s.start_sequence=0)
+            and exists(select from orchestration_feed f where f.application_id=$1 and f.runtime_id=$2
+                and f.tenant_id=$3 and f.run_id=r.run_id)
+            order by run_id collate "C" limit $9"#)
+            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
+            .bind(after).bind(self.bound_run.as_deref()).bind(&flow.id).bind(flow.version.to_string())
+            .bind(i64::from(policy.event_days.max(config.event_cursor_retention_days))).bind(i64::from(self.policy.page_size))
+            .fetch_all(&self.pool).await.map_err(sql_error)?;
+        let last = ids.len() < self.policy.page_size as usize;
+        let mut total = ArchiveReport::default();
+        for id in ids {
+            self.feed_after = Some(id.clone());
+            let events = self
+                .backend(&id, &CancellationHandle::new())
+                .archive_feed(config, &self.runtime)
+                .await?;
+            if events > 0 {
+                total.runs += 1;
+                total.segments += 1;
+                total.events += events;
+            }
+        }
+        if last {
+            self.feed_after = Some(String::new());
+        }
+        Ok(total)
+    }
+
     /// Backpressure from the report consumer delays the next scan. No lease
     /// is held while a report waits for channel capacity.
     pub async fn serve(
@@ -530,6 +589,12 @@ impl PostgresRunSupervisor {
                     if archive.payload_after.is_some() {
                         if let Err(e)=archive.archive_payloads_page().await{
                             let report=RecoveryReport{run_id:archive.payload_after.clone().unwrap_or_default(),status:RecoveryStatus::Storage(e)};
+                            if errors.send(report).await.is_err(){return Ok(())}
+                        }
+                    }
+                    if archive.feed_after.is_some() {
+                        if let Err(e)=archive.archive_feed_page().await{
+                            let report=RecoveryReport{run_id:archive.feed_after.clone().unwrap_or_default(),status:RecoveryStatus::Storage(e)};
                             if errors.send(report).await.is_err(){return Ok(())}
                         }
                     }

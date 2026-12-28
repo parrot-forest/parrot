@@ -343,6 +343,7 @@ impl PostgresRunSupervisor {
             if prior.policy.archive_uri != next.policy.archive_uri {
                 let cold:bool=sqlx::query_scalar("select
                     exists(select from orchestration_event_segments where application_id=$1 and runtime_id=$2 and tenant_id=$3 and octet_length(body)=0)
+                    or exists(select from orchestration_feed_segments where application_id=$1 and runtime_id=$2 and tenant_id=$3)
                     or exists(select from orchestration_runs where application_id=$1 and runtime_id=$2 and tenant_id=$3 and checkpoint ? 'checkpoint_v1')
                     or exists(select from orchestration_outbox where application_id=$1 and runtime_id=$2 and tenant_id=$3 and payload ? 'outbox_v1')")
                     .bind(app).bind(rt).bind(tenant).fetch_one(&mut *tx).await.map_err(sql_error)?;
@@ -380,6 +381,9 @@ impl PostgresRunSupervisor {
         self.retention = Some(next);
         self.archive_after.clear();
         if let Some(cursor) = &mut self.payload_after {
+            cursor.clear()
+        }
+        if let Some(cursor) = &mut self.feed_after {
             cursor.clear()
         }
         Ok(revision)

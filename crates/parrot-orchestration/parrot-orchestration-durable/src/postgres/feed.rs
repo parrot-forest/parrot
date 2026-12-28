@@ -3,6 +3,8 @@ use super::*;
 use parrot_orchestration_core::{EventEnvelope, EventType};
 use parrot_orchestration_runtime::CheckpointStatus;
 use sha2::{Digest, Sha256};
+mod archive;
+pub use archive::{FeedPage, FeedSnapshot};
 
 fn consumer_id(name: &str) -> Result<(), DurableError> {
     if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
@@ -171,52 +173,10 @@ impl PostgresAtomicDurableStore {
         after: u64,
         limit: usize,
     ) -> Result<Vec<EventEnvelope>, DurableError> {
-        self.check_run(run)?;
-        if !(1..=1024).contains(&limit) {
-            return Err(DurableError::Conflict);
+        match self.feed_page(run, after, limit, true).await? {
+            FeedPage::Events(events) => Ok(events),
+            FeedPage::CursorExpired(_) => Err(DurableError::Conflict),
         }
-        let ns = &self.namespace;
-        let rows=sqlx::query("select h.last_sequence,f.sequence,f.event_id::text as identity,f.body
-            from orchestration_feed_heads h left join lateral (
-                select sequence,event_id,body from orchestration_feed
-                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and sequence>$5 order by sequence limit $6
-            ) f on true where h.application_id=$1 and h.runtime_id=$2 and h.tenant_id=$3 and h.run_id=$4 order by f.sequence")
-            .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
-            .bind(sql_i64_u64(after,"sequence")?).bind(limit as i64).fetch_all(&self.pool).await.map_err(sql_error)?;
-        let head = match rows.first() {
-            Some(r) => db_u64(r.try_get("last_sequence").map_err(sql_error)?, "head")?,
-            None => 0,
-        };
-        let expected = head
-            .checked_sub(after)
-            .ok_or(DurableError::Conflict)?
-            .min(limit as u64);
-        if expected == 0 {
-            return Ok(Vec::new());
-        }
-        if rows.len() as u64 != expected {
-            return Err(DurableError::Conflict);
-        }
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let sequence = after + events.len() as u64 + 1;
-            let e: EventEnvelope = serde_json::from_value(row.try_get("body").map_err(sql_error)?)
-                .map_err(json_error)?;
-            if e.schema_version != 1
-                || e.sequence != sequence
-                || e.run_id != run
-                || e.application_id != ns.application_id
-                || e.runtime_id != ns.runtime_id
-                || e.tenant_id != ns.tenant_id
-                || e.payload.is_some()
-                || e.event_id != row.try_get::<String, _>("identity").map_err(sql_error)?
-                || sequence as i64 != row.try_get::<i64, _>("sequence").map_err(sql_error)?
-            {
-                return Err(DurableError::Conflict);
-            }
-            events.push(e);
-        }
-        Ok(events)
     }
 
     /// Follow one consumer with at most one unacknowledged delivery per stream.
@@ -277,16 +237,17 @@ impl PostgresAtomicDurableStore {
     ) -> Result<(), DurableError> {
         self.check_run(run)?;
         consumer_id(consumer)?;
-        let ns = &self.namespace;
-        let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        let valid:bool=sqlx::query_scalar("select exists(select from orchestration_feed
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and sequence=$5 and event_id::text=$6
-            and body->>'event_id'=$6 and body->>'sequence'=$5::bigint::text)")
-            .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
-            .bind(sql_i64_u64(sequence,"sequence")?).bind(event_id).fetch_one(&mut *tx).await.map_err(sql_error)?;
-        if !valid {
+        let after = sequence.checked_sub(1).ok_or(DurableError::Conflict)?;
+        let event = self
+            .read_feed(run, after, 1)
+            .await?
+            .pop()
+            .ok_or(DurableError::Conflict)?;
+        if event.sequence != sequence || event.event_id != event_id {
             return Err(DurableError::Conflict);
         }
+        let ns = &self.namespace;
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
         let sql = if sequence == 1 {
             "insert into orchestration_feed_acks as c(application_id,runtime_id,tenant_id,run_id,consumer,sequence)
              values($1,$2,$3,$4,$5,$6) on conflict(application_id,runtime_id,tenant_id,run_id,consumer)

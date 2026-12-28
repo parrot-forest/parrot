@@ -38,7 +38,9 @@ pub struct OrchestrationEvent {
 }
 
 /// External lifecycle events. The original recovery enum keeps its binary layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum EventType {
     RunCreated,

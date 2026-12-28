@@ -197,12 +197,24 @@ impl PostgresAtomicDurableStore {
         config: &ProductionConfig,
         runtime: &parrot_orchestration_runtime::InlineRuntime,
     ) -> Result<Option<PgRow>, DurableError> {
+        self.lock_completed_candidate(tx, config, runtime, false)
+            .await
+    }
+
+    pub(super) async fn lock_completed_candidate(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        config: &ProductionConfig,
+        runtime: &parrot_orchestration_runtime::InlineRuntime,
+        include_archived: bool,
+    ) -> Result<Option<PgRow>, DurableError> {
         let ns = &self.namespace;
         let run = &ns.run_id;
         self.check_run(run)?;
         self.lock_run(tx, run).await?;
         sqlx::query(
             "select r.checkpoint, r.checkpoint_version, r.fencing_token,
+               (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri,
                floor(extract(epoch from clock_timestamp()-r.updated_at)/86400)::bigint as age from orchestration_runs r
              join orchestration_production p using(application_id,runtime_id)
              join orchestration_leases l on l.application_id=r.application_id and l.runtime_id=r.runtime_id
@@ -211,9 +223,9 @@ impl PostgresAtomicDurableStore {
                and p.config=$6 and r.checkpoint->>'flow_id'=$7 and r.checkpoint->>'flow_version'=$8
                and extract(epoch from clock_timestamp()-r.updated_at)>=($9::bigint*86400)
                and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
-               and r.checkpoint @> '{\"completed\":true,\"status\":\"Completed\"}'
+               and (($10 and r.checkpoint ? 'checkpoint_v1') or (r.checkpoint @> '{\"completed\":true,\"status\":\"Completed\"}'
                and r.checkpoint->'active_nodes'='[]'::jsonb
-               and r.checkpoint->'events' ? 'cursor_v1'
+               and r.checkpoint->'events' ? 'cursor_v1'))
                and not exists(select from orchestration_run_commands c where c.application_id=$1
                  and c.runtime_id=$2 and c.tenant_id=$3 and c.run_id=$4 and c.receipt is null)
                and not exists(select from orchestration_workflow_records w
@@ -224,6 +236,7 @@ impl PostgresAtomicDurableStore {
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
             .bind(RUN_LEASE_PREFIX).bind(config.pinned(runtime)?)
             .bind(&runtime.flow().id).bind(runtime.flow().version.to_string()).bind(i64::from(config.event_cursor_retention_days))
+            .bind(include_archived)
             .fetch_optional(&mut **tx).await.map_err(sql_error)
     }
 

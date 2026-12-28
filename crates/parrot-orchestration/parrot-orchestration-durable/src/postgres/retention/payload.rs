@@ -189,6 +189,7 @@ impl PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         let report = self.transfer_history(&mut tx, &history, true).await?;
+        self.restore_feed(&mut tx).await?;
         loop {
             let effects = sqlx::query(
                 "select outbox_id,operation_id,payload from orchestration_outbox

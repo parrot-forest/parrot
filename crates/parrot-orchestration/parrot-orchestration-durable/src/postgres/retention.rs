@@ -230,7 +230,11 @@ impl Binding {
         let key = self.key(ns, run, first, digest);
         self.fetch(key, digest).await
     }
-    async fn fetch(&self, key: [u8; 32], digest: [u8; 32]) -> Result<Vec<u8>, DurableError> {
+    pub(super) async fn fetch(
+        &self,
+        key: [u8; 32],
+        digest: [u8; 32],
+    ) -> Result<Vec<u8>, DurableError> {
         let body = tokio::time::timeout(std::time::Duration::from_secs(30), self.backend.get(key))
             .await
             .map_err(storage_error)??;
@@ -249,7 +253,7 @@ impl Binding {
         let key = self.key(ns, &ns.run_id, first, digest);
         self.publish_checked(key, digest, body).await
     }
-    async fn publish_checked(
+    pub(super) async fn publish_checked(
         &self,
         key: [u8; 32],
         digest: [u8; 32],

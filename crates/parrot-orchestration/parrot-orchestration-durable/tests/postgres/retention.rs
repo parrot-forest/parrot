@@ -1,4 +1,6 @@
 use super::*;
+#[path = "feed_retention.rs"]
+mod feed_retention;
 #[path = "payload.rs"]
 mod payload;
 #[path = "revision.rs"]

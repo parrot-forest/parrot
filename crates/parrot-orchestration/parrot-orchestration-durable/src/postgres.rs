@@ -23,6 +23,7 @@ mod production;
 pub use production::{ProductionConfig, ProductionUsage};
 mod control;
 mod feed;
+pub use feed::{FeedPage, FeedSnapshot};
 mod history;
 mod retention;
 mod wait_cancel;
@@ -63,6 +64,19 @@ create table if not exists orchestration_feed (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   sequence bigint not null check(sequence>0), event_id uuid not null unique, body jsonb not null,
   primary key(application_id,runtime_id,tenant_id,run_id,sequence)
+);
+create table if not exists orchestration_feed_snapshots (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  through bigint not null check(through>0), body bytea not null, digest bytea not null check(octet_length(digest)=32),
+  primary key(application_id,runtime_id,tenant_id,run_id)
+);
+create table if not exists orchestration_feed_segments (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  first_sequence bigint not null check(first_sequence>0), last_sequence bigint not null,
+  digest bytea not null check(octet_length(digest)=32),
+  check(last_sequence>=first_sequence and last_sequence-first_sequence<128),
+  primary key(application_id,runtime_id,tenant_id,run_id,first_sequence),
+  unique(application_id,runtime_id,tenant_id,run_id,last_sequence)
 );
 create table if not exists orchestration_feed_acks (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
