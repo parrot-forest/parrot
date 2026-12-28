@@ -5,6 +5,8 @@ mod bounded;
 mod history;
 #[path = "node_queue.rs"]
 mod node_queue;
+#[path = "operation_receipts.rs"]
+mod operation_receipts;
 #[path = "start_queue.rs"]
 mod start_queue;
 #[path = "subflow_window.rs"]

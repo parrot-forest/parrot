@@ -32,7 +32,12 @@ pub use history::ArchiveReport;
 pub use retention::{EventArchive, FileEventArchive, PayloadArchiveReport};
 mod inbox;
 mod node_queue;
+mod operation_receipts;
 pub use inbox::PostgresExternalEventInbox;
+pub use operation_receipts::{
+    OperationFact, OperationReceiptKey, OperationStatement, PostgresOperationReceipts,
+    SignedOperationFact,
+};
 mod workflow;
 pub use workflow::external::signed::{
     ExternalReceiptKeys, ExternalReceiptLookup, ExternalReceiptQuery, ExternalReceiptRole,
@@ -55,6 +60,13 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_operation_receipts (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  step_id text not null, attempt bigint not null check(attempt>0), operation_id text not null,
+  result bytea, charge bytea,
+  primary key(application_id,runtime_id,tenant_id,run_id,step_id,attempt),
+  check(result is not null or charge is not null)
+);
 create table if not exists orchestration_feed_heads (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   last_sequence bigint not null check(last_sequence>0),

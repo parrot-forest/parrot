@@ -62,6 +62,12 @@ impl NodeExecutor for ReceiptNode {
         if !self.receipts {
             return Ok(None);
         }
+        if self.measured {
+            return Ok(operation_receipts::queued_ledger(self.pool.clone(), ctx)
+                .recover_attempt(n, ctx, &format!("payment-{}", n.id))
+                .await
+                .unwrap());
+        }
         let present: bool = sqlx::query_scalar(
             "select exists(select from dispatch_test_effects where app=$1 and node=$2)",
         )
@@ -87,18 +93,10 @@ impl NodeExecutor for ReceiptNode {
         if !self.measured {
             return Ok(ResolutionProof::External);
         }
-        let NodeOutcome::Completed { output, .. } = self.recover_attempt(node, ctx).await?.unwrap()
-        else {
-            unreachable!()
-        };
-        Ok(ResolutionProof::Metered {
-            output,
-            usage: parrot_orchestration_runtime::ResourceCost {
-                cost_micros: 1,
-                ..Default::default()
-            },
-            steps: 0,
-        })
+        Ok(operation_receipts::queued_ledger(self.pool.clone(), ctx)
+            .proof(node, ctx, operation)
+            .await
+            .unwrap())
     }
 }
 
@@ -284,6 +282,7 @@ async fn process_recovery(bounded: bool) {
             .unwrap())
             .clone();
             if bounded {
+                operation_receipts::submit_after_crash(&db).await;
                 next = next.with_recovery_window(1).unwrap();
             }
             report = next.recover_page(&stop).await.unwrap().pop().unwrap();

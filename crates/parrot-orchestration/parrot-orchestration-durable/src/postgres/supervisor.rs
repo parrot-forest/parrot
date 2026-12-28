@@ -353,6 +353,13 @@ impl PostgresRunSupervisor {
                 and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
                 and ($9::text is null or r.run_id=$9)
                 and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
+                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
+                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                    join orchestration_operation_receipts o on o.application_id=r.application_id
+                      and o.runtime_id=r.runtime_id and o.tenant_id=r.tenant_id and o.run_id=r.run_id
+                      and o.step_id=a#>>'{context,step_id}' and o.attempt::text=a#>>'{context,attempt}'
+                      and o.operation_id=a#>>'{outcome,Unknown,operation_id}'
+                      and o.result is not null and o.charge is not null))
                   or ($10::boolean and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
                     and exists(select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
                       where a#>>'{node,kind}'=$11 and a->'outcome' ? 'Unknown'))

@@ -6,7 +6,7 @@ use parrot_orchestration_runtime::{
 };
 use sha2::{Digest, Sha256};
 
-fn binding(ctx: &NodeContext, ticket: &DispatchTicket) -> Result<Vec<u8>, DurableError> {
+pub(super) fn binding(ctx: &NodeContext, ticket: &DispatchTicket) -> Result<Vec<u8>, DurableError> {
     if ticket.attempt != ctx.attempt {
         return Err(DurableError::Conflict);
     }
