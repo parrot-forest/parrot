@@ -1,5 +1,12 @@
 use super::*;
-use parrot_agent_core::{GraphDefinition, Metadata};
+use parrot_agent_core::{GraphDefinition, Metadata, UsageBudget, UsageTotals};
+
+/// Cumulative charges for committed node boundaries in a metered run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalUsage {
+    pub limit: UsageBudget,
+    pub totals: UsageTotals,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JournalStatus {
@@ -19,6 +26,8 @@ pub enum JournalStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<JournalUsage>,
     pub graph: GraphDefinition,
     pub checkpoint: Checkpoint,
     pub next: Option<String>,
@@ -26,6 +35,47 @@ pub struct Journal {
     pub events: Vec<AgentEvent>,
 }
 impl Journal {
+    pub(crate) fn validate_usage(&self, prior: Option<&Journal>) -> Result<(), StoreError> {
+        let invalid = || StoreError::Failure("invalid or regressing journal usage".into());
+        if let Some(current) = self.usage {
+            UsageTotals::default()
+                .accumulate(current.limit, current.totals)
+                .map_err(|_| invalid())?;
+        }
+        if let Some(old) = prior {
+            if let Some(previous) = old.usage {
+                let next = self.usage.ok_or_else(invalid)?;
+                let a = previous.limit;
+                let b = next.limit;
+                let x = previous.totals;
+                let y = next.totals;
+                if b.max_calls > a.max_calls
+                    || b.max_input_tokens > a.max_input_tokens
+                    || b.max_output_tokens > a.max_output_tokens
+                    || b.max_bytes > a.max_bytes
+                    || b.max_cost_micros > a.max_cost_micros
+                    || y.calls < x.calls
+                    || y.input_tokens < x.input_tokens
+                    || y.output_tokens < x.output_tokens
+                    || y.bytes < x.bytes
+                    || y.cost_micros < x.cost_micros
+                    || self.checkpoint.state.version < old.checkpoint.state.version
+                    || matches!(
+                        old.status,
+                        JournalStatus::Completed | JournalStatus::Failed | JournalStatus::Cancelled
+                    )
+                {
+                    return Err(invalid());
+                }
+            } else if self.usage.is_some()
+                && (old.checkpoint.state.version != 0 || old.status != JournalStatus::Ready)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn create(
         graph: GraphDefinition,
         id: String,
@@ -55,6 +105,7 @@ impl Journal {
             metadata,
         };
         Ok(Self {
+            usage: None,
             next: Some(entry),
             status: JournalStatus::Ready,
             checkpoint: Checkpoint {
@@ -144,6 +195,7 @@ pub trait RunJournal: Send + Sync {
 impl RunJournal for FileStore {
     async fn restore(&self, id: &str) -> Result<Journal, StoreError> {
         let run: Journal = self.read_json(&self.path("run", id))?;
+        run.validate_usage(None)?;
         if run.checkpoint.run_id != id
             || run.checkpoint.graph_version != run.graph.version
             || run.events.last().map(|e| e.identity().1) != run.checkpoint.last_event_id.as_deref()
@@ -155,15 +207,16 @@ impl RunJournal for FileStore {
     async fn commit(&self, run: &mut Journal) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         let path = self.path("run", &run.checkpoint.run_id);
-        let actual = if path.exists() {
-            self.read_json::<Journal>(&path)?.checkpoint.version
-        } else {
-            0
-        };
+        let previous = path
+            .exists()
+            .then(|| self.read_json::<Journal>(&path))
+            .transpose()?;
+        let actual = previous.as_ref().map_or(0, |r| r.checkpoint.version);
         let expected = run.checkpoint.version;
         if actual != expected {
             return Err(StoreError::VersionConflict { actual, expected });
         }
+        run.validate_usage(previous.as_ref())?;
         let mut next = run.clone();
         next.checkpoint.version = expected
             .checked_add(1)

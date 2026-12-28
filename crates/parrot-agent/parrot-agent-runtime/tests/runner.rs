@@ -965,7 +965,14 @@ async fn provider_lost_reply_survives_journal_reopen_without_redispatch() {
             .with_executor("a", Arc::new(ProviderNodeAdapter::new(provider, "mock")))
             .with_executor("b", Arc::new(Identity))
             .with_journal(store.clone());
-        let result = runner.run("paid", AgentValue::Integer(1)).await;
+        let meter = parrot_agent_runtime::RunUsage::new(parrot_agent_core::UsageBudget {
+            max_calls: 1,
+            max_cost_micros: 60,
+            ..Default::default()
+        });
+        let result = meter
+            .scope(runner.run("paid", AgentValue::Integer(1)))
+            .await;
         assert!(
             matches!(result,Err(RuntimeError::ProviderOutcomeUnknown{provider_id,request_id}) if provider_id=="original" && request_id=="paid:step:1")
         );
@@ -984,11 +991,21 @@ async fn provider_lost_reply_survives_journal_reopen_without_redispatch() {
         .with_executor("b", Arc::new(Identity));
     let saved = store.restore("paid").await.unwrap();
     let version = saved.checkpoint.version;
-    let receipt = MockProvider::response(
+    let mut receipt = MockProvider::response(
         &parrot_agent_providers::text_request("paid:step:1", "query"),
         "settled",
         "original",
     );
+    receipt.usage.estimated_cost_micros = 55;
+    receipt.usage.input_bytes = 50;
+    receipt.usage.output_bytes = 10;
+    let mut excessive = receipt.clone();
+    excessive.usage.estimated_cost_micros = 61;
+    assert!(runner
+        .resolve_provider_receipt("paid", version, excessive)
+        .await
+        .is_err());
+    assert_eq!(store.restore("paid").await.unwrap(), saved);
     for (provider, request) in [("changed", "paid:step:1"), ("original", "other:step:1")] {
         let mut wrong = receipt.clone();
         wrong.provider_id = provider.into();
@@ -1007,6 +1024,15 @@ async fn provider_lost_reply_survives_journal_reopen_without_redispatch() {
     let completed = runner.run("paid", AgentValue::Integer(1)).await.unwrap();
     assert_eq!(completed.output, AgentValue::Text("settled".into()));
     assert_eq!(completed.steps, 2);
+    let final_usage = store.restore("paid").await.unwrap().usage.unwrap();
+    assert_eq!(
+        (
+            final_usage.totals.calls,
+            final_usage.totals.bytes,
+            final_usage.totals.cost_micros
+        ),
+        (1, 60, 55)
+    );
     assert_eq!(first.call_count(), 1);
     assert_eq!(changed.call_count(), 0);
     std::fs::remove_dir_all(root).unwrap();
@@ -1032,4 +1058,147 @@ async fn unknown_provider_skips_failure_edge_and_graph_retry() {
         matches!(runner.run("unknown",AgentValue::Integer(1)).await,Err(RuntimeError::ProviderOutcomeUnknown{request_id,..}) if request_id=="unknown:step:1")
     );
     assert_eq!(provider.call_count(), 1);
+}
+
+#[tokio::test]
+async fn journal_meter_survives_pause_and_rejects_regression() {
+    use parrot_agent_core::{UsageBudget, UsageTotals};
+    use parrot_agent_durable::{JournalStatus, MemoryStore, RunJournal};
+    use parrot_agent_runtime::RunUsage;
+    struct Bill;
+    #[async_trait]
+    impl NodeExecutor for Bill {
+        async fn execute(
+            &self,
+            _: &NodeDefinition,
+            ctx: NodeContext,
+        ) -> Result<NodeResult, RuntimeError> {
+            RunUsage::charge(UsageTotals {
+                calls: 1,
+                cost_micros: 5,
+                input_tokens: 2,
+                output_tokens: 3,
+                bytes: 7,
+            })
+            .map_err(|e| RuntimeError::Node {
+                node: ctx.step_id,
+                reason: e.to_string(),
+            })?;
+            Ok(NodeResult {
+                output: ctx.state.value,
+                events: vec![],
+            })
+        }
+    }
+    let store = Arc::new(MemoryStore::default());
+    let mut g = graph();
+    g.nodes[0].kind = NodeKind::HumanApproval;
+    let runner = GraphRunner::new(g)
+        .unwrap()
+        .with_journal(store.clone())
+        .with_executor("a", Arc::new(Bill))
+        .with_executor("b", Arc::new(Bill));
+    let run = || runner.run("meter", AgentValue::Null);
+    let meter = RunUsage::new(UsageBudget {
+        max_calls: 2,
+        max_cost_micros: 10,
+        ..Default::default()
+    });
+    assert!(matches!(
+        meter.scope(run()).await,
+        Err(RuntimeError::ApprovalRequired)
+    ));
+    let mut paused = store.restore("meter").await.unwrap();
+    assert_eq!(paused.usage.unwrap().totals, meter.totals());
+    for index in 0..4 {
+        let mut bad = paused.clone();
+        match index {
+            0 => bad.usage.as_mut().unwrap().totals.calls = 0,
+            1 => bad.usage.as_mut().unwrap().limit.max_calls = 4,
+            2 => bad.usage = None,
+            _ => bad.usage.as_mut().unwrap().totals.bytes = u64::MAX,
+        }
+        assert!(store.commit(&mut bad).await.is_err());
+        assert_eq!(store.restore("meter").await.unwrap(), paused);
+    }
+    paused.transition(JournalStatus::Ready, "verified").unwrap();
+    store.commit(&mut paused).await.unwrap();
+    let narrow = RunUsage::new(UsageBudget {
+        max_cost_micros: 4,
+        ..Default::default()
+    });
+    assert!(narrow.scope(run()).await.is_err());
+    assert_eq!(store.restore("meter").await.unwrap(), paused);
+    let next = RunUsage::new(UsageBudget::default());
+    for _ in 0..2 {
+        assert_eq!(next.scope(run()).await.unwrap().steps, 2);
+        assert_eq!(
+            next.totals(),
+            UsageTotals {
+                calls: 2,
+                cost_micros: 10,
+                bytes: 14,
+                input_tokens: 4,
+                output_tokens: 6
+            }
+        );
+    }
+    let mut done = store.restore("meter").await.unwrap();
+    assert_eq!(done.usage.unwrap().limit.max_cost_micros, 10);
+    let altered = parrot_agent_runtime::RunOverrides {
+        metadata: BTreeMap::from([("parrot.tenant_id".into(), AgentValue::Text("other".into()))]),
+        ..Default::default()
+    };
+    assert!(runner
+        .run_with_context("meter", AgentValue::Null, &CancellationFlag::new(), altered)
+        .await
+        .is_err());
+    assert!(store.commit(&mut done).await.is_err());
+}
+
+#[tokio::test]
+async fn journal_meter_is_bound_before_first_dispatch() {
+    use parrot_agent_durable::{MemoryStore, RunJournal};
+    use parrot_agent_runtime::RunUsage;
+    let store = Arc::new(MemoryStore::default());
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_journal(store.clone());
+    let limit = parrot_agent_core::UsageBudget {
+        max_calls: 1,
+        ..Default::default()
+    };
+    let meter = RunUsage::new(limit);
+    assert!(matches!(
+        meter
+            .scope(runner.run("initial", AgentValue::Integer(1)))
+            .await,
+        Err(RuntimeError::MissingExecutor(_))
+    ));
+    let saved = store.restore("initial").await.unwrap();
+    assert_eq!(saved.checkpoint.version, 1);
+    assert_eq!(saved.usage.unwrap().limit, limit);
+    let provider = Arc::new(MockProvider::new("mock"));
+    let model = Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock"));
+    let runner = runner
+        .with_executor("a", model.clone())
+        .with_executor("b", model);
+    let resumed = RunUsage::new(Default::default());
+    let error = resumed
+        .scope(runner.run("initial", AgentValue::Integer(1)))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("calls"), "{error}");
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(
+        store
+            .restore("initial")
+            .await
+            .unwrap()
+            .usage
+            .unwrap()
+            .totals
+            .calls,
+        1
+    );
 }

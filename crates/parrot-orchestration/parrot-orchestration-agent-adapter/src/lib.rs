@@ -475,6 +475,42 @@ impl AgentActivity {
     }
 }
 
+impl AgentActivity {
+    fn restore_meter(
+        &self,
+        run: &parrot_agent_durable::Journal,
+        budget: &parrot_orchestration_core::BudgetSnapshot,
+    ) -> Result<(), NodeError> {
+        let Some(saved) = run.usage else {
+            return Ok(());
+        };
+        let totals = saved.totals;
+        let invalid = || NodeError::NonRetryable("agent journal exceeds delegated budget".into());
+        let steps = u32::try_from(run.checkpoint.state.version).map_err(|_| invalid())?;
+        let cost = ResourceCost {
+            bytes: totals.bytes,
+            cost_micros: totals.cost_micros,
+            external_calls: u32::try_from(totals.calls).map_err(|_| invalid())?,
+        };
+        if steps == 0
+            || steps > budget.steps_remaining()
+            || cost.bytes > budget.max_bytes.saturating_sub(budget.consumed_bytes)
+            || cost.external_calls
+                > budget
+                    .max_external_calls
+                    .saturating_sub(budget.consumed_external_calls)
+            || cost.cost_micros
+                > budget
+                    .max_cost_micros
+                    .saturating_sub(budget.consumed_cost_micros)
+        {
+            return Err(invalid());
+        }
+        let _ = self.receipt.set((cost, steps));
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl NodeExecutor for AgentActivity {
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
@@ -746,10 +782,12 @@ impl NodeExecutor for AgentActivity {
                     ChildRunStatus::Running => {
                         match self
                             .runner
-                            .completed_journal_output(&child_run_id, &input, &overrides.metadata)
+                            .completed_journal(&child_run_id, &input, &overrides.metadata)
                             .await
                         {
-                            Ok(Some(value)) => {
+                            Ok(Some(journal)) => {
+                                let value = journal.checkpoint.state.value.clone();
+                                self.restore_meter(&journal, &context.budget)?;
                                 let output = from_agent_value(value.clone())
                                     .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
                                 let mut done = record;
@@ -805,6 +843,19 @@ impl NodeExecutor for AgentActivity {
                             );
                             return Err(NodeError::Failed(reason.into()));
                         };
+                        if let Some(journal) = self
+                            .runner
+                            .completed_journal(&child_run_id, &input, &overrides.metadata)
+                            .await
+                            .map_err(map_agent_error)?
+                        {
+                            if &journal.checkpoint.state.value != output {
+                                return Err(NodeError::NonRetryable(
+                                    "agent journal result differs from child receipt".into(),
+                                ));
+                            }
+                            self.restore_meter(&journal, &context.budget)?;
+                        }
                         let output = match from_agent_value(output.clone()) {
                             Ok(output) => output,
                             Err(error) => {

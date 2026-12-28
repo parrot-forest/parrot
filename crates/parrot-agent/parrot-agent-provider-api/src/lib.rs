@@ -51,6 +51,35 @@ impl RunUsage {
         self.state.lock().unwrap().totals
     }
 
+    pub fn limit(&self) -> UsageBudget {
+        self.limit
+    }
+
+    /// Reattach a persisted run to a fresh or identical invocation meter.
+    /// A smaller host quota must still cover every previously committed charge.
+    pub fn resume(&self, saved: UsageBudget, totals: UsageTotals) -> Result<Self, BudgetError> {
+        let limit = UsageBudget {
+            max_calls: self.limit.max_calls.min(saved.max_calls),
+            max_input_tokens: self.limit.max_input_tokens.min(saved.max_input_tokens),
+            max_output_tokens: self.limit.max_output_tokens.min(saved.max_output_tokens),
+            max_bytes: self.limit.max_bytes.min(saved.max_bytes),
+            max_cost_micros: self.limit.max_cost_micros.min(saved.max_cost_micros),
+        };
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = state.failure.clone() {
+            return Err(error);
+        }
+        if state.totals != UsageTotals::default() && state.totals != totals {
+            return Err(BudgetError::Exceeded("conflicting invocation meter"));
+        }
+        UsageTotals::default().accumulate(limit, totals)?;
+        state.totals = totals;
+        Ok(Self {
+            limit,
+            state: self.state.clone(),
+        })
+    }
+
     pub fn failure(&self) -> Option<BudgetError> {
         self.state.lock().unwrap().failure.clone()
     }

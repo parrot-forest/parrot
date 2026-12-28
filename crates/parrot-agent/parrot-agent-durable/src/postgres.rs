@@ -326,6 +326,7 @@ impl ChildRunStore for PostgresAgentStore {
 }
 
 fn validate_journal(run: &Journal, id: &str, revision: u64) -> Result<(), StoreError> {
+    run.validate_usage(None)?;
     if run.checkpoint.run_id != id
         || run.checkpoint.version != revision
         || run.graph.version != run.checkpoint.graph_version
@@ -413,6 +414,7 @@ impl RunJournal for PostgresAgentStore {
             }
             let prior: Journal = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             validate_journal(&prior, id, actual)?;
+            run.validate_usage(Some(&prior))?;
             if matches!(
                 prior.status,
                 JournalStatus::Completed | JournalStatus::Cancelled | JournalStatus::Failed

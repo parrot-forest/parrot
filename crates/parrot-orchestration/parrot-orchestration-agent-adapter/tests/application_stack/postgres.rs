@@ -168,6 +168,14 @@ impl AgentNodeExecutor for Once {
     ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
         let app = ctx.metadata.get("parrot.application_id").unwrap();
         let AgentValue::Text(app) = app else { panic!() };
+        parrot_agent_runtime::RunUsage::charge(parrot_agent_core::UsageTotals {
+            calls: 2,
+            bytes: 32,
+            cost_micros: 123,
+            input_tokens: 9,
+            output_tokens: 4,
+        })
+        .unwrap();
         self.0
             .execute(sqlx::query("insert into agent_test_charges(app) values($1)").bind(app))
             .await
@@ -237,8 +245,22 @@ async fn restart_between_journal_and_child_commit_does_not_charge_twice() {
     wrong.input = OrchestrationValue::text("substitute");
     assert!(activity.execute(&node, wrong).await.is_err());
     for _ in 0..2 {
-        assert!(
-            matches!(activity.execute(&node,context(&app)).await.unwrap(),NodeOutcome::Completed{output,..} if output==OrchestrationValue::text("paid"))
+        let activity = activity.child_attempt().unwrap();
+        let ctx = context(&app);
+        let NodeOutcome::Completed { output, .. } =
+            activity.execute(&node, ctx.clone()).await.unwrap()
+        else {
+            panic!("missing recovered child result")
+        };
+        assert_eq!(output, OrchestrationValue::text("paid"));
+        assert_eq!(activity.child_steps(), Some(1));
+        assert_eq!(
+            activity.usage(&node, &ctx, &output, Default::default()),
+            parrot_orchestration_runtime::ResourceCost {
+                external_calls: 2,
+                bytes: 32,
+                cost_micros: 123,
+            }
         );
     }
     assert_eq!(db.revision(id).await.unwrap(), 1);

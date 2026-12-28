@@ -1,7 +1,22 @@
 use super::*;
-use parrot_agent_durable::{Journal, JournalStatus as Status, RunJournal};
+use parrot_agent_durable::{Journal, JournalStatus as Status, JournalUsage, RunJournal};
 
 impl GraphRunner {
+    pub(super) fn initialize_usage(run: &mut Journal) -> Result<(), RuntimeError> {
+        if let Some(meter) = RunUsage::current() {
+            if meter.totals() != Default::default() || meter.failure().is_some() {
+                return Err(RuntimeError::InvalidInput(
+                    "fresh agent meter required".into(),
+                ));
+            }
+            run.usage = Some(JournalUsage {
+                limit: meter.limit(),
+                totals: Default::default(),
+            });
+        }
+        Ok(())
+    }
+
     /// Read a completed sequential run without re-entering any executor.
     pub async fn completed_journal_output(
         &self,
@@ -9,6 +24,19 @@ impl GraphRunner {
         input: &AgentValue,
         metadata: &Metadata,
     ) -> Result<Option<AgentValue>, RuntimeError> {
+        Ok(self
+            .completed_journal(id, input, metadata)
+            .await?
+            .map(|r| r.checkpoint.state.value))
+    }
+
+    /// Return the output and its usage from one verified snapshot.
+    pub async fn completed_journal(
+        &self,
+        id: &str,
+        input: &AgentValue,
+        metadata: &Metadata,
+    ) -> Result<Option<Journal>, RuntimeError> {
         let Some(store) = &self.journal else {
             return Ok(None);
         };
@@ -37,7 +65,7 @@ impl GraphRunner {
             .output_schema
             .validate(output)
             .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
-        Ok(Some(output.clone()))
+        Ok(Some(run))
     }
 
     pub fn validate_journal_scope(
@@ -79,6 +107,59 @@ impl GraphRunner {
                 "graph migration required".into(),
             ));
         }
+        if (run.usage.is_some() || RunUsage::current().is_some())
+            && !matches!(run.events.first(),Some(AgentEvent::RunStarted {run_id,metadata,..})
+                if *run_id==run.checkpoint.run_id && *metadata==overrides.metadata)
+        {
+            return Err(RuntimeError::InvalidInput(
+                "metered journal admission changed".into(),
+            ));
+        }
+        let meter = match (run.usage, RunUsage::current()) {
+            (Some(saved), outer) => {
+                let host = outer.unwrap_or_else(|| RunUsage::new(saved.limit));
+                Some(
+                    host.resume(saved.limit, saved.totals)
+                        .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?,
+                )
+            }
+            (None, Some(host))
+                if run.checkpoint.state.version == 0 && run.status == Status::Ready =>
+            {
+                if host.totals() != Default::default() || host.failure().is_some() {
+                    return Err(RuntimeError::InvalidInput(
+                        "fresh agent meter required".into(),
+                    ));
+                }
+                Some(host)
+            }
+            (None, Some(_)) => {
+                return Err(RuntimeError::InvalidInput(
+                    "legacy journal has no verified usage".into(),
+                ))
+            }
+            (None, None) => None,
+        };
+        if let Some(meter) = meter {
+            run.usage = Some(JournalUsage {
+                limit: meter.limit(),
+                totals: meter.totals(),
+            });
+            meter
+                .scope(self.drive_journal(run, store, cancel, overrides))
+                .await
+        } else {
+            self.drive_journal(run, store, cancel, overrides).await
+        }
+    }
+
+    async fn drive_journal(
+        &self,
+        run: &mut Journal,
+        store: &dyn RunJournal,
+        cancel: &CancellationFlag,
+        overrides: RunOverrides,
+    ) -> Result<GraphRunResult, RuntimeError> {
         if let Status::ProviderPending {
             provider_id,
             request_id,
@@ -221,6 +302,19 @@ impl GraphRunner {
             {
                 cancel.settle(&step);
             }
+            if let (Some(saved), Some(meter)) = (&mut run.usage, RunUsage::current()) {
+                saved.totals = meter.totals();
+            }
+            let result =
+                result.and_then(
+                    |value| match RunUsage::current().and_then(|m| m.failure()) {
+                        Some(error) => Err(RuntimeError::Node {
+                            node: current.clone(),
+                            reason: error.to_string(),
+                        }),
+                        None => Ok(value),
+                    },
+                );
             let result = match result {
                 Ok(result) => result,
                 Err(error @ RuntimeError::ProviderOutcomeUnknown { .. }) => return Err(error),
@@ -326,6 +420,25 @@ impl GraphRunner {
             || !matches!(run.events.last(),Some(AgentEvent::NodeStarted{run_id:id,node_id,step_id,..}) if id==run_id && node_id==next && *step_id==step)
         {
             return Err(mismatch());
+        }
+        if let Some(saved) = &mut run.usage {
+            let usage = &response.usage;
+            saved
+                .totals
+                .accumulate(
+                    saved.limit,
+                    parrot_agent_core::UsageTotals {
+                        calls: 1,
+                        bytes: usage
+                            .input_bytes
+                            .checked_add(usage.output_bytes)
+                            .ok_or_else(mismatch)?,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cost_micros: usage.estimated_cost_micros,
+                    },
+                )
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
         }
         let result = provider_result(run_id.to_owned(), response);
         self.commit_node(&mut run, store, node, result, &step)

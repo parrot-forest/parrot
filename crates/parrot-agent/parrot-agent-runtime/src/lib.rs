@@ -244,6 +244,7 @@ impl GraphRunner {
                 Err(parrot_agent_durable::StoreError::NotFound(_)) => {
                     let mut r =
                         parrot_agent_durable::Journal::create((*self.graph).clone(), id, input)?;
+                    Self::initialize_usage(&mut r)?;
                     store.commit(&mut r).await?;
                     r
                 }
@@ -285,6 +286,7 @@ impl GraphRunner {
                         input,
                         overrides.metadata.clone(),
                     )?;
+                    Self::initialize_usage(&mut run)?;
                     store.commit(&mut run).await?;
                     run
                 }

@@ -10,7 +10,7 @@ use thiserror::Error;
 mod journal;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-pub use journal::{Journal, JournalStatus, RunJournal};
+pub use journal::{Journal, JournalStatus, JournalUsage, RunJournal};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChildRunStatus {
@@ -615,6 +615,7 @@ impl RunJournal for MemoryStore {
         if actual != expected {
             return Err(StoreError::VersionConflict { expected, actual });
         }
+        run.validate_usage(runs.get(&run.checkpoint.run_id))?;
         let mut next = run.clone();
         next.checkpoint.version = expected
             .checked_add(1)
