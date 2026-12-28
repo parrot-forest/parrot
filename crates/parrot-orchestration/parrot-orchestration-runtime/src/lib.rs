@@ -19,9 +19,8 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use parrot_orchestration_core::{
     BudgetSnapshot, CapabilitySet, EventKind, ExecutionProfile, FlowDefinition, FlowError,
-    Metadata, NodeContext, NodeFailure, NodeOutcome, NodeSpec, OrchestrationEvent,
-    OrchestrationValue, RunState, SchemaRegistry, StatePatch, TraceContext, TransitionCondition,
-    ValueLimits, WaitHandle,
+    Metadata, NodeContext, NodeOutcome, NodeSpec, OrchestrationEvent, OrchestrationValue, RunState,
+    SchemaRegistry, StatePatch, TraceContext, TransitionCondition, ValueLimits, WaitHandle,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3966,6 +3965,8 @@ impl OrchestrationControlPlane for MemoryControlPlane {
     }
 }
 
+type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>);
+
 #[derive(Clone)]
 pub struct InlineRuntime {
     start_digest: Option<[u8; 32]>,
@@ -5307,30 +5308,21 @@ impl InlineRuntime {
             } else {
                 None
             };
-            let budget = Mutex::new(WaveBudget {
+            let mut budget = WaveBudget {
                 ledger: admission,
                 revision: checkpoint_revision,
                 durable,
-            });
+                dirty: false,
+            };
             let mut outcomes = Vec::with_capacity(jobs.len());
             for batch in jobs.chunks(width) {
                 outcomes.extend(
-                    join_all(batch.iter().map(|(node, executor, context)| {
-                        self.execute_node(
-                            node,
-                            executor.clone(),
-                            context.clone(),
-                            cancellation.clone(),
-                            deadline,
-                            &budget,
-                        )
-                    }))
-                    .await,
+                    self.execute_batch(batch, cancellation, deadline, &mut budget)
+                        .await?,
                 );
             }
-            let settled = budget.into_inner();
-            checkpoint_revision = settled.revision;
-            admission = settled.ledger;
+            checkpoint_revision = budget.revision;
+            admission = budget.ledger;
             outcomes.sort_by_key(|outcome| match outcome {
                 Ok((_, _, NodeOutcome::Completed { .. }, _)) => 0,
                 Ok((_, _, NodeOutcome::Waiting(_), _))
@@ -5730,153 +5722,159 @@ impl InlineRuntime {
         ))
     }
 
-    async fn execute_node(
+    async fn execute_batch(
         &self,
-        node: &NodeSpec,
-        executor: Arc<dyn NodeExecutor>,
-        context: NodeContext,
-        cancellation: CancellationHandle,
+        jobs: &[(NodeSpec, Arc<dyn NodeExecutor>, NodeContext)],
+        cancellation: &CancellationHandle,
         deadline: Instant,
-        budget: &Mutex<WaveBudget>,
-    ) -> Result<(NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>), RuntimeError> {
-        let attempts = node.max_attempts.max(1);
-        let mut last_failure = None;
-        for attempt in 1..=attempts {
-            if cancellation.is_cancelled() {
-                return Err(RuntimeError::Cancelled(context.run_id));
-            }
-            let mut context = context.clone();
-            context.attempt = attempt;
-            let child = executor.child_attempt();
-            let delegated = child.is_some();
-            let executor = child.unwrap_or_else(|| executor.clone());
-            let mut reservation = resources::for_node(node, executor.reservation(node, &context))?;
-            {
-                let mut wave = budget.lock().await;
-                if delegated {
-                    let b = &wave.ledger.budget;
-                    if !node.metadata.contains_key("parrot.budget.bytes") {
-                        reservation.bytes = b.max_bytes - b.consumed_bytes;
-                    }
-                    if !node.metadata.contains_key("parrot.budget.external_calls") {
-                        reservation.external_calls =
-                            b.max_external_calls - b.consumed_external_calls;
-                    }
-                    if !node.metadata.contains_key("parrot.budget.cost_micros") {
-                        reservation.cost_micros = b.max_cost_micros - b.consumed_cost_micros;
-                    }
-                }
-                wave.reserve(&mut context, reservation, delegated).await?;
-            }
-            if cancellation.is_cancelled() {
-                return Err(RuntimeError::Cancelled(context.run_id));
-            }
-            let execute = self.dispatcher.dispatch(
-                &node.execution,
-                executor.clone(),
-                node,
-                context.clone(),
-                &cancellation,
-            );
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(RuntimeError::WallTimeExceeded);
-            }
-            let node_timeout = node.timeout_ms.map(Duration::from_millis);
-            let timeout_duration = node_timeout.map_or(remaining, |timeout| timeout.min(remaining));
-            let dispatch_result = tokio_orchestration::time::timeout(timeout_duration, async {
-                tokio_orchestration::select! {
-                    result = execute => Some(result),
-                    _ = cancellation.cancelled() => None,
-                }
-            })
-            .await;
-            let interrupted = !matches!(dispatch_result, Ok(Some(_)))
-                || (cancellation.is_cancelled()
-                    && matches!(dispatch_result, Ok(Some(Err(NodeError::Cancelled)))));
-            if interrupted {
-                if let Some(operation_id) = executor.interrupted_operation_id(node, &context) {
-                    let reason = if dispatch_result.is_err() {
-                        "dispatcher timed out before operation completion was confirmed"
-                    } else {
-                        "dispatcher cancelled before operation completion was confirmed"
-                    };
-                    return Ok((
-                        node.clone(),
-                        context,
-                        NodeOutcome::Unknown {
-                            operation_id,
-                            reason: reason.into(),
-                        },
-                        executor,
-                    ));
-                }
-            }
-            let result = match dispatch_result {
-                Ok(Some(result)) => result,
-                Ok(None) => Err(NodeError::Cancelled),
-                Err(_) if Instant::now() >= deadline => {
-                    return Err(RuntimeError::WallTimeExceeded);
-                }
-                Err(_) if attempt < attempts && node_timeout.is_some() => {
-                    last_failure = Some(NodeFailure {
-                        code: "timeout".into(),
-                        message: format!("node {} timed out", node.id),
-                        retryable: true,
-                    });
+        budget: &mut WaveBudget,
+    ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
+        // Reserve before dispatch. A sibling's reservation or retry must never
+        // advance the fencing revision under a still-running worker.
+        let mut pending: Vec<usize> = (0..jobs.len()).collect();
+        let mut outcomes = Vec::with_capacity(jobs.len());
+        let mut attempt = 1;
+        while !pending.is_empty() {
+            let mut round = Vec::with_capacity(pending.len());
+            for index in std::mem::take(&mut pending) {
+                let (node, base, original) = &jobs[index];
+                if cancellation.is_cancelled() {
+                    outcomes.push((index, Err(RuntimeError::Cancelled(original.run_id.clone()))));
                     continue;
                 }
-                Err(_) => {
-                    return Err(RuntimeError::NodeTimeout {
-                        node: node.id.clone(),
+                let mut context = original.clone();
+                context.attempt = attempt;
+                let child = base.child_attempt();
+                let delegated = child.is_some();
+                let executor = child.unwrap_or_else(|| base.clone());
+                let reservation = resources::for_node(node, executor.reservation(node, &context))
+                    .and_then(|mut cost| {
+                        if delegated {
+                            let b = &budget.ledger.budget;
+                            if !node.metadata.contains_key("parrot.budget.bytes") {
+                                cost.bytes = b.max_bytes - b.consumed_bytes;
+                            }
+                            if !node.metadata.contains_key("parrot.budget.external_calls") {
+                                cost.external_calls =
+                                    b.max_external_calls - b.consumed_external_calls;
+                            }
+                            if !node.metadata.contains_key("parrot.budget.cost_micros") {
+                                cost.cost_micros = b.max_cost_micros - b.consumed_cost_micros;
+                            }
+                        }
+                        budget.reserve(&mut context, cost, delegated)?;
+                        Ok(cost)
                     });
-                }
-            };
-            match result {
-                Ok(NodeOutcome::Failed(failure)) if failure.retryable && attempt < attempts => {
-                    last_failure = Some(failure);
-                }
-                Ok(outcome) => {
-                    if let NodeOutcome::Completed { output, .. } = &outcome {
-                        let used = executor.usage(node, &context, output, reservation);
-                        budget.lock().await.settle(&node.id, reservation, used)?;
-                    }
-                    return Ok((node.clone(), context, outcome, executor.clone()));
-                }
-                Err(NodeError::Cancelled) => {
-                    return Err(RuntimeError::Cancelled(context.run_id));
-                }
-                Err(NodeError::NonRetryable(message)) => {
-                    return Err(RuntimeError::NodeFailed {
-                        node: node.id.clone(),
-                        message,
-                    });
-                }
-                Err(error) if attempt < attempts => {
-                    last_failure = Some(NodeFailure {
-                        code: "executor_error".into(),
-                        message: error.to_string(),
-                        retryable: true,
-                    });
-                }
-                Err(error) => {
-                    return Err(RuntimeError::NodeFailed {
-                        node: node.id.clone(),
-                        message: error.to_string(),
-                    });
+                match reservation {
+                    Ok(cost) => round.push((index, executor, context, cost)),
+                    Err(error) => outcomes.push((index, Err(error))),
                 }
             }
+            budget.flush().await?;
+            let results = join_all(round.iter().map(|(idx, executor, context, _)| {
+                self.dispatch_attempt(&jobs[*idx].0, executor, context, cancellation, deadline)
+            }))
+            .await;
+            for ((index, executor, context, reserved), result) in round.into_iter().zip(results) {
+                let node = &jobs[index].0;
+                let outcome = match result {
+                    Ok(None) => {
+                        pending.push(index);
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                    Ok(Some(value)) => {
+                        let settled = if let NodeOutcome::Completed { output, .. } = &value {
+                            let used = executor.usage(node, &context, output, reserved);
+                            budget.settle(&node.id, reserved, used)
+                        } else {
+                            Ok(())
+                        };
+                        settled.map(|()| (node.clone(), context, value, executor))
+                    }
+                };
+                outcomes.push((index, outcome));
+            }
+            if !pending.is_empty() {
+                attempt += 1;
+            }
         }
-        Ok((
-            node.clone(),
-            context,
-            NodeOutcome::Failed(last_failure.unwrap_or(NodeFailure {
-                code: "failed".into(),
-                message: "node failed".into(),
-                retryable: false,
-            })),
-            executor,
-        ))
+        outcomes.sort_by_key(|(index, _)| *index);
+        Ok(outcomes.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// None requests a retry in the next round, after all siblings settle.
+    async fn dispatch_attempt(
+        &self,
+        node: &NodeSpec,
+        executor: &Arc<dyn NodeExecutor>,
+        context: &NodeContext,
+        cancellation: &CancellationHandle,
+        deadline: Instant,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled(context.run_id.clone()));
+        }
+        let retry = context.attempt < node.max_attempts;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RuntimeError::WallTimeExceeded);
+        }
+        let limit = node
+            .timeout_ms
+            .map(Duration::from_millis)
+            .map_or(remaining, |t| t.min(remaining));
+        let execute = self.dispatcher.dispatch(
+            &node.execution,
+            executor.clone(),
+            node,
+            context.clone(),
+            cancellation,
+        );
+        let result = tokio_orchestration::time::timeout(limit, async {
+            tokio_orchestration::select! {
+                value=execute=>Some(value),
+                _=cancellation.cancelled()=>None,
+            }
+        })
+        .await;
+        let interrupted = !matches!(result, Ok(Some(_)))
+            || (cancellation.is_cancelled()
+                && matches!(result, Ok(Some(Err(NodeError::Cancelled)))));
+        if interrupted {
+            if let Some(operation_id) = executor.interrupted_operation_id(node, context) {
+                let reason = if result.is_err() {
+                    "dispatcher timed out before operation completion was confirmed"
+                } else {
+                    "dispatcher cancelled before operation completion was confirmed"
+                };
+                return Ok(Some(NodeOutcome::Unknown {
+                    operation_id,
+                    reason: reason.into(),
+                }));
+            }
+        }
+        match result {
+            Ok(Some(Ok(NodeOutcome::Failed(f)))) if f.retryable && retry => Ok(None),
+            Ok(Some(Ok(value))) => Ok(Some(value)),
+            Ok(None) | Ok(Some(Err(NodeError::Cancelled))) => {
+                Err(RuntimeError::Cancelled(context.run_id.clone()))
+            }
+            Ok(Some(Err(NodeError::Failed(_)))) if retry => Ok(None),
+            Ok(Some(Err(NodeError::NonRetryable(message)))) => Err(RuntimeError::NodeFailed {
+                node: node.id.clone(),
+                message,
+            }),
+            Ok(Some(Err(error))) => Err(RuntimeError::NodeFailed {
+                node: node.id.clone(),
+                message: error.to_string(),
+            }),
+            Err(_) if Instant::now() >= deadline => Err(RuntimeError::WallTimeExceeded),
+            Err(_) if retry && node.timeout_ms.is_some() => Ok(None),
+            Err(_) => Err(RuntimeError::NodeTimeout {
+                node: node.id.clone(),
+            }),
+        }
     }
 
     fn ready_nodes(

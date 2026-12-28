@@ -125,7 +125,11 @@ fn done(item: &WorkItem) -> WorkResult {
             output: OrchestrationValue::text("done"),
             state_patch: None,
         },
-        events: vec![event(&item.run_id, "finish")],
+        events: vec![OrchestrationEvent {
+            node_id: Some(item.node.id.clone()),
+            step_id: Some(item.context.step_id.clone()),
+            ..event(&item.run_id, "finish")
+        }],
         usage: Default::default(),
     }
 }
@@ -395,6 +399,130 @@ async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
     let cp = store.load("orders-1").await.unwrap().unwrap();
     assert_eq!(cp.status, CheckpointStatus::Completed);
     assert_eq!(cp.output, Some(result.output));
+}
+
+#[tokio::test]
+async fn worker_parallel_reservations_publish_one_revision_before_dispatch() {
+    use parrot_orchestration_core::{FlowDefinition, NodeFailure};
+    use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
+    use parrot_orchestration_runtime::{
+        CancellationHandle, InlineRuntime, NodeRegistry, ReplaceNode, RunContextOverrides,
+    };
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 5000).await;
+    let sample = item(&base, "a", "sample", None).await;
+    let mut left = sample.node;
+    left.id = "left".into();
+    left.max_attempts = 2;
+    left.metadata.insert(
+        "parrot.budget.external_calls".into(),
+        OrchestrationValue::Integer(1),
+    );
+    let mut right = left.clone();
+    right.id = "right".into();
+    let flow = FlowDefinition {
+        id: "parallel".into(),
+        version: 1,
+        input_schema: left.input_schema.clone(),
+        state_schema: left.input_schema.clone(),
+        output_schema: SchemaDescriptor::native("combined", 1, SchemaKind::Any).unwrap(),
+        nodes: vec![left, right],
+        transitions: vec![],
+        policies: Default::default(),
+    };
+    let runtime = InlineRuntime::new(
+        &base.namespace().application_id,
+        "runtime",
+        flow,
+        NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode)),
+    )
+    .unwrap()
+    .with_dispatcher(Arc::new(PostgresQueueDispatcher {
+        queue: q.clone(),
+        priority: 1,
+        resource: "cpu".into(),
+    }));
+    let store = Arc::new(tenant_store(&base, "a", "parallel"));
+    let cancel = CancellationHandle::new();
+    let mut budget = BudgetSnapshot::new(10, 6000);
+    budget.max_concurrency = 2;
+    budget.max_external_calls = 3;
+    let parent = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+        "parallel",
+        OrchestrationValue::text("order"),
+        &cancel,
+        true,
+        budget,
+        RunContextOverrides {
+            tenant_id: "a".into(),
+            ..Default::default()
+        },
+        store.clone(),
+    );
+    let worker = async {
+        let claim = async |count: usize| {
+            let mut tasks = Vec::new();
+            for _ in 0..150 {
+                tasks.extend(
+                    q.poll(&descriptor("both"), count - tasks.len())
+                        .await
+                        .unwrap(),
+                );
+                if tasks.len() == count {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            }
+            tasks
+        };
+        let mut tasks = claim(2).await;
+        assert_eq!(tasks.len(), 2, "expected both siblings to remain claimable");
+        tasks.sort_by_key(|w| w.node.id.clone());
+        let revision = tasks[0].checkpoint_version;
+        assert_eq!(revision, tasks[1].checkpoint_version);
+        assert_eq!(tasks[0].context.budget.max_external_calls, 1);
+        assert_eq!(tasks[1].context.budget.max_external_calls, 2);
+        let mut failed = done(&tasks[0]);
+        failed.outcome = NodeOutcome::Failed(NodeFailure {
+            code: "retry".into(),
+            message: "retry".into(),
+            retryable: true,
+        });
+        q.finish("both", &failed).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        assert_eq!(
+            store
+                .load("parallel")
+                .await
+                .unwrap()
+                .unwrap()
+                .checkpoint_version,
+            revision
+        );
+        q.finish("both", &done(&tasks[1])).await.unwrap();
+        let retry = claim(1).await.remove(0);
+        assert_eq!(retry.node.id, "left");
+        assert_eq!(retry.context.attempt, 2);
+        assert!(retry.checkpoint_version > revision);
+        assert_eq!(retry.context.budget.max_external_calls, 3);
+        let mut accepted = done(&retry);
+        accepted.outcome = NodeOutcome::Completed {
+            output: OrchestrationValue::text("retry-ok"),
+            state_patch: None,
+        };
+        q.finish("both", &accepted).await.unwrap();
+    };
+    let (result, _) = tokio::join!(parent, worker);
+    assert_eq!(
+        result.unwrap().output,
+        OrchestrationValue::List(vec![
+            OrchestrationValue::text("retry-ok"),
+            OrchestrationValue::text("done")
+        ])
+    );
+    let cp = store.load("parallel").await.unwrap().unwrap();
+    assert_eq!(cp.status, CheckpointStatus::Completed);
+    assert_eq!(cp.admission.unwrap().budget.consumed_external_calls, 3);
 }
 
 #[tokio::test]

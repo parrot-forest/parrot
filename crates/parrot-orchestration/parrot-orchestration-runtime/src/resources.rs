@@ -142,16 +142,16 @@ impl RunBudget {
     }
 }
 
-/// A single writer for the current ready set. The lock covers the CAS and
-/// accounting only. No user code or external dispatch runs under it.
+/// A single writer stages each round before any of its nodes are dispatched.
 pub(super) struct WaveBudget {
+    pub dirty: bool,
     pub ledger: RunBudget,
     pub revision: u64,
     pub durable: Option<(Arc<dyn CheckpointStore>, RunCheckpoint)>,
 }
 
 impl WaveBudget {
-    pub async fn reserve(
+    pub fn reserve(
         &mut self,
         ctx: &mut NodeContext,
         cost: ResourceCost,
@@ -184,26 +184,32 @@ impl WaveBudget {
         if delegated || cost.cost_micros > 0 {
             ctx.budget.max_cost_micros = next.consumed_cost_micros;
         }
-        if cost == ResourceCost::default() {
-            return Ok(());
-        }
-        let mut candidate = self.ledger.clone();
-        candidate.budget.consumed_bytes = next.consumed_bytes;
-        candidate.budget.consumed_external_calls = next.consumed_external_calls;
-        candidate.budget.consumed_cost_micros = next.consumed_cost_micros;
-        if let Some((store, cp)) = &mut self.durable {
-            let mut staged = cp.clone();
-            let active = staged
+        if let Some((_, cp)) = &mut self.durable {
+            let active = cp
                 .active_nodes
                 .iter_mut()
                 .find(|a| a.context.step_id == ctx.step_id)
                 .ok_or_else(|| RuntimeError::InvalidInput("missing active reservation".into()))?;
-            active.context = ctx.clone();
-            staged.admission = Some(candidate.checkpoint(staged.steps));
-            persist_checkpoint(store, staged.clone(), &mut self.revision).await?;
-            *cp = staged;
+            if active.context != *ctx {
+                self.dirty = true;
+                active.context = ctx.clone();
+            }
         }
-        self.ledger = candidate;
+        self.ledger.budget.consumed_bytes = next.consumed_bytes;
+        self.ledger.budget.consumed_external_calls = next.consumed_external_calls;
+        self.ledger.budget.consumed_cost_micros = next.consumed_cost_micros;
+        self.dirty |= cost != ResourceCost::default();
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> Result<(), RuntimeError> {
+        if self.dirty {
+            if let Some((store, cp)) = &mut self.durable {
+                cp.admission = Some(self.ledger.checkpoint(cp.steps));
+                persist_checkpoint(store, cp.clone(), &mut self.revision).await?;
+            }
+            self.dirty = false;
+        }
         Ok(())
     }
 
