@@ -5,7 +5,11 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Decision application adapter for Parrot orchestration"
 
+[features]
+postgres = ["dep:sqlx"]
+
 [dependencies]
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 async-trait = { workspace = true }
 parrot-decision-core = { version = "0.1.1", path = "../parrot-decision-core" }
 parrot-orchestration-core = { version = "0.1.1", path = "../../parrot-orchestration/parrot-orchestration-core" }

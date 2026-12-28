@@ -1,5 +1,7 @@
 //! Decision application adapters for the orchestration runtime.
 
+#[cfg(feature = "postgres")]
+pub mod postgres_policy;
 mod probability;
 pub use probability::DecisionProfile;
 

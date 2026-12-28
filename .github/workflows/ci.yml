@@ -783,6 +783,8 @@ jobs:
         run: |
           cargo test --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets --no-fail-fast
           cargo clippy --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets -- -D warnings
+          cargo test --locked -p parrot-agent-providers --features remote --all-targets
+          cargo clippy --locked -p parrot-agent-providers --features remote --all-targets -- -D warnings
       - name: Run the external Actor orchestration process fixture
         env:
           CARGO_INCREMENTAL: '0'
@@ -1021,6 +1023,8 @@ jobs:
           cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
           cargo test --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
           cargo test --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
+          cargo test --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
+          cargo clippy --locked -p parrot-decision-runtime --features postgres --all-targets -- -D warnings
       - name: Verify synchronous replication and standby promotion
         env:
           CARGO_INCREMENTAL: '0'

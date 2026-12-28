@@ -1,4 +1,7 @@
 use parrot_decision_core::*;
+#[cfg(feature = "postgres")]
+#[path = "compiled_policy/postgres.rs"]
+mod postgres;
 use parrot_decision_runtime::DecisionNodeExecutor;
 use parrot_orchestration_core::{OrchestrationValue as V, SchemaDescriptor, SchemaRegistry};
 
