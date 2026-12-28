@@ -14,13 +14,35 @@ use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, Duration};
 
 mod streamable;
 pub use streamable::{JsonRpcStdioTransport, McpPeerHandler, StreamableHttpTransport};
+
+// Count encoded payloads, including SSE framing and stdio line terminators.
+// Call reservations belong to the session, separate from transport bytes.
+fn charge_bytes(size: usize) -> Result<(), McpError> {
+    parrot_agent_provider_api::RunUsage::charge(parrot_agent_core::UsageTotals {
+        bytes: size as u64,
+        ..Default::default()
+    })
+    .map_err(|error| McpError::Protocol(error.to_string()))
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, McpError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| McpError::Disconnected)? {
+        charge_bytes(chunk.len())?;
+        if chunk.len() > streamable::MAX_BODY - body.len() {
+            return Err(McpError::Protocol("MCP response too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpCapabilities {
@@ -207,8 +229,8 @@ pub trait McpTransport: Send + Sync {
 /// Legacy Parrot enum lines. Use [`JsonRpcStdioTransport`] for MCP JSON-RPC.
 pub struct StdioTransport {
     child: AsyncMutex<Child>,
-    stdin: AsyncMutex<ChildStdin>,
-    stdout: AsyncMutex<BufReader<ChildStdout>>,
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    stdout: AsyncMutex<Option<BufReader<ChildStdout>>>,
 }
 impl StdioTransport {
     pub async fn spawn(
@@ -233,60 +255,84 @@ impl StdioTransport {
             .ok_or_else(|| McpError::Protocol("stdio stdout unavailable".into()))?;
         Ok(Self {
             child: AsyncMutex::new(child),
-            stdin: AsyncMutex::new(stdin),
-            stdout: AsyncMutex::new(BufReader::new(stdout)),
+            stdin: AsyncMutex::new(Some(stdin)),
+            stdout: AsyncMutex::new(Some(BufReader::new(stdout))),
         })
     }
-    async fn line<T: serde::Serialize, U: for<'de> serde::Deserialize<'de>>(
-        &self,
-        value: &T,
-    ) -> Result<U, McpError> {
-        let bytes = serde_json::to_vec(value).map_err(|e| McpError::Protocol(e.to_string()))?;
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(&bytes)
+    async fn write_reserved(&self, bytes: &[u8]) -> Result<(), McpError> {
+        let mut guard = self.stdin.lock().await;
+        let mut input = guard.take().ok_or(McpError::Disconnected)?;
+        input
+            .write_all(bytes)
             .await
             .map_err(|_| McpError::Disconnected)?;
-        stdin
+        input
             .write_all(b"\n")
             .await
             .map_err(|_| McpError::Disconnected)?;
-        stdin.flush().await.map_err(|_| McpError::Disconnected)?;
-        drop(stdin);
-        let mut line = String::new();
-        self.stdout
-            .lock()
-            .await
-            .read_line(&mut line)
-            .await
-            .map_err(|_| McpError::Disconnected)?;
-        if line.trim().is_empty() {
-            return Err(McpError::Disconnected);
-        }
-        serde_json::from_str(line.trim()).map_err(|e| McpError::Protocol(e.to_string()))
+        input.flush().await.map_err(|_| McpError::Disconnected)?;
+        *guard = Some(input);
+        Ok(())
     }
 
-    async fn write<T: serde::Serialize>(&self, value: &T) -> Result<(), McpError> {
-        let bytes = serde_json::to_vec(value).map_err(|e| McpError::Protocol(e.to_string()))?;
-        let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|_| McpError::Disconnected)?;
-        stdin
-            .write_all(b"\n")
-            .await
-            .map_err(|_| McpError::Disconnected)?;
-        stdin.flush().await.map_err(|_| McpError::Disconnected)
+    async fn line(&self, request: &McpRequest) -> Result<McpResponse, McpError> {
+        // No request IDs. A cancelled exchange must never lend its late
+        // response to another caller. Restore the reader only after a full line.
+        let mut guard = self.stdout.lock().await;
+        if guard.is_none() {
+            return Err(McpError::Disconnected);
+        }
+        let bytes = encode_legacy(request, 1)?;
+        let mut output = guard.take().ok_or(McpError::Disconnected)?;
+        let result = async {
+            self.write_reserved(&bytes).await?;
+            let mut line = Vec::new();
+            (&mut output)
+                .take(streamable::MAX_BODY as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|_| McpError::Disconnected)?;
+            let charge = charge_bytes(line.len());
+            if line.last() != Some(&b'\n') {
+                charge?;
+                return Err(McpError::Disconnected);
+            }
+            *guard = Some(output);
+            charge?;
+            serde_json::from_slice(&line).map_err(|e| McpError::Protocol(e.to_string()))
+        }
+        .await;
+        result.map_err(|error| after_dispatch(request, error))
     }
 }
+
+fn encode_legacy(value: &impl Serialize, terminator: usize) -> Result<Vec<u8>, McpError> {
+    let data = serde_json::to_vec(value).map_err(|e| McpError::Protocol(e.to_string()))?;
+    if data.len() > streamable::MAX_BODY {
+        return Err(McpError::Protocol("MCP request too large".into()));
+    }
+    charge_bytes(data.len() + terminator)?;
+    Ok(data)
+}
+
+fn after_dispatch(request: &McpRequest, error: McpError) -> McpError {
+    if matches!(
+        request,
+        McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
+    ) {
+        McpError::OutcomeUnknown
+    } else {
+        error
+    }
+}
+
 #[async_trait]
 impl McpTransport for StdioTransport {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
         self.line(&request).await
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
-        self.write(&notification).await
+        self.write_reserved(&encode_legacy(&notification, 1)?).await
     }
     async fn close(&self) -> Result<(), McpError> {
         self.child
@@ -328,11 +374,12 @@ impl HttpTransport {
             token,
         })
     }
-    async fn send<T: serde::Serialize, U: for<'de> serde::Deserialize<'de>>(
-        &self,
-        value: &T,
-    ) -> Result<U, McpError> {
-        let mut request = self.client.post(self.endpoint.clone()).json(value);
+    async fn post_reserved(&self, body: Vec<u8>) -> Result<reqwest::Response, McpError> {
+        let mut request = self
+            .client
+            .post(self.endpoint.clone())
+            .header("Content-Type", "application/json")
+            .body(body);
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -340,46 +387,41 @@ impl HttpTransport {
         if !response.status().is_success() {
             return Err(McpError::Protocol(format!("HTTP {}", response.status())));
         }
-        let content_type = response
+        Ok(response)
+    }
+
+    async fn send_reserved(&self, body: Vec<u8>) -> Result<McpResponse, McpError> {
+        let response = self.post_reserved(body).await?;
+        let sse = response
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if content_type.contains("text/event-stream") {
-            let text = response.text().await.map_err(|_| McpError::Disconnected)?;
+            .is_some_and(|v| v.contains("text/event-stream"));
+        let body = read_body(response).await?;
+        if sse {
+            let text =
+                std::str::from_utf8(&body).map_err(|_| McpError::Protocol("invalid SSE".into()))?;
             let data = text
                 .lines()
                 .find_map(|line| line.strip_prefix("data:"))
                 .ok_or_else(|| McpError::Protocol("SSE data missing".into()))?;
             serde_json::from_str(data.trim()).map_err(|e| McpError::Protocol(e.to_string()))
         } else {
-            response
-                .json()
-                .await
-                .map_err(|e| McpError::Protocol(e.to_string()))
-        }
-    }
-
-    async fn send_notification<T: serde::Serialize>(&self, value: &T) -> Result<(), McpError> {
-        let mut request = self.client.post(self.endpoint.clone()).json(value);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|_| McpError::Disconnected)?;
-        if response.status().is_success() || response.status().as_u16() == 202 {
-            Ok(())
-        } else {
-            Err(McpError::Protocol(format!("HTTP {}", response.status())))
+            serde_json::from_slice(&body).map_err(|e| McpError::Protocol(e.to_string()))
         }
     }
 }
 #[async_trait]
 impl McpTransport for HttpTransport {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
-        self.send(&request).await
+        let body = encode_legacy(&request, 0)?;
+        self.send_reserved(body)
+            .await
+            .map_err(|e| after_dispatch(&request, e))
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
-        self.send_notification(&notification).await
+        self.post_reserved(encode_legacy(&notification, 0)?).await?;
+        Ok(())
     }
     async fn close(&self) -> Result<(), McpError> {
         Ok(())

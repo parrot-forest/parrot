@@ -29,6 +29,10 @@ if mode=="reverse":
     send(method="ping",id="server")
     assert receive()==dict(jsonrpc="2.0",id="server",result={})
     for r in reversed(requests):respond(r)
+elif mode=="meter":
+    a,b=receive(),receive()
+    respond(b)
+    respond(a)
 elif mode=="late":
     late=receive()
     send(method="notifications/progress",params=dict(progressToken=late["id"],progress=1))
@@ -164,5 +168,35 @@ async fn unterminated_or_overlong_message_does_not_grow_without_bound() {
         t.request(McpRequest::ToolsList { cursor: None }).await,
         Err(McpError::Disconnected)
     );
+    t.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn metering_stdio_isolated_across_reordered_replies() {
+    use parrot_agent_provider_api::RunUsage;
+    let (t, _rx) = setup("meter").await;
+    let budget = |max_bytes| {
+        RunUsage::new(parrot_agent_core::UsageBudget {
+            max_bytes,
+            ..Default::default()
+        })
+    };
+    let empty = budget(0);
+    assert!(matches!(
+        empty.scope(call(t.clone(), 0)).await,
+        Err(McpError::Protocol(_))
+    ));
+    let small = budget(155);
+    let normal = budget(4096);
+    let (one, two) = tokio::join!(
+        small.scope(call(t.clone(), 1)),
+        normal.scope(call(t.clone(), 2))
+    );
+    assert_eq!(one, Err(McpError::OutcomeUnknown));
+    two.unwrap();
+    assert!(small.failure().is_some());
+    assert!(normal.failure().is_none());
+    assert!(small.totals().bytes > 0);
+    assert!(normal.totals().bytes > small.totals().bytes);
     t.close().await.unwrap();
 }

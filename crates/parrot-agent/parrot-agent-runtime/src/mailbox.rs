@@ -10,6 +10,16 @@ use parrot_api::{
 };
 
 impl RunActor {
+    pub(super) async fn with_usage<F: std::future::Future>(
+        usage: Option<RunUsage>,
+        run: F,
+    ) -> F::Output {
+        match usage {
+            Some(meter) => meter.scope(run).await,
+            None => run.await,
+        }
+    }
+
     async fn refresh(&mut self) {
         if self.worker.as_ref().is_some_and(|task| task.is_finished()) {
             let result = self
@@ -54,26 +64,30 @@ impl RunActor {
         self.refresh().await;
         match command {
             RunCommand::Start { input } if self.status == RunStatus::Created => {
+                self.usage = self.usage.take().or_else(RunUsage::current);
                 self.status = RunStatus::Running;
                 let (id, runner, flag) = (
                     self.run_id.clone(),
                     self.runner.clone(),
                     self.cancellation.clone(),
                 );
-                self.worker = Some(tokio::spawn(async move {
-                    let result = runner.run_with_cancel(id.clone(), input, &flag).await;
-                    if let (Err(e), Some(bus)) = (&result, &runner.bus) {
-                        if matches!(e, RuntimeError::ApprovalRequired) {
-                            return result;
+                self.worker = Some(tokio::spawn(Self::with_usage(
+                    self.usage.clone(),
+                    async move {
+                        let result = runner.run_with_cancel(id.clone(), input, &flag).await;
+                        if let (Err(e), Some(bus)) = (&result, &runner.bus) {
+                            if matches!(e, RuntimeError::ApprovalRequired) {
+                                return result;
+                            }
+                            let _ = bus.publish(AgentEvent::RunFailed {
+                                event_id: format!("{id}:failed"),
+                                run_id: id,
+                                error: e.to_string(),
+                            });
                         }
-                        let _ = bus.publish(AgentEvent::RunFailed {
-                            event_id: format!("{id}:failed"),
-                            run_id: id,
-                            error: e.to_string(),
-                        });
-                    }
-                    result
-                }));
+                        result
+                    },
+                )));
             }
             RunCommand::Pause { reason } if self.status == RunStatus::Running => self.pause(reason),
             RunCommand::Resume { input: None }
@@ -103,9 +117,10 @@ impl RunActor {
                 self.resume();
                 let runner = self.runner.clone();
                 let flag = self.cancellation.clone();
-                self.worker = Some(tokio::spawn(async move {
-                    runner.run_journal(&mut run, store.as_ref(), &flag).await
-                }));
+                self.worker = Some(tokio::spawn(Self::with_usage(
+                    self.usage.clone().or_else(RunUsage::current),
+                    async move { runner.run_journal(&mut run, store.as_ref(), &flag).await },
+                )));
             }
             RunCommand::Cancel { reason }
                 if matches!(self.status, RunStatus::Paused | RunStatus::Running) =>

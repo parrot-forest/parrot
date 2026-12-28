@@ -1008,6 +1008,7 @@ pub enum RunCommand {
 pub struct RunActor {
     run_id: String,
     runner: GraphRunner,
+    usage: Option<RunUsage>,
     status: RunStatus,
     state: Option<RunState>,
     last_error: Option<String>,
@@ -1015,10 +1016,13 @@ pub struct RunActor {
     worker: Option<tokio::task::JoinHandle<Result<GraphRunResult, RuntimeError>>>,
 }
 impl RunActor {
+    /// A run owns the meter of its creator, even when its mailbox and
+    /// workers execute on other tasks. An unscoped actor can bind at Start.
     pub fn new(run_id: impl Into<String>, runner: GraphRunner) -> Self {
         Self {
             run_id: run_id.into(),
             runner,
+            usage: RunUsage::current(),
             status: RunStatus::Created,
             state: None,
             last_error: None,
@@ -1065,11 +1069,10 @@ impl RunActor {
             ));
         }
         self.status = RunStatus::Running;
-        match self
+        let run = self
             .runner
-            .run_with_cancel(self.run_id.clone(), input, &self.cancellation)
-            .await
-        {
+            .run_with_cancel(self.run_id.clone(), input, &self.cancellation);
+        match Self::with_usage(self.usage.clone(), run).await {
             Ok(result) => {
                 self.state = Some(result.state.clone());
                 self.status = RunStatus::Completed;

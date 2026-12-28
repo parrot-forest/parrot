@@ -6,8 +6,8 @@ mod stdio;
 pub use stdio::JsonRpcStdioTransport;
 
 use crate::{
-    HttpTransport, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse,
-    McpTransport,
+    charge_bytes, read_body, HttpTransport, McpCapabilities, McpError, McpNotification, McpRequest,
+    McpResponse, McpTransport,
 };
 use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::RwLock, time::timeout};
 
-const MAX_BODY: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BODY: usize = 8 * 1024 * 1024;
 const SESSION: &str = "Mcp-Session-Id";
 const VERSION: &str = "MCP-Protocol-Version";
 
@@ -94,7 +94,11 @@ impl StreamableHttpTransport {
         builder
     }
 
-    async fn post(&self, binding: Option<&Binding>, body: Vec<u8>) -> Result<Response, McpError> {
+    async fn post_reserved(
+        &self,
+        binding: Option<&Binding>,
+        body: Vec<u8>,
+    ) -> Result<Response, McpError> {
         self.builder(Method::POST, binding)
             .header("Content-Type", "application/json")
             .body(body)
@@ -104,7 +108,9 @@ impl StreamableHttpTransport {
     }
 
     async fn one_way(&self, binding: &Binding, value: Value) -> Result<(), McpError> {
-        let response = self.post(Some(binding), rpc::encode(&value)?).await?;
+        let body = rpc::encode(&value)?;
+        charge_bytes(body.len())?;
+        let response = self.post_reserved(Some(binding), body).await?;
         if response.status() != StatusCode::ACCEPTED {
             return Err(protocol("MCP POST not acknowledged"));
         }
@@ -131,22 +137,14 @@ impl StreamableHttpTransport {
                 .unwrap_or("")
                 .trim();
             if attempt == 0 && mime.eq_ignore_ascii_case("application/json") {
-                let mut body = Vec::new();
-                while let Some(chunk) =
-                    response.chunk().await.map_err(|_| McpError::Disconnected)?
-                {
-                    if chunk.len() > MAX_BODY - body.len() {
-                        return Err(protocol("MCP response too large"));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                return rpc::parse(&body);
+                return rpc::parse(&read_body(response).await?);
             }
             if !mime.eq_ignore_ascii_case("text/event-stream") {
                 return Err(protocol("unsupported MCP content type"));
             }
             let mut decoder = sse::Decoder::default();
             while let Ok(Some(chunk)) = response.chunk().await {
+                charge_bytes(chunk.len())?;
                 for &byte in &chunk {
                     total += 1;
                     if total > MAX_BODY {
@@ -173,6 +171,7 @@ impl StreamableHttpTransport {
             let Some(id) = cursor.as_ref().filter(|id| attempt == 0 && visible(id)) else {
                 return Err(McpError::Disconnected);
             };
+            charge_bytes(0)?;
             response = self
                 .builder(Method::GET, Some(binding))
                 .header("Last-Event-ID", id)
@@ -193,10 +192,11 @@ impl StreamableHttpTransport {
             return Err(protocol("invalid protocol version"));
         }
         let mut guard = self.session.write().await;
+        charge_bytes(call.body.len())?;
         *guard = None;
         self.peer.reset();
         self.peer.started(&call);
-        let response = self.post(None, call.body.clone()).await?;
+        let response = self.post_reserved(None, call.body.clone()).await?;
         let mut binding = Binding {
             version: version.into(),
             id: session_id(&response)?,
@@ -251,10 +251,11 @@ impl McpTransport for StreamableHttpTransport {
         let guard = self.session.read().await;
         let binding = guard.as_ref().ok_or(McpError::NotInitialized)?;
         rpc::admit(&request, binding.caps.as_ref(), binding.completions)?;
+        charge_bytes(call.body.len())?;
         self.peer.started(&call);
         let body = std::mem::take(&mut call.body);
         let frame = timeout(self.limit, async {
-            let response = self.post(Some(binding), body).await?;
+            let response = self.post_reserved(Some(binding), body).await?;
             self.read(response, binding).await
         })
         .await

@@ -1202,3 +1202,112 @@ async fn journal_meter_is_bound_before_first_dispatch() {
         1
     );
 }
+
+#[tokio::test]
+async fn metering_follows_background_actor_worker() {
+    use parrot_agent_runtime::RunUsage;
+    let provider = Arc::new(MockProvider::new("mock"));
+    let model = Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock"));
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_executor("a", model.clone())
+        .with_executor("b", model);
+    let mut actor = RunActor::new("bounded", runner);
+    let meter = RunUsage::new(parrot_agent_core::UsageBudget {
+        max_calls: 1,
+        ..Default::default()
+    });
+    meter
+        .scope(actor.handle(RunCommand::Start {
+            input: AgentValue::Integer(1),
+        }))
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let state = actor.handle(RunCommand::Inspect).await.unwrap();
+            if state.status != RunStatus::Running {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(provider.call_count(), 1);
+    assert_eq!(state.status, RunStatus::Failed);
+    assert_eq!(meter.totals().calls, 1);
+    assert!(meter.failure().is_some());
+    assert!(RunUsage::current().is_none());
+}
+
+#[tokio::test]
+async fn metering_survives_real_mailbox_and_approval() {
+    use parrot_agent_durable::{MemoryStore, RunJournal};
+    use parrot_agent_runtime::RunUsage;
+    let store = Arc::new(MemoryStore::default());
+    let mut g = graph();
+    g.nodes[0].kind = NodeKind::HumanApproval;
+    let provider = Arc::new(MockProvider::new("mock"));
+    let model = Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock"));
+    let runner = GraphRunner::new(g)
+        .unwrap()
+        .with_journal(store.clone())
+        .with_executor("a", model.clone())
+        .with_executor("b", model);
+    let meter = RunUsage::new(parrot_agent_core::UsageBudget {
+        max_calls: 2,
+        ..Default::default()
+    });
+    let run = meter
+        .scope(async { RunActor::new("approval", runner) })
+        .await;
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(run, EmptyConfig)
+        .await
+        .unwrap()
+        .clone_boxed();
+    for (command, expected, calls) in [
+        (
+            RunCommand::Start {
+                input: AgentValue::Integer(1),
+            },
+            RunStatus::Paused,
+            1,
+        ),
+        (
+            RunCommand::Approve {
+                operator: "reviewer".into(),
+            },
+            RunStatus::Completed,
+            2,
+        ),
+    ] {
+        ask(&*actor, command).await;
+        let result = timeout(Duration::from_secs(3), async {
+            loop {
+                let result = ask(&*actor, RunCommand::Inspect).await;
+                if result.status != RunStatus::Running {
+                    break result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.status, expected, "{result:?}");
+        assert_eq!(meter.totals().calls, calls);
+        assert_eq!(
+            store
+                .restore("approval")
+                .await
+                .unwrap()
+                .usage
+                .unwrap()
+                .totals,
+            meter.totals()
+        );
+    }
+    system.shutdown_internal().await.unwrap();
+}

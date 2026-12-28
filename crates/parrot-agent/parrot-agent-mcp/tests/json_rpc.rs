@@ -274,3 +274,63 @@ fn rejects_credentials_fragment_and_non_loopback_plaintext() {
     }
     assert!(StreamableHttpTransport::new("https://example.org", Some("key\nbad".into())).is_err());
 }
+
+#[tokio::test]
+async fn metering_http_rejects_before_send_and_preserves_unknown_after_send() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let mut session = McpSession::new(RetryingTransport::new(transport, 3, Duration::ZERO));
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        session.initialize("2025-06-18", Default::default())
+    );
+    init.unwrap();
+    let budget = |max_bytes| {
+        RunUsage::new(parrot_agent_core::UsageBudget {
+            max_bytes,
+            ..Default::default()
+        })
+    };
+    let empty = budget(0);
+    let result = empty.scope(session.call_tool("write", args())).await;
+    assert!(
+        matches!(result, Err(McpError::Protocol(ref e)) if e.contains("bytes")),
+        "{result:?}"
+    );
+    assert!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
+    for sse in [false, true] {
+        let serve = || async {
+            let (socket, msg) = receive(&listener, "tools/call").await;
+            let frame = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[]}});
+            let payload = if sse {
+                format!("id: resume-2\ndata: {frame}\n\n")
+            } else {
+                frame.to_string()
+            };
+            if sse {
+                drop(self::sse(socket, &payload).await);
+            } else {
+                reply(socket, frame).await;
+            }
+            (msg.to_string().len() + payload.len()) as u64
+        };
+        let meter = budget(4096);
+        let (size, result) = tokio::join!(serve(), meter.scope(session.call_tool("write", args())));
+        result.unwrap();
+        assert_eq!(meter.totals().bytes, size);
+        assert_eq!(meter.totals().calls, 1);
+        let exact = budget(size);
+        let (_, result) = tokio::join!(serve(), exact.scope(session.call_tool("write", args())));
+        result.unwrap();
+        assert_eq!(exact.totals().bytes, size);
+        let short = budget(size - 1);
+        let (_, result) = tokio::join!(serve(), short.scope(session.call_tool("write", args())));
+        assert_eq!(result, Err(McpError::OutcomeUnknown));
+        assert!(short.failure().is_some());
+        assert!(timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err());
+    }
+}
