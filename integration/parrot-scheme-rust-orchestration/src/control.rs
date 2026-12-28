@@ -206,7 +206,7 @@ fn bind(runtime: &InlineRuntime) -> (Arc<MemoryControlPlane>, Arc<SchemeControl>
 }
 
 #[tokio::test]
-async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
+async fn scheme_binds_shared_and_dedicated_actor_mailboxes_from_authorized_catalog() {
     use parrot::thread::{ThreadActorSystem, ThreadContext};
     use parrot_api::{
         actor::{Actor, ActorState, EmptyConfig},
@@ -215,7 +215,7 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
         types::{ActorResult, BoxedFuture, BoxedMessage},
     };
     use parrot_orchestration_parrot_adapter::{
-        ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
+        ActorNodeRequest, ActorNodeResponse, ActorRuntimeRegistry,
     };
     use parrot_orchestration_scheme_adapter::SchemeGraphHost;
     struct ProcessOrders(Arc<AtomicUsize>);
@@ -247,36 +247,72 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
         }
     }
     let system = ThreadActorSystem::shared(Default::default());
+    let systems = ActorRuntimeRegistry::default();
+    let shared = systems
+        .register_shared("shared", system.clone(), 2)
+        .unwrap();
+    let private = systems
+        .dedicated("private", "shop", "shop", Default::default(), 1)
+        .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
+    let private_calls = Arc::new(AtomicUsize::new(0));
     let actor = system
         .spawn_root_typed_thread(ProcessOrders(calls.clone()), EmptyConfig)
         .await
         .unwrap();
-    let adapter = Arc::new(ActorNodeAdapter::new(actor.clone_boxed()));
+    let isolated = private
+        .system()
+        .spawn_root_typed_thread(ProcessOrders(private_calls.clone()), EmptyConfig)
+        .await
+        .unwrap();
+    let adapter = Arc::new(
+        shared
+            .bind("shop", "shop", "billing.actor", &actor.path())
+            .unwrap(),
+    );
+    let exclusive = Arc::new(
+        private
+            .bind("shop", "shop", "invoice.actor", &isolated.path())
+            .unwrap(),
+    );
     let mut flow = runtime(adapter.clone()).flow().clone();
     flow.nodes[0].id = "billing".into();
     flow.nodes[0].kind = "billing.actor".into();
-    flow.nodes[0].execution = ExecutionProfile::ParrotActor {
-        runtime_id: "shared".into(),
-    };
+    flow.nodes[0].execution = shared.profile();
+    flow.nodes.push(NodeSpec {
+        id: "invoice".into(),
+        kind: "invoice.actor".into(),
+        execution: private.profile(),
+        ..flow.nodes[0].clone()
+    });
     let template = InlineRuntime::new(
         "shop",
-        "shared",
+        "checkout-host",
         flow,
-        NodeRegistry::default().with_executor("billing.actor", adapter),
+        NodeRegistry::default()
+            .with_executor("billing.actor", adapter)
+            .with_executor("invoice.actor", exclusive),
     )
     .unwrap();
-    let host = Arc::new(
-        SchemeGraphHost::new(
-            "shop",
-            "operator",
-            template,
-            BudgetSnapshot::new(10, 5000),
-            CapabilitySet::default(),
-            2,
-        )
-        .unwrap(),
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let open = |release: &'static str| {
+        let store = catalog_store(dir.path());
+        let template = template.clone();
+        async move {
+            SchemeGraphHost::new(
+                "shop",
+                "operator",
+                template,
+                BudgetSnapshot::new(10, 5000),
+                CapabilitySet::default(),
+                3,
+            )
+            .unwrap()
+            .with_durable_catalog(release, store.clone(), store.clone(), store)
+            .await
+        }
+    };
+    let host = Arc::new(open("catalog-1").await.unwrap());
     let mut registry = Registry::new();
     host.bind_deploy(&mut registry, "billing.deploy/v1")
         .unwrap();
@@ -294,7 +330,8 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
             &["billing.deploy/v1"],
             r#"
         (import (rnrs) (parrot component) (parrot actor))
-        (component-call "billing.deploy/v1" (list (request) 1 '(("authorize" "billing")) '()))"#,
+        (component-call "billing.deploy/v1"
+          (list (car (request)) 1 (list (list "authorize" (cadr (request)))) '()))"#,
         )
         .unwrap();
     let vm = registry
@@ -315,17 +352,32 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
             Instant::now() + Duration::from_secs(20),
         )
         .unwrap();
-    assert!(ctx
-        .invoke(
-            "billing.deploy/v1",
-            args(r#"("other" 1 (("a" "billing.actor")) ())"#)
+    for denied in [
+        "billing.actor",
+        "invoice.actor",
+        "private",
+        &isolated.path(),
+        "parrot://other/billing",
+    ] {
+        assert!(ctx
+            .invoke(
+                "billing.build/v1",
+                args(&format!(r#"("other" "{denied}")"#))
+            )
+            .await
+            .is_err());
+    }
+    for (name, binding, index) in [
+        ("checkout", "billing", 1),
+        ("invoices", "invoice", 1),
+        ("renewal", "billing", 2),
+    ] {
+        ctx.invoke(
+            "billing.build/v1",
+            args(&format!(r#"("{name}" "{binding}")"#)),
         )
         .await
-        .is_err());
-    for (index, name) in ["checkout", "renewal"].iter().enumerate() {
-        ctx.invoke("billing.build/v1", Datum::String(name.to_string()))
-            .await
-            .unwrap();
+        .unwrap();
         ctx.invoke(
             "billing.start/v1",
             args(&format!(r#"("{name}" 1 "42" "start" "paid")"#)),
@@ -333,7 +385,7 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
         .await
         .unwrap();
         let inspect = args(&format!(r#"("{name}" 1 "42")"#));
-        let expected = args(&format!(r#"("completed" "approved-{}" ())"#, index + 1));
+        let expected = args(&format!(r#"("completed" "approved-{index}" ())"#));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if ctx
@@ -350,8 +402,32 @@ async fn scheme_binds_two_graphs_to_one_authorized_actor_mailbox() {
         })
         .await
         .unwrap();
+        if binding == "invoice" {
+            assert_eq!(private_calls.load(Ordering::SeqCst), 1);
+            systems
+                .shutdown("private", Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert!(private.system().is_shutting_down());
+            assert!(!system.is_shutting_down());
+        }
     }
+    assert!(open("new-bindings").await.is_err());
+    let restored = Arc::new(open("catalog-1").await.unwrap());
+    let (_vm, reloaded) = catalog_scope(restored, "shop");
+    assert_eq!(
+        reloaded
+            .invoke("graph.inspect/v1", args(r#"("invoices" 1 "42")"#))
+            .await
+            .unwrap(),
+        args(r#"("completed" "approved-1" ())"#)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(private_calls.load(Ordering::SeqCst), 1);
+    systems
+        .shutdown("shared", Duration::from_secs(1))
+        .await
+        .unwrap();
     system.shutdown_internal().await.unwrap();
 }
 

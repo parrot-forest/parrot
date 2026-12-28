@@ -520,6 +520,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/managed.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal/operation.rs

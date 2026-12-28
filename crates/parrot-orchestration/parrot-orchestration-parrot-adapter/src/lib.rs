@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod managed;
+pub use managed::{
+    ActorRuntimeError, ActorRuntimeHandle, ActorRuntimeHealth, ActorRuntimePhase,
+    ActorRuntimeRegistry, ManagedActorNode,
+};
 mod stream;
 mod tell;
 pub use stream::journal::{

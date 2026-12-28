@@ -26,6 +26,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[path = "thread/managed.rs"]
+mod managed;
 #[path = "thread/tell.rs"]
 mod tell;
 
