@@ -450,6 +450,11 @@ pub struct RetryingTransport<T> {
     delay: Duration,
 }
 
+fn reserve_request() -> Result<(), McpError> {
+    parrot_agent_provider_api::RunUsage::reserve_call()
+        .map_err(|error| McpError::Protocol(error.to_string()))
+}
+
 impl<T> RetryingTransport<T> {
     pub fn new(inner: T, retries: usize, delay: Duration) -> Self {
         Self {
@@ -475,6 +480,7 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
                     return Err(McpError::OutcomeUnknown);
                 }
                 Err(McpError::Disconnected) if attempts < self.retries => {
+                    reserve_request()?;
                     attempts += 1;
                     self.inner.reconnect().await?;
                     sleep(self.delay).await;
@@ -488,6 +494,7 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
         loop {
             match self.inner.notify(notification.clone()).await {
                 Err(McpError::Disconnected) if attempts < self.retries => {
+                    reserve_request()?;
                     attempts += 1;
                     self.inner.reconnect().await?;
                     sleep(self.delay).await;
@@ -559,6 +566,7 @@ impl<T: McpTransport> McpSession<T> {
         if requested_version.trim().is_empty() {
             return Err(McpError::Protocol("empty protocol version".into()));
         }
+        reserve_request()?;
         let response = self
             .transport
             .request(McpRequest::Initialize {
@@ -584,6 +592,7 @@ impl<T: McpTransport> McpSession<T> {
     async fn checked(&self, request: McpRequest) -> Result<McpResponse, McpError> {
         use McpRequest as Q;
         use McpResponse as R;
+        reserve_request()?;
         let response = match self.transport.request(request.clone()).await {
             Err(McpError::Disconnected)
                 if matches!(request, Q::ToolsCall { .. } | Q::TasksCancel { .. }) =>
@@ -850,6 +859,7 @@ impl<T: McpTransport> McpSession<T> {
         }
     }
     pub async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
+        reserve_request()?;
         self.transport.notify(notification).await
     }
     pub async fn close(self) -> Result<(), McpError> {
@@ -971,7 +981,7 @@ impl Actor for McpSessionActor {
                     McpSessionReply::Response(session.request(request).await)
                 }
                 McpSessionCommand::Notify(notification) => {
-                    McpSessionReply::Notified(session.transport.notify(notification).await)
+                    McpSessionReply::Notified(session.notify(notification).await)
                 }
             };
             Ok(Box::new(reply) as BoxedMessage)

@@ -240,6 +240,83 @@ fn decision_executor() -> Arc<DecisionNodeExecutor> {
 }
 
 #[tokio::test]
+async fn agent_usage_is_scoped_and_settled_in_parent_checkpoint() {
+    use parrot_agent_runtime::RunUsage;
+    use parrot_orchestration_runtime::{CheckpointStore, MemoryCheckpointStore};
+    struct Charge;
+    #[async_trait]
+    impl AgentNodeExecutor for Charge {
+        async fn execute(
+            &self,
+            _: &AgentNodeDefinition,
+            ctx: AgentNodeContext,
+        ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+            for _ in 0..2 {
+                RunUsage::charge(parrot_agent_core::UsageTotals {
+                    calls: 1,
+                    bytes: 8,
+                    cost_micros: 50,
+                    ..Default::default()
+                })
+                .map_err(|e| parrot_agent_runtime::RuntimeError::Node {
+                    node: "agent-node".into(),
+                    reason: e.to_string(),
+                })?;
+            }
+            Ok(NodeResult {
+                output: ctx.state.value,
+                events: Vec::new(),
+            })
+        }
+    }
+    let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(Charge))));
+    let wf = WorkflowRuntime::new(
+        workflow_definition(vec![workflow_node("agent", ACTIVITY)], vec![]),
+        workflow_registry(activity),
+    )
+    .unwrap();
+    let execute = |id: &'static str, calls: u32| {
+        let wf = &wf;
+        async move {
+            let store = Arc::new(MemoryCheckpointStore::default());
+            let result = wf
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    id,
+                    OrchestrationValue::text("input"),
+                    &CancellationHandle::new(),
+                    BudgetSnapshot {
+                        max_external_calls: calls,
+                        max_bytes: 100,
+                        max_cost_micros: 500,
+                        ..BudgetSnapshot::new(10, 5000)
+                    },
+                    RunContextOverrides::default(),
+                    store.clone(),
+                )
+                .await;
+            let b = store
+                .load(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .admission
+                .unwrap()
+                .budget;
+            (
+                result.is_ok(),
+                b.consumed_external_calls,
+                b.consumed_bytes,
+                b.consumed_cost_micros,
+            )
+        }
+    };
+    let (a, b) = tokio::join!(execute("low", 1), execute("high", 4));
+    assert_eq!(a, (false, 1, 100, 500));
+    assert_eq!(b, (true, 2, 16, 100));
+    assert!(RunUsage::current().is_none());
+}
+
+#[tokio::test]
 async fn workflow_agent_activity_and_decision_share_context() {
     let seen = Arc::new(Mutex::new(None));
     let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(TransformAgent {

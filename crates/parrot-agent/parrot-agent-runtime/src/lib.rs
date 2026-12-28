@@ -5,6 +5,7 @@ use parrot_agent_core::{
     AgentEvent, AgentValue, ChatMessage, ContentPart, EdgeCondition, GraphDefinition, GraphError,
     MessageRole, Metadata, NodeDefinition, NodeId, RunState, TraceContext, ValueLimits,
 };
+pub use parrot_agent_provider_api::RunUsage;
 use parrot_agent_provider_api::{ModelRequest, Provider};
 use parrot_api::types::BoxedActorRef;
 use serde::{Deserialize, Serialize};
@@ -830,6 +831,11 @@ impl NodeExecutor for ProviderNodeAdapter {
                 reason: "unsupported provider input".into(),
             });
         }
+        let budget_error = |error: parrot_agent_core::BudgetError| RuntimeError::Node {
+            node: node.id.clone(),
+            reason: error.to_string(),
+        };
+        RunUsage::reserve_call().map_err(budget_error)?;
         let response = match self.timeout {
             Some(limit) => tokio::time::timeout(limit, self.provider.complete(request))
                 .await
@@ -850,6 +856,7 @@ impl NodeExecutor for ProviderNodeAdapter {
                     reason: error.to_string(),
                 })?,
         };
+        RunUsage::account_response(&response.usage).map_err(budget_error)?;
         let output = response.structured.unwrap_or_else(|| {
             response
                 .message

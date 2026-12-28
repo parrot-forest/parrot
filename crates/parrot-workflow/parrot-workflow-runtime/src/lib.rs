@@ -52,6 +52,13 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        Some(Arc::new(Self {
+            executor: self.executor.child_attempt()?,
+            compensation_stack: self.compensation_stack.clone(),
+        }))
+    }
+
     fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
         self.executor.reservation(node, context)
     }
@@ -912,6 +919,10 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        self.executor.child_attempt()
+    }
+
     fn reservation(&self, node: &NodeSpec, context: &NodeContext) -> ResourceCost {
         self.executor.reservation(node, context)
     }

@@ -117,13 +117,18 @@ impl ProviderRouter {
         *self.totals.lock().unwrap()
     }
     fn reserve(&self) -> Result<(), ProviderError> {
-        self.totals
-            .lock()
-            .unwrap()
+        let mut totals = self.totals.lock().unwrap();
+        let mut candidate = *totals;
+        candidate
             .charge(self.policy.budget, 0, 0, 0, 0)
-            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
+            .and_then(|_| parrot_agent_provider_api::RunUsage::reserve_call())
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))?;
+        *totals = candidate;
+        Ok(())
     }
     fn account(&self, usage: &Usage) -> Result<(), ProviderError> {
+        parrot_agent_provider_api::RunUsage::account_response(usage)
+            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))?;
         let delta = parrot_agent_core::UsageTotals {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,

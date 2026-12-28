@@ -79,6 +79,7 @@ struct AgentActivityControl {
 }
 
 pub struct AgentActivity {
+    receipt: std::sync::OnceLock<ResourceCost>,
     runner: Arc<GraphRunner>,
     controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
     media_uri_policy: Option<Arc<MediaUriPolicy>>,
@@ -190,6 +191,7 @@ fn terminal_persistence_unknown(
 impl AgentActivity {
     pub fn new(runner: Arc<GraphRunner>) -> Self {
         Self {
+            receipt: Default::default(),
             runner,
             controls: Arc::new(Mutex::new(BTreeMap::new())),
             media_uri_policy: None,
@@ -460,11 +462,25 @@ impl AgentActivity {
 
 #[async_trait]
 impl NodeExecutor for AgentActivity {
-    fn reservation(&self, _node: &NodeSpec, _context: &NodeContext) -> ResourceCost {
-        ResourceCost {
-            external_calls: 1,
-            ..Default::default()
-        }
+    fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
+        Some(Arc::new(Self {
+            receipt: Default::default(),
+            runner: self.runner.clone(),
+            controls: self.controls.clone(),
+            media_uri_policy: self.media_uri_policy.clone(),
+            media_store: self.media_store.clone(),
+            child_runs: self.child_runs.clone(),
+        }))
+    }
+
+    fn usage(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &OrchestrationValue,
+        reserved: ResourceCost,
+    ) -> ResourceCost {
+        self.receipt.get().copied().unwrap_or(reserved)
     }
 
     async fn execute(
@@ -807,9 +823,23 @@ impl NodeExecutor for AgentActivity {
                 reason: "AgentActivity parent deadline expired before Agent start".into(),
             });
         }
-        let run = self
-            .runner
-            .run_with_context(child_run_id, input, &agent_cancellation, overrides);
+        let b = &context.budget;
+        let usage = parrot_agent_runtime::RunUsage::new(parrot_agent_core::UsageBudget {
+            max_calls: u64::from(
+                b.max_external_calls
+                    .saturating_sub(b.consumed_external_calls),
+            ),
+            max_bytes: b.max_bytes.saturating_sub(b.consumed_bytes),
+            max_cost_micros: b.max_cost_micros.saturating_sub(b.consumed_cost_micros),
+            max_input_tokens: u64::MAX,
+            max_output_tokens: u64::MAX,
+        });
+        let run = usage.scope(self.runner.run_with_context(
+            child_run_id,
+            input,
+            &agent_cancellation,
+            overrides,
+        ));
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,
@@ -838,6 +868,15 @@ impl NodeExecutor for AgentActivity {
                 return Err(NodeError::Cancelled);
             }
         };
+        let result = result.and_then(|output| {
+            if let Some(error) = usage.failure() {
+                return Err(parrot_agent_runtime::RuntimeError::Node {
+                    node: context.node_id.clone(),
+                    reason: error.to_string(),
+                });
+            }
+            Ok(output)
+        });
         let output = match result {
             Ok(result) => {
                 // Convert before persisting Completed. A malformed AgentValue
@@ -879,6 +918,12 @@ impl NodeExecutor for AgentActivity {
                     ));
                 }
                 self.finish_run(&control_key, AgentActivityStatus::Completed, None);
+                let totals = usage.totals();
+                let _ = self.receipt.set(ResourceCost {
+                    external_calls: totals.calls as u32,
+                    bytes: totals.bytes,
+                    cost_micros: totals.cost_micros,
+                });
                 output
             }
             Err(error) => {

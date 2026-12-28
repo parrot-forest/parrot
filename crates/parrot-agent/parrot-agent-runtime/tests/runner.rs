@@ -225,6 +225,61 @@ async fn actor_node_adapter_uses_real_parrot_mailbox_ask() {
 }
 
 #[tokio::test]
+async fn response_overrun_blocks_later_dispatch_and_preserves_accepted_totals() {
+    use parrot_agent_provider_api::{RunUsage, Usage};
+    let meter = RunUsage::new(parrot_agent_core::UsageBudget {
+        max_cost_micros: 1,
+        ..Default::default()
+    });
+    meter
+        .scope(async {
+            RunUsage::reserve_call().unwrap();
+            let failure = RunUsage::account_response(&Usage {
+                estimated_cost_micros: 2,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(RunUsage::reserve_call().unwrap_err(), failure);
+            assert_eq!(meter.failure(), Some(failure));
+            assert_eq!(meter.totals().calls, 1);
+            assert_eq!(meter.totals().cost_micros, 0);
+        })
+        .await;
+    assert!(RunUsage::current().is_none());
+}
+
+#[tokio::test]
+async fn provider_budget_stops_second_dispatch_in_memory_and_journal() {
+    use parrot_agent_provider_api::RunUsage;
+    for durable in [false, true] {
+        let provider = Arc::new(MockProvider::new("mock"));
+        let model = Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock"));
+        let mut runner = GraphRunner::new(graph())
+            .unwrap()
+            .with_executor("a", model.clone())
+            .with_executor("b", model);
+        if durable {
+            runner = runner.with_journal(Arc::new(parrot_agent_durable::MemoryStore::default()));
+        }
+        let meter = RunUsage::new(parrot_agent_core::UsageBudget {
+            max_calls: 1,
+            ..Default::default()
+        });
+        let result = meter
+            .scope(runner.run_with_context(
+                "limited",
+                AgentValue::Integer(3),
+                &CancellationFlag::new(),
+                Default::default(),
+            ))
+            .await;
+        assert_eq!(provider.call_count(), 1);
+        assert_eq!(meter.totals().calls, 1);
+        assert!(result.unwrap_err().to_string().contains("calls"));
+    }
+}
+
+#[tokio::test]
 async fn provider_node_adapter_executes_through_provider_spi() {
     let provider = Arc::new(MockProvider::new("mock"));
     let runner = GraphRunner::new(graph())

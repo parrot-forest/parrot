@@ -13,6 +13,89 @@ use thiserror::Error;
 pub type ProviderId = String;
 pub type RequestId = String;
 
+tokio::task_local! {
+    static RUN_USAGE: RunUsage;
+}
+
+/// One invocation's usage, shared by its provider, routing and MCP futures.
+/// A task spawned by an adapter must explicitly propagate the current meter.
+#[derive(Clone)]
+pub struct RunUsage {
+    limit: UsageBudget,
+    state: std::sync::Arc<std::sync::Mutex<UsageState>>,
+}
+
+#[derive(Default)]
+struct UsageState {
+    totals: UsageTotals,
+    failure: Option<BudgetError>,
+}
+
+impl RunUsage {
+    pub fn new(limit: UsageBudget) -> Self {
+        Self {
+            limit,
+            state: Default::default(),
+        }
+    }
+
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        RUN_USAGE.scope(self.clone(), future).await
+    }
+
+    pub fn current() -> Option<Self> {
+        RUN_USAGE.try_with(Clone::clone).ok()
+    }
+
+    pub fn totals(&self) -> UsageTotals {
+        self.state.lock().unwrap().totals
+    }
+
+    pub fn failure(&self) -> Option<BudgetError> {
+        self.state.lock().unwrap().failure.clone()
+    }
+
+    pub fn charge(delta: UsageTotals) -> Result<(), BudgetError> {
+        Self::apply(Ok(delta))
+    }
+
+    fn apply(delta: Result<UsageTotals, BudgetError>) -> Result<(), BudgetError> {
+        RUN_USAGE
+            .try_with(|meter| {
+                let mut state = meter.state.lock().unwrap();
+                if let Some(error) = &state.failure {
+                    return Err(error.clone());
+                }
+                let result = delta.and_then(|delta| state.totals.accumulate(meter.limit, delta));
+                if let Err(error) = &result {
+                    state.failure = Some(error.clone());
+                }
+                result
+            })
+            .unwrap_or(Ok(()))
+    }
+
+    pub fn reserve_call() -> Result<(), BudgetError> {
+        Self::charge(UsageTotals {
+            calls: 1,
+            ..Default::default()
+        })
+    }
+
+    pub fn account_response(usage: &Usage) -> Result<(), BudgetError> {
+        let Some(bytes) = usage.input_bytes.checked_add(usage.output_bytes) else {
+            return Self::apply(Err(BudgetError::Exceeded("bytes")));
+        };
+        Self::charge(UsageTotals {
+            calls: 0,
+            bytes,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cost_micros: usage.estimated_cost_micros,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     pub text_input: bool,

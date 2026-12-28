@@ -205,6 +205,33 @@ async fn memory_transport_and_retrying_decorator_preserve_protocol_boundary() {
 }
 
 #[tokio::test]
+async fn mcp_retry_needs_a_second_call_reservation() {
+    for max_calls in [1, 2] {
+        let transport = MemoryTransport::new(Arc::new(MemoryServer));
+        transport.disconnect();
+        let mut session = McpSession::new(RetryingTransport::new(
+            transport,
+            1,
+            std::time::Duration::ZERO,
+        ));
+        let usage = parrot_agent_provider_api::RunUsage::new(parrot_agent_core::UsageBudget {
+            max_calls,
+            ..Default::default()
+        });
+        let result = usage
+            .scope(session.initialize("2025-06-18", McpCapabilities::default()))
+            .await;
+        if max_calls == 1 {
+            assert!(matches!(result, Err(McpError::Protocol(reason)) if reason.contains("calls")));
+            assert!(session.capabilities().is_none());
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(usage.totals().calls, max_calls);
+    }
+}
+
+#[tokio::test]
 async fn retrying_transport_reconnects_after_disconnect() {
     let transport = MemoryTransport::new(Arc::new(MemoryServer));
     transport.disconnect();
