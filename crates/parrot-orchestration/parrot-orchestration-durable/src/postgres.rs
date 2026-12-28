@@ -17,6 +17,11 @@ use parrot_orchestration_runtime::{
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
 
+mod worker;
+pub use worker::{
+    DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
+};
+
 /// Schema used by the adapter.  All identity columns are part of the primary
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
@@ -91,6 +96,32 @@ create table if not exists orchestration_timers (
 );
 create index if not exists orchestration_timers_due_idx
   on orchestration_timers (application_id, runtime_id, tenant_id, due_unix_ms);
+create table if not exists orchestration_dispatch (
+  application_id text not null, runtime_id text not null, policy jsonb not null,
+  last_tenant text not null default '', remaining integer not null default 0,
+  primary key(application_id, runtime_id)
+);
+create table if not exists orchestration_worker_drains (
+  application_id text not null, runtime_id text not null, worker_id text not null,
+  primary key(application_id, runtime_id, worker_id)
+);
+create sequence if not exists orchestration_work_fence;
+create table if not exists orchestration_work (
+  application_id text not null, runtime_id text not null, work_id text not null,
+  tenant_id text not null, run_id text not null, revision bigint not null, step_id text not null,
+  kind text not null, resource text not null, priority integer not null,
+  deadline bigint not null, operation_id text, item jsonb not null,
+  position bigint generated always as identity, owner text, fence bigint not null default 0,
+  expires bigint not null default 0, result jsonb, acknowledged boolean not null default false,
+  primary key(application_id, runtime_id, work_id),
+  unique(application_id, runtime_id, tenant_id, run_id, revision, step_id)
+);
+alter table orchestration_work add column if not exists started boolean not null default false;
+create index if not exists orchestration_work_pending
+  on orchestration_work(application_id,runtime_id,tenant_id,priority desc,deadline,position)
+  where result is null;
+create index if not exists orchestration_work_claimed
+  on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
 "#;
 
 /// Transactional PostgreSQL durable backend.

@@ -2872,6 +2872,8 @@ pub struct BudgetDelta {
 
 #[derive(Debug, Error)]
 pub enum WorkerError {
+    #[error("worker transaction outcome unknown, reconcile before retry: {0}")]
+    OutcomeUnknown(String),
     #[error("worker queue rejected request: {0}")]
     Rejected(String),
     #[error("worker item is not owned by this lease")]

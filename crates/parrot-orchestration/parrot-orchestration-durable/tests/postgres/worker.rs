@@ -1,0 +1,422 @@
+use super::*;
+use parrot_orchestration_core::{
+    BudgetSnapshot, ExecutionProfile, NodeContext, NodeOutcome, NodeSpec, SchemaDescriptor,
+    SchemaKind,
+};
+use parrot_orchestration_durable::postgres::{
+    DispatchPolicy, PostgresWorkerQueue, WorkDisposition, WorkRouting,
+};
+use parrot_orchestration_runtime::{
+    ActiveNode, ActiveNodeOutcome, WorkItem, WorkResult, WorkerDescriptor, WorkerError, WorkerQueue,
+};
+
+fn descriptor(worker: &str) -> WorkerDescriptor {
+    WorkerDescriptor {
+        worker_id: worker.into(),
+        runtime_ids: BTreeSet::from(["runtime".into()]),
+        node_kinds: BTreeSet::from(["work".into()]),
+        resource_classes: BTreeSet::from(["cpu".into()]),
+        max_concurrency: 8,
+        version: "1".into(),
+    }
+}
+
+async fn queue(base: &PostgresAtomicDurableStore, ms: u32) -> PostgresWorkerQueue {
+    PostgresWorkerQueue::open(
+        base.pool().clone(),
+        &base.namespace().application_id,
+        "runtime",
+        DispatchPolicy {
+            capacity: 6,
+            lease_ms: ms,
+            weights: BTreeMap::from([("a".into(), 2)]),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn route(priority: i32) -> WorkRouting {
+    WorkRouting {
+        resource: "cpu".into(),
+        priority,
+        operation_id: None,
+    }
+}
+
+fn tenant_store(
+    base: &PostgresAtomicDurableStore,
+    tenant: &str,
+    id: &str,
+) -> PostgresAtomicDurableStore {
+    PostgresAtomicDurableStore::new(
+        base.pool().clone(),
+        DurableNamespace::new(&base.namespace().application_id, "runtime", tenant, id),
+    )
+}
+
+async fn item(
+    base: &PostgresAtomicDurableStore,
+    tenant: &str,
+    id: &str,
+    deadline: Option<u64>,
+) -> WorkItem {
+    let store = tenant_store(base, tenant, id);
+    let schema = SchemaDescriptor::native("text", 1, SchemaKind::Text).unwrap();
+    let node = NodeSpec {
+        id: "node".into(),
+        kind: "work".into(),
+        version: "1".into(),
+        input_schema: schema.clone(),
+        output_schema: schema,
+        config: OrchestrationValue::Null,
+        execution: ExecutionProfile::Inline,
+        timeout_ms: None,
+        max_attempts: 1,
+        required_capabilities: Default::default(),
+        metadata: Default::default(),
+    };
+    let ctx = NodeContext {
+        application_id: store.namespace().application_id.clone(),
+        runtime_id: "runtime".into(),
+        tenant_id: tenant.into(),
+        run_id: id.into(),
+        flow_version: 1,
+        step_id: "step".into(),
+        node_id: "node".into(),
+        attempt: 1,
+        state: RunState::new(OrchestrationValue::text("state")),
+        input: OrchestrationValue::text("input"),
+        metadata: Default::default(),
+        trace: Default::default(),
+        capabilities: Default::default(),
+        budget: BudgetSnapshot::new(20, 60000),
+        deadline_unix_ms: deadline,
+    };
+    let mut cp = checkpoint(id, 1, 0);
+    cp.status = CheckpointStatus::InFlight {
+        node_ids: vec![node.id.clone()],
+    };
+    cp.active_nodes = vec![ActiveNode {
+        node: node.clone(),
+        context: ctx.clone(),
+        outcome: ActiveNodeOutcome::InFlight,
+    }];
+    store.save(cp).await.unwrap();
+    WorkItem {
+        work_id: id.into(),
+        tenant_id: tenant.into(),
+        run_id: id.into(),
+        checkpoint_version: 1,
+        node,
+        context: ctx,
+        fencing_token: 0,
+        lease_expires_unix_ms: 0,
+    }
+}
+
+fn done(item: &WorkItem) -> WorkResult {
+    WorkResult {
+        work_id: item.work_id.clone(),
+        run_id: item.run_id.clone(),
+        expected_checkpoint_version: item.checkpoint_version,
+        fencing_token: item.fencing_token,
+        outcome: NodeOutcome::Completed {
+            output: OrchestrationValue::text("done"),
+            state_patch: None,
+        },
+        events: vec![event(&item.run_id, "finish")],
+        usage: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn worker_fairness_survives_reopen_and_honours_deadline_priority_capacity() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 60000).await;
+    let now: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+    for (tenant, id, p, ms) in [
+        ("a", "slow", 1, 50000),
+        ("a", "fast", 1, 30000),
+        ("a", "priority", 5, 50000),
+        ("a", "last", 0, 10000),
+        ("b", "b1", 0, 30000),
+        ("b", "b2", 0, 30000),
+    ] {
+        let task = item(&base, tenant, id, Some(now as u64 + ms)).await;
+        q.enqueue(&task, &route(p)).await.unwrap();
+        q.enqueue(&task, &route(p)).await.unwrap();
+        assert!(q.enqueue(&task, &route(p + 1)).await.is_err());
+    }
+    assert!(q
+        .enqueue(&item(&base, "c", "overflow", None).await, &route(0))
+        .await
+        .is_err());
+    let mut d = descriptor("reader");
+    assert!(q.poll(&d, 0).await.unwrap().is_empty());
+    d.resource_classes = BTreeSet::from(["gpu".into()]);
+    assert!(q.poll(&d, 10).await.unwrap().is_empty());
+    let mut d = descriptor("reader");
+    d.max_concurrency = 2;
+    assert_eq!(q.poll(&d, 1).await.unwrap()[0].work_id, "priority");
+    let other = queue(&base, 60000).await;
+    let items = other.poll(&d, 20).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].work_id, "fast");
+    assert_eq!(
+        items[0].lease_expires_unix_ms,
+        items[0].context.deadline_unix_ms.unwrap()
+    );
+    assert!(q.poll(&d, 1).await.unwrap().is_empty());
+    let rest = other.poll(&descriptor("next"), 10).await.unwrap();
+    assert_eq!(
+        rest.iter().map(|w| w.work_id.as_str()).collect::<Vec<_>>(),
+        ["b1", "slow", "last", "b2"]
+    );
+}
+
+#[tokio::test]
+async fn worker_fences_claim_race_and_records_exactly_one_result() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 10000).await;
+    let other = queue(&base, 10000).await;
+    let item = item(&base, "a", "one", None).await;
+    let mut forged = item.clone();
+    forged.context.input = OrchestrationValue::Null;
+    assert!(q.enqueue(&forged, &route(0)).await.is_err());
+    q.enqueue(&item, &route(0)).await.unwrap();
+    let (a, b) = (descriptor("a"), descriptor("b"));
+    let (x, y) = tokio::join!(q.poll(&a, 1), other.poll(&b, 1));
+    let mut all = x.unwrap();
+    all.extend(y.unwrap());
+    assert_eq!(all.len(), 1);
+    let token = all[0].fencing_token;
+    q.nack("one", token, "busy".into()).await.unwrap();
+    q.set_draining("a", true).await.unwrap();
+    assert!(other.poll(&a, 1).await.unwrap().is_empty());
+    let current = other.poll(&b, 1).await.unwrap().remove(0);
+    assert!(current.fencing_token > token);
+    assert!(q.ack("one", token).await.is_err());
+    let renewed = q.renew("one", current.fencing_token, 10000).await.unwrap();
+    assert!(renewed.lease_expires_unix_ms >= current.lease_expires_unix_ms);
+    let result = done(&current);
+    assert!(q.finish("a", &result).await.is_err());
+    assert!(q.finish("b", &done(&all[0])).await.is_err());
+    let mut forged = result.clone();
+    forged.events[0].run_id = "elsewhere".into();
+    assert!(q.finish("b", &forged).await.is_err());
+    q.finish("b", &result).await.unwrap();
+    other.finish("b", &result).await.unwrap();
+    forged = result.clone();
+    forged.outcome = NodeOutcome::Cancelled;
+    assert!(other.finish("b", &forged).await.is_err());
+    q.ack("one", current.fencing_token).await.unwrap();
+    assert_eq!(
+        other.inspect("a", "one").await.unwrap(),
+        WorkDisposition::Finished {
+            result: Box::new(result),
+            acknowledged: true
+        }
+    );
+    assert!(q.inspect("b", "one").await.is_err());
+}
+
+#[tokio::test]
+async fn worker_process_exit_recovers_only_repeatable_work() {
+    const APP: &str = "PARROT_WORKER_EXIT_APP";
+    if let Ok(app) = std::env::var(APP) {
+        let pool = PgPoolOptions::new()
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let base = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", "a", "one"),
+        );
+        let q = queue(&base, 350).await;
+        assert_eq!(q.poll(&descriptor("lost"), 2).await.unwrap().len(), 2);
+        std::process::exit(76);
+    }
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 350).await;
+    let mut billing = route(1);
+    billing.operation_id = Some("charge-1".into());
+    q.enqueue(&item(&base, "a", "charge", None).await, &billing)
+        .await
+        .unwrap();
+    q.enqueue(&item(&base, "a", "read", None).await, &route(0))
+        .await
+        .unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "worker::worker_process_exit_recovers_only_repeatable_work",
+            "--nocapture",
+        ])
+        .env(APP, &base.namespace().application_id)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(76),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let takeover = q.poll(&descriptor("next"), 8).await.unwrap();
+    assert_eq!(takeover.len(), 1);
+    assert_eq!(takeover[0].work_id, "read");
+    assert_eq!(
+        q.inspect("a", "charge").await.unwrap(),
+        WorkDisposition::Unknown {
+            operation_id: "charge-1".into()
+        }
+    );
+    q.finish("next", &done(&takeover[0])).await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_graph_dispatch_renews_and_returns_result_to_runtime() {
+    use parrot_orchestration_core::FlowDefinition;
+    use parrot_orchestration_durable::postgres::PostgresQueueDispatcher;
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, InlineRuntime, NodeError, NodeExecutor,
+        NodeRegistry, RunContextOverrides,
+    };
+    struct Slow;
+    #[async_trait::async_trait]
+    impl NodeExecutor for Slow {
+        async fn execute(&self, _: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
+            assert_eq!(ctx.input, OrchestrationValue::text("order"));
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::text("processed"),
+                state_patch: None,
+            })
+        }
+    }
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 450).await;
+    let sample = item(&base, "a", "sample", None).await;
+    let schema = sample.node.input_schema.clone();
+    let flow = FlowDefinition {
+        id: "orders".into(),
+        version: 1,
+        input_schema: schema.clone(),
+        state_schema: schema.clone(),
+        output_schema: schema,
+        nodes: vec![sample.node],
+        transitions: vec![],
+        policies: Default::default(),
+    };
+    let runtime = InlineRuntime::new(
+        &base.namespace().application_id,
+        "runtime",
+        flow,
+        NodeRegistry::default()
+            .with_executor("work", Arc::new(parrot_orchestration_runtime::ReplaceNode)),
+    )
+    .unwrap()
+    .with_dispatcher(Arc::new(PostgresQueueDispatcher {
+        queue: q.clone(),
+        priority: 9,
+        resource: "cpu".into(),
+    }));
+    let store = Arc::new(tenant_store(&base, "a", "orders-1"));
+    let cancel = CancellationHandle::new();
+    let parent = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+        "orders-1",
+        OrchestrationValue::text("order"),
+        &cancel,
+        true,
+        BudgetSnapshot::new(10, 6000),
+        RunContextOverrides {
+            tenant_id: "a".into(),
+            ..Default::default()
+        },
+        store.clone(),
+    );
+    let worker = async {
+        let task = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(item) = q.poll(&descriptor("processor"), 1).await.unwrap().pop() {
+                    break item;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut forged = task.clone();
+        forged.context.input = OrchestrationValue::text("forged");
+        assert!(q
+            .execute_claim(
+                "processor",
+                &forged,
+                Arc::new(Slow),
+                &DefaultExecutionDispatcher,
+                &cancel
+            )
+            .await
+            .is_err());
+        let execution = q.execute_claim(
+            "processor",
+            &task,
+            Arc::new(Slow),
+            &DefaultExecutionDispatcher,
+            &cancel,
+        );
+        let compete = async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            assert!(matches!(
+                q.execute_claim(
+                    "processor",
+                    &task,
+                    Arc::new(Slow),
+                    &DefaultExecutionDispatcher,
+                    &cancel
+                )
+                .await,
+                Err(WorkerError::StaleWorker)
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(620)).await;
+            assert!(q.poll(&descriptor("other"), 1).await.unwrap().is_empty());
+        };
+        let (result, _) = tokio::join!(execution, compete);
+        assert!(result.unwrap().usage.wall_time_ms >= 850);
+    };
+    let (result, _) = tokio::join!(parent, worker);
+    let result = result.unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("processed"));
+    let cp = store.load("orders-1").await.unwrap().unwrap();
+    assert_eq!(cp.status, CheckpointStatus::Completed);
+    assert_eq!(cp.output, Some(result.output));
+}
+
+#[tokio::test]
+async fn worker_changed_checkpoint_blocks_late_writes() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 15000).await;
+    q.enqueue(&item(&base, "a", "old", None).await, &route(0))
+        .await
+        .unwrap();
+    let task = q.poll(&descriptor("reader"), 1).await.unwrap().remove(0);
+    let backend = tenant_store(&base, "a", "old");
+    backend
+        .compare_and_set("old", 1, checkpoint("old", 2, 0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        q.finish("reader", &done(&task)).await,
+        Err(WorkerError::StaleWorker)
+    ));
+    assert!(q.renew("old", task.fencing_token, 1000).await.is_err());
+    assert_eq!(
+        q.inspect("a", "old").await.unwrap(),
+        WorkDisposition::Superseded
+    );
+}

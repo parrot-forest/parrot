@@ -4,6 +4,8 @@
 mod handoff;
 #[path = "postgres/migration.rs"]
 mod migration;
+#[path = "postgres/worker.rs"]
+mod worker;
 
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
 use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;

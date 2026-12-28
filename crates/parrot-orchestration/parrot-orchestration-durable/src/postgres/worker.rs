@@ -1,0 +1,654 @@
+//! PostgreSQL dispatch for trusted schedulers sharing one application/runtime.
+use super::*;
+use parrot_orchestration_core::{
+    ExecutionProfile, NodeContext, NodeFailure, NodeOutcome, NodeSpec,
+};
+use parrot_orchestration_runtime::{
+    ActiveNodeOutcome, CheckpointStatus, WorkItem, WorkResult, WorkerDescriptor, WorkerError,
+    WorkerQueue,
+};
+use parrot_orchestration_runtime::{
+    BudgetDelta, CancellationHandle, ExecutionDispatcher, NodeError, NodeExecutor,
+};
+use std::{sync::Arc, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DispatchPolicy {
+    pub capacity: u32,
+    pub lease_ms: u32,
+    /// Positive burst sizes. Unlisted tenants get one slot each round.
+    pub weights: BTreeMap<String, u16>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkRouting {
+    pub priority: i32,
+    pub resource: String,
+    /// Mandatory for non-repeatable work. Expiry retains this operation for
+    /// reconciliation. Only pure or downstream-idempotent work may omit it.
+    pub operation_id: Option<String>,
+}
+
+#[async_trait]
+impl WorkerQueue for PostgresWorkerQueue {
+    async fn poll(&self, d: &WorkerDescriptor, limit: usize) -> Result<Vec<WorkItem>> {
+        if d.worker_id.trim().is_empty() || d.max_concurrency == 0 || d.version.trim().is_empty() {
+            return Err(reject("invalid worker descriptor"));
+        }
+        if limit == 0 || (!d.runtime_ids.is_empty() && !d.runtime_ids.contains(&self.runtime)) {
+            return Ok(vec![]);
+        }
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let (mut last, mut remaining) = self.lock(&mut tx).await?;
+        let draining:bool=sqlx::query_scalar("select exists(select 1 from orchestration_worker_drains where application_id=$1 and runtime_id=$2 and worker_id=$3)")
+            .bind(&self.app).bind(&self.runtime).bind(&d.worker_id).fetch_one(&mut *tx).await.map_err(store)?;
+        if draining {
+            return Ok(vec![]);
+        }
+        let now = clock(&mut tx).await?;
+        let active:i64=sqlx::query_scalar("select count(*) from orchestration_work where application_id=$1 and runtime_id=$2 and owner=$3 and expires>$4 and result is null")
+            .bind(&self.app).bind(&self.runtime).bind(&d.worker_id).bind(now).fetch_one(&mut *tx).await.map_err(store)?;
+        let count = limit.min((d.max_concurrency as usize).saturating_sub(active as usize));
+        let kinds: Vec<_> = d.node_kinds.iter().cloned().collect();
+        let resources: Vec<_> = d.resource_classes.iter().cloned().collect();
+        let mut batch = Vec::new();
+        for _ in 0..count {
+            let Some(row)=sqlx::query("select w.tenant_id,w.item,w.work_id from orchestration_work w
+                join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+                where w.application_id=$1 and w.runtime_id=$2 and w.result is null and w.revision=r.checkpoint_version
+                and w.deadline>$3 and (w.owner is null or (w.operation_id is null and w.expires<=$3))
+                and (cardinality($4::text[])=0 or w.kind=any($4))
+                and (cardinality($5::text[])=0 or w.resource=any($5))
+                order by case when $7::int>0 and w.tenant_id=$6 then 0 when w.tenant_id collate \"C\">$6 then 1 else 2 end,
+                w.tenant_id collate \"C\",w.priority desc,w.deadline,w.position limit 1 for update of w for share of r")
+                .bind(&self.app).bind(&self.runtime).bind(now).bind(&kinds).bind(&resources).bind(&last).bind(remaining)
+                .fetch_optional(&mut *tx).await.map_err(store)? else {break};
+            let tenant: String = row.get("tenant_id");
+            let mut item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+            if item.work_id != row.get::<String, _>("work_id") || item.tenant_id != tenant {
+                return Err(reject("inconsistent queue item"));
+            }
+            let acquired = clock(&mut tx).await?;
+            let Some((token,expires))=sqlx::query_as::<_,(i64,i64)>("update orchestration_work set owner=$4, fence=nextval('orchestration_work_fence'),
+                started=false,expires=least(deadline,$5) where application_id=$1 and runtime_id=$2 and work_id=$3 and deadline>$6 returning fence,expires")
+                .bind(&self.app).bind(&self.runtime).bind(&item.work_id).bind(&d.worker_id)
+                .bind(acquired+i64::from(self.policy.lease_ms)).bind(acquired).fetch_optional(&mut *tx).await.map_err(store)? else {break};
+            if tenant != last || remaining == 0 {
+                remaining = i32::from(self.policy.weights.get(&tenant).copied().unwrap_or(1));
+            }
+            last = tenant;
+            remaining -= 1;
+            item.fencing_token = token as u64;
+            item.lease_expires_unix_ms = expires as u64;
+            batch.push(item);
+        }
+        if !batch.is_empty() {
+            sqlx::query("update orchestration_dispatch set last_tenant=$3,remaining=$4 where application_id=$1 and runtime_id=$2")
+                .bind(&self.app).bind(&self.runtime).bind(last).bind(remaining).execute(&mut *tx).await.map_err(store)?;
+            commit(tx, &d.worker_id).await?;
+        }
+        Ok(batch)
+    }
+
+    async fn ack(&self, id: &str, token: u64) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let rows=sqlx::query("update orchestration_work set acknowledged=true where application_id=$1 and runtime_id=$2 and work_id=$3 and fence=$4 and result is not null")
+            .bind(&self.app).bind(&self.runtime).bind(id).bind(integer(token)?).execute(&mut *tx).await.map_err(store)?.rows_affected();
+        if rows == 0 {
+            return Err(WorkerError::StaleWorker);
+        }
+        commit(tx, id).await
+    }
+
+    async fn nack(&self, id: &str, token: u64, _reason: String) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let (row, _) = self.active(&mut tx, id, token).await?;
+        if row.get::<Option<serde_json::Value>, _>("result").is_some() {
+            return Err(WorkerError::StaleWorker);
+        }
+        if row.get::<Option<String>, _>("operation_id").is_some() {
+            return Err(reject("non-repeatable work requires an explicit outcome"));
+        }
+        sqlx::query("update orchestration_work set owner=null,expires=0 where application_id=$1 and runtime_id=$2 and work_id=$3")
+            .bind(&self.app).bind(&self.runtime).bind(id).execute(&mut *tx).await.map_err(store)?;
+        commit(tx, id).await
+    }
+
+    async fn renew(&self, id: &str, token: u64, ttl: u64) -> Result<WorkItem> {
+        if ttl == 0 {
+            return Err(reject("zero lease"));
+        }
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let (row, now) = self.active(&mut tx, id, token).await?;
+        if row.get::<Option<serde_json::Value>, _>("result").is_some() {
+            return Err(WorkerError::StaleWorker);
+        }
+        let mut item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+        let expires: i64 = sqlx::query_scalar(
+            "update orchestration_work set expires=least(deadline,greatest(expires,$4))
+           where application_id=$1 and runtime_id=$2 and work_id=$3 returning expires",
+        )
+        .bind(&self.app)
+        .bind(&self.runtime)
+        .bind(id)
+        .bind(now + integer(ttl.min(self.policy.lease_ms.into()))?)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(store)?;
+        commit(tx, id).await?;
+        item.fencing_token = token;
+        item.lease_expires_unix_ms = expires as u64;
+        Ok(item)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkDisposition {
+    Ready,
+    Running {
+        worker_id: String,
+        fencing_token: u64,
+        expires: u64,
+    },
+    Expired,
+    Superseded,
+    Unknown {
+        operation_id: String,
+    },
+    Finished {
+        result: Box<WorkResult>,
+        acknowledged: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct PostgresWorkerQueue {
+    pool: PgPool,
+    app: String,
+    runtime: String,
+    policy: DispatchPolicy,
+}
+
+/// Remote dispatch for nodes with stable operation ids or retry-safe effects.
+/// Runs must use the same PostgreSQL namespace for their checkpoints.
+pub struct PostgresQueueDispatcher {
+    pub queue: PostgresWorkerQueue,
+    pub priority: i32,
+    pub resource: String,
+}
+
+#[async_trait]
+impl ExecutionDispatcher for PostgresQueueDispatcher {
+    async fn dispatch(
+        &self,
+        _: &ExecutionProfile,
+        executor: Arc<dyn NodeExecutor>,
+        node: &NodeSpec,
+        ctx: NodeContext,
+        cancel: &CancellationHandle,
+    ) -> std::result::Result<NodeOutcome, NodeError> {
+        if cancel.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
+        let reject = |msg: &str| NodeError::NonRetryable(msg.into());
+        let backend = PostgresAtomicDurableStore::new(
+            self.queue.pool.clone(),
+            DurableNamespace::new(
+                &self.queue.app,
+                &self.queue.runtime,
+                &ctx.tenant_id,
+                &ctx.run_id,
+            ),
+        );
+        let cp = backend
+            .load(&ctx.run_id)
+            .await
+            .map_err(|_| reject("cannot read worker checkpoint"))?
+            .ok_or_else(|| reject("worker checkpoint required"))?;
+        let active = cp
+            .active_nodes
+            .iter()
+            .find(|a| a.context.step_id == ctx.step_id && a.node == *node)
+            .ok_or_else(|| reject("missing active worker step"))?;
+        // Runtime refreshes elapsed time even for a zero-cost reservation.
+        let mut saved = active.context.clone();
+        if saved.budget.consumed_wall_time_ms > ctx.budget.consumed_wall_time_ms {
+            return Err(reject("worker budget regression"));
+        }
+        saved.budget.consumed_wall_time_ms = ctx.budget.consumed_wall_time_ms;
+        if saved != ctx {
+            return Err(reject("worker admission changed"));
+        }
+        let work_id =
+            serde_json::to_string(&(&ctx.tenant_id, &ctx.run_id, &ctx.step_id, ctx.attempt))
+                .map_err(|_| reject("invalid worker identity"))?;
+        let operation_id = executor.interrupted_operation_id(node, &ctx);
+        let item = WorkItem {
+            work_id: work_id.clone(),
+            run_id: ctx.run_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            node: node.clone(),
+            context: active.context.clone(),
+            checkpoint_version: cp.checkpoint_version,
+            fencing_token: 0,
+            lease_expires_unix_ms: 0,
+        };
+        let route = WorkRouting {
+            priority: self.priority,
+            resource: self.resource.clone(),
+            operation_id: operation_id.clone(),
+        };
+        let uncertain = || NodeOutcome::Unknown {
+            operation_id: operation_id.clone().unwrap_or_else(|| work_id.clone()),
+            reason: "worker completion requires reconciliation".into(),
+        };
+        if cancel.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
+        if let Err(error) = self.queue.enqueue(&item, &route).await {
+            return match error {
+                WorkerError::OutcomeUnknown(_) => Ok(uncertain()),
+                _ => Err(NodeError::NonRetryable(error.to_string())),
+            };
+        }
+        loop {
+            match self.queue.inspect(&ctx.tenant_id, &work_id).await {
+                Ok(WorkDisposition::Finished { result, .. }) => return Ok(result.outcome),
+                Ok(WorkDisposition::Running { .. } | WorkDisposition::Ready) => {}
+                _ => return Ok(uncertain()),
+            }
+            tokio::select! {
+                _=cancel.cancelled()=>return Ok(uncertain()),
+                _=tokio::time::sleep(Duration::from_millis(10))=>{}
+            }
+        }
+    }
+}
+
+type Tx<'a> = Transaction<'a, Postgres>;
+type Result<T> = std::result::Result<T, WorkerError>;
+
+fn store(e: impl std::fmt::Display) -> WorkerError {
+    WorkerError::Store(e.to_string())
+}
+fn reject(s: &str) -> WorkerError {
+    WorkerError::Rejected(s.to_owned())
+}
+fn integer(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| reject("integer out of range"))
+}
+
+async fn commit(tx: Tx<'_>, id: &str) -> Result<()> {
+    tx.commit()
+        .await
+        .map_err(|_| WorkerError::OutcomeUnknown(id.into()))
+}
+
+async fn clock(tx: &mut Tx<'_>) -> Result<i64> {
+    sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(store)
+}
+
+impl PostgresWorkerQueue {
+    /// Use after running the durable schema migration. Policy is pinned by
+    /// the first opener and must agree on every dispatcher replica.
+    pub async fn open(
+        pool: PgPool,
+        app: &str,
+        runtime: &str,
+        policy: DispatchPolicy,
+    ) -> Result<Self> {
+        if app.trim().is_empty()
+            || runtime.trim().is_empty()
+            || policy.capacity == 0
+            || policy.lease_ms == 0
+            || policy
+                .weights
+                .iter()
+                .any(|(t, w)| t.trim().is_empty() || *w == 0)
+        {
+            return Err(reject("invalid worker queue policy"));
+        }
+        let encoded = serde_json::to_value(&policy).map_err(store)?;
+        sqlx::query("insert into orchestration_dispatch(application_id,runtime_id,policy) values($1,$2,$3) on conflict do nothing")
+            .bind(app).bind(runtime).bind(&encoded).execute(&pool).await.map_err(store)?;
+        let saved: serde_json::Value = sqlx::query_scalar(
+            "select policy from orchestration_dispatch where application_id=$1 and runtime_id=$2",
+        )
+        .bind(app)
+        .bind(runtime)
+        .fetch_one(&pool)
+        .await
+        .map_err(store)?;
+        if saved != encoded {
+            return Err(reject("dispatch policy conflict"));
+        }
+        Ok(Self {
+            pool,
+            app: app.into(),
+            runtime: runtime.into(),
+            policy,
+        })
+    }
+
+    async fn lock(&self, tx: &mut Tx<'_>) -> Result<(String, i32)> {
+        sqlx::query_as("select last_tenant,remaining from orchestration_dispatch where application_id=$1 and runtime_id=$2 for update")
+            .bind(&self.app).bind(&self.runtime).fetch_one(&mut **tx).await.map_err(store)
+    }
+
+    pub async fn enqueue(&self, item: &WorkItem, route: &WorkRouting) -> Result<()> {
+        if item.work_id.trim().is_empty()
+            || item.tenant_id.trim().is_empty()
+            || item.run_id.trim().is_empty()
+            || item.context.step_id.trim().is_empty()
+            || item.context.application_id != self.app
+            || item.context.runtime_id != self.runtime
+            || item.tenant_id != item.context.tenant_id
+            || item.run_id != item.context.run_id
+            || item.node.id != item.context.node_id
+            || item.fencing_token != 0
+            || item.lease_expires_unix_ms != 0
+            || route.resource.trim().is_empty()
+            || route
+                .operation_id
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(reject("invalid worker admission"));
+        }
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        self.lock(&mut tx).await?;
+        let encoded = serde_json::to_value(item).map_err(store)?;
+        if let Some(row)=sqlx::query("select item,resource,priority,operation_id from orchestration_work where application_id=$1 and runtime_id=$2 and work_id=$3")
+            .bind(&self.app).bind(&self.runtime).bind(&item.work_id).fetch_optional(&mut *tx).await.map_err(store)?{
+            if row.get::<serde_json::Value,_>("item")==encoded && row.get::<String,_>("resource")==route.resource &&
+               row.get::<i32,_>("priority")==route.priority && row.get::<Option<String>,_>("operation_id")==route.operation_id {
+                return Ok(());
+            }
+            return Err(reject("conflicting work identity"));
+        }
+        let cp:serde_json::Value=sqlx::query_scalar("select checkpoint from orchestration_runs where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and checkpoint_version=$5 for share")
+            .bind(&self.app).bind(&self.runtime).bind(&item.tenant_id).bind(&item.run_id).bind(integer(item.checkpoint_version)?)
+            .fetch_optional(&mut *tx).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
+        let cp: RunCheckpoint = serde_json::from_value(cp).map_err(store)?;
+        if cp.run_id != item.run_id
+            || cp.flow_version != item.context.flow_version
+            || cp.completed
+            || !matches!(&cp.status,CheckpointStatus::InFlight{node_ids} if node_ids.contains(&item.node.id))
+            || !cp.active_nodes.iter().any(|a| {
+                a.node == item.node
+                    && a.context == item.context
+                    && matches!(a.outcome, ActiveNodeOutcome::InFlight)
+            })
+        {
+            return Err(WorkerError::StaleWorker);
+        }
+        let now = clock(&mut tx).await?;
+        let deadline = item
+            .context
+            .deadline_unix_ms
+            .map(integer)
+            .transpose()?
+            .unwrap_or(i64::MAX);
+        if deadline <= now {
+            return Err(reject("deadline elapsed"));
+        }
+        let count:i64=sqlx::query_scalar("select count(*) from orchestration_work w join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+            where w.application_id=$1 and w.runtime_id=$2 and w.result is null and r.checkpoint_version=w.revision and w.deadline>$3")
+            .bind(&self.app).bind(&self.runtime).bind(now).fetch_one(&mut *tx).await.map_err(store)?;
+        if count >= i64::from(self.policy.capacity) {
+            return Err(reject("worker queue full"));
+        }
+        let rows=sqlx::query("insert into orchestration_work(application_id,runtime_id,work_id,tenant_id,run_id,revision,step_id,kind,resource,priority,deadline,operation_id,item)
+            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) on conflict do nothing")
+            .bind(&self.app).bind(&self.runtime).bind(&item.work_id).bind(&item.tenant_id).bind(&item.run_id)
+            .bind(integer(item.checkpoint_version)?).bind(&item.context.step_id).bind(&item.node.kind)
+            .bind(&route.resource).bind(route.priority).bind(deadline).bind(&route.operation_id).bind(encoded)
+            .execute(&mut *tx).await.map_err(store)?.rows_affected();
+        if rows != 1 {
+            return Err(reject("duplicate checkpoint step"));
+        }
+        commit(tx, &item.work_id).await
+    }
+
+    /// Drain is durable. A restarted worker must explicitly rejoin.
+    pub async fn set_draining(&self, worker: &str, drain: bool) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        self.lock(&mut tx).await?;
+        let sql = if drain {
+            "insert into orchestration_worker_drains values($1,$2,$3) on conflict do nothing"
+        } else {
+            "delete from orchestration_worker_drains where application_id=$1 and runtime_id=$2 and worker_id=$3"
+        };
+        sqlx::query(sql)
+            .bind(&self.app)
+            .bind(&self.runtime)
+            .bind(worker)
+            .execute(&mut *tx)
+            .await
+            .map_err(store)?;
+        commit(tx, worker).await
+    }
+
+    /// Lock the work row and its live checkpoint before testing the clock.
+    async fn active(&self, tx: &mut Tx<'_>, id: &str, token: u64) -> Result<(PgRow, i64)> {
+        let row=sqlx::query("select w.* from orchestration_work w join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+             where w.application_id=$1 and w.runtime_id=$2 and work_id=$3 and fence=$4 and owner is not null and w.revision=r.checkpoint_version
+             for update of w for share of r")
+            .bind(&self.app).bind(&self.runtime).bind(id).bind(integer(token)?)
+            .fetch_optional(&mut **tx).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
+        let now = clock(tx).await?;
+        if row.get::<Option<serde_json::Value>, _>("result").is_none()
+            && row.get::<i64, _>("expires") <= now
+        {
+            return Err(WorkerError::StaleWorker);
+        }
+        Ok((row, now))
+    }
+
+    /// Stage the result once. Only the scheduler may reduce it into a run.
+    pub async fn finish(&self, worker: &str, result: &WorkResult) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let (row, _) = self
+            .active(&mut tx, &result.work_id, result.fencing_token)
+            .await?;
+        if row.get::<String, _>("owner") != worker
+            || row.get::<String, _>("run_id") != result.run_id
+            || row.get::<i64, _>("revision") != integer(result.expected_checkpoint_version)?
+        {
+            return Err(WorkerError::StaleWorker);
+        }
+        let item: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+        if let NodeOutcome::Unknown { operation_id, .. } = &result.outcome {
+            if row
+                .get::<Option<String>, _>("operation_id")
+                .is_some_and(|expected| expected != *operation_id)
+            {
+                return Err(reject("mismatched operation identity"));
+            }
+        }
+        if result.events.iter().any(|e| {
+            e.run_id != result.run_id
+                || e.step_id.as_ref() != Some(&item.context.step_id)
+                || e.node_id.as_ref() != Some(&item.node.id)
+        }) || result.usage.steps > item.context.budget.steps_remaining()
+            || result.usage.wall_time_ms
+                > item
+                    .context
+                    .budget
+                    .max_wall_time_ms
+                    .saturating_sub(item.context.budget.consumed_wall_time_ms)
+        {
+            return Err(reject("work result scope or budget mismatch"));
+        }
+        let encoded = serde_json::to_value(result).map_err(store)?;
+        if let Some(previous) = row.get::<Option<serde_json::Value>, _>("result") {
+            return if previous == encoded {
+                Ok(())
+            } else {
+                Err(reject("conflicting work result"))
+            };
+        }
+        let rows=sqlx::query("update orchestration_work set result=$4 where application_id=$1 and runtime_id=$2 and work_id=$3
+            and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .bind(&self.app).bind(&self.runtime).bind(&result.work_id).bind(encoded)
+            .execute(&mut *tx).await.map_err(store)?.rows_affected();
+        if rows == 0 {
+            return Err(WorkerError::StaleWorker);
+        }
+        commit(tx, &result.work_id).await
+    }
+
+    /// Execute with a trusted local executor. Never trust context or grants
+    /// returned by a worker client. Do not hold a database lock across user code.
+    pub async fn execute_claim(
+        &self,
+        worker: &str,
+        item: &WorkItem,
+        executor: Arc<dyn NodeExecutor>,
+        dispatcher: &dyn ExecutionDispatcher,
+        shutdown: &CancellationHandle,
+    ) -> Result<WorkResult> {
+        let mut tx = self.pool.begin().await.map_err(store)?;
+        let (row, now) = self
+            .active(&mut tx, &item.work_id, item.fencing_token)
+            .await?;
+        if row.get::<String, _>("owner") != worker
+            || row.get::<Option<serde_json::Value>, _>("result").is_some()
+        {
+            return Err(WorkerError::StaleWorker);
+        }
+        let mut saved: WorkItem = serde_json::from_value(row.get("item")).map_err(store)?;
+        saved.fencing_token = item.fencing_token;
+        saved.lease_expires_unix_ms = row.get::<i64, _>("expires") as u64;
+        let op: Option<String> = row.get("operation_id");
+        if saved != *item
+            || item.node.kind.is_empty()
+            || !item
+                .node
+                .required_capabilities
+                .names
+                .is_subset(&item.context.capabilities.names)
+            || op != executor.interrupted_operation_id(&item.node, &item.context)
+        {
+            return Err(reject("executor or context does not match claim"));
+        }
+        if shutdown.is_cancelled() {
+            return Err(reject("worker stopped before execution"));
+        }
+        let rows=sqlx::query("update orchestration_work set started=true where application_id=$1 and runtime_id=$2
+            and work_id=$3 and not started and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .bind(&self.app).bind(&self.runtime).bind(&item.work_id).execute(&mut *tx).await.map_err(store)?.rows_affected();
+        if rows != 1 {
+            return Err(WorkerError::StaleWorker);
+        }
+        commit(tx, &item.work_id).await?;
+        let started = tokio::time::Instant::now();
+        let ttl = u64::from(self.policy.lease_ms);
+        let tick = Duration::from_millis((ttl / 3).max(1));
+        let remaining = item
+            .context
+            .budget
+            .max_wall_time_ms
+            .saturating_sub(item.context.budget.consumed_wall_time_ms);
+        let duration = item
+            .context
+            .deadline_unix_ms
+            .map(|d| d.saturating_sub(now as u64))
+            .unwrap_or(remaining)
+            .min(remaining)
+            .min(item.node.timeout_ms.unwrap_or(u64::MAX));
+        if shutdown.is_cancelled() || duration == 0 {
+            return Err(reject("worker stopped before execution"));
+        }
+        let cancel = CancellationHandle::new();
+        let execution = dispatcher.dispatch(
+            &item.node.execution,
+            executor,
+            &item.node,
+            item.context.clone(),
+            &cancel,
+        );
+        tokio::pin!(execution);
+        let timeout = tokio::time::sleep(Duration::from_millis(duration));
+        tokio::pin!(timeout);
+        let interrupted = || match &op {
+            Some(id) => NodeOutcome::Unknown {
+                operation_id: id.clone(),
+                reason: "worker interrupted".into(),
+            },
+            None => NodeOutcome::Cancelled,
+        };
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                _=shutdown.cancelled()=>{cancel.cancel();break interrupted()}
+                _=&mut timeout=>{cancel.cancel();break interrupted()}
+                response=&mut execution=>break match response {
+                    Ok(value)=>value,
+                    Err(NodeError::Cancelled)=>interrupted(),
+                    Err(e)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
+                },
+                _=tokio::time::sleep(tick)=>{
+                    match tokio::time::timeout(tick,self.renew(&item.work_id,item.fencing_token,ttl)).await{
+                        Ok(Ok(_))=>{},
+                        Ok(Err(e))=>{cancel.cancel();return Err(e)}
+                        Err(_)=>{cancel.cancel();return Err(WorkerError::OutcomeUnknown(item.work_id.clone()))}
+                    }
+                }
+            }
+        };
+        let result = WorkResult {
+            work_id: item.work_id.clone(),
+            run_id: item.run_id.clone(),
+            expected_checkpoint_version: item.checkpoint_version,
+            fencing_token: item.fencing_token,
+            outcome,
+            events: vec![],
+            usage: BudgetDelta {
+                steps: 1,
+                wall_time_ms: started.elapsed().as_millis() as u64,
+            },
+        };
+        self.finish(worker, &result).await?;
+        self.ack(&item.work_id, item.fencing_token).await?;
+        Ok(result)
+    }
+
+    pub async fn inspect(&self, tenant: &str, id: &str) -> Result<WorkDisposition> {
+        let row=sqlx::query("select w.*,r.checkpoint_version=w.revision as current_revision, floor(extract(epoch from clock_timestamp())*1000)::bigint as clock
+            from orchestration_work w left join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
+            where w.application_id=$1 and w.runtime_id=$2 and w.tenant_id=$3 and w.work_id=$4")
+            .bind(&self.app).bind(&self.runtime).bind(tenant).bind(id).fetch_optional(&self.pool).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
+        if let Some(value) = row.get::<Option<serde_json::Value>, _>("result") {
+            return Ok(WorkDisposition::Finished {
+                result: Box::new(serde_json::from_value(value).map_err(store)?),
+                acknowledged: row.get("acknowledged"),
+            });
+        }
+        let now: i64 = row.get("clock");
+        let current = row.get::<Option<bool>, _>("current_revision") == Some(true);
+        if let Some(worker_id) = row.get::<Option<String>, _>("owner") {
+            let expires: i64 = row.get("expires");
+            if expires > now && current {
+                return Ok(WorkDisposition::Running {
+                    worker_id,
+                    fencing_token: row.get::<i64, _>("fence") as u64,
+                    expires: expires as u64,
+                });
+            }
+            if let Some(operation_id) = row.get("operation_id") {
+                return Ok(WorkDisposition::Unknown { operation_id });
+            }
+        }
+        Ok(if !current {
+            WorkDisposition::Superseded
+        } else if row.get::<i64, _>("deadline") <= now {
+            WorkDisposition::Expired
+        } else {
+            WorkDisposition::Ready
+        })
+    }
+}
