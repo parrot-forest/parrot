@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::Sender;
 
 pub trait GatewayCodec: Send + Sync {
+    /// Opt in only if the endpoint supports a real incremental response.
+    fn stream_codec(&self) -> Option<&dyn GatewayStreamCodec> {
+        None
+    }
     fn encode(&self, tenant: &str, request: &ModelRequest) -> Result<Value, ProviderError>;
     fn decode(&self, body: Value) -> Result<ModelResponse, ProviderError>;
 }
@@ -68,7 +72,7 @@ impl HttpProvider {
         if tenant.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty tenant".into()));
         }
-        caps.streaming = false;
+        caps.streaming &= codec.stream_codec().is_some();
         self.caps = caps;
         self.gateway = Some((tenant.to_owned(), codec));
         Ok(self)
@@ -91,7 +95,14 @@ impl HttpProvider {
             {
                 return Err(ProviderError::InvalidRequest("tenant mismatch".into()));
             }
-            codec.encode(tenant, request)?
+            if stream {
+                codec
+                    .stream_codec()
+                    .ok_or_else(protocol)?
+                    .encode_stream(tenant, request)?
+            } else {
+                codec.encode(tenant, request)?
+            }
         } else {
             let mut messages = vec![];
             for m in &request.messages {
@@ -126,6 +137,9 @@ impl HttpProvider {
             .body(body.to_string());
         if !self.token.is_empty() {
             post = post.bearer_auth(&self.token);
+        }
+        if stream && self.gateway.is_some() {
+            post = post.header("Accept", gateway::MIME);
         }
         let response = post.send().await.map_err(|e| {
             if e.is_connect() {
@@ -208,7 +222,22 @@ impl Provider for HttpProvider {
         if !self.caps.streaming {
             return Err(ProviderError::UnsupportedCapability("streaming".into()));
         }
-        let mut response = tokio::select! {_ = tx.closed()=>return Err(ProviderError::Cancelled),response=self.send(&r,true)=>response?};
+        let mut response = tokio::select! {
+            biased;
+            _ = tx.closed() => return Err(ProviderError::Cancelled),
+            response = self.send(&r, true) => response?,
+        };
+        if let Some((tenant, codec)) = &self.gateway {
+            return gateway::receive(
+                response,
+                codec.stream_codec().ok_or_else(protocol)?,
+                tenant,
+                &self.id,
+                &r.request_id,
+                tx,
+            )
+            .await;
+        }
         let mut buf = vec![];
         let mut all = String::new();
         let mut total = Usage::default();

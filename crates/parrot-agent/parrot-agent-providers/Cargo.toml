@@ -8,6 +8,7 @@ description = "Provider registry, routing and test providers for Parrot Agent"
 [dependencies]
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde_json = { workspace = true }
+serde = { workspace = true }
 parrot-api = { version = "0.1", path = "../../parrot-api" }
 async-trait = { workspace = true }
 parrot-agent-core = { version = "0.1.1", path = "../parrot-agent-core" }
