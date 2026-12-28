@@ -280,11 +280,123 @@ impl NodeExecutor for Interrupted {
         _: &NodeSpec,
         ctx: &NodeContext,
     ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        if ctx.run_id == "during-serve" {
+            self.entered.notify_one();
+            return std::future::pending().await;
+        }
         Ok((ctx.run_id == "b").then(|| NodeOutcome::Completed {
             output: OrchestrationValue::text("verified"),
             state_patch: None,
         }))
     }
+}
+
+#[tokio::test]
+async fn shutdown_closed_reports_drains_inflight_recovery() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Interrupted::default());
+    let make = |id: &str| {
+        let mut p = policy(id);
+        p.lease_ms = 30000;
+        PostgresRunSupervisor::new(
+            db.pool().clone(),
+            "tenant-a",
+            with_executor(&db, node.clone()),
+            p,
+        )
+        .unwrap()
+    };
+    let writer = make("writer");
+    let stop = CancellationHandle::new();
+    let cancel = CancellationHandle::new();
+    let start = writer.start(
+        "during-serve",
+        OrchestrationValue::Null,
+        BudgetSnapshot::new(10, 30000),
+        context(),
+        &cancel,
+        &stop,
+    );
+    let wait = async {
+        node.entered.notified().await;
+        stop.cancel()
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(start, wait) })
+            .await
+            .unwrap();
+    assert!(matches!(result, RecoveryStatus::Stopped));
+    let mut reader = make("reader");
+    let original = CancellationHandle::new();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let close = async {
+        node.entered.notified().await;
+        drop(rx)
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(reader.serve(&original, tx), close)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(!original.is_cancelled());
+    let expires:i64=sqlx::query_scalar("select expires_unix_ms from orchestration_leases where application_id=$1 and owner='reader'")
+        .bind(&db.namespace().application_id).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(expires, 0);
+    assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn shutdown_releases_generation_before_returning() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Interrupted::default());
+    let mut p = policy("outgoing");
+    p.lease_ms = 30000;
+    let old = PostgresRunSupervisor::new(
+        db.pool().clone(),
+        "tenant-a",
+        with_executor(&db, node.clone()),
+        p,
+    )
+    .unwrap();
+    let cancel = CancellationHandle::new();
+    let stop = CancellationHandle::new();
+    let run = old.start(
+        "run-1",
+        OrchestrationValue::Null,
+        BudgetSnapshot::new(10, 30000),
+        context(),
+        &cancel,
+        &stop,
+    );
+    let shutdown = async {
+        node.entered.notified().await;
+        stop.cancel()
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, shutdown)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, RecoveryStatus::Stopped));
+    let expires:i64=sqlx::query_scalar("select expires_unix_ms from orchestration_leases where application_id=$1 and owner='outgoing'")
+        .bind(&db.namespace().application_id).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(expires, 0);
+    assert!(!cancel.is_cancelled());
+    let mut next = PostgresRunSupervisor::new(
+        db.pool().clone(),
+        "tenant-a",
+        with_executor(&db, node.clone()),
+        policy("new"),
+    )
+    .unwrap();
+    let page = next.recover_page(&CancellationHandle::new()).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(matches!(
+        page[0].status,
+        RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+    ));
+    assert_eq!(node.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

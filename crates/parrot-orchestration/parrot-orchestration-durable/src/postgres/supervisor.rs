@@ -565,6 +565,28 @@ impl PostgresRunSupervisor {
         stop: &CancellationHandle,
         reports: tokio::sync::mpsc::Sender<RecoveryReport>,
     ) -> Result<(), DurableError> {
+        if stop.is_cancelled() || reports.is_closed() {
+            return Ok(());
+        }
+        let local = CancellationHandle::new();
+        let services = self.serve_until_stopped(&local, reports.clone());
+        tokio::pin!(services);
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            _ = reports.closed() => {},
+            result = &mut services => return result,
+        }
+        // Dropping a page or queued start here would bypass release_fenced.
+        local.cancel();
+        services.await
+    }
+
+    async fn serve_until_stopped(
+        &mut self,
+        stop: &CancellationHandle,
+        reports: tokio::sync::mpsc::Sender<RecoveryReport>,
+    ) -> Result<(), DurableError> {
         if self.production.is_none() {
             return self.serve_recovery(stop, reports).await;
         }
@@ -572,43 +594,78 @@ impl PostgresRunSupervisor {
         let errors = reports.clone();
         let queue = self.clone();
         let starts = reports.clone();
-        tokio::select! {
-            result=self.serve_recovery(stop,reports)=>result,
-            result=async move {
-                loop {
-                    let report=match queue.dispatch_queued_start(stop).await {
-                        Ok(value)=>value,
-                        Err(error)=>Some(RecoveryReport{run_id:queue.bound_run.clone().unwrap_or_default(),status:RecoveryStatus::Storage(error)}),
+        let recover = async {
+            let result = self.serve_recovery(stop, reports).await;
+            stop.cancel();
+            result
+        };
+        let start = async move {
+            while !stop.is_cancelled() {
+                let report = match queue.dispatch_queued_start(stop).await {
+                    Ok(value) => value,
+                    Err(error) => Some(RecoveryReport {
+                        run_id: queue.bound_run.clone().unwrap_or_default(),
+                        status: RecoveryStatus::Storage(error),
+                    }),
+                };
+                let delay = report
+                    .as_ref()
+                    .is_none_or(|r| !matches!(r.status, RecoveryStatus::Completed(_)));
+                if let Some(report) = report {
+                    tokio::select! {
+                        _=stop.cancelled()=>return,
+                        result=starts.send(report)=>if result.is_err(){return},
+                    }
+                }
+                if delay {
+                    tokio::select! {
+                        _=stop.cancelled()=>return,
+                        _=tokio::time::sleep(Duration::from_millis(queue.policy.poll_ms.into()))=>{}
+                    }
+                }
+            }
+        };
+        let maintenance = async move {
+            loop {
+                if let Err(e) = archive.archive_completed_page().await {
+                    let report = RecoveryReport {
+                        run_id: archive.archive_after.clone(),
+                        status: RecoveryStatus::Storage(e),
                     };
-                    let delay=report.as_ref().is_none_or(|r|!matches!(r.status,RecoveryStatus::Completed(_)));
-                    if let Some(report)=report{
-                        if starts.send(report).await.is_err(){return Ok(())}
+                    if errors.send(report).await.is_err() {
+                        return;
                     }
-                    if delay{tokio::time::sleep(Duration::from_millis(queue.policy.poll_ms.into())).await;}
                 }
-            }=>result,
-            result=async move {
-                loop {
-                    if let Err(e)=archive.archive_completed_page().await {
-                        let report=RecoveryReport {run_id:archive.archive_after.clone(),status:RecoveryStatus::Storage(e)};
-                        if errors.send(report).await.is_err(){return Ok(())}
-                    }
-                    if archive.payload_after.is_some() {
-                        if let Err(e)=archive.archive_payloads_page().await{
-                            let report=RecoveryReport{run_id:archive.payload_after.clone().unwrap_or_default(),status:RecoveryStatus::Storage(e)};
-                            if errors.send(report).await.is_err(){return Ok(())}
+                if archive.payload_after.is_some() {
+                    if let Err(e) = archive.archive_payloads_page().await {
+                        let report = RecoveryReport {
+                            run_id: archive.payload_after.clone().unwrap_or_default(),
+                            status: RecoveryStatus::Storage(e),
+                        };
+                        if errors.send(report).await.is_err() {
+                            return;
                         }
                     }
-                    if archive.feed_after.is_some() {
-                        if let Err(e)=archive.archive_feed_page().await{
-                            let report=RecoveryReport{run_id:archive.feed_after.clone().unwrap_or_default(),status:RecoveryStatus::Storage(e)};
-                            if errors.send(report).await.is_err(){return Ok(())}
+                }
+                if archive.feed_after.is_some() {
+                    if let Err(e) = archive.archive_feed_page().await {
+                        let report = RecoveryReport {
+                            run_id: archive.feed_after.clone().unwrap_or_default(),
+                            status: RecoveryStatus::Storage(e),
+                        };
+                        if errors.send(report).await.is_err() {
+                            return;
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(60)).await;
                 }
-            }=>result,
-        }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        };
+        // Maintenance holds no run lease. Only it may be dropped on shutdown.
+        let (result, (), ()) = tokio::join!(recover, start, async {
+            tokio::select! { _=stop.cancelled()=>{}, _=maintenance=>{} }
+        });
+        result
     }
 
     async fn serve_recovery(
@@ -617,12 +674,10 @@ impl PostgresRunSupervisor {
         reports: tokio::sync::mpsc::Sender<RecoveryReport>,
     ) -> Result<(), DurableError> {
         loop {
-            let page = tokio::select! {
-                biased;
-                _=stop.cancelled()=>return Ok(()),
-                _=reports.closed()=>return Ok(()),
-                page=self.recover_page(stop)=>page?,
-            };
+            if stop.is_cancelled() || reports.is_closed() {
+                return Ok(());
+            }
+            let page = self.recover_page(stop).await?;
             for report in page {
                 tokio::select! {
                     _=stop.cancelled()=>return Ok(()),
@@ -909,7 +964,7 @@ impl PostgresRunSupervisor {
             loop {
                 tokio::select! {
                     biased;
-                    _=stop.cancelled()=>return RecoveryStatus::Stopped,
+                    _=stop.cancelled()=>break RecoveryStatus::Stopped,
                     _=local.cancelled(),if !cancelled=>{cancelled=true;db.apply_control(Some("cancel"));}
                     _=pauses.changed()=>{db.apply_control(Some(if *pauses.borrow_and_update(){"pause"}else{"resume"}));}
                     error=&mut renewal=>return error,

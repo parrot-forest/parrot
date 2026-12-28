@@ -54,6 +54,7 @@ pub use supervisor::{
 mod worker;
 pub use worker::{
     DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
+    WorkerServicePolicy, WorkerShutdownReport,
 };
 
 /// Schema used by the adapter.  All identity columns are part of the primary

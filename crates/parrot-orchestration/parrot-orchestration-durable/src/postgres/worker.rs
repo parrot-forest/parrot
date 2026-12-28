@@ -11,6 +11,8 @@ use parrot_orchestration_runtime::{
     BudgetDelta, CancellationHandle, ExecutionDispatcher, NodeError, NodeExecutor,
 };
 use std::{sync::Arc, time::Duration};
+mod service;
+pub use service::{WorkerServicePolicy, WorkerShutdownReport};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DispatchPolicy {
@@ -29,9 +31,13 @@ pub struct WorkRouting {
     pub operation_id: Option<String>,
 }
 
-#[async_trait]
-impl WorkerQueue for PostgresWorkerQueue {
-    async fn poll(&self, d: &WorkerDescriptor, limit: usize) -> Result<Vec<WorkItem>> {
+impl PostgresWorkerQueue {
+    async fn poll_controlled(
+        &self,
+        d: &WorkerDescriptor,
+        limit: usize,
+        stop: Option<&CancellationHandle>,
+    ) -> Result<Vec<WorkItem>> {
         if d.worker_id.trim().is_empty() || d.max_concurrency == 0 || d.version.trim().is_empty() {
             return Err(reject("invalid worker descriptor"));
         }
@@ -39,10 +45,14 @@ impl WorkerQueue for PostgresWorkerQueue {
             return Ok(vec![]);
         }
         let mut tx = self.pool.begin().await.map_err(store)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(store)?;
         let (mut last, mut remaining) = self.lock(&mut tx).await?;
-        let draining:bool=sqlx::query_scalar("select exists(select 1 from orchestration_worker_drains where application_id=$1 and runtime_id=$2 and worker_id=$3)")
-            .bind(&self.app).bind(&self.runtime).bind(&d.worker_id).fetch_one(&mut *tx).await.map_err(store)?;
-        if draining {
+        if stop.is_some_and(CancellationHandle::is_cancelled)
+            || self.draining(&mut tx, &d.worker_id).await?
+        {
             return Ok(vec![]);
         }
         let now = clock(&mut tx).await?;
@@ -99,6 +109,10 @@ impl WorkerQueue for PostgresWorkerQueue {
             item.lease_expires_unix_ms = expires as u64;
             batch.push(item);
         }
+        if stop.is_some_and(CancellationHandle::is_cancelled) {
+            tx.rollback().await.map_err(store)?;
+            return Ok(vec![]);
+        }
         if denied || !batch.is_empty() {
             sqlx::query("update orchestration_dispatch set last_tenant=$3,remaining=$4 where application_id=$1 and runtime_id=$2")
                 .bind(&self.app).bind(&self.runtime).bind(last).bind(remaining).execute(&mut *tx).await.map_err(store)?;
@@ -106,10 +120,17 @@ impl WorkerQueue for PostgresWorkerQueue {
         }
         Ok(batch)
     }
+}
+
+#[async_trait]
+impl WorkerQueue for PostgresWorkerQueue {
+    async fn poll(&self, d: &WorkerDescriptor, limit: usize) -> Result<Vec<WorkItem>> {
+        self.poll_controlled(d, limit, None).await
+    }
 
     async fn ack(&self, id: &str, token: u64) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(store)?;
-        let rows=sqlx::query("update orchestration_work set acknowledged=true where application_id=$1 and runtime_id=$2 and work_id=$3 and fence=$4 and result is not null")
+        let rows=sqlx::query("update orchestration_work set acknowledged=true,expires=0 where application_id=$1 and runtime_id=$2 and work_id=$3 and fence=$4 and result is not null")
             .bind(&self.app).bind(&self.runtime).bind(id).bind(integer(token)?).execute(&mut *tx).await.map_err(store)?.rows_affected();
         if rows == 0 {
             return Err(WorkerError::StaleWorker);
@@ -183,6 +204,7 @@ pub enum WorkDisposition {
 
 #[derive(Clone)]
 pub struct PostgresWorkerQueue {
+    shutdowns: Arc<std::sync::atomic::AtomicU64>,
     require_policy: bool,
     pool: PgPool,
     app: String,
@@ -466,6 +488,7 @@ impl PostgresWorkerQueue {
             return Err(reject("dispatch policy conflict"));
         }
         Ok(Self {
+            shutdowns: Arc::default(),
             require_policy,
             pool,
             app: app.into(),
@@ -701,6 +724,9 @@ impl PostgresWorkerQueue {
 
     /// Drain is durable. A restarted worker must explicitly rejoin.
     pub async fn set_draining(&self, worker: &str, drain: bool) -> Result<()> {
+        if worker.trim().is_empty() {
+            return Err(reject("empty worker identity"));
+        }
         let mut tx = self.pool.begin().await.map_err(store)?;
         self.lock(&mut tx).await?;
         let sql = if drain {
@@ -716,6 +742,13 @@ impl PostgresWorkerQueue {
             .await
             .map_err(store)?;
         commit(tx, worker).await
+    }
+
+    // The dispatch row is always locked before checking this marker. The
+    // separate statement sees a drain committed while waiting for the lock.
+    async fn draining(&self, tx: &mut Tx<'_>, worker: &str) -> Result<bool> {
+        sqlx::query_scalar("select exists(select 1 from orchestration_worker_drains where application_id=$1 and runtime_id=$2 and worker_id=$3)")
+            .bind(&self.app).bind(&self.runtime).bind(worker).fetch_one(&mut **tx).await.map_err(store)
     }
 
     /// Lock the work row and its live checkpoint before testing the clock.
@@ -736,6 +769,15 @@ impl PostgresWorkerQueue {
 
     /// Stage the result once. Only the scheduler may reduce it into a run.
     pub async fn finish(&self, worker: &str, result: &WorkResult) -> Result<()> {
+        self.commit_result(worker, result, false).await
+    }
+
+    async fn commit_result(
+        &self,
+        worker: &str,
+        result: &WorkResult,
+        acknowledge: bool,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(store)?;
         let (row, _) = self
             .active(&mut tx, &result.work_id, result.fencing_token)
@@ -777,9 +819,10 @@ impl PostgresWorkerQueue {
                 Err(reject("conflicting work result"))
             };
         }
-        let rows=sqlx::query("update orchestration_work set result=$4 where application_id=$1 and runtime_id=$2 and work_id=$3
+        let rows=sqlx::query("update orchestration_work set result=$4, acknowledged=$5,
+            expires=case when $5 then 0 else expires end where application_id=$1 and runtime_id=$2 and work_id=$3
             and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")
-            .bind(&self.app).bind(&self.runtime).bind(&result.work_id).bind(encoded)
+            .bind(&self.app).bind(&self.runtime).bind(&result.work_id).bind(encoded).bind(acknowledge)
             .execute(&mut *tx).await.map_err(store)?.rows_affected();
         if rows == 0 {
             return Err(WorkerError::StaleWorker);
@@ -797,7 +840,28 @@ impl PostgresWorkerQueue {
         dispatcher: &dyn ExecutionDispatcher,
         shutdown: &CancellationHandle,
     ) -> Result<WorkResult> {
+        self.execute_controlled(worker, item, executor, dispatcher, shutdown, None)
+            .await?
+            .ok_or_else(|| reject("worker stopped before execution"))
+    }
+
+    async fn execute_controlled(
+        &self,
+        worker: &str,
+        item: &WorkItem,
+        executor: Arc<dyn NodeExecutor>,
+        dispatcher: &dyn ExecutionDispatcher,
+        shutdown: &CancellationHandle,
+        managed: Option<(&CancellationHandle, Duration)>,
+    ) -> Result<Option<WorkResult>> {
         let mut tx = self.pool.begin().await.map_err(store)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(store)?;
+        sqlx::query("select 1 from orchestration_dispatch where application_id=$1 and runtime_id=$2 for share")
+            .bind(&self.app).bind(&self.runtime).fetch_one(&mut *tx).await.map_err(store)?;
+        let draining = self.draining(&mut tx, worker).await?;
         let (row, _) = self
             .active(&mut tx, &item.work_id, item.fencing_token)
             .await?;
@@ -816,6 +880,18 @@ impl PostgresWorkerQueue {
         {
             return Err(reject("executor or context does not match claim"));
         }
+        let stopping = || {
+            shutdown.is_cancelled()
+                || managed.is_some_and(|(requested, _)| requested.is_cancelled())
+        };
+        if draining || stopping() {
+            if managed.is_some() {
+                self.return_unstarted(&mut tx, worker, item).await?;
+                commit(tx, &item.work_id).await?;
+                return Ok(None);
+            }
+            return Err(reject("worker stopped before execution"));
+        }
         let now = match self.authorize(&mut tx, item).await {
             Err(e @ WorkerError::Rejected(_)) if !row.get::<bool, _>("started") => {
                 self.reject_unadmitted(&mut tx, item, false).await?;
@@ -827,8 +903,12 @@ impl PostgresWorkerQueue {
         if self.cancel_pending(&mut tx, item).await? {
             return Err(WorkerError::StaleWorker);
         }
-        if shutdown.is_cancelled() {
-            return Err(reject("worker stopped before execution"));
+        // Authority checks can wait on a different transaction. A local
+        // request can precede the durable marker while we hold the share lock.
+        if managed.is_some() && stopping() {
+            self.return_unstarted(&mut tx, worker, item).await?;
+            commit(tx, &item.work_id).await?;
+            return Ok(None);
         }
         let rows=sqlx::query("update orchestration_work set started=true where application_id=$1 and runtime_id=$2
             and work_id=$3 and not started and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")
@@ -852,20 +932,7 @@ impl PostgresWorkerQueue {
             .unwrap_or(remaining)
             .min(remaining)
             .min(item.node.timeout_ms.unwrap_or(u64::MAX));
-        if shutdown.is_cancelled() || duration == 0 {
-            return Err(reject("worker stopped before execution"));
-        }
         let cancel = CancellationHandle::new();
-        let execution = dispatcher.dispatch(
-            &item.node.execution,
-            executor,
-            &item.node,
-            item.context.clone(),
-            &cancel,
-        );
-        tokio::pin!(execution);
-        let timeout = tokio::time::sleep(Duration::from_millis(duration));
-        tokio::pin!(timeout);
         let interrupted = || match &op {
             Some(id) => NodeOutcome::Unknown {
                 operation_id: id.clone(),
@@ -873,21 +940,49 @@ impl PostgresWorkerQueue {
             },
             None => NodeOutcome::Cancelled,
         };
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                _=shutdown.cancelled()=>{cancel.cancel();break interrupted()}
-                _=&mut timeout=>{cancel.cancel();break interrupted()}
-                response=&mut execution=>break match response {
-                    Ok(value)=>value,
-                    Err(NodeError::Cancelled)=>interrupted(),
-                    Err(e)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
-                },
-                _=tokio::time::sleep(tick)=>{
-                    match tokio::time::timeout(tick,self.renew(&item.work_id,item.fencing_token,ttl)).await{
-                        Ok(Ok(_))=>{},
-                        Ok(Err(e))=>{cancel.cancel();return Err(e)}
-                        Err(_)=>{cancel.cancel();return Err(WorkerError::OutcomeUnknown(item.work_id.clone()))}
+        let outcome = if stopping() || duration == 0 {
+            interrupted()
+        } else {
+            use futures::FutureExt;
+            let execution = dispatcher.dispatch(
+                &item.node.execution,
+                executor,
+                &item.node,
+                item.context.clone(),
+                &cancel,
+            );
+            let execution = std::panic::AssertUnwindSafe(execution).catch_unwind();
+            tokio::pin!(execution);
+            let timeout = tokio::time::sleep(Duration::from_millis(duration));
+            tokio::pin!(timeout);
+            let drain = async {
+                shutdown.cancelled().await;
+                cancel.cancel();
+                if let Some((_, grace)) = managed {
+                    tokio::time::sleep(grace).await;
+                }
+            };
+            tokio::pin!(drain);
+            loop {
+                tokio::select! {
+                    biased;
+                    _=&mut timeout=>{cancel.cancel();break interrupted()}
+                    response=&mut execution=>break match response {
+                        Ok(Ok(NodeOutcome::Cancelled)) if op.is_some() && cancel.is_cancelled()=>interrupted(),
+                        Ok(Ok(value))=>value,
+                        Ok(Err(NodeError::Cancelled))=>interrupted(),
+                        Ok(Err(_)) if op.is_some() && cancel.is_cancelled()=>interrupted(),
+                        Ok(Err(e))=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
+                        Err(_) if op.is_some()=>interrupted(),
+                        Err(_)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:"executor panicked".into(),retryable:false}),
+                    },
+                    _=&mut drain=>break interrupted(),
+                    _=tokio::time::sleep(tick)=>{
+                        match tokio::time::timeout(tick,self.renew(&item.work_id,item.fencing_token,ttl)).await{
+                            Ok(Ok(_))=>{},
+                            Ok(Err(e))=>{cancel.cancel();return Err(e)}
+                            Err(_)=>{cancel.cancel();return Err(WorkerError::OutcomeUnknown(item.work_id.clone()))}
+                        }
                     }
                 }
             }
@@ -904,9 +999,8 @@ impl PostgresWorkerQueue {
                 wall_time_ms: started.elapsed().as_millis() as u64,
             },
         };
-        self.finish(worker, &result).await?;
-        self.ack(&item.work_id, item.fencing_token).await?;
-        Ok(result)
+        self.commit_result(worker, &result, true).await?;
+        Ok(Some(result))
     }
 
     pub async fn inspect(&self, tenant: &str, id: &str) -> Result<WorkDisposition> {

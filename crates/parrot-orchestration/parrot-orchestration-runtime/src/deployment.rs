@@ -147,10 +147,9 @@ impl DeploymentCatalog {
 }
 
 impl NodeRegistry {
-    pub(super) fn executor_for(
-        &self,
-        node: &NodeSpec,
-    ) -> Result<Arc<dyn NodeExecutor>, RuntimeError> {
+    /// Resolve a trusted worker binding using the same version checks as a run.
+    /// The worker must still verify its claim and live grants before dispatch.
+    pub fn executor_for(&self, node: &NodeSpec) -> Result<Arc<dyn NodeExecutor>, RuntimeError> {
         match &self.catalog {
             Some(catalog) => Ok(catalog.binding(node)?.executor.clone()),
             None => self

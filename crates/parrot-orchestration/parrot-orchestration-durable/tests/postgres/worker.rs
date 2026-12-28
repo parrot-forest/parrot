@@ -1,4 +1,6 @@
 use super::*;
+#[path = "worker_shutdown.rs"]
+mod shutdown;
 use parrot_orchestration_core::{
     BudgetSnapshot, ExecutionProfile, NodeContext, NodeOutcome, NodeSpec, SchemaDescriptor,
     SchemaKind,
@@ -227,6 +229,54 @@ async fn worker_fences_claim_race_and_records_exactly_one_result() {
         }
     );
     assert!(q.inspect("b", "one").await.is_err());
+}
+
+#[tokio::test]
+async fn shutdown_rejects_new_side_effect_after_durable_drain() {
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, NodeError, NodeExecutor,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Payment(AtomicUsize);
+    #[async_trait::async_trait]
+    impl NodeExecutor for Payment {
+        fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some("transfer-4".into())
+        }
+        async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::text("paid"),
+                state_patch: None,
+            })
+        }
+    }
+    let Some(db) = store().await else { return };
+    let q = queue(&db, 10000).await;
+    let mut write = route(1);
+    write.operation_id = Some("transfer-4".into());
+    q.enqueue(&item(&db, "a", "bill", None).await, &write)
+        .await
+        .unwrap();
+    let task = q.poll(&descriptor("payer"), 1).await.unwrap().remove(0);
+    queue(&db, 10000)
+        .await
+        .set_draining("payer", true)
+        .await
+        .unwrap();
+    let executor = Arc::new(Payment::default());
+    let result = q
+        .execute_claim(
+            "payer",
+            &task,
+            executor.clone(),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await;
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
 }
 
 #[tokio::test]
