@@ -6,6 +6,74 @@ use parrot_orchestration_runtime::{
 };
 use parrot_orchestration_scheme_adapter::SchemeSchema;
 
+#[test]
+fn frozen_scheme_invoice_expression_replays_at_exact_window_end() {
+    use parrot_decision_core::{
+        Arithmetic, Comparison, ConflictStrategy, DateExpr as D, NumericExpr as N, Predicate as P,
+        Rule, RuleSet,
+    };
+    use parrot_decision_runtime::DecisionNodeExecutor;
+    let compiled = Arc::new(
+        SchemeSchema::compile("invoice", 1, "(record (amount integer) (at integer))").unwrap(),
+    );
+    let mut registry = SchemaRegistry::default();
+    let key = registry
+        .register_validator(compiled.clone(), CompatibilityMode::Exact, vec![])
+        .unwrap();
+    registry.freeze(&key).unwrap();
+    let rules = RuleSet {
+        id: "invoice".into(),
+        version: "1".into(),
+        input_schema: compiled.descriptor().clone(),
+        output_schema: parrot_orchestration_core::SchemaDescriptor::any("out").unwrap(),
+        rules: vec![Rule {
+            id: "accept".into(),
+            priority: 1,
+            predicate: P::All(vec![
+                P::Numeric {
+                    left: N::Binary {
+                        op: Arithmetic::Multiply,
+                        left: Box::new(N::Path("amount".into())),
+                        right: Box::new(N::Integer(2)),
+                    },
+                    op: Comparison::Equal,
+                    right: N::Integer(100),
+                },
+                P::DateWindow {
+                    value: D::Path("at".into()),
+                    start: D::Literal("1970-01-01".into()),
+                    end: D::UnixMillis(5),
+                },
+            ]),
+            output: OrchestrationValue::Bool(true),
+        }],
+        default_output: OrchestrationValue::Bool(false),
+    };
+    let executor =
+        DecisionNodeExecutor::new_with_registry(rules.clone(), Arc::new(registry.clone())).unwrap();
+    let invoice = |at| {
+        parrot_decision_core::object([("amount", OrchestrationValue::Integer(50)), ("at", at)])
+    };
+    for t in [0, 4, 5] {
+        let input = invoice(OrchestrationValue::Integer(t));
+        let result = executor.evaluate(&input).unwrap();
+        assert_eq!(result.output, OrchestrationValue::Bool(t < 5));
+        let strategy = ConflictStrategy::HighestPriority;
+        let record = rules
+            .record_with_registry(&input, strategy, &registry)
+            .unwrap();
+        assert_eq!(
+            rules
+                .replay_with_registry(&record, strategy, &registry)
+                .unwrap(),
+            result
+        );
+    }
+    assert!(executor
+        .evaluate(&invoice(OrchestrationValue::text("1970-01-01")))
+        .is_err());
+}
+
 fn order(price: OrchestrationValue) -> OrchestrationValue {
     OrchestrationValue::Map(BTreeMap::from([
         ("prices".into(), OrchestrationValue::List(vec![price])),

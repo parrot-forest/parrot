@@ -14,6 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 mod compiled;
+mod expression;
+pub use expression::{Arithmetic, Comparison, DateExpr, NumericExpr};
 mod publication;
 pub use compiled::CompiledRuleSet;
 use publication::PolicyEntry;
@@ -53,6 +55,26 @@ pub enum Predicate {
         path: String,
         min: Option<u64>,
         max: Option<u64>,
+    },
+    Numeric {
+        left: NumericExpr,
+        op: Comparison,
+        right: NumericExpr,
+    },
+    Date {
+        left: DateExpr,
+        op: Comparison,
+        right: DateExpr,
+    },
+    /// Half-open interval [start, end). All time comes from the recorded input or policy.
+    DateWindow {
+        value: DateExpr,
+        start: DateExpr,
+        end: DateExpr,
+    },
+    /// Evaluate another predicate in this version, without copying its output.
+    RuleRef {
+        rule_id: String,
     },
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -2690,7 +2712,7 @@ impl RuleSet {
         schemas
             .validate(&self.output_schema, &self.default_output)
             .map_err(|error| DecisionError::InvalidOutput(error.to_string()))?;
-        Ok(())
+        compiled::validate_predicates(self)
     }
 
     pub fn evaluate(&self, input: &OrchestrationValue) -> Result<DecisionResult, DecisionError> {
@@ -2730,6 +2752,7 @@ impl RuleSet {
         schemas: &SchemaRegistry,
     ) -> Result<DecisionResult, DecisionError> {
         self.validate_with_registry(schemas)?;
+        let references = RuleLookup::new(&self.rules);
         let mut rules = self.rules.iter().collect::<Vec<_>>();
         if !matches!(strategy, ConflictStrategy::FirstMatch) {
             rules.sort_by(|left, right| {
@@ -2757,6 +2780,7 @@ impl RuleSet {
                     0,
                     remaining,
                     max_predicate_depth,
+                    Some((&references, &self.rules)),
                 )? == Some(true))
             },
         )
@@ -3044,12 +3068,28 @@ impl Predicate {
     ) -> Result<PredicateTruth, DecisionError> {
         let mut remaining = max_nodes;
         Ok(
-            match predicate_matches_budget(self, input, 0, &mut remaining, max_depth)? {
+            match predicate_matches_budget(self, input, 0, &mut remaining, max_depth, None)? {
                 Some(true) => PredicateTruth::True,
                 Some(false) => PredicateTruth::False,
                 None => PredicateTruth::Unknown,
             },
         )
+    }
+}
+
+struct RuleLookup(BTreeMap<String, usize>);
+impl RuleLookup {
+    fn new(rules: &[Rule]) -> Self {
+        Self(
+            rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.id.clone(), i))
+                .collect(),
+        )
+    }
+    fn find<'a>(&self, id: &str, rules: &'a [Rule]) -> Option<&'a Predicate> {
+        rules.get(*self.0.get(id)?).map(|r| &r.predicate)
     }
 }
 
@@ -3059,14 +3099,49 @@ fn predicate_matches_budget(
     depth: usize,
     remaining_nodes: &mut usize,
     max_depth: usize,
+    refs: Option<(&RuleLookup, &[Rule])>,
 ) -> Result<Option<bool>, DecisionError> {
-    if depth > max_depth || *remaining_nodes == 0 {
-        return Err(DecisionError::PredicateBudgetExceeded);
-    }
-    *remaining_nodes -= 1;
-    let mut child =
-        |p: &Predicate| predicate_matches_budget(p, input, depth + 1, remaining_nodes, max_depth);
+    expression::charge(depth, remaining_nodes, max_depth)?;
+    let mut child = |p: &Predicate| {
+        predicate_matches_budget(p, input, depth + 1, remaining_nodes, max_depth, refs)
+    };
     Ok(match predicate {
+        Predicate::RuleRef { rule_id } => {
+            let target = refs
+                .and_then(|(r, rules)| r.find(rule_id, rules))
+                .ok_or_else(|| DecisionError::InvalidInput("unresolved rule reference".into()))?;
+            child(target)?
+        }
+        Predicate::Numeric { left, op, right } => {
+            let Some(a) = left.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            let Some(b) = right.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            a.numeric_cmp(&b).map(|order| op.accepts(order))
+        }
+        Predicate::Date { left, op, right } => {
+            let Some(a) = left.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            let Some(b) = right.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            Some(op.accepts(a.cmp(&b)))
+        }
+        Predicate::DateWindow { value, start, end } => {
+            let Some(v) = value.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            let Some(lo) = start.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            let Some(hi) = end.eval(input, depth + 1, remaining_nodes, max_depth)? else {
+                return Ok(None);
+            };
+            (lo < hi).then_some(lo <= v && v < hi)
+        }
         Predicate::Always => Some(true),
         Predicate::Equals { path, value } => value_at_path(input, path).map(|v| v == value),
         Predicate::LessThan { path, value } => value_at_path(input, path)

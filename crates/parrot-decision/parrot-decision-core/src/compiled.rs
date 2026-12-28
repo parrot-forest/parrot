@@ -36,6 +36,7 @@ struct Guard {
     conjunction: bool,
 }
 struct Index {
+    references: RuleLookup,
     declared: Vec<usize>,
     priority: Vec<usize>,
     specific: Vec<usize>,
@@ -93,6 +94,7 @@ impl Index {
         specific
             .sort_by_cached_key(|&i| std::cmp::Reverse(predicate_specificity(&rules[i].predicate)));
         Self {
+            references: RuleLookup::new(rules),
             declared,
             priority,
             specific,
@@ -106,6 +108,7 @@ impl Index {
 // is Unknown, so All must still visit later predicates on that path.
 struct Candidates<'a> {
     index: &'a Index,
+    rules: &'a [Rule],
     input: &'a OrchestrationValue,
     resolved: Vec<OnceCell<Option<Option<usize>>>>,
 }
@@ -118,10 +121,14 @@ impl Candidates<'_> {
         depth: usize,
     ) -> Result<bool, DecisionError> {
         let Some(guard) = &self.index.guards[i] else {
-            return Ok(
-                predicate_matches_budget(&rule.predicate, self.input, 0, remaining, depth)?
-                    == Some(true),
-            );
+            return Ok(predicate_matches_budget(
+                &rule.predicate,
+                self.input,
+                0,
+                remaining,
+                depth,
+                Some((&self.index.references, self.rules)),
+            )? == Some(true));
         };
         let cost = if guard.conjunction { 2 } else { 1 };
         *remaining = remaining
@@ -147,7 +154,14 @@ impl Candidates<'_> {
         };
         let mut matched = hit;
         for predicate in &parts[1..] {
-            match predicate_matches_budget(predicate, self.input, 1, remaining, depth)? {
+            match predicate_matches_budget(
+                predicate,
+                self.input,
+                1,
+                remaining,
+                depth,
+                Some((&self.index.references, self.rules)),
+            )? {
                 Some(false) => return Ok(false),
                 None => matched = false,
                 Some(true) => {}
@@ -165,7 +179,6 @@ pub struct CompiledRuleSet {
 }
 impl CompiledRuleSet {
     pub fn compile(rules: RuleSet, schemas: &SchemaRegistry) -> Result<Self, DecisionError> {
-        validate_predicates(&rules)?;
         let digest = rules.canonical_digest_with_registry(schemas)?;
         let index = Arc::new(Index::new(&rules.rules));
         Ok(Self {
@@ -198,6 +211,7 @@ impl CompiledRuleSet {
         };
         let candidates = Candidates {
             index: &self.index,
+            rules: &self.rules.rules,
             input,
             resolved: vec![OnceCell::new(); self.index.paths.len()],
         };
@@ -212,27 +226,60 @@ impl CompiledRuleSet {
     }
 }
 
-fn validate_predicates(rules: &RuleSet) -> Result<(), DecisionError> {
+pub(super) fn validate_predicates(rules: &RuleSet) -> Result<(), DecisionError> {
     fn literal(v: &OrchestrationValue) -> Result<(), DecisionError> {
         v.validate(Default::default())
             .map_err(|e| DecisionError::InvalidInput(e.to_string()))
     }
+    let lookup = RuleLookup::new(&rules.rules);
     for rule in &rules.rules {
         let mut stack = vec![(&rule.predicate, 0)];
-        let mut count = 0;
+        let mut remaining = 4096;
+        let mut ancestors = Vec::new();
         while let Some((predicate, depth)) = stack.pop() {
-            count += 1;
-            if depth > 128 || count > 4096 {
-                return Err(DecisionError::PredicateBudgetExceeded);
-            }
+            expression::charge(depth, &mut remaining, 128)?;
+            ancestors.truncate(depth);
+            ancestors.push(predicate);
             match predicate {
                 Predicate::All(parts) | Predicate::Any(parts) => {
-                    if parts.len() > 4096 - count - stack.len() {
+                    if parts.len() > remaining.saturating_sub(stack.len()) {
                         return Err(DecisionError::PredicateBudgetExceeded);
                     }
                     stack.extend(parts.iter().map(|p| (p, depth + 1)))
                 }
                 Predicate::Not(p) => stack.push((p, depth + 1)),
+                Predicate::RuleRef { rule_id } => {
+                    let target = lookup.find(rule_id, &rules.rules).ok_or_else(|| {
+                        DecisionError::InvalidInput("unresolved rule reference".into())
+                    })?;
+                    if ancestors.iter().any(|p| std::ptr::eq(*p, target)) {
+                        return Err(DecisionError::InvalidInput("cyclic rule reference".into()));
+                    }
+                    stack.push((target, depth + 1));
+                }
+                Predicate::Numeric { left, right, .. } => {
+                    left.validate(depth + 1, &mut remaining)?;
+                    right.validate(depth + 1, &mut remaining)?;
+                }
+                Predicate::Date { left, right, .. } => {
+                    for expr in [left, right] {
+                        expression::charge(depth + 1, &mut remaining, 128)?;
+                        expr.constant()?;
+                    }
+                }
+                Predicate::DateWindow { value, start, end } => {
+                    for _ in 0..3 {
+                        expression::charge(depth + 1, &mut remaining, 128)?;
+                    }
+                    value.constant()?;
+                    if let (Some(lo), Some(hi)) = (start.constant()?, end.constant()?) {
+                        if lo >= hi {
+                            return Err(DecisionError::InvalidInput(
+                                "date window must have positive width".into(),
+                            ));
+                        }
+                    }
+                }
                 Predicate::Equals { value, .. }
                 | Predicate::Contains { value, .. }
                 | Predicate::LessThan { value, .. }

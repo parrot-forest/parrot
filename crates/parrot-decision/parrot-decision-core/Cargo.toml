@@ -9,9 +9,10 @@ description = "Deterministic rules and decision tables for Parrot orchestration"
 async-trait = { workspace = true }
 parrot-orchestration-core = { version = "0.1.1", path = "../../parrot-orchestration/parrot-orchestration-core" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = { workspace = true }
+time = { version = "0.3", default-features = false, features = ["parsing"] }
 
 [dev-dependencies]
 futures = { workspace = true }
