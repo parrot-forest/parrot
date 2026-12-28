@@ -2,6 +2,8 @@
 
 #[path = "postgres/handoff.rs"]
 mod handoff;
+#[path = "postgres/inbox.rs"]
+mod inbox;
 #[path = "postgres/migration.rs"]
 mod migration;
 #[path = "postgres/worker.rs"]

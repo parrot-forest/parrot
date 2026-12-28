@@ -17,6 +17,8 @@ use parrot_orchestration_runtime::{
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
 
+mod inbox;
+pub use inbox::PostgresExternalEventInbox;
 mod worker;
 pub use worker::{
     DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
@@ -122,6 +124,18 @@ create index if not exists orchestration_work_pending
   where result is null;
 create index if not exists orchestration_work_claimed
   on orchestration_work(application_id,runtime_id,owner,expires) where result is null;
+create table if not exists orchestration_inbox (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  event_id text not null, event_type text not null, correlation_key text not null,
+  position bigint generated always as identity, body jsonb, digest bytea not null,
+  receipt text, expires bigint not null default 0, consumer jsonb,
+  consumed boolean not null default false,
+  primary key(application_id,runtime_id,tenant_id,event_id),
+  unique(application_id,runtime_id,tenant_id,receipt)
+);
+create index if not exists orchestration_inbox_ready
+  on orchestration_inbox(application_id,runtime_id,tenant_id,event_type,correlation_key,position)
+  where not consumed;
 "#;
 
 /// Transactional PostgreSQL durable backend.
@@ -621,6 +635,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         }
 
         let request = request.prepare()?;
+        self.consume_inputs(&mut tx, &request.checkpoint).await?;
         let run_id = request.checkpoint.run_id.as_str();
         let revision = i64::try_from(request.checkpoint.checkpoint_version)
             .map_err(|_| DurableError::Conflict)?;
@@ -777,6 +792,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
                 return Err(DurableError::Fenced);
             }
         }
+        self.consume_inputs(&mut tx, &checkpoint).await?;
         sqlx::query(
             "insert into orchestration_runs
               (application_id, runtime_id, tenant_id, run_id, checkpoint_version, fencing_token, checkpoint)
@@ -850,6 +866,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
             return Err(DurableError::Fenced);
         }
         let fence = sql_i64_u64(checkpoint.fencing_token, "checkpoint fencing token")?;
+        self.consume_inputs(&mut tx, &checkpoint).await?;
         sqlx::query(
             "insert into orchestration_runs
               (application_id, runtime_id, tenant_id, run_id, checkpoint_version, fencing_token, checkpoint)
