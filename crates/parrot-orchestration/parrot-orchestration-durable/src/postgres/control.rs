@@ -170,6 +170,11 @@ impl PostgresAtomicDurableStore {
         if rows != 1 {
             return Err(DurableError::Conflict);
         }
+        if signal == "cancel" {
+            let mut e = self.observation(run, EventType::RunCancelling, &command.command_id);
+            e.checkpoint_version = Some(expected);
+            self.publish_feed(&mut tx, &[e]).await?;
+        }
         self.finish_write(tx, "control", &command.command_id, expected)
             .await?;
         Ok(accepted)

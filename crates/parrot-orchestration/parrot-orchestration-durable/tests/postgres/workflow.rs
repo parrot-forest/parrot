@@ -151,6 +151,13 @@ async fn approval_race_and_replay_require_the_original_scope_and_schema() {
     assert!(
         matches!(human(c.clone()).execute(&node,ctx.clone()).await.unwrap(),NodeOutcome::Completed{output,..} if Some(&output)==task.result.as_ref())
     );
+    use parrot_orchestration_core::EventType;
+    let events = base.read_feed("run-1", 0, 32).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.event_type).collect::<Vec<_>>(),
+        [EventType::HumanTaskCreated, EventType::HumanTaskCompleted]
+    );
+    assert_eq!(events[0].correlation_digest, events[1].correlation_digest);
     let mut changed = node.clone();
     changed.output_schema.version = 2;
     assert!(human(c.clone())
@@ -255,7 +262,7 @@ fn entry(i: u64) -> CompensationEntry {
 async fn compensation_dispatch_is_unique_and_pending_receipts_are_fenced() {
     let Some(base) = store().await else { return };
     let ns = base.namespace().clone();
-    let a = Workflow::new(base).unwrap();
+    let a = Workflow::new(base.clone()).unwrap();
     let b = reopen(ns.clone()).await;
     let s = scope(&ns);
     let mut key = ActivityKey {
@@ -329,6 +336,15 @@ async fn compensation_dispatch_is_unique_and_pending_receipts_are_fenced() {
     b.verify_terminal(&s, &terminal).await.unwrap();
     terminal.attempted = 1;
     assert!(c.save(terminal).await.is_err());
+    use parrot_orchestration_core::EventType;
+    let events = base.read_feed("run-1", 0, 32).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.event_type).collect::<Vec<_>>(),
+        [
+            EventType::CompensationStarted,
+            EventType::CompensationCompleted
+        ]
+    );
 }
 
 #[tokio::test]

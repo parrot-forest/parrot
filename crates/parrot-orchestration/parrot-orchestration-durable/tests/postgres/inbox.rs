@@ -182,6 +182,36 @@ async fn transactional_payment_rejects_old_writer_after_reassignment() {
     verify_transaction(true).await
 }
 
+#[tokio::test]
+async fn feed_rejection_rolls_back_claim_and_redacts_content() {
+    let Some(base) = store().await else { return };
+    let inbox = Inbox::new(base.clone(), 5000).unwrap();
+    assert!(matches!(
+        run(&base, inbox.clone()).await,
+        Err(RuntimeError::Waiting { .. })
+    ));
+    let old = base.load("run-1").await.unwrap().unwrap();
+    let ctx = &old.active_nodes[0].context;
+    inbox.publish(payment()).await.unwrap();
+    sqlx::query("update orchestration_inbox set digest='bad'::bytea where application_id=$1")
+        .bind(&base.namespace().application_id)
+        .execute(base.pool())
+        .await
+        .unwrap();
+    assert!(inbox.claim_for_step(ctx, "paid", "order").await.is_err());
+    let free:bool=sqlx::query_scalar("select receipt is null and consumer is null and not consumed from orchestration_inbox where application_id=$1")
+        .bind(&base.namespace().application_id).fetch_one(base.pool()).await.unwrap();
+    assert!(free);
+    let events = base.read_feed("run-1", 0, 100).await.unwrap();
+    let e = events.last().unwrap();
+    assert_eq!(
+        e.event_type,
+        parrot_orchestration_core::EventType::ExternalEventRejected
+    );
+    assert_eq!(e.checkpoint_version, Some(old.checkpoint_version));
+    assert!(!serde_json::to_string(&e).unwrap().contains("charge"));
+}
+
 async fn verify_transaction(reassign: bool) {
     let Some(base) = store().await else { return };
     let inbox = Inbox::new(base.clone(), 5000).unwrap();

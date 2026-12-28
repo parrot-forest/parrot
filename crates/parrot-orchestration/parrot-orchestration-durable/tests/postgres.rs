@@ -1,6 +1,8 @@
 #![cfg(feature = "postgres")]
 #[path = "postgres/activity.rs"]
 mod activity;
+#[path = "postgres/feed.rs"]
+mod feed;
 
 #[path = "postgres/handoff.rs"]
 mod handoff;

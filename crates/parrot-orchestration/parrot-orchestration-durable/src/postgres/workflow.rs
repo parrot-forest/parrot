@@ -237,12 +237,49 @@ impl PostgresWorkflowStore {
         .bind(kind)
         .bind(id)
         .bind(revision)
-        .bind(encoded)
+        .bind(&encoded)
         .bind(checksum)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
+        let mut notifications = Vec::new();
+        if kind == "approval" && old.is_none() {
+            notifications.push(EventType::HumanTaskCreated);
+        }
+        if kind == "compensation" {
+            let was_running = old
+                .as_deref()
+                .map(serde_json::from_slice::<Compensation>)
+                .transpose()
+                .map_err(db)?
+                .is_some_and(|c| matches!(c.ledger, CompensationLedger::Running { .. }));
+            let current: Compensation = serde_json::from_slice(&encoded).map_err(db)?;
+            if !was_running && matches!(current.ledger, CompensationLedger::Running { .. }) {
+                notifications.push(EventType::CompensationStarted);
+            }
+        }
         if let Some(receipt) = receipt {
+            match &receipt {
+                WorkflowReceipt::HumanTask {
+                    decision: HumanTaskDecision::Cancel,
+                    ..
+                }
+                | WorkflowReceipt::RunCancelledTask { .. } => {
+                    notifications.push(EventType::HumanTaskCancelled)
+                }
+                WorkflowReceipt::HumanTask { .. } => {
+                    notifications.push(EventType::HumanTaskCompleted)
+                }
+                WorkflowReceipt::Compensation(record) => notifications.push(match record.status {
+                    CompensationRunStatus::Completed => EventType::CompensationCompleted,
+                    CompensationRunStatus::ManualIntervention => {
+                        EventType::CompensationManualIntervention
+                    }
+                    CompensationRunStatus::Failed => EventType::CompensationFailed,
+                    _ => return Err("invalid terminal compensation".into()),
+                }),
+                WorkflowReceipt::Subflow(_) => {}
+            }
             sqlx::query(
                 "insert into orchestration_workflow_receipts
                 (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
@@ -261,6 +298,15 @@ impl PostgresWorkflowStore {
             .await
             .map_err(db)?;
         }
+        let batch = notifications
+            .into_iter()
+            .map(|event_type| {
+                let mut e = self.store.observation(&ns.run_id, event_type, id);
+                e.payload_digest = Sha256::digest(&encoded).into();
+                e
+            })
+            .collect::<Vec<_>>();
+        self.store.publish_feed(tx, &batch).await.map_err(db)?;
         Ok((result, Some(revision as u64)))
     }
 }

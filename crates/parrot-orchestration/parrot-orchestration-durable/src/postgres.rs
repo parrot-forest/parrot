@@ -8,7 +8,7 @@
 
 use crate::RUN_LEASE_PREFIX;
 use async_trait::async_trait;
-use parrot_orchestration_core::OrchestrationEvent;
+use parrot_orchestration_core::{EventType, OrchestrationEvent};
 use parrot_orchestration_runtime::{
     AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, DurableNamespace,
     EventCursor, EventPage, EventStore, IdempotencyLease, IdempotencyStore, Lease, LeaseStore,
@@ -22,6 +22,7 @@ mod authority;
 mod production;
 pub use production::{ProductionConfig, ProductionUsage};
 mod control;
+mod feed;
 mod history;
 mod retention;
 mod wait_cancel;
@@ -53,6 +54,21 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_feed_heads (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  last_sequence bigint not null check(last_sequence>0),
+  primary key(application_id,runtime_id,tenant_id,run_id)
+);
+create table if not exists orchestration_feed (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  sequence bigint not null check(sequence>0), event_id uuid not null unique, body jsonb not null,
+  primary key(application_id,runtime_id,tenant_id,run_id,sequence)
+);
+create table if not exists orchestration_feed_acks (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  consumer text not null, sequence bigint not null check(sequence>0),
+  primary key(application_id,runtime_id,tenant_id,run_id,consumer)
+);
 create table if not exists orchestration_workflow_records (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   run_id text not null, kind text not null, object_id text not null,
@@ -543,6 +559,12 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         if result.rows_affected() == 1 {
+            if let Some(run) = lease.key.strip_prefix(RUN_LEASE_PREFIX) {
+                let mut event = self.observation(run, EventType::LeaseReleased, &lease.key);
+                event.worker_id = Some(lease.owner.clone());
+                event.fencing_token = Some(lease.fencing_token);
+                self.publish_feed(&mut tx, &[event]).await?;
+            }
             self.finish_write(tx, "release-fenced", &lease.key, lease.fencing_token)
                 .await
         } else {
@@ -919,7 +941,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
 
-        for (offset, (event_id, event)) in new_events.into_iter().enumerate() {
+        for (offset, (event_id, event)) in new_events.iter().enumerate() {
             sqlx::query(
                 "insert into orchestration_events
                   (application_id, runtime_id, tenant_id, run_id, sequence, event_id, event)
@@ -950,6 +972,8 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         if production && current.is_none() {
             self.commit_start(&mut tx).await?;
         }
+        self.publish_checkpoint(&mut tx, &request.checkpoint, &new_events)
+            .await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
         self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
             .await?;
@@ -1666,6 +1690,14 @@ impl PostgresAtomicDurableStore {
             0
         };
         let initial = floor.checked_add(1).ok_or(DurableError::Fenced)?;
+        let prior: Option<(String, i64)> = if run.is_some() {
+            sqlx::query_as("select owner,fencing_token from orchestration_leases
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and lease_key=$4 and expires_unix_ms>0 for update")
+                .bind(&self.namespace.application_id).bind(&self.namespace.runtime_id).bind(&self.namespace.tenant_id)
+                .bind(&key).fetch_optional(&mut *tx).await.map_err(sql_error)?
+        } else {
+            None
+        };
         let row = sqlx::query(
             "insert into orchestration_leases as l
              (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms, reserved_slots, reserved_classes)
@@ -1693,6 +1725,23 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
+        if let Some(run) = run {
+            let mut events = Vec::with_capacity(2);
+            if let Some((previous, token)) = prior {
+                let mut e = self.observation(run, EventType::LeaseLost, &key);
+                e.worker_id = Some(previous);
+                e.fencing_token = Some(db_u64(token, "old fence")?);
+                events.push(e);
+            }
+            let mut e = self.observation(run, EventType::LeaseAcquired, &key);
+            e.worker_id = Some(owner.clone());
+            e.fencing_token = Some(db_u64(
+                row.try_get("fencing_token").map_err(sql_error)?,
+                "fence",
+            )?);
+            events.push(e);
+            self.publish_feed(&mut tx, &events).await?;
+        }
         self.finish_write(tx, "acquire", &key, 0).await?;
         Ok(Some(Lease {
             key,
@@ -1829,7 +1878,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(&timer.timer_id)
-        .bind(timer.run_id)
+        .bind(&timer.run_id)
         .bind(i64::try_from(timer.due_unix_ms).map_err(|_| DurableError::Conflict)?)
         .execute(&mut *tx)
         .await
@@ -1841,6 +1890,8 @@ impl TimerStore for PostgresAtomicDurableStore {
                 self.write_error("schedule", &timer.timer_id, timer.due_unix_ms, error)
             }
         })?;
+        let event = self.observation(&timer.run_id, EventType::TimerScheduled, &timer.timer_id);
+        self.publish_feed(&mut tx, &[event]).await?;
         self.finish_write(tx, "schedule", &timer.timer_id, timer.due_unix_ms)
             .await
     }
@@ -1941,6 +1992,11 @@ impl TimerStore for PostgresAtomicDurableStore {
                 fencing_token: unsigned("fencing_token")?,
             });
         }
+        let batch = claims
+            .iter()
+            .map(|c| self.timer_event(c, EventType::TimerClaimed))
+            .collect::<Vec<_>>();
+        self.publish_feed(&mut tx, &batch).await?;
         self.finish_write(tx, "claim-timers", &owner, now_unix_ms)
             .await?;
         Ok(claims)
@@ -1971,6 +2027,11 @@ impl TimerStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
+        self.publish_feed(
+            &mut tx,
+            &[self.timer_event(claim, EventType::TimerDelivered)],
+        )
+        .await?;
         self.finish_write(tx, "ack-timer", &claim.timer.timer_id, claim.fencing_token)
             .await
     }
@@ -2003,6 +2064,11 @@ impl TimerStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
+        self.publish_feed(
+            &mut tx,
+            &[self.timer_event(claim, EventType::TimerRescheduled)],
+        )
+        .await?;
         self.finish_write(tx, "nack-timer", &claim.timer.timer_id, claim.fencing_token)
             .await
     }

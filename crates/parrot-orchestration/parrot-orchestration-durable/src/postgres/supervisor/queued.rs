@@ -190,6 +190,8 @@ impl PostgresRunSupervisor {
             .bind(i64::from(priority)).bind(classes).bind(expires as i64).bind(deadline as i64).bind(digest).bind(body).bind(seal)
             .fetch_one(&mut *tx).await.map_err(sql_error)?;
         let saved = ticket(id, &row)?;
+        db.publish_feed(&mut tx, &[db.observation(id, EventType::RunQueued, id)])
+            .await?;
         db.finish_write(tx, "enqueue-start", id, saved.position)
             .await?;
         Ok(saved)
@@ -213,6 +215,18 @@ impl PostgresRunSupervisor {
         let db = self.backend(id, &CancellationHandle::new());
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         db.lock_run(&mut tx, id).await?;
+        let queued: bool = sqlx::query_scalar(
+            "select status='queued' from orchestration_starts
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 for update",
+        )
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .bind(&ns.tenant_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(sql_error)?
+        .ok_or(DurableError::Conflict)?;
         let row=sqlx::query("update orchestration_starts set status=case
              when status!='queued' then status
              when expires<=floor(extract(epoch from clock_timestamp())*1000)::bigint then 'expired'
@@ -221,6 +235,10 @@ impl PostgresRunSupervisor {
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(id)
             .fetch_optional(&mut *tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
         let saved = ticket(id, &row)?;
+        if queued && saved.state == StartState::Cancelled {
+            db.publish_feed(&mut tx, &[db.observation(id, EventType::RunCancelled, id)])
+                .await?;
+        }
         db.finish_write(tx, "cancel-start", id, saved.position)
             .await?;
         Ok(saved)

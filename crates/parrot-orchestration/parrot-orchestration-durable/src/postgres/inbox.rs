@@ -64,6 +64,12 @@ impl PostgresExternalEventInbox {
             None
         };
         let id = format!("{INPUT_PREFIX}{}", uuid::Uuid::new_v4());
+        if ctx.is_some() {
+            sqlx::query("savepoint before_inbox_claim")
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
         let row = sqlx::query("with ready as (
             select event_id from orchestration_inbox
             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and event_type=$4 and correlation_key=$5
@@ -77,27 +83,59 @@ impl PostgresExternalEventInbox {
             .bind(&id).bind(consumer.as_ref().map(serde_json::to_value).transpose().map_err(db)?)
             .bind(self.ttl).fetch_optional(&mut *tx).await.map_err(db)?;
         let Some(row) = row else { return Ok(None) };
-        let event: ExternalEvent =
-            serde_json::from_value(row.try_get("body").map_err(db)?).map_err(db)?;
-        if event_digest(&event)?.as_slice() != row.get::<Vec<u8>, _>("digest")
-            || event.tenant_id != tenant
-            || event.event_type != kind
-            || event.correlation_key != key
-            || event.event_id != row.get::<String, _>("event_id")
-        {
-            return Err("inbox event integrity mismatch".into());
-        }
-        let record = StoredEventClaim {
-            claim: ExternalEventClaim {
-                claim_id: id,
-                event,
-                expires_unix_ms: row.get::<i64, _>("expires") as u64,
-            },
-            consumer,
+        let checked = (|| -> Result<StoredEventClaim, String> {
+            let event: ExternalEvent =
+                serde_json::from_value(row.try_get("body").map_err(db)?).map_err(db)?;
+            if event_digest(&event)?.as_slice() != row.get::<Vec<u8>, _>("digest")
+                || event.tenant_id != tenant
+                || event.event_type != kind
+                || event.correlation_key != key
+                || event.event_id != row.get::<String, _>("event_id")
+            {
+                return Err("inbox event integrity mismatch".into());
+            }
+            let record = StoredEventClaim {
+                claim: ExternalEventClaim {
+                    claim_id: id,
+                    event,
+                    expires_unix_ms: row.get::<i64, _>("expires") as u64,
+                },
+                consumer,
+            };
+            if cp.as_ref().is_some_and(|old| !record.matches_step(old)) {
+                return Err("workflow checkpoint step mismatch".into());
+            }
+            Ok(record)
+        })();
+        let record = match checked {
+            Ok(record) => record,
+            Err(reason) => {
+                if let (Some(ctx), Some(cp)) = (ctx, cp) {
+                    sqlx::query("rollback to savepoint before_inbox_claim")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                    let key: String = row.try_get("event_id").map_err(db)?;
+                    let mut event =
+                        self.store
+                            .observation(&ctx.run_id, EventType::ExternalEventRejected, &key);
+                    event.checkpoint_version = Some(cp.checkpoint_version);
+                    event.node_id = Some(ctx.node_id.clone());
+                    event.step_id = Some(ctx.step_id.clone());
+                    event.attempt = Some(ctx.attempt);
+                    event.trace = ctx.trace.clone();
+                    self.store
+                        .publish_feed(&mut tx, &[event])
+                        .await
+                        .map_err(db)?;
+                    self.store
+                        .finish_write(tx, "inbox-reject", &key, cp.checkpoint_version)
+                        .await
+                        .map_err(db)?;
+                }
+                return Err(reason);
+            }
         };
-        if cp.as_ref().is_some_and(|old| !record.matches_step(old)) {
-            return Err("workflow checkpoint step mismatch".into());
-        }
         self.store
             .finish_write(
                 tx,

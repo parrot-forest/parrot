@@ -19,7 +19,7 @@ mod schema_registry;
 mod value;
 
 pub use capability::{CapabilityGrant, CapabilityPolicy};
-pub use event::{EventId, EventKind, OrchestrationEvent};
+pub use event::{EventEnvelope, EventId, EventKind, EventType, OrchestrationEvent};
 pub use graph::{
     EdgeErrorPolicy, ExecutionPolicies, ExecutionProfile, FlowDefinition, FlowError, FlowId,
     FlowVersion, NodeSpec, NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,

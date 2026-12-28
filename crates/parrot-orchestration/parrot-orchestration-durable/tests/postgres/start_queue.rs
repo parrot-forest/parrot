@@ -76,6 +76,24 @@ async fn durable_queue_cancel_wins_after_claim_before_checkpoint() {
     assert!(!matches!(report.status, RecoveryStatus::Completed(_)));
     assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
     assert!(db.load("run-1").await.unwrap().is_none());
+    control.cancel_queued_start("run-1").await.unwrap();
+    let events = db.read_feed("run-1", 0, 20).await.unwrap();
+    use parrot_orchestration_core::EventType;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == EventType::RunQueued)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == EventType::RunCancelled)
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e.event_type == EventType::RunStarted));
     assert_eq!(
         s.start_ticket("run-1").await.unwrap().unwrap().state,
         StartState::Cancelled

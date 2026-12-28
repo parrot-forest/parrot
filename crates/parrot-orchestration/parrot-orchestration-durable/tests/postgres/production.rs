@@ -168,6 +168,49 @@ fn runtime_graph(
         .with_capabilities(CapabilitySet::scoped(policy(tenant)).unwrap())
 }
 
+#[tokio::test]
+async fn feed_preserves_deployment_trace_and_fence() {
+    use parrot_orchestration_core::{EventType, TraceContext};
+    let Some(db) = store().await else { return };
+    authorize(&db, "tenant-a").await;
+    let owner = supervisor(&db, "tenant-a", "runner", Arc::new(ReplaceNode)).await;
+    let result = owner
+        .start(
+            "run-1",
+            OrchestrationValue::text("private-secret"),
+            BudgetSnapshot::new(30, 30000),
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                trace: TraceContext {
+                    trace_id: "trace-tenant-a".into(),
+                    span_id: "parent".into(),
+                    parent_span_id: None,
+                },
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &CancellationHandle::new(),
+        )
+        .await;
+    assert!(matches!(result, RecoveryStatus::Completed(_)), "{result:?}");
+    let page = db.read_feed("run-1", 0, 100).await.unwrap();
+    assert!(!serde_json::to_string(&page)
+        .unwrap()
+        .contains("private-secret"));
+    for kind in [
+        EventType::RunStarted,
+        EventType::RunAdmitted,
+        EventType::NodeStarted,
+        EventType::RunCompleted,
+        EventType::CheckpointWritten,
+    ] {
+        let e = page.iter().find(|e| e.event_type == kind).unwrap();
+        assert_eq!(e.trace.trace_id, "trace-tenant-a");
+        assert_eq!(e.worker_id.as_deref(), Some("runner"));
+        assert!(e.fencing_token.unwrap() > 0);
+    }
+}
+
 async fn supervisor(
     db: &PostgresAtomicDurableStore,
     tenant: &str,
