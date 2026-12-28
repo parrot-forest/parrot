@@ -12,10 +12,10 @@ use parrot_orchestration_runtime::{
     RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
 };
 use parrot_workflow_core::{
-    CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
-    CompensationStateStore, ExternalEvent, ExternalEventClaim, ExternalEventInbox,
-    HumanTaskDecision, HumanTaskRecord, HumanTaskStatus, HumanTaskStore, SubflowRecord,
-    SubflowStatus, SubflowStore,
+    activity::ActivityKey, CompensationEntry, CompensationRegistration, CompensationRunRecord,
+    CompensationRunStatus, CompensationStack, CompensationStateStore, ExternalEvent,
+    ExternalEventClaim, ExternalEventInbox, HumanTaskDecision, HumanTaskRecord, HumanTaskStatus,
+    HumanTaskStore, SubflowRecord, SubflowStatus, SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,8 +26,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+mod activity;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub use activity::FileActivityStore;
 pub mod service;
 
 const RUN_LEASE_PREFIX: &str = "parrot:run-lease:v1:";
@@ -1875,11 +1877,12 @@ impl FileCompensationStack {
             store: FileStore::namespaced(root, &namespace.key()),
         }
     }
-}
 
-#[async_trait]
-impl CompensationStack for FileCompensationStack {
-    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
+    async fn insert_entry(
+        &self,
+        run_id: &str,
+        entry: CompensationRegistration,
+    ) -> Result<(), String> {
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -1893,15 +1896,49 @@ impl CompensationStack for FileCompensationStack {
         let path = self.store.path("compensation-stack", run_id);
         let mut entries = self
             .store
-            .read::<Vec<CompensationEntry>>(&path)
+            .read::<Vec<CompensationRegistration>>(&path)
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        entries.push(entry);
+        entry.insert(run_id, &mut entries)?;
         self.store
             .write(&path, &entries)
             .await
             .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait]
+impl CompensationStack for FileCompensationStack {
+    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
+        self.insert_entry(run_id, CompensationRegistration { step: None, entry })
+            .await
+    }
+    async fn register(&self, key: ActivityKey, entry: CompensationEntry) -> Result<(), String> {
+        let run = key.run_id.clone();
+        self.insert_entry(
+            &run,
+            CompensationRegistration {
+                step: Some(key),
+                entry,
+            },
+        )
+        .await
+    }
+    async fn registered(
+        &self,
+        key: &ActivityKey,
+        entry: &CompensationEntry,
+    ) -> Result<bool, String> {
+        let path = self.store.path("compensation-stack", &key.run_id);
+        let entries = self
+            .store
+            .read::<Vec<CompensationRegistration>>(&path)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let mut matches = entries.iter().filter(|r| r.step.as_ref() == Some(key));
+        Ok(matches.next().is_some_and(|r| &r.entry == entry) && matches.next().is_none())
     }
 
     async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
@@ -1918,7 +1955,7 @@ impl CompensationStack for FileCompensationStack {
         let path = self.store.path("compensation-stack", run_id);
         let mut entries = self
             .store
-            .read::<Vec<CompensationEntry>>(&path)
+            .read::<Vec<CompensationRegistration>>(&path)
             .await
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
@@ -1929,7 +1966,7 @@ impl CompensationStack for FileCompensationStack {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(entry)
+        Ok(entry.map(|r| r.entry))
     }
 
     async fn clear(&self, run_id: &str) -> Result<(), String> {
@@ -1938,6 +1975,11 @@ impl CompensationStack for FileCompensationStack {
             .ensure_root()
             .await
             .map_err(|error| error.to_string())?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("compensation-stack", run_id)
+            .await
+            .map_err(|e| e.to_string())?;
         self.store
             .remove(&self.store.path("compensation-stack", run_id))
             .await

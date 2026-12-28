@@ -1,5 +1,7 @@
 //! Workflow-specific contracts layered on the generic graph engine.
 
+pub mod activity;
+
 use parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -492,9 +494,52 @@ impl SubflowStore for MemorySubflowStore {
     }
 }
 
+/// Old stack entries remain readable, but carry no proof for a specific step.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompensationRegistration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<activity::ActivityKey>,
+    #[serde(flatten)]
+    pub entry: CompensationEntry,
+}
+
+impl CompensationRegistration {
+    pub fn insert(self, run: &str, entries: &mut Vec<Self>) -> Result<(), String> {
+        if let Some(key) = &self.step {
+            if key.run_id != run || key.activity_id != self.entry.source_activity_id {
+                return Err("invalid compensation scope".into());
+            }
+            if let Some(old) = entries.iter().find(|old| old.step == self.step) {
+                return if old == &self {
+                    Ok(())
+                } else {
+                    Err("compensation registration conflict".into())
+                };
+            }
+        }
+        entries.push(self);
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub trait CompensationStack: Send + Sync {
     async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String>;
+    async fn register(
+        &self,
+        key: activity::ActivityKey,
+        entry: CompensationEntry,
+    ) -> Result<(), String> {
+        self.push(&key.run_id, entry).await
+    }
+    /// Legacy stacks cannot prove registration after a lost acknowledgement.
+    async fn registered(
+        &self,
+        _key: &activity::ActivityKey,
+        _entry: &CompensationEntry,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
     async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String>;
     async fn clear(&self, run_id: &str) -> Result<(), String>;
 }
@@ -553,7 +598,8 @@ impl CompensationStateStore for MemoryCompensationStateStore {
 
 #[derive(Clone, Default)]
 pub struct MemoryCompensationStack {
-    entries: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<CompensationEntry>>>>,
+    entries:
+        Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, Vec<CompensationRegistration>>>>,
 }
 
 #[async_trait]
@@ -564,8 +610,39 @@ impl CompensationStack for MemoryCompensationStack {
             .await
             .entry(run_id.to_owned())
             .or_default()
-            .push(entry);
+            .push(CompensationRegistration { step: None, entry });
         Ok(())
+    }
+
+    async fn register(
+        &self,
+        key: activity::ActivityKey,
+        entry: CompensationEntry,
+    ) -> Result<(), String> {
+        let run = key.run_id.clone();
+        let mut stacks = self.entries.write().await;
+        CompensationRegistration {
+            step: Some(key),
+            entry,
+        }
+        .insert(&run, stacks.entry(run.clone()).or_default())
+    }
+
+    async fn registered(
+        &self,
+        key: &activity::ActivityKey,
+        entry: &CompensationEntry,
+    ) -> Result<bool, String> {
+        Ok(self
+            .entries
+            .read()
+            .await
+            .get(&key.run_id)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|r| r.step.as_ref() == Some(key) && &r.entry == entry)
+            }))
     }
 
     async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
@@ -574,7 +651,8 @@ impl CompensationStack for MemoryCompensationStack {
             .write()
             .await
             .get_mut(run_id)
-            .and_then(Vec::pop))
+            .and_then(Vec::pop)
+            .map(|r| r.entry))
     }
 
     async fn clear(&self, run_id: &str) -> Result<(), String> {

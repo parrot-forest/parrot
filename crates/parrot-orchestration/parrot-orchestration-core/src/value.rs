@@ -75,13 +75,23 @@ impl OrchestrationValue {
     }
 
     pub fn validate(&self, limits: ValueLimits) -> Result<(), ValueError> {
+        self.validated_bytes(limits).map(drop)
+    }
+
+    /// SHA-256 over the validated, tagged value encoding for receipt comparison.
+    pub fn validated_digest(&self, limits: ValueLimits) -> Result<[u8; 32], ValueError> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(self.validated_bytes(limits)?).into())
+    }
+
+    fn validated_bytes(&self, limits: ValueLimits) -> Result<Vec<u8>, ValueError> {
         let mut nodes = 0usize;
         self.validate_inner(0, &mut nodes, limits)?;
         let encoded = serde_json::to_vec(self).map_err(|_| ValueError::Bytes)?;
         if encoded.len() > limits.max_encoded_bytes {
             return Err(ValueError::Bytes);
         }
-        Ok(())
+        Ok(encoded)
     }
 
     fn validate_inner(

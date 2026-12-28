@@ -463,8 +463,10 @@
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/value.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/inbox.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/worker.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service.rs
@@ -730,8 +732,10 @@
 644 crates/parrot-wasm/wit/services-parrot-actor.wit
 644 crates/parrot-wasm/wit/traced-parrot-actor.wit
 644 crates/parrot-workflow/parrot-workflow-core/Cargo.toml
+644 crates/parrot-workflow/parrot-workflow-core/src/activity.rs
 644 crates/parrot-workflow/parrot-workflow-core/src/lib.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/Cargo.toml
+644 crates/parrot-workflow/parrot-workflow-runtime/src/activity.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/commands.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/lib.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/src/migration.rs

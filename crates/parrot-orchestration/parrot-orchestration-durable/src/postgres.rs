@@ -17,6 +17,7 @@ use parrot_orchestration_runtime::{
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
 
+mod activity;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
 mod worker;
@@ -28,6 +29,11 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_activities (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  run_id text not null, identity bytea not null, revision bigint not null, record jsonb not null,
+  primary key(application_id,runtime_id,tenant_id,run_id,identity)
+);
 create table if not exists orchestration_runs (
   application_id text not null,
   runtime_id text not null,

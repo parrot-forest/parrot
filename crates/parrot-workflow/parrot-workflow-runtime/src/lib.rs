@@ -1,5 +1,6 @@
 //! Workflow nodes and runtime adapter.
 
+pub mod activity;
 mod commands;
 mod migration;
 pub use migration::{
@@ -52,6 +53,40 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        let receipt = self.executor.recover_attempt(node, ctx).await?;
+        if let Some(NodeOutcome::Completed { output, .. }) = &receipt {
+            if !self.compensation_confirmed(node, ctx, output).await {
+                return Ok(None);
+            }
+        }
+        Ok(receipt)
+    }
+
+    async fn confirm_resolution(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        id: &str,
+        output: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        self.executor
+            .confirm_resolution(node, ctx, id, output)
+            .await?;
+        if !self.compensation_confirmed(node, ctx, output).await {
+            return Err(RuntimeError::Unknown {
+                node: node.id.clone(),
+                operation_id: id.into(),
+                reason: "missing matching compensation registration".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
         self.executor.input_receipt_id(ctx).await
     }
@@ -158,6 +193,37 @@ impl ActivityNode {
         format!("{}:{}:compensation", context.run_id, context.step_id)
     }
 
+    fn entry(
+        context: &NodeContext,
+        target: &str,
+        output: &OrchestrationValue,
+    ) -> CompensationEntry {
+        CompensationEntry {
+            source_activity_id: context.node_id.clone(),
+            compensation_node_id: target.into(),
+            input: output.clone(),
+            completed_sequence: context.attempt as u64,
+        }
+    }
+
+    async fn compensation_confirmed(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        output: &OrchestrationValue,
+    ) -> bool {
+        let Some((stack, target)) = self.compensation_target(node) else {
+            return true;
+        };
+        stack
+            .registered(
+                &activity::HeartbeatActivity::key(ctx),
+                &Self::entry(ctx, target, output),
+            )
+            .await
+            .unwrap_or(false)
+    }
+
     async fn record_compensation(
         &self,
         node: &NodeSpec,
@@ -171,14 +237,9 @@ impl ActivityNode {
             return outcome;
         };
         if stack
-            .push(
-                &context.run_id,
-                CompensationEntry {
-                    source_activity_id: node.id.clone(),
-                    compensation_node_id: compensation_node_id.into(),
-                    input: output.clone(),
-                    completed_sequence: context.attempt as u64,
-                },
+            .register(
+                activity::HeartbeatActivity::key(context),
+                Self::entry(context, compensation_node_id, output),
             )
             .await
             .is_err()
@@ -988,6 +1049,26 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        self.executor.recover_attempt(node, ctx).await
+    }
+
+    async fn confirm_resolution(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        id: &str,
+        output: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        self.executor
+            .confirm_resolution(node, ctx, id, output)
+            .await
+    }
+
     async fn input_receipt_id(&self, ctx: &NodeContext) -> Result<Option<String>, NodeError> {
         self.executor.input_receipt_id(ctx).await
     }
@@ -2103,8 +2184,8 @@ mod tests {
             Arc::new(LostPush),
         );
         let store = Arc::new(MemoryCheckpointStore::default());
-        let result = InlineRuntime::new("orders", "local", flow, registry)
-            .unwrap()
+        let runtime = InlineRuntime::new("orders", "local", flow, registry).unwrap();
+        let result = runtime
             .run_with_checkpoint_store(
                 "push",
                 OrchestrationValue::text("order-1"),
@@ -2120,6 +2201,22 @@ mod tests {
         );
         assert!(matches!(store.load("push").await.unwrap().unwrap().status,
             CheckpointStatus::Unknown { operation_id, .. } if operation_id == "payment:order-1"));
+        let cp = store.load("push").await.unwrap().unwrap();
+        let resolution = runtime
+            .resume_from_checkpoint_with_resolution(
+                cp.clone(),
+                "payment:order-1",
+                OrchestrationValue::text("paid"),
+                &CancellationHandle::new(),
+                false,
+                store.clone(),
+            )
+            .await;
+        assert!(
+            matches!(resolution, Err(RuntimeError::Unknown { .. })),
+            "{resolution:?}"
+        );
+        assert_eq!(store.load("push").await.unwrap().unwrap(), cp);
     }
 
     fn wait_event_definition() -> WorkflowDefinition {

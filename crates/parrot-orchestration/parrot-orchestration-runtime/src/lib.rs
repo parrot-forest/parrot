@@ -93,6 +93,27 @@ pub enum RuntimeError {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    /// Return a durable receipt for this attempt without invoking the operation.
+    /// Only a dispatcher that delegates recovery to local executors uses this.
+    async fn recover_attempt(
+        &self,
+        _node: &NodeSpec,
+        _ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Check application-owned proof before accepting an Unknown resolution.
+    async fn confirm_resolution(
+        &self,
+        _node: &NodeSpec,
+        _ctx: &NodeContext,
+        _operation_id: &str,
+        _output: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     /// Return a deployment-local executor when application code validates
     /// values internally. A shared registry must never be mutated in place.
     fn bind_schemas(
@@ -187,6 +208,11 @@ pub trait NodeExecutor: Send + Sync {
 /// or admission controls while the graph runtime keeps one execution contract.
 #[async_trait]
 pub trait ExecutionDispatcher: Send + Sync {
+    /// Remote dispatchers retain exclusive authority over their receipts.
+    fn local_receipts(&self) -> bool {
+        false
+    }
+
     /// Read an already committed result without issuing work. None means
     /// there is no authoritative receipt for this exact dispatch attempt.
     async fn recover(
@@ -212,6 +238,10 @@ pub struct DefaultExecutionDispatcher;
 
 #[async_trait]
 impl ExecutionDispatcher for DefaultExecutionDispatcher {
+    fn local_receipts(&self) -> bool {
+        true
+    }
+
     async fn dispatch(
         &self,
         profile: &ExecutionProfile,
@@ -235,15 +265,25 @@ impl ExecutionDispatcher for DefaultExecutionDispatcher {
                 let node = node.clone();
                 let context = context.clone();
                 let cancellation = cancellation.clone();
-                tokio_orchestration::spawn(async move {
+                let operation = executor.interrupted_operation_id(&node, &context);
+                // A dropped JoinHandle detaches the task. A dropped JoinSet
+                // aborts its children when the caller times out or disappears.
+                let mut tasks = tokio_orchestration::task::JoinSet::new();
+                tasks.spawn(async move {
                     executor
                         .execute_with_cancel(&node, context, &cancellation)
                         .await
-                })
-                .await
-                .map_err(|error| {
-                    NodeError::Failed(format!("execution task join failed: {error}"))
-                })?
+                });
+                match tasks.join_next().await {
+                    Some(Ok(outcome)) => outcome,
+                    _ => match operation {
+                        Some(operation_id) => Ok(NodeOutcome::Unknown {
+                            operation_id,
+                            reason: "execution task ended without a confirmed result".into(),
+                        }),
+                        None => Err(NodeError::NonRetryable("execution task join failed".into())),
+                    },
+                }
             }
             ExecutionProfile::ParrotActor { runtime_id }
             | ExecutionProfile::DedicatedActorRuntime { runtime_id } => {
@@ -4889,6 +4929,20 @@ impl InlineRuntime {
                 })?;
             let active = active_nodes.remove(active_index);
             self.validate_resolution_output(&active.node, &resolved_output)?;
+            if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
+                let executor = self
+                    .registry
+                    .get(&active.node.kind)
+                    .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+                executor
+                    .confirm_resolution(
+                        &active.node,
+                        &active.context,
+                        &operation_id,
+                        &resolved_output,
+                    )
+                    .await?;
+            }
             if let Some(handler) = &self.registry.commands {
                 receipt = handler
                     .prepare_resolution(&active, &resolved_output)
@@ -5868,15 +5922,18 @@ impl InlineRuntime {
             {
                 return Err(unknown());
             }
-            let outcome = self
-                .dispatcher
-                .recover(cp, active)
-                .await?
-                .ok_or_else(unknown)?;
             let executor = self
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
+            let outcome = match self.dispatcher.recover(cp, active).await? {
+                Some(receipt) => receipt,
+                None if self.dispatcher.local_receipts() => executor
+                    .recover_attempt(&active.node, ctx)
+                    .await?
+                    .ok_or_else(unknown)?,
+                None => return Err(unknown()),
+            };
             outcomes.push(Ok((active.node.clone(), ctx.clone(), outcome, executor)));
         }
         if store
@@ -8147,6 +8204,97 @@ mod tests {
                 .unwrap()
                 .output,
             OrchestrationValue::Integer(2)
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn task_owner_drop_aborts_pending_execution_before_late_write() {
+        #[derive(Default)]
+        struct Blocked {
+            started: tokio_orchestration::sync::Notify,
+            release: tokio_orchestration::sync::Notify,
+            wrote: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl NodeExecutor for Blocked {
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                _: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(NodeOutcome::Cancelled)
+            }
+        }
+        let mut spec = node("payment");
+        spec.execution = ExecutionProfile::TokioTask {
+            pool: "payments".into(),
+        };
+        let job = Arc::new(Blocked::default());
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![spec], vec![]),
+            NodeRegistry::default().with_executor("replace", job.clone()),
+        )
+        .unwrap();
+        {
+            let run = runtime.run("payment", OrchestrationValue::Null);
+            tokio_orchestration::pin!(run);
+            tokio_orchestration::select! {
+                _=job.started.notified()=>{},
+                result=&mut run=>panic!("exited early: {result:?}"),
+                _=tokio_orchestration::time::sleep(Duration::from_secs(2))=>panic!("not started"),
+            }
+        }
+        job.release.notify_one();
+        tokio_orchestration::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&job) > 2 {
+                tokio_orchestration::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!job.wrote.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio_orchestration::test]
+    async fn task_owner_panic_after_admission_is_unknown_without_retry() {
+        #[derive(Default)]
+        struct Payment(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl NodeExecutor for Payment {
+            fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+                Some("charge-1".into())
+            }
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                _: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("simulated interruption after write")
+            }
+        }
+        let mut spec = node("payment");
+        spec.execution = ExecutionProfile::TokioTask {
+            pool: "payments".into(),
+        };
+        spec.max_attempts = 3;
+        let job = Arc::new(Payment::default());
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![spec], vec![]),
+            NodeRegistry::default().with_executor("replace", job.clone()),
+        )
+        .unwrap();
+        let result = runtime.run("payment", OrchestrationValue::Null).await;
+        assert_eq!(job.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            matches!(result,Err(RuntimeError::Unknown{operation_id,..}) if operation_id=="charge-1")
         );
     }
 
