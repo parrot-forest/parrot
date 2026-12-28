@@ -252,6 +252,34 @@ impl PostgresAgentStore {
 
 #[async_trait]
 impl ChildRunStore for PostgresAgentStore {
+    async fn read_bound(
+        &self,
+        id: &str,
+        binding: [u8; 32],
+    ) -> Result<Option<(ChildRunRecord, u64)>, StoreError> {
+        valid_id(id)?;
+        let row: Option<(Option<Vec<u8>>, Vec<u8>, i64)> = sqlx::query_as(
+            "select binding,record,revision from parrot_agent_children
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and child_id=$4",
+        )
+        .bind(&self.application)
+        .bind(&self.runtime)
+        .bind(&self.tenant)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        let Some((Some(saved), bytes, revision)) = row else {
+            return Ok(None);
+        };
+        if saved != binding {
+            return Err(StoreError::Failure("child request binding conflict".into()));
+        }
+        Ok(Some((
+            child(&bytes, id)?,
+            u64::try_from(revision).map_err(|_| invalid())?,
+        )))
+    }
     fn validate_scope(&self, app: &str, runtime: &str, tenant: &str) -> Result<(), StoreError> {
         self.scope(app, runtime, tenant)
     }

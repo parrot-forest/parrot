@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "application_stack/agent_receipt.rs"]
+mod agent_receipt;
 #[cfg(feature = "postgres")]
 #[path = "application_stack/postgres.rs"]
 mod postgres;
@@ -190,12 +192,19 @@ fn child_runner(executor: Arc<dyn AgentNodeExecutor>) -> Arc<GraphRunner> {
 }
 
 #[derive(Clone)]
-struct TerminalCasFailureStore {
-    inner: MemoryStore,
+struct TerminalCasFailureStore<S = MemoryStore> {
+    inner: S,
 }
 
 #[async_trait]
-impl ChildRunStore for TerminalCasFailureStore {
+impl<S: ChildRunStore> ChildRunStore for TerminalCasFailureStore<S> {
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<parrot_agent_durable::ChildRunAdmission, StoreError> {
+        self.inner.admit_bound(record, binding).await
+    }
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
         self.inner.admit(record).await
     }

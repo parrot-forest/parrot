@@ -42,6 +42,8 @@ pub enum ChildRunAdmission {
 struct ChildRunEnvelope {
     record: ChildRunRecord,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<[u8; 32]>,
 }
 
 /// Durable relationship ledger for an orchestration-owned Agent child run.
@@ -49,6 +51,15 @@ struct ChildRunEnvelope {
 /// second child execution for the same parent node step.
 #[async_trait]
 pub trait ChildRunStore: Send + Sync {
+    /// One read-only snapshot. Unbound legacy records cannot prove an admission.
+    async fn read_bound(
+        &self,
+        _id: &str,
+        _binding: [u8; 32],
+    ) -> Result<Option<(ChildRunRecord, u64)>, StoreError> {
+        Ok(None)
+    }
+
     /// A scoped ledger must reject a mismatched caller before any lookup.
     fn validate_scope(
         &self,
@@ -235,10 +246,63 @@ pub struct MemoryStore {
     runs: Arc<Mutex<BTreeMap<String, Journal>>>,
     child_runs: Arc<Mutex<BTreeMap<String, ChildRunRecord>>>,
     child_revisions: Arc<Mutex<BTreeMap<String, u64>>>,
+    child_bindings: Arc<Mutex<BTreeMap<String, [u8; 32]>>>,
 }
 
 #[async_trait]
 impl ChildRunStore for MemoryStore {
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        let mut runs = self.child_runs.lock().expect("child run mutex poisoned");
+        let mut bindings = self
+            .child_bindings
+            .lock()
+            .expect("child binding mutex poisoned");
+        let id = &record.child_run_id;
+        if let Some(saved) = runs.get(id) {
+            ensure_child_identity(saved, &record)?;
+            if bindings.get(id).is_some_and(|old| *old != binding) {
+                return Err(StoreError::Failure("child request binding conflict".into()));
+            }
+            return Ok(ChildRunAdmission::Existing(saved.clone()));
+        }
+        bindings.insert(id.clone(), binding);
+        self.child_revisions
+            .lock()
+            .expect("child revision mutex poisoned")
+            .insert(id.clone(), 0);
+        runs.insert(id.clone(), record.clone());
+        Ok(ChildRunAdmission::Created(record))
+    }
+
+    async fn read_bound(
+        &self,
+        id: &str,
+        binding: [u8; 32],
+    ) -> Result<Option<(ChildRunRecord, u64)>, StoreError> {
+        let runs = self.child_runs.lock().expect("child run mutex poisoned");
+        let bindings = self
+            .child_bindings
+            .lock()
+            .expect("child binding mutex poisoned");
+        let Some(saved) = bindings.get(id) else {
+            return Ok(None);
+        };
+        if saved != &binding {
+            return Err(StoreError::Failure("child request binding conflict".into()));
+        }
+        let revisions = self
+            .child_revisions
+            .lock()
+            .expect("child revision mutex poisoned");
+        Ok(runs
+            .get(id)
+            .map(|r| (r.clone(), revisions.get(id).copied().unwrap_or_default())))
+    }
+
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
         let mut child_runs = self.child_runs.lock().expect("child run mutex poisoned");
         if let Some(existing) = child_runs.get(&record.child_run_id) {
@@ -743,6 +807,49 @@ impl IdempotencyStore for FileStore {
 
 #[async_trait]
 impl ChildRunStore for FileStore {
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        let _lock = self.lock()?;
+        let path = self.path("child-run", &record.child_run_id);
+        if path.exists() {
+            let saved = self.read_child_envelope(&path)?;
+            ensure_child_identity(&saved.record, &record)?;
+            if saved.binding.is_some_and(|old| old != binding) {
+                return Err(StoreError::Failure("child request binding conflict".into()));
+            }
+            return Ok(ChildRunAdmission::Existing(saved.record));
+        }
+        self.write_json(
+            &path,
+            &ChildRunEnvelope {
+                record: record.clone(),
+                revision: 0,
+                binding: Some(binding),
+            },
+        )?;
+        Ok(ChildRunAdmission::Created(record))
+    }
+
+    async fn read_bound(
+        &self,
+        id: &str,
+        binding: [u8; 32],
+    ) -> Result<Option<(ChildRunRecord, u64)>, StoreError> {
+        let path = self.path("child-run", id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let saved = self.read_child_envelope(&path)?;
+        match saved.binding {
+            None => Ok(None),
+            Some(b) if b == binding => Ok(Some((saved.record, saved.revision))),
+            _ => Err(StoreError::Failure("child request binding conflict".into())),
+        }
+    }
+
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
         let _lock = self.lock()?;
         let path = self.path("child-run", &record.child_run_id);
@@ -856,9 +963,13 @@ impl FileStore {
     }
 
     fn read_child_record(&self, path: &Path) -> Result<(ChildRunRecord, u64), StoreError> {
+        let saved = self.read_child_envelope(path)?;
+        Ok((saved.record, saved.revision))
+    }
+    fn read_child_envelope(&self, path: &Path) -> Result<ChildRunEnvelope, StoreError> {
         let bytes = std::fs::read(path).map_err(io_error)?;
         if let Ok(envelope) = serde_json::from_slice::<ChildRunEnvelope>(&bytes) {
-            return Ok((envelope.record, envelope.revision));
+            return Ok(envelope);
         }
         let record = serde_json::from_slice::<ChildRunRecord>(&bytes)
             .map_err(|error| StoreError::Failure(error.to_string()))?;
@@ -874,7 +985,11 @@ impl FileStore {
         } else {
             0
         };
-        Ok((record, revision))
+        Ok(ChildRunEnvelope {
+            record,
+            revision,
+            binding: None,
+        })
     }
 
     fn write_child_record(
@@ -883,11 +998,17 @@ impl FileStore {
         record: &ChildRunRecord,
         revision: u64,
     ) -> Result<(), StoreError> {
+        let binding = if path.exists() {
+            self.read_child_envelope(path)?.binding
+        } else {
+            None
+        };
         self.write_json(
             path,
             &ChildRunEnvelope {
                 record: record.clone(),
                 revision,
+                binding,
             },
         )
     }

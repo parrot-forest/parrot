@@ -56,6 +56,23 @@ impl ActivityNode {
 
 #[async_trait]
 impl NodeExecutor for ActivityNode {
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        let proof = self.executor.resolution_proof(node, ctx, operation).await?;
+        if let ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. } = &proof {
+            if !self.compensation_confirmed(node, ctx, output).await {
+                return Ok(ResolutionProof::Pending);
+            }
+        }
+        Ok(proof)
+    }
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        self.executor.failed_child_usage()
+    }
     async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
         self.executor.accepted_input(ctx).await
     }
@@ -1034,6 +1051,19 @@ impl CompensationNode {
 
 #[async_trait]
 impl NodeExecutor for CompensationNode {
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        self.executor.resolution_proof(node, ctx, operation).await
+    }
+
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        self.executor.failed_child_usage()
+    }
+
     async fn accepted_input(&self, ctx: &NodeContext) -> Result<AcceptedInput, NodeError> {
         self.executor.accepted_input(ctx).await
     }

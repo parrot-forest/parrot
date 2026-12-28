@@ -14,25 +14,7 @@ async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
     Arc::new(db)
 }
 
-fn context(app: &str) -> NodeContext {
-    NodeContext {
-        application_id: app.into(),
-        runtime_id: "runtime".into(),
-        tenant_id: "merchant".into(),
-        run_id: "parent".into(),
-        node_id: "agent".into(),
-        step_id: "one".into(),
-        flow_version: 1,
-        attempt: 1,
-        input: OrchestrationValue::text("order"),
-        state: RunState::new(OrchestrationValue::Null),
-        metadata: Default::default(),
-        capabilities: Default::default(),
-        trace: Default::default(),
-        budget: BudgetSnapshot::new(10, 10000),
-        deadline_unix_ms: None,
-    }
-}
+use super::agent_receipt::context;
 
 fn child() -> ChildRunRecord {
     ChildRunRecord {
@@ -240,10 +222,35 @@ async fn restart_between_journal_and_child_commit_does_not_charge_twice() {
         .with_child_run_store(db.clone());
     let mut wrong = context(&app);
     wrong.tenant_id = "other".into();
+    assert!(activity
+        .resolution_proof(&node, &wrong, "parent:one")
+        .await
+        .is_err());
     assert!(activity.execute(&node, wrong).await.is_err());
     let mut wrong = context(&app);
     wrong.input = OrchestrationValue::text("substitute");
+    assert!(activity
+        .resolution_proof(&node, &wrong, "parent:one")
+        .await
+        .is_err());
     assert!(activity.execute(&node, wrong).await.is_err());
+    let ctx = context(&app);
+    assert!(activity
+        .resolution_proof(&node, &ctx, "parent:two")
+        .await
+        .is_err());
+    assert!(
+        matches!(activity.resolution_proof(&node,&ctx,"parent:one").await.unwrap(),
+        parrot_orchestration_runtime::ResolutionProof::Metered { output, usage, steps: 1 }
+        if output == OrchestrationValue::text("paid") && usage.external_calls == 2
+        && usage.bytes == 32 && usage.cost_micros == 123)
+    );
+    assert_eq!(db.revision(id).await.unwrap(), 0);
+    assert!(
+        matches!(activity.recover_attempt(&node,&ctx).await.unwrap(),
+        Some(NodeOutcome::Completed { output, .. }) if output == OrchestrationValue::text("paid"))
+    );
+    assert_eq!(db.revision(id).await.unwrap(), 1);
     for _ in 0..2 {
         let activity = activity.child_attempt().unwrap();
         let ctx = context(&app);

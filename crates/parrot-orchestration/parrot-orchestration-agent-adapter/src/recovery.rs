@@ -1,0 +1,207 @@
+//! Reconcile only verified receipts. Inspection never admits or executes a child.
+use super::*;
+use parrot_orchestration_runtime::{ResolutionProof as Proof, ResolutionStop, RuntimeError};
+
+fn invalid() -> RuntimeError {
+    RuntimeError::InvalidInput("agent child receipt does not match admission".into())
+}
+
+pub(super) enum ReceiptMode<'a> {
+    Inspect,
+    Recover,
+    Confirm(&'a OrchestrationValue),
+}
+
+impl AgentActivity {
+    pub(super) async fn child_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+        mode: ReceiptMode<'_>,
+    ) -> Result<Proof, RuntimeError> {
+        let Some(store) = &self.child_runs else {
+            return Ok(Proof::External);
+        };
+        if ctx.node_id != node.id
+            || self.interrupted_operation_id(node, ctx).as_deref() != Some(operation)
+        {
+            return Err(invalid());
+        }
+        store
+            .validate_scope(&ctx.application_id, &ctx.runtime_id, &ctx.tenant_id)
+            .map_err(|_| invalid())?;
+        self.runner
+            .validate_journal_scope(&ctx.application_id, &ctx.runtime_id, &ctx.tenant_id)
+            .map_err(|_| invalid())?;
+        let id = format!("{}/agent/{}/{}", ctx.run_id, ctx.node_id, ctx.step_id);
+        let Some((input, metadata)) = self
+            .request_values(ctx, &CancellationHandle::new())
+            .await
+            .map_err(|_| invalid())?
+        else {
+            return Ok(Proof::Pending);
+        };
+        let binding = self
+            .request_binding(ctx.flow_version, &input, &metadata)
+            .map_err(|_| invalid())?;
+        let Some((record, revision)) = store
+            .read_bound(&id, binding)
+            .await
+            .map_err(|_| invalid())?
+        else {
+            return Ok(Proof::Pending);
+        };
+        if record.child_run_id != id
+            || record.parent_run_id != ctx.run_id
+            || record.node_id != ctx.node_id
+            || record.step_id != ctx.step_id
+        {
+            return Err(invalid());
+        }
+        let journal = self
+            .runner
+            .completed_journal(&id, &input, &metadata)
+            .await
+            .map_err(|_| invalid())?;
+        if matches!(
+            record.status,
+            ChildRunStatus::Failed | ChildRunStatus::Cancelled
+        ) {
+            if journal.is_some() || record.result.is_some() {
+                return Err(invalid());
+            }
+            let reason = record
+                .error
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            let cause = if record.status == ChildRunStatus::Cancelled {
+                ResolutionStop::Cancelled
+            } else {
+                ResolutionStop::Failed(reason)
+            };
+            return Ok(Proof::Stopped {
+                cause,
+                metering: None,
+            });
+        }
+        if record.error.is_some() {
+            return Err(invalid());
+        }
+        let (value, usage) = if let Some(run) = journal {
+            let meter = Self::journal_meter(&run, &ctx.budget).map_err(|_| invalid())?;
+            let output = run.checkpoint.state.value;
+            if (record.status == ChildRunStatus::Completed
+                && record.result.as_ref() != Some(&output))
+                || (record.status == ChildRunStatus::Running && record.result.is_some())
+            {
+                return Err(invalid());
+            }
+            (output, meter)
+        } else if record.status == ChildRunStatus::Completed {
+            (record.result.clone().ok_or_else(invalid)?, None)
+        } else {
+            return Ok(Proof::Pending);
+        };
+        self.runner
+            .graph()
+            .output_schema
+            .validate(&value)
+            .map_err(|_| invalid())?;
+        let output = from_agent_value(value.clone()).map_err(|_| invalid())?;
+        if matches!(mode, ReceiptMode::Confirm(expected) if expected != &output) {
+            return Err(invalid());
+        }
+        if !matches!(mode, ReceiptMode::Inspect) && record.status == ChildRunStatus::Running {
+            let mut done = record;
+            done.status = ChildRunStatus::Completed;
+            done.result = Some(value);
+            if store
+                .update_if_revision(done.clone(), revision)
+                .await
+                .is_err()
+            {
+                let saved = store
+                    .read_bound(&id, binding)
+                    .await
+                    .map_err(|_| invalid())?;
+                if !saved.is_some_and(|(r, _)| r == done) {
+                    return Err(RuntimeError::Unknown {
+                        node: node.id.clone(),
+                        operation_id: operation.into(),
+                        reason: "agent child completion CAS unconfirmed".into(),
+                    });
+                }
+            }
+        }
+        Ok(match usage {
+            Some((usage, steps)) => Proof::Metered {
+                output,
+                usage,
+                steps,
+            },
+            None => Proof::Ready(output),
+        })
+    }
+
+    pub(super) async fn recover_child(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        let Some(id) = self.interrupted_operation_id(node, ctx) else {
+            return Ok(None);
+        };
+        Ok(
+            match self
+                .child_proof(node, ctx, &id, ReceiptMode::Recover)
+                .await?
+            {
+                Proof::Ready(output) | Proof::Metered { output, .. } => {
+                    Some(NodeOutcome::Completed {
+                        output,
+                        state_patch: None,
+                    })
+                }
+                Proof::Stopped {
+                    cause: ResolutionStop::Failed(message),
+                    ..
+                } => Some(NodeOutcome::Failed(
+                    parrot_orchestration_core::NodeFailure {
+                        code: "agent_child_failed".into(),
+                        message,
+                        retryable: false,
+                    },
+                )),
+                Proof::Stopped {
+                    cause: ResolutionStop::Cancelled,
+                    ..
+                } => Some(NodeOutcome::Cancelled),
+                Proof::Pending => Some(NodeOutcome::Unknown {
+                    operation_id: id,
+                    reason: "agent child receipt is pending".into(),
+                }),
+                Proof::External => None,
+            },
+        )
+    }
+
+    pub(super) async fn confirm_child(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+        output: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        if self.child_runs.is_none() {
+            return Ok(());
+        }
+        match self
+            .child_proof(node, ctx, operation, ReceiptMode::Confirm(output))
+            .await?
+        {
+            Proof::Ready(_) | Proof::Metered { .. } => Ok(()),
+            _ => Err(invalid()),
+        }
+    }
+}

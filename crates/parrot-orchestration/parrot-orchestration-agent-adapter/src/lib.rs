@@ -4,6 +4,7 @@
 //! Agent crates.
 
 pub mod mcp_fact;
+mod recovery;
 
 pub use mcp_fact::McpFactProvider;
 
@@ -476,16 +477,142 @@ impl AgentActivity {
 }
 
 impl AgentActivity {
+    async fn request_values(
+        &self,
+        context: &NodeContext,
+        cancellation: &CancellationHandle,
+    ) -> Result<Option<(AgentValue, AgentMetadata)>, NodeError> {
+        let mut authorized_media = BTreeMap::new();
+        if let Some(store) = &self.media_store {
+            let authorize = async {
+                for value in std::iter::once(&context.input).chain(context.metadata.values()) {
+                    authorize_media_values(
+                        value,
+                        &context.tenant_id,
+                        store.as_ref(),
+                        &mut authorized_media,
+                    )
+                    .await?;
+                }
+                Ok::<_, AgentActivityError>(())
+            };
+            let deadline = async {
+                match context.deadline_unix_ms {
+                    Some(end) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            end.saturating_sub(now_unix_ms()),
+                        ))
+                        .await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
+                _ = deadline => return Ok(None),
+                result = authorize => result.map_err(|e| NodeError::Failed(e.to_string()))?,
+            }
+        }
+        let policy = self.media_uri_policy.as_deref();
+        let input = to_agent_value(
+            context.input.clone(),
+            &context.tenant_id,
+            policy,
+            &authorized_media,
+        )
+        .map_err(|e| NodeError::Failed(e.to_string()))?;
+        let mut metadata = context
+            .metadata
+            .clone()
+            .into_iter()
+            .map(|(key, value)| {
+                to_agent_value(value, &context.tenant_id, policy, &authorized_media)
+                    .map(|value| (key, value))
+            })
+            .collect::<Result<AgentMetadata, _>>()
+            .map_err(|error| NodeError::Failed(error.to_string()))?;
+        metadata.insert(
+            "parrot.application_id".into(),
+            AgentValue::Text(context.application_id.clone()),
+        );
+        metadata.insert(
+            "parrot.runtime_id".into(),
+            AgentValue::Text(context.runtime_id.clone()),
+        );
+        metadata.insert(
+            "parrot.tenant_id".into(),
+            AgentValue::Text(context.tenant_id.clone()),
+        );
+        metadata.insert(
+            "parrot.node_id".into(),
+            AgentValue::Text(context.node_id.clone()),
+        );
+        metadata.insert(
+            "parrot.step_id".into(),
+            AgentValue::Text(context.step_id.clone()),
+        );
+
+        Ok(Some((input, metadata)))
+    }
+
+    fn request_binding(
+        &self,
+        version: u64,
+        input: &AgentValue,
+        metadata: &AgentMetadata,
+    ) -> Result<[u8; 32], NodeError> {
+        use sha2::{Digest, Sha256};
+        let encoded = serde_json::to_vec(&(
+            "parrot-agent-child-v1",
+            version,
+            self.runner.graph(),
+            input,
+            metadata,
+        ))
+        .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
+        Ok(Sha256::digest(encoded).into())
+    }
+
     fn restore_meter(
         &self,
         run: &parrot_agent_durable::Journal,
         budget: &parrot_orchestration_core::BudgetSnapshot,
     ) -> Result<(), NodeError> {
+        if let Some(value) = Self::journal_meter(run, budget)? {
+            let _ = self.receipt.set(value);
+        }
+        Ok(())
+    }
+
+    fn delegated_usage(
+        b: &parrot_orchestration_core::BudgetSnapshot,
+    ) -> parrot_agent_core::UsageBudget {
+        parrot_agent_core::UsageBudget {
+            max_calls: u64::from(
+                b.max_external_calls
+                    .saturating_sub(b.consumed_external_calls),
+            ),
+            max_bytes: b.max_bytes.saturating_sub(b.consumed_bytes),
+            max_cost_micros: b.max_cost_micros.saturating_sub(b.consumed_cost_micros),
+            max_input_tokens: u64::MAX,
+            max_output_tokens: u64::MAX,
+        }
+    }
+
+    fn journal_meter(
+        run: &parrot_agent_durable::Journal,
+        budget: &parrot_orchestration_core::BudgetSnapshot,
+    ) -> Result<Option<(ResourceCost, u32)>, NodeError> {
         let Some(saved) = run.usage else {
-            return Ok(());
+            return Ok(None);
         };
         let totals = saved.totals;
         let invalid = || NodeError::NonRetryable("agent journal exceeds delegated budget".into());
+        let delegated = Self::delegated_usage(budget);
+        parrot_agent_core::UsageTotals::default()
+            .accumulate(saved.limit, totals)
+            .map_err(|_| invalid())?;
         let steps = u32::try_from(run.checkpoint.state.version).map_err(|_| invalid())?;
         let cost = ResourceCost {
             bytes: totals.bytes,
@@ -494,25 +621,51 @@ impl AgentActivity {
         };
         if steps == 0
             || steps > budget.steps_remaining()
-            || cost.bytes > budget.max_bytes.saturating_sub(budget.consumed_bytes)
-            || cost.external_calls
-                > budget
-                    .max_external_calls
-                    .saturating_sub(budget.consumed_external_calls)
-            || cost.cost_micros
-                > budget
-                    .max_cost_micros
-                    .saturating_sub(budget.consumed_cost_micros)
+            || saved.limit.max_bytes > delegated.max_bytes
+            || saved.limit.max_calls > delegated.max_calls
+            || saved.limit.max_cost_micros > delegated.max_cost_micros
         {
             return Err(invalid());
         }
-        let _ = self.receipt.set((cost, steps));
-        Ok(())
+        Ok(Some((cost, steps)))
     }
 }
 
 #[async_trait]
 impl NodeExecutor for AgentActivity {
+    fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
+        self.child_runs
+            .as_ref()
+            .map(|_| format!("{}:{}", ctx.run_id, ctx.step_id))
+    }
+    async fn resolution_proof(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+    ) -> Result<
+        parrot_orchestration_runtime::ResolutionProof,
+        parrot_orchestration_runtime::RuntimeError,
+    > {
+        self.child_proof(node, ctx, operation, recovery::ReceiptMode::Inspect)
+            .await
+    }
+    async fn recover_attempt(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+    ) -> Result<Option<NodeOutcome>, parrot_orchestration_runtime::RuntimeError> {
+        self.recover_child(node, ctx).await
+    }
+    async fn confirm_resolution(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+        output: &OrchestrationValue,
+    ) -> Result<(), parrot_orchestration_runtime::RuntimeError> {
+        self.confirm_child(node, ctx, operation, output).await
+    }
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         Some(Arc::new(Self {
             receipt: Default::default(),
@@ -587,73 +740,12 @@ impl NodeExecutor for AgentActivity {
                 reason: "AgentActivity parent deadline expired before child admission".into(),
             });
         }
-        let mut authorized_media = BTreeMap::new();
-        if let Some(store) = &self.media_store {
-            let authorize = async {
-                for value in std::iter::once(&context.input).chain(context.metadata.values()) {
-                    authorize_media_values(
-                        value,
-                        &context.tenant_id,
-                        store.as_ref(),
-                        &mut authorized_media,
-                    )
-                    .await?;
-                }
-                Ok::<_, AgentActivityError>(())
-            };
-            let deadline = async {
-                match context.deadline_unix_ms {
-                    Some(end) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            end.saturating_sub(now_unix_ms()),
-                        ))
-                        .await
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
-                _ = deadline => return Ok(NodeOutcome::Unknown {
-                    operation_id,
-                    reason: "AgentActivity parent deadline expired during media authorization".into(),
-                }),
-                result = authorize => result.map_err(|e| NodeError::Failed(e.to_string()))?,
-            }
-        }
-        let policy = self.media_uri_policy.as_deref();
-        let input = to_agent_value(context.input, &context.tenant_id, policy, &authorized_media)
-            .map_err(|e| NodeError::Failed(e.to_string()))?;
-        let mut metadata = context
-            .metadata
-            .into_iter()
-            .map(|(key, value)| {
-                to_agent_value(value, &context.tenant_id, policy, &authorized_media)
-                    .map(|value| (key, value))
-            })
-            .collect::<Result<AgentMetadata, _>>()
-            .map_err(|error| NodeError::Failed(error.to_string()))?;
-        metadata.insert(
-            "parrot.application_id".into(),
-            AgentValue::Text(context.application_id),
-        );
-        metadata.insert(
-            "parrot.runtime_id".into(),
-            AgentValue::Text(context.runtime_id),
-        );
-        metadata.insert(
-            "parrot.tenant_id".into(),
-            AgentValue::Text(context.tenant_id),
-        );
-        metadata.insert(
-            "parrot.node_id".into(),
-            AgentValue::Text(context.node_id.clone()),
-        );
-        metadata.insert(
-            "parrot.step_id".into(),
-            AgentValue::Text(context.step_id.clone()),
-        );
+        let Some((input, metadata)) = self.request_values(&context, cancellation).await? else {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "AgentActivity parent deadline expired during media authorization".into(),
+            });
+        };
 
         if context.budget.consumed_steps > context.budget.max_steps
             || context.budget.consumed_wall_time_ms > context.budget.max_wall_time_ms
@@ -745,18 +837,8 @@ impl NodeExecutor for AgentActivity {
             result: None,
         };
         if let Some(store) = &self.child_runs {
-            use sha2::{Digest, Sha256};
-            let binding = Sha256::digest(
-                serde_json::to_vec(&(
-                    "parrot-agent-child-v1",
-                    context.flow_version,
-                    self.runner.graph(),
-                    &input,
-                    &overrides.metadata,
-                ))
-                .map_err(|e| NodeError::NonRetryable(e.to_string()))?,
-            )
-            .into();
+            let binding =
+                self.request_binding(context.flow_version, &input, &overrides.metadata)?;
             let admission = match store.admit_bound(child_record, binding).await {
                 Ok(admission) => admission,
                 Err(error @ parrot_agent_durable::StoreError::CommitUnknown(_)) => {
@@ -976,17 +1058,7 @@ impl NodeExecutor for AgentActivity {
                 reason: "AgentActivity parent deadline expired before Agent start".into(),
             });
         }
-        let b = &context.budget;
-        let usage = parrot_agent_runtime::RunUsage::new(parrot_agent_core::UsageBudget {
-            max_calls: u64::from(
-                b.max_external_calls
-                    .saturating_sub(b.consumed_external_calls),
-            ),
-            max_bytes: b.max_bytes.saturating_sub(b.consumed_bytes),
-            max_cost_micros: b.max_cost_micros.saturating_sub(b.consumed_cost_micros),
-            max_input_tokens: u64::MAX,
-            max_output_tokens: u64::MAX,
-        });
+        let usage = parrot_agent_runtime::RunUsage::new(Self::delegated_usage(&context.budget));
         let run = usage.scope(self.runner.run_with_context(
             child_run_id.clone(),
             input,
