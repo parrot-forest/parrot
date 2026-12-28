@@ -142,8 +142,7 @@ impl PostgresAtomicDurableStore {
     pub(super) async fn archive_run(
         &self,
         config: &ProductionConfig,
-        flow: &str,
-        version: u64,
+        runtime: &parrot_orchestration_runtime::InlineRuntime,
     ) -> Result<ArchiveReport, DurableError> {
         let ns = &self.namespace;
         let run = &ns.run_id;
@@ -170,8 +169,8 @@ impl PostgresAtomicDurableStore {
                     and w.kind='approval' and e.operation_id is null)
              for update of r,l")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
-            .bind(RUN_LEASE_PREFIX).bind(serde_json::to_value(config).map_err(json_error)?)
-            .bind(flow).bind(version.to_string()).bind(i64::from(config.event_cursor_retention_days))
+            .bind(RUN_LEASE_PREFIX).bind(config.pinned(runtime)?)
+            .bind(&runtime.flow().id).bind(runtime.flow().version.to_string()).bind(i64::from(config.event_cursor_retention_days))
             .fetch_optional(&mut *tx).await.map_err(sql_error)?;
         let Some(raw) = raw else {
             return Ok(ArchiveReport::default());

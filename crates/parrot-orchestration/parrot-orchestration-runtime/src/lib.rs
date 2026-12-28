@@ -4642,6 +4642,11 @@ impl InlineRuntime {
         Ok(self)
     }
 
+    /// The immutable policy used by this graph, for shared admission at a durable boundary.
+    pub fn concurrency_policy(&self) -> Option<&ConcurrencyPolicy> {
+        self.concurrency.as_ref().map(ConcurrencyController::policy)
+    }
+
     pub fn with_dispatcher(mut self, dispatcher: Arc<dyn ExecutionDispatcher>) -> Self {
         self.dispatcher = dispatcher;
         self

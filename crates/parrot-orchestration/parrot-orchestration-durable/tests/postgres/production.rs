@@ -242,6 +242,143 @@ fn rejects_wrong_backend_unsafe_renewal_and_unbounded_limits() {
 }
 
 #[tokio::test]
+async fn class_quota_survives_worker_exit_until_lease_expiry() {
+    const CHILD: &str = "PARROT_CLASS_QUOTA_CHILD_APP";
+    if let Ok(app) = std::env::var(CHILD) {
+        let pool = PgPoolOptions::new()
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        let db = PostgresAtomicDurableStore::new(
+            pool,
+            DurableNamespace::new(app, "runtime", "tenant-a", "run-1"),
+        );
+        let child = class_owner(&db, "tenant-a", Arc::new(Crash), 1)
+            .await
+            .unwrap();
+        panic!(
+            "unexpected result {:?}",
+            start(child, "tenant-a", "run-1", 1).await
+        );
+    }
+    let Some(db) = store().await else { return };
+    authorize(&db, "tenant-a").await;
+    authorize(&db, "tenant-b").await;
+    let b = class_owner(&db, "tenant-b", Arc::new(ReplaceNode), 1)
+        .await
+        .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "production::class_quota_survives_worker_exit_until_lease_expiry",
+            "--nocapture",
+        ])
+        .env(CHILD, &db.namespace().application_id)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let original = db.load("run-1").await.unwrap().unwrap();
+    assert!(matches!(original.status, CheckpointStatus::InFlight { .. }));
+    full(start(b.clone(), "tenant-b", "next", 1).await);
+    timeout(Duration::from_secs(5), async {
+        while db.production_usage("tenant-a").await.unwrap().global_slots > 0 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        start(b, "tenant-b", "next", 1).await,
+        RecoveryStatus::Completed(_)
+    ));
+    assert_eq!(db.load("run-1").await.unwrap(), Some(original));
+}
+
+#[tokio::test]
+async fn class_quota_shared_across_pools_and_tenants() {
+    let Some(db) = store().await else { return };
+    authorize(&db, "tenant-a").await;
+    authorize(&db, "tenant-b").await;
+    let gate = Arc::new(Gate::default());
+    let a = class_owner(&db, "tenant-a", gate.clone(), 1).await.unwrap();
+    let b = class_owner(&db, "tenant-b", Arc::new(ReplaceNode), 1)
+        .await
+        .unwrap();
+    let running = tokio::spawn(start(a, "tenant-a", "first", 1));
+    timeout(Duration::from_secs(4), gate.entered.notified())
+        .await
+        .unwrap();
+    full(start(b.clone(), "tenant-b", "second", 1).await);
+    assert!(class_owner(&db, "tenant-b", Arc::new(ReplaceNode), 2)
+        .await
+        .is_err());
+    assert!(PostgresRunSupervisor::production(
+        db.pool().clone(),
+        "tenant-b",
+        runtime(&db, "tenant-b", Arc::new(ReplaceNode), true),
+        "unclassified",
+        config()
+    )
+    .await
+    .is_err());
+    gate.release.notify_one();
+    timeout(Duration::from_secs(4), gate.entered.notified())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert!(matches!(
+        running.await.unwrap(),
+        RecoveryStatus::Completed(_)
+    ));
+    assert!(matches!(
+        start(b, "tenant-b", "second", 1).await,
+        RecoveryStatus::Completed(_)
+    ));
+}
+
+async fn class_owner(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    executor: Arc<dyn NodeExecutor>,
+    limit: u32,
+) -> Result<Arc<PostgresRunSupervisor>, DurableError> {
+    use parrot_orchestration_runtime::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy};
+    let controller = ConcurrencyController::new(ConcurrencyPolicy {
+        global_limit: 3,
+        per_runtime_limit: 3,
+        per_tenant_limit: 2,
+        per_run_limit: 2,
+        queue_capacity: 4,
+        class_limits: std::collections::BTreeMap::from([(
+            "cpu".into(),
+            ClassPolicy {
+                limit,
+                queue_capacity: 4,
+                queue_timeout_ms: 5000,
+                priority: 0,
+            },
+        )]),
+    })
+    .unwrap();
+    let rt = runtime_graph(db, tenant, executor, true, true)
+        .with_concurrency(controller)
+        .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    PostgresRunSupervisor::production(pool, tenant, rt, tenant, config())
+        .await
+        .map(Arc::new)
+}
+
+#[tokio::test]
 async fn parallel_profile_requires_and_executes_with_resource_controller() {
     use parrot_orchestration_runtime::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy};
     let Some(db) = store().await else { return };
@@ -550,22 +687,19 @@ async fn concurrent_tenants_share_weighted_slots_and_renewal() {
     ));
 }
 
+struct Crash;
+#[async_trait::async_trait]
+impl NodeExecutor for Crash {
+    async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+        std::process::exit(73)
+    }
+}
+
 #[tokio::test]
 async fn crashed_process_holds_capacity_until_database_expiry() {
     const CHILD: &str = "PARROT_QUOTA_CHILD_APP";
     let tenant = "tenant-a";
     if let Ok(app) = std::env::var(CHILD) {
-        struct Crash;
-        #[async_trait::async_trait]
-        impl NodeExecutor for Crash {
-            async fn execute(
-                &self,
-                _: &NodeSpec,
-                _: NodeContext,
-            ) -> Result<NodeOutcome, NodeError> {
-                std::process::exit(73)
-            }
-        }
         let pool = PgPoolOptions::new()
             .connect(&database_url().unwrap())
             .await

@@ -226,6 +226,7 @@ impl PostgresRunSupervisor {
                 .as_ref()
                 .map(|config| production::Admission {
                     config,
+                    runtime: &self.runtime,
                     budget,
                     parallel: self.policy.parallel,
                 }),
@@ -331,7 +332,7 @@ impl PostgresRunSupervisor {
         for id in ids {
             self.archive_after.clone_from(&id);
             let db = self.backend(&id, &CancellationHandle::new());
-            let part = db.archive_run(config, &flow.id, flow.version).await?;
+            let part = db.archive_run(config, &self.runtime).await?;
             total.runs += part.runs;
             total.events += part.events;
             total.segments += part.segments;

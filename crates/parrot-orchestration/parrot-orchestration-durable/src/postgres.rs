@@ -210,6 +210,11 @@ begin
         where attrelid='orchestration_leases'::regclass and attname='reserved_slots' and not attisdropped) then
         alter table orchestration_leases add column reserved_slots bigint not null default 0 check (reserved_slots >= 0);
     end if;
+    if not exists (select from pg_catalog.pg_attribute
+        where attrelid='orchestration_leases'::regclass and attname='reserved_classes' and not attisdropped) then
+        alter table orchestration_leases add column reserved_classes jsonb not null default '{}'
+            check (jsonb_typeof(reserved_classes)='object');
+    end if;
     if to_regclass('orchestration_active_slots') is null then
         create index orchestration_active_slots on orchestration_leases(application_id,runtime_id)
             where reserved_slots > 0;
@@ -438,7 +443,7 @@ impl PostgresAtomicDurableStore {
         }
         let mut tx = self.lock_claim(ClaimRow::Lease, &lease.key).await?;
         let result = sqlx::query(
-            "update orchestration_leases set expires_unix_ms = 0, reserved_slots = 0
+            "update orchestration_leases set expires_unix_ms = 0, reserved_slots = 0, reserved_classes = '{}'
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
                and lease_key = $4 and owner = $5 and fencing_token = $6
                and expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
@@ -1490,6 +1495,7 @@ impl PostgresAtomicDurableStore {
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         let run = key.strip_prefix(RUN_LEASE_PREFIX);
         let mut slots = 0i64;
+        let mut classes = serde_json::json!({});
         let floor = if let Some(run_id) = run {
             self.check_run(run_id)?;
             self.lock_run(&mut tx, run_id).await?;
@@ -1526,7 +1532,7 @@ impl PostgresAtomicDurableStore {
                 let Some(reserved) = self.admit_slots(&mut tx, &owner, request).await? else {
                     return Ok(None);
                 };
-                slots = reserved;
+                (slots, classes) = reserved;
             } else if self.production_enabled(&mut tx).await? {
                 return Err(DurableError::Fenced);
             }
@@ -1537,10 +1543,11 @@ impl PostgresAtomicDurableStore {
         let initial = floor.checked_add(1).ok_or(DurableError::Fenced)?;
         let row = sqlx::query(
             "insert into orchestration_leases as l
-             (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms, reserved_slots)
-             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6, $9)
+             (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms, reserved_slots, reserved_classes)
+             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6, $9, $10)
              on conflict (application_id, runtime_id, tenant_id, lease_key) do update set
                reserved_slots = excluded.reserved_slots,
+               reserved_classes = excluded.reserved_classes,
                owner = excluded.owner, fencing_token = greatest(l.fencing_token + 1, excluded.fencing_token),
                expires_unix_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6
              where l.expires_unix_ms <= floor(extract(epoch from clock_timestamp()) * 1000)::bigint
@@ -1556,6 +1563,7 @@ impl PostgresAtomicDurableStore {
         .bind(initial)
         .bind(run.is_none())
         .bind(slots)
+        .bind(classes)
         .fetch_optional(&mut *tx)
         .await
         .map_err(sql_error)?

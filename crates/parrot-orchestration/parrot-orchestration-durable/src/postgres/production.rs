@@ -2,6 +2,7 @@
 use super::*;
 use parrot_orchestration_core::BudgetSnapshot;
 use parrot_orchestration_runtime::InlineRuntime;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +18,17 @@ pub struct ProductionConfig {
 }
 
 impl ProductionConfig {
+    pub(super) fn pinned(
+        &self,
+        runtime: &InlineRuntime,
+    ) -> Result<serde_json::Value, DurableError> {
+        let mut config = serde_json::to_value(self).map_err(json_error)?;
+        if let Some(policy) = runtime.concurrency_policy() {
+            config["concurrency_policy"] = serde_json::to_value(policy).map_err(json_error)?;
+        }
+        Ok(config)
+    }
+
     pub fn validate(&self) -> Result<(), DurableError> {
         if self.profile != "durable-production"
             || self.durable != "postgres"
@@ -59,7 +71,7 @@ impl ProductionConfig {
         .fetch_optional(&mut *tx)
         .await
         .map_err(sql_error)?;
-        let config = serde_json::to_value(self).map_err(|_| DurableError::Conflict)?;
+        let config = self.pinned(runtime)?;
         if let Some(existing) = stored {
             if existing != config {
                 return Err(DurableError::Conflict);
@@ -86,6 +98,7 @@ impl ProductionConfig {
 
 pub(super) struct Admission<'a> {
     pub config: &'a ProductionConfig,
+    pub runtime: &'a InlineRuntime,
     pub budget: Option<&'a BudgetSnapshot>,
     pub parallel: bool,
 }
@@ -171,18 +184,108 @@ impl PostgresAtomicDurableStore {
         Ok(usage)
     }
 
+    // The production row and all active slot leases are already locked. Reserve
+    // an upper bound for the graph so a later wave cannot overdraw a class.
+    async fn reserve_classes(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        runtime: &InlineRuntime,
+        slots: u32,
+    ) -> Result<Option<serde_json::Value>, DurableError> {
+        let Some(policy) = runtime.concurrency_policy() else {
+            return Ok(Some(serde_json::json!({})));
+        };
+        let ns = &self.namespace;
+        let global = policy.global_limit.min(policy.per_runtime_limit);
+        let per_run = global
+            .min(policy.per_tenant_limit)
+            .min(policy.per_run_limit);
+        let mut classes = BTreeMap::<String, u32>::new();
+        for node in &runtime.flow().nodes {
+            let req = node
+                .resource_request()
+                .map_err(|_| DurableError::Conflict)?
+                .ok_or(DurableError::Conflict)?;
+            let class = policy
+                .class_limits
+                .get(&req.class)
+                .ok_or(DurableError::Conflict)?;
+            let units = classes.entry(req.class).or_default();
+            *units = units
+                .saturating_add(req.units)
+                .min(class.limit)
+                .min(per_run)
+                .min(slots);
+        }
+        let active: Vec<(String, i64, serde_json::Value)> = sqlx::query_as(
+            "select tenant_id,reserved_slots,reserved_classes from orchestration_leases
+             where application_id=$1 and runtime_id=$2 and reserved_slots>0
+               and expires_unix_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint",
+        )
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(sql_error)?;
+        let mut total = 0u64;
+        let mut tenant = 0u64;
+        let mut used = BTreeMap::<String, u64>::new();
+        let mut fits = |owner: &str,
+                        width: u32,
+                        reserved: &BTreeMap<String, u32>|
+         -> Result<bool, DurableError> {
+            if reserved.is_empty() {
+                return Err(DurableError::Fenced);
+            }
+            let mut run = 0u64;
+            for (name, units) in reserved {
+                let cap = policy
+                    .class_limits
+                    .get(name)
+                    .ok_or(DurableError::Fenced)?
+                    .limit;
+                if *units == 0 || *units > width.min(per_run).min(cap) {
+                    return Err(DurableError::Fenced);
+                }
+                let value = used.entry(name.clone()).or_default();
+                *value += u64::from(*units);
+                if *value > u64::from(cap) {
+                    return Ok(false);
+                }
+                run += u64::from(*units);
+            }
+            let count = run.min(u64::from(width.min(per_run)));
+            total += count;
+            if owner == ns.tenant_id {
+                tenant += count;
+            }
+            Ok(total <= u64::from(global) && tenant <= u64::from(policy.per_tenant_limit))
+        };
+        for (owner, width, raw) in active {
+            let width = u32::try_from(width).map_err(|_| DurableError::Fenced)?;
+            let held = serde_json::from_value(raw).map_err(json_error)?;
+            if !fits(&owner, width, &held)? {
+                return Ok(None);
+            }
+        }
+        if !fits(&ns.tenant_id, slots, &classes)? {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_value(classes).map_err(json_error)?))
+    }
+
     pub(super) async fn admit_slots(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         owner: &str,
         request: Admission<'_>,
-    ) -> Result<Option<i64>, DurableError> {
+    ) -> Result<Option<(i64, serde_json::Value)>, DurableError> {
         let ns = &self.namespace;
         let config = request.config;
         let pinned:Option<serde_json::Value>=sqlx::query_scalar(
             "select config from orchestration_production where application_id=$1 and runtime_id=$2 for update")
             .bind(&ns.application_id).bind(&ns.runtime_id).fetch_optional(&mut **tx).await.map_err(sql_error)?;
-        if pinned != Some(serde_json::to_value(config).map_err(|_| DurableError::Conflict)?) {
+        if pinned != Some(config.pinned(request.runtime)?) {
             return Err(DurableError::Fenced);
         }
         let restored;
@@ -209,18 +312,15 @@ impl PostgresAtomicDurableStore {
             .checked_sub(budget.active_concurrency)
             .filter(|n| *n > 0)
             .ok_or(DurableError::Conflict)?;
-        let slots = if request.parallel {
-            u64::from(width)
-        } else {
-            1
-        };
+        let slots = if request.parallel { width } else { 1 };
         let usage = self.usage(tx, owner, true).await?;
         if usage.owner_runs >= u64::from(config.worker_count)
-            || usage.global_slots + slots > u64::from(config.max_global_concurrency)
-            || usage.tenant_slots + slots > u64::from(config.max_tenant_concurrency)
+            || usage.global_slots + u64::from(slots) > u64::from(config.max_global_concurrency)
+            || usage.tenant_slots + u64::from(slots) > u64::from(config.max_tenant_concurrency)
         {
             return Ok(None);
         }
-        Ok(Some(slots as i64))
+        let classes = self.reserve_classes(tx, request.runtime, slots).await?;
+        Ok(classes.map(|classes| (i64::from(slots), classes)))
     }
 }
