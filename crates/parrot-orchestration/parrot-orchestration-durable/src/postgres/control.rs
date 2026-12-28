@@ -203,7 +203,9 @@ impl PostgresAtomicDurableStore {
         while let Some((id, start)) = queue.pop_front() {
             self.lock_related_run(tx, &id).await?;
             let saved=sqlx::query(
-                "select checkpoint, checkpoint_version, fencing_token from orchestration_runs where application_id=$1 and runtime_id=$2
+                "select checkpoint, checkpoint_version, fencing_token,
+                   (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri
+                   from orchestration_runs where application_id=$1 and runtime_id=$2
                    and tenant_id=$3 and run_id=$4 for update")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&id)
                 .fetch_optional(&mut **tx).await.map_err(sql_error)?;

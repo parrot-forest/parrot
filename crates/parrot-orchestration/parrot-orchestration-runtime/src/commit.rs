@@ -13,10 +13,44 @@ pub trait OutboxProjection: Send + Sync {
 }
 
 impl InlineRuntime {
+    /// Reconstruct the configured delivery intents without dispatching them.
+    /// Callers must first validate the tenant and the committed event source.
+    pub fn project_outbox_event(
+        &self,
+        tenant: &str,
+        event: &OrchestrationEvent,
+    ) -> Result<Vec<OutboxRecord>, RuntimeError> {
+        let Some(projection) = &self.outbox_projection else {
+            return Ok(Vec::new());
+        };
+        checked_projection(projection.as_ref(), tenant, event)
+    }
+
     pub fn with_outbox_projection(mut self, projection: Arc<dyn OutboxProjection>) -> Self {
         self.outbox_projection = Some(projection);
         self
     }
+}
+
+fn checked_projection(
+    projection: &dyn OutboxProjection,
+    tenant: &str,
+    event: &OrchestrationEvent,
+) -> Result<Vec<OutboxRecord>, RuntimeError> {
+    let records = projection.project(tenant, event)?;
+    if records.iter().any(|intent| {
+        tenant.trim().is_empty()
+            || intent.tenant_id != tenant
+            || intent.outbox_id.trim().is_empty()
+            || intent.operation_id.trim().is_empty()
+            || intent.delivered
+            || intent.attempts != 0
+    }) {
+        return Err(RuntimeError::InvalidInput(
+            "invalid runtime outbox intent".into(),
+        ));
+    }
+    Ok(records)
 }
 
 pub(super) struct RunEvents {
@@ -114,20 +148,7 @@ impl CheckpointWriter {
                 .map(|a| a.context.tenant_id.as_str())
                 .unwrap_or_default();
             for event in suffix {
-                for intent in projector.project(tenant, event)? {
-                    if tenant.trim().is_empty()
-                        || intent.tenant_id != tenant
-                        || intent.outbox_id.trim().is_empty()
-                        || intent.operation_id.trim().is_empty()
-                        || intent.delivered
-                        || intent.attempts != 0
-                    {
-                        return Err(RuntimeError::InvalidInput(
-                            "invalid runtime outbox intent".into(),
-                        ));
-                    }
-                    effects.push(intent);
-                }
+                effects.extend(checked_projection(projector.as_ref(), tenant, event)?);
             }
         }
         let events = checkpoint.events[offset..].to_vec();

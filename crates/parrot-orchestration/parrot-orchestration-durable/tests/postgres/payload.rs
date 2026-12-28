@@ -1,5 +1,101 @@
 use super::*;
 use parrot_orchestration_durable::postgres::PayloadArchiveReport;
+
+#[tokio::test]
+async fn legacy_effect_migration_is_atomic_and_starts_a_fresh_clock() {
+    let Some(mut c) = setup(2).await else { return };
+    age_run(&c.db).await;
+    let id = &c
+        .cp
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::RunCompleted)
+        .unwrap()
+        .event_id;
+    let v = c.cp.checkpoint_version;
+    change(&c.db,"update orchestration_outbox set delivered=outbox_id='notice-0',source_run_id=null,delivered_at=null where application_id=$1").await;
+    assert!(c.owner.migrate_confirmed_effects(RUN, v, id).await.is_err());
+    change(&c.db,"update orchestration_outbox set delivered=true,payload=jsonb_set(payload,'{value}',to_jsonb('different'::text))
+        where application_id=$1 and outbox_id='notice-1'").await;
+    assert!(c.owner.migrate_confirmed_effects(RUN, v, id).await.is_err());
+    let untouched: i64 = sqlx::query_scalar(
+        "select count(*) from orchestration_outbox where application_id=$1
+        and source_run_id is null and delivered_at is null",
+    )
+    .bind(&c.db.namespace().application_id)
+    .fetch_one(c.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(untouched, 2);
+    change(&c.db,"update orchestration_outbox set payload=jsonb_set(payload,'{value}',to_jsonb('invoice-1'::text))
+        where application_id=$1 and outbox_id='notice-1'").await;
+    assert!(c
+        .owner
+        .migrate_confirmed_effects(RUN, v + 1, id)
+        .await
+        .is_err());
+    assert!(c
+        .owner
+        .migrate_confirmed_effects(RUN, v, "other")
+        .await
+        .is_err());
+    let (a, b) = tokio::join!(
+        c.owner.migrate_confirmed_effects(RUN, v, id),
+        c.owner.migrate_confirmed_effects(RUN, v, id)
+    );
+    assert_eq!(a.unwrap() + b.unwrap(), 2);
+    assert_eq!(
+        c.owner.archive_payloads_page().await.unwrap(),
+        PayloadArchiveReport::default()
+    );
+    age_effects(&c.db).await;
+    assert_eq!(
+        c.owner.migrate_confirmed_effects(RUN, v, id).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        c.owner.archive_payloads_page().await.unwrap(),
+        PayloadArchiveReport {
+            checkpoints: 1,
+            effects: 2
+        }
+    );
+    let db = reader(&c);
+    for record in c.effects {
+        db.enqueue(record).await.unwrap()
+    }
+    assert!(db.pending(TENANT, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn old_outbox_store_cannot_replay_after_relocation() {
+    let Some(mut c) = setup(1).await else { return };
+    age_run(&c.db).await;
+    OutboxStore::ack(&c.db, &c.effects[0].outbox_id)
+        .await
+        .unwrap();
+    age_effects(&c.db).await;
+    assert_eq!(c.owner.archive_payloads_page().await.unwrap().effects, 1);
+    let stale = reader(&c);
+    stale.enqueue(c.effects[0].clone()).await.unwrap();
+    c.owner.restore_archived_run(RUN).await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let archive = Arc::new(FileEventArchive::new("archive://replacement", dir.path()).unwrap());
+    let mut moved = policy();
+    moved.archive_uri = Some("archive://replacement".into());
+    c.owner
+        .revise_retention("move", 1, moved.clone(), archive.clone())
+        .await
+        .unwrap();
+    c.owner.archive_completed_page().await.unwrap();
+    assert_eq!(c.owner.archive_payloads_page().await.unwrap().effects, 1);
+    assert!(stale.enqueue(c.effects[0].clone()).await.is_err());
+    c.db.with_event_archive(moved, archive)
+        .unwrap()
+        .enqueue(c.effects[0].clone())
+        .await
+        .unwrap();
+}
 #[tokio::test]
 async fn restore_rolls_back_on_missing_effect_and_preserves_delivery() {
     let Some(mut c) = setup(2).await else { return };

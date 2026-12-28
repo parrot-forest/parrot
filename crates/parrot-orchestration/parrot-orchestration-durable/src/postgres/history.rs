@@ -64,7 +64,7 @@ impl History {
         }
         Ok(())
     }
-    fn new(events: &[OrchestrationEvent]) -> Result<Self, DurableError> {
+    pub(super) fn new(events: &[OrchestrationEvent]) -> Result<Self, DurableError> {
         let mut digest = Sha256::new();
         write_events(&mut digest, events)?;
         Ok(Self {
@@ -367,9 +367,10 @@ impl PostgresAtomicDurableStore {
         let policy = &binding.policy;
         let age: i64=sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()-r.updated_at)/86400)::bigint
             from orchestration_runs r join orchestration_event_retention p using(application_id,runtime_id,tenant_id)
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and p.policy=$5 for share of p")
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and p.policy=$5 and p.revision=$6 for share of p")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run)
             .bind(serde_json::to_value(policy).map_err(json_error)?)
+            .bind(binding.revision)
             .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
         let mut report = ArchiveReport::default();
         if !restore && age < i64::from(policy.event_days) {
@@ -525,20 +526,21 @@ impl PostgresAtomicDurableStore {
                 let pointer: Archived = serde_json::from_value(raw).map_err(json_error)?;
                 let first = pointer.segment_v1;
                 if segment.as_ref().is_none_or(|(s, _)| s.segment_v1 != first) {
-                    let (size,body,digest):(i32,Vec<u8>,Vec<u8>)=sqlx::query_as(
-                        "select event_count,body,digest from orchestration_event_segments
+                    let segment_row=sqlx::query(
+                        "select event_count,body,digest,
+                        (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri
+                        from orchestration_event_segments
                         where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and start_sequence=$5")
                         .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(first)
                         .fetch_optional(&self.pool).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
+                    let size: i32 = segment_row.try_get("event_count").map_err(sql_error)?;
+                    let body: Vec<u8> = segment_row.try_get("body").map_err(sql_error)?;
+                    let digest: Vec<u8> = segment_row.try_get("digest").map_err(sql_error)?;
                     if digest != pointer.sha256 {
                         return Err(DurableError::Conflict);
                     }
                     let body = if body.is_empty() {
-                        self.archive
-                            .as_ref()
-                            .ok_or_else(|| {
-                                DurableError::Store("external event archive required".into())
-                            })?
+                        self.reader_binding(&segment_row)?
                             .read(ns, run, first, pointer.sha256)
                             .await?
                     } else {

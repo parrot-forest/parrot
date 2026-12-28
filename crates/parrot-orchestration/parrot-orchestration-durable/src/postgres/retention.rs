@@ -140,6 +140,7 @@ impl EventArchive for FileEventArchive {
 #[derive(Clone)]
 pub(super) struct Binding {
     pub(super) policy: RetentionPolicy,
+    pub(super) revision: i64,
     backend: Arc<dyn EventArchive>,
 }
 
@@ -161,10 +162,14 @@ impl Binding {
         {
             return Err(DurableError::Conflict);
         }
-        Ok(Self { policy, backend })
+        Ok(Self {
+            policy,
+            backend,
+            revision: 0,
+        })
     }
     pub(super) async fn pin(
-        &self,
+        &mut self,
         pool: &PgPool,
         app: &str,
         runtime: &str,
@@ -183,21 +188,21 @@ impl Binding {
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
-        let matches: bool = sqlx::query_scalar(
-            "select policy=$4 from orchestration_event_retention
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 for share",
+        let revision: i64 = sqlx::query_scalar(
+            "select revision from orchestration_event_retention
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and policy=$4 for share",
         )
         .bind(app)
         .bind(runtime)
         .bind(tenant)
         .bind(&policy)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(sql_error)?;
-        if !matches {
-            return Err(DurableError::Conflict);
-        }
-        tx.commit().await.map_err(sql_error)
+        .map_err(sql_error)?
+        .ok_or(DurableError::Conflict)?;
+        tx.commit().await.map_err(sql_error)?;
+        self.revision = revision;
+        Ok(())
     }
     fn key(&self, ns: &DurableNamespace, run: &str, first: i64, digest: [u8; 32]) -> [u8; 32] {
         Sha256::digest(
@@ -264,6 +269,15 @@ impl Binding {
 }
 
 impl PostgresAtomicDurableStore {
+    pub(super) fn reader_binding(&self, row: &PgRow) -> Result<&Binding, DurableError> {
+        let binding = self.archive.as_ref().ok_or(DurableError::Conflict)?;
+        let uri: Option<String> = row.try_get("archive_uri").map_err(sql_error)?;
+        if uri != binding.policy.archive_uri {
+            return Err(DurableError::Conflict);
+        }
+        Ok(binding)
+    }
+
     /// Configure a reader for the same logical archive as the tenant supervisor.
     /// This never enables deletion or changes the persisted policy.
     pub fn with_event_archive(

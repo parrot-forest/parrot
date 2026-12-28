@@ -41,7 +41,9 @@ pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
 mod start_queue;
 mod supervisor;
 pub use start_queue::{StartState, StartTicket};
-pub use supervisor::{PostgresRunSupervisor, RecoveryReport, RecoveryStatus, SupervisorPolicy};
+pub use supervisor::{
+    PostgresRunSupervisor, RecoveryReport, RecoveryStatus, RetentionChange, SupervisorPolicy,
+};
 mod worker;
 pub use worker::{
     DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
@@ -118,7 +120,16 @@ create table if not exists orchestration_event_segments (
 create table if not exists orchestration_event_retention (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   policy jsonb not null,
+  revision bigint not null default 1 check(revision>0),
   primary key(application_id,runtime_id,tenant_id)
+);
+create table if not exists orchestration_retention_changes (
+  application_id text not null, runtime_id text not null, tenant_id text not null,
+  change_id text not null, revision bigint not null check(revision>1),
+  previous jsonb not null, policy jsonb not null, owner text not null,
+  committed_at timestamptz not null default clock_timestamp(),
+  primary key(application_id,runtime_id,tenant_id,change_id),
+  unique(application_id,runtime_id,tenant_id,revision)
 );
 create table if not exists orchestration_outbox (
   application_id text not null,
@@ -220,6 +231,10 @@ create table if not exists orchestration_inbox (
 -- DDL before it can deadlock a workflow writer holding inbox and command rows.
 do $upgrade$
 begin
+    if not exists(select from pg_catalog.pg_attribute where attrelid='orchestration_event_retention'::regclass
+        and attname='revision' and not attisdropped) then
+        alter table orchestration_event_retention add column revision bigint not null default 1 check(revision>0);
+    end if;
     if not exists(select from pg_catalog.pg_attribute where attrelid='orchestration_outbox'::regclass
         and attname='source_run_id' and not attisdropped) then
         alter table orchestration_outbox add column source_run_id text;
@@ -609,7 +624,8 @@ impl PostgresAtomicDurableStore {
     async fn load_row(&self, run_id: &str) -> Result<Option<PgRow>, DurableError> {
         self.check_run(run_id)?;
         sqlx::query(
-            "select checkpoint_version, fencing_token, checkpoint
+            "select checkpoint_version, fencing_token, checkpoint,
+             (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri
              from orchestration_runs
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4",
         )
@@ -687,7 +703,8 @@ impl PostgresAtomicDurableStore {
         // Use a new READ COMMITTED snapshot after the unique index has
         // waited for a competing insertion. Replays never reset delivery.
         let row = sqlx::query(
-            "select payload = $6 as same, payload, source_run_id, delivered from orchestration_outbox
+            "select payload = $6 as same, payload, source_run_id, delivered,
+             (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri from orchestration_outbox
              where application_id=$1 and runtime_id=$2 and tenant_id=$3 and outbox_id=$4
              and operation_id=$5
              for share",

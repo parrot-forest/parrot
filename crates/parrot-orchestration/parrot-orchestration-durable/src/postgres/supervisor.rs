@@ -5,7 +5,9 @@ use parrot_orchestration_runtime::{
     CancellationHandle, CheckpointStatus, InlineRuntime, RunContextOverrides, RuntimeError,
 };
 use std::{sync::Arc, time::Duration};
+mod maintenance;
 mod queued;
+pub use maintenance::RetentionChange;
 
 #[derive(Clone, Debug)]
 pub struct SupervisorPolicy {
@@ -143,7 +145,7 @@ impl PostgresRunSupervisor {
             .validate_production(&self.tenant)
             .await
             .map_err(|e| DurableError::Store(e.to_string()))?;
-        let binding = retention::Binding::new(policy, archive)?;
+        let mut binding = retention::Binding::new(policy, archive)?;
         binding
             .pin(
                 &self.pool,

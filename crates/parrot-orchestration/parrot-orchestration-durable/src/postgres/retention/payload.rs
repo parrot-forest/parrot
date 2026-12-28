@@ -66,7 +66,7 @@ impl PostgresAtomicDurableStore {
             return Ok(raw);
         }
         let marker: ArchivedCheckpoint = serde_json::from_value(raw).map_err(json_error)?;
-        let binding = self.archive.as_ref().ok_or(DurableError::Conflict)?;
+        let binding = self.reader_binding(row)?;
         let version: i64 = row.try_get("checkpoint_version").map_err(sql_error)?;
         let fence: i64 = row.try_get("fencing_token").map_err(sql_error)?;
         if marker.run_id != run {
@@ -104,7 +104,7 @@ impl PostgresAtomicDurableStore {
         let raw: Value = row.try_get("payload").map_err(sql_error)?;
         let marker: ArchivedEffect =
             serde_json::from_value(raw).map_err(|_| DurableError::Conflict)?;
-        let binding = self.archive.as_ref().ok_or(DurableError::Conflict)?;
+        let binding = self.reader_binding(row)?;
         let source: String = row.try_get("source_run_id").map_err(sql_error)?;
         if !row.try_get::<bool, _>("delivered").map_err(sql_error)? {
             return Err(DurableError::Conflict);
@@ -140,7 +140,8 @@ impl PostgresAtomicDurableStore {
         let binding = self.archive.as_ref().ok_or(DurableError::Conflict)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, run).await?;
-        let row=sqlx::query("select r.checkpoint,r.checkpoint_version,r.fencing_token
+        let row=sqlx::query("select r.checkpoint,r.checkpoint_version,r.fencing_token,
+            (select policy->>'archive_uri' from orchestration_event_retention where application_id=$1 and runtime_id=$2 and tenant_id=$3) as archive_uri
             from orchestration_runs r join orchestration_production p using(application_id,runtime_id)
             join orchestration_leases l on l.application_id=r.application_id and l.runtime_id=r.runtime_id
               and l.tenant_id=r.tenant_id and l.lease_key=$5||r.run_id
