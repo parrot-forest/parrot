@@ -387,16 +387,30 @@ impl PostgresRunSupervisor {
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
                 )
             {
-                if let Some((source, timeout)) = &self.receipt_lookup {
+                let lookup = match &self.receipt_lookup {
+                    Some(config) => match self.runtime.has_ready_receipt(&cp).await {
+                        Ok(true) => None,
+                        Ok(false) => Some(config),
+                        Err(error) => return RecoveryStatus::Runtime(error),
+                    },
+                    None => None,
+                };
+                let mut lookup_error = None;
+                if let Some((source, timeout)) = lookup {
                     let workflow = match PostgresWorkflowStore::new((*db).clone()) {
                         Ok(store) => store.with_schemas(self.runtime.schema_registry()),
                         Err(error) => return RecoveryStatus::Storage(error),
                     };
+                    let limit = cp
+                        .admission
+                        .as_ref()
+                        .map_or(1, |a| a.budget.max_concurrency);
                     if let Err(error) = workflow
-                        .reconcile_external_receipts(source.as_ref(), *timeout, stop)
+                        .lookup_receipts(source.as_ref(), *timeout, stop, Some(limit))
                         .await
                     {
-                        return RecoveryStatus::Storage(error);
+                        // A sibling may have completed while this lookup failed.
+                        lookup_error = Some(error);
                     }
                     if stop.is_cancelled() {
                         return RecoveryStatus::Stopped;
@@ -414,7 +428,9 @@ impl PostgresRunSupervisor {
                     .await
                 {
                     Ok(Some(result)) => outcome(Ok(result)),
-                    Ok(None) => RecoveryStatus::Superseded,
+                    Ok(None) => {
+                        lookup_error.map_or(RecoveryStatus::Superseded, RecoveryStatus::Storage)
+                    }
                     Err(error) => outcome(Err(error)),
                 };
             }

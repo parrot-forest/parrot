@@ -359,6 +359,19 @@ impl PostgresWorkflowStore {
         timeout: std::time::Duration,
         stop: &CancellationHandle,
     ) -> Result<Vec<SubflowRecord>, DurableError> {
+        self.lookup_receipts(source, timeout, stop, None).await
+    }
+
+    /// A leased supervisor needs one complete proof per checkpoint advance.
+    /// Only read-only lookups overlap. All writes remain serialized.
+    pub(in crate::postgres) async fn lookup_receipts(
+        &self,
+        source: &dyn ExternalReceiptLookup,
+        timeout: std::time::Duration,
+        stop: &CancellationHandle,
+        until_ready: Option<u32>,
+    ) -> Result<Vec<SubflowRecord>, DurableError> {
+        use futures::StreamExt;
         if timeout.is_zero() {
             return Err(DurableError::Conflict);
         }
@@ -366,24 +379,48 @@ impl PostgresWorkflowStore {
         if stop.is_cancelled() {
             return Ok(finished);
         }
-        for query in self.missing_external_receipts().await? {
-            let reply = tokio::select! {
+        let width = until_ready.unwrap_or(1).clamp(1, 8) as usize;
+        let queries = self.missing_external_receipts().await?;
+        let mut lookups = futures::stream::iter(queries)
+            .map(|query| async move {
+                let response = tokio::time::timeout(timeout, source.lookup(&query))
+                    .await
+                    .unwrap_or_else(|_| Err(DurableError::Store("receipt lookup timeout".into())));
+                (query, response)
+            })
+            .buffer_unordered(width);
+        let mut first_error = None;
+        loop {
+            let next = tokio::select! {
                 biased;
-                _=stop.cancelled()=>break,
-                response=tokio::time::timeout(timeout,source.lookup(&query))=>response.map_err(|_|DurableError::Store("receipt lookup timeout".into()))??,
+                _ = stop.cancelled() => break,
+                next = lookups.next() => next,
             };
-            let Some(reply) = reply else { continue };
+            let Some((query, reply)) = next else { break };
             if stop.is_cancelled() {
                 break;
             }
-            if reply.statement.query != query {
-                return Err(DurableError::Conflict);
-            }
-            let record = self.accept_signed_external_receipt(reply).await?;
-            if record.status != SubflowStatus::Running {
-                finished.push(record);
+            let result = match reply {
+                Ok(None) => continue,
+                Ok(Some(receipt)) if receipt.statement.query == query => {
+                    self.accept_signed_external_receipt(receipt).await
+                }
+                Ok(Some(_)) => Err(DurableError::Conflict),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(record) if record.status != SubflowStatus::Running => {
+                    finished.push(record);
+                    if until_ready.is_some() {
+                        return Ok(finished);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(finished)
+        first_error.map_or(Ok(finished), Err)
     }
 }

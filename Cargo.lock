@@ -2472,6 +2472,7 @@ name = "parrot-orchestration-durable"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "futures",
  "libc",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",

@@ -213,6 +213,199 @@ struct Source {
     rotate: Option<Workflow>,
     stall: bool,
 }
+
+struct PartiallyAvailable {
+    stalled: String,
+    calls: Mutex<Vec<String>>,
+    pending: tokio::sync::Semaphore,
+    reject_first: bool,
+}
+
+#[async_trait::async_trait]
+impl ExternalReceiptLookup for PartiallyAvailable {
+    async fn lookup(&self, query: &Query) -> Result<Option<Signed>, DurableError> {
+        assert_eq!(query.role, Role::Charge);
+        self.calls
+            .lock()
+            .unwrap()
+            .push(query.key.child_run_id.clone());
+        if query.key.child_run_id == self.stalled {
+            if self.reject_first {
+                return Err(DurableError::Store("receipt service unavailable".into()));
+            }
+            let _guard = self.pending.try_acquire().unwrap();
+            return std::future::pending().await;
+        }
+        if !self.reject_first {
+            assert_eq!(
+                self.pending.available_permits(),
+                0,
+                "first lookup must still be pending"
+            );
+        }
+        Ok(Some(signed(query, 2)))
+    }
+}
+
+#[tokio::test]
+async fn committed_sibling_precedes_any_external_lookup() {
+    sibling_progress(true, false).await
+}
+
+#[tokio::test]
+async fn stalled_first_receipt_cannot_starve_later_child() {
+    sibling_progress(false, false).await
+}
+
+#[tokio::test]
+async fn rejected_first_receipt_cannot_starve_later_child() {
+    sibling_progress(false, true).await
+}
+
+async fn sibling_progress(prepaid: bool, reject_first: bool) {
+    let Some(base) = store().await else { return };
+    let writer = Workflow::new(base.clone()).unwrap();
+    let mut spec = review();
+    spec.kind = SUBFLOW.into();
+    spec.id = "left".into();
+    let mut graph = flow(spec.clone());
+    graph.output_schema.kind = SchemaKind::Any;
+    spec.id = "right".into();
+    graph.nodes.push(spec);
+    for node in &graph.nodes {
+        writer
+            .register_signed_external_subflow(
+                &node.id,
+                0,
+                Keys {
+                    result: public(1),
+                    charge: public(2),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let runtime = InlineRuntime::new(
+        &base.namespace().application_id,
+        "runtime",
+        graph,
+        NodeRegistry::default().with_executor(SUBFLOW, Arc::new(child_node(writer.clone()))),
+    )
+    .unwrap();
+    let owner = || {
+        PostgresRunSupervisor::new(
+            base.pool().clone(),
+            "tenant-a",
+            runtime.clone(),
+            SupervisorPolicy {
+                owner: uuid::Uuid::new_v4().to_string(),
+                lease_ms: 3000,
+                poll_ms: 20,
+                page_size: 5,
+                parallel: true,
+            },
+        )
+        .unwrap()
+    };
+    let stop = CancellationHandle::new();
+    let started = owner()
+        .start(
+            "run-1",
+            OrchestrationValue::text("order"),
+            BudgetSnapshot {
+                max_concurrency: 2,
+                max_external_calls: 8,
+                max_cost_micros: 400,
+                max_bytes: 200,
+                ..BudgetSnapshot::new(24, 60_000)
+            },
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            started,
+            RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+        ),
+        "{started:?}"
+    );
+    let queries = writer.missing_external_receipts().await.unwrap();
+    assert_eq!(queries.len(), 4);
+    for q in queries.iter().filter(|q| q.role == Role::Result) {
+        writer
+            .accept_signed_external_receipt(signed(q, 1))
+            .await
+            .unwrap();
+    }
+    let bills = writer.missing_external_receipts().await.unwrap();
+    assert_eq!(bills.len(), 2);
+    if prepaid {
+        writer
+            .accept_signed_external_receipt(signed(&bills[1], 2))
+            .await
+            .unwrap();
+    }
+    let stalled = bills[0].key.child_run_id.clone();
+    let service = Arc::new(PartiallyAvailable {
+        stalled,
+        calls: Default::default(),
+        pending: tokio::sync::Semaphore::new(1),
+        reject_first,
+    });
+    let mut supervisor = owner()
+        .with_external_receipt_lookup(service.clone(), Duration::from_secs(3))
+        .unwrap();
+    let reports = supervisor.recover_page(&stop).await.unwrap();
+    assert_eq!(
+        service.pending.available_permits(),
+        1,
+        "outstanding query not released"
+    );
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 1, "{reports:?}");
+    assert_eq!(
+        cp.active_nodes[0].context.step_id,
+        bills[0].key.parent_step_id
+    );
+    if prepaid {
+        assert!(service.calls.lock().unwrap().is_empty());
+    } else {
+        assert!(service
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&bills[1].key.child_run_id));
+    }
+    assert_eq!(
+        writer.missing_external_receipts().await.unwrap(),
+        [bills[0].clone()]
+    );
+    writer
+        .accept_signed_external_receipt(signed(&bills[0], 2))
+        .await
+        .unwrap();
+    let reports = owner().recover_page(&stop).await.unwrap();
+    assert!(
+        matches!(&reports[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))),
+        "{reports:?}"
+    );
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    let budget = cp.admission.unwrap().budget;
+    assert_eq!(
+        (
+            cp.steps,
+            budget.consumed_external_calls,
+            budget.consumed_bytes,
+            budget.consumed_cost_micros
+        ),
+        (6, 2, 46, 80)
+    );
+}
 #[async_trait::async_trait]
 impl ExternalReceiptLookup for Source {
     async fn lookup(&self, query: &Query) -> Result<Option<Signed>, DurableError> {
