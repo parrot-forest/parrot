@@ -11,9 +11,11 @@ extern crate tokio_orchestration as tokio;
 
 mod command_journal;
 mod resources;
+mod retry;
 pub use parrot_orchestration_core::ResourceCost;
 pub use resources::RunAdmission;
 use resources::{RunBudget, WaveBudget};
+use retry::Attempt;
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -407,6 +409,11 @@ pub struct ActiveNode {
 pub enum ActiveNodeOutcome {
     #[default]
     InFlight,
+    RetryScheduled {
+        code: String,
+        scheduled_unix_ms: u64,
+        due_unix_ms: u64,
+    },
     Waiting {
         wait: WaitHandle,
     },
@@ -2310,7 +2317,7 @@ where
                     operation_id: active_operation,
                     ..
                 } => active_operation == &operation_id,
-                ActiveNodeOutcome::InFlight => false,
+                ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. } => false,
             });
         if expected.as_deref() != Some(operation_id.as_str()) && !active_match {
             let _ = self.idempotency.release_lease(&lease).await;
@@ -4909,6 +4916,7 @@ impl InlineRuntime {
                         operation_id: active_operation,
                         ..
                     } => active_operation == &operation_id,
+                    ActiveNodeOutcome::RetryScheduled { .. } => false,
                     ActiveNodeOutcome::InFlight => {
                         initial_checkpoint.as_ref().is_some_and(|checkpoint| {
                             matches!(
@@ -5033,7 +5041,7 @@ impl InlineRuntime {
                             reason: reason.clone(),
                         },
                     )),
-                    ActiveNodeOutcome::InFlight => None,
+                    ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. } => None,
                 })
                 .ok_or_else(|| RuntimeError::NodeFailed {
                     node: run_id.clone(),
@@ -5119,14 +5127,20 @@ impl InlineRuntime {
                     };
                 }
                 let mut retry = Vec::new();
+                let mut causes = Vec::new();
                 let mut indices = Vec::new();
                 for (i, entry) in outcomes.iter().enumerate() {
                     if let Ok((node, ctx, NodeOutcome::Failed(failure), executor)) = entry {
-                        if failure.retryable && ctx.attempt < node.max_attempts {
-                            let mut next = ctx.clone();
-                            next.attempt += 1;
+                        if failure.retryable
+                            && node.retry_policy()?.permits(
+                                ctx.attempt,
+                                node.max_attempts,
+                                &failure.code,
+                            )
+                        {
                             indices.push(i);
-                            retry.push((node.clone(), executor.clone(), next));
+                            causes.push(failure.code.clone());
+                            retry.push((node.clone(), executor.clone(), ctx.clone()));
                         }
                     }
                 }
@@ -5139,7 +5153,14 @@ impl InlineRuntime {
                         staged_steps: Vec::new(),
                     };
                     let results = self
-                        .execute_batch(&retry, cancellation, deadline, &mut budget)
+                        .execute_batch(
+                            &retry,
+                            cancellation,
+                            deadline,
+                            &mut budget,
+                            &mut events,
+                            &causes,
+                        )
                         .await?;
                     for (index, result) in indices.into_iter().zip(results) {
                         outcomes[index] = result;
@@ -5456,8 +5477,15 @@ impl InlineRuntime {
                 let mut outcomes = Vec::with_capacity(jobs.len());
                 for batch in jobs.chunks(width) {
                     outcomes.extend(
-                        self.execute_batch(batch, cancellation, deadline, &mut budget)
-                            .await?,
+                        self.execute_batch(
+                            batch,
+                            cancellation,
+                            deadline,
+                            &mut budget,
+                            &mut events,
+                            &[],
+                        )
+                        .await?,
                     );
                 }
                 checkpoint_revision = budget.revision;
@@ -5906,8 +5934,12 @@ impl InlineRuntime {
         let mut steps = BTreeSet::new();
         for (id, active) in node_ids.iter().zip(&cp.active_nodes) {
             let ctx = &active.context;
-            if !matches!(active.outcome, ActiveNodeOutcome::InFlight)
-                || id != &active.node.id
+            if !matches!(
+                active.outcome,
+                ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. }
+            ) || id != &active.node.id
+                || ctx.attempt == 0
+                || ctx.attempt > active.node.max_attempts
                 || id != &ctx.node_id
                 || ctx.application_id != self.application_id
                 || ctx.runtime_id != self.runtime_id
@@ -5926,13 +5958,17 @@ impl InlineRuntime {
                 .registry
                 .get(&active.node.kind)
                 .ok_or_else(|| RuntimeError::MissingExecutor(active.node.kind.clone()))?;
-            let outcome = match self.dispatcher.recover(cp, active).await? {
-                Some(receipt) => receipt,
-                None if self.dispatcher.local_receipts() => executor
-                    .recover_attempt(&active.node, ctx)
-                    .await?
-                    .ok_or_else(unknown)?,
-                None => return Err(unknown()),
+            let outcome = if let Some(failure) = retry::scheduled_failure(cp, active)? {
+                failure
+            } else {
+                match self.dispatcher.recover(cp, active).await? {
+                    Some(receipt) => receipt,
+                    None if self.dispatcher.local_receipts() => executor
+                        .recover_attempt(&active.node, ctx)
+                        .await?
+                        .ok_or_else(unknown)?,
+                    None => return Err(unknown()),
+                }
             };
             outcomes.push(Ok((active.node.clone(), ctx.clone(), outcome, executor)));
         }
@@ -5955,25 +5991,70 @@ impl InlineRuntime {
         cancellation: &CancellationHandle,
         deadline: Instant,
         budget: &mut WaveBudget,
+        events: &mut Vec<OrchestrationEvent>,
+        recovered_codes: &[String],
     ) -> Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError> {
         // Reserve before dispatch. A sibling's reservation or retry must never
         // advance the fencing revision under a still-running worker.
-        let mut pending: Vec<usize> = (0..jobs.len()).collect();
+        let mut pending = Vec::new();
         let mut outcomes = Vec::with_capacity(jobs.len());
-        let mut round_offset = 0;
+        let now = Instant::now();
+        for (i, (node, _, ctx)) in jobs.iter().enumerate() {
+            if let Some(code) = recovered_codes.get(i) {
+                match self
+                    .schedule_retry(ctx, node, code, deadline, budget, events)
+                    .await?
+                {
+                    Some(wake) => pending.push((i, ctx.attempt + 1, wake)),
+                    None => outcomes.push((i, Err(RuntimeError::WallTimeExceeded))),
+                }
+            } else {
+                pending.push((i, ctx.attempt, now));
+            }
+        }
         while !pending.is_empty() {
+            let wake = pending
+                .iter()
+                .map(|(_, _, at)| *at)
+                .min()
+                .expect("pending retry");
+            if wake > Instant::now() {
+                tokio_orchestration::select! {
+                    biased;
+                    _=cancellation.cancelled()=>{},
+                    _=tokio_orchestration::time::sleep(wake.saturating_duration_since(Instant::now()))=>{},
+                }
+            }
+            let now = Instant::now();
             let mut round = Vec::with_capacity(pending.len());
-            for index in std::mem::take(&mut pending) {
+            for (index, attempt, at) in std::mem::take(&mut pending) {
                 let (node, base, original) = &jobs[index];
                 if cancellation.is_cancelled() {
                     outcomes.push((index, Err(RuntimeError::Cancelled(original.run_id.clone()))));
                     continue;
                 }
+                if now >= deadline
+                    || (attempt > 1
+                        && node.timeout_ms.is_some_and(|ms| {
+                            Duration::from_millis(ms) > deadline.saturating_duration_since(now)
+                        }))
+                {
+                    outcomes.push((index, Err(RuntimeError::WallTimeExceeded)));
+                    continue;
+                }
+                if at > now {
+                    pending.push((index, attempt, at));
+                    continue;
+                }
                 let mut context = original.clone();
-                context.attempt += round_offset;
+                context.attempt = attempt;
                 let child = base.child_attempt();
                 let delegated = child.is_some();
                 let executor = child.unwrap_or_else(|| base.clone());
+                if let Err(error) = retry::operation(node, &context, executor.as_ref()) {
+                    outcomes.push((index, Err(error)));
+                    continue;
+                }
                 let reservation = resources::for_node(node, executor.reservation(node, &context))
                     .and_then(|mut cost| {
                         if delegated {
@@ -5997,7 +6078,28 @@ impl InlineRuntime {
                     Err(error) => outcomes.push((index, Err(error))),
                 }
             }
+            let mut starts = Vec::new();
+            for (_, _, ctx, _) in &round {
+                if ctx.attempt > 1 {
+                    let event = OrchestrationEvent {
+                        event_id: node_event_id(&ctx.step_id, ctx.attempt, "started"),
+                        run_id: ctx.run_id.clone(),
+                        step_id: Some(ctx.step_id.clone()),
+                        node_id: Some(ctx.node_id.clone()),
+                        kind: EventKind::NodeStarted,
+                        payload: None,
+                    };
+                    if let Some((_, cp)) = &mut budget.durable {
+                        cp.events.push(event.clone());
+                        budget.dirty = true;
+                    }
+                    starts.push(event);
+                }
+            }
             budget.flush().await?;
+            for event in starts {
+                self.record(events, event).await?;
+            }
             let results = join_all(round.iter().map(|(idx, executor, context, _)| {
                 self.dispatch_attempt(&jobs[*idx].0, executor, context, cancellation, deadline)
             }))
@@ -6005,12 +6107,18 @@ impl InlineRuntime {
             for ((index, executor, context, reserved), result) in round.into_iter().zip(results) {
                 let node = &jobs[index].0;
                 let outcome = match result {
-                    Ok(None) => {
-                        pending.push(index);
+                    Ok(Attempt::Continue(code)) => {
+                        match self
+                            .schedule_retry(&context, node, &code, deadline, budget, events)
+                            .await?
+                        {
+                            Some(wake) => pending.push((index, context.attempt + 1, wake)),
+                            None => outcomes.push((index, Err(RuntimeError::WallTimeExceeded))),
+                        }
                         continue;
                     }
                     Err(error) => Err(error),
-                    Ok(Some(value)) => {
+                    Ok(Attempt::Break(value)) => {
                         let settled = if let NodeOutcome::Completed { output, .. } = &value {
                             let used = executor.usage(node, &context, output, reserved);
                             budget.settle(&node.id, reserved, used)
@@ -6022,15 +6130,12 @@ impl InlineRuntime {
                 };
                 outcomes.push((index, outcome));
             }
-            if !pending.is_empty() {
-                round_offset += 1;
-            }
         }
         outcomes.sort_by_key(|(index, _)| *index);
         Ok(outcomes.into_iter().map(|(_, v)| v).collect())
     }
 
-    /// None requests a retry in the next round, after all siblings settle.
+    /// Retry decisions are scheduled only after all dispatched siblings settle.
     async fn dispatch_attempt(
         &self,
         node: &NodeSpec,
@@ -6038,11 +6143,12 @@ impl InlineRuntime {
         context: &NodeContext,
         cancellation: &CancellationHandle,
         deadline: Instant,
-    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+    ) -> Result<Attempt, RuntimeError> {
         if cancellation.is_cancelled() {
             return Err(RuntimeError::Cancelled(context.run_id.clone()));
         }
-        let retry = context.attempt < node.max_attempts;
+        let policy = node.retry_policy()?;
+        let retry = |code: &str| policy.permits(context.attempt, node.max_attempts, code);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(RuntimeError::WallTimeExceeded);
@@ -6075,19 +6181,23 @@ impl InlineRuntime {
                 } else {
                     "dispatcher cancelled before operation completion was confirmed"
                 };
-                return Ok(Some(NodeOutcome::Unknown {
+                return Ok(Attempt::Break(NodeOutcome::Unknown {
                     operation_id,
                     reason: reason.into(),
                 }));
             }
         }
         match result {
-            Ok(Some(Ok(NodeOutcome::Failed(f)))) if f.retryable && retry => Ok(None),
-            Ok(Some(Ok(value))) => Ok(Some(value)),
+            Ok(Some(Ok(NodeOutcome::Failed(f)))) if f.retryable && retry(&f.code) => {
+                Ok(Attempt::Continue(f.code))
+            }
+            Ok(Some(Ok(value))) => Ok(Attempt::Break(value)),
             Ok(None) | Ok(Some(Err(NodeError::Cancelled))) => {
                 Err(RuntimeError::Cancelled(context.run_id.clone()))
             }
-            Ok(Some(Err(NodeError::Failed(_)))) if retry => Ok(None),
+            Ok(Some(Err(NodeError::Failed(_)))) if retry("executor_failed") => {
+                Ok(Attempt::Continue("executor_failed".into()))
+            }
             Ok(Some(Err(NodeError::NonRetryable(message)))) => Err(RuntimeError::NodeFailed {
                 node: node.id.clone(),
                 message,
@@ -6097,7 +6207,9 @@ impl InlineRuntime {
                 message: error.to_string(),
             }),
             Err(_) if Instant::now() >= deadline => Err(RuntimeError::WallTimeExceeded),
-            Err(_) if retry && node.timeout_ms.is_some() => Ok(None),
+            Err(_) if retry("timeout") && node.timeout_ms.is_some() => {
+                Ok(Attempt::Continue("timeout".into()))
+            }
             Err(_) => Err(RuntimeError::NodeTimeout {
                 node: node.id.clone(),
             }),
@@ -6382,6 +6494,8 @@ mod tests {
             policies: ExecutionPolicies::default(),
         }
     }
+
+    mod retry_tests;
 
     struct FailingEventStore;
 

@@ -141,7 +141,10 @@ impl WorkflowMigrationRequest {
             || cp.output.is_some()
             || cp.active_nodes.iter().any(|active| {
                 active.context.tenant_id != self.tenant_id
-                    || matches!(active.outcome, ActiveNodeOutcome::InFlight)
+                    || matches!(
+                        active.outcome,
+                        ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. }
+                    )
             })
         {
             return Err(reject(

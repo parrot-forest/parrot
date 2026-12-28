@@ -100,6 +100,8 @@ pub enum FlowError {
     EmptyNodeKind,
     #[error("node {0} must allow at least one attempt")]
     ZeroAttempts(String),
+    #[error("node {node} has invalid retry policy: {reason}")]
+    InvalidRetry { node: String, reason: String },
     #[error("unknown node {0}")]
     UnknownNode(String),
     #[error("duplicate transition {from}->{to}")]
@@ -143,6 +145,7 @@ impl FlowDefinition {
             if node.max_attempts == 0 {
                 return Err(FlowError::ZeroAttempts(node.id.clone()));
             }
+            node.retry_policy()?;
             match &node.execution {
                 ExecutionProfile::TokioTask { pool } if pool.trim().is_empty() => {
                     return Err(FlowError::InvalidExecutionProfile {

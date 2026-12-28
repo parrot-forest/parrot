@@ -24,6 +24,7 @@ pub enum EventKind {
     GraphDeployed,
     CommandClaimed,
     CommandSettled,
+    NodeRetryScheduled,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

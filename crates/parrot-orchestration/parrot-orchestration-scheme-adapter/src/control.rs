@@ -168,17 +168,18 @@ impl SchemeControl {
                     CheckpointStatus::Failed { .. } => RunStatus::Failed,
                     CheckpointStatus::Cancelled => RunStatus::Cancelled,
                 };
-                let keys = cp
-                    .active_nodes
-                    .into_iter()
-                    .filter_map(|n| match n.outcome {
-                        ActiveNodeOutcome::Waiting { wait } => Some(Datum::String(wait.key)),
-                        ActiveNodeOutcome::Unknown { operation_id, .. } => {
-                            Some(Datum::String(operation_id))
-                        }
-                        ActiveNodeOutcome::InFlight => None,
-                    })
-                    .collect();
+                let keys =
+                    cp.active_nodes
+                        .into_iter()
+                        .filter_map(|n| match n.outcome {
+                            ActiveNodeOutcome::Waiting { wait } => Some(Datum::String(wait.key)),
+                            ActiveNodeOutcome::Unknown { operation_id, .. } => {
+                                Some(Datum::String(operation_id))
+                            }
+                            ActiveNodeOutcome::InFlight
+                            | ActiveNodeOutcome::RetryScheduled { .. } => None,
+                        })
+                        .collect();
                 let output = cp
                     .output
                     .as_ref()

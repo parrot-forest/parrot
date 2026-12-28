@@ -748,7 +748,7 @@ pub enum WorkflowError {
     },
     #[error("timer {id} duration_ms exceeds signed integer range")]
     InvalidTimerDuration { id: String },
-    #[error("activity {id} retry max_attempts must be greater than zero")]
+    #[error("activity {id} requires positive attempts and a representable backoff interval")]
     InvalidRetryPolicy { id: String },
     #[error("workflow graph error: {0}")]
     Graph(String),
@@ -826,7 +826,9 @@ impl WorkflowDefinition {
                     field: "name".into(),
                 });
             }
-            if activity.retry_policy.max_attempts == 0 {
+            if activity.retry_policy.max_attempts == 0
+                || activity.retry_policy.backoff_ms > i64::MAX as u64
+            {
                 return Err(WorkflowError::InvalidRetryPolicy {
                     id: activity.id.clone(),
                 });
@@ -891,8 +893,21 @@ impl WorkflowDefinition {
             .map(|node| node.id.clone())
             .collect::<std::collections::BTreeSet<_>>();
         let schema = flow.input_schema.clone();
+        let mut intervals = BTreeMap::new();
+        for activity in &self.activities {
+            let delay = activity.retry_policy.backoff_ms;
+            if delay != 0 {
+                let setting = parrot_orchestration_core::NodeRetryPolicy::fixed(delay)
+                    .metadata()
+                    .map_err(|_| WorkflowError::InvalidRetryPolicy {
+                        id: activity.id.clone(),
+                    })?;
+                intervals.insert(activity.id.clone(), setting);
+            }
+        }
         let mut push = |id: String, kind: &str, config: OrchestrationValue, attempts: u32| {
             if ids.insert(id.clone()) {
+                let metadata = intervals.remove(&id).into_iter().collect();
                 flow.nodes.push(NodeSpec {
                     id,
                     kind: kind.into(),
@@ -904,7 +919,7 @@ impl WorkflowDefinition {
                     timeout_ms: None,
                     max_attempts: attempts.max(1),
                     required_capabilities: Default::default(),
-                    metadata: BTreeMap::new(),
+                    metadata,
                 });
             }
         };

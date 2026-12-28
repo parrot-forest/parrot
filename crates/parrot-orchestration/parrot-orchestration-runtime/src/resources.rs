@@ -201,6 +201,10 @@ impl WaveBudget {
                 self.dirty = true;
                 active.context = ctx.clone();
             }
+            if matches!(active.outcome, ActiveNodeOutcome::RetryScheduled { .. }) {
+                active.outcome = ActiveNodeOutcome::InFlight;
+                self.dirty = true;
+            }
         }
         self.ledger.budget.consumed_bytes = next.consumed_bytes;
         self.ledger.budget.consumed_external_calls = next.consumed_external_calls;

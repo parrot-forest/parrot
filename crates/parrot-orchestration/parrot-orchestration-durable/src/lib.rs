@@ -778,20 +778,9 @@ impl FileAtomicDurableStore {
 }
 
 struct FileLockGuard {
-    path: PathBuf,
-    token: String,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let owned = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|value| serde_json::from_str::<LockRecord>(&value).ok())
-            .is_some_and(|record| record.token == self.token);
-        if owned {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
+    // A stable inode is shared by all contenders. Closing the handle releases
+    // ownership even if the process exited without running destructors.
+    _file: std::fs::File,
 }
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -802,7 +791,6 @@ struct LockRecord {
     expires_unix_ms: u64,
 }
 
-const FILE_LOCK_TTL_MS: u64 = 60_000;
 const FILE_LOCK_GRACE_MS: u64 = 5_000;
 const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 
@@ -831,64 +819,46 @@ impl FileStore {
     ) -> Result<FileLockGuard, FileStoreError> {
         let lock_dir = self.root.join(".locks");
         tokio::fs::create_dir_all(&lock_dir).await?;
-        let path = lock_dir.join(format!(
-            "{}.lock",
-            encode_key(&format!("{namespace}:{key}"))
-        ));
+        let name = encode_key(&format!("{namespace}:{key}"));
+        let path = lock_dir.join(format!("{name}.lck"));
+        let legacy = lock_dir.join(format!("{name}.lock"));
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .await?
+            .into_std()
+            .await;
         for _ in 0..200 {
-            let now = now_unix_ms();
-            match tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .await
-            {
-                Ok(mut file) => {
-                    let token = format!("{}-{now}-{}", std::process::id(), unique_nonce());
-                    let record = LockRecord {
-                        owner_pid: std::process::id(),
-                        token: token.clone(),
-                        created_unix_ms: now,
-                        expires_unix_ms: now.saturating_add(FILE_LOCK_TTL_MS),
-                    };
-                    let bytes = serde_json::to_vec(&record)?;
-                    file.write_all(&bytes).await?;
-                    file.sync_all().await?;
-                    return Ok(FileLockGuard { path, token });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(bytes) = tokio::fs::read(&path).await {
-                        if let Ok(record) = serde_json::from_slice::<LockRecord>(&bytes) {
-                            let stale = record.expires_unix_ms.saturating_add(FILE_LOCK_GRACE_MS)
-                                <= now
-                                && !process_exists(record.owner_pid);
-                            if stale {
-                                // Claim the stale path with an atomic rename
-                                // before removing it. A direct remove can
-                                // race a replacement owner that created a
-                                // fresh lock between the read and deletion.
-                                let reclaim = lock_dir.join(format!(
-                                    ".{}.reclaim-{}-{}",
-                                    encode_key(&format!("{namespace}:{key}")),
-                                    std::process::id(),
-                                    unique_nonce()
-                                ));
-                                match tokio::fs::rename(&path, &reclaim).await {
-                                    Ok(()) => {
-                                        let _ = tokio::fs::remove_file(reclaim).await;
-                                        continue;
-                                    }
-                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                        continue;
-                                    }
-                                    Err(_) => {}
-                                }
+            match file.try_lock() {
+                Ok(()) => {
+                    // Old writers must be drained before migration. Never ignore
+                    // an invalid or live legacy marker, even with an OS lock.
+                    match tokio::fs::read(&legacy).await {
+                        Ok(bytes) => {
+                            let record: LockRecord = serde_json::from_slice(&bytes)?;
+                            if record.expires_unix_ms.saturating_add(FILE_LOCK_GRACE_MS)
+                                > now_unix_ms()
+                                || process_exists(record.owner_pid)
+                            {
+                                return Err(FileStoreError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    "legacy writer lock present",
+                                )));
                             }
+                            tokio::fs::remove_file(&legacy).await?;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
                     }
+                    return Ok(FileLockGuard { _file: file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
-                Err(error) => return Err(error.into()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
         Err(FileStoreError::Io(std::io::Error::new(
@@ -3228,6 +3198,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_lock_is_released_on_process_exit_without_drop() {
+        const DIR: &str = "PARROT_LOCK_CRASH_DIR";
+        if let Some(path) = std::env::var_os(DIR) {
+            let store = FileStore::new(path);
+            let _held = store.acquire_file_lock("run", "key").await.unwrap();
+            std::process::exit(77);
+        }
+        let dir = tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::file_lock_is_released_on_process_exit_without_drop",
+            ])
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(77));
+        FileStore::new(dir.path())
+            .acquire_file_lock("run", "key")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_file_lock_is_reclaimed_without_losing_new_owner() {
         let dir = tempdir().unwrap();
         let store = FileStore::new(dir.path());
@@ -3241,6 +3235,22 @@ mod tests {
             created_unix_ms: now_unix_ms().saturating_sub(120_000),
             expires_unix_ms: now_unix_ms().saturating_sub(60_000),
         };
+        let mut live = stale.clone();
+        live.owner_pid = std::process::id();
+        tokio::fs::write(&path, serde_json::to_vec(&live).unwrap())
+            .await
+            .unwrap();
+        assert!(store
+            .acquire_file_lock("workflow-events", "tenant")
+            .await
+            .is_err());
+        assert!(path.exists());
+        tokio::fs::write(&path, b"{").await.unwrap();
+        assert!(store
+            .acquire_file_lock("workflow-events", "tenant")
+            .await
+            .is_err());
+        assert!(path.exists());
         tokio::fs::write(&path, serde_json::to_vec(&stale).unwrap())
             .await
             .unwrap();
@@ -3249,10 +3259,18 @@ mod tests {
             .acquire_file_lock("workflow-events", "tenant")
             .await
             .unwrap();
-        let current: LockRecord =
-            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-        assert_eq!(current.token, guard.token);
+        assert!(!path.exists());
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lck"))
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         drop(guard);
+        contender.try_lock().unwrap();
         assert!(!path.exists());
     }
 

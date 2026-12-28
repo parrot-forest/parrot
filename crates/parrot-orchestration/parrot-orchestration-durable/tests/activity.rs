@@ -603,3 +603,111 @@ fn heartbeat_limits_expiry_and_deadline_fencing() {
         Err(ActivityError::Expired)
     );
 }
+
+#[tokio::test]
+async fn process_exit_during_backoff_preserves_operation_and_due_time() {
+    use parrot_orchestration_core::{NodeRetryPolicy, SideEffectClass};
+    use parrot_orchestration_runtime::ActiveNodeOutcome;
+    const DIR: &str = "PARROT_BACKOFF_CRASH_DIR";
+    let root = tempfile::tempdir().unwrap();
+    let child_dir = std::env::var_os(DIR);
+    let dir = child_dir
+        .as_deref()
+        .map(std::path::Path::new)
+        .unwrap_or(root.path());
+    let payment = Arc::new(Payment::default());
+    let store = Arc::new(FileActivityStore::new(dir));
+    let cp = Arc::new(FileCheckpointStore::new(dir));
+    let (base, activity) = runtime(
+        store.clone(),
+        payment.clone(),
+        "local",
+        5000,
+        ActivityEffect::Idempotent,
+    );
+    let mut flow = base.flow().clone();
+    flow.nodes[0] = flow.nodes[0]
+        .clone()
+        .with_retry_policy(NodeRetryPolicy {
+            effect: Some(SideEffectClass::Idempotent),
+            retry_budget: Some(1),
+            ..NodeRetryPolicy::fixed(500)
+        })
+        .unwrap();
+    let rt = InlineRuntime::new("billing", "shared", flow, workflow_registry(activity)).unwrap();
+    let cancel = CancellationHandle::new();
+    if child_dir.is_some() {
+        let crash = async {
+            loop {
+                if let Some(saved) = cp.load("retry").await.unwrap() {
+                    if saved
+                        .active_nodes
+                        .iter()
+                        .any(|n| matches!(n.outcome, ActiveNodeOutcome::RetryScheduled { .. }))
+                    {
+                        std::process::exit(76);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _=crash=>unreachable!(),
+            result=run(&rt,cp.clone(),"retry",&cancel)=>panic!("missed backoff {result:?}"),
+        }
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_during_backoff_preserves_operation_and_due_time",
+            "--nocapture",
+        ])
+        .env(DIR, dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(76),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let saved = cp.load("retry").await.unwrap().unwrap();
+    assert_eq!(
+        saved
+            .admission
+            .as_ref()
+            .unwrap()
+            .budget
+            .consumed_external_calls,
+        1
+    );
+    let active = &saved.active_nodes[0];
+    let key = HeartbeatActivity::key(&active.context);
+    let first = store.load_activity(&key).await.unwrap().unwrap();
+    let ActiveNodeOutcome::RetryScheduled { due_unix_ms, .. } = active.outcome else {
+        panic!()
+    };
+    let result = rt
+        .resume_from_checkpoint(saved, &cancel, false, cp.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.output, Value::text("paid"));
+    let final_record = store.load_activity(&key).await.unwrap().unwrap();
+    assert_eq!(final_record.attempt, 2);
+    assert!(final_record.last_heartbeat_unix_ms >= due_unix_ms);
+    assert_eq!(
+        payment.dispatched.lock().unwrap().as_slice(),
+        [first.operation_id]
+    );
+    assert_eq!(
+        cp.load("retry")
+            .await
+            .unwrap()
+            .unwrap()
+            .admission
+            .unwrap()
+            .budget
+            .consumed_external_calls,
+        2
+    );
+}

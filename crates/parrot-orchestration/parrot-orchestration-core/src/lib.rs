@@ -6,6 +6,7 @@
 
 mod event;
 mod graph;
+mod retry;
 mod schema;
 mod schema_registry;
 mod value;
@@ -15,6 +16,7 @@ pub use graph::{
     ExecutionPolicies, ExecutionProfile, FlowDefinition, FlowError, FlowId, FlowVersion, NodeSpec,
     NodeTypeId, StatePatch, TransitionCondition, TransitionSpec,
 };
+pub use retry::{NodeRetryPolicy, SideEffectClass};
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
 pub use schema_registry::{
     CompatibilityMode, RegisteredSchema, SchemaRef, SchemaRegistry, SchemaValidator,

@@ -2302,6 +2302,56 @@ mod tests {
         assert_eq!(result.output, OrchestrationValue::text("ok"));
     }
 
+    #[tokio_orchestration::test]
+    async fn workflow_activity_observes_declared_retry_delay() {
+        #[derive(Default)]
+        struct Busy(Mutex<Vec<std::time::Instant>>);
+        #[async_trait]
+        impl NodeExecutor for Busy {
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                ctx: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                self.0.lock().await.push(std::time::Instant::now());
+                if ctx.attempt == 1 {
+                    return Err(NodeError::Failed("busy".into()));
+                }
+                Ok(NodeOutcome::Completed {
+                    output: ctx.input,
+                    state_patch: None,
+                })
+            }
+        }
+        let mut definition = wait_event_definition();
+        definition.wait_events.clear();
+        definition.flow.nodes = vec![node("entry", ACTIVITY, OrchestrationValue::Null)];
+        definition.activities.push(ActivitySpec {
+            id: "lookup".into(),
+            name: "lookup".into(),
+            input: OrchestrationValue::Null,
+            retry_policy: RetryPolicy {
+                max_attempts: 2,
+                backoff_ms: 80,
+            },
+            compensation: None,
+        });
+        let mut flow = definition.lower().unwrap();
+        flow.nodes.retain(|n| n.id == "lookup");
+        let busy = Arc::new(Busy::default());
+        let rt = InlineRuntime::new("app", "local", flow, workflow_registry(busy.clone())).unwrap();
+        rt.run("retry-delay", OrchestrationValue::text("lookup"))
+            .await
+            .unwrap();
+        let starts = busy.0.lock().await;
+        assert_eq!(starts.len(), 2);
+        let interval = starts[1].duration_since(starts[0]);
+        assert!(
+            interval >= Duration::from_millis(80),
+            "retry dispatched after {interval:?}"
+        );
+    }
+
     #[test]
     fn workflow_resources_lower_to_runtime_nodes() {
         let definition = WorkflowDefinition {
