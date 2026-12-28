@@ -28,10 +28,50 @@ pub struct HttpProvider {
     url: reqwest::Url,
     token: String,
     gateway: Option<(String, Arc<dyn GatewayCodec>)>,
+    #[cfg(feature = "native-media")]
+    media: Option<NativeMedia>,
     caps: ProviderCapabilities,
 }
 fn protocol() -> ProviderError {
     ProviderError::Protocol("invalid provider response".into())
+}
+// Untyped values bypass the content-part capability and media-store checks.
+fn check_data(value: &AgentValue, depth: usize) -> Result<(), ProviderError> {
+    if depth > parrot_agent_core::ValueLimits::default().max_depth {
+        return Err(ProviderError::InvalidRequest("nested data too deep".into()));
+    }
+    match value {
+        AgentValue::Media(_) => Err(ProviderError::UnsupportedCapability(
+            "media must be a typed content part".into(),
+        )),
+        AgentValue::List(items) => items.iter().try_for_each(|v| check_data(v, depth + 1)),
+        AgentValue::Map(items) => items.values().try_for_each(|v| check_data(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
+fn check_request(request: &ModelRequest, tenant: Option<&str>) -> Result<(), ProviderError> {
+    for metadata in
+        std::iter::once(&request.metadata).chain(request.messages.iter().map(|m| &m.metadata))
+    {
+        if let Some(tenant) = tenant {
+            for key in ["tenant", "parrot.tenant_id"] {
+                if metadata
+                    .get(key)
+                    .is_some_and(|v| !matches!(v,AgentValue::Text(t) if t==tenant))
+                {
+                    return Err(ProviderError::InvalidRequest("tenant mismatch".into()));
+                }
+            }
+        }
+        metadata.values().try_for_each(|v| check_data(v, 0))?;
+    }
+    for part in request.messages.iter().flat_map(|m| &m.parts) {
+        if let ContentPart::Data { value, .. } = part {
+            check_data(value, 0)?;
+        }
+    }
+    Ok(())
 }
 impl HttpProvider {
     /// Text chat completions endpoint. The endpoint includes the full API path.
@@ -55,6 +95,8 @@ impl HttpProvider {
             client,
             token: token.into(),
             gateway: None,
+            #[cfg(feature = "native-media")]
+            media: None,
             caps: ProviderCapabilities {
                 text_input: true,
                 text_output: true,
@@ -63,12 +105,29 @@ impl HttpProvider {
             },
         })
     }
+    #[cfg(feature = "native-media")]
+    pub fn with_native_media(mut self, media: NativeMedia) -> Result<Self, ProviderError> {
+        if self.gateway.is_some() {
+            return Err(ProviderError::InvalidRequest(
+                "gateway already configured".into(),
+            ));
+        }
+        media.configure(&mut self.caps);
+        self.media = Some(media);
+        Ok(self)
+    }
     pub fn gateway(
         mut self,
         tenant: &str,
         codec: Arc<dyn GatewayCodec>,
         mut caps: ProviderCapabilities,
     ) -> Result<Self, ProviderError> {
+        #[cfg(feature = "native-media")]
+        if self.media.is_some() {
+            return Err(ProviderError::InvalidRequest(
+                "native media already configured".into(),
+            ));
+        }
         if tenant.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty tenant".into()));
         }
@@ -81,20 +140,14 @@ impl HttpProvider {
         &self,
         request: &ModelRequest,
         stream: bool,
-    ) -> Result<reqwest::Response, ProviderError> {
+    ) -> Result<(reqwest::Response, u64), ProviderError> {
         if !self.caps.supports_parts(&request.messages)
             || (!request.tools.is_empty() && !self.caps.tool_calling)
         {
             return Err(ProviderError::UnsupportedCapability("input".into()));
         }
+        let bytes = self.input_byte_reservation(request)?;
         let body = if let Some((tenant, codec)) = &self.gateway {
-            if request
-                .metadata
-                .get("tenant")
-                .is_some_and(|v| v != &AgentValue::Text(tenant.clone()))
-            {
-                return Err(ProviderError::InvalidRequest("tenant mismatch".into()));
-            }
             if stream {
                 codec
                     .stream_codec()
@@ -106,6 +159,16 @@ impl HttpProvider {
         } else {
             let mut messages = vec![];
             for m in &request.messages {
+                #[cfg(feature = "native-media")]
+                if let Some(media) = &self.media {
+                    if m.parts
+                        .iter()
+                        .any(|p| !matches!(p, ContentPart::Text { .. } | ContentPart::Data { .. }))
+                    {
+                        messages.push(json!({"role":"user","content":media.encode(m).await?}));
+                        continue;
+                    }
+                }
                 let mut content = String::new();
                 for p in &m.parts {
                     match p {
@@ -151,7 +214,7 @@ impl HttpProvider {
             }
         })?;
         match response.status().as_u16() {
-            200..=299 => Ok(response),
+            200..=299 => Ok((response, bytes)),
             408 => Err(ProviderError::Timeout),
             429 => Err(ProviderError::RateLimited {
                 retry_after_ms: response
@@ -191,8 +254,17 @@ impl Provider for HttpProvider {
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.caps
     }
+    fn input_byte_reservation(&self, r: &ModelRequest) -> Result<u64, ProviderError> {
+        #[cfg(feature = "native-media")]
+        if let Some(media) = &self.media {
+            check_request(r, Some(&media.tenant))?;
+            return media.admit(r);
+        }
+        check_request(r, self.gateway.as_ref().map(|(tenant, _)| tenant.as_str()))?;
+        Ok(0)
+    }
     async fn complete(&self, r: ModelRequest) -> Result<ModelResponse, ProviderError> {
-        let mut response = self.send(&r, false).await?;
+        let (mut response, input_bytes) = self.send(&r, false).await?;
         let mut bytes = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|_| protocol())? {
             if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
@@ -212,7 +284,14 @@ impl Provider for HttpProvider {
         let text = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(protocol)?;
-        Ok(self.response(&r, text, usage(&v)))
+        Ok(self.response(
+            &r,
+            text,
+            Usage {
+                input_bytes,
+                ..usage(&v)
+            },
+        ))
     }
     async fn stream_into(
         &self,
@@ -222,7 +301,7 @@ impl Provider for HttpProvider {
         if !self.caps.streaming {
             return Err(ProviderError::UnsupportedCapability("streaming".into()));
         }
-        let mut response = tokio::select! {
+        let (mut response, input_bytes) = tokio::select! {
             biased;
             _ = tx.closed() => return Err(ProviderError::Cancelled),
             response = self.send(&r, true) => response?,
@@ -257,6 +336,7 @@ impl Provider for HttpProvider {
                     continue;
                 };
                 if data.trim() == "[DONE]" {
+                    total.input_bytes = input_bytes;
                     return tx
                         .send(ProviderEvent::Completed(self.response(&r, &all, total)))
                         .await

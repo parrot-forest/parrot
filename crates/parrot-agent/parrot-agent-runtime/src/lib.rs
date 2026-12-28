@@ -907,7 +907,14 @@ impl NodeExecutor for ProviderNodeAdapter {
                 reason: "provider deadline expired before dispatch".into(),
             });
         }
-        RunUsage::reserve_call().map_err(budget_error)?;
+        let reserved = self
+            .provider
+            .input_byte_reservation(&request)
+            .map_err(|err| RuntimeError::Node {
+                node: node.id.clone(),
+                reason: err.to_string(),
+            })?;
+        RunUsage::reserve_call_with_input(reserved).map_err(budget_error)?;
         let response = match timeout {
             Some(limit) => tokio::time::timeout(limit, self.provider.complete(request))
                 .await
@@ -942,7 +949,9 @@ impl NodeExecutor for ProviderNodeAdapter {
                 })
             }
         };
-        RunUsage::account_response(&response.usage).map_err(budget_error)?;
+        let mut delta = response.usage.clone();
+        delta.input_bytes = delta.input_bytes.saturating_sub(reserved);
+        RunUsage::account_response(&delta).map_err(budget_error)?;
         Ok(provider_result(context.run_id, response))
     }
 }

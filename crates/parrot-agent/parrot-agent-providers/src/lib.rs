@@ -3,6 +3,10 @@
 use async_trait::async_trait;
 mod adapters;
 mod gateway;
+#[cfg(feature = "native-media")]
+mod media;
+#[cfg(feature = "native-media")]
+pub use media::{NativeMedia, NativeMediaFormat};
 mod remote_stream;
 pub use adapters::{GatewayCodec, HttpProvider, JsonGateway, RemoteProvider};
 pub use gateway::{GatewayFrame, GatewayStreamCodec, JsonLinesGateway};
@@ -125,12 +129,12 @@ impl ProviderRouter {
     pub fn usage(&self) -> parrot_agent_core::UsageTotals {
         *self.totals.lock().unwrap()
     }
-    fn reserve(&self) -> Result<(), ProviderError> {
+    fn reserve(&self, input_bytes: u64) -> Result<(), ProviderError> {
         let mut totals = self.totals.lock().unwrap();
         let mut candidate = *totals;
         candidate
-            .charge(self.policy.budget, 0, 0, 0, 0)
-            .and_then(|_| parrot_agent_provider_api::RunUsage::reserve_call())
+            .charge(self.policy.budget, 0, 0, input_bytes, 0)
+            .and_then(|_| parrot_agent_provider_api::RunUsage::reserve_call_with_input(input_bytes))
             .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))?;
         *totals = candidate;
         Ok(())
@@ -247,13 +251,18 @@ impl ProviderRouter {
                         ProviderError::NotDispatched("timeout before dispatch".into()).into(),
                     );
                 }
-                self.reserve()?;
+                let input_bytes = provider.input_byte_reservation(&request)?;
+                self.reserve(input_bytes)?;
+                let mut used = Usage {
+                    input_bytes,
+                    ..Default::default()
+                };
                 let send = async {
                     if let Some(out) = out {
                         tokio::select! {
                             biased;
                             _ = out.closed() => Err(ProviderError::Cancelled),
-                            result = self.stream_attempt(provider.as_ref(), &request, out) => result,
+                            result = self.stream_attempt(provider.as_ref(), &request, out, used) => result,
                         }
                     } else {
                         let response = provider.complete(request.clone()).await?;
@@ -264,7 +273,7 @@ impl ProviderRouter {
                                 "unexpected response identity".into(),
                             ));
                         }
-                        self.account(&response.usage)?;
+                        self.account_increment(&mut used, &response.usage)?;
                         Ok(response)
                     }
                 };
@@ -295,13 +304,13 @@ impl ProviderRouter {
         provider: &dyn Provider,
         request: &ModelRequest,
         out: &tokio::sync::mpsc::Sender<ProviderEvent>,
+        mut used: Usage,
     ) -> Result<ModelResponse, ProviderError> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let mut delivery = provider.stream_into(request.clone(), tx);
         let mut result = None;
         let mut observed = false;
         let mut terminal = None;
-        let mut used = Usage::default();
         // Drain already queued frames even when the provider immediately
         // returns an error. A queued delta invalidates a non-dispatch claim.
         loop {

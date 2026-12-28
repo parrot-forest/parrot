@@ -105,8 +105,13 @@ impl RunUsage {
     }
 
     pub fn reserve_call() -> Result<(), BudgetError> {
+        Self::reserve_call_with_input(0)
+    }
+
+    pub fn reserve_call_with_input(bytes: u64) -> Result<(), BudgetError> {
         Self::charge(UsageTotals {
             calls: 1,
+            bytes,
             ..Default::default()
         })
     }
@@ -272,6 +277,11 @@ pub trait Provider: Send + Sync {
     }
     fn id(&self) -> &str;
     fn capabilities(&self) -> &ProviderCapabilities;
+    /// Known input bytes to charge atomically with this attempt, before I/O.
+    /// Usage reports remain cumulative, including any reserved bytes.
+    fn input_byte_reservation(&self, _request: &ModelRequest) -> Result<u64, ProviderError> {
+        Ok(0)
+    }
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError>;
     async fn stream(&self, request: ModelRequest) -> Result<Vec<ProviderEvent>, ProviderError> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);

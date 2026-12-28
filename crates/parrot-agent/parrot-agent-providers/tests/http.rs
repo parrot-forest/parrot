@@ -10,6 +10,57 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn nested_media_and_conflicting_gateway_tenant_never_reach_transport() {
+    use parrot_agent_core::{AgentValue, ContentPart, MediaRef, MediaSource};
+    let mut dispatched = vec![];
+    for gateway in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let native = HttpProvider::native(
+            "p",
+            &format!("http://{}/chat", listener.local_addr().unwrap()),
+            "",
+        )
+        .unwrap();
+        let mut request = text_request("guard", "probe");
+        let provider = if gateway {
+            request
+                .metadata
+                .insert("parrot.tenant_id".into(), AgentValue::Text("wrong".into()));
+            native
+                .gateway(
+                    "tenant-a",
+                    Arc::new(JsonGateway),
+                    ProviderCapabilities {
+                        text_input: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        } else {
+            let mut media = MediaRef::inline("image/png", vec![0]);
+            media.source = MediaSource::Uri {
+                value: "https://private.invalid/only-for-store".into(),
+                allowlisted: true,
+            };
+            request.messages[0].parts.push(ContentPart::Data {
+                media_type: "application/json".into(),
+                value: AgentValue::List(vec![AgentValue::Media(media)]),
+            });
+            native
+        };
+        tokio::select! {
+            _=listener.accept()=>dispatched.push(if gateway{"gateway tenant"}else{"nested media"}),
+            result=provider.complete(request)=>assert!(matches!(result,Err(ProviderError::InvalidRequest(_) | ProviderError::UnsupportedCapability(_)))),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("admission timed out")
+        }
+    }
+    assert!(
+        dispatched.is_empty(),
+        "unexpected HTTP dispatch for {dispatched:?}"
+    );
+}
+
+#[tokio::test]
 async fn incrementally_delivers_before_done_and_reserves_calls() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p = HttpProvider::native(

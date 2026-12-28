@@ -5,6 +5,9 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Parrot Agent facade"
 
+[features]
+native-media = ["parrot-agent-providers/native-media"]
+
 [dependencies]
 parrot-agent-core = { version = "0.1.1", path = "../parrot-agent-core" }
 parrot-agent-durable = { version = "0.1.1", path = "../parrot-agent-durable" }

@@ -784,7 +784,8 @@ jobs:
           cargo test --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets --no-fail-fast
           cargo clippy --locked -p parrot-orchestration-parrot-adapter --features remote --all-targets -- -D warnings
           cargo test --locked -p parrot-agent-providers --features remote --all-targets
-          cargo clippy --locked -p parrot-agent-providers --features remote --all-targets -- -D warnings
+          cargo test --locked -p parrot-agent-providers --features native-media --test native_media --test http --test gateway
+          cargo clippy --locked -p parrot-agent-providers --features remote,native-media --all-targets -- -D warnings
       - name: Run the external Actor orchestration process fixture
         env:
           CARGO_INCREMENTAL: '0'

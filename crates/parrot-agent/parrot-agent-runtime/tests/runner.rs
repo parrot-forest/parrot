@@ -249,6 +249,65 @@ async fn response_overrun_blocks_later_dispatch_and_preserves_accepted_totals() 
 }
 
 #[tokio::test]
+async fn provider_input_is_reserved_before_dispatch_and_charged_once() {
+    use parrot_agent_provider_api::{
+        ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError, RunUsage,
+    };
+    struct SizedInput(MockProvider);
+    #[async_trait]
+    impl Provider for SizedInput {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.0.capabilities()
+        }
+        fn input_byte_reservation(&self, _: &ModelRequest) -> Result<u64, ProviderError> {
+            Ok(32)
+        }
+        async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError> {
+            assert_eq!(RunUsage::current().unwrap().totals().bytes, 32);
+            let mut response = self.0.complete(request).await?;
+            response.usage.input_bytes = 32;
+            response.usage.output_bytes = 1;
+            Ok(response)
+        }
+    }
+    for durable in [false, true] {
+        for limit in [31, 33] {
+            let provider = Arc::new(SizedInput(MockProvider::new("mock")));
+            let mut runner = GraphRunner::new(graph())
+                .unwrap()
+                .with_executor(
+                    "a",
+                    Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")),
+                )
+                .with_executor("b", Arc::new(Identity));
+            if durable {
+                runner =
+                    runner.with_journal(Arc::new(parrot_agent_durable::MemoryStore::default()));
+            }
+            let meter = RunUsage::new(parrot_agent_core::UsageBudget {
+                max_bytes: limit,
+                ..Default::default()
+            });
+            let result = meter
+                .scope(runner.run("provider-bytes", AgentValue::Integer(3)))
+                .await;
+            if limit == 31 {
+                assert!(result.unwrap_err().to_string().contains("bytes"));
+                assert_eq!(provider.0.call_count(), 0);
+                assert_eq!(meter.totals().calls, 0);
+            } else {
+                result.unwrap();
+                assert_eq!(provider.0.call_count(), 1);
+                assert_eq!(meter.totals().bytes, 33);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_budget_stops_second_dispatch_in_memory_and_journal() {
     use parrot_agent_provider_api::RunUsage;
     for durable in [false, true] {
