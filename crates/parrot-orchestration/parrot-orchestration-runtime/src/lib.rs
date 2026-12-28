@@ -1816,6 +1816,22 @@ pub struct DurableRuntime<S, I> {
     idempotency_lease_ttl_ms: Option<u64>,
 }
 
+// Dropping a Tokio JoinHandle detaches its task. Tie renewal to the caller
+// instead, so cancellation cannot keep a claim alive indefinitely.
+struct LeaseRenewal(tokio_orchestration::task::JoinHandle<()>);
+
+impl LeaseRenewal {
+    fn cancel(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for LeaseRenewal {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl<S, I> DurableRuntime<S, I>
 where
     S: CheckpointStore + 'static,
@@ -1838,34 +1854,79 @@ where
         self
     }
 
-    fn start_idempotency_lease_renewal(
-        &self,
-        lease: &IdempotencyLease,
-    ) -> Option<CancellationHandle> {
+    fn check_checkpoint_identity(&self, run: &str, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+        if cp.run_id != run {
+            return Err(RuntimeError::NodeFailed {
+                node: run.into(),
+                message: "checkpoint belongs to a different run".into(),
+            });
+        }
+        let flow = self.runtime.flow();
+        if cp.flow_id != flow.id || cp.flow_version != flow.version {
+            return Err(RuntimeError::CheckpointFlowMismatch {
+                expected_id: flow.id.clone(),
+                expected_version: flow.version,
+                actual_id: cp.flow_id.clone(),
+                actual_version: cp.flow_version,
+            });
+        }
+        Ok(())
+    }
+
+    // A resolution key may hold a progress snapshot. Only the matching
+    // checkpoint can establish that this run has a terminal result.
+    async fn replay_cached(&self, key: &str, run: &str) -> Result<Option<RunResult>, RuntimeError> {
+        let fail = |message: String| RuntimeError::NodeFailed {
+            node: run.into(),
+            message,
+        };
+        let Some(cached) = self
+            .idempotency
+            .get(key)
+            .await
+            .map_err(|e| fail(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let cp = self
+            .checkpoints
+            .load(&cached.run_id)
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .ok_or_else(|| {
+                fail("idempotency result has no checkpoint to establish its flow".into())
+            })?;
+        self.check_checkpoint_identity(&cached.run_id, &cp)?;
+        if cp.completed {
+            return checkpoint_result(cp)
+                .map(Some)
+                .ok_or_else(|| fail("completed checkpoint has no output".into()));
+        }
+        if cached.run_id != run {
+            return Err(fail("idempotency key belongs to another active run".into()));
+        }
+        Err(checkpoint_blocked_error(&cp)
+            .unwrap_or_else(|| fail("idempotency key has an active non-terminal result".into())))
+    }
+
+    fn start_idempotency_lease_renewal(&self, lease: &IdempotencyLease) -> Option<LeaseRenewal> {
         let ttl_ms = self.idempotency_lease_ttl_ms?;
-        let stop = CancellationHandle::new();
-        let worker_stop = stop.clone();
         let store = self.idempotency.clone();
         let lease = lease.clone();
-        tokio_orchestration::spawn(async move {
+        Some(LeaseRenewal(tokio_orchestration::spawn(async move {
             let interval = Duration::from_millis((ttl_ms / 2).max(1));
             loop {
-                tokio_orchestration::select! {
-                    _ = worker_stop.cancelled() => break,
-                    _ = tokio_orchestration::time::sleep(interval) => {
-                        if store.renew_lease(&lease, ttl_ms).await.is_err() {
-                            break;
-                        }
-                    }
+                tokio_orchestration::time::sleep(interval).await;
+                if store.renew_lease(&lease, ttl_ms).await.is_err() {
+                    break;
                 }
             }
-        });
-        Some(stop)
+        })))
     }
 
     async fn stop_idempotency_lease_renewal(
         &self,
-        stop: Option<CancellationHandle>,
+        stop: Option<LeaseRenewal>,
         lease: &IdempotencyLease,
     ) -> Result<(), DurableError> {
         let Some(stop) = stop else {
@@ -1891,56 +1952,8 @@ where
     ) -> Result<RunResult, RuntimeError> {
         let key = idempotency_key.into();
         let run_id = run_id.into();
-        if let Some(result) =
-            self.idempotency
-                .get(&key)
-                .await
-                .map_err(|e| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: e.to_string(),
-                })?
-        {
-            // A resolution that made partial progress stores a checkpoint
-            // snapshot under its idempotency key so the same command can be
-            // retried safely. Only a completed checkpoint is a terminal
-            // idempotency result for the ordinary run path.
-            let terminal = match self.checkpoints.load(&result.run_id).await {
-                Ok(Some(checkpoint)) => checkpoint.completed,
-                Ok(None) => true,
-                Err(error) => {
-                    return Err(RuntimeError::NodeFailed {
-                        node: run_id.clone(),
-                        message: error.to_string(),
-                    });
-                }
-            };
-            if terminal {
-                return Ok(result);
-            }
-            if result.run_id != run_id {
-                return Err(RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: "idempotency key belongs to another active run".into(),
-                });
-            }
-            match self.checkpoints.load(&result.run_id).await {
-                Ok(Some(checkpoint)) => {
-                    if let Some(error) = checkpoint_blocked_error(&checkpoint) {
-                        return Err(error);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(RuntimeError::NodeFailed {
-                        node: run_id.clone(),
-                        message: error.to_string(),
-                    });
-                }
-            }
-            return Err(RuntimeError::NodeFailed {
-                node: run_id.clone(),
-                message: "idempotency key has an active non-terminal result".into(),
-            });
+        if let Some(result) = self.replay_cached(&key, &run_id).await? {
+            return Ok(result);
         }
         let Some(lease) =
             self.idempotency
@@ -1951,20 +1964,11 @@ where
                     message: e.to_string(),
                 })?
         else {
-            if let Some(result) =
-                self.idempotency
-                    .get(&key)
-                    .await
-                    .map_err(|e| RuntimeError::NodeFailed {
-                        node: run_id.clone(),
-                        message: e.to_string(),
-                    })?
-            {
-                return Ok(result);
-            }
-            return Err(RuntimeError::NodeFailed {
-                node: run_id,
-                message: "idempotency key is already in flight".into(),
+            return self.replay_cached(&key, &run_id).await?.ok_or_else(|| {
+                RuntimeError::NodeFailed {
+                    node: run_id,
+                    message: "idempotency key is already in flight".into(),
+                }
             });
         };
         let checkpoint = match self.checkpoints.load(&run_id).await {
@@ -1977,6 +1981,12 @@ where
                 });
             }
         };
+        if let Some(cp) = &checkpoint {
+            if let Err(error) = self.check_checkpoint_identity(&run_id, cp) {
+                let _ = self.idempotency.release_lease(&lease).await;
+                return Err(error);
+            }
+        }
         let renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let result = match checkpoint {
             Some(checkpoint) if checkpoint.completed => {
@@ -2081,33 +2091,8 @@ where
         let idempotency_key = idempotency_key.into();
         let run_id = run_id.into();
         let operation_id = operation_id.into();
-        if let Some(result) = self
-            .idempotency
-            .get(&idempotency_key)
-            .await
-            .map_err(|error| RuntimeError::NodeFailed {
-                node: run_id.clone(),
-                message: error.to_string(),
-            })?
-        {
-            let checkpoint = self
-                .checkpoints
-                .load(&result.run_id)
-                .await
-                .map_err(|error| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: error.to_string(),
-                })?;
-            if let Some(checkpoint) = checkpoint {
-                if checkpoint.completed {
-                    return Ok(result);
-                }
-                if let Some(error) = checkpoint_blocked_error(&checkpoint) {
-                    return Err(error);
-                }
-            } else {
-                return Ok(result);
-            }
+        if let Some(result) = self.replay_cached(&idempotency_key, &run_id).await? {
+            return Ok(result);
         }
         let Some(lease) = self
             .idempotency
@@ -2119,15 +2104,10 @@ where
             })?
         else {
             return self
-                .idempotency
-                .get(&idempotency_key)
-                .await
-                .map_err(|error| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: error.to_string(),
-                })?
+                .replay_cached(&idempotency_key, &run_id)
+                .await?
                 .ok_or_else(|| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
+                    node: run_id,
                     message: "resolution key is already in flight".into(),
                 });
         };
@@ -2153,6 +2133,10 @@ where
                 return Err(error);
             }
         };
+        if let Err(error) = self.check_checkpoint_identity(&run_id, &checkpoint) {
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(error);
+        }
         let expected = match &checkpoint.status {
             CheckpointStatus::Unknown { operation_id, .. } => Some(operation_id.clone()),
             CheckpointStatus::Waiting { wait, .. } => Some(wait.key.clone()),
@@ -6228,6 +6212,84 @@ mod tests {
                 OrchestrationValue::Integer(7),
             ])
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_completed_checkpoints_require_matching_flow_on_all_replay_paths() {
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let keys = Arc::new(MemoryIdempotencyStore::default());
+        let make = |id: &str, version| {
+            let mut definition = flow(vec![node("echo")], vec![]);
+            definition.id = id.into();
+            definition.version = version;
+            DurableRuntime::new(
+                InlineRuntime::new(
+                    "app",
+                    "shared",
+                    definition,
+                    NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+                )
+                .unwrap(),
+                checkpoints.clone(),
+                keys.clone(),
+            )
+        };
+        let original = make("invoice", 1);
+        let first = original
+            .run("key", "completed", OrchestrationValue::text("private"))
+            .await
+            .unwrap();
+        for wrong in [make("orders", 1), make("invoice", 2)] {
+            for replay in [
+                wrong
+                    .run("key", "completed", OrchestrationValue::Null)
+                    .await,
+                wrong
+                    .run("new-key", "completed", OrchestrationValue::Null)
+                    .await,
+                wrong
+                    .resolve("key", "completed", "op", OrchestrationValue::Null)
+                    .await,
+            ] {
+                assert!(
+                    matches!(replay, Err(RuntimeError::CheckpointFlowMismatch { .. })),
+                    "{replay:?}"
+                );
+            }
+        }
+        assert_eq!(
+            first,
+            original
+                .run("new-key", "completed", OrchestrationValue::Null)
+                .await
+                .unwrap()
+        );
+        checkpoints.entries.write().await.clear();
+        assert!(matches!(
+            original.run("key", "completed", OrchestrationValue::Null).await,
+            Err(RuntimeError::NodeFailed { message, .. }) if message.contains("no checkpoint")
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_dropped_renewal_releases_key_at_expiry() {
+        let store = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(100));
+        let durable = DurableRuntime::new(
+            InlineRuntime::new(
+                "app",
+                "shared",
+                flow(vec![node("echo")], vec![]),
+                NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+            )
+            .unwrap(),
+            Arc::new(MemoryCheckpointStore::default()),
+            store.clone(),
+        )
+        .with_idempotency_lease_ttl_ms(100);
+        let lease = store.claim_lease("renew").await.unwrap().unwrap();
+        drop(durable.start_idempotency_lease_renewal(&lease));
+        tokio_orchestration::time::sleep(Duration::from_millis(230)).await;
+        assert!(store.claim_lease("renew").await.unwrap().is_some());
     }
 
     #[tokio_orchestration::test]
