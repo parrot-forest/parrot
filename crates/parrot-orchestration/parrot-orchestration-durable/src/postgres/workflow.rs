@@ -13,6 +13,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub(super) mod external;
+
 #[derive(Clone)]
 pub struct PostgresWorkflowStore {
     store: PostgresAtomicDurableStore,
@@ -581,6 +583,8 @@ struct Child {
     record: SubflowRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<SubflowStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<external::Settlement>,
 }
 
 fn cancel_operation(command: &str, id: &str) -> String {
@@ -732,6 +736,7 @@ impl SubflowStore for PostgresWorkflowStore {
             *row = Some(Child {
                 record: record.clone(),
                 start: Some(start),
+                external: None,
             });
             Ok(record)
         })
@@ -757,6 +762,7 @@ impl SubflowStore for PostgresWorkflowStore {
             *row = Some(Child {
                 record: record.clone(),
                 start: None,
+                external: None,
             });
             Ok((record, true))
         })
@@ -780,7 +786,7 @@ impl PostgresWorkflowStore {
         let id = record.child_run_id.clone();
         self.change::<Child, _>("subflow", &id, |row, receipt, _| {
             let child = row.as_mut().ok_or("subflow child not admitted")?;
-            if child.start.as_ref() != start {
+            if child.external.is_some() || child.start.as_ref() != start {
                 return Err("child start receipt mismatch".into());
             }
             let old = &child.record;

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "workflow/external.rs"]
+mod external;
 use parrot_orchestration_core::{
     NodeContext, NodeOutcome, NodeSpec, SchemaDescriptor, SchemaKind, SchemaSource,
 };

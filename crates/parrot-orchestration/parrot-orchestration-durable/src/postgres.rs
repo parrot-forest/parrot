@@ -24,6 +24,7 @@ pub use authority::PostgresCapabilityAuthority;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
 mod workflow;
+pub use workflow::external::{ExternalSubflowKey, ExternalSubflowPart, ExternalSubflowResult};
 pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
 mod supervisor;
 pub use supervisor::{PostgresRunSupervisor, RecoveryReport, RecoveryStatus, SupervisorPolicy};

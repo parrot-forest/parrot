@@ -211,7 +211,7 @@ impl ExternalEventInbox for PostgresExternalEventInbox {
 }
 
 impl PostgresAtomicDurableStore {
-    async fn prior_input_checkpoint(
+    pub(super) async fn prior_input_checkpoint(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         run: &str,
