@@ -956,15 +956,15 @@ impl WorkflowVersionRegistry {
         let version = workflow.definition().version;
         let workflow_id = workflow.definition().id.clone();
         let mut versions = self.versions.write().await;
-        if versions
-            .insert((workflow_id.clone(), version), workflow)
-            .is_some()
-        {
+        let std::collections::btree_map::Entry::Vacant(slot) =
+            versions.entry((workflow_id.clone(), version))
+        else {
             return Err(RuntimeError::NodeFailed {
                 node: format!("workflow-version-{workflow_id}@{version}"),
                 message: "workflow version already registered".into(),
             });
-        }
+        };
+        slot.insert(workflow);
         Ok(())
     }
 
@@ -1003,13 +1003,14 @@ impl WorkflowVersionRegistry {
             });
         }
         let mut migrations = self.migrations.write().await;
-        if migrations.insert((from, to), migration).is_some() {
+        let std::collections::btree_map::Entry::Vacant(slot) = migrations.entry((from, to)) else {
             return Err(WorkflowMigrationError::Failed {
                 from,
                 to,
                 reason: "migration already registered".into(),
             });
-        }
+        };
+        slot.insert(migration);
         Ok(())
     }
 
@@ -1057,17 +1058,33 @@ impl WorkflowVersionRegistry {
             cursor = previous_version;
         }
         path.reverse();
+        // User migrations run outside the registry lock on an immutable path.
+        let plan: Vec<_> = path
+            .into_iter()
+            .map(|edge| (edge, migrations[&edge].clone()))
+            .collect();
+        drop(migrations);
+        let run_id = checkpoint.run_id.clone();
+        let flow_id = checkpoint.flow_id.clone();
+        let revision = checkpoint.checkpoint_version;
+        let fence = checkpoint.fencing_token;
         let mut migrated = checkpoint;
-        for (from, to) in path {
-            let Some(migration) = migrations.get(&(from, to)) else {
-                return Err(WorkflowMigrationError::MissingPath {
-                    from: source_version,
-                    to: target_version,
-                });
-            };
+        for ((from, to), migration) in plan {
             migrated = migration
                 .migrate(migrated)
                 .map_err(|reason| WorkflowMigrationError::Failed { from, to, reason })?;
+            if migrated.run_id != run_id
+                || migrated.flow_id != flow_id
+                || migrated.checkpoint_version != revision
+                || migrated.fencing_token != fence
+            {
+                return Err(WorkflowMigrationError::Failed {
+                    from,
+                    to,
+                    reason: "migration changed run identity, checkpoint revision or fencing token"
+                        .into(),
+                });
+            }
             if migrated.flow_version != to {
                 return Err(WorkflowMigrationError::VersionMismatch {
                     from,
@@ -1864,10 +1881,21 @@ mod tests {
             "second-flow"
         );
         assert!(registry.get(1).await.is_none());
+        let replacement = Arc::new(
+            WorkflowRuntime::new(
+                definition("first-flow"),
+                workflow_registry(Arc::new(Identity)),
+            )
+            .unwrap(),
+        );
         assert!(
-            registry.register(first).await.is_err(),
+            registry.register(replacement).await.is_err(),
             "duplicate logical id/version must be rejected"
         );
+        assert!(Arc::ptr_eq(
+            &first,
+            &registry.resolve("first-flow", 1).await.unwrap()
+        ));
     }
 
     struct BumpVersion;
@@ -1888,10 +1916,8 @@ mod tests {
         }
     }
 
-    #[tokio_orchestration::test]
-    async fn workflow_checkpoint_migration_requires_registered_path() {
-        let registry = WorkflowVersionRegistry::default();
-        let checkpoint = RunCheckpoint {
+    fn migration_checkpoint() -> RunCheckpoint {
+        RunCheckpoint {
             run_id: "migration-run".into(),
             flow_id: "versioned-flow".into(),
             flow_version: 1,
@@ -1908,7 +1934,65 @@ mod tests {
             events: Vec::new(),
             active_nodes: Vec::new(),
             status: CheckpointStatus::InProgress,
-        };
+        }
+    }
+
+    struct RewriteCheckpoint(fn(&mut RunCheckpoint));
+
+    impl WorkflowCheckpointMigration for RewriteCheckpoint {
+        fn source_version(&self) -> u64 {
+            1
+        }
+        fn target_version(&self) -> u64 {
+            2
+        }
+        fn migrate(&self, mut checkpoint: RunCheckpoint) -> Result<RunCheckpoint, String> {
+            checkpoint.flow_version = 2;
+            (self.0)(&mut checkpoint);
+            Ok(checkpoint)
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn workflow_migration_cannot_replace_an_admitted_edge() {
+        let registry = WorkflowVersionRegistry::new();
+        registry
+            .register_migration(Arc::new(BumpVersion))
+            .await
+            .unwrap();
+        assert!(registry
+            .register_migration(Arc::new(RewriteCheckpoint(|c| c.steps = 900)))
+            .await
+            .is_err());
+        let result = registry
+            .migrate_checkpoint(migration_checkpoint(), 2)
+            .await
+            .unwrap();
+        assert_eq!(result.steps, 3);
+        assert_eq!(result.state.version, 1);
+    }
+
+    #[tokio_orchestration::test]
+    async fn workflow_migration_preserves_run_and_storage_identity() {
+        for change in [
+            RewriteCheckpoint(|c| c.run_id.push('x')),
+            RewriteCheckpoint(|c| c.flow_id.push('x')),
+            RewriteCheckpoint(|c| c.checkpoint_version += 1),
+            RewriteCheckpoint(|c| c.fencing_token += 1),
+        ] {
+            let registry = WorkflowVersionRegistry::new();
+            registry.register_migration(Arc::new(change)).await.unwrap();
+            assert!(matches!(
+                registry.migrate_checkpoint(migration_checkpoint(), 2).await,
+                Err(WorkflowMigrationError::Failed { from: 1, to: 2, .. })
+            ));
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn workflow_checkpoint_migration_requires_registered_path() {
+        let registry = WorkflowVersionRegistry::default();
+        let checkpoint = migration_checkpoint();
         assert!(matches!(
             registry.migrate_checkpoint(checkpoint.clone(), 2).await,
             Err(WorkflowMigrationError::MissingPath { from: 1, to: 2 })
