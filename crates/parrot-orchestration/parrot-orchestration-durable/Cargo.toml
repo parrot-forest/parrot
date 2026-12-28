@@ -14,6 +14,7 @@ parrot-workflow-core = { version = "0.1.1", path = "../../parrot-workflow/parrot
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+ring = { version = "0.17", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
@@ -21,7 +22,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 
 [features]
 default = []
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "dep:ring"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }

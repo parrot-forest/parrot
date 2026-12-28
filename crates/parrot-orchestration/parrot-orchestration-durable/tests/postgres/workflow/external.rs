@@ -1,4 +1,6 @@
 use super::*;
+#[path = "signed.rs"]
+mod signed;
 use parrot_orchestration_core::ResourceCost;
 use parrot_orchestration_durable::postgres::{
     ExternalSubflowKey as Key, ExternalSubflowPart as Part, ExternalSubflowResult as Outcome,
@@ -24,6 +26,14 @@ fn charge() -> Part {
 async fn begin(base: &PostgresAtomicDurableStore) -> (Workflow, Key) {
     let store = Workflow::new(base.clone()).unwrap();
     let record = store.register_external_subflow("order", 0).await.unwrap();
+    start_registered(base, store, record).await
+}
+
+async fn start_registered(
+    base: &PostgresAtomicDurableStore,
+    store: Workflow,
+    record: SubflowRecord,
+) -> (Workflow, Key) {
     let owner = supervisor(base, true);
     let started = owner
         .start(

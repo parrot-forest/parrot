@@ -4283,6 +4283,11 @@ impl InlineRuntime {
         })
     }
 
+    /// The same registry must validate execution and out-of-band receipts.
+    pub fn schema_registry(&self) -> Arc<SchemaRegistry> {
+        self.schemas.clone()
+    }
+
     pub fn with_schema_registry(
         mut self,
         schemas: Arc<SchemaRegistry>,

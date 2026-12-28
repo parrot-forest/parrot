@@ -2586,6 +2586,7 @@ dependencies = [
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
  "parrot-workflow-runtime",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

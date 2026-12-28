@@ -4,6 +4,8 @@ use super::*;
 use parrot_orchestration_core::{OrchestrationValue, ResourceCost};
 use parrot_orchestration_runtime::{ActiveNodeOutcome, CheckpointStatus};
 
+pub mod signed;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalSubflowKey {
     pub namespace: DurableNamespace,
@@ -27,6 +29,8 @@ pub enum ExternalSubflowPart {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Settlement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed: Option<signed::Policy>,
     step: Option<String>,
     result: Option<ExternalSubflowResult>,
     charge: Option<(ResourceCost, u32)>,
@@ -61,6 +65,16 @@ impl PostgresWorkflowStore {
         parent_node_id: &str,
         parent_budget_version: u64,
     ) -> Result<SubflowRecord, DurableError> {
+        self.register_external(parent_node_id, parent_budget_version, None)
+            .await
+    }
+
+    async fn register_external(
+        &self,
+        parent_node_id: &str,
+        parent_budget_version: u64,
+        policy: Option<signed::Policy>,
+    ) -> Result<SubflowRecord, DurableError> {
         let run = &self.store.namespace().run_id;
         let id = format!("{run}/subflow/{parent_node_id}");
         let record = SubflowRecord {
@@ -83,7 +97,12 @@ impl PostgresWorkflowStore {
                 if let Some(old) = row {
                     self.check_child(&id, &old.record, receipt.as_ref())?;
                     same_parent(&old.record, &record)?;
-                    if old.external.is_none() || old.start.is_some() {
+                    if !old
+                        .external
+                        .as_ref()
+                        .is_some_and(|x| signed::same_binding(x.signed.as_ref(), policy.as_ref()))
+                        || old.start.is_some()
+                    {
                         return Err("child already has another execution mode".into());
                     }
                     return Ok(old.record.clone());
@@ -91,7 +110,10 @@ impl PostgresWorkflowStore {
                 *row = Some(Child {
                     record: record.clone(),
                     start: None,
-                    external: Some(Settlement::default()),
+                    external: Some(Settlement {
+                        signed: policy,
+                        ..Default::default()
+                    }),
                 });
                 Ok(record)
             })
@@ -111,6 +133,15 @@ impl PostgresWorkflowStore {
         key: &ExternalSubflowKey,
         part: ExternalSubflowPart,
     ) -> Result<SubflowRecord, DurableError> {
+        self.accept_part(key, part, None).await
+    }
+
+    async fn accept_part(
+        &self,
+        key: &ExternalSubflowKey,
+        part: ExternalSubflowPart,
+        proof: Option<signed::Proof>,
+    ) -> Result<SubflowRecord, DurableError> {
         let ns = self.store.namespace();
         if &key.namespace != ns
             || key.parent_step_id.trim().is_empty()
@@ -126,9 +157,17 @@ impl PostgresWorkflowStore {
             .await?;
         let id = &key.child_run_id;
         let (record, revision) = self
-            .change_locked::<Child, _>(&mut tx, "subflow", id, |row, receipt, _| {
+            .change_locked::<Child, _>(&mut tx, "subflow", id, |row, receipt, now| {
                 let child = row.as_mut().ok_or("external child not registered")?;
-                self.merge_external(child, receipt, &cp, key, part)
+                let evidence = child.external.as_mut().ok_or("not an external child")?;
+                match (&mut evidence.signed, proof) {
+                    (Some(policy), Some(proof)) => {
+                        policy.verify(key, &part, proof, now, receipt.is_some())?
+                    }
+                    (None, None) => {}
+                    _ => return Err("external receipt mode mismatch".into()),
+                }
+                self.merge_external(child, receipt, &cp, key, part, now)
             })
             .await
             .map_err(DurableError::Store)?;
@@ -145,6 +184,7 @@ impl PostgresWorkflowStore {
         cp: &RunCheckpoint,
         key: &ExternalSubflowKey,
         part: ExternalSubflowPart,
+        now: u64,
     ) -> Result<SubflowRecord, String> {
         let ns = self.store.namespace();
         let id = &key.child_run_id;
@@ -213,6 +253,13 @@ impl PostgresWorkflowStore {
                 }
                 _ => {}
             }
+        }
+        if evidence
+            .signed
+            .as_ref()
+            .is_some_and(|policy| !policy.complete(now))
+        {
+            return Ok(record.clone());
         }
         if let (Some(outcome), Some((used, steps))) = (&evidence.result, evidence.charge) {
             match outcome {

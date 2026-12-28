@@ -47,6 +47,7 @@ pub struct PostgresRunSupervisor {
     policy: SupervisorPolicy,
     after: String,
     after_child: (String, String),
+    receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
     bound_run: Option<String>,
 }
 
@@ -74,6 +75,7 @@ impl PostgresRunSupervisor {
             policy,
             after: String::new(),
             after_child: Default::default(),
+            receipt_lookup: None,
             bound_run: None,
         })
     }
@@ -89,6 +91,20 @@ impl PostgresRunSupervisor {
 
     fn accepts(&self, id: &str) -> bool {
         self.bound_run.as_deref().is_none_or(|bound| bound == id)
+    }
+
+    /// Poll signed external child receipts during normal leased recovery.
+    /// The source is read-only and must never initiate a business operation.
+    pub fn with_external_receipt_lookup(
+        mut self,
+        source: Arc<dyn ExternalReceiptLookup>,
+        timeout: Duration,
+    ) -> Result<Self, DurableError> {
+        if timeout.is_zero() {
+            return Err(DurableError::Conflict);
+        }
+        self.receipt_lookup = Some((source, timeout));
+        Ok(self)
     }
 
     fn backend(&self, id: &str, signal: &CancellationHandle) -> Arc<PostgresAtomicDurableStore> {
@@ -196,6 +212,9 @@ impl PostgresRunSupervisor {
                 and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
                 and ($9::text is null or r.run_id=$9)
                 and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
+                  or ($10::boolean and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
+                    and exists(select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                      where a#>>'{node,kind}'=$11 and a->'outcome' ? 'Unknown'))
                   or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown') and exists(
                     select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
                     join orchestration_workflow_receipts e on
@@ -215,6 +234,7 @@ impl PostgresRunSupervisor {
             .bind(RUN_LEASE_PREFIX).bind(&self.after).bind(&self.runtime.flow().id)
             .bind(self.runtime.flow().version.to_string()).bind(i64::from(self.policy.page_size))
             .bind(self.bound_run.as_deref())
+            .bind(self.receipt_lookup.is_some()).bind(parrot_workflow_core::SUBFLOW)
             .fetch_all(&self.pool).await.map_err(sql_error)?;
         let last_page = candidates.len() < self.policy.page_size as usize;
         let mut reports = Vec::with_capacity(candidates.len());
@@ -367,6 +387,21 @@ impl PostgresRunSupervisor {
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
                 )
             {
+                if let Some((source, timeout)) = &self.receipt_lookup {
+                    let workflow = match PostgresWorkflowStore::new((*db).clone()) {
+                        Ok(store) => store.with_schemas(self.runtime.schema_registry()),
+                        Err(error) => return RecoveryStatus::Storage(error),
+                    };
+                    if let Err(error) = workflow
+                        .reconcile_external_receipts(source.as_ref(), *timeout, stop)
+                        .await
+                    {
+                        return RecoveryStatus::Storage(error);
+                    }
+                    if stop.is_cancelled() {
+                        return RecoveryStatus::Stopped;
+                    }
+                }
                 return match self
                     .runtime
                     .resume_ready_checkpoint(

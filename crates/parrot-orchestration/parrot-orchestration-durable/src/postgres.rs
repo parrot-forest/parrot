@@ -24,6 +24,10 @@ pub use authority::PostgresCapabilityAuthority;
 mod inbox;
 pub use inbox::PostgresExternalEventInbox;
 mod workflow;
+pub use workflow::external::signed::{
+    ExternalReceiptKeys, ExternalReceiptLookup, ExternalReceiptQuery, ExternalReceiptRole,
+    ExternalReceiptStatement, SignedExternalReceipt,
+};
 pub use workflow::external::{ExternalSubflowKey, ExternalSubflowPart, ExternalSubflowResult};
 pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
 mod supervisor;
