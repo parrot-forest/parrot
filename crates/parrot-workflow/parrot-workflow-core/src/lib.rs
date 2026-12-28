@@ -269,6 +269,11 @@ pub enum HumanTaskDecision {
 
 #[async_trait]
 pub trait HumanTaskStore: Send + Sync {
+    /// A task decision alone does not authorize cancelling the enclosing run.
+    async fn run_cancelled(&self, _task_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// A recovery probe must not create a missing task.
     async fn read_task(
         &self,

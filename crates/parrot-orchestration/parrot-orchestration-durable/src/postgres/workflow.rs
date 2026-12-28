@@ -30,18 +30,24 @@ pub enum WorkflowReceipt {
         task: Box<HumanTaskRecord>,
     },
     Subflow(SubflowRecord),
+    RunCancelledTask {
+        operation_id: String,
+        command_id: String,
+    },
 }
 
 impl WorkflowReceipt {
     fn resumable(&self) -> bool {
         match self {
             Self::HumanTask { task, .. } => task.result.is_some(),
+            Self::RunCancelledTask { .. } => true,
             Self::Subflow(child) => child.status != SubflowStatus::Running,
         }
     }
     fn operation(&self) -> &str {
         match self {
             Self::HumanTask { operation_id, .. } => operation_id,
+            Self::RunCancelledTask { operation_id, .. } => operation_id,
             Self::Subflow(child) => &child.child_run_id,
         }
     }
@@ -108,6 +114,30 @@ impl PostgresWorkflowStore {
         let ns = self.store.namespace();
         let mut tx = self.store.pool.begin().await.map_err(db)?;
         self.store.lock_run(&mut tx, &ns.run_id).await.map_err(db)?;
+        let (result, revision) = self.change_locked(&mut tx, kind, id, apply).await?;
+        if let Some(revision) = revision {
+            self.store
+                .finish_write(tx, kind, id, revision)
+                .await
+                .map_err(db)?;
+        }
+        Ok(result)
+    }
+
+    // The caller owns the run lock and commits the command and receipts together.
+    async fn change_locked<T, R>(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        kind: &str,
+        id: &str,
+        apply: impl FnOnce(&mut Option<T>, &mut Option<WorkflowReceipt>, u64) -> Result<R, String>
+            + Send,
+    ) -> Result<(R, Option<u64>), String>
+    where
+        T: Serialize + DeserializeOwned + Send,
+        R: Send,
+    {
+        let ns = self.store.namespace();
         let row = sqlx::query(
             "select r.revision,r.body,e.body,r.digest,e.operation_id,floor(extract(epoch from clock_timestamp())*1000)::bigint
              from (values (1)) x(n)
@@ -116,7 +146,7 @@ impl PostgresWorkflowStore {
              left join orchestration_workflow_receipts e on
              e.application_id=$1 and e.runtime_id=$2 and e.tenant_id=$3 and e.run_id=$4 and e.kind=$5 and e.object_id=$6")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ns.run_id)
-            .bind(kind).bind(id).fetch_one(&mut *tx).await.map_err(db)?;
+            .bind(kind).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
         let revision: Option<i64> = row.try_get(0).map_err(db)?;
         let old: Option<Vec<u8>> = row.try_get(1).map_err(db)?;
         let event: Option<Vec<u8>> = row.try_get(2).map_err(db)?;
@@ -177,7 +207,7 @@ impl PostgresWorkflowStore {
             .transpose()
             .map_err(db)?;
         if encoded == old && evidence == event {
-            return Ok(result);
+            return Ok((result, None));
         }
         if event.is_some() {
             return Err("terminal workflow receipt is immutable".into());
@@ -204,7 +234,7 @@ impl PostgresWorkflowStore {
         .bind(revision)
         .bind(encoded)
         .bind(checksum)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
         if let Some(receipt) = receipt {
@@ -222,15 +252,11 @@ impl PostgresWorkflowStore {
             .bind(receipt.operation())
             .bind(evidence)
             .bind(receipt.resumable())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db)?;
         }
-        self.store
-            .finish_write(tx, kind, id, revision as u64)
-            .await
-            .map_err(db)?;
-        Ok(result)
+        Ok((result, Some(revision as u64)))
     }
 }
 
@@ -266,6 +292,17 @@ impl PostgresWorkflowStore {
         let Some(receipt) = receipt else {
             return Ok(task);
         };
+        if let WorkflowReceipt::RunCancelledTask {
+            operation_id,
+            command_id,
+        } = receipt
+        {
+            if command_id.trim().is_empty() || operation_id != &cancel_operation(command_id, id) {
+                return Err("invalid run cancellation receipt".into());
+            }
+            self.decide(&mut task, &approval.output, &HumanTaskDecision::Cancel)?;
+            return Ok(task);
+        }
         let WorkflowReceipt::HumanTask {
             operation_id,
             actor,
@@ -413,6 +450,12 @@ impl PostgresWorkflowStore {
 
 #[async_trait]
 impl HumanTaskStore for PostgresWorkflowStore {
+    async fn run_cancelled(&self, id: &str) -> Result<bool, String> {
+        Ok(matches!(
+            self.approval_receipt(id).await?,
+            Some(WorkflowReceipt::RunCancelledTask { .. })
+        ))
+    }
     async fn open_task(
         &self,
         task: HumanTaskRecord,
@@ -513,7 +556,10 @@ impl PostgresWorkflowStore {
                 child.error.as_ref().is_some_and(|s| !s.trim().is_empty())
                     && child.result.is_none()
                     && child.usage.is_some() == child.child_steps.is_some()
-                    && child.child_steps != Some(0)
+                    && (child.child_steps != Some(0)
+                        || (child.status == SubflowStatus::Cancelled
+                            && child.usage
+                                == Some(parrot_orchestration_core::ResourceCost::default())))
             }
         };
         if !valid
@@ -532,6 +578,111 @@ struct Child {
     record: SubflowRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<SubflowStart>,
+}
+
+fn cancel_operation(command: &str, id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((command.len() as u64).to_be_bytes());
+    hash.update(command.as_bytes());
+    hash.update(id.as_bytes());
+    format!("cancel-task:{:x}", hash.finalize())
+}
+
+impl PostgresWorkflowStore {
+    /// Only a durable, bound application wait can be cancelled by its parent.
+    pub(super) async fn cancel_waits(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cp: &RunCheckpoint,
+        command: &str,
+    ) -> Result<Vec<(String, SubflowStart)>, DurableError> {
+        use parrot_orchestration_runtime::ActiveNodeOutcome;
+        use parrot_workflow_core::{HUMAN_TASK, SUBFLOW};
+        let mut children = Vec::new();
+        if cp.active_nodes.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        for active in &cp.active_nodes {
+            let ctx = &active.context;
+            self.scope(
+                &ctx.application_id,
+                &ctx.runtime_id,
+                &ctx.tenant_id,
+                &ctx.run_id,
+            )
+            .map_err(DurableError::Store)?;
+            if ctx.node_id != active.node.id
+                || ctx.flow_version != cp.flow_version
+                || cp.run_id != ctx.run_id
+            {
+                return Err(DurableError::Conflict);
+            }
+            let ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
+                return Err(DurableError::Conflict);
+            };
+            let id = &wait.key;
+            match active.node.kind.as_str() {
+                HUMAN_TASK => {
+                    self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {
+                        let saved = row.as_ref().ok_or("missing approval")?;
+                        if saved.node.as_ref() != Some(&(ctx.node_id.clone(), ctx.flow_version))
+                            || saved.initial.run_id != ctx.run_id
+                            || saved.initial.tenant_id != ctx.tenant_id
+                            || saved.initial.task_id != *id
+                            || saved.initial.input != ctx.input
+                            || saved.output != active.node.output_schema
+                        {
+                            return Err("approval cancellation scope mismatch".into());
+                        }
+                        // Preserve a committed approval, even when its acknowledgement was lost.
+                        match receipt {
+                            None => {
+                                *receipt = Some(WorkflowReceipt::RunCancelledTask {
+                                    operation_id: cancel_operation(command, id),
+                                    command_id: command.into(),
+                                })
+                            }
+                            Some(WorkflowReceipt::HumanTask { task, .. })
+                                if task.result.is_some() => {}
+                            Some(WorkflowReceipt::RunCancelledTask { command_id, .. })
+                                if command_id == command => {}
+                            _ => return Err("conflicting approval cancellation".into()),
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(DurableError::Store)?;
+                }
+                SUBFLOW => {
+                    let (start, _) = self
+                        .change_locked::<Child, _>(tx, "subflow", id, |row, receipt, _| {
+                            let child = row.as_ref().ok_or("missing subflow")?;
+                            self.check_child(id, &child.record, receipt.as_ref())?;
+                            let start = child
+                                .start
+                                .as_ref()
+                                .ok_or("child not independently managed")?;
+                            if start.parent != *ctx
+                                || child.record.parent_node_id != ctx.node_id
+                                || child.record.parent_budget_version != ctx.state.version
+                                || id != &format!("{}/subflow/{}", ctx.run_id, ctx.node_id)
+                            {
+                                return Err("subflow cancellation scope mismatch".into());
+                            }
+                            Ok(receipt.is_none().then(|| start.clone()))
+                        })
+                        .await
+                        .map_err(DurableError::Store)?;
+                    if let Some(start) = start {
+                        children.push((id.clone(), start));
+                    }
+                }
+                _ => return Err(DurableError::Conflict),
+            }
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(children)
+    }
 }
 
 fn same_parent(a: &SubflowRecord, b: &SubflowRecord) -> Result<(), String> {

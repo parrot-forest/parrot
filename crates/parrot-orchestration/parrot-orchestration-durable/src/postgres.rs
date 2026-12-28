@@ -327,6 +327,14 @@ impl PostgresAtomicDurableStore {
             .execute(&mut **tx)
             .await
             .map_err(sql_error)?;
+        self.lock_related_run(tx, run_id).await
+    }
+
+    async fn lock_related_run(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run_id: &str,
+    ) -> Result<(), DurableError> {
         let key = format!(
             "{}:{}:{}:{}",
             self.namespace.application_id,

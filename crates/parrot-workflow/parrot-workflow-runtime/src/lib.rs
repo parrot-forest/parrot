@@ -1159,6 +1159,21 @@ impl HumanTaskNode {
             .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?
         {
             NodeOutcome::Completed { output, .. } => Ok(ResolutionProof::Ready(output)),
+            NodeOutcome::Cancelled => {
+                if let Some(store) = &self.store {
+                    if store
+                        .run_cancelled(operation)
+                        .await
+                        .map_err(RuntimeError::InvalidInput)?
+                    {
+                        return Ok(ResolutionProof::Stopped {
+                            cause: ResolutionStop::Cancelled,
+                            metering: None,
+                        });
+                    }
+                }
+                Ok(ResolutionProof::Pending)
+            }
             _ => Ok(ResolutionProof::Pending),
         }
     }

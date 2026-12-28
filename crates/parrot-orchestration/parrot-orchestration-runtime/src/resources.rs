@@ -190,7 +190,31 @@ pub(super) struct RunBudget {
 }
 
 impl RunBudget {
+    pub fn release_unstarted_child(
+        &mut self,
+        ctx: &NodeContext,
+        steps: &mut u32,
+    ) -> Result<(), RuntimeError> {
+        self.apply_child_usage(ctx, steps, ResourceCost::default(), 0)
+    }
+
     pub fn settle_child(
+        &mut self,
+        ctx: &NodeContext,
+        steps: &mut u32,
+        used: ResourceCost,
+        actual: u32,
+    ) -> Result<(), RuntimeError> {
+        if actual == 0 {
+            return Err(RuntimeError::InvalidOutput {
+                node: ctx.node_id.clone(),
+                reason: "invalid child usage receipt".into(),
+            });
+        }
+        self.apply_child_usage(ctx, steps, used, actual)
+    }
+
+    fn apply_child_usage(
         &mut self,
         ctx: &NodeContext,
         steps: &mut u32,
@@ -205,8 +229,7 @@ impl RunBudget {
             node: ctx.node_id.clone(),
             reason: "invalid child usage receipt".into(),
         };
-        if actual == 0
-            || actual > held
+        if actual > held
             || used.bytes > reserved.bytes
             || used.external_calls > reserved.external_calls
             || used.cost_micros > reserved.cost_micros

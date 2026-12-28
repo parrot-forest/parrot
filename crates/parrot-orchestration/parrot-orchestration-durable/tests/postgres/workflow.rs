@@ -763,6 +763,305 @@ fn independent_with(
 }
 
 #[tokio::test]
+async fn cascade_racing_approval_keeps_the_committed_decision() {
+    let Some(base) = store().await else { return };
+    let (mut parent, worker, db) = independent(&base);
+    let stop = CancellationHandle::new();
+    let id = child().child_run_id;
+    start_order(&parent, &stop).await;
+    worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+    let tasks = reopen(db.namespace().clone()).await;
+    let rev = base
+        .load("run-1")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint_version;
+    let cmd = parent_cancel();
+    let (approval, cancellation) = tokio::join!(
+        tasks.complete(
+            "approve",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Approve {
+                output: OrchestrationValue::text("paid")
+            }
+        ),
+        base.submit_control("orders", 1, rev, &cmd)
+    );
+    cancellation.unwrap();
+    let receipt = tasks.approval_receipt("approve").await.unwrap().unwrap();
+    let child = worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+    assert_eq!(parent.recover_page(&stop).await.unwrap().len(), 1);
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    if approval.is_ok() {
+        assert!(matches!(receipt, WorkflowReceipt::HumanTask { .. }));
+        assert_eq!(child.status, SubflowStatus::Completed);
+        assert_eq!(cp.status, CheckpointStatus::Completed);
+        assert_eq!(cp.output, Some(OrchestrationValue::text("paid")));
+    } else {
+        assert!(matches!(receipt, WorkflowReceipt::RunCancelledTask { .. }));
+        assert_eq!(child.status, SubflowStatus::Cancelled);
+        assert_eq!(cp.status, CheckpointStatus::Cancelled);
+    }
+    assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cascade_inflight_payment_requires_original_receipt() {
+    use parrot_orchestration_runtime::{NodeError, RunStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Payment(tokio::sync::Notify, AtomicUsize);
+    #[async_trait::async_trait]
+    impl NodeExecutor for Payment {
+        async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some("pay-77".into())
+        }
+    }
+    let Some(base) = store().await else { return };
+    let payment = Arc::new(Payment::default());
+    let (mut parent, worker, db) = independent_with(&base, Some(payment.clone()));
+    let stop = CancellationHandle::new();
+    let id = child().child_run_id;
+    start_order(&parent, &stop).await;
+    let rev = base
+        .load("run-1")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint_version;
+    let cmd = parent_cancel();
+    let submit = || base.submit_control("orders", 1, rev, &cmd);
+    let cancel = async {
+        payment.0.notified().await;
+        assert_eq!(submit().await.unwrap().status, RunStatus::Accepted);
+    };
+    let dispatch = async { tokio::join!(worker.drive_subflow("run-1", &id, &stop), cancel) };
+    let (child, _) = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+        .await
+        .unwrap();
+    assert_eq!(child.unwrap().status, SubflowStatus::Running);
+    let cp = db.load(&id).await.unwrap().unwrap();
+    assert!(
+        matches!(&cp.status,CheckpointStatus::Unknown{operation_id,..} if operation_id=="pay-77")
+    );
+    assert_eq!(submit().await.unwrap().status, RunStatus::Accepted);
+    assert!(parent.recover_page(&stop).await.unwrap().is_empty());
+    assert_eq!(
+        worker
+            .drive_subflow("run-1", &id, &stop)
+            .await
+            .unwrap()
+            .status,
+        SubflowStatus::Running
+    );
+    let paid = OrchestrationValue::text("paid");
+    let result = worker
+        .resolve(
+            &id,
+            cp.checkpoint_version,
+            "pay-77".into(),
+            paid.clone(),
+            &stop,
+        )
+        .await;
+    assert!(matches!(result, RecoveryStatus::Completed(_)), "{result:?}");
+    let receipt = worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+    assert_eq!(receipt.result, Some(paid.clone()));
+    let result = parent.recover_page(&stop).await.unwrap();
+    assert!(matches!(&result[0].status,RecoveryStatus::Completed(done) if done.output==paid));
+    assert_eq!(submit().await.unwrap().status, RunStatus::Completed);
+    assert_eq!(payment.1.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cascade_before_child_start() {
+    cascade(false, false).await;
+}
+
+#[tokio::test]
+async fn cascade_during_child_approval() {
+    cascade(true, false).await;
+}
+
+#[tokio::test]
+async fn cascade_preserves_child_completion_after_lost_parent_receipt() {
+    cascade(true, true).await;
+}
+
+fn parent_cancel() -> parrot_orchestration_runtime::CommandEnvelope {
+    use parrot_orchestration_runtime::{CommandEnvelope, RunCommand};
+    CommandEnvelope {
+        command_id: "stop-order".into(),
+        actor_id: "operator".into(),
+        tenant_id: "tenant-a".into(),
+        trace: Default::default(),
+        deadline_unix_ms: None,
+        command: RunCommand::Cancel {
+            run_id: "run-1".into(),
+            reason: "stop order".into(),
+        },
+    }
+}
+
+async fn start_order(parent: &PostgresRunSupervisor, stop: &CancellationHandle) {
+    let started = parent
+        .start(
+            "run-1",
+            OrchestrationValue::text("order"),
+            BudgetSnapshot::new(20, 60000),
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &CancellationHandle::new(),
+            stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            started,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{started:?}"
+    );
+}
+
+async fn cascade(start: bool, completed: bool) {
+    use parrot_orchestration_runtime::RunStatus;
+    let Some(base) = store().await else { return };
+    let (parent, mut worker, child_db) = independent(&base);
+    let stop = CancellationHandle::new();
+    let id = child().child_run_id;
+    start_order(&parent, &stop).await;
+    let tasks = Workflow::new(child_db.clone()).unwrap();
+    let approve = || {
+        tasks.complete(
+            "approve",
+            "tenant-a",
+            "alice",
+            0,
+            HumanTaskDecision::Approve {
+                output: OrchestrationValue::text("released"),
+            },
+        )
+    };
+    if start {
+        assert_eq!(
+            worker
+                .drive_subflow("run-1", &id, &stop)
+                .await
+                .unwrap()
+                .status,
+            SubflowStatus::Running
+        );
+        if completed {
+            approve().await.unwrap();
+            assert!(matches!(
+                worker.recover_page(&stop).await.unwrap()[0].status,
+                RecoveryStatus::Completed(_)
+            ));
+        }
+    }
+    let expected = base
+        .load("run-1")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint_version;
+    let cmd = parent_cancel();
+    let mut wrong = cmd.clone();
+    wrong.tenant_id = "other".into();
+    assert!(base
+        .submit_control("orders", 1, expected, &wrong)
+        .await
+        .is_err());
+    assert!(base
+        .submit_control("orders", 1, expected + 1, &cmd)
+        .await
+        .is_err());
+    let submit = || base.submit_control("orders", 1, expected, &cmd);
+    let accepted = submit().await.unwrap();
+    assert_eq!(accepted.status, RunStatus::Accepted);
+    assert_eq!(submit().await.unwrap(), accepted);
+    drop(worker);
+    drop(parent);
+    let (mut successor, worker, _) = independent(&base);
+    if !start {
+        // A deployment without the original start identity cannot consume the command.
+        let alien = worker
+            .start(
+                &id,
+                OrchestrationValue::text("order"),
+                BudgetSnapshot::new(20, 60000),
+                RunContextOverrides {
+                    tenant_id: "tenant-a".into(),
+                    ..Default::default()
+                },
+                &CancellationHandle::new(),
+                &stop,
+            )
+            .await;
+        assert!(
+            matches!(
+                alien,
+                RecoveryStatus::Runtime(_) | RecoveryStatus::Storage(_)
+            ),
+            "{alien:?}"
+        );
+        assert!(child_db.load(&id).await.unwrap().is_none());
+    }
+    let child = worker.drive_subflow("run-1", &id, &stop).await.unwrap();
+    assert_eq!(
+        child.status,
+        if completed {
+            SubflowStatus::Completed
+        } else {
+            SubflowStatus::Cancelled
+        }
+    );
+    let task = HumanTaskStore::get(&tasks, "approve").await.unwrap();
+    if !start {
+        assert!(task.is_none());
+    } else if !completed {
+        assert_eq!(task.unwrap().status, HumanTaskStatus::Cancelled);
+        assert!(approve().await.is_err());
+    }
+    let reports = successor.recover_page(&stop).await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    assert_eq!(
+        cp.status,
+        if completed {
+            CheckpointStatus::Completed
+        } else {
+            CheckpointStatus::Cancelled
+        }
+    );
+    let receipt = submit().await.unwrap();
+    assert_eq!(
+        receipt.status,
+        if completed {
+            RunStatus::Completed
+        } else {
+            RunStatus::Cancelled
+        }
+    );
+    assert_eq!(receipt.checkpoint_version, cp.checkpoint_version);
+    let budget = cp.admission.unwrap().budget;
+    assert_eq!(budget.consumed_steps, if start { 2 } else { 1 });
+    assert_eq!(budget.consumed_bytes, if start { 7 } else { 0 });
+    assert!(successor.recover_page(&stop).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn independent_failed_child_returns_failure_to_waiting_parent() {
     check_terminal_child(false).await;
 }

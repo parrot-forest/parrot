@@ -4776,6 +4776,11 @@ impl InlineRuntime {
         })
     }
 
+    /// Also discover stopped child runs without fabricating a successful output.
+    pub async fn has_ready_receipt(&self, cp: &RunCheckpoint) -> Result<bool, RuntimeError> {
+        Ok(self.ready_receipt(cp, true).await?.is_some())
+    }
+
     async fn ready_receipt(
         &self,
         cp: &RunCheckpoint,
@@ -5313,7 +5318,14 @@ impl InlineRuntime {
             }
             if let ResolutionProof::Stopped { cause, metering } = proof {
                 if let Some((usage, actual)) = metering {
-                    admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                    if cause == ResolutionStop::Cancelled
+                        && actual == 0
+                        && usage == ResourceCost::default()
+                    {
+                        admission.release_unstarted_child(&active.context, &mut steps)?;
+                    } else {
+                        admission.settle_child(&active.context, &mut steps, usage, actual)?;
+                    }
                 }
                 let (error, kind) = match cause {
                     ResolutionStop::Failed(message) => (

@@ -680,12 +680,11 @@ impl PostgresRunSupervisor {
                 if matches!(
                     saved.status,
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
-                ) && self
+                ) && !self
                     .runtime
-                    .ready_resolution(&saved)
+                    .has_ready_receipt(&saved)
                     .await
                     .map_err(|e| DurableError::Store(e.to_string()))?
-                    .is_none()
                 {
                     return Ok(record);
                 }
@@ -742,7 +741,13 @@ impl PostgresRunSupervisor {
         if !child.active_nodes.is_empty() {
             return Err(DurableError::Conflict);
         }
-        if child.steps > 0 {
+        if child.steps > 0
+            || (record.status == SubflowStatus::Cancelled
+                && !child
+                    .events
+                    .iter()
+                    .any(|e| e.kind == parrot_orchestration_core::EventKind::NodeStarted))
+        {
             let used = &child
                 .admission
                 .as_ref()
