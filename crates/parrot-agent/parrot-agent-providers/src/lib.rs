@@ -146,70 +146,7 @@ impl ProviderRouter {
             .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
     }
     pub async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, RouteError> {
-        let mut candidates = Vec::new();
-        for id in &self.policy.preferred {
-            if let Ok(provider) = self.registry.get(id) {
-                candidates.push(provider);
-            }
-        }
-        for id in self.registry.ids() {
-            if !self.policy.preferred.contains(&id) {
-                candidates.push(self.registry.get(&id)?);
-            }
-        }
-        candidates.retain(|provider| provider.capabilities().supports_parts(&request.messages));
-        candidates.retain(|provider| {
-            self.policy.allowed_providers.is_empty()
-                || self.policy.allowed_providers.contains(provider.id())
-        });
-        if request.output_schema.is_some() {
-            candidates.retain(|provider| provider.capabilities().structured_output);
-        }
-        if !request.tools.is_empty() {
-            candidates.retain(|provider| provider.capabilities().tool_calling);
-        }
-        if candidates.is_empty() {
-            return Err(RouteError::NoProvider);
-        }
-        let attempts = self.policy.max_attempts.max(1);
-        let mut last = None;
-
-        for attempt in 0..attempts {
-            for provider in &candidates {
-                self.reserve()?;
-                let request = request.clone();
-                let result = match self
-                    .policy
-                    .request_timeout
-                    .or_else(|| provider.default_timeout())
-                {
-                    Some(limit) => match timeout(limit, provider.complete(request)).await {
-                        Ok(result) => result,
-                        Err(_) => Err(ProviderError::Timeout),
-                    },
-                    None => provider.complete(request).await,
-                };
-                match result {
-                    Ok(response) => {
-                        self.account(&response.usage)?;
-                        if response.provider_id != provider.id() {
-                            return Err(ProviderError::Protocol("wrong provider id".into()).into());
-                        }
-                        return Ok(response);
-                    }
-                    Err(error) if error.retryable() => {
-                        last = Some(error);
-                    }
-                    Err(error) => return Err(RouteError::Provider(error)),
-                }
-            }
-            if attempt + 1 < attempts {
-                sleep(self.policy.backoff.saturating_mul(attempt + 1)).await;
-            }
-        }
-        Err(RouteError::Provider(last.unwrap_or(
-            ProviderError::Unavailable("all providers failed".into()),
-        )))
+        self.route(request, None).await
     }
 
     pub async fn stream(&self, request: ModelRequest) -> Result<Vec<ProviderEvent>, RouteError> {
@@ -230,98 +167,212 @@ impl ProviderRouter {
         request: ModelRequest,
         out: tokio::sync::mpsc::Sender<ProviderEvent>,
     ) -> Result<(), RouteError> {
+        self.route(request, Some(&out)).await.map(|_| ())
+    }
+
+    async fn route(
+        &self,
+        request: ModelRequest,
+        out: Option<&tokio::sync::mpsc::Sender<ProviderEvent>>,
+    ) -> Result<ModelResponse, RouteError> {
+        if request.request_id.trim().is_empty() {
+            return Err(ProviderError::InvalidRequest("empty request id".into()).into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
         let mut candidates = Vec::new();
-        for id in &self.policy.preferred {
-            if let Ok(provider) = self.registry.get(id) {
+        for id in self
+            .policy
+            .preferred
+            .iter()
+            .chain(self.registry.ids().iter())
+        {
+            if !ids.insert(id.clone())
+                || (!self.policy.allowed_providers.is_empty()
+                    && !self.policy.allowed_providers.contains(id))
+            {
+                continue;
+            }
+            let Ok(provider) = self.registry.get(id) else {
+                continue;
+            };
+            let caps = provider.capabilities();
+            if caps.supports_parts(&request.messages)
+                && (request.tools.is_empty() || caps.tool_calling)
+                && (request.output_schema.is_none() || caps.structured_output)
+            {
                 candidates.push(provider);
             }
         }
-        for id in self.registry.ids() {
-            if !self.policy.preferred.contains(&id) {
-                candidates.push(self.registry.get(&id)?);
-            }
-        }
-        candidates.retain(|provider| {
-            provider.capabilities().supports_parts(&request.messages)
-                && provider.capabilities().streaming
-                && (request.tools.is_empty() || provider.capabilities().tool_calling)
-                && (request.output_schema.is_none() || provider.capabilities().structured_output)
-                && (self.policy.allowed_providers.is_empty()
-                    || self.policy.allowed_providers.contains(provider.id()))
-        });
         if candidates.is_empty() {
             return Err(RouteError::NoProvider);
         }
-        let provider = &candidates[0];
-        self.reserve()?;
-        let limit = self
-            .policy
-            .request_timeout
-            .or_else(|| provider.default_timeout())
-            .unwrap_or(Duration::from_secs(120));
-        let request_id = request.request_id.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let forward = async {
-            let mut used = Usage::default();
-            let mut completed = false;
-            while let Some(event) = rx.recv().await {
-                if completed {
-                    return Err(ProviderError::Protocol("event after completion".into()));
+        if out.is_some() {
+            candidates.retain(|p| p.capabilities().streaming);
+            if candidates.is_empty() {
+                return Err(ProviderError::UnsupportedCapability("streaming".into()).into());
+            }
+        }
+        let mut last = None;
+        for attempt in 0..self.policy.max_attempts.max(1) {
+            if attempt != 0 {
+                let delay = sleep(self.policy.backoff.saturating_mul(attempt));
+                if let Some(out) = out {
+                    tokio::select! {
+                        _ = out.closed() => return Err(ProviderError::Cancelled.into()),
+                        _ = delay => {}
+                    }
+                } else {
+                    delay.await;
                 }
-                let current = match &event {
-                    ProviderEvent::Completed(r)
-                        if r.request_id == request_id && r.provider_id == provider.id() =>
-                    {
-                        completed = true;
-                        Some(&r.usage)
-                    }
-                    ProviderEvent::Usage(u) => Some(u),
-                    ProviderEvent::Delta {
-                        request_id: id,
-                        content,
-                    } if *id == request_id => {
-                        content
-                            .validate(Default::default())
-                            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-                        None
-                    }
-                    _ => {
-                        return Err(ProviderError::Protocol(
-                            "unexpected response identity".into(),
-                        ))
+            }
+            for provider in &candidates {
+                if out.is_some_and(|tx| tx.is_closed()) {
+                    return Err(ProviderError::Cancelled.into());
+                }
+                let limit = match (self.policy.request_timeout, provider.default_timeout()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if limit.is_some_and(|l| l.is_zero()) {
+                    return Err(
+                        ProviderError::NotDispatched("timeout before dispatch".into()).into(),
+                    );
+                }
+                self.reserve()?;
+                let send = async {
+                    if let Some(out) = out {
+                        tokio::select! {
+                            biased;
+                            _ = out.closed() => Err(ProviderError::Cancelled),
+                            result = self.stream_attempt(provider.as_ref(), &request, out) => result,
+                        }
+                    } else {
+                        let response = provider.complete(request.clone()).await?;
+                        if response.provider_id != provider.id()
+                            || response.request_id != request.request_id
+                        {
+                            return Err(ProviderError::Protocol(
+                                "unexpected response identity".into(),
+                            ));
+                        }
+                        self.account(&response.usage)?;
+                        Ok(response)
                     }
                 };
-                if let Some(u) = current {
-                    let mut delta = Usage::default();
-                    macro_rules! charge {
-                        ($field:ident) => {
-                            delta.$field = u.$field.saturating_sub(used.$field);
-                            used.$field = used.$field.max(u.$field);
-                        };
+                let result = match limit {
+                    Some(duration) => timeout(duration, send)
+                        .await
+                        .unwrap_or(Err(ProviderError::Timeout)),
+                    None => send.await,
+                };
+                match result {
+                    Ok(response) => return Ok(response),
+                    Err(error) if error.retryable() => last = Some(error),
+                    Err(error) => {
+                        return Err(error
+                            .for_attempt(provider.id(), &request.request_id, false)
+                            .into())
                     }
-                    charge!(input_tokens);
-                    charge!(output_tokens);
-                    charge!(estimated_cost_micros);
-                    charge!(input_bytes);
-                    charge!(output_bytes);
-                    self.account(&delta)?;
                 }
-                out.send(event)
+            }
+        }
+        Err(last
+            .map(RouteError::Provider)
+            .unwrap_or(RouteError::NoProvider))
+    }
+
+    async fn stream_attempt(
+        &self,
+        provider: &dyn Provider,
+        request: &ModelRequest,
+        out: &tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<ModelResponse, ProviderError> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut delivery = provider.stream_into(request.clone(), tx);
+        let mut result = None;
+        let mut observed = false;
+        let mut terminal = None;
+        let mut used = Usage::default();
+        // Drain already queued frames even when the provider immediately
+        // returns an error. A queued delta invalidates a non-dispatch claim.
+        loop {
+            let event = tokio::select! {
+                done = &mut delivery, if result.is_none() => {
+                    result = Some(done);
+                    rx.close();
+                    continue;
+                }
+                event = rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                }
+            };
+            observed = true;
+            if terminal.is_some() {
+                return Err(ProviderError::Protocol("event after completion".into()));
+            }
+            match event {
+                ProviderEvent::Completed(response)
+                    if response.request_id == request.request_id
+                        && response.provider_id == provider.id() =>
+                {
+                    self.account_increment(&mut used, &response.usage)?;
+                    terminal = Some(response);
+                }
+                ProviderEvent::Usage(usage) => {
+                    self.account_increment(&mut used, &usage)?;
+                    out.send(ProviderEvent::Usage(usage))
+                        .await
+                        .map_err(|_| ProviderError::Cancelled)?;
+                }
+                ProviderEvent::Delta {
+                    request_id,
+                    content,
+                } if request_id == request.request_id => {
+                    content
+                        .validate(Default::default())
+                        .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+                    out.send(ProviderEvent::Delta {
+                        request_id,
+                        content,
+                    })
                     .await
                     .map_err(|_| ProviderError::Cancelled)?;
+                }
+                _ => {
+                    return Err(ProviderError::Protocol(
+                        "unexpected response identity".into(),
+                    ))
+                }
             }
-            if !completed {
-                return Err(ProviderError::Protocol("missing completion".into()));
-            }
-            Ok(())
-        };
-        let deliver = async { tokio::try_join!(provider.stream_into(request, tx), forward) };
-        tokio::select! {
-            biased;
-            _=out.closed()=>return Err(ProviderError::Cancelled.into()),
-            result=timeout(limit,deliver)=>{result.map_err(|_|ProviderError::Timeout)??;}
         }
-        Ok(())
+        let status = match result {
+            Some(status) => status,
+            None => delivery.await,
+        };
+        status.map_err(|e| e.for_attempt(provider.id(), &request.request_id, observed))?;
+        let response =
+            terminal.ok_or_else(|| ProviderError::Protocol("missing completion".into()))?;
+        out.send(ProviderEvent::Completed(response.clone()))
+            .await
+            .map_err(|_| ProviderError::Cancelled)?;
+        Ok(response)
+    }
+
+    fn account_increment(&self, used: &mut Usage, current: &Usage) -> Result<(), ProviderError> {
+        let mut delta = Usage::default();
+        macro_rules! charge {
+            ($field:ident) => {
+                delta.$field = current.$field.saturating_sub(used.$field);
+                used.$field = used.$field.max(current.$field);
+            };
+        }
+        charge!(input_tokens);
+        charge!(output_tokens);
+        charge!(estimated_cost_micros);
+        charge!(input_bytes);
+        charge!(output_bytes);
+        self.account(&delta)
     }
 }
 
@@ -379,6 +430,27 @@ impl MockProvider {
 
 #[async_trait]
 impl Provider for MockProvider {
+    async fn stream_into(
+        &self,
+        request: ModelRequest,
+        tx: tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        if !self.capabilities.streaming {
+            return Err(ProviderError::UnsupportedCapability("streaming".into()));
+        }
+        let response = self.complete(request).await?;
+        for content in &response.message.parts {
+            tx.send(ProviderEvent::Delta {
+                request_id: response.request_id.clone(),
+                content: content.clone(),
+            })
+            .await
+            .map_err(|_| ProviderError::Cancelled)?;
+        }
+        tx.send(ProviderEvent::Completed(response))
+            .await
+            .map_err(|_| ProviderError::Cancelled)
+    }
     fn id(&self) -> &str {
         &self.id
     }

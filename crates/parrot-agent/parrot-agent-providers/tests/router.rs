@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use parrot_agent_core::UsageBudget;
 use parrot_agent_provider_api::{
-    ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError,
+    ModelRequest, ModelResponse, Provider, ProviderCapabilities, ProviderError, ProviderEvent,
 };
 use parrot_agent_providers::{
-    text_request, MockProvider, ProviderRegistry, ProviderRouter, RoutePolicy,
+    text_request, MockProvider, ProviderRegistry, ProviderRouter, RouteError, RoutePolicy,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ impl Provider for SlowProvider {
 async fn router_falls_back_after_retryable_provider_failure() {
     let first = Arc::new(MockProvider::new("first"));
     let second = Arc::new(MockProvider::new("second"));
-    first.push_response(Err(ProviderError::Unavailable("offline".into())));
+    first.push_response(Err(ProviderError::NotDispatched("offline".into())));
     second.push_response(Ok(MockProvider::response(
         &text_request("r1", "hello"),
         "world",
@@ -93,12 +93,12 @@ async fn router_streams_provider_events_with_capability_filtering() {
     let events = router.stream(text_request("r3", "hello")).await.unwrap();
     assert!(matches!(
         events.as_slice(),
-        [parrot_agent_provider_api::ProviderEvent::Completed(_)]
+        [ProviderEvent::Delta { .. }, ProviderEvent::Completed(_)]
     ));
 }
 
 #[tokio::test]
-async fn router_falls_back_after_provider_timeout() {
+async fn router_timeout_after_dispatch_preserves_identity() {
     let slow = Arc::new(SlowProvider {
         id: "slow".into(),
         capabilities: ProviderCapabilities {
@@ -110,7 +110,7 @@ async fn router_falls_back_after_provider_timeout() {
     let fallback = Arc::new(MockProvider::new("fallback"));
     let registry = ProviderRegistry::default();
     registry.register(slow).unwrap();
-    registry.register(fallback).unwrap();
+    registry.register(fallback.clone()).unwrap();
     let router = ProviderRouter::new(
         registry,
         RoutePolicy {
@@ -121,11 +121,12 @@ async fn router_falls_back_after_provider_timeout() {
             ..Default::default()
         },
     );
-    let response = router
-        .complete(text_request("r4", "timeout"))
-        .await
-        .unwrap();
-    assert_eq!(response.provider_id, "fallback");
+    assert!(
+        matches!(router.complete(text_request("r4", "timeout")).await,
+        Err(RouteError::Provider(ProviderError::OutcomeUnknown{provider_id,request_id}))
+        if provider_id=="slow" && request_id=="r4")
+    );
+    assert_eq!(fallback.call_count(), 0);
 }
 
 #[tokio::test]
@@ -167,4 +168,159 @@ async fn router_enforces_provider_allow_list_and_usage_budget() {
             ProviderError::BudgetExceeded(_)
         ))
     ));
+}
+
+#[tokio::test]
+async fn lost_receipt_does_not_repeat_a_billable_request() {
+    let first = Arc::new(MockProvider::new("first"));
+    let fallback = Arc::new(MockProvider::new("second"));
+    first.push_response(Err(ProviderError::Timeout));
+    let registry = ProviderRegistry::default();
+    registry.register(first.clone()).unwrap();
+    registry.register(fallback.clone()).unwrap();
+    let router = ProviderRouter::new(registry, RoutePolicy::default());
+    let result = router.complete(text_request("paid-1", "answer")).await;
+    assert_eq!(fallback.call_count(), 0, "{result:?}");
+    assert_eq!(first.call_count(), 1);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn stream_fallback_requires_positive_non_dispatch_evidence() {
+    for error in [
+        ProviderError::NotDispatched("connect".into()),
+        ProviderError::Unavailable("transport".into()),
+        ProviderError::Timeout,
+        ProviderError::Protocol("invalid".into()),
+    ] {
+        let first = Arc::new(MockProvider::new("a"));
+        let second = Arc::new(MockProvider::new("b"));
+        first.push_response(Err(error.clone()));
+        let registry = ProviderRegistry::default();
+        registry.register(first.clone()).unwrap();
+        registry.register(second.clone()).unwrap();
+        let router = ProviderRouter::new(registry, RoutePolicy::default());
+        let events = router.stream(text_request("s", "x")).await;
+        if error.retryable() {
+            assert!(
+                matches!(&events.unwrap()[..],[ProviderEvent::Delta{..},ProviderEvent::Completed(r)] if r.provider_id=="b")
+            );
+            assert_eq!(second.call_count(), 1);
+            assert_eq!(router.usage().calls, 2);
+        } else {
+            assert!(
+                matches!(events,Err(RouteError::Provider(ProviderError::OutcomeUnknown{provider_id,request_id})) if provider_id=="a" && request_id=="s")
+            );
+            assert_eq!(second.call_count(), 0);
+            assert_eq!(router.usage().calls, 1);
+        }
+    }
+}
+
+struct BrokenStream(ProviderCapabilities);
+#[async_trait]
+impl Provider for BrokenStream {
+    fn id(&self) -> &str {
+        "a"
+    }
+    fn capabilities(&self) -> &ProviderCapabilities {
+        &self.0
+    }
+    async fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ProviderError> {
+        panic!("unexpected complete")
+    }
+    async fn stream_into(
+        &self,
+        r: ModelRequest,
+        tx: tokio::sync::mpsc::Sender<ProviderEvent>,
+    ) -> Result<(), ProviderError> {
+        tx.send(ProviderEvent::Delta {
+            request_id: r.request_id.clone(),
+            content: parrot_agent_core::ContentPart::Text {
+                text: "partial".into(),
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(ProviderEvent::Completed(MockProvider::response(
+            &r,
+            "partial",
+            self.id(),
+        )))
+        .await
+        .unwrap();
+        Err(ProviderError::NotDispatched("contradiction".into()))
+    }
+}
+
+#[tokio::test]
+async fn queued_delta_prevents_failover_and_terminal_is_not_leaked() {
+    let registry = ProviderRegistry::default();
+    registry
+        .register(Arc::new(BrokenStream(ProviderCapabilities {
+            text_input: true,
+            streaming: true,
+            ..Default::default()
+        })))
+        .unwrap();
+    let fallback = Arc::new(MockProvider::new("b"));
+    registry.register(fallback.clone()).unwrap();
+    let router = ProviderRouter::new(registry, RoutePolicy::default());
+    for _ in 0..32 {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(matches!(
+            router.stream_into(text_request("stream", "x"), tx).await,
+            Err(RouteError::Provider(ProviderError::OutcomeUnknown { .. }))
+        ));
+        assert!(matches!(rx.recv().await, Some(ProviderEvent::Delta { .. })));
+        assert!(rx.recv().await.is_none());
+    }
+    assert_eq!(fallback.call_count(), 0);
+}
+
+#[tokio::test]
+async fn stream_without_support_does_not_use_completion() {
+    for advertised in [false, true] {
+        let registry = ProviderRegistry::default();
+        registry
+            .register(Arc::new(SlowProvider {
+                id: "plain".into(),
+                capabilities: ProviderCapabilities {
+                    text_input: true,
+                    streaming: advertised,
+                    ..Default::default()
+                },
+            }))
+            .unwrap();
+        let router = ProviderRouter::new(registry, RoutePolicy::default());
+        assert!(matches!(
+            router.stream(text_request("s", "x")).await,
+            Err(RouteError::Provider(ProviderError::UnsupportedCapability(
+                _
+            )))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn mismatched_request_is_unknown_and_closed_stream_never_dispatches() {
+    let first = Arc::new(MockProvider::new("a"));
+    first.push_response(Ok(MockProvider::response(
+        &text_request("other", "x"),
+        "wrong",
+        "a",
+    )));
+    let registry = ProviderRegistry::default();
+    registry.register(first.clone()).unwrap();
+    let router = ProviderRouter::new(registry, RoutePolicy::default());
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(rx);
+    assert!(matches!(
+        router.stream_into(text_request("wanted", "x"), tx).await,
+        Err(RouteError::Provider(ProviderError::Cancelled))
+    ));
+    assert_eq!(first.call_count(), 0);
+    assert!(
+        matches!(router.complete(text_request("wanted","x")).await,Err(RouteError::Provider(ProviderError::OutcomeUnknown{request_id,..})) if request_id=="wanted")
+    );
 }

@@ -6,7 +6,7 @@ use parrot_agent_core::{
     MessageRole, Metadata, NodeDefinition, NodeId, RunState, TraceContext, ValueLimits,
 };
 pub use parrot_agent_provider_api::RunUsage;
-use parrot_agent_provider_api::{ModelRequest, Provider};
+use parrot_agent_provider_api::{ModelRequest, Provider, ProviderError};
 use parrot_api::types::BoxedActorRef;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -58,6 +58,11 @@ pub struct RunOverrides {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("provider {provider_id} request {request_id} requires reconciliation")]
+    ProviderOutcomeUnknown {
+        provider_id: String,
+        request_id: String,
+    },
     #[error("run paused pending approval")]
     ApprovalRequired,
     #[error(transparent)]
@@ -86,13 +91,46 @@ struct Signal {
     paused: bool,
 }
 #[derive(Clone)]
-pub struct CancellationFlag(tokio::sync::watch::Sender<Signal>);
+pub struct CancellationFlag(
+    tokio::sync::watch::Sender<Signal>,
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+);
 impl Default for CancellationFlag {
     fn default() -> Self {
-        Self(tokio::sync::watch::channel(Signal::default()).0)
+        Self(
+            tokio::sync::watch::channel(Signal::default()).0,
+            Default::default(),
+        )
     }
 }
 impl CancellationFlag {
+    /// Only track active dispatches. An interrupted request stays unresolved
+    /// until its owner handles the returned Unknown or reopens the journal.
+    fn dispatch(&self, request: &str, provider: &str) {
+        self.1
+            .lock()
+            .unwrap()
+            .insert(request.into(), provider.into());
+    }
+    fn settle(&self, request: &str) {
+        self.1.lock().unwrap().remove(request);
+    }
+    pub fn pending_provider(&self, run: &str) -> Option<RuntimeError> {
+        self.1
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| {
+                id.rsplit_once(":step:")
+                    .is_some_and(|(parent, _)| parent == run)
+            })
+            .map(
+                |(request_id, provider_id)| RuntimeError::ProviderOutcomeUnknown {
+                    provider_id: provider_id.clone(),
+                    request_id: request_id.clone(),
+                },
+            )
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -118,6 +156,9 @@ impl CancellationFlag {
 
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
+    fn provider_id(&self) -> Option<&str> {
+        None
+    }
     fn retry_safe(&self) -> bool {
         false
     }
@@ -484,11 +525,20 @@ impl GraphRunner {
                         .unwrap_or_default();
                     let mut attempts = 0u32;
                     loop {
+                        if let Some(provider) = executor.provider_id() {
+                            cancel.dispatch(&step_id, provider);
+                        }
                         let execute = executor.execute(node, context.clone());
                         let result = match node.timeout() {
                             Some(limit) => tokio::time::timeout(limit, execute)
                                 .await
                                 .unwrap_or_else(|_| {
+                                    if let Some(provider) = executor.provider_id() {
+                                        return Err(RuntimeError::ProviderOutcomeUnknown {
+                                            provider_id: provider.into(),
+                                            request_id: step_id.clone(),
+                                        });
+                                    }
                                     Err(RuntimeError::Node {
                                         node: id.clone(),
                                         reason: "node timeout".into(),
@@ -496,6 +546,11 @@ impl GraphRunner {
                                 }),
                             None => execute.await,
                         };
+                        if executor.provider_id().is_some()
+                            && !matches!(result, Err(RuntimeError::ProviderOutcomeUnknown { .. }))
+                        {
+                            cancel.settle(&step_id);
+                        }
                         match result {
                             Ok(result) => {
                                 node.output_schema.validate(&result.output).map_err(|e| {
@@ -510,6 +565,7 @@ impl GraphRunner {
                             }
                             Err(
                                 e @ (RuntimeError::Cancelled(_)
+                                | RuntimeError::ProviderOutcomeUnknown { .. }
                                 | RuntimeError::WallTimeExceeded
                                 | RuntimeError::StepBudgetExceeded),
                             ) => return Err(e),
@@ -551,9 +607,9 @@ impl GraphRunner {
             check()?;
             let completed = tokio::select! {
                 biased;
-                _=signals.wait_for(|s|s.cancelled)=>return Err(RuntimeError::Cancelled(run.clone())),
-                _=tokio::time::sleep_until(deadline)=>return Err(RuntimeError::WallTimeExceeded),
-                result=futures::future::try_join_all(jobs)=>result?,
+                _=signals.wait_for(|s|s.cancelled)=>return Err(cancel.pending_provider(&run).unwrap_or_else(||RuntimeError::Cancelled(run.clone()))),
+                _=tokio::time::sleep_until(deadline)=>return Err(cancel.pending_provider(&run).unwrap_or(RuntimeError::WallTimeExceeded)),
+                result=futures::future::try_join_all(jobs)=>result.map_err(|e|cancel.pending_provider(&run).unwrap_or(e))?,
             };
             if cancel.0.borrow().paused {
                 tokio::time::timeout_at(deadline, signals.wait_for(|s| !s.paused || s.cancelled))
@@ -774,6 +830,9 @@ impl ProviderNodeAdapter {
 
 #[async_trait]
 impl NodeExecutor for ProviderNodeAdapter {
+    fn provider_id(&self) -> Option<&str> {
+        Some(self.provider.id())
+    }
     async fn execute(
         &self,
         node: &NodeDefinition,
@@ -835,51 +894,84 @@ impl NodeExecutor for ProviderNodeAdapter {
             node: node.id.clone(),
             reason: error.to_string(),
         };
+        let provider_id = self.provider.id();
+        let timeout = match (self.timeout, self.provider.default_timeout()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if timeout.is_some_and(|d| d.is_zero()) {
+            return Err(RuntimeError::Node {
+                node: node.id.clone(),
+                reason: "provider deadline expired before dispatch".into(),
+            });
+        }
         RunUsage::reserve_call().map_err(budget_error)?;
-        let response = match self.timeout {
+        let response = match timeout {
             Some(limit) => tokio::time::timeout(limit, self.provider.complete(request))
                 .await
-                .map_err(|_| RuntimeError::Node {
-                    node: node.id.clone(),
-                    reason: "provider timeout".into(),
-                })?
-                .map_err(|error| RuntimeError::Node {
-                    node: node.id.clone(),
-                    reason: error.to_string(),
-                })?,
-            None => self
-                .provider
-                .complete(request)
-                .await
-                .map_err(|error| RuntimeError::Node {
-                    node: node.id.clone(),
-                    reason: error.to_string(),
-                })?,
+                .unwrap_or(Err(ProviderError::Timeout)),
+            None => self.provider.complete(request).await,
+        };
+        let response = match response {
+            Ok(response)
+                if response.request_id == request_id && response.provider_id == provider_id =>
+            {
+                response
+            }
+            Ok(_) => {
+                return Err(RuntimeError::ProviderOutcomeUnknown {
+                    provider_id: provider_id.into(),
+                    request_id,
+                })
+            }
+            Err(error) => {
+                return Err(match error.for_attempt(provider_id, &request_id, false) {
+                    ProviderError::OutcomeUnknown {
+                        provider_id,
+                        request_id,
+                    } => RuntimeError::ProviderOutcomeUnknown {
+                        provider_id,
+                        request_id,
+                    },
+                    other => RuntimeError::Node {
+                        node: node.id.clone(),
+                        reason: other.to_string(),
+                    },
+                })
+            }
         };
         RunUsage::account_response(&response.usage).map_err(budget_error)?;
-        let output = response.structured.unwrap_or_else(|| {
-            response
-                .message
-                .parts
-                .iter()
-                .find_map(|part| match part {
-                    ContentPart::Text { text } => Some(AgentValue::Text(text.clone())),
-                    ContentPart::Data { value, .. } => Some(value.clone()),
-                    _ => None,
-                })
-                .unwrap_or(AgentValue::Null)
-        });
-        let events = match &output {
-            AgentValue::Text(text) => vec![AgentEvent::ProviderDelta {
-                event_id: format!("{}:provider", context.step_id),
-                run_id: context.run_id,
-                request_id,
-                text: text.clone(),
-            }],
-            _ => Vec::new(),
-        };
-        Ok(NodeResult { output, events })
+        Ok(provider_result(context.run_id, response))
     }
+}
+
+fn provider_result(
+    run_id: String,
+    response: parrot_agent_provider_api::ModelResponse,
+) -> NodeResult {
+    let request_id = response.request_id;
+    let output = response.structured.unwrap_or_else(|| {
+        response
+            .message
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::Text { text } => Some(AgentValue::Text(text.clone())),
+                ContentPart::Data { value, .. } => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or(AgentValue::Null)
+    });
+    let events = match &output {
+        AgentValue::Text(text) => vec![AgentEvent::ProviderDelta {
+            event_id: format!("{request_id}:provider"),
+            run_id,
+            request_id,
+            text: text.clone(),
+        }],
+        _ => Vec::new(),
+    };
+    NodeResult { output, events }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

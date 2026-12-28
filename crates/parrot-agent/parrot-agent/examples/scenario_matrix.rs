@@ -292,9 +292,9 @@ async fn multimedia() -> Result<(), Box<dyn std::error::Error>> {
 async fn provider_routing() -> Result<(), Box<dyn std::error::Error>> {
     let first = Arc::new(MockProvider::new("native"));
     let second = Arc::new(MockProvider::new("company-gateway"));
-    first.push_response(Err(parrot_agent_provider_api::ProviderError::Unavailable(
-        "native is offline".into(),
-    )));
+    first.push_response(Err(
+        parrot_agent_provider_api::ProviderError::NotDispatched("native is offline".into()),
+    ));
     let registry = ProviderRegistry::default();
     registry.register(first)?;
     registry.register(second.clone())?;

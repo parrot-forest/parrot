@@ -1067,3 +1067,92 @@ async fn persisted_invalid_completed_output_is_quarantined_as_failed_on_recovery
     assert!(record.result.is_none());
     assert_eq!(child_store.revision(child_id).await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn pending_provider_survives_cancel_drop_and_reentry() {
+    use parrot_orchestration_agent_adapter::AgentActivityStatus;
+    use parrot_orchestration_core::NodeOutcome;
+    #[derive(Default)]
+    struct Pending(tokio::sync::Notify, std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl AgentNodeExecutor for Pending {
+        fn provider_id(&self) -> Option<&str> {
+            Some("paid")
+        }
+        async fn execute(
+            &self,
+            _: &AgentNodeDefinition,
+            _: AgentNodeContext,
+        ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    for abort in [false, true] {
+        let store = Arc::new(MemoryStore::default());
+        let provider = Arc::new(Pending::default());
+        let activity = Arc::new(
+            AgentActivity::new(child_runner(provider.clone())).with_child_run_store(store.clone()),
+        );
+        let ctx = NodeContext {
+            application_id: "workflow".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "merchant".into(),
+            run_id: "paid".into(),
+            node_id: "agent".into(),
+            step_id: "one".into(),
+            attempt: 1,
+            input: OrchestrationValue::text("ask"),
+            state: RunState::new(OrchestrationValue::Null),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: BudgetSnapshot::new(10, 5_000),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let cancel = CancellationHandle::new();
+        let task = tokio::spawn({
+            let (activity, cancel, ctx) = (activity.clone(), cancel.clone(), ctx.clone());
+            async move {
+                activity
+                    .execute_with_cancel(&workflow_node("agent", ACTIVITY), ctx, &cancel)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), provider.0.notified())
+            .await
+            .unwrap();
+        if abort {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            cancel.cancel();
+            assert!(
+                matches!(task.await.unwrap().unwrap(),NodeOutcome::Unknown{operation_id,..} if operation_id=="paid:one")
+            );
+        }
+        assert_eq!(
+            activity.inspect("paid").unwrap().status,
+            AgentActivityStatus::Unknown
+        );
+        assert_eq!(
+            store
+                .get("paid/agent/agent/one")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ChildRunStatus::Running
+        );
+        assert!(matches!(
+            activity
+                .execute(&workflow_node("agent", ACTIVITY), ctx)
+                .await
+                .unwrap(),
+            NodeOutcome::Unknown { .. }
+        ));
+        assert_eq!(provider.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

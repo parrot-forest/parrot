@@ -41,6 +41,7 @@ impl HttpProvider {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|_| ProviderError::Internal("client initialization failed".into()))?;
@@ -127,7 +128,9 @@ impl HttpProvider {
             post = post.bearer_auth(&self.token);
         }
         let response = post.send().await.map_err(|e| {
-            if e.is_timeout() {
+            if e.is_connect() {
+                ProviderError::NotDispatched("connection failed".into())
+            } else if e.is_timeout() {
                 ProviderError::Timeout
             } else {
                 ProviderError::Unavailable("HTTP transport failed".into())
@@ -135,6 +138,7 @@ impl HttpProvider {
         })?;
         match response.status().as_u16() {
             200..=299 => Ok(response),
+            408 => Err(ProviderError::Timeout),
             429 => Err(ProviderError::RateLimited {
                 retry_after_ms: response
                     .headers()
@@ -184,7 +188,8 @@ impl Provider for HttpProvider {
         }
         let v: Value = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
         if let Some((_, codec)) = &self.gateway {
-            let reply = codec.decode(v)?;
+            // A codec cannot certify non-dispatch after an HTTP response.
+            let reply = codec.decode(v).map_err(|_| protocol())?;
             if reply.request_id != r.request_id || reply.provider_id != self.id {
                 return Err(protocol());
             }
@@ -268,7 +273,10 @@ impl Provider for RemoteProvider {
             .actor
             .send_with_timeout(Box::new(request), Some(self.timeout))
             .await
-            .map_err(|_| ProviderError::Unavailable("provider actor unreachable".into()))?;
+            .map_err(|_| ProviderError::OutcomeUnknown {
+                provider_id: self.id.clone(),
+                request_id: id.clone(),
+            })?;
         let reply = *response
             .downcast::<ModelResponse>()
             .map_err(|_| protocol())?;

@@ -30,6 +30,16 @@ impl GraphRunner {
                 "graph migration required".into(),
             ));
         }
+        if let Status::ProviderPending {
+            provider_id,
+            request_id,
+        } = &run.status
+        {
+            return Err(RuntimeError::ProviderOutcomeUnknown {
+                provider_id: provider_id.clone(),
+                request_id: request_id.clone(),
+            });
+        }
         if run.status == Status::Paused {
             return Err(RuntimeError::ApprovalRequired);
         }
@@ -75,12 +85,18 @@ impl GraphRunner {
                 .executors
                 .get(&current)
                 .ok_or_else(|| RuntimeError::MissingExecutor(current.clone()))?;
+            let step = format!("{}:step:{}", id, run.checkpoint.state.version + 1);
             if run.status == Status::Executing && !executor.retry_safe() {
+                if let Some(provider_id) = executor.provider_id() {
+                    return Err(RuntimeError::ProviderOutcomeUnknown {
+                        provider_id: provider_id.into(),
+                        request_id: step,
+                    });
+                }
                 return Err(RuntimeError::Actor(
                     "unknown effect requires reconciliation".into(),
                 ));
             }
-            let step = format!("{}:step:{}", id, run.checkpoint.state.version + 1);
             let state = run.checkpoint.state.clone();
             node.input_schema
                 .validate(&state.value)
@@ -105,44 +121,66 @@ impl GraphRunner {
                         .or_else(|| (!host_trace.span_id.is_empty()).then_some(host_trace.span_id)),
                 },
             };
-            run.status = Status::Executing;
+            run.status = match executor.provider_id() {
+                Some(provider_id) => Status::ProviderPending {
+                    provider_id: provider_id.into(),
+                    request_id: step.clone(),
+                },
+                None => Status::Executing,
+            };
             run.record(AgentEvent::NodeStarted {
                 event_id: format!("{step}:start"),
                 run_id: id.clone(),
                 step_id: step.clone(),
                 node_id: current.clone(),
             })?;
+            if let Some(provider) = executor.provider_id() {
+                cancel.dispatch(&step, provider);
+            }
             store.commit(run).await?;
             let node_deadline = node
                 .timeout()
                 .and_then(|d| Instant::now().checked_add(d))
                 .unwrap_or(deadline)
                 .min(deadline);
+            let interrupted = |error| match executor.provider_id() {
+                Some(provider_id) => RuntimeError::ProviderOutcomeUnknown {
+                    provider_id: provider_id.into(),
+                    request_id: step.clone(),
+                },
+                None => error,
+            };
             let mut task = executor.execute(node, context);
             let result = loop {
                 tokio::select! {
                     biased;
-                    _=async {let _=signal.wait_for(|s|s.cancelled).await;}=>break Err(RuntimeError::Cancelled(id.clone())),
-                    _=tokio::time::sleep_until(node_deadline)=>break Err(if node_deadline==deadline{RuntimeError::WallTimeExceeded}else{RuntimeError::Node{node:current.clone(),reason:"node timeout".into()}}),
+                    _ = signal.wait_for(|s|s.cancelled) => break Err(interrupted(RuntimeError::Cancelled(id.clone()))),
+                    _ = tokio::time::sleep_until(node_deadline) => break Err(interrupted(if node_deadline==deadline {
+                        RuntimeError::WallTimeExceeded
+                    } else {
+                        RuntimeError::Node{node:current.clone(),reason:"node timeout".into()}
+                    })),
                     result=&mut task=>break result,
                     _=tokio::time::sleep(Duration::from_millis(100))=>{
-                        if store.restore(&id).await?.status==Status::Cancelled{return Err(RuntimeError::Cancelled(id))}
+                        if store.restore(&id).await?.status==Status::Cancelled{return Err(interrupted(RuntimeError::Cancelled(id.clone())))}
                     }
                 }
             };
+            if executor.provider_id().is_some()
+                && matches!(&result,Err(error) if !matches!(error,RuntimeError::ProviderOutcomeUnknown{..}))
+            {
+                cancel.settle(&step);
+            }
             let result = match result {
                 Ok(result) => result,
+                Err(error @ RuntimeError::ProviderOutcomeUnknown { .. }) => return Err(error),
                 Err(RuntimeError::Cancelled(_)) => {
                     run.transition(Status::Cancelled, "cancelled during node execution")?;
                     store.commit(run).await?;
                     return Err(RuntimeError::Cancelled(id));
                 }
                 Err(error) => {
-                    run.status = if matches!(error, RuntimeError::Cancelled(_)) {
-                        Status::Cancelled
-                    } else {
-                        Status::Failed
-                    };
+                    run.status = Status::Failed;
                     run.record(AgentEvent::RunFailed {
                         event_id: format!("{id}:failed"),
                         run_id: id.clone(),
@@ -155,77 +193,25 @@ impl GraphRunner {
             if cancel.0.borrow().paused {
                 tokio::time::timeout_at(deadline, signal.wait_for(|s| !s.paused || s.cancelled))
                     .await
-                    .map_err(|_| RuntimeError::WallTimeExceeded)?
-                    .map_err(|_| RuntimeError::Cancelled(id.clone()))?;
+                    .map_err(|_| interrupted(RuntimeError::WallTimeExceeded))?
+                    .map_err(|_| interrupted(RuntimeError::Cancelled(id.clone())))?;
             }
             if cancel.is_cancelled() {
+                if executor.provider_id().is_some() {
+                    return Err(interrupted(RuntimeError::Cancelled(id.clone())));
+                }
                 run.transition(Status::Cancelled, "cancelled before node commit")?;
                 store.commit(run).await?;
                 return Err(RuntimeError::Cancelled(id));
             }
             if Instant::now() >= deadline {
-                return Err(RuntimeError::WallTimeExceeded);
+                return Err(interrupted(RuntimeError::WallTimeExceeded));
             }
-            for schema in [&node.output_schema, &self.graph.state_schema] {
-                schema
-                    .validate(&result.output)
-                    .map_err(|e| RuntimeError::Node {
-                        node: current.clone(),
-                        reason: e.to_string(),
-                    })?;
-            }
-            let prev = run.events.len();
-            for e in result.events {
-                run.record(e)?;
-            }
-            run.record(AgentEvent::NodeCompleted {
-                event_id: format!("{step}:complete"),
-                run_id: id.clone(),
-                node_id: current.clone(),
-                output: result.output.clone(),
-            })?;
-            run.next = self
-                .graph
-                .edges
-                .iter()
-                .find(|edge| {
-                    edge.from == current && condition_matches(&edge.condition, &result.output)
-                })
-                .map(|e| e.to.clone());
-            run.checkpoint.state = RunState {
-                value: result.output.clone(),
-                version: run.checkpoint.state.version + 1,
-                updated_by: Some(step.clone()),
-            };
-            if let Some(next) = run.next.clone() {
-                run.status = Status::Ready;
-                run.record(AgentEvent::EdgeTaken {
-                    event_id: format!("{step}:edge:{next}"),
-                    run_id: id.clone(),
-                    from: current,
-                    to: next,
-                    failed: false,
-                })?;
-                if node.kind == parrot_agent_core::NodeKind::HumanApproval {
-                    run.transition(Status::Paused, "approval required")?;
-                }
-            } else {
-                self.graph
-                    .output_schema
-                    .validate(&result.output)
-                    .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
-                run.status = Status::Completed;
-                run.record(AgentEvent::RunCompleted {
-                    event_id: format!("{id}:complete"),
-                    run_id: id.clone(),
-                    output: result.output,
-                })?;
-            }
-            store.commit(run).await?;
-            if let Some(bus) = &self.bus {
-                for e in &run.events[prev..] {
-                    let _ = bus.publish(e.clone());
-                }
+            self.commit_node(run, store, node, result, &step)
+                .await
+                .map_err(interrupted)?;
+            if executor.provider_id().is_some() {
+                cancel.settle(&step);
             }
             if run.status == Status::Paused {
                 return Err(RuntimeError::ApprovalRequired);
@@ -241,5 +227,140 @@ impl GraphRunner {
             steps: run.checkpoint.state.version as u32,
             events: run.events.clone(),
         })
+    }
+
+    /// Apply a verified receipt to a pending provider step without sending
+    /// another request. The caller authenticates the receipt and accounts for
+    /// the original bill. Resume the graph separately after this CAS succeeds.
+    pub async fn resolve_provider_receipt(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        response: parrot_agent_provider_api::ModelResponse,
+    ) -> Result<Journal, RuntimeError> {
+        let store = self
+            .journal
+            .as_deref()
+            .ok_or_else(|| RuntimeError::InvalidInput("journal required".into()))?;
+        let mut run = store.restore(run_id).await?;
+        if run.checkpoint.version != expected_version {
+            return Err(parrot_agent_durable::StoreError::VersionConflict {
+                actual: run.checkpoint.version,
+                expected: expected_version,
+            }
+            .into());
+        }
+        let mismatch = || {
+            RuntimeError::InvalidInput("receipt does not match the pending provider step".into())
+        };
+        let next = run.next.as_deref().ok_or_else(mismatch)?;
+        let node = self
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == next)
+            .ok_or_else(mismatch)?;
+        let ordinal = run
+            .checkpoint
+            .state
+            .version
+            .checked_add(1)
+            .ok_or_else(mismatch)?;
+        let step = format!("{run_id}:step:{ordinal}");
+        if run.graph != *self.graph
+            || run.checkpoint.run_id != run_id
+            || run.checkpoint.graph_version != self.graph.version
+            || ordinal > u64::from(self.graph.budgets.max_steps)
+            || response.request_id != step
+            || !matches!(&run.status,Status::ProviderPending{provider_id,request_id} if *request_id==step && *provider_id==response.provider_id)
+            || !matches!(run.events.last(),Some(AgentEvent::NodeStarted{run_id:id,node_id,step_id,..}) if id==run_id && node_id==next && *step_id==step)
+        {
+            return Err(mismatch());
+        }
+        let result = provider_result(run_id.to_owned(), response);
+        self.commit_node(&mut run, store, node, result, &step)
+            .await?;
+        Ok(run)
+    }
+
+    async fn commit_node(
+        &self,
+        original: &mut Journal,
+        store: &dyn RunJournal,
+        node: &NodeDefinition,
+        result: NodeResult,
+        step: &str,
+    ) -> Result<(), RuntimeError> {
+        let mut run = original.clone();
+        let current = node.id.clone();
+        let id = run.checkpoint.run_id.clone();
+        result
+            .output
+            .validate(ValueLimits::default())
+            .map_err(|e| RuntimeError::Node {
+                node: current.clone(),
+                reason: e.to_string(),
+            })?;
+        for schema in [&node.output_schema, &self.graph.state_schema] {
+            schema
+                .validate(&result.output)
+                .map_err(|e| RuntimeError::Node {
+                    node: current.clone(),
+                    reason: e.to_string(),
+                })?;
+        }
+        let prev = run.events.len();
+        for e in result.events {
+            run.record(e)?;
+        }
+        run.record(AgentEvent::NodeCompleted {
+            event_id: format!("{step}:complete"),
+            run_id: id.clone(),
+            node_id: current.clone(),
+            output: result.output.clone(),
+        })?;
+        run.next = self
+            .graph
+            .edges
+            .iter()
+            .find(|edge| edge.from == current && condition_matches(&edge.condition, &result.output))
+            .map(|e| e.to.clone());
+        run.checkpoint.state = RunState {
+            value: result.output.clone(),
+            version: run.checkpoint.state.version + 1,
+            updated_by: Some(step.to_owned()),
+        };
+        if let Some(next) = run.next.clone() {
+            run.status = Status::Ready;
+            run.record(AgentEvent::EdgeTaken {
+                event_id: format!("{step}:edge:{next}"),
+                run_id: id.clone(),
+                from: current,
+                to: next,
+                failed: false,
+            })?;
+            if node.kind == parrot_agent_core::NodeKind::HumanApproval {
+                run.transition(Status::Paused, "approval required")?;
+            }
+        } else {
+            self.graph
+                .output_schema
+                .validate(&result.output)
+                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+            run.status = Status::Completed;
+            run.record(AgentEvent::RunCompleted {
+                event_id: format!("{id}:complete"),
+                run_id: id.clone(),
+                output: result.output,
+            })?;
+        }
+        store.commit(&mut run).await?;
+        if let Some(bus) = &self.bus {
+            for e in &run.events[prev..] {
+                let _ = bus.publish(e.clone());
+            }
+        }
+        *original = run;
+        Ok(())
     }
 }

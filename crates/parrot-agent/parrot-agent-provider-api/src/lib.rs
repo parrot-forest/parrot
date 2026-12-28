@@ -176,6 +176,14 @@ pub enum ProviderEvent {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProviderError {
+    /// The adapter guarantees no request was sent and no effect is possible.
+    #[error("provider request not dispatched: {0}")]
+    NotDispatched(String),
+    #[error("outcome unknown for provider {provider_id} request {request_id}")]
+    OutcomeUnknown {
+        provider_id: ProviderId,
+        request_id: RequestId,
+    },
     #[error("invalid provider request: {0}")]
     InvalidRequest(String),
     #[error("provider capability is unavailable: {0}")]
@@ -198,10 +206,28 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited { .. } | Self::Timeout | Self::Unavailable(_)
-        )
+        matches!(self, Self::NotDispatched(_))
+    }
+
+    /// Bind ambiguous transport failures to the caller's original identity.
+    /// Once output has begun, even a claimed pre-dispatch failure is ambiguous.
+    pub fn for_attempt(self, provider: &str, request: &str, observed_output: bool) -> Self {
+        if matches!(self, Self::BudgetExceeded(_))
+            || (!observed_output
+                && matches!(
+                    self,
+                    Self::InvalidRequest(_)
+                        | Self::UnsupportedCapability(_)
+                        | Self::NotDispatched(_)
+                        | Self::RateLimited { .. }
+                ))
+        {
+            return self;
+        }
+        Self::OutcomeUnknown {
+            provider_id: provider.into(),
+            request_id: request.into(),
+        }
     }
 }
 
@@ -210,21 +236,25 @@ pub trait Provider: Send + Sync {
     /// Deliver events with backpressure. Dropping the receiver cancels delivery.
     async fn stream_into(
         &self,
-        request: ModelRequest,
-        tx: tokio::sync::mpsc::Sender<ProviderEvent>,
+        _request: ModelRequest,
+        _tx: tokio::sync::mpsc::Sender<ProviderEvent>,
     ) -> Result<(), ProviderError> {
-        for event in self.stream(request).await? {
-            tx.send(event).await.map_err(|_| ProviderError::Cancelled)?;
-        }
-        Ok(())
+        Err(ProviderError::UnsupportedCapability("streaming".into()))
     }
     fn id(&self) -> &str;
     fn capabilities(&self) -> &ProviderCapabilities;
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError>;
     async fn stream(&self, request: ModelRequest) -> Result<Vec<ProviderEvent>, ProviderError> {
-        Ok(vec![ProviderEvent::Completed(
-            self.complete(request).await?,
-        )])
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (sent, events) = tokio::join!(self.stream_into(request, tx), async {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        sent?;
+        Ok(events)
     }
     fn default_timeout(&self) -> Option<Duration> {
         Some(Duration::from_secs(120))

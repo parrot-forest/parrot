@@ -9,6 +9,12 @@ pub enum JournalStatus {
     Cancelled,
     Completed,
     Failed,
+    /// Committed before a potentially billable provider call. Only a
+    /// definitive result may move this journal across the node boundary.
+    ProviderPending {
+        provider_id: String,
+        request_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

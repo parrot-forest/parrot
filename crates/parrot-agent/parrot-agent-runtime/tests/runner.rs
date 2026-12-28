@@ -942,3 +942,94 @@ async fn conditional_edges_select_matching_branch_and_loop_budget_stops_cycle() 
         Err(RuntimeError::StepBudgetExceeded)
     ));
 }
+
+#[tokio::test]
+async fn provider_lost_reply_survives_journal_reopen_without_redispatch() {
+    use parrot_agent_durable::{FileStore, JournalStatus, RunJournal};
+    use parrot_agent_provider_api::ProviderError;
+    let root = std::env::temp_dir().join(format!(
+        "parrot-provider-reopen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let first = Arc::new(MockProvider::new("original"));
+    first.push_response(Err(ProviderError::Timeout));
+    let changed = Arc::new(MockProvider::new("changed"));
+    for provider in [first.clone(), changed.clone()] {
+        let store = Arc::new(FileStore::open(&root).unwrap());
+        let runner = GraphRunner::new(graph())
+            .unwrap()
+            .with_executor("a", Arc::new(ProviderNodeAdapter::new(provider, "mock")))
+            .with_executor("b", Arc::new(Identity))
+            .with_journal(store.clone());
+        let result = runner.run("paid", AgentValue::Integer(1)).await;
+        assert!(
+            matches!(result,Err(RuntimeError::ProviderOutcomeUnknown{provider_id,request_id}) if provider_id=="original" && request_id=="paid:step:1")
+        );
+        let mut record = store.restore("paid").await.unwrap();
+        assert!(
+            matches!(&record.status,JournalStatus::ProviderPending{provider_id,request_id} if provider_id=="original" && request_id=="paid:step:1")
+        );
+        assert!(record
+            .transition(JournalStatus::Cancelled, "cancel")
+            .is_err());
+    }
+    let store = Arc::new(FileStore::open(&root).unwrap());
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_journal(store.clone())
+        .with_executor("b", Arc::new(Identity));
+    let saved = store.restore("paid").await.unwrap();
+    let version = saved.checkpoint.version;
+    let receipt = MockProvider::response(
+        &parrot_agent_providers::text_request("paid:step:1", "query"),
+        "settled",
+        "original",
+    );
+    for (provider, request) in [("changed", "paid:step:1"), ("original", "other:step:1")] {
+        let mut wrong = receipt.clone();
+        wrong.provider_id = provider.into();
+        wrong.request_id = request.into();
+        assert!(runner
+            .resolve_provider_receipt("paid", version, wrong)
+            .await
+            .is_err());
+        assert_eq!(store.restore("paid").await.unwrap(), saved);
+    }
+    let (a, b) = tokio::join!(
+        runner.resolve_provider_receipt("paid", version, receipt.clone()),
+        runner.resolve_provider_receipt("paid", version, receipt)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let completed = runner.run("paid", AgentValue::Integer(1)).await.unwrap();
+    assert_eq!(completed.output, AgentValue::Text("settled".into()));
+    assert_eq!(completed.steps, 2);
+    assert_eq!(first.call_count(), 1);
+    assert_eq!(changed.call_count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn unknown_provider_skips_failure_edge_and_graph_retry() {
+    let mut g = graph();
+    g.edges[0].condition = parrot_agent_core::EdgeCondition::OnFailure;
+    let provider = Arc::new(MockProvider::new("paid"));
+    provider.push_response(Err(parrot_agent_provider_api::ProviderError::Unavailable(
+        "lost reply".into(),
+    )));
+    let runner = GraphRunner::new(g)
+        .unwrap()
+        .with_executor(
+            "a",
+            Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")),
+        )
+        .with_executor("b", Arc::new(Identity))
+        .with_retry(3, Duration::ZERO);
+    assert!(
+        matches!(runner.run("unknown",AgentValue::Integer(1)).await,Err(RuntimeError::ProviderOutcomeUnknown{request_id,..}) if request_id=="unknown:step:1")
+    );
+    assert_eq!(provider.call_count(), 1);
+}

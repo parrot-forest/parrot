@@ -114,6 +114,21 @@ impl Drop for ActivityGuard {
         // well. The control record remains as an audit record, while the
         // active slot is released by this guard.
         self.cancellation.cancel();
+        if !self.finished {
+            if let Some(pending) = self
+                .child_record
+                .as_ref()
+                .and_then(|r| self.cancellation.pending_provider(&r.child_run_id))
+            {
+                if let Some(control) = lock_controls(&self.controls).get_mut(&self.key) {
+                    control.active = false;
+                    control.inspection.status = AgentActivityStatus::Unknown;
+                    control.inspection.last_error = Some(pending.to_string());
+                }
+                // The durable Running record blocks a second dispatch.
+                return;
+            }
+        }
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active {
@@ -835,7 +850,7 @@ impl NodeExecutor for AgentActivity {
             max_output_tokens: u64::MAX,
         });
         let run = usage.scope(self.runner.run_with_context(
-            child_run_id,
+            child_run_id.clone(),
             input,
             &agent_cancellation,
             overrides,
@@ -845,6 +860,12 @@ impl NodeExecutor for AgentActivity {
             result = &mut run => result,
             _ = cancellation.cancelled() => {
                 agent_cancellation.cancel();
+                if let Some(error) = agent_cancellation.pending_provider(&child_run_id) {
+                    guard.finished=true;
+                    let reason=error.to_string();
+                    self.finish_run(&control_key,AgentActivityStatus::Unknown,Some(reason.clone()));
+                    return Ok(NodeOutcome::Unknown {operation_id,reason});
+                }
                 if let Err(error) = guard
                     .mark(
                         ChildRunStatus::Cancelled,
@@ -868,6 +889,27 @@ impl NodeExecutor for AgentActivity {
                 return Err(NodeError::Cancelled);
             }
         };
+        let pending = agent_cancellation.pending_provider(&child_run_id);
+        if let Some(error) = pending.as_ref().or_else(|| {
+            result.as_ref().err().filter(|error| {
+                matches!(
+                    error,
+                    parrot_agent_runtime::RuntimeError::ProviderOutcomeUnknown { .. }
+                )
+            })
+        }) {
+            guard.finished = true;
+            let reason = error.to_string();
+            self.finish_run(
+                &control_key,
+                AgentActivityStatus::Unknown,
+                Some(reason.clone()),
+            );
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason,
+            });
+        }
         let result = result.and_then(|output| {
             if let Some(error) = usage.failure() {
                 return Err(parrot_agent_runtime::RuntimeError::Node {
