@@ -169,6 +169,8 @@ async fn verify_transaction(reassign: bool) {
         Err(RuntimeError::Waiting { .. })
     ));
     let old = base.load("run-1").await.unwrap().unwrap();
+    assert!(!old.events.is_empty());
+    assert_eq!(base.read_events("run-1").await.unwrap(), old.events);
     let context = &old.active_nodes[0].context;
     inbox.publish(payment()).await.unwrap();
     let claim = inbox
@@ -204,7 +206,7 @@ async fn verify_transaction(reassign: bool) {
     let mut req = DurableCommitRequest {
         checkpoint: cp,
         expected_checkpoint_version: old.checkpoint_version,
-        expected_event_sequence: 1,
+        expected_event_sequence: old.events.len() as u64 + 1,
         events: events.clone(),
         effects: vec![],
         fencing_token: old.fencing_token,
@@ -215,8 +217,8 @@ async fn verify_transaction(reassign: bool) {
     ));
     assert_eq!(base.load("run-1").await.unwrap().unwrap(), old);
     assert!(!consumed(&base).await);
-    assert!(base.read_events("run-1").await.unwrap().is_empty());
-    req.expected_event_sequence = 0;
+    assert_eq!(base.read_events("run-1").await.unwrap(), old.events);
+    req.expected_event_sequence = old.events.len() as u64;
     if reassign {
         sqlx::query(
             "update orchestration_inbox set expires=0 where application_id=$1 and receipt=$2",
@@ -242,13 +244,15 @@ async fn verify_transaction(reassign: bool) {
         ));
         assert_eq!(base.load("run-1").await.unwrap().unwrap(), old);
         assert!(!consumed(&base).await);
-        assert!(base.read_events("run-1").await.unwrap().is_empty());
+        assert_eq!(base.read_events("run-1").await.unwrap(), old.events);
         inbox.nack(&fresh).await.unwrap();
         return;
     }
     base.commit(req).await.unwrap();
     assert!(consumed(&base).await);
-    assert_eq!(base.read_events("run-1").await.unwrap(), events);
+    let mut expected = old.events;
+    expected.extend(events);
+    assert_eq!(base.read_events("run-1").await.unwrap(), expected);
     let fresh = Inbox::new(base.clone(), 5000).unwrap();
     fresh.publish(payment()).await.unwrap();
     assert!(fresh

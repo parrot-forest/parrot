@@ -280,8 +280,9 @@ async fn rejecting_a_lost_pending_input_preserves_both_values() {
         "{result:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!before.events.is_empty());
+    assert_eq!(db.read(RUN).await.unwrap(), before.events);
     assert_eq!(db.load(RUN).await.unwrap(), Some(before));
-    assert!(db.read(RUN).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -318,7 +319,8 @@ async fn failures_and_expired_lease_do_not_change_source_or_audit() {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
         assert_eq!(db.load(RUN).await.unwrap(), Some(before.clone()));
-        assert!(db.read(RUN).await.unwrap().is_empty());
+        assert!(!before.events.is_empty());
+        assert_eq!(db.read(RUN).await.unwrap(), before.events);
     }
     let (versions, _) = registry(Behavior::Valid).await;
     let req = request(&versions, &before).await;
