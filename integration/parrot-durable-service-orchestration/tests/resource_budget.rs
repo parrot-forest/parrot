@@ -129,6 +129,7 @@ async fn file_resume_cannot_reissue_or_widen_spent_allowance() {
     .unwrap()
     .with_capabilities(CapabilitySet {
         names: ["extra".into()].into(),
+        ..Default::default()
     });
     for denied in [
         RunContextOverrides {

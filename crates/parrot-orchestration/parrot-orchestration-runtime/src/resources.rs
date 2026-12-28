@@ -88,7 +88,7 @@ impl RunAdmission {
         if next.tenant_id != saved.tenant_id
             || next.deadline_unix_ms.is_none()
             || next.deadline_unix_ms > saved.deadline_unix_ms
-            || !matches!((&saved.capabilities, &next.capabilities), (Some(a),Some(b)) if b.names.is_subset(&a.names))
+            || !matches!((&saved.capabilities, &next.capabilities), (Some(a),Some(b)) if b.is_narrower_than(a))
         {
             return Err(RuntimeError::InvalidInput(
                 "resume cannot change tenant, extend deadline or widen capabilities".into(),

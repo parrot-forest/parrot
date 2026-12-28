@@ -4,6 +4,7 @@
 //! provider, MCP, or a Scheme VM. Applications register their own node kinds on
 //! top of these stable values, graph contracts, events, and outcomes.
 
+mod capability;
 mod event;
 mod graph;
 mod retry;
@@ -11,6 +12,7 @@ mod schema;
 mod schema_registry;
 mod value;
 
+pub use capability::{CapabilityGrant, CapabilityPolicy};
 pub use event::{EventId, EventKind, OrchestrationEvent};
 pub use graph::{
     ExecutionPolicies, ExecutionProfile, FlowDefinition, FlowError, FlowId, FlowVersion, NodeSpec,
@@ -32,6 +34,8 @@ pub type StepId = String;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CapabilitySet {
     pub names: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<CapabilityPolicy>,
 }
 
 impl CapabilitySet {

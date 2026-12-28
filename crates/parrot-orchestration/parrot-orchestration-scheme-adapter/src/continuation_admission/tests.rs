@@ -144,3 +144,44 @@ async fn memory_file_and_durable_enforce_the_same_contract() {
     .unwrap();
     check_store(&journal).await;
 }
+
+#[test]
+fn scoped_capability_digest_binds_policy_even_with_unchanged_names() {
+    use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy};
+    let mut cap = CapabilitySet::scoped(CapabilityPolicy {
+        grants: vec![CapabilityGrant {
+            name: "lookup".into(),
+            tenant_id: "a".into(),
+            resource: None,
+            operations: ["read".into()].into(),
+            expires_unix_ms: None,
+            delegation_depth: 1,
+        }],
+        denies: vec![],
+        delegations_used: 0,
+        policy_version: "v1".into(),
+    })
+    .unwrap();
+    let digest = |set: &CapabilitySet| {
+        SchemeContinuationAdmission::new(
+            1,
+            "source",
+            "1",
+            "procedure",
+            set,
+            BudgetSnapshot::new(10, 500),
+            SchemeProjection::PortableDatum,
+        )
+        .unwrap()
+        .capability_digest
+    };
+    let first = digest(&cap);
+    cap.policy.as_mut().unwrap().policy_version = "v2".into();
+    assert_ne!(first, digest(&cap));
+    assert_ne!(digest(&cap), digest(&cap.delegated().unwrap()));
+    let legacy = CapabilitySet::default().grant("lookup");
+    assert_eq!(
+        digest(&legacy),
+        SchemeContinuationAdmission::digest(r#"["lookup"]"#)
+    );
+}

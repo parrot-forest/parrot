@@ -58,9 +58,10 @@ impl SchemeGraphHost {
         if tenant.trim().is_empty() || actor.trim().is_empty() || limit == 0 {
             return Err(Error::InvalidValue);
         }
-        if !grants.names.is_subset(&template.capabilities().names) {
-            return Err(Error::Denied);
-        }
+        let grants = template
+            .capabilities()
+            .admit(&grants)
+            .map_err(|_| Error::Denied)?;
         Ok(Self {
             tenant,
             actor,

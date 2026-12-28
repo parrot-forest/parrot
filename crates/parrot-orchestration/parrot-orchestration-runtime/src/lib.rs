@@ -3434,16 +3434,10 @@ impl MemoryControlPlane {
                 "run request does not match the admitted runtime/flow version".into(),
             ));
         }
-        if let Some(capability) = request
-            .capabilities
-            .names
-            .iter()
-            .find(|capability| !self.runtime.capabilities().allows(capability))
-        {
-            return Err(ControlPlaneError::Rejected(format!(
-                "run request capability is not granted by runtime: {capability}"
-            )));
-        }
+        self.runtime
+            .capabilities()
+            .admit_tenant(&request.tenant_id, Some(&request.capabilities))
+            .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?;
         if request.budget.max_steps == 0 || request.budget.max_wall_time_ms == 0 {
             return Err(ControlPlaneError::Rejected(
                 "run request budget must have non-zero limits".into(),
@@ -4181,6 +4175,22 @@ impl InlineRuntime {
 
     /// Check against the deployment, never a validator or policy in stored data.
     pub fn validate_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+        if let Some((saved, tenant)) = cp.admission.as_ref().and_then(|a| {
+            a.context
+                .capabilities
+                .as_ref()
+                .map(|s| (s, &a.context.tenant_id))
+        }) {
+            if !saved.is_narrower_than(&self.capabilities.for_tenant(tenant)) {
+                return Err(RuntimeError::InvalidInput(
+                    "checkpoint policy changed or revoked".into(),
+                ));
+            }
+        } else if self.capabilities.policy.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "checkpoint lacks scoped admission".into(),
+            ));
+        }
         let flow = &self.flow;
         if matches!(
             cp.status,
@@ -4248,6 +4258,7 @@ impl InlineRuntime {
             }
         }
         for active in &cp.active_nodes {
+            self.recheck_node(&active.node, &active.context)?;
             if flow.node(&active.node.id) != Some(&active.node)
                 || active.context.run_id != cp.run_id
             {
@@ -4335,6 +4346,25 @@ impl InlineRuntime {
     /// Returns the capabilities admitted for this runtime instance.
     pub fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
+    }
+
+    fn recheck_node(&self, node: &NodeSpec, ctx: &NodeContext) -> Result<(), RuntimeError> {
+        let denied = || RuntimeError::CapabilityDenied {
+            node: node.id.clone(),
+            capability: "scope changed or expired".into(),
+        };
+        if !ctx
+            .capabilities
+            .is_narrower_than(&self.capabilities.for_tenant(&ctx.tenant_id))
+            || ctx
+                .capabilities
+                .for_node(node, &ctx.tenant_id, now_unix_ms())
+                .map_err(|_| denied())?
+                != ctx.capabilities
+        {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     pub async fn run(
@@ -4761,6 +4791,13 @@ impl InlineRuntime {
         {
             saved.validate_override(&context_overrides)?;
         }
+        let run_capabilities = self
+            .capabilities
+            .admit_tenant(
+                &context_overrides.tenant_id,
+                context_overrides.capabilities.as_ref(),
+            )
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
         if let Some(store) = &checkpoint_store {
             if !context_overrides.tenant_id.trim().is_empty() {
                 store
@@ -4772,24 +4809,6 @@ impl InlineRuntime {
                     })?;
             }
         }
-        if let Some(capability) = context_overrides
-            .capabilities
-            .as_ref()
-            .and_then(|capabilities| {
-                capabilities
-                    .names
-                    .iter()
-                    .find(|capability| !self.capabilities.allows(capability))
-            })
-        {
-            return Err(RuntimeError::InvalidInput(format!(
-                "run capability is not granted by runtime: {capability}"
-            )));
-        }
-        let run_capabilities = context_overrides
-            .capabilities
-            .clone()
-            .unwrap_or_else(|| self.capabilities.clone());
         let mut recovered = None;
         if let Some(cp) = initial_checkpoint.as_ref().filter(|cp| {
             resolution.is_none() && matches!(cp.status, CheckpointStatus::InFlight { .. })
@@ -5365,17 +5384,16 @@ impl InlineRuntime {
                                 node: node_id.clone(),
                                 message: "node disappeared from flow".into(),
                             })?;
-                    if let Some(capability) = node
-                        .required_capabilities
-                        .names
-                        .iter()
-                        .find(|capability| !run_capabilities.allows(capability))
-                    {
-                        return Err(RuntimeError::CapabilityDenied {
-                            node: node.id.clone(),
-                            capability: capability.clone(),
-                        });
-                    }
+                    let effective = run_capabilities
+                        .for_node(node, &context_overrides.tenant_id, now_unix_ms())
+                        .map_err(
+                            |parrot_orchestration_core::CapabilityError::Denied(capability)| {
+                                RuntimeError::CapabilityDenied {
+                                    node: node.id.clone(),
+                                    capability,
+                                }
+                            },
+                        )?;
                     let input = combine_inputs(values);
                     self.schemas
                         .validate(&node.input_schema, &input)
@@ -5401,7 +5419,7 @@ impl InlineRuntime {
                             metadata.extend(node.metadata.clone());
                             metadata
                         },
-                        capabilities: run_capabilities.clone(),
+                        capabilities: effective,
                         budget: BudgetSnapshot {
                             max_steps,
                             consumed_steps: steps,
@@ -5977,7 +5995,7 @@ impl InlineRuntime {
                     .required_capabilities
                     .names
                     .is_subset(&capabilities.names)
-                || !ctx.capabilities.names.is_subset(&capabilities.names)
+                || !ctx.capabilities.is_narrower_than(capabilities)
             {
                 return Err(unknown());
             }
@@ -6080,6 +6098,10 @@ impl InlineRuntime {
                 }
                 let mut context = original.clone();
                 context.attempt = attempt;
+                if let Err(error) = self.recheck_node(node, &context) {
+                    outcomes.push((index, Err(error)));
+                    continue;
+                }
                 let child = base.child_attempt();
                 let delegated = child.is_some();
                 let executor = child.unwrap_or_else(|| base.clone());
@@ -6190,6 +6212,7 @@ impl InlineRuntime {
             return Err(RuntimeError::Cancelled(context.run_id.clone()));
         }
         let policy = node.retry_policy()?;
+        self.recheck_node(node, context)?;
         let retry = |code: &str| policy.permits(context.attempt, node.max_attempts, code);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -6537,6 +6560,7 @@ mod tests {
         }
     }
 
+    mod capability_tests;
     mod retry_tests;
 
     struct FailingEventStore;

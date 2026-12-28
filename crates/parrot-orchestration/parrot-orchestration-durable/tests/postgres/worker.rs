@@ -897,3 +897,69 @@ async fn worker_changed_checkpoint_blocks_late_writes() {
         WorkDisposition::Superseded
     );
 }
+
+#[tokio::test]
+async fn worker_scoped_capability_expires_after_claim() {
+    use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy, CapabilitySet};
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, MemoryNode,
+    };
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 5000).await;
+    let mut task = item(&base, "a", "expiring", None).await;
+    let backend = tenant_store(&base, "a", "expiring");
+    let mut saved = backend.load("expiring").await.unwrap().unwrap();
+    let now: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+    task.node.required_capabilities = CapabilitySet::default().grant("read");
+    task.context.capabilities = CapabilitySet::scoped(CapabilityPolicy {
+        policy_version: "1".into(),
+        delegations_used: 0,
+        denies: vec![],
+        grants: vec![CapabilityGrant {
+            name: "read".into(),
+            tenant_id: "a".into(),
+            resource: Some("node".into()),
+            operations: ["work".into()].into(),
+            expires_unix_ms: Some(now as u64 + 500),
+            delegation_depth: 0,
+        }],
+    })
+    .unwrap();
+    saved.active_nodes[0].node = task.node.clone();
+    saved.active_nodes[0].context = task.context.clone();
+    saved.checkpoint_version += 1;
+    task.checkpoint_version = saved.checkpoint_version;
+    backend
+        .compare_and_set("expiring", task.checkpoint_version - 1, saved)
+        .await
+        .unwrap();
+    q.enqueue(&task, &route(1)).await.unwrap();
+    let claimed = q.poll(&descriptor("expiry"), 1).await.unwrap().remove(0);
+    let started: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+    assert!(started < now + 500);
+    sqlx::query("select pg_sleep(0.55)")
+        .execute(base.pool())
+        .await
+        .unwrap();
+    let result = q
+        .execute_claim(
+            "expiry",
+            &claimed,
+            Arc::new(MemoryNode::new(|_| panic!("expired grant executed"))),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WorkerError::Rejected(_))),
+        "{result:?}"
+    );
+}

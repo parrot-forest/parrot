@@ -646,11 +646,13 @@ impl PostgresWorkerQueue {
         let op: Option<String> = row.get("operation_id");
         if saved != *item
             || item.node.kind.is_empty()
-            || !item
-                .node
-                .required_capabilities
-                .names
-                .is_subset(&item.context.capabilities.names)
+            || item
+                .context
+                .capabilities
+                .for_node(&item.node, &item.tenant_id, now as u64)
+                .as_ref()
+                .ok()
+                != Some(&item.context.capabilities)
             || op != executor.interrupted_operation_id(&item.node, &item.context)
         {
             return Err(reject("executor or context does not match claim"));

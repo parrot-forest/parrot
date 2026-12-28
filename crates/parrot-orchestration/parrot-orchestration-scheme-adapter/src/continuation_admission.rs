@@ -35,8 +35,15 @@ impl SchemeContinuationAdmission {
         {
             return Err(Error::Invalid("empty continuation admission input".into()));
         }
-        let names = serde_json::to_string(&capabilities.names)
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let names = if let Some(policy) = &capabilities.policy {
+            policy
+                .validate()
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            serde_json::to_string(capabilities)
+        } else {
+            serde_json::to_string(&capabilities.names)
+        }
+        .map_err(|e| Error::Invalid(e.to_string()))?;
         let admission = Self {
             flow_version,
             flow_digest: Self::digest(flow_source),

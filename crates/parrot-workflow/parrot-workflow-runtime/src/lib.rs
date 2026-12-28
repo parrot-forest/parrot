@@ -600,6 +600,10 @@ impl NodeExecutor for SubflowNode {
             }
         }
         let (child_runtime, child_input) = self.resolve_target(node, &context).await?;
+        let delegated = context
+            .capabilities
+            .delegated()
+            .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
         let mut relationship = SubflowRecord {
             parent_run_id: context.run_id.clone(),
             parent_node_id: context.node_id.clone(),
@@ -642,7 +646,7 @@ impl NodeExecutor for SubflowNode {
                     tenant_id: context.tenant_id,
                     trace: context.trace,
                     deadline_unix_ms: context.deadline_unix_ms,
-                    capabilities: Some(context.capabilities.clone()),
+                    capabilities: Some(delegated),
                     fencing_token: 0,
                     initial_state: Some(context.state.value),
                     metadata: context.metadata,

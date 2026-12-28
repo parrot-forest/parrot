@@ -48,9 +48,10 @@ impl SchemeControl {
         {
             return Err(Error::InvalidValue);
         }
-        if !capabilities.names.is_subset(&runtime.capabilities().names) {
-            return Err(Error::Denied);
-        }
+        let capabilities = runtime
+            .capabilities()
+            .admit(&capabilities)
+            .map_err(|_| Error::Denied)?;
         let flow = runtime.flow();
         if budget.max_steps > flow.policies.max_steps
             || budget.max_wall_time_ms > flow.policies.max_wall_time_ms
