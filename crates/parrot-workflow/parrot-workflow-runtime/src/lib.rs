@@ -310,6 +310,10 @@ pub struct TimerNode {
 }
 
 impl TimerNode {
+    fn timer_id(node: &NodeSpec, context: &NodeContext) -> String {
+        format!("{}:timer:{}", context.run_id, node.id)
+    }
+
     pub fn with_timer_store(mut self, timer_store: Arc<dyn TimerStore>) -> Self {
         self.timer_store = Some(timer_store);
         self
@@ -321,7 +325,7 @@ impl NodeExecutor for TimerNode {
     fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
         self.timer_store
             .as_ref()
-            .map(|_| format!("{}:timer:{}", context.run_id, node.id))
+            .map(|_| Self::timer_id(node, context))
     }
 
     async fn execute(
@@ -337,15 +341,27 @@ impl NodeExecutor for TimerNode {
             _ => 0,
         };
         if let Some(timer_store) = &self.timer_store {
-            let timer_id = format!("{}:timer:{}", context.run_id, node.id);
-            timer_store
+            let timer_id = Self::timer_id(node, &context);
+            if let Err(error) = timer_store
                 .schedule(TimerRecord {
                     timer_id: timer_id.clone(),
                     run_id: context.run_id,
                     due_unix_ms: now_unix_ms().saturating_add(duration_ms),
                 })
                 .await
-                .map_err(|error| NodeError::Failed(error.to_string()))?;
+            {
+                return match error {
+                    // A committed timer can still be delivered. Bind resolution
+                    // to its public id, never to a backend transaction id.
+                    parrot_orchestration_runtime::DurableError::Unknown { .. } => {
+                        Ok(NodeOutcome::Unknown {
+                            operation_id: timer_id,
+                            reason: "timer scheduling acknowledgement unavailable".into(),
+                        })
+                    }
+                    other => Err(NodeError::Failed(other.to_string())),
+                };
+            }
             return Ok(NodeOutcome::Waiting(WaitHandle {
                 key: timer_id,
                 reason: "durable timer is waiting for scheduler delivery".into(),
@@ -2651,6 +2667,86 @@ mod tests {
             definition.lower(),
             Err(parrot_workflow_core::WorkflowError::InvalidSubflow { id }) if id == "broken"
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_timer_lost_schedule_receipt_keeps_one_resolvable_operation() {
+        #[derive(Default)]
+        struct LostAck {
+            inner: MemoryTimerStore,
+            calls: Mutex<usize>,
+        }
+        #[async_trait]
+        impl TimerStore for LostAck {
+            async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError> {
+                *self.calls.lock().await += 1;
+                self.inner.schedule(timer).await?;
+                Err(DurableError::Unknown {
+                    operation_id: "internal-db-write".into(),
+                    reason: "commit acknowledgement lost".into(),
+                })
+            }
+
+            async fn due(&self, _: u64) -> Result<Vec<TimerRecord>, DurableError> {
+                unreachable!()
+            }
+        }
+
+        let timer = Arc::new(LostAck::default());
+        let mut flow = wait_event_definition().flow;
+        let mut spec = node("reminder", TIMER, OrchestrationValue::Null);
+        spec.max_attempts = 3;
+        flow.nodes = vec![spec];
+        let runtime = InlineRuntime::new(
+            "orders",
+            "local",
+            flow,
+            workflow_registry_with_timer_store(Arc::new(Identity), timer.clone()),
+        )
+        .unwrap();
+        let checkpoints = Arc::new(MemoryCheckpointStore::default());
+        let stop = CancellationHandle::new();
+        let result = runtime
+            .run_with_checkpoint_store(
+                "order",
+                OrchestrationValue::Null,
+                &stop,
+                false,
+                checkpoints.clone(),
+            )
+            .await;
+        assert_eq!(*timer.calls.lock().await, 1, "{result:?}");
+        let key = "order:timer:reminder";
+        assert!(
+            matches!(result, Err(RuntimeError::Unknown { operation_id, .. })
+            if operation_id == key)
+        );
+        let cp = checkpoints.load("order").await.unwrap().unwrap();
+        assert!(
+            matches!(&cp.status, CheckpointStatus::Unknown { operation_id, .. }
+            if operation_id == key)
+        );
+        let claims = timer
+            .inner
+            .claim_due(u64::MAX, "worker".into(), 10_000)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].timer.timer_id, key);
+        let outcome = runtime
+            .resume_from_checkpoint_with_resolution(
+                cp,
+                &claims[0].timer.timer_id,
+                OrchestrationValue::text("delivered"),
+                &stop,
+                false,
+                checkpoints,
+            )
+            .await
+            .unwrap();
+        timer.inner.ack(&claims[0]).await.unwrap();
+        assert_eq!(outcome.output, OrchestrationValue::text("delivered"));
+        assert_eq!(*timer.calls.lock().await, 1);
     }
 
     #[tokio_orchestration::test]
