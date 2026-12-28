@@ -5340,7 +5340,8 @@ impl InlineRuntime {
                         EventKind::RunCancelled,
                     ),
                 };
-                if kind == EventKind::NodeFailed || deferred.is_none() {
+                if kind == EventKind::NodeFailed || (deferred.is_none() && active_nodes.is_empty())
+                {
                     self.record(
                         &mut events,
                         OrchestrationEvent {
@@ -5509,6 +5510,23 @@ impl InlineRuntime {
                 }
             }
             return Err(error);
+        }
+        // Older checkpoints may already contain an early cancellation event.
+        if matches!(deferred, Some(CheckpointStatus::Cancelled))
+            && !events.iter().any(|e| e.kind == EventKind::RunCancelled)
+        {
+            self.record(
+                &mut events,
+                OrchestrationEvent {
+                    event_id: format!("{run_id}:cancelled"),
+                    run_id: run_id.clone(),
+                    step_id: None,
+                    node_id: None,
+                    kind: EventKind::RunCancelled,
+                    payload: None,
+                },
+            )
+            .await?;
         }
         // Preserve the in-flight snapshot until the full batch is reduced.
         if let Some(store) = checkpoint_store.as_ref().filter(|_| recovered.is_none()) {
@@ -5970,6 +5988,10 @@ impl InlineRuntime {
                 let (node, context, outcome, executor) = match outcome {
                     Ok(value) => value,
                     Err(error) => {
+                        if blocked_status.is_some() && matches!(error, RuntimeError::Cancelled(_)) {
+                            stopped = Some(error);
+                            break;
+                        }
                         let (kind, node_id, event_id) = match &error {
                             RuntimeError::Cancelled(_) => {
                                 (EventKind::RunCancelled, None, format!("{run_id}:cancelled"))
@@ -6214,6 +6236,10 @@ impl InlineRuntime {
                                 reason,
                             });
                         }
+                    }
+                    NodeOutcome::Cancelled if blocked_status.is_some() => {
+                        stopped = Some(RuntimeError::Cancelled(run_id.clone()));
+                        break;
                     }
                     NodeOutcome::Cancelled => {
                         self.record(
@@ -8623,6 +8649,10 @@ mod tests {
             assert!(matches!(result, Err(RuntimeError::Unknown { .. })));
             let snapshot = store.load("mixed").await.unwrap().unwrap();
             assert_eq!(snapshot.active_nodes.len(), 2);
+            assert!(!snapshot
+                .events
+                .iter()
+                .any(|e| e.kind == EventKind::RunCancelled));
             let result = runtime
                 .resume_from_checkpoint_with_resolution(
                     snapshot,
@@ -8662,6 +8692,14 @@ mod tests {
             check(result);
             let snapshot = store.load("mixed").await.unwrap().unwrap();
             assert!(snapshot.active_nodes.is_empty());
+            assert_eq!(
+                snapshot
+                    .events
+                    .iter()
+                    .filter(|e| e.kind == EventKind::RunCancelled)
+                    .count(),
+                usize::from(cancelled)
+            );
             assert!(!snapshot
                 .events
                 .iter()

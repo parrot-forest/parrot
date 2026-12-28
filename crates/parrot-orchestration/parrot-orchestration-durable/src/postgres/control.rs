@@ -8,6 +8,37 @@ use sha2::{Digest, Sha256};
 
 const CHILD_CANCEL: &str = "parrot:subflow-cancel:";
 
+// The checkpoint status represents only one member of a parallel batch.
+// Never cancel a payment just because another node is waiting for approval.
+fn cancellable_waits(cp: &RunCheckpoint) -> bool {
+    use parrot_orchestration_runtime::ActiveNodeOutcome;
+    use parrot_workflow_core::{HUMAN_TASK, SUBFLOW};
+    if !matches!(
+        cp.status,
+        CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
+    ) {
+        return false;
+    }
+    let mut waiting = false;
+    let mut operations = std::collections::BTreeSet::new();
+    for active in &cp.active_nodes {
+        let key = match &active.outcome {
+            ActiveNodeOutcome::Waiting { wait }
+                if matches!(active.node.kind.as_str(), HUMAN_TASK | SUBFLOW) =>
+            {
+                waiting = true;
+                &wait.key
+            }
+            ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id,
+            _ => return false,
+        };
+        if key.trim().is_empty() || !operations.insert(key) {
+            return false;
+        }
+    }
+    waiting
+}
+
 impl PostgresAtomicDurableStore {
     /// Submit a signal or read its immutable receipt by replaying the same
     /// authenticated request. The host must authorize the actor on every call.
@@ -118,7 +149,7 @@ impl PostgresAtomicDurableStore {
                 CheckpointStatus::InFlight { .. } | CheckpointStatus::InProgress,
             )
             | ("resume" | "cancel", CheckpointStatus::Paused) => {}
-            ("cancel", CheckpointStatus::Waiting { .. }) => {
+            ("cancel", _) if cancellable_waits(&cp) => {
                 self.cascade_cancel(&mut tx, &cp, &command.command_id)
                     .await?;
             }
@@ -201,8 +232,9 @@ impl PostgresAtomicDurableStore {
                     CheckpointStatus::Cancelled
                         | CheckpointStatus::Failed { .. }
                         | CheckpointStatus::Completed
-                        | CheckpointStatus::Unknown { .. }
-                ) {
+                ) || (matches!(child.status, CheckpointStatus::Unknown { .. })
+                    && !cancellable_waits(child))
+                {
                     continue;
                 }
             }
@@ -219,9 +251,7 @@ impl PostgresAtomicDurableStore {
                 .bind(&derived).bind(&id).bind(&start.flow.id).bind(start.flow.version.to_string())
                 .bind(sql_i64_u64(expected,"child cancellation")?).bind(digest.to_vec())
                 .execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
-            if let Some(child) = saved
-                .filter(|cp| written == 1 && matches!(cp.status, CheckpointStatus::Waiting { .. }))
-            {
+            if let Some(child) = saved.filter(|cp| written == 1 && cancellable_waits(cp)) {
                 let mut db = self.clone();
                 db.namespace.run_id = id;
                 queue.extend(
@@ -317,19 +347,19 @@ impl PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             }
             let signal: String = row.get("signal");
-            if signal == "cancel"
-                && matches!(cp.status, CheckpointStatus::Waiting { .. })
-                && cp.active_nodes.iter().all(|a| {
-                    matches!(
-                        a.node.kind.as_str(),
-                        parrot_workflow_core::HUMAN_TASK | parrot_workflow_core::SUBFLOW
-                    ) && matches!(
-                        a.outcome,
-                        parrot_orchestration_runtime::ActiveNodeOutcome::Waiting { .. }
-                    )
-                })
-            {
+            if signal == "cancel" && cancellable_waits(cp) {
                 self.cascade_cancel(tx, cp, &command_id).await?;
+                next.get_or_insert(signal);
+                continue;
+            }
+            if signal == "cancel"
+                && matches!(cp.status, CheckpointStatus::Unknown { .. })
+                && cp
+                    .admission
+                    .as_ref()
+                    .is_some_and(|a| a.deferred_failure.is_some())
+            {
+                // A cancelled sibling is recorded, but the batch is not terminal.
                 next.get_or_insert(signal);
                 continue;
             }

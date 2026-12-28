@@ -763,6 +763,163 @@ fn independent_with(
 }
 
 #[tokio::test]
+async fn mixed_cancel_approval_first_waits_for_payment_receipt() {
+    mixed_cancel(false, false).await;
+}
+
+#[tokio::test]
+async fn mixed_cancel_unknown_first_waits_for_payment_receipt() {
+    mixed_cancel(true, false).await;
+}
+
+#[tokio::test]
+async fn mixed_cancel_payment_receipt_before_approval_recovery() {
+    mixed_cancel(true, true).await;
+}
+
+async fn mixed_cancel(payment_first: bool, reconcile_first: bool) {
+    use parrot_orchestration_runtime::{NodeError, RunStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Payment(AtomicUsize);
+    #[async_trait::async_trait]
+    impl NodeExecutor for Payment {
+        async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NodeOutcome::Unknown {
+                operation_id: "payment-42".into(),
+                reason: "lost acknowledgement".into(),
+            })
+        }
+        fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+            Some("payment-42".into())
+        }
+    }
+    let Some(base) = store().await else { return };
+    let tasks = Workflow::new(base.clone()).unwrap();
+    let payment = Arc::new(Payment::default());
+    let owner = || {
+        let mut pay = review();
+        pay.id = if payment_first { "a-pay" } else { "z-pay" }.into();
+        pay.kind = "payment".into();
+        let mut graph = flow(review());
+        graph.nodes.insert(usize::from(!payment_first), pay);
+        let rt = InlineRuntime::new(
+            &base.namespace().application_id,
+            "runtime",
+            graph,
+            NodeRegistry::default()
+                .with_executor(HUMAN_TASK, Arc::new(human(tasks.clone())))
+                .with_executor("payment", payment.clone()),
+        )
+        .unwrap();
+        PostgresRunSupervisor::new(
+            base.pool().clone(),
+            "tenant-a",
+            rt,
+            SupervisorPolicy {
+                owner: uuid::Uuid::new_v4().to_string(),
+                lease_ms: 2000,
+                poll_ms: 20,
+                page_size: 10,
+                parallel: true,
+            },
+        )
+        .unwrap()
+    };
+    let stop = CancellationHandle::new();
+    let mut budget = BudgetSnapshot::new(20, 60000);
+    budget.max_concurrency = 2;
+    let first = owner()
+        .start(
+            "run-1",
+            OrchestrationValue::text("order"),
+            budget,
+            RunContextOverrides {
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+            &stop,
+            &stop,
+        )
+        .await;
+    let load = || base.load("run-1");
+    let cp = load().await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 2, "{first:?}");
+    assert_eq!(
+        matches!(cp.status, CheckpointStatus::Unknown { .. }),
+        payment_first
+    );
+    let cmd = parent_cancel();
+    let submit = || base.submit_control("orders", 1, cp.checkpoint_version, &cmd);
+    let accepted = submit().await.unwrap();
+    assert_eq!(accepted.status, RunStatus::Accepted);
+    assert_eq!(
+        HumanTaskStore::get(&tasks, "approve")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HumanTaskStatus::Cancelled
+    );
+    let reconcile = async |rev| {
+        owner()
+            .resolve(
+                "run-1",
+                rev,
+                "payment-42".into(),
+                OrchestrationValue::text("paid"),
+                &stop,
+            )
+            .await
+    };
+    if reconcile_first {
+        assert!(matches!(
+            reconcile(cp.checkpoint_version).await,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ));
+    } else {
+        assert_eq!(owner().recover_page(&stop).await.unwrap().len(), 1);
+    }
+    let middle = load().await.unwrap().unwrap();
+    assert_eq!(middle.active_nodes.len(), 1);
+    assert!(!middle
+        .events
+        .iter()
+        .any(|e| e.kind == EventKind::RunCancelled));
+    assert_eq!(submit().await.unwrap(), accepted);
+    if reconcile_first {
+        assert_eq!(owner().recover_page(&stop).await.unwrap().len(), 1);
+    } else {
+        assert!(
+            matches!(&middle.status,CheckpointStatus::Unknown{operation_id,..} if operation_id=="payment-42")
+        );
+        assert!(owner().recover_page(&stop).await.unwrap().is_empty());
+        let result = reconcile(middle.checkpoint_version).await;
+        assert!(
+            matches!(result, RecoveryStatus::Runtime(RuntimeError::Cancelled(_))),
+            "{result:?}"
+        );
+    }
+    let done = load().await.unwrap().unwrap();
+    assert_eq!(done.status, CheckpointStatus::Cancelled);
+    assert_eq!(
+        done.events
+            .iter()
+            .filter(|e| e.kind == EventKind::RunCancelled)
+            .count(),
+        1
+    );
+    assert_eq!(done.events.last().unwrap().kind, EventKind::RunCancelled);
+    assert_eq!(done.state.value, OrchestrationValue::text("paid"));
+    assert_eq!(payment.0.load(Ordering::SeqCst), 1);
+    let receipt = submit().await.unwrap();
+    assert_eq!(receipt.status, RunStatus::Cancelled);
+    assert_eq!(receipt.checkpoint_version, done.checkpoint_version);
+    assert!(owner().recover_page(&stop).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn cascade_racing_approval_keeps_the_committed_decision() {
     let Some(base) = store().await else { return };
     let (mut parent, worker, db) = independent(&base);

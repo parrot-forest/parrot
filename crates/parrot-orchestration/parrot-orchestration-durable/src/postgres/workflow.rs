@@ -617,8 +617,10 @@ impl PostgresWorkflowStore {
             {
                 return Err(DurableError::Conflict);
             }
-            let ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
-                return Err(DurableError::Conflict);
+            let wait = match &active.outcome {
+                ActiveNodeOutcome::Unknown { .. } => continue,
+                ActiveNodeOutcome::Waiting { wait } => wait,
+                _ => return Err(DurableError::Conflict),
             };
             let id = &wait.key;
             match active.node.kind.as_str() {
