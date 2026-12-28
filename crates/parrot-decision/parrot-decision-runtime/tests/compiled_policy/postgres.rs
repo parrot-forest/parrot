@@ -5,6 +5,156 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{collections::BTreeMap, sync::Arc};
 use PolicyStoreError::*;
 
+fn facts(tenant: &str, id: &str, value: i64) -> FactSnapshot {
+    FactSnapshot::new(
+        id,
+        tenant,
+        1,
+        7,
+        BTreeMap::from([("rank".into(), V::Integer(value))]),
+        BTreeMap::from([("rank".into(), "crm:42".into())]),
+    )
+    .unwrap()
+}
+fn input(t: &str, value: i64) -> DecisionInput {
+    DefaultInputAdapter
+        .adapt(
+            rank(V::Integer(value)),
+            rules("1").input_schema,
+            InputAdaptationContext {
+                tenant_id: t.into(),
+                source: "crm".into(),
+                request_id: "order".into(),
+                logical_time: 9,
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn snapshot_collision_and_run_admission_are_one_transaction() {
+    let (pool, t, db) = setup().await;
+    publish(&db, &plan(1, "1", "2", 100)).await;
+    let other = store(&pool, &t, 11);
+    let (left, right) = (facts(&t, "left", 1), facts(&t, "right", 2));
+    let (a, b) = (input(&t, 1), input(&t, 2));
+    let (x, y) = tokio::join!(
+        db.admit_with_facts("same", &a, &left),
+        other.admit_with_facts("same", &b, &right)
+    );
+    let (winner, loser) = match (x, y) {
+        (Ok(run), Err(Invalid | Conflict)) => (run, right),
+        (Err(Invalid | Conflict), Ok(run)) => (run, left),
+        _ => panic!("expected one admitted run and one rejected binding"),
+    };
+    assert_eq!(db.fact_snapshot(&loser.snapshot_id).await.unwrap(), None);
+    let restored = other.recover_with_facts("same").await.unwrap();
+    assert_eq!(restored.input(), winner.input());
+    assert_eq!(restored.snapshot(), winner.snapshot());
+    assert_eq!(restored.event(), winner.event());
+    assert_eq!(restored.cache_key().unwrap(), winner.cache_key().unwrap());
+    assert_eq!(restored.evaluate(), winner.evaluate());
+    let conflicting = facts(&t, &winner.snapshot().snapshot_id, 33);
+    assert!(matches!(
+        other.admit_with_facts("unbound", &a, &conflicting).await,
+        Err(Conflict)
+    ));
+    assert!(matches!(other.recover("unbound").await, Err(Missing)));
+    assert!(matches!(other.admit("same").await, Err(Invalid)));
+    assert!(matches!(other.recover("same").await, Err(Invalid)));
+    let mut different = winner.input().clone();
+    different.context.request_id = "alternate".into();
+    assert!(other
+        .admit_with_facts("same", &different, winner.snapshot())
+        .await
+        .is_err());
+    other
+        .admit_with_facts("same", winner.input(), winner.snapshot())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn snapshot_isolation_tampering_and_old_run_downgrade() {
+    let (pool, t, db) = setup().await;
+    publish(&db, &plan(1, "1", "2", 0)).await;
+    let snap = facts(&t, "s", 1);
+    let mut bad = input(&t, 1);
+    bad.context.logical_time = 6;
+    assert!(matches!(
+        db.admit_with_facts("future", &bad, &snap).await,
+        Err(Invalid)
+    ));
+    assert!(db.fact_snapshot("s").await.unwrap().is_none());
+    let i = input(&t, 1);
+    assert!(db
+        .admit_with_facts("a", &i, &facts("alien", "s", 1))
+        .await
+        .is_err());
+    assert!(db
+        .admit_with_facts("a", &input("alien", 1), &snap)
+        .await
+        .is_err());
+    db.admit("legacy").await.unwrap();
+    assert!(db.admit_with_facts("legacy", &i, &snap).await.is_err());
+    db.admit_with_facts("a", &i, &snap).await.unwrap();
+    let alien = store(&pool, &format!("{t}-other"), 11);
+    assert!(alien.fact_snapshot("s").await.unwrap().is_none());
+    sqlx::query("update decision_fact_snapshots set body='broken' where tenant=$1")
+        .bind(&t)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(db.fact_snapshot("s").await, Err(Invalid)));
+    assert!(matches!(db.recover_with_facts("a").await, Err(Invalid)));
+    assert!(matches!(
+        db.admit_with_facts("a", &i, &snap).await,
+        Err(Invalid)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn independent_process_restores_exact_input_snapshot_and_policy() {
+    if let Ok(t) = std::env::var("PARROT_FACT_TEST_TENANT") {
+        let pool = pool().await;
+        let worker = store(&pool, &t, 11);
+        let run = worker.recover_with_facts("order").await.unwrap();
+        assert_eq!(run.event().revision, 1);
+        assert_eq!(run.input(), &input(&t, 1));
+        assert_eq!(run.snapshot(), &facts(&t, "snap", 1));
+        assert_eq!(run.evaluate().unwrap(), example("2").expected);
+        worker
+            .admit_with_facts("fresh", run.input(), run.snapshot())
+            .await
+            .unwrap();
+        return;
+    }
+    let (_, t, db) = setup().await;
+    publish(&db, &plan(1, "1", "2", 100)).await;
+    let first = db
+        .admit_with_facts("order", &input(&t, 1), &facts(&t, "snap", 1))
+        .await
+        .unwrap();
+    publish(&db, &plan(2, "1", "2", 0)).await;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "postgres::independent_process_restores_exact_input_snapshot_and_policy",
+        ])
+        .env("PARROT_FACT_TEST_TENANT", &t)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let fresh = db.recover_with_facts("fresh").await.unwrap();
+    assert_eq!(fresh.event().selection.version, "1");
+    assert_eq!(fresh.snapshot(), first.snapshot());
+    assert_ne!(fresh.cache_key().unwrap(), first.cache_key().unwrap());
+}
+
 fn key(seed: u8) -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
 }

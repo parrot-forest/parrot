@@ -1,4 +1,4 @@
-//! Immutable execution order and equality candidates for the rule evaluator.
+//! Immutable execution order and lazy, per-path predicate indexes.
 use super::*;
 use std::cell::OnceCell;
 
@@ -29,10 +29,183 @@ impl Key {
 struct PathIndex {
     segments: Vec<String>,
     buckets: BTreeMap<Key, usize>,
+    numbers: Thresholds,
+    strings: Thresholds,
+    prefixes: BTreeMap<(usize, u8), usize>,
+}
+
+// Each guard gets a stable slot before the thresholds are ordered. Equal
+// bounds, including mixed integer/float thresholds, share the same cuts.
+#[derive(Default)]
+struct Thresholds {
+    sorted: Vec<(OrchestrationValue, usize)>,
+    ranks: Vec<usize>,
+}
+impl Thresholds {
+    fn add(&mut self, value: &OrchestrationValue) -> usize {
+        let slot = self.sorted.len();
+        self.sorted.push((value.clone(), slot));
+        slot
+    }
+    fn finish(&mut self) {
+        self.sorted.sort_unstable_by(|a, b| {
+            compare_values(&a.0, &b.0).expect("homogeneous comparable thresholds")
+        });
+        self.ranks.resize(self.sorted.len(), 0);
+        for (rank, (_, slot)) in self.sorted.iter().enumerate() {
+            self.ranks[*slot] = rank;
+        }
+    }
+    fn cuts(&self, actual: &OrchestrationValue) -> (usize, usize) {
+        let lower = self
+            .sorted
+            .partition_point(|(v, _)| compare_values(v, actual).is_some_and(|c| c.is_lt()));
+        let upper = self
+            .sorted
+            .partition_point(|(v, _)| compare_values(v, actual).is_some_and(|c| c.is_le()));
+        (lower, upper)
+    }
+}
+
+enum Test {
+    Equals(usize),
+    In(Vec<usize>),
+    Range { slot: usize, text: bool, less: bool },
+    Exists,
+    Length(Option<u64>, Option<u64>),
+    Prefix(usize),
+}
+
+impl PathIndex {
+    fn bucket(&mut self, key: Key) -> usize {
+        let next = self.buckets.len();
+        *self.buckets.entry(key).or_insert(next)
+    }
+    fn build(&mut self, p: &Predicate) -> Option<Test> {
+        Some(match p {
+            Predicate::Equals { value, .. } => Test::Equals(self.bucket(Key::of(value)?)),
+            Predicate::In { values, .. } => {
+                let mut ids = values
+                    .iter()
+                    .map(|v| Some(self.bucket(Key::of(v)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                ids.sort_unstable();
+                ids.dedup();
+                Test::In(ids)
+            }
+            Predicate::LessThan { value, .. } | Predicate::GreaterThan { value, .. } => {
+                let text = matches!(value, OrchestrationValue::Text(_));
+                let slot = if text {
+                    self.strings.add(value)
+                } else if value.numeric_cmp(value).is_some() {
+                    self.numbers.add(value)
+                } else {
+                    return None;
+                };
+                Test::Range {
+                    slot,
+                    text,
+                    less: matches!(p, Predicate::LessThan { .. }),
+                }
+            }
+            Predicate::Exists { .. } => Test::Exists,
+            Predicate::Length { min, max, .. } => Test::Length(*min, *max),
+            Predicate::StartsWith { prefix, .. } => {
+                let mut node = 0;
+                for byte in prefix.bytes() {
+                    let next = self.prefixes.len() + 1;
+                    node = *self.prefixes.entry((node, byte)).or_insert(next);
+                }
+                Test::Prefix(node)
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Resolved<'a> {
+    value: OnceCell<Option<&'a OrchestrationValue>>,
+    bucket: OnceCell<Option<usize>>,
+    cuts: OnceCell<(usize, usize)>,
+    length: OnceCell<Option<u64>>,
+    prefixes: OnceCell<Vec<usize>>,
+}
+impl<'a> Resolved<'a> {
+    fn test(&self, path: &PathIndex, input: &'a OrchestrationValue, test: &Test) -> Option<bool> {
+        let actual = *self.value.get_or_init(|| {
+            let mut value = input;
+            for segment in &path.segments {
+                let OrchestrationValue::Map(map) = value else {
+                    return None;
+                };
+                value = map.get(segment)?;
+            }
+            Some(value)
+        });
+        if matches!(test, Test::Exists) {
+            return Some(actual.is_some());
+        }
+        let value = actual?;
+        let bucket = || {
+            *self
+                .bucket
+                .get_or_init(|| Key::of(value).and_then(|k| path.buckets.get(&k).copied()))
+        };
+        Some(match *test {
+            Test::Exists => unreachable!(),
+            Test::Equals(id) => bucket() == Some(id),
+            Test::In(ref ids) => bucket().is_some_and(|id| ids.binary_search(&id).is_ok()),
+            Test::Range { slot, text, less } => {
+                let thresholds = if text && matches!(value, OrchestrationValue::Text(_)) {
+                    &path.strings
+                } else if !text && value.numeric_cmp(value).is_some() {
+                    &path.numbers
+                } else {
+                    return None;
+                };
+                let (lo, hi) = *self.cuts.get_or_init(|| thresholds.cuts(value));
+                if less {
+                    thresholds.ranks[slot] >= hi
+                } else {
+                    thresholds.ranks[slot] < lo
+                }
+            }
+            Test::Length(min, max) => {
+                let len = (*self.length.get_or_init(|| match value {
+                    OrchestrationValue::Text(s) => Some(s.chars().count() as u64),
+                    OrchestrationValue::Bytes(b) => Some(b.len() as u64),
+                    OrchestrationValue::List(v) => Some(v.len() as u64),
+                    OrchestrationValue::Map(m) => Some(m.len() as u64),
+                    _ => None,
+                }))?;
+                min.is_none_or(|m| len >= m) && max.is_none_or(|m| len <= m)
+            }
+            Test::Prefix(id) => {
+                let OrchestrationValue::Text(s) = value else {
+                    return None;
+                };
+                // Child ids always exceed parent ids, including the empty prefix.
+                let visited = self.prefixes.get_or_init(|| {
+                    let mut visited = vec![0];
+                    let mut node = 0;
+                    for byte in s.bytes() {
+                        let Some(next) = path.prefixes.get(&(node, byte)) else {
+                            break;
+                        };
+                        node = *next;
+                        visited.push(node);
+                    }
+                    visited
+                });
+                visited.binary_search(&id).is_ok()
+            }
+        })
+    }
 }
 struct Guard {
     path: usize,
-    bucket: usize,
+    test: Test,
     conjunction: bool,
 }
 struct Index {
@@ -55,10 +228,16 @@ impl Index {
                     Predicate::All(parts) => (parts.first()?, true),
                     p => (p, false),
                 };
-                let Predicate::Equals { path, value } = first else {
-                    return None;
+                let path = match first {
+                    Predicate::Equals { path, .. }
+                    | Predicate::In { path, .. }
+                    | Predicate::LessThan { path, .. }
+                    | Predicate::GreaterThan { path, .. }
+                    | Predicate::Exists { path }
+                    | Predicate::Length { path, .. }
+                    | Predicate::StartsWith { path, .. } => path,
+                    _ => return None,
                 };
-                let key = Key::of(value)?;
                 let id = *ids.entry(path).or_insert_with(|| {
                     let id = paths.len();
                     let segments = if path.is_empty() {
@@ -72,16 +251,18 @@ impl Index {
                     });
                     id
                 });
-                let buckets = &mut paths[id].buckets;
-                let next = buckets.len();
-                let bucket = *buckets.entry(key).or_insert(next);
+                let test = paths[id].build(first)?;
                 Some(Guard {
                     path: id,
-                    bucket,
+                    test,
                     conjunction,
                 })
             })
             .collect();
+        for path in &mut paths {
+            path.numbers.finish();
+            path.strings.finish();
+        }
         let declared: Vec<_> = (0..rules.len()).collect();
         let mut priority = declared.clone();
         priority.sort_by(|&a, &b| {
@@ -110,7 +291,7 @@ struct Candidates<'a> {
     index: &'a Index,
     rules: &'a [Rule],
     input: &'a OrchestrationValue,
-    resolved: Vec<OnceCell<Option<Option<usize>>>>,
+    resolved: Vec<Resolved<'a>>,
 }
 impl Candidates<'_> {
     fn matches(
@@ -130,23 +311,14 @@ impl Candidates<'_> {
                 Some((&self.index.references, self.rules)),
             )? == Some(true));
         };
-        let cost = if guard.conjunction { 2 } else { 1 };
-        *remaining = remaining
-            .checked_sub(cost)
-            .ok_or(DecisionError::PredicateBudgetExceeded)?;
-        let bucket = self.resolved[guard.path].get_or_init(|| {
-            let path = &self.index.paths[guard.path];
-            let mut value = self.input;
-            for segment in &path.segments {
-                let OrchestrationValue::Map(map) = value else {
-                    return None;
-                };
-                value = map.get(segment)?;
-            }
-            Some(Key::of(value).and_then(|key| path.buckets.get(&key).copied()))
-        });
-        let hit = *bucket == Some(Some(guard.bucket));
-        if !guard.conjunction || (bucket.is_some() && !hit) {
+        expression::charge(0, remaining, depth)?;
+        if guard.conjunction {
+            expression::charge(1, remaining, depth)?;
+        }
+        let result =
+            self.resolved[guard.path].test(&self.index.paths[guard.path], self.input, &guard.test);
+        let hit = result == Some(true);
+        if !guard.conjunction || result == Some(false) {
             return Ok(hit);
         }
         let Predicate::All(parts) = &rule.predicate else {
@@ -213,7 +385,9 @@ impl CompiledRuleSet {
             index: &self.index,
             rules: &self.rules.rules,
             input,
-            resolved: vec![OnceCell::new(); self.index.paths.len()],
+            resolved: (0..self.index.paths.len())
+                .map(|_| Resolved::default())
+                .collect(),
         };
         self.rules.evaluate_ordered(
             input,

@@ -63,6 +63,166 @@ fn rank(value: V) -> V {
 }
 
 #[test]
+fn indexed_ranges_sets_prefixes_and_unknowns_match_linear_semantics() {
+    let path = || "customer.rank".to_string();
+    let mut predicates = vec![
+        Predicate::StartsWith {
+            path: path(),
+            prefix: "\u{98ce}\u{96e8}".into(),
+        },
+        Predicate::StartsWith {
+            path: path(),
+            prefix: "\u{98ce}".into(),
+        },
+        Predicate::StartsWith {
+            path: path(),
+            prefix: String::new(),
+        },
+        Predicate::StartsWith {
+            path: path(),
+            prefix: "\u{98ce}x".into(),
+        },
+        Predicate::In {
+            path: path(),
+            values: vec![V::Integer(1), V::Null, V::Integer(1), V::text("name")],
+        },
+        Predicate::In {
+            path: path(),
+            values: vec![],
+        },
+        Predicate::Length {
+            path: path(),
+            min: Some(1),
+            max: Some(2),
+        },
+        Predicate::Length {
+            path: path(),
+            min: None,
+            max: Some(0),
+        },
+        Predicate::Exists { path: path() },
+        Predicate::In {
+            path: path(),
+            values: vec![V::List(vec![])],
+        },
+    ];
+    let bounds = [
+        V::Number(0.0),
+        V::Integer(0),
+        V::Integer(1),
+        V::Number(-1.5),
+        V::Integer(9_007_199_254_740_993),
+        V::Number(9_007_199_254_740_992.0),
+        V::Integer(i64::MAX),
+        V::Integer(i64::MIN),
+        V::text("name"),
+        V::text("\u{98ce}"),
+    ];
+    for bound in &bounds {
+        predicates.push(Predicate::LessThan {
+            path: path(),
+            value: bound.clone(),
+        });
+        predicates.push(Predicate::GreaterThan {
+            path: path(),
+            value: bound.clone(),
+        });
+    }
+    let mut data = rules("range");
+    data.rules = predicates
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| Rule {
+            id: format!("r{i}"),
+            priority: (i % 3) as i32,
+            predicate: if i % 3 == 0 {
+                Predicate::All(vec![
+                    p,
+                    Predicate::Not(Box::new(Predicate::Exists {
+                        path: "missing".into(),
+                    })),
+                ])
+            } else {
+                p
+            },
+            output: V::Integer(i as i64),
+        })
+        .collect();
+    let schemas = SchemaRegistry::default();
+    let compiled = CompiledRuleSet::compile(data.clone(), &schemas).unwrap();
+    assert_eq!(compiled.indexed_paths(), 1);
+    let mut inputs = vec![V::Null, object([("customer", V::Null)])];
+    inputs.extend(
+        bounds
+            .into_iter()
+            .chain([
+                V::Number(-0.0),
+                V::Number(1.0),
+                V::Bool(false),
+                V::Null,
+                V::List(vec![]),
+                V::Bytes(vec![1, 2]),
+                V::Map(Default::default()),
+                V::text("\u{98ce}\u{96e8}"),
+                V::text("\u{98ce}x"),
+                V::text(""),
+            ])
+            .map(rank),
+    );
+    use ConflictStrategy::*;
+    let mut comparisons = 0;
+    for strategy in [
+        HighestPriority,
+        FirstMatch,
+        MostSpecific,
+        Collect,
+        ErrorOnTie,
+        DenyOverrides,
+        PermitOverrides,
+    ] {
+        for input in &inputs {
+            for depth in [0, 1, 2, 128] {
+                for budget in [
+                    0, 1, 2, 3, 4, 5, 16, 28, 31, 39, 40, 41, 48, 49, 50, 51, 60, 4096,
+                ] {
+                    assert_eq!(
+                        compiled.evaluate(input, strategy, budget, depth, &schemas),
+                        data.evaluate_registered(input, strategy, budget, depth, &schemas),
+                        "{input:?} {strategy:?} {budget} {depth}"
+                    );
+                    comparisons += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(comparisons, 11088);
+}
+
+#[test]
+fn incompatible_range_in_all_must_still_charge_the_tail() {
+    let mut data = rules("unknown");
+    data.rules.truncate(1);
+    data.rules[0].predicate = Predicate::All(vec![
+        Predicate::LessThan {
+            path: String::new(),
+            value: V::Integer(0),
+        },
+        Predicate::Always,
+    ]);
+    let schemas = SchemaRegistry::default();
+    let compiled = CompiledRuleSet::compile(data, &schemas).unwrap();
+    for input in [V::Null, V::text("1"), V::List(vec![])] {
+        assert_eq!(
+            compiled.evaluate(&input, ConflictStrategy::FirstMatch, 2, 1, &schemas),
+            Err(DecisionError::PredicateBudgetExceeded)
+        );
+    }
+    assert!(compiled
+        .evaluate(&V::Integer(1), ConflictStrategy::FirstMatch, 2, 1, &schemas)
+        .is_ok());
+}
+
+#[test]
 fn indexed_and_linear_agree_on_every_explanation_conflict_and_budget_boundary() {
     let policy = rules("1");
     let schemas = SchemaRegistry::default();

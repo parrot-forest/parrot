@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
+mod facts;
+use facts::FactMode;
+pub use facts::PinnedDecision;
 
 /// Apply as a migration. Grant workers SELECT and selection INSERT. Grant
 /// publishers INSERT and head UPDATE, never UPDATE on immutable rows.
@@ -34,6 +37,11 @@ create table if not exists decision_policy_selected(
  scope text not null, run_id text not null, revision bigint not null, body bytea not null,
  recorded_at timestamptz not null default clock_timestamp(),
  primary key(scope,run_id),foreign key(scope,revision) references decision_policy_deployments(scope,revision)
+);
+create table if not exists decision_fact_snapshots(
+ tenant text not null, application text not null, snapshot_id text not null,
+ digest text not null, body bytea not null,
+ primary key(tenant,application,snapshot_id)
 );
 "#;
 
@@ -397,15 +405,24 @@ impl PostgresPolicyStore {
 
     /// Admit a new run, or restore its original signed selection on retry.
     pub async fn admit(&self, run: &str) -> Result<PinnedPolicy> {
-        self.resolve(run, true).await
+        self.resolve(run, true, FactMode::Unbound)
+            .await
+            .map(|(policy, _)| policy)
     }
 
     /// Recovery is read-only. A missing selection never selects today's policy.
     pub async fn recover(&self, run: &str) -> Result<PinnedPolicy> {
-        self.resolve(run, false).await
+        self.resolve(run, false, FactMode::Unbound)
+            .await
+            .map(|(policy, _)| policy)
     }
 
-    async fn resolve(&self, run: &str, create: bool) -> Result<PinnedPolicy> {
+    async fn resolve(
+        &self,
+        run: &str,
+        create: bool,
+        mode: FactMode<'_>,
+    ) -> Result<(PinnedPolicy, Option<facts::Data>)> {
         if !valid(run) {
             return Err(Invalid);
         }
@@ -481,7 +498,10 @@ impl PostgresPolicyStore {
             selection,
             package_sha256,
         };
-        let body = encode(&event)?;
+        let pinned = PinnedPolicy { event, policy };
+        let (body, data) = self
+            .bind_facts(&mut tx, &pinned, mode, saved.as_deref())
+            .await?;
         if let Some(bytes) = saved {
             if body != bytes {
                 return Err(Invalid);
@@ -507,6 +527,6 @@ impl PostgresPolicyStore {
             }
         }
         tx.commit().await.map_err(|_| Unknown(run.into()))?;
-        Ok(PinnedPolicy { event, policy })
+        Ok((pinned, data))
     }
 }
