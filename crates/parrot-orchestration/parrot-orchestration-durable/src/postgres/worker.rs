@@ -52,8 +52,9 @@ impl WorkerQueue for PostgresWorkerQueue {
         let kinds: Vec<_> = d.node_kinds.iter().cloned().collect();
         let resources: Vec<_> = d.resource_classes.iter().cloned().collect();
         let mut batch = Vec::new();
+        let mut denied = false;
         for _ in 0..count {
-            let Some(row)=sqlx::query("select w.tenant_id,w.item,w.work_id from orchestration_work w
+            let Some(row)=sqlx::query("select w.tenant_id,w.item,w.work_id,w.started from orchestration_work w
                 join orchestration_runs r using(application_id,runtime_id,tenant_id,run_id)
                 where w.application_id=$1 and w.runtime_id=$2 and w.result is null and w.revision=r.checkpoint_version
                 and w.deadline>$3 and (w.owner is null or (w.operation_id is null and w.expires<=$3))
@@ -68,7 +69,16 @@ impl WorkerQueue for PostgresWorkerQueue {
             if item.work_id != row.get::<String, _>("work_id") || item.tenant_id != tenant {
                 return Err(reject("inconsistent queue item"));
             }
-            let acquired = clock(&mut tx).await?;
+            let acquired = match self.authorize(&mut tx, &item).await {
+                Ok(now) => now,
+                Err(WorkerError::Rejected(_)) => {
+                    self.reject_unadmitted(&mut tx, &item, row.get("started"))
+                        .await?;
+                    denied = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let Some((token,expires))=sqlx::query_as::<_,(i64,i64)>("update orchestration_work set owner=$4, fence=nextval('orchestration_work_fence'),
                 started=false,expires=least(deadline,$5) where application_id=$1 and runtime_id=$2 and work_id=$3 and deadline>$6 returning fence,expires")
                 .bind(&self.app).bind(&self.runtime).bind(&item.work_id).bind(&d.worker_id)
@@ -82,7 +92,7 @@ impl WorkerQueue for PostgresWorkerQueue {
             item.lease_expires_unix_ms = expires as u64;
             batch.push(item);
         }
-        if !batch.is_empty() {
+        if denied || !batch.is_empty() {
             sqlx::query("update orchestration_dispatch set last_tenant=$3,remaining=$4 where application_id=$1 and runtime_id=$2")
                 .bind(&self.app).bind(&self.runtime).bind(last).bind(remaining).execute(&mut *tx).await.map_err(store)?;
             commit(tx, &d.worker_id).await?;
@@ -163,6 +173,7 @@ pub enum WorkDisposition {
 
 #[derive(Clone)]
 pub struct PostgresWorkerQueue {
+    require_policy: bool,
     pool: PgPool,
     app: String,
     runtime: String,
@@ -396,6 +407,26 @@ impl PostgresWorkerQueue {
         runtime: &str,
         policy: DispatchPolicy,
     ) -> Result<Self> {
+        Self::open_mode(pool, app, runtime, policy, false).await
+    }
+
+    /// Require a published policy even for previously unprovisioned tenants.
+    pub async fn open_authorized(
+        pool: PgPool,
+        app: &str,
+        runtime: &str,
+        policy: DispatchPolicy,
+    ) -> Result<Self> {
+        Self::open_mode(pool, app, runtime, policy, true).await
+    }
+
+    async fn open_mode(
+        pool: PgPool,
+        app: &str,
+        runtime: &str,
+        policy: DispatchPolicy,
+        require_policy: bool,
+    ) -> Result<Self> {
         if app.trim().is_empty()
             || runtime.trim().is_empty()
             || policy.capacity == 0
@@ -407,7 +438,10 @@ impl PostgresWorkerQueue {
         {
             return Err(reject("invalid worker queue policy"));
         }
-        let encoded = serde_json::to_value(&policy).map_err(store)?;
+        let mut encoded = serde_json::to_value(&policy).map_err(store)?;
+        if require_policy {
+            encoded["require_policy"] = serde_json::Value::Bool(true);
+        }
         sqlx::query("insert into orchestration_dispatch(application_id,runtime_id,policy) values($1,$2,$3) on conflict do nothing")
             .bind(app).bind(runtime).bind(&encoded).execute(&pool).await.map_err(store)?;
         let saved: serde_json::Value = sqlx::query_scalar(
@@ -422,11 +456,86 @@ impl PostgresWorkerQueue {
             return Err(reject("dispatch policy conflict"));
         }
         Ok(Self {
+            require_policy,
             pool,
             app: app.into(),
             runtime: runtime.into(),
             policy,
         })
+    }
+
+    /// The caller holds the work row lock. Never replace a dispatched
+    /// effect with a definitive failure on lease expiry.
+    async fn reject_unadmitted(
+        &self,
+        tx: &mut Tx<'_>,
+        item: &WorkItem,
+        started: bool,
+    ) -> Result<()> {
+        let fence: i64 = sqlx::query_scalar("select nextval('orchestration_work_fence')")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(store)?;
+        let outcome = if started {
+            NodeOutcome::Unknown {
+                operation_id: item.work_id.clone(),
+                reason: "worker admission revoked after prior dispatch".into(),
+            }
+        } else {
+            NodeOutcome::Failed(NodeFailure {
+                code: "capability_denied".into(),
+                message: "worker admission denied".into(),
+                retryable: false,
+            })
+        };
+        let result = WorkResult {
+            work_id: item.work_id.clone(),
+            run_id: item.run_id.clone(),
+            expected_checkpoint_version: item.checkpoint_version,
+            fencing_token: fence as u64,
+            outcome,
+            events: Vec::new(),
+            usage: Default::default(),
+        };
+        let changes=sqlx::query("update orchestration_work set fence=$4,result=$5 where application_id=$1 and runtime_id=$2
+            and work_id=$3 and result is null")
+            .bind(&self.app).bind(&self.runtime).bind(&item.work_id).bind(fence).bind(serde_json::to_value(result).map_err(store)?)
+            .execute(&mut **tx).await.map_err(store)?.rows_affected();
+        if changes != 1 {
+            return Err(WorkerError::StaleWorker);
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self, tx: &mut Tx<'_>, item: &WorkItem) -> Result<i64> {
+        let scope = parrot_orchestration_runtime::PolicyScope::new(
+            &self.app,
+            &self.runtime,
+            &item.tenant_id,
+        );
+        let caps = &item.context.capabilities;
+        match PostgresCapabilityAuthority::read_locked(tx, &scope, false)
+            .await
+            .map_err(store)?
+        {
+            Some(current) => current
+                .check(&scope, caps)
+                .map_err(|_| reject("worker policy changed or revoked"))?,
+            None if self.require_policy || caps.policy.is_some() => {
+                return Err(reject("worker policy missing"))
+            }
+            None => {}
+        }
+        let now = clock(tx).await?;
+        if caps
+            .for_node(&item.node, &item.tenant_id, now as u64)
+            .as_ref()
+            .ok()
+            != Some(caps)
+        {
+            return Err(reject("worker capabilities changed or expired"));
+        }
+        Ok(now)
     }
 
     async fn lock(&self, tx: &mut Tx<'_>) -> Result<(String, i32)> {
@@ -456,6 +565,7 @@ impl PostgresWorkerQueue {
         }
         let mut tx = self.pool.begin().await.map_err(store)?;
         self.lock(&mut tx).await?;
+        self.authorize(&mut tx, item).await?;
         let encoded = serde_json::to_value(item).map_err(store)?;
         if let Some(row)=sqlx::query("select item,resource,priority,operation_id from orchestration_work where application_id=$1 and runtime_id=$2 and work_id=$3")
             .bind(&self.app).bind(&self.runtime).bind(&item.work_id).fetch_optional(&mut *tx).await.map_err(store)?{
@@ -632,7 +742,7 @@ impl PostgresWorkerQueue {
         shutdown: &CancellationHandle,
     ) -> Result<WorkResult> {
         let mut tx = self.pool.begin().await.map_err(store)?;
-        let (row, now) = self
+        let (row, _) = self
             .active(&mut tx, &item.work_id, item.fencing_token)
             .await?;
         if row.get::<String, _>("owner") != worker
@@ -646,17 +756,18 @@ impl PostgresWorkerQueue {
         let op: Option<String> = row.get("operation_id");
         if saved != *item
             || item.node.kind.is_empty()
-            || item
-                .context
-                .capabilities
-                .for_node(&item.node, &item.tenant_id, now as u64)
-                .as_ref()
-                .ok()
-                != Some(&item.context.capabilities)
             || op != executor.interrupted_operation_id(&item.node, &item.context)
         {
             return Err(reject("executor or context does not match claim"));
         }
+        let now = match self.authorize(&mut tx, item).await {
+            Err(e @ WorkerError::Rejected(_)) if !row.get::<bool, _>("started") => {
+                self.reject_unadmitted(&mut tx, item, false).await?;
+                commit(tx, &item.work_id).await?;
+                return Err(e);
+            }
+            other => other?,
+        };
         if shutdown.is_cancelled() {
             return Err(reject("worker stopped before execution"));
         }

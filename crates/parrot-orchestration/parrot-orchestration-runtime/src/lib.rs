@@ -9,6 +9,10 @@
 #[cfg(test)]
 extern crate tokio_orchestration as tokio;
 
+mod authority;
+pub use authority::{
+    AuthorityError, CapabilityAuthority, MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
+};
 mod command_journal;
 mod resources;
 mod retry;
@@ -2031,13 +2035,18 @@ where
         self
     }
 
-    fn check_checkpoint_identity(&self, run: &str, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+    async fn check_checkpoint_identity(
+        &self,
+        run: &str,
+        cp: &RunCheckpoint,
+    ) -> Result<(), RuntimeError> {
         if cp.run_id != run {
             return Err(RuntimeError::NodeFailed {
                 node: run.into(),
                 message: "checkpoint belongs to a different run".into(),
             });
         }
+        self.runtime.check_live_checkpoint(cp).await?;
         self.runtime.validate_checkpoint(cp)
     }
 
@@ -2064,7 +2073,7 @@ where
             .ok_or_else(|| {
                 fail("idempotency result has no checkpoint to establish its flow".into())
             })?;
-        self.check_checkpoint_identity(&cached.run_id, &cp)?;
+        self.check_checkpoint_identity(&cached.run_id, &cp).await?;
         if cp.completed {
             return checkpoint_result(cp)
                 .map(Some)
@@ -2150,7 +2159,7 @@ where
             }
         };
         if let Some(cp) = &checkpoint {
-            if let Err(error) = self.check_checkpoint_identity(&run_id, cp) {
+            if let Err(error) = self.check_checkpoint_identity(&run_id, cp).await {
                 let _ = self.idempotency.release_lease(&lease).await;
                 return Err(error);
             }
@@ -2241,7 +2250,14 @@ where
     }
 
     pub async fn checkpoint(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
-        self.checkpoints.load(run_id).await
+        let result = self.checkpoints.load(run_id).await?;
+        if let Some(cp) = &result {
+            self.runtime
+                .check_live_checkpoint(cp)
+                .await
+                .map_err(|e| DurableError::Store(e.to_string()))?;
+        }
+        Ok(result)
     }
 
     /// Accepts an externally reconciled result for a waiting or unknown node.
@@ -2299,7 +2315,7 @@ where
                 return Err(error);
             }
         };
-        if let Err(error) = self.check_checkpoint_identity(&run_id, &checkpoint) {
+        if let Err(error) = self.check_checkpoint_identity(&run_id, &checkpoint).await {
             let _ = self.idempotency.release_lease(&lease).await;
             return Err(error);
         }
@@ -3739,6 +3755,9 @@ impl MemoryControlPlane {
         &self,
         envelope: CommandEnvelope,
     ) -> Result<CommandResult, ControlPlaneError> {
+        if !matches!(&envelope.command, RunCommand::Cancel { .. }) {
+            self.check_live_tenant(&envelope.tenant_id).await?;
+        }
         if let Some(deadline) = envelope.deadline_unix_ms {
             if deadline <= now_unix_ms() {
                 return Err(ControlPlaneError::DeadlineExceeded);
@@ -3942,6 +3961,9 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         {
             return Err(ControlPlaneError::DeadlineExceeded);
         }
+        if !matches!(&envelope.command, RunCommand::Cancel { .. }) {
+            self.check_live_tenant(&envelope.tenant_id).await?;
+        }
         if let Some(journal) = &self.journal {
             return journal.submit(self, envelope).await;
         }
@@ -3956,6 +3978,9 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             .clone();
         let mut record = slot.lock().await;
         if let Some(previous) = record.as_ref() {
+            if !matches!(&envelope.command, RunCommand::Cancel { .. }) {
+                self.check_live_tenant(&envelope.tenant_id).await?;
+            }
             if previous.tenant_id != envelope.tenant_id {
                 return Err(ControlPlaneError::Rejected(
                     "command id is already owned by another tenant".into(),
@@ -3998,6 +4023,7 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         run_id: &str,
     ) -> Result<RunInspection, ControlPlaneError> {
         self.ensure_run_tenant(tenant_id, run_id).await?;
+        self.check_live_tenant(tenant_id).await?;
         let checkpoint = self
             .checkpoints
             .load(run_id)
@@ -4051,6 +4077,7 @@ type NodeExecution = (NodeSpec, NodeContext, NodeOutcome, Arc<dyn NodeExecutor>)
 
 #[derive(Clone)]
 pub struct InlineRuntime {
+    authority: Option<Arc<dyn CapabilityAuthority>>,
     start_digest: Option<[u8; 32]>,
     application_id: String,
     runtime_id: String,
@@ -4077,6 +4104,7 @@ impl InlineRuntime {
         }
         Ok(Self {
             start_digest: None,
+            authority: None,
             application_id: application_id.into(),
             runtime_id: runtime_id.into(),
             flow: Arc::new(flow),
@@ -4736,6 +4764,7 @@ impl InlineRuntime {
         }
         let available = resources.max_concurrency - resources.active_concurrency;
         if let Some(checkpoint) = &initial_checkpoint {
+            self.check_live_checkpoint(checkpoint).await?;
             self.validate_checkpoint(checkpoint)?;
             match &checkpoint.status {
                 CheckpointStatus::Failed { .. } | CheckpointStatus::Cancelled => {
@@ -4798,6 +4827,8 @@ impl InlineRuntime {
                 context_overrides.capabilities.as_ref(),
             )
             .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        self.check_live(&context_overrides.tenant_id, &run_capabilities, "admission")
+            .await?;
         if let Some(store) = &checkpoint_store {
             if !context_overrides.tenant_id.trim().is_empty() {
                 store
@@ -6212,6 +6243,13 @@ impl InlineRuntime {
             return Err(RuntimeError::Cancelled(context.run_id.clone()));
         }
         let policy = node.retry_policy()?;
+        tokio_orchestration::select! {
+            biased;
+            _=cancellation.cancelled()=>return Err(RuntimeError::Cancelled(context.run_id.clone())),
+            result=tokio_orchestration::time::timeout(deadline.saturating_duration_since(Instant::now()), self.check_live(&context.tenant_id,&context.capabilities,&node.id))=>{
+                result.map_err(|_|RuntimeError::WallTimeExceeded)??;
+            }
+        }
         self.recheck_node(node, context)?;
         let retry = |code: &str| policy.permits(context.attempt, node.max_attempts, code);
         let remaining = deadline.saturating_duration_since(Instant::now());

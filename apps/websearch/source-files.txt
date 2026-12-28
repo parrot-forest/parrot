@@ -469,6 +469,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/activity.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/authority.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/inbox.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/worker.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service.rs
@@ -482,6 +483,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs
+644 crates/parrot-orchestration/parrot-orchestration-runtime/src/authority.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/command_journal.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-runtime/src/resources.rs

@@ -937,6 +937,18 @@ async fn worker_scoped_capability_expires_after_claim() {
         .compare_and_set("expiring", task.checkpoint_version - 1, saved)
         .await
         .unwrap();
+    parrot_orchestration_durable::postgres::PostgresCapabilityAuthority::new(base.pool().clone())
+        .publish(
+            &parrot_orchestration_runtime::PolicyScope::new(
+                &task.context.application_id,
+                "runtime",
+                "a",
+            ),
+            0,
+            task.context.capabilities.policy.clone(),
+        )
+        .await
+        .unwrap();
     q.enqueue(&task, &route(1)).await.unwrap();
     let claimed = q.poll(&descriptor("expiry"), 1).await.unwrap().remove(0);
     let started: i64 =
@@ -961,5 +973,222 @@ async fn worker_scoped_capability_expires_after_claim() {
     assert!(
         matches!(result, Err(WorkerError::Rejected(_))),
         "{result:?}"
+    );
+}
+
+async fn scoped_item(base: &PostgresAtomicDurableStore, id: &str) -> WorkItem {
+    use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy, CapabilitySet};
+    let mut task = item(base, "a", id, None).await;
+    let backend = tenant_store(base, "a", id);
+    let mut saved = backend.load(id).await.unwrap().unwrap();
+    task.node.required_capabilities = CapabilitySet::default().grant("read");
+    task.context.capabilities = CapabilitySet::scoped(CapabilityPolicy {
+        policy_version: "1".into(),
+        delegations_used: 0,
+        denies: vec![],
+        grants: vec![CapabilityGrant {
+            name: "read".into(),
+            tenant_id: "a".into(),
+            resource: Some("node".into()),
+            operations: ["work".into()].into(),
+            expires_unix_ms: None,
+            delegation_depth: 0,
+        }],
+    })
+    .unwrap();
+    saved.active_nodes[0].node = task.node.clone();
+    saved.active_nodes[0].context = task.context.clone();
+    saved.checkpoint_version += 1;
+    task.checkpoint_version = saved.checkpoint_version;
+    backend
+        .compare_and_set(id, task.checkpoint_version - 1, saved)
+        .await
+        .unwrap();
+
+    task
+}
+
+#[tokio::test]
+async fn worker_online_policy_rejects_unregistered_scope() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 5000).await;
+    let task = scoped_item(&base, "unregistered").await;
+    let result = q.enqueue(&task, &route(1)).await;
+    assert!(
+        matches!(result, Err(WorkerError::Rejected(_))),
+        "no policy published, got {result:?}"
+    );
+}
+
+use parrot_orchestration_durable::postgres::PostgresCapabilityAuthority;
+use parrot_orchestration_runtime::{AuthorityError, CapabilityAuthority, PolicyScope};
+
+#[tokio::test]
+async fn worker_online_policy_cross_connection_claim_revoke_and_reopen() {
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, MemoryNode,
+    };
+    let Some(base) = store().await else { return };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let admin = PostgresCapabilityAuthority::new(pool);
+    let worker = PostgresCapabilityAuthority::new(base.pool().clone());
+    let scope = PolicyScope::new(&base.namespace().application_id, "runtime", "a");
+    let task = scoped_item(&base, "revoke").await;
+    let policy = task.context.capabilities.policy.clone().unwrap();
+    let q = queue(&base, 5000).await;
+    assert_eq!(admin.publish(&scope, 0, Some(policy.clone())).await, Ok(1));
+    q.enqueue(&task, &route(1)).await.unwrap();
+    let claimed = q.poll(&descriptor("executor"), 1).await.unwrap().remove(0);
+    assert_eq!(admin.publish(&scope, 1, None).await, Ok(2));
+    let fresh = queue(&base, 5000).await;
+    assert!(matches!(
+        fresh.enqueue(&task, &route(1)).await,
+        Err(WorkerError::Rejected(_))
+    ));
+    assert!(matches!(
+        fresh
+            .execute_claim(
+                "executor",
+                &claimed,
+                Arc::new(MemoryNode::new(|_| panic!("revoked code executed"))),
+                &DefaultExecutionDispatcher,
+                &CancellationHandle::new()
+            )
+            .await,
+        Err(WorkerError::Rejected(_))
+    ));
+    assert_eq!(worker.current(&scope).await.unwrap().unwrap().policy, None);
+    assert_eq!(
+        worker.publish(&scope, 2, Some(policy.clone())).await,
+        Err(AuthorityError::Conflict)
+    );
+    let mut next = policy.clone();
+    next.policy_version = "2".into();
+    let mut alt = next.clone();
+    alt.policy_version = "3".into();
+    let (a, b) = tokio::join!(
+        admin.publish(&scope, 2, Some(next)),
+        worker.publish(&scope, 2, Some(alt))
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(3), Err(AuthorityError::Conflict)) | (Err(AuthorityError::Conflict), Ok(3))
+    ));
+    assert!(matches!(
+        fresh
+            .execute_claim(
+                "executor",
+                &claimed,
+                Arc::new(MemoryNode::new(|_| panic!("stale version executed"))),
+                &DefaultExecutionDispatcher,
+                &CancellationHandle::new()
+            )
+            .await,
+        Err(WorkerError::StaleWorker)
+    ));
+    let names = item(&base, "a", "downgrade", None).await;
+    assert!(matches!(
+        q.enqueue(&names, &route(1)).await,
+        Err(WorkerError::Rejected(_))
+    ));
+    let other = PolicyScope::new(&scope.application, "runtime", "b");
+    assert_eq!(worker.current(&other).await.unwrap(), None);
+    assert_eq!(
+        admin.publish(&other, 0, Some(policy)).await,
+        Err(AuthorityError::Invalid)
+    );
+    let no_scope = item(&base, "b", "other-tenant", None).await;
+    q.enqueue(&no_scope, &route(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_online_policy_pins_strict_mode_across_restarts() {
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, MemoryNode,
+    };
+    let Some(base) = store().await else { return };
+    let scope = PolicyScope::new(&base.namespace().application_id, "runtime", "a");
+    let policy = DispatchPolicy {
+        capacity: 6,
+        lease_ms: 5000,
+        weights: BTreeMap::from([("a".into(), 2)]),
+    };
+    let q = PostgresWorkerQueue::open_authorized(
+        base.pool().clone(),
+        &scope.application,
+        &scope.runtime,
+        policy.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(PostgresWorkerQueue::open(
+        base.pool().clone(),
+        &scope.application,
+        &scope.runtime,
+        policy
+    )
+    .await
+    .is_err());
+    let unscoped = item(&base, "b", "plain", None).await;
+    assert!(matches!(
+        q.enqueue(&unscoped, &route(1)).await,
+        Err(WorkerError::Rejected(_))
+    ));
+    let task = scoped_item(&base, "approved").await;
+    let admin = PostgresCapabilityAuthority::new(base.pool().clone());
+    admin
+        .publish(&scope, 0, task.context.capabilities.policy.clone())
+        .await
+        .unwrap();
+    q.enqueue(&task, &route(1)).await.unwrap();
+    let claimed = q.poll(&descriptor("executor"), 1).await.unwrap().remove(0);
+    let result = q
+        .execute_claim(
+            "executor",
+            &claimed,
+            Arc::new(MemoryNode::new(|ctx| Ok(ctx.input))),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, NodeOutcome::Completed { .. }));
+    admin.publish(&scope, 1, None).await.unwrap();
+    q.ack(&claimed.work_id, claimed.fencing_token)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn worker_online_policy_revoked_before_poll_never_delivers_input() {
+    let Some(base) = store().await else { return };
+    let scope = PolicyScope::new(&base.namespace().application_id, "runtime", "a");
+    let q = queue(&base, 5000).await;
+    let admin = PostgresCapabilityAuthority::new(base.pool().clone());
+    let task = scoped_item(&base, "before-poll").await;
+    admin
+        .publish(&scope, 0, task.context.capabilities.policy.clone())
+        .await
+        .unwrap();
+    q.enqueue(&task, &route(1)).await.unwrap();
+    admin.publish(&scope, 1, None).await.unwrap();
+    assert!(q.poll(&descriptor("worker"), 1).await.unwrap().is_empty());
+    let WorkDisposition::Finished { result, .. } = q.inspect("a", &task.work_id).await.unwrap()
+    else {
+        panic!("no denial receipt")
+    };
+    assert!(
+        matches!(result.outcome,NodeOutcome::Failed(ref failure) if !failure.retryable && failure.code=="capability_denied")
+    );
+    assert!(result.fencing_token > 0);
+    let other = item(&base, "b", "allowed", None).await;
+    q.enqueue(&other, &route(1)).await.unwrap();
+    assert_eq!(
+        q.poll(&descriptor("worker"), 1).await.unwrap()[0].work_id,
+        other.work_id
     );
 }

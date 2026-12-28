@@ -148,6 +148,9 @@ impl CommandJournal {
                     }
                     return match receipt {
                         Receipt::Success(result) if result.command_id == *id => {
+                            if !matches!(&envelope.command, RunCommand::Cancel { .. }) {
+                                plane.check_live_tenant(&envelope.tenant_id).await?;
+                            }
                             plane
                                 .ensure_run_tenant(&envelope.tenant_id, &result.run_id)
                                 .await?;
