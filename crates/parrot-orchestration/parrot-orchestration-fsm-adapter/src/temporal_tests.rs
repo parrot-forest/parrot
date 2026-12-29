@@ -65,6 +65,58 @@ fn durable() -> (FsmTemporalStateBridge, Arc<AtomicUsize>) {
 }
 
 #[tokio_orchestration::test]
+#[cfg(feature = "actor")]
+async fn native_temporal_reopen_evict_and_verify_definition() {
+    use parrot_fsm_actor::TypedEngineAdapter;
+    use parrot_fsm_core::{ExecutionOptions, FilePersistence};
+    let dir = tempfile::tempdir().unwrap();
+    let open = |version: Option<&str>| {
+        let engine = temporal_machine("windows")
+            .persistence(Arc::new(FilePersistence::new(dir.path())))
+            .execution_options(ExecutionOptions {
+                max_dedup_window: 1,
+                ..Default::default()
+            })
+            .build_engine()
+            .unwrap();
+        let version = version
+            .unwrap_or(engine.definition().definition_version())
+            .to_owned();
+        let backend = DynEngineBackend::new(Arc::new(TypedEngineAdapter::new(Arc::new(engine))));
+        FsmTemporalStateBridge::new(Arc::new(backend), "windows", version)
+    };
+    let ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+    assert!(open(Some("wrong"))
+        .compare_and_set("key", 0, state(1), &ctx)
+        .await
+        .is_err());
+    assert_eq!(open(None).load("key", &ctx).await.unwrap(), None);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(open(None)
+        .compare_and_set("key", 0, state(1), &ctx)
+        .await
+        .unwrap());
+    assert_eq!(open(None).load("key", &ctx).await.unwrap(), Some(state(1)));
+    assert!(open(None)
+        .reconcile_compare_and_set("key", 0, &state(1), &ctx)
+        .await
+        .unwrap());
+    let mut later = ctx.clone();
+    later.idempotency_key = Some("next".into());
+    assert!(open(None)
+        .compare_and_set("key", 1, state(2), &later)
+        .await
+        .unwrap());
+    assert!(matches!(
+        open(None)
+            .reconcile_compare_and_set("key", 0, &state(1), &ctx)
+            .await,
+        Err(DecisionError::OutcomeUnknown { .. })
+    ));
+    assert_eq!(open(None).load("key", &ctx).await.unwrap(), Some(state(2)));
+}
+
+#[tokio_orchestration::test]
 async fn loads_observe_new_state_across_a_durable_backend() {
     let (store, _) = durable();
     let ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);

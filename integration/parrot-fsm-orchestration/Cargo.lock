@@ -1118,6 +1118,7 @@ version = "0.1.0"
 dependencies = [
  "parrot-actor",
  "parrot-api",
+ "parrot-decision-core",
  "parrot-fsm-actor",
  "parrot-fsm-core",
  "parrot-orchestration-core",

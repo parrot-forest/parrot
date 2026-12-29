@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 parrot-actor = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { version = "0.1.2", path = "../../crates/parrot-api" }
+parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
 parrot-fsm-core = { path = "../../crates/parrot-fsm/parrot-fsm-core" }
 parrot-fsm-actor = { path = "../../crates/parrot-fsm/parrot-fsm-actor" }
 parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }

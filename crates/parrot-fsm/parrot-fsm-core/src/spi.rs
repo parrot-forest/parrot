@@ -415,6 +415,15 @@ impl<S: StateKey> ExecutionListener<S> for MetricsExecutionListener {
 pub trait PersistenceProvider<S: StateKey, C: FsmContext>: Send + Sync {
     fn load(&self, instance_id: &str) -> Result<Option<InstanceSnapshot<S, C>>, FsmError>;
 
+    /// Read outside the mutation lock. Providers which move snapshots out
+    /// during updates must hide that temporary absence from readers.
+    fn load_committed(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
+        self.load(instance_id)
+    }
+
     fn create_if_absent(&self, snapshot: InstanceSnapshot<S, C>) -> Result<bool, FsmError>;
 
     fn compare_and_set(
@@ -760,6 +769,28 @@ impl<S: StateKey, C: FsmContext> InMemoryPersistence<S, C> {
 impl<S: StateKey, C: FsmContext> PersistenceProvider<S, C> for InMemoryPersistence<S, C> {
     fn load(&self, instance_id: &str) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
         Ok(self.store.read().get(instance_id).cloned())
+    }
+
+    fn load_committed(
+        &self,
+        instance_id: &str,
+    ) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
+        if let Some(snapshot) = self.load(instance_id)? {
+            return Ok(Some(snapshot));
+        }
+        // Never allocate mutexes for probes of unknown IDs. Release the
+        // lock-table guard before waiting for an in-flight take_for_update.
+        let lock = self.locks.lock().get(instance_id).cloned();
+        let Some(lock) = lock else { return Ok(None) };
+        let _guard = if crate::engine::inside_instance_operation() {
+            // An action may read its own or another busy instance. Waiting
+            // from inside an action would allow cyclic lock dependencies.
+            lock.try_lock()
+                .ok_or_else(|| FsmError::Persistence("instance update in progress".into()))?
+        } else {
+            lock.lock()
+        };
+        self.load(instance_id)
     }
 
     fn create_if_absent(&self, snapshot: InstanceSnapshot<S, C>) -> Result<bool, FsmError> {

@@ -14,6 +14,49 @@ enum EdgeState {
 }
 
 #[test]
+fn temporal_snapshot_is_never_absent_during_an_update() {
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let during = barrier.clone();
+    let engine = Arc::new(
+        StateMachine::builder::<EdgeState>("atomic-read")
+            .initial_state(EdgeState::S0)
+            .state(EdgeState::S0)
+            .done()
+            .state(EdgeState::S1)
+            .done()
+            .transition(EdgeState::S0, EdgeState::S1)
+            .on("advance")
+            .action("hold")
+            .done()
+            .action_handler("hold", move |_| {
+                during.wait();
+                during.wait();
+                Ok(ActionOutput::ok())
+            })
+            .build_engine()
+            .unwrap(),
+    );
+    engine.create("instance", ContextMap::new()).unwrap();
+    let writer = engine.clone();
+    let update = thread::spawn(move || writer.fire("instance", "advance", InputMap::new()));
+    barrier.wait();
+    let (tx, rx) = mpsc::channel();
+    let read = thread::spawn(move || tx.send(engine.get_instance("instance")).unwrap());
+    let early = rx.recv_timeout(Duration::from_millis(100));
+    barrier.wait();
+    update.join().unwrap().unwrap();
+    read.join().unwrap();
+    let value = early.unwrap_or_else(|_| rx.recv().unwrap()).unwrap();
+    assert!(
+        value.is_some(),
+        "existing instance disappeared during a transition"
+    );
+}
+
+#[test]
 fn inference_limit_is_shared_by_automatic_steps_and_belief_events() {
     let engine = StateMachine::builder::<EdgeState>("bounded")
         .initial_state(EdgeState::S0)

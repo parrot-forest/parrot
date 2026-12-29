@@ -74,6 +74,7 @@ impl RemoteFsmClient {
             .send_wire(&self.uri, &type_key, payload, trace_parent)
             .map_err(|e| match e.code {
                 400 => FsmError::InvalidArgument(e.message),
+                404 if e.error == "fsm.machine-not-found" => FsmError::InvalidArgument(e.message),
                 404 => FsmError::InstanceNotFound(e.message),
                 409 => FsmError::VersionConflict {
                     instance_id: self.machine_id.clone(),

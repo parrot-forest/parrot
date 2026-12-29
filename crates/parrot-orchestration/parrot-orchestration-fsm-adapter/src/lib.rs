@@ -28,6 +28,10 @@ mod lease_tests;
 mod receipt_tests;
 #[cfg(test)]
 mod scope_tests;
+#[cfg(feature = "actor")]
+mod temporal_machine;
+#[cfg(feature = "actor")]
+pub use temporal_machine::temporal_machine;
 #[cfg(test)]
 mod temporal_tests;
 pub use effects::{
@@ -58,8 +62,8 @@ impl FsmProbabilityBackend {
     }
 }
 
-/// Async temporal-state bridge backed by the same FSM instance used for
-/// Decision probability. The FSM owns the authoritative state and CAS, while
+/// Async temporal-state bridge backed by a dedicated FSM instance per key.
+/// The FSM owns the authoritative state and CAS, while
 /// the bridge preserves the Decision `TemporalState` contract for callers that
 /// need cooldowns, windows or counters in a remote worker.
 #[derive(Clone)]
@@ -1362,7 +1366,25 @@ fn validate_distribution(
 #[cfg(feature = "actor")]
 #[async_trait]
 impl FsmBackend for DynEngineBackend {
+    async fn reconcile(
+        &self,
+        request: &FsmRequest,
+    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+        if request.operation != FsmOperation::Transition
+            || request.metadata["command"] != "temporal_compare_and_set"
+        {
+            return Ok(None);
+        }
+        self.temporal_request(request.clone(), true).await.map(Some)
+    }
+
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        if matches!(
+            request.metadata["command"].as_str(),
+            Some("temporal_load" | "temporal_compare_and_set")
+        ) {
+            return self.temporal_request(request, false).await;
+        }
         let input = &request.input;
         let object = input.as_object().ok_or_else(|| {
             FsmAdapterError::Conversion("FSM request input must be an object".into())

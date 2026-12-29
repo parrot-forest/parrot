@@ -1050,11 +1050,15 @@ mod tests {
         )
         .expect("FSM target remote system");
         remote.start().await.expect("start FSM target");
+        // The parent starts parsing as soon as the ready path is visible.
+        let ready = PathBuf::from(ready);
+        let pending = ready.with_extension("pending");
         fs::write(
-            ready,
+            &pending,
             remote.local_addr().expect("FSM target address").to_string(),
         )
-        .expect("publish FSM target address");
+        .expect("write FSM target address");
+        fs::rename(pending, ready).expect("publish FSM target address");
         println!("FSM_READY {}", remote.local_addr().unwrap());
         std::io::stdout().flush().unwrap();
         loop {

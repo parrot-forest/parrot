@@ -8,6 +8,7 @@
 mod tests {
     use parrot_actor::thread::ThreadActorSystem;
     use parrot_api::address::ActorRef;
+    use parrot_decision_core::{DecisionError, ProbabilityRequestContext, TemporalState};
     use parrot_fsm_actor::{
         DynFsmEngine, FsmEngineRegistry, FsmServiceActor, FsmWireRequest, FsmWireTransport,
         RemoteFsmClient, WireError, WireReply,
@@ -18,10 +19,13 @@ mod tests {
         NodeSpec, OrchestrationValue, RunState, SchemaDescriptor, SchemaKind, SchemaSource,
         TraceContext,
     };
-    use parrot_orchestration_fsm_adapter::{DynEngineBackend, FsmNode};
+    use parrot_orchestration_fsm_adapter::{
+        temporal_machine, DynEngineBackend, FsmNode, FsmTemporalStateBridge,
+    };
     use parrot_orchestration_runtime::NodeExecutor;
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -150,6 +154,9 @@ mod tests {
     ) {
         let registry = FsmEngineRegistry::new();
         registry.register(engine());
+        registry.register(Arc::new(
+            temporal_machine("windows").build_engine().unwrap(),
+        ));
         let service = FsmServiceActor::new(registry);
         let system = ThreadActorSystem::shared(Default::default());
         let actor = system
@@ -164,6 +171,187 @@ mod tests {
             .create_json(instance_id, None, ContextMap::new())
             .expect("create FSM instance");
         assert_eq!(snapshot["current_state"], "Pending");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_actor_load_and_cas() {
+        let (system, actor) = setup().await;
+        let wire = Arc::new(ActorWire {
+            actor,
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let definition = temporal_machine("windows").build_compiled().unwrap();
+        for datum in [false, true] {
+            let client = RemoteFsmClient::new(
+                "parrot://local/user/parrot-fsm",
+                "windows",
+                datum,
+                wire.clone(),
+            );
+            let backend = Arc::new(DynEngineBackend::new(Arc::new(client)));
+            let store =
+                FsmTemporalStateBridge::new(backend, "windows", definition.definition_version());
+            let mut ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+            let key = if datum { "risk:datum" } else { "risk:json" };
+            assert_eq!(store.load(key, &ctx).await.unwrap(), None);
+            let next = TemporalState {
+                sequence: 1,
+                count: 5,
+                last_event_at: None,
+            };
+            assert!(store
+                .compare_and_set(key, 0, next.clone(), &ctx)
+                .await
+                .unwrap());
+            assert_eq!(store.load(key, &ctx).await.unwrap(), Some(next.clone()));
+            assert!(store
+                .reconcile_compare_and_set(key, 0, &next, &ctx)
+                .await
+                .unwrap());
+            assert!(store
+                .compare_and_set(key, 0, next.clone(), &ctx)
+                .await
+                .unwrap());
+            ctx.idempotency_key = Some("conflict".into());
+            assert!(!store
+                .compare_and_set(key, 0, next.clone(), &ctx)
+                .await
+                .unwrap());
+            assert!(!store
+                .reconcile_compare_and_set(key, 0, &next, &ctx)
+                .await
+                .unwrap());
+            ctx.idempotency_key = Some("update".into());
+            let update = TemporalState {
+                sequence: 2,
+                count: 6,
+                last_event_at: Some(i64::MAX as u64),
+            };
+            assert!(store
+                .compare_and_set(key, 1, update.clone(), &ctx)
+                .await
+                .unwrap());
+            assert_eq!(store.load(key, &ctx).await.unwrap(), Some(update));
+        }
+        system.shutdown_internal().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_actor_lost_receipt_never_refires_during_lookup() {
+        struct LoseReply {
+            wire: ActorWire,
+            fired: AtomicUsize,
+        }
+        impl FsmWireTransport for LoseReply {
+            fn send_wire(
+                &self,
+                uri: &str,
+                kind: &str,
+                payload: Vec<u8>,
+                trace: Option<&str>,
+            ) -> Result<WireReply, WireError> {
+                let response = self.wire.send_wire(uri, kind, payload, trace)?;
+                if kind.starts_with(parrot_fsm_actor::TYPE_FIRE) {
+                    self.fired.fetch_add(1, Ordering::SeqCst);
+                    return Err(WireError::new(500, "fixture", true, "lost reply"));
+                }
+                Ok(response)
+            }
+        }
+        let (system, actor) = setup().await;
+        let wire = Arc::new(LoseReply {
+            wire: ActorWire {
+                actor,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            fired: AtomicUsize::new(0),
+        });
+        let definition = temporal_machine("windows").build_compiled().unwrap();
+        for (index, datum) in [false, true].into_iter().enumerate() {
+            let client = RemoteFsmClient::new(
+                "parrot://local/user/parrot-fsm",
+                "windows",
+                datum,
+                wire.clone(),
+            );
+            let backend = Arc::new(DynEngineBackend::new(Arc::new(client)));
+            let store =
+                FsmTemporalStateBridge::new(backend, "windows", definition.definition_version());
+            let mut ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+            let key = if datum { "datum" } else { "json" };
+            let mut next = TemporalState {
+                sequence: 1,
+                count: 2,
+                last_event_at: None,
+            };
+            assert!(
+                matches!(store.compare_and_set(key, 0, next.clone(), &ctx).await,
+                Err(DecisionError::OutcomeUnknown { operation_id, .. }) if operation_id == ctx.idempotency_key)
+            );
+            ctx.deadline_unix_ms = Some(1);
+            assert!(store
+                .reconcile_compare_and_set(key, 0, &next, &ctx)
+                .await
+                .unwrap());
+            next.count += 1;
+            assert!(matches!(
+                store.reconcile_compare_and_set(key, 0, &next, &ctx).await,
+                Err(DecisionError::OutcomeUnknown { .. })
+            ));
+            ctx.deadline_unix_ms = None;
+            assert!(matches!(
+                store.compare_and_set(key, 0, next, &ctx).await,
+                Err(DecisionError::OutcomeUnknown { .. })
+            ));
+            assert_eq!(wire.fired.load(Ordering::SeqCst), index + 1);
+        }
+        system.shutdown_internal().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_actor_one_winner_per_tenant_and_key() {
+        let (system, actor) = setup().await;
+        let wire = Arc::new(ActorWire {
+            actor,
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let definition = temporal_machine("windows").build_compiled().unwrap();
+        let store = |datum| {
+            let client = RemoteFsmClient::new(
+                "parrot://local/user/parrot-fsm",
+                "windows",
+                datum,
+                wire.clone(),
+            );
+            FsmTemporalStateBridge::new(
+                Arc::new(DynEngineBackend::new(Arc::new(client))),
+                "windows",
+                definition.definition_version(),
+            )
+        };
+        let (json, datum) = (store(false), store(true));
+        let mut a = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+        a.tenant_id = "a:b".into();
+        let mut b = a.clone();
+        b.idempotency_key = Some("second".into());
+        let state = TemporalState {
+            sequence: 1,
+            count: 1,
+            last_event_at: None,
+        };
+        let (one, two) = tokio::join!(
+            json.compare_and_set("c", 0, state.clone(), &a),
+            datum.compare_and_set("c", 0, state.clone(), &b),
+        );
+        assert_ne!(one.unwrap(), two.unwrap());
+        assert_eq!(datum.load("c", &a).await.unwrap(), Some(state.clone()));
+        a.tenant_id = "a".into();
+        assert_eq!(json.load("b:c", &a).await.unwrap(), None);
+        assert!(json.compare_and_set("b:c", 0, state, &a).await.unwrap());
+        let missing =
+            RemoteFsmClient::new("parrot://local/user/parrot-fsm", "missing", false, wire);
+        assert!(missing.get_json("c").is_err());
+        system.shutdown_internal().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

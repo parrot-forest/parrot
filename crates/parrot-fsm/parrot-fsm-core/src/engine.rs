@@ -70,6 +70,10 @@ struct ReentrancyGuard {
     hash: u64,
 }
 
+pub(crate) fn inside_instance_operation() -> bool {
+    EXECUTING_INSTANCES.with(|instances| !instances.borrow().is_empty())
+}
+
 impl ReentrancyGuard {
     #[inline]
     fn acquire(machine_id: &str, instance_id: &str) -> Result<Self, FsmError> {
@@ -369,7 +373,7 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         &self,
         instance_id: &str,
     ) -> Result<Option<InstanceSnapshot<S, C>>, FsmError> {
-        let Some(snap) = self.persistence.load(instance_id)? else {
+        let Some(snap) = self.persistence.load_committed(instance_id)? else {
             return Ok(None);
         };
         if snap.machine_id != self.compiled.machine_id() {
