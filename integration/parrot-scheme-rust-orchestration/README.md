@@ -108,6 +108,18 @@ link is interrupted before a probe commit. The controller confirms the old
 primary has stopped before manually promoting the standby. This does not
 test automatic leader election or production certificate distribution.
 
+To move the service as well, build the Linux test executable with
+`--features postgres-contracts` and add `--migrate-service` to the two-host
+command. After promotion the Linux executable verifies it is connected by
+Unix socket to the writable database on port 55434. The isolated service
+container mounts the standby socket directory read-only. Its TLS listener
+is reached through a separate private Unix socket and an SSH forward.
+The client trusts the new server root and first presents the retired
+identity. Only a peer TLS certificate rejection counts. The new identity
+must then read the pending wait or recover the exact result. For revoked
+or reissued policy, Linux must reject restoration before binding a listener.
+Check each result for `restored_service=MTLS_BACKEND linux promoted unix`.
+
 ## Process handoff
 
 ```sh

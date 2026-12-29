@@ -1,13 +1,16 @@
 """Reject incomplete or changed Scheme histories during replica promotion."""
 import json
+import io
+from contextlib import redirect_stderr
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from orchestration_scheme_commit import check_target, history as split_history
 from orchestration_scheme_failover import check_recovery, verify
-from orchestration_scheme_mtls import CASES, verify as verify_mtls
+from orchestration_scheme_mtls import BACKEND, CASES, main, verify as verify_mtls, verify_backend
 
 
 def mtls_snapshot(case):
@@ -30,6 +33,20 @@ def mtls_snapshot(case):
 
 
 class AuthenticatedPromotionTests(unittest.TestCase):
+    def test_remote_service_requires_one_direct_database_marker(self):
+        verify_backend("server starting\n" + BACKEND + "\nMTLS_POLICY denied")
+        for output in ("", "MTLS_BACKEND linux standby unix", "MTLS_BACKEND linux promoted tcp",
+                       BACKEND + "\n" + BACKEND, "unexpected " + BACKEND):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                verify_backend(output)
+
+    def test_cannot_claim_migration_on_a_local_run(self):
+        with patch.object(sys, "argv", ["test", "--migrate-service", "--local-only"]), \
+                redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as failure:
+            main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("requires a remote standby", errors.getvalue())
+
     def test_snapshots_cannot_substitute_another_outcome(self):
         for original in CASES:
             raw = json.dumps(mtls_snapshot(original))

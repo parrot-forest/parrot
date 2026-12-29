@@ -52,6 +52,12 @@ def tunnel(args, flag, source, dest):
 
 @contextmanager
 def replica(args, env):
+    with replica_with_socket(args, env) as (replication, promote, _):
+        yield replication, promote
+
+
+@contextmanager
+def replica_with_socket(args, env):
     link = remote(args, "mktemp", "-d", "/tmp/parrot-standby.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-standby\.[a-zA-Z0-9]{8}", link):
         raise RuntimeError("unexpected remote socket path")
@@ -82,7 +88,7 @@ def replica(args, env):
                         raise RuntimeError("primary must wait for replica replay")
                     if sql(env, 55434, "select pg_is_in_recovery()") != "t":
                         raise RuntimeError("standby already writable")
-                    yield replication, lambda: execute(*ctl, "promote")
+                    yield replication, lambda: execute(*ctl, "promote"), link
             except Exception:
                 print(execute("tail", "-30", "/tmp/server.log"))
                 raise

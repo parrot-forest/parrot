@@ -10,6 +10,44 @@ async fn worker() {
         serde_json::from_reader(std::io::stdin().lock()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(root.into()).unwrap();
+    if phase == "retired" {
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::{rustls, TlsConnector};
+        // Trust the promoted server's new root. Only the worker identity
+        // is old. A timeout, a closed socket or a local trust error must fail.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![leaf.into()], PrivateKeyDer::try_from(key).unwrap())
+            .unwrap();
+        config.alpn_protocols = vec![b"parrot-durable/1".to_vec()];
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = tokio::net::TcpStream::connect(endpoint).await?;
+            let mut tls = TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from("journal.test").unwrap(), stream)
+                .await?;
+            tls.read_u8().await
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::UnknownCA | rustls::AlertDescription::DecryptError
+                ))
+            ),
+            "missing peer certificate alert: {error:?}"
+        );
+        println!("MTLS_OUTCOME retired-rejected");
+        return;
+    }
     let transport = Transport::new(
         endpoint,
         ServerName::try_from("journal.test").unwrap(),
@@ -61,6 +99,19 @@ async fn server() {
     let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
     let db =
         PostgresAtomicDurableStore::new(sqlx::PgPool::connect(&url).await.unwrap(), namespace(""));
+    if std::env::var_os("PARROT_MTLS_SOCKET").is_some() {
+        assert_eq!(std::env::consts::OS, "linux");
+        assert!(matches!(phase.as_str(), "restore" | "denied"));
+        let direct: bool = sqlx::query_scalar(
+            "select inet_server_addr() is null and not pg_is_in_recovery()
+                and current_setting('port') = '55434'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(direct);
+        println!("MTLS_BACKEND linux promoted unix");
+    }
     let authority = Arc::new(db.capability_authority());
     if phase == "owner" {
         db.migrate().await.unwrap();
@@ -132,6 +183,19 @@ async fn server() {
     )
     .unwrap();
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("PARROT_MTLS_SOCKET") {
+        let private = tokio::net::UnixListener::bind(path).unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = private.accept().await {
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        });
+    }
     println!("MTLS_READY {}", socket.local_addr().unwrap());
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
     MtlsDurableServer::new(config)

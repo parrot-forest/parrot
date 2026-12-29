@@ -1,16 +1,20 @@
 """Exercise authenticated Scheme clients across synchronous PostgreSQL promotion."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import subprocess
 import tempfile
 
-from orchestration_agent_failover import connect, failover_with_probe, promote_after_stop
+from orchestration_agent_failover import (connect, failover_with_probe, promote_after_stop,
+                                           replica_with_socket, stop)
 from orchestration_handoff import ENDPOINT, SCHEME, build, check_result, on_remote, service
-from orchestration_postgres_failover import instance, sql
-from orchestration_postgres_handoff import remote
+from orchestration_postgres_failover import instance, sql, wait_until
+from orchestration_postgres_handoff import remote, ssh
 from orchestration_scheme_failover import standby
 
 PREFIX = "durable::federation::live::mtls::promotion::"
@@ -68,7 +72,8 @@ def test(name):
 
 
 def worker(args, db, endpoint, phase, material, away):
-    marker = {"owner": "unknown", "complete": "recovered 2/3", "pending": "pending"}[phase]
+    marker = {"owner": "unknown", "complete": "recovered 2/3", "pending": "pending",
+              "retired": "retired-rejected"}[phase]
     if away:
         result = on_remote(args, {ENDPOINT: endpoint}, {PHASE: phase}, test("worker"),
                            stdin_material=material)
@@ -85,6 +90,97 @@ def policy(args, db, phase):
                             stdin=subprocess.DEVNULL, timeout=20, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     check_result(result, "MTLS_POLICY " + phase)
+
+
+@contextmanager
+def target(args, db):
+    if args.migrate_service:
+        with replica_with_socket(args, db) as triple:
+            yield triple
+    else:
+        with standby(args, db) as (link, promote):
+            yield link, promote, None
+
+
+@contextmanager
+def forward_service(args, path):
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        endpoint = "127.0.0.1:" + str(port.getsockname()[1])
+    cmd = ssh(args, "sleep", "90")
+    cmd[1:1] = ["-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no",
+                "-o", "ControlPath=none", "-L", endpoint + ":" + path]
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as child:
+        try:
+            def ready():
+                if child.poll() is not None:
+                    raise RuntimeError("private mTLS tunnel exited")
+                with socket.socket() as probe:
+                    return probe.connect_ex(("127.0.0.1", int(endpoint.split(":")[1]))) == 0
+            wait_until(ready, "mTLS tunnel did not open")
+            yield endpoint
+        finally:
+            stop(child)
+
+
+BACKEND = "MTLS_BACKEND linux promoted unix"
+
+
+def verify_backend(output):
+    if output.splitlines().count(BACKEND) != 1:
+        raise RuntimeError("missing direct Linux promotion evidence")
+
+
+@contextmanager
+def migrated(args, database, denied):
+    # Only the RPC socket and temporary client identity are writable.
+    rpc = remote(args, "mktemp", "-d", "/tmp/parrot-mtls.XXXXXXXX")
+    if not re.fullmatch(r"/tmp/parrot-mtls\.[a-zA-Z0-9]{8}", rpc):
+        raise RuntimeError("unexpected private service directory")
+    container = None
+    try:
+        launch = ["docker", "run", "--network", "none", "--user", args.uid,
+                  "--read-only", "--cap-drop=ALL",
+                  "--mount", f"type=bind,source={database},target=/db,readonly",
+                  "--mount", f"type=bind,source={rpc},target=/rpc",
+                  "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
+                  "-e", "PARROT_ORCHESTRATION_DATABASE_URL=postgresql://fixture@localhost:55434/postgres?host=%2Fdb",
+                  "-e", PHASE + ("=denied" if denied else "=restore"),
+                  "-e", "PARROT_MTLS_SOCKET=/rpc/mtls.sock", "-e", "PARROT_MTLS_CLIENT=/rpc/client",
+                  "-e", "PARROT_SCHEME_SERVICE_CRASH_AT=", "--entrypoint", "python3"]
+        check = ("import hashlib,os,sys; from pathlib import Path\n"
+                 "if hashlib.sha256(Path('/worker').read_bytes()).hexdigest()!=sys.argv[1]: "
+                 "raise RuntimeError('worker digest changed')\n"
+                 "os.execv('/worker', ['/worker', *sys.argv[2:]])")
+        command = [args.image, "-B", "-c", check, args.digest, *test("server")]
+        if denied:
+            result = subprocess.run(ssh(args, *launch, "--rm", *command),
+                                    stdin=subprocess.DEVNULL, timeout=30, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            check_result(result, "MTLS_POLICY denied")
+            verify_backend(result.stdout)
+            yield None
+            return
+        container = remote(args, *launch, "-d", *command)
+
+        def ready():
+            log = remote(args, "docker", "logs", container)
+            if "MTLS_READY " in log:
+                verify_backend(log)
+                return True
+            if remote(args, "docker", "inspect", "-f", "{{.State.Running}}", container) != "true":
+                raise RuntimeError("remote service exited before binding the route")
+            return False
+        wait_until(ready, "remote service did not restore the journal")
+        material = json.loads(remote(args, "cat", rpc + "/client"))
+        remote(args, "rm", "-f", rpc + "/client")
+        with forward_service(args, rpc + "/mtls.sock") as endpoint:
+            yield endpoint, material
+    finally:
+        if container:
+            remote(args, "docker", "rm", "-f", container)
+        remote(args, "rm", "-f", rpc + "/mtls.sock", rpc + "/client")
+        remote(args, "rmdir", rpc)
 
 
 def cycle(args, case, away):
@@ -108,7 +204,7 @@ def cycle(args, case, away):
             path.unlink()
             return material
 
-        with instance(db, "primary", 55433) as primary, standby(args, db) as (link, promote):
+        with instance(db, "primary", 55433) as primary, target(args, db) as (link, promote, database):
             fault, code = ("journal-before", 87) if case == "pending" else ("journal-after", 88)
             with serve("owner", fault, code) as endpoint:
                 original = credentials("owner")
@@ -128,31 +224,50 @@ def cycle(args, case, away):
                 connect(db, 55434)
             if sql(db, 55434, "select pg_is_in_recovery()") != "f" or sql(db, 55434, SNAPSHOT) != before:
                 raise RuntimeError("promotion changed the confirmed snapshot")
-            if denied:
-                policy(args, db, "denied")
-                outcome = "denied"
-            else:
-                with serve("restore") as endpoint:
-                    current = credentials("restore")
+            @contextmanager
+            def replacement():
+                if database is not None:
+                    with migrated(args, database, denied) as remote_route:
+                        yield remote_route
+                elif denied:
+                    policy(args, db, "denied")
+                    yield None
+                else:
+                    with serve("restore") as address:
+                        yield address, credentials("restore")
+
+            with replacement() as route:
+                if denied:
+                    outcome = "denied"
+                else:
+                    endpoint, current = route
                     if current[0] == original[0] or current[1] == original[1]:
                         raise RuntimeError("reused client identity")
                     current[3] = original[3]
-                    outcome = worker(args, db, endpoint, case, current, not args.local_only and not away)
+                    info["old_identity"] = worker(args, db, endpoint, "retired",
+                                                  [current[0], *original[1:]], False)
+                    outcome = worker(args, db, endpoint, case, current,
+                                     database is None and not args.local_only and not away)
             if sql(db, 55434, SNAPSHOT) != before:
                 raise RuntimeError("recovery changed event, feed or policy history")
             return dict(case=case, owner="remote" if away else "local", exit=code,
+                        restored_service=BACKEND if database else "controller",
                         original="unknown", outcome=outcome, partition=link is not None, **info)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--migrate-service", action="store_true",
+                        help="restore the service on the promoted Linux database host")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--image")
     parser.add_argument("--standby-image", default="postgres:17")
     parser.add_argument("--remote-bin")
     args = parser.parse_args()
+    if args.local_only and args.migrate_service:
+        parser.error("--migrate-service requires a remote standby")
     metadata = dict(local=os.uname().sysname, arch=os.uname().machine)
     if not args.local_only:
         if not (args.host and args.image and args.remote_bin and args.remote_bin.startswith("/")
