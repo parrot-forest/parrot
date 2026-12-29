@@ -47,7 +47,7 @@ pub use schema::SchemeSchema;
 pub use subscription::{SchemeEventSubscription, SubscriptionOperation};
 mod durable_continuation;
 #[cfg(feature = "durable-service")]
-pub use durable_continuation::service::SchemeContinuationService;
+pub use durable_continuation::service::{SchemeContinuationService, SchemeDispatchReceipt};
 pub use durable_continuation::DurableSchemeContinuationStore;
 
 #[derive(Debug, thiserror::Error)]

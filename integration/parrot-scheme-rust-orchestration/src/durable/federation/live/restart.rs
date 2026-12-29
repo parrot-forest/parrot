@@ -1,7 +1,9 @@
 use super::*;
+use parrot_orchestration_scheme_adapter::SchemeDispatchReceipt;
 use std::path::Path;
 mod dispatch;
 mod faults;
+mod settlement;
 
 const ROOT: &str = "PARROT_SCHEME_ROUTE_STORE";
 const TEST: &str = "durable::federation::live::restart::server_process";
@@ -20,6 +22,7 @@ async fn source() -> Arc<MemoryCapabilityAuthority> {
 async fn dispatch_authority() -> (CapabilitySet, Arc<MemoryCapabilityAuthority>) {
     let mut policy = policy();
     policy.grants[0].operations.insert("dispatch".into());
+    policy.grants[0].operations.insert("reconcile".into());
     let authority = Arc::new(MemoryCapabilityAuthority::default());
     authority
         .publish(&scope(), 0, Some(policy.clone()))

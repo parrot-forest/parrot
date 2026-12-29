@@ -11,6 +11,16 @@ use std::{sync::Arc, time::Duration};
 
 mod route;
 
+/// A trusted ledger's immutable request and result. Authenticate the ledger
+/// independently and reject ambiguous matches before returning a receipt.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemeDispatchReceipt {
+    pub scope: DurableNamespace,
+    pub pending: Record,
+    pub outcome: State,
+}
+
 struct LivePolicy {
     authority: Arc<dyn CapabilityAuthority>,
     capabilities: CapabilitySet,
@@ -56,6 +66,7 @@ impl SchemeContinuationService {
     /// parent checkpoint. The host authenticates the route's caller separately.
     /// The resource is the procedure name. Operations are read, create,
     /// resolve and cancel under the capability "scheme.continuation".
+    /// Trusted host callbacks additionally require dispatch or reconcile.
     pub fn with_live_authority(
         mut self,
         authority: Arc<dyn CapabilityAuthority>,

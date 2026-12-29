@@ -69,6 +69,145 @@ impl Route {
 }
 
 impl SchemeContinuationService {
+    async fn require_route(&self) -> Result<(), Error> {
+        let id = &self.expected.continuation_id;
+        let fenced = || Error::Fenced(id.clone());
+        let live = self.live.as_ref().ok_or_else(fenced)?;
+        self.authorize("read").await.map_err(|_| fenced())?;
+        let route = Route::read(&self.journal, id).await?.ok_or_else(fenced)?;
+        if route.pending != self.expected
+            || route.revision != live.revision
+            || route.capabilities != live.capabilities
+        {
+            return Err(fenced());
+        }
+        Ok(())
+    }
+
+    fn claim_stream(&self) -> Result<String, Error> {
+        // VM replacement must not reset the original operation's claim.
+        let identity = serde_json::to_string(&(&self.journal.scope, &self.expected.operation_id))
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(format!("scheme-dispatch:v1:{}", crate::hash_id(&identity)))
+    }
+
+    fn claim_event(&self, event_id: String) -> Result<OrchestrationEvent, Error> {
+        let id = &self.expected.continuation_id;
+        Ok(OrchestrationEvent {
+            event_id,
+            run_id: self.claim_stream()?,
+            step_id: Some(self.expected.step_id.clone()),
+            node_id: Some(self.expected.node_id.clone()),
+            kind: EventKind::CommandClaimed,
+            payload: Some(OrchestrationValue::Text(Route::stream(&self.journal, id)?)),
+        })
+    }
+
+    async fn check_grants(&self, action: &str) -> Result<(), Error> {
+        for op in ["read", "resolve", action] {
+            self.authorize(op)
+                .await
+                .map_err(|_| Error::Fenced(self.expected.continuation_id.clone()))?;
+        }
+        Ok(())
+    }
+
+    async fn authorized_pending(&self, action: &str) -> Result<(Record, Duration), Error> {
+        let id = &self.expected.continuation_id;
+        self.authorize("read")
+            .await
+            .map_err(|_| Error::Fenced(id.clone()))?;
+        let current = self
+            .journal
+            .load(id)
+            .await?
+            .ok_or_else(|| Error::Fenced(id.clone()))?;
+        self.check_grants(action).await?;
+        let remaining = current.authorize_dispatch(&self.expected)?;
+        Ok((current, remaining))
+    }
+
+    async fn commit_checked(
+        &self,
+        pending: &Record,
+        state: State,
+        action: &str,
+    ) -> Result<Record, Error> {
+        let (latest, _) = self.authorized_pending(action).await?;
+        if &latest != pending {
+            return Err(Error::Fenced(self.expected.continuation_id.clone()));
+        }
+        // Do not add another storage read between the live check and the CAS.
+        let next = latest.resolved(state)?;
+        self.journal.append(&next).await?;
+        self.check_grants(action).await?;
+        Ok(next)
+    }
+
+    /// Recover a previously claimed dispatch using an authenticated, read-only
+    /// business ledger. A lookup may run more than once. Never submit work here.
+    /// Requires read, resolve and reconcile on the original live grant.
+    /// Return None if no unique final receipt is available. The claim is never
+    /// released. An ambiguous commit must be read back through the same route.
+    pub async fn reconcile_dispatch<F, Fut>(&self, lookup: F) -> Result<Record, Error>
+    where
+        F: FnOnce(DurableNamespace, Record, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<SchemeDispatchReceipt>, Error>>,
+    {
+        let id = &self.expected.continuation_id;
+        let fenced = || Error::Fenced(id.clone());
+        let unknown = || Error::OutcomeUnknown {
+            operation_id: self.expected.operation_id.clone(),
+            reason: "no confirmed continuation settlement".into(),
+        };
+        self.require_route().await?;
+        self.check_grants("reconcile").await?;
+        let stream = self.claim_stream()?;
+        let page = self
+            .journal
+            .events
+            .read_from(&stream, None, 2)
+            .await
+            .map_err(|e| super::super::map_error(id, e))?;
+        let [claim] = page.events.as_slice() else {
+            return Err(fenced());
+        };
+        if page.next.is_some()
+            || uuid::Uuid::parse_str(&claim.event_id).is_err()
+            || self.claim_event(claim.event_id.clone())? != *claim
+        {
+            return Err(fenced());
+        }
+        let pending = self.journal.load(id).await?.ok_or_else(fenced)?;
+        pending.verify_binding(&self.expected)?;
+        self.check_grants("reconcile").await?;
+        if !matches!(pending.state, State::Pending) {
+            return Ok(pending);
+        }
+        let remaining = pending.authorize_dispatch(&self.expected)?;
+        let scope = self.journal.scope.clone();
+        let receipt = tokio::time::timeout(remaining, async {
+            lookup(scope.clone(), pending.clone(), remaining).await
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .ok_or_else(unknown)?;
+        if receipt.scope != scope || receipt.pending != pending {
+            return Err(fenced());
+        }
+        if !matches!(
+            receipt.outcome,
+            State::Completed { .. } | State::Failed { .. }
+        ) {
+            return Err(unknown());
+        }
+        self.commit_checked(&pending, receipt.outcome, "reconcile")
+            .await
+            .map_err(|_| unknown())
+    }
+
     /// Execute one host-side business callback for a provisioned operation.
     /// All contenders must use the same durable store and this entry point.
     /// A claim is never recycled, even after a crash before the callback.
@@ -80,41 +219,15 @@ impl SchemeContinuationService {
         Fut: std::future::Future<Output = Result<State, Error>>,
     {
         let id = &self.expected.continuation_id;
-        let fenced = || Error::Fenced(id.clone());
         let unknown = || Error::OutcomeUnknown {
             operation_id: self.expected.operation_id.clone(),
             reason: "continuation dispatch requires ledger reconciliation".into(),
         };
-        let live = self.live.as_ref().ok_or_else(fenced)?;
-        self.authorize("read").await.map_err(|_| fenced())?;
-        let route = Route::read(&self.journal, id).await?.ok_or_else(fenced)?;
-        if route.pending != self.expected
-            || route.revision != live.revision
-            || route.capabilities != live.capabilities
-        {
-            return Err(fenced());
-        }
-        let check = || async {
-            self.authorize("read").await.map_err(|_| fenced())?;
-            let current = self.journal.load(id).await?.ok_or_else(fenced)?;
-            self.authorize("resolve").await.map_err(|_| fenced())?;
-            self.authorize("dispatch").await.map_err(|_| fenced())?;
-            let remaining = current.authorize_dispatch(&self.expected)?;
-            Ok::<_, Error>((current, remaining))
-        };
+        self.require_route().await?;
+        let check = || self.authorized_pending("dispatch");
         check().await?;
-        // VM replacement must not reset the original operation's claim.
-        let identity = serde_json::to_string(&(&self.journal.scope, &self.expected.operation_id))
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        let stream = format!("scheme-dispatch:v1:{}", crate::hash_id(&identity));
-        let claim = OrchestrationEvent {
-            event_id: uuid::Uuid::new_v4().to_string(),
-            run_id: stream.clone(),
-            step_id: Some(self.expected.step_id.clone()),
-            node_id: Some(self.expected.node_id.clone()),
-            kind: EventKind::CommandClaimed,
-            payload: Some(OrchestrationValue::Text(Route::stream(&self.journal, id)?)),
-        };
+        let claim = self.claim_event(uuid::Uuid::new_v4().to_string())?;
+        let stream = claim.run_id.clone();
         match self
             .journal
             .events
@@ -136,14 +249,9 @@ impl SchemeContinuationService {
         if matches!(state, State::Pending | State::Cancelled) {
             return Err(unknown());
         }
-        check().await.map_err(|_| unknown())?;
-        let result = crate::commit_continuation(&self.journal, &pending, state)
+        self.commit_checked(&pending, state, "dispatch")
             .await
-            .map_err(|_| unknown())?;
-        self.authorize("dispatch").await.map_err(|_| unknown())?;
-        self.authorize("resolve").await.map_err(|_| unknown())?;
-        self.authorize("read").await.map_err(|_| unknown())?;
-        Ok(result)
+            .map_err(|_| unknown())
     }
 
     /// Persist the immutable route before exposing its continuation RPC.

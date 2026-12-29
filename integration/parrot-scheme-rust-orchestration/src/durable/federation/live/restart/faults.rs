@@ -127,6 +127,7 @@ async fn dispatch_once_cannot_overwrite_cancellation_or_retry_in_a_new_generatio
     record.generation += 1;
     let mut policy = policy();
     policy.grants[0].operations.insert("dispatch".into());
+    policy.grants[0].operations.insert("reconcile".into());
     let next = Service::provision(
         store.clone(),
         record.clone(),

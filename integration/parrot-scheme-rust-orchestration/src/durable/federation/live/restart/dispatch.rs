@@ -115,13 +115,17 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
         .dispatch_once(|pending, _| async move {
             // Different event ids expose duplicate effects even for the same operation.
             let state = complete();
-            let State::Completed { output } = &state else {
-                unreachable!()
-            };
             let mut receipt = event("effect", role, &pending.operation_id);
             receipt.kind = EventKind::CommandSettled;
-            receipt.step_id = Some(pending.operation_id);
-            receipt.payload = Some(output.clone());
+            receipt.step_id = Some(pending.operation_id.clone());
+            let settlement = SchemeDispatchReceipt {
+                scope: namespace("run-1"),
+                pending,
+                outcome: state.clone(),
+            };
+            receipt.payload = Some(OrchestrationValue::Text(
+                serde_json::to_string(&settlement).unwrap(),
+            ));
             ledger.append(receipt).await.unwrap();
             if fault == "exit" {
                 println!("DISPATCH_EXIT {role}");
@@ -179,6 +183,11 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     }
     if fault == "claim-ack" {
         assert!(effects.is_empty());
+        assert!(matches!(
+            service.reconcile_dispatch(|_, _, _| async { Ok(None) }).await,
+            Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == expected.operation_id
+        ));
+        assert_eq!(store.load("handoff").await.unwrap(), Some(saved));
         println!("DISPATCH_PENDING 0");
         return;
     }
@@ -189,14 +198,23 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     assert!(matches!(owner, "a" | "b"));
     assert_eq!(entry.kind, EventKind::CommandSettled);
     assert_eq!(entry.step_id.as_ref(), Some(&expected.operation_id));
-    let receipt = State::Completed {
-        output: entry.payload.clone().unwrap(),
+    let Some(OrchestrationValue::Text(encoded)) = &entry.payload else {
+        panic!("missing receipt")
     };
-    assert_eq!(receipt, complete());
-    if fault == "exit" {
-        // Only the authoritative business receipt allows resolving a pending wait.
-        commit_continuation(store, &saved, receipt).await.unwrap();
-    }
+    let receipt: SchemeDispatchReceipt = serde_json::from_str(encoded).unwrap();
+    assert_eq!(receipt.outcome, complete());
+    let settled = service
+        .reconcile_dispatch(|scope, pending, remaining| async move {
+            assert_eq!(fault, "exit");
+            assert_eq!(scope, receipt.scope);
+            assert_eq!(pending, receipt.pending);
+            assert!(!remaining.is_zero());
+            Ok(Some(receipt))
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled.version, 2);
+    assert_eq!(settled.state, complete());
     recover(store, &expected, false).await;
     println!("DISPATCH_RECOVERED {owner} 1 2/3");
 }
