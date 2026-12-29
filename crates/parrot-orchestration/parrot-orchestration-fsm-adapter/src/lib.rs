@@ -28,6 +28,8 @@ mod lease_tests;
 mod receipt_tests;
 #[cfg(test)]
 mod scope_tests;
+#[cfg(test)]
+mod temporal_tests;
 pub use effects::{
     recover_fsm_transition, stage_fsm_transition, FsmEffectIntent, FsmEffectPublisher,
     FsmTransitionReceipt,
@@ -88,7 +90,8 @@ impl FsmTemporalStateBridge {
         state: Option<&TemporalState>,
         context: &parrot_decision_core::ProbabilityRequestContext,
     ) -> Result<FsmRequest, DecisionError> {
-        if key.trim().is_empty() {
+        context.validate()?;
+        if key.trim().is_empty() || key.contains('\0') {
             return Err(DecisionError::Temporal(
                 "temporal key must not be empty".into(),
             ));
@@ -115,6 +118,14 @@ impl FsmTemporalStateBridge {
             FsmOperation::Transition => "temporal_compare_and_set",
             _ => "temporal",
         };
+        let idempotency_key = if operation == FsmOperation::Evaluate {
+            // A load is a new observation, even when the caller reuses a write context.
+            format!("temporal-read:{}", uuid::Uuid::new_v4())
+        } else {
+            context.idempotency_key.clone().unwrap_or_else(|| {
+                format!("temporal:{}:{}:{}", context.request_id, operation_name, key)
+            })
+        };
         Ok(FsmRequest {
             operation,
             machine_id: self.machine_id.clone(),
@@ -126,9 +137,7 @@ impl FsmTemporalStateBridge {
             span_id: context.span_id.clone(),
             deadline_unix_ms: context.deadline_unix_ms,
             budget: context.budget.clone(),
-            idempotency_key: context.idempotency_key.clone().unwrap_or_else(|| {
-                format!("temporal:{}:{}:{}", context.request_id, operation_name, key)
-            }),
+            idempotency_key,
             metadata: serde_json::json!({
                 "command": operation_name,
                 "key": key,
@@ -140,24 +149,32 @@ impl FsmTemporalStateBridge {
 
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, DecisionError> {
         let operation_id = request.idempotency_key.clone();
-        let response = self
-            .backend
-            .execute(request)
-            .await
-            .map_err(|error| match error {
-                FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {
-                    reason: "FSM temporal operation was cancelled".into(),
-                    retryable: false,
-                    operation_id: Some(operation_id.clone()),
-                },
-                error => DecisionError::Temporal(error.to_string()),
-            })?;
-        if response.unknown {
-            return Err(DecisionError::OutcomeUnknown {
-                reason: "FSM temporal operation accepted but completion is unknown".into(),
-                retryable: true,
-                operation_id: response.operation_id.or(Some(operation_id)),
-            });
+        if request
+            .deadline_unix_ms
+            .is_some_and(|end| end <= now_unix_ms())
+        {
+            return Err(temporal_unknown(operation_id));
+        }
+        let response = if request.operation == FsmOperation::Evaluate {
+            self.backend.load_temporal(request).await
+        } else {
+            self.backend.execute(request).await
+        }
+        .map_err(|error| match error {
+            FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {
+                reason: "FSM temporal operation was cancelled".into(),
+                retryable: false,
+                operation_id: Some(operation_id.clone()),
+            },
+            error => DecisionError::Temporal(error.to_string()),
+        })?;
+        if response.unknown
+            || response
+                .operation_id
+                .as_ref()
+                .is_some_and(|id| id != &operation_id)
+        {
+            return Err(temporal_unknown(operation_id));
         }
         Ok(response)
     }
@@ -185,28 +202,48 @@ impl FsmTemporalStateBridge {
         state: TemporalState,
         context: &parrot_decision_core::ProbabilityRequestContext,
     ) -> Result<bool, DecisionError> {
-        let response = self
-            .execute(self.request(
-                FsmOperation::Transition,
-                key,
-                Some(expected_sequence),
-                Some(&state),
-                context,
-            )?)
-            .await?;
-        let value = from_tagged_json(&response.output)
-            .map_err(|error| DecisionError::Temporal(error.to_string()))?;
-        match value {
-            OrchestrationValue::Bool(accepted) => Ok(accepted),
-            OrchestrationValue::Map(values) => match values.get("accepted") {
-                Some(OrchestrationValue::Bool(accepted)) => Ok(*accepted),
-                _ => Err(DecisionError::Temporal(
-                    "FSM temporal CAS response must contain accepted".into(),
-                )),
-            },
-            _ => Err(DecisionError::Temporal(
-                "FSM temporal CAS response must be a boolean".into(),
-            )),
+        let request = self.request(
+            FsmOperation::Transition,
+            key,
+            Some(expected_sequence),
+            Some(&state),
+            context,
+        )?;
+        if expected_sequence.checked_add(1) != Some(state.sequence) {
+            return Ok(false);
+        }
+        let operation_id = request.idempotency_key.clone();
+        let response = self.execute(request).await?;
+        temporal_accepted(&response.output).ok_or_else(|| temporal_unknown(operation_id))
+    }
+
+    /// Look up a previously submitted CAS without submitting another transition.
+    /// Supply the original key, proposed state, context and operation identity.
+    /// An expired dispatch deadline does not preclude reading an existing receipt.
+    pub async fn reconcile_compare_and_set(
+        &self,
+        key: &str,
+        expected_sequence: u64,
+        state: &TemporalState,
+        context: &parrot_decision_core::ProbabilityRequestContext,
+    ) -> Result<bool, DecisionError> {
+        let request = self.request(
+            FsmOperation::Transition,
+            key,
+            Some(expected_sequence),
+            Some(state),
+            context,
+        )?;
+        if expected_sequence.checked_add(1) != Some(state.sequence) {
+            return Err(DecisionError::Temporal(
+                "invalid temporal CAS revision".into(),
+            ));
+        }
+        match self.backend.reconcile(&request).await {
+            Ok(Some(reply)) if reply.confirms(&request) => temporal_accepted(&reply.output)
+                .ok_or_else(|| temporal_unknown(request.idempotency_key)),
+            Err(FsmAdapterError::Configuration(message)) => Err(DecisionError::Temporal(message)),
+            _ => Err(temporal_unknown(request.idempotency_key)),
         }
     }
 
@@ -248,14 +285,36 @@ impl AsyncTemporalStateStore for FsmTemporalStateBridge {
         expected_sequence: u64,
         state: TemporalState,
     ) -> Result<bool, DecisionError> {
-        let context = parrot_decision_core::ProbabilityRequestContext::for_policy(
+        let mut context = parrot_decision_core::ProbabilityRequestContext::for_policy(
             &self.machine_id,
             &self.definition_version,
             None,
             1,
         );
+        // Trait calls have no retry identity. Two identical CAS attempts must
+        // contend at the target instead of replaying the same success.
+        context.idempotency_key = Some(format!("temporal-cas:{}", uuid::Uuid::new_v4()));
         self.compare_and_set_with_context(key, expected_sequence, state, &context)
             .await
+    }
+}
+
+fn temporal_unknown(operation_id: String) -> DecisionError {
+    DecisionError::OutcomeUnknown {
+        reason: "FSM temporal operation has no confirmed receipt".into(),
+        retryable: false,
+        operation_id: Some(operation_id),
+    }
+}
+
+fn temporal_accepted(output: &Value) -> Option<bool> {
+    match from_tagged_json(output).ok()? {
+        OrchestrationValue::Bool(accepted) => Some(accepted),
+        OrchestrationValue::Map(values) => match values.get("accepted") {
+            Some(OrchestrationValue::Bool(accepted)) => Some(*accepted),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -949,6 +1008,11 @@ impl FsmResponse {
         {
             return false;
         }
+        if request.operation == FsmOperation::Transition
+            && request.metadata["command"] == "temporal_compare_and_set"
+        {
+            return temporal_accepted(&self.output).is_some();
+        }
         if request.operation != FsmOperation::Distribution
             || request.metadata.get("policy_id").is_none()
         {
@@ -973,6 +1037,17 @@ impl FsmResponse {
 
 #[async_trait]
 impl FsmBackend for DurableFsmBackend {
+    async fn load_temporal(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        if request.operation != FsmOperation::Evaluate
+            || request.metadata["command"] != "temporal_load"
+        {
+            return Err(FsmAdapterError::Configuration(
+                "expected a temporal load".into(),
+            ));
+        }
+        self.inner.load_temporal(request).await
+    }
+
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
         if request.idempotency_key.trim().is_empty() {
             return Err(FsmAdapterError::Configuration(
@@ -1071,6 +1146,12 @@ pub enum FsmAdapterError {
 #[async_trait]
 pub trait FsmBackend: Send + Sync {
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError>;
+
+    /// Read the current temporal snapshot without recording a side-effect
+    /// intent. Implementations must not mutate state for temporal_load.
+    async fn load_temporal(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        self.execute(request).await
+    }
 
     /// Returns a terminal response from an operation ledger, if one is
     /// available. Echo the original idempotency key as the operation ID.
@@ -2257,7 +2338,7 @@ mod tests {
             request_id: "run-1".into(),
             trace_id: "trace-1".into(),
             span_id: "span-1".into(),
-            deadline_unix_ms: Some(10_000),
+            deadline_unix_ms: Some(now_unix_ms() + 10_000),
             budget: BudgetSnapshot::new(5, 250),
             idempotency_key: Some("run-1:temporal".into()),
             replay_digest: Some("run-replay-v1".into()),

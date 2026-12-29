@@ -988,7 +988,10 @@ impl TemporalRule {
         if self
             .cooldown_ms
             .zip(state.last_event_at)
-            .is_some_and(|(cooldown, last)| now < last.saturating_add(cooldown))
+            .is_some_and(|(cooldown, last)| {
+                now.checked_sub(last)
+                    .is_none_or(|elapsed| elapsed < cooldown)
+            })
         {
             return Ok(false);
         }
