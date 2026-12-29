@@ -245,7 +245,9 @@ impl SchemeContinuationService {
             State::Cancelled => "cancel",
             _ => "resolve",
         };
-        self.authorize(operation).await?;
+        // Read and mutation grants may have independent expiry times.
+        let operations = ["read", operation];
+        self.authorize_operations(&operations).await?;
         if sequence == 0 {
             proposed
                 .validate_create()
@@ -257,7 +259,6 @@ impl SchemeContinuationService {
         {
             return Err(ServiceError::Fenced);
         }
-        let operations = ["read", operation];
         let policy = self.write_policy(
             &operations,
             sequence == 0 || matches!(proposed.state, State::Completed { .. }),
@@ -266,7 +267,7 @@ impl SchemeContinuationService {
             .write_batch(&self.stream, sequence, events, policy)
             .await?;
         // A successful append cannot be undone by revocation during storage I/O.
-        if self.authorize(operation).await.is_err() {
+        if self.authorize_operations(&operations).await.is_err() {
             return Err(ServiceError::Unknown {
                 operation_id: request.request_id,
                 reason: "continuation authorization changed during commit".into(),

@@ -6,6 +6,7 @@ use parrot_orchestration_runtime::{
 };
 use parrot_orchestration_scheme_adapter::SchemeContinuationService as Service;
 mod mtls;
+mod read_expiry;
 mod restart;
 
 fn scope() -> PolicyScope {

@@ -323,7 +323,11 @@ impl SchemeContinuationService {
                 return Err(fenced());
             }
         } else {
-            service.authorize("create").await.map_err(|_| fenced())?;
+            let operations = ["read", "create"];
+            service
+                .authorize_operations(&operations)
+                .await
+                .map_err(|_| fenced())?;
             // A peer may have registered the route and created the wait
             // since our first read. Never adopt an unregistered legacy wait.
             if journal.load(id).await?.is_some() {
@@ -336,21 +340,24 @@ impl SchemeContinuationService {
             let stream = Route::stream(&journal, id)?;
             let event = route.event(&stream)?;
             let request_id = event.event_id.clone();
-            service.authorize("create").await.map_err(|_| fenced())?;
+            service
+                .authorize_operations(&operations)
+                .await
+                .map_err(|_| fenced())?;
             route.pending.validate_create()?;
             match journal
                 .write_batch(
                     &stream,
                     0,
                     vec![event],
-                    service.write_policy(&["read", "create"], true),
+                    service.write_policy(&operations, true),
                 )
                 .await
             {
                 Ok(()) => {
                     // A post-commit denial cannot roll back the immutable route.
                     // Never report that it was definitely refused before CAS.
-                    if service.authorize("create").await.is_err() {
+                    if service.authorize_operations(&operations).await.is_err() {
                         return Err(Error::Unknown {
                             id: id.clone(),
                             request_id,
