@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import quote
 
 from orchestration_postgres_failover import instance, sql, wait_until
@@ -102,12 +103,28 @@ def promote_after_stop(env, primary, promote_standby):
     promote_standby()
 
 
-def interrupt_commit(phase, command, env, root):
-    """Drop the worker connection while its own write awaits standby replay."""
+def disconnect_commit(env, phase):
     name, statement = {
         "journal": ("agent-owner-journal", "COMMIT"),
-        "charge": ("agent-billing", "INSERT INTO AGENT_TEST_CHARGES%"),
+        "charge": ("agent-billing", "INSERT INTO AGENT_TEST_CHARGES(APP) VALUES($1)"),
     }[phase]
+    result = sql(env, 55433, f"""with target as materialized (
+        select pid, application_name, wait_event, upper(trim(query)) as statement
+        from pg_stat_activity where datname = current_database()
+        and application_name = '{name}' and state = 'active'
+        and wait_event = 'SyncRep' and upper(trim(query)) = '{statement}')
+        select application_name, wait_event, statement, pg_terminate_backend(pid, 5000)
+        from target where (select count(*) from target) = 1""")
+    if not result:
+        return False
+    if result != f"{name}|SyncRep|{statement}|t":
+        raise RuntimeError(f"unexpected termination result: {result}")
+    print("Disconnected:", result, flush=True)
+    return True
+
+
+def interrupt_commit(phase, command, env, root):
+    """Drop the worker connection while its own write awaits standby replay."""
     cmd, settings = command(f"owner-{phase}")
     log = root / "worker.log"
     with log.open("wb") as stream, subprocess.Popen(
@@ -120,32 +137,19 @@ def interrupt_commit(phase, command, env, root):
                 return f"AGENT_BEFORE_COMMIT {phase}" in log.read_text().splitlines()
 
             wait_until(ready, "worker missed the requested write")
+            started = time.monotonic()
             sql(env, 55434, "select pg_wal_replay_pause()")
             try:
                 wait_until(lambda: sql(env, 55434, "select pg_get_wal_replay_pause_state()") == "paused",
                            "standby did not pause")
                 worker.stdin.write("commit\n")
                 worker.stdin.close()
-
-                seen = set()
+                print(f"Replay paused, write released after {time.monotonic() - started:.3f}s", flush=True)
 
                 def disconnect():
                     if worker.poll() is not None:
                         raise RuntimeError(log.read_text())
-                    diagnostic = sql(env, 55433, """select application_name, state, wait_event,
-                                    left(upper(trim(query)), 45) from pg_stat_activity
-                                    where datname=current_database() and wait_event='SyncRep'
-                                    order by pid""")
-                    if diagnostic and diagnostic not in seen:
-                        print("Worker sync wait:", diagnostic, flush=True)
-                        seen.add(diagnostic)
-                    result = sql(env, 55433, f"""with target as materialized (
-                        select pid from pg_stat_activity where datname = current_database()
-                        and application_name = '{name}' and state = 'active'
-                        and wait_event = 'SyncRep' and upper(trim(query)) like '{statement}')
-                        select pg_terminate_backend(pid, 5000) from target
-                        where (select count(*) from target) = 1""")
-                    return result == "t"
+                    return disconnect_commit(env, phase)
 
                 wait_until(disconnect, "no uniquely identified Agent commit waiting for replay")
             finally:

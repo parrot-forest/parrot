@@ -15,7 +15,12 @@ async fn queue(pool: PgPool, app: &str) -> PostgresWorkerQueue {
         "runtime",
         DispatchPolicy {
             capacity: 8,
-            lease_ms: 750,
+            // Keep renewal off the paused replication link during commit injection.
+            lease_ms: if std::env::var_os("PARROT_TEST_INTERRUPT_COMMIT").is_some() {
+                3_000
+            } else {
+                750
+            },
             weights: Default::default(),
         },
     )

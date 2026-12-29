@@ -9,6 +9,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import orchestration_agent_failover as ha
 
 
+class CommitTests(unittest.TestCase):
+    @patch.object(ha, "sql", return_value="")
+    def test_no_unique_target_waits_for_an_exact_match(self, sql):
+        for phase, app in (("charge", "agent-billing"), ("journal", "agent-owner-journal")):
+            self.assertFalse(ha.disconnect_commit({}, phase))
+            query = sql.call_args.args[2]
+            self.assertIn(f"application_name = '{app}'", query)
+            self.assertIn("wait_event = 'SyncRep'", query)
+            self.assertIn("(select count(*) from target) = 1", query)
+
+    @patch.object(ha, "sql")
+    def test_wrong_result_or_failed_termination_is_rejected(self, sql):
+        for result in ("agent-queue|SyncRep|COMMIT|t", "agent-owner-journal|SyncRep|COMMIT|f",
+                       "agent-owner-journal|SyncRep|ROLLBACK|t"):
+            with self.subTest(result=result), self.assertRaisesRegex(RuntimeError, "termination"):
+                sql.return_value = result
+                ha.disconnect_commit({}, "journal")
+
+    @patch.object(ha, "sql")
+    def test_unknown_phase_does_not_touch_a_connection(self, sql):
+        with self.assertRaises(KeyError):
+            ha.disconnect_commit({}, "queue")
+        sql.assert_not_called()
+
+
 class PromotionTests(unittest.TestCase):
     ctl = ["pg_ctl", "-D", "/test/primary"]
 
