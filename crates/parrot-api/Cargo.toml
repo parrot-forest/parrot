@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-api"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Unified Actor programming model traits, messages, supervision, and context API for Parrot"
 repository = "https://github.com/parrot-forest/parrot"
@@ -32,4 +32,4 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 inventory = { version = "0.3", optional = true }
 bincode = { workspace = true, optional = true }
 prost = { version = "0.14.4", optional = true }
-parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }
+parrot-api-derive = { version = "0.1.3", path = "../parrot-api-derive" }

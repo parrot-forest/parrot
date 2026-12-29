@@ -1,7 +1,7 @@
 [package]
 license = "AGPL-3.0-only"
 name = "parrot-actor"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Parrot Actor Framework: Actix and Thread actor runtimes with a unified facade"
 repository = "https://github.com/parrot-forest/parrot"
@@ -21,9 +21,9 @@ actor-macros = ["parrot-api-derive/actor-macros"]
 parrot_envelope_legacy = []
 
 [dependencies]
-parrot-api = { version = "0.1.2", path = "../parrot-api" }
-parrot-api-derive = { version = "0.1.2", path = "../parrot-api-derive" }
-parrot-config = { version = "0.1.2", path = "../parrot-config" }
+parrot-api = { version = "0.1.3", path = "../parrot-api" }
+parrot-api-derive = { version = "0.1.3", path = "../parrot-api-derive" }
+parrot-config = { version = "0.1.3", path = "../parrot-config" }
 actix = "0.13"
 async-trait = "0.1"
 thiserror = "2.0"
@@ -46,15 +46,15 @@ rcgen = "0.14.10"
 tempfile = "3"
 libloading = "0.8.9"
 tokio = { workspace = true, features = ["test-util"] }
-parrot-remote = { version = "0.1.2", path = "../parrot-remote" }
-parrot-api = { version = "0.1.2", path = "../parrot-api", features = ["remote"] }
+parrot-remote = { version = "0.1.3", path = "../parrot-remote" }
+parrot-api = { version = "0.1.3", path = "../parrot-api", features = ["remote"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rumqttc = { package = "parrot-rumqttc", version = "0.1.2", path = "../../vendor/rumqttc", default-features = false, features = ["use-rustls-no-provider"] }
 bincode = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-parrot-cpp-tls = { version = "0.1.2", path = "../parrot-cpp-tls" }
+parrot-cpp-tls = { version = "0.1.3", path = "../parrot-cpp-tls" }
 libc = "0.2"
 
 

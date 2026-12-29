@@ -15,8 +15,8 @@ categories = ["asynchronous", "network-programming"]
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10.9"
 tokio-util = { version = "0.7", features = ["rt"] }
-parrot-api = { version = "0.1.2", path = "../../crates/parrot-api", features = ["remote"] }
-parrot-remote = { version = "0.1.2", path = "../../crates/parrot-remote" }
+parrot-api = { version = "0.1.3", path = "../../crates/parrot-api", features = ["remote"] }
+parrot-remote = { version = "0.1.3", path = "../../crates/parrot-remote" }
 parrot-scheme-derive = { version = "0.1.2", path = "derive" }
 parrot-scheme-host-metadata = "0.4.0"
 parrot-scheme-rust = "0.4.0"
@@ -28,5 +28,5 @@ path = "src/bin/parrot_scheme_host.rs"
 
 [dev-dependencies]
 actix = "0.13"
-parrot-actor = { version = "0.1.2", path = "../../crates/parrot", features = ["actor-macros"] }
+parrot-actor = { version = "0.1.3", path = "../../crates/parrot", features = ["actor-macros"] }
 async-trait = "0.1"

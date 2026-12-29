@@ -18,12 +18,12 @@ imagesize = { version = "0.14", default-features = false, features = ["png","jpe
 mp4parse = { version = "0.17", optional = true }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 sha2 = { version = "0.10", optional = true }
-parrot-remote = { version = "0.1", path = "../../parrot-remote", optional = true }
-parrot-api-derive = { version = "0.1.2", path = "../../parrot-api-derive", optional = true }
+parrot-remote = { version = "0.1.3", path = "../../parrot-remote", optional = true }
+parrot-api-derive = { version = "0.1.3", path = "../../parrot-api-derive", optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
-parrot-api = { version = "0.1", path = "../../parrot-api" }
+parrot-api = { version = "0.1.3", path = "../../parrot-api" }
 async-trait = { workspace = true }
 parrot-agent-core = { version = "0.1.1", path = "../parrot-agent-core" }
 parrot-agent-provider-api = { version = "0.1.1", path = "../parrot-agent-provider-api" }
@@ -31,5 +31,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-parrot = { package = "parrot-actor", version = "0.1", path = "../../parrot" }
+parrot = { package = "parrot-actor", version = "0.1.3", path = "../../parrot" }
 tokio = { workspace = true }

@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "actix",
  "anyhow",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "darling",
  "proc-macro-crate",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "libc",
  "parrot-api",
