@@ -1159,6 +1159,8 @@ jobs:
           cargo test --locked -p parrot-orchestration-durable --no-default-features --doc
           cargo test --locked -p parrot-orchestration-durable --no-default-features --all-targets --no-fail-fast
           cargo clippy --locked -p parrot-orchestration-durable --no-default-features --all-targets -- -D warnings
+          cargo test --locked -p parrot-orchestration-durable --no-default-features --features service-mtls --doc
+          cargo clippy --locked -p parrot-orchestration-durable --no-default-features --features service-mtls --all-targets -- -D warnings
           cargo test --locked -p parrot-orchestration-durable --lib file_receipt_
       - name: Build the external Durable Service process
         env:

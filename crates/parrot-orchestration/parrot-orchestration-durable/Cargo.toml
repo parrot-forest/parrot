@@ -19,10 +19,12 @@ sha2 = "0.10"
 ring = { version = "0.17", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 
 [features]
+service-mtls = ["dep:tokio-rustls"]
 receipt-http = ["postgres", "receipt-http-core"]
 receipt-http-core = ["postgres-core", "dep:reqwest"]
 default = ["workflow"]

@@ -2568,6 +2568,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "windows-sys 0.61.2",
 ]

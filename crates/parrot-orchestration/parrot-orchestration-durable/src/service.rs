@@ -22,6 +22,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "service-mtls")]
+pub mod mtls;
 mod subscription;
 pub use subscription::{FeedAccess, FeedOperation, FeedReply, FeedService};
 

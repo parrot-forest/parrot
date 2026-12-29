@@ -21,6 +21,37 @@ The tests cover canonical Datum roundtrip, Rust runtime execution through a
 `scheme-contracts` job runs this manifest directly on Ubuntu and macOS in both
 debug and release matrix entries.
 
+## Authenticated Durable Service
+
+```sh
+cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml live::mtls
+cargo test --locked -p parrot-orchestration-durable --no-default-features --features service-mtls --doc
+```
+
+The first command runs a local TLS 1.3 fixture with ephemeral certificate
+authorities. The second compiles the client and server example in
+`parrot_orchestration_durable::service::mtls`. Enable `service-mtls` on Durable
+and `durable-service` on the Scheme adapter. Use the DNS name in the server
+certificate, independent trust stores for each role and the exact client leaf
+certificate in `MtlsServiceConfig::with_route`. The protocol requires ALPN
+`parrot-durable/1`. Do not fall back to the plaintext TCP fixture.
+
+The Scheme route matches the exact application, runtime and tenant with an
+empty wire run ID. Bind it to a provisioned or restored
+`SchemeContinuationService` with a live authority. That handler checks the
+internal stream and operation against its pinned run. An empty run is never
+a wildcard. Do not expose the general raw store under this route.
+
+Install a complete replacement configuration using `MtlsDurableServer::rotate`
+and replace client transports when credentials change. Rotation is local to
+one server and its clones. Coordinate all replicas at deployment time. A
+dispatch that lost its reply can still have committed. Preserve the request ID
+for tracing and look up the original continuation with fresh credentials.
+After a crash the test checks the pending record or the single committed
+terminal record before replay into a new VM. A pending record alone does
+not authorize a second business effect. Production CA, key custody and
+business reconciliation require separate deployment tests.
+
 ## Process handoff
 
 ```sh

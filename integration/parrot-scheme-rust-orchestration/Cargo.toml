@@ -27,6 +27,7 @@ parrot-api = { path = "../../crates/parrot-api" }
 parrot-orchestration-parrot-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter", features = ["remote"] }
 parrot-remote = { path = "../../crates/parrot-remote" }
 rcgen = "0.14.10"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 parrot-agent-core = { path = "../../crates/parrot-agent/parrot-agent-core" }
 parrot-agent-runtime = { path = "../../crates/parrot-agent/parrot-agent-runtime" }
 parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }
@@ -34,6 +35,6 @@ parrot-decision-runtime = { path = "../../crates/parrot-decision/parrot-decision
 parrot-orchestration-agent-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-agent-adapter" }
 parrot-workflow-core = { path = "../../crates/parrot-workflow/parrot-workflow-core" }
 parrot-workflow-runtime = { path = "../../crates/parrot-workflow/parrot-workflow-runtime" }
-parrot-orchestration-durable = { path = "../../crates/parrot-orchestration/parrot-orchestration-durable" }
+parrot-orchestration-durable = { path = "../../crates/parrot-orchestration/parrot-orchestration-durable", features = ["service-mtls"] }
 tempfile = "3"
 

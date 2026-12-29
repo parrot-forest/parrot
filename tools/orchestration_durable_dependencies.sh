@@ -19,7 +19,7 @@ check_tree() {
         echo "Workflow leaked into $consumer" >&2
         exit 1
     fi
-    if [[ $consumer == durable || $consumer == postgres-core || $consumer == receipt-http-core ]]; then
+    if [[ $consumer == durable || $consumer == service-mtls || $consumer == postgres-core || $consumer == receipt-http-core ]]; then
         if grep '^parrot' <<<"$packages" | grep -Ev '^parrot-orchestration-(core|runtime|durable)$'; then
             echo "Unexpected Parrot crate in standalone Durable" >&2
             exit 1
@@ -28,6 +28,7 @@ check_tree() {
 }
 
 check_tree durable -p parrot-orchestration-durable --no-default-features
+check_tree service-mtls -p parrot-orchestration-durable --no-default-features --features service-mtls
 check_tree postgres-core -p parrot-orchestration-durable --no-default-features --features postgres-core
 check_tree receipt-http-core -p parrot-orchestration-durable --no-default-features --features receipt-http-core
 check_tree scheme -p parrot-orchestration-scheme-adapter --features durable-service
