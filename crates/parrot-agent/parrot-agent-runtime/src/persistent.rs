@@ -246,14 +246,10 @@ impl GraphRunner {
         overrides: RunOverrides,
         deadline: Instant,
     ) -> Result<GraphRunResult, RuntimeError> {
-        if let Status::ProviderPending {
-            provider_id,
-            request_id,
-        } = &run.status
-        {
+        if let Some((provider_id, request_id, _)) = run.status.pending_provider() {
             return Err(RuntimeError::ProviderOutcomeUnknown {
-                provider_id: provider_id.clone(),
-                request_id: request_id.clone(),
+                provider_id: provider_id.into(),
+                request_id: request_id.into(),
             });
         }
         if run.status == Status::Paused {
@@ -333,28 +329,50 @@ impl GraphRunner {
                         .or_else(|| (!host_trace.span_id.is_empty()).then_some(host_trace.span_id)),
                 },
             };
-            run.status = match executor.provider_id() {
-                Some(provider_id) => Status::ProviderPending {
-                    provider_id: provider_id.into(),
-                    request_id: step.clone(),
-                },
-                None => Status::Executing,
-            };
             run.record(AgentEvent::NodeStarted {
                 event_id: format!("{step}:start"),
                 run_id: id.clone(),
                 step_id: step.clone(),
                 node_id: current.clone(),
             })?;
-            if let Some(provider) = executor.provider_id() {
-                cancel.dispatch(&step, provider);
-            }
-            store.commit(run).await?;
             let node_deadline = node
                 .timeout()
                 .and_then(|d| Instant::now().checked_add(d))
                 .unwrap_or(deadline)
                 .min(deadline);
+            let prepared = EXECUTION_DEADLINE
+                .sync_scope(node_deadline, || executor.prepare_journal(node, context));
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    run.status = Status::Failed;
+                    run.record(AgentEvent::RunFailed {
+                        event_id: format!("{id}:failed"),
+                        run_id: id.clone(),
+                        error: error.to_string(),
+                    })?;
+                    cancel.publish_result(&id, store.commit(run)).await?;
+                    return Err(error);
+                }
+            };
+            run.status = match executor.provider_id() {
+                Some(provider_id) if run.usage.is_some() && prepared.provider_input_bytes > 0 => {
+                    Status::ProviderReserved {
+                        provider_id: provider_id.into(),
+                        request_id: step.clone(),
+                        input_bytes: prepared.provider_input_bytes,
+                    }
+                }
+                Some(provider_id) => Status::ProviderPending {
+                    provider_id: provider_id.into(),
+                    request_id: step.clone(),
+                },
+                None => Status::Executing,
+            };
+            if let Some(provider) = executor.provider_id() {
+                cancel.dispatch(&step, provider);
+            }
+            store.commit(run).await?;
             let interrupted = |error| match executor.provider_id() {
                 Some(provider_id) => RuntimeError::ProviderOutcomeUnknown {
                     provider_id: provider_id.into(),
@@ -367,7 +385,7 @@ impl GraphRunner {
             if Instant::now() >= deadline {
                 return Err(interrupted(RuntimeError::WallTimeExceeded));
             }
-            let task = EXECUTION_DEADLINE.scope(node_deadline, executor.execute(node, context));
+            let task = EXECUTION_DEADLINE.scope(node_deadline, prepared.task);
             tokio::pin!(task);
             let mut executor_cancelled = false;
             let result = loop {
@@ -518,12 +536,15 @@ impl GraphRunner {
             .checked_add(1)
             .ok_or_else(mismatch)?;
         let step = format!("{run_id}:step:{ordinal}");
+        let (provider_id, request_id, input_floor) =
+            run.status.pending_provider().ok_or_else(mismatch)?;
         if run.graph != *self.graph
             || run.checkpoint.run_id != run_id
             || run.checkpoint.graph_version != self.graph.version
             || ordinal > u64::from(self.graph.budgets.max_steps)
             || response.request_id != step
-            || !matches!(&run.status,Status::ProviderPending{provider_id,request_id} if *request_id==step && *provider_id==response.provider_id)
+            || request_id != step
+            || provider_id != response.provider_id
             || !matches!(run.events.last(),Some(AgentEvent::NodeStarted{run_id:id,node_id,step_id,..}) if id==run_id && node_id==next && *step_id==step)
         {
             return Err(mismatch());
@@ -538,6 +559,7 @@ impl GraphRunner {
                         calls: 1,
                         bytes: usage
                             .input_bytes
+                            .max(input_floor)
                             .checked_add(usage.output_bytes)
                             .ok_or_else(mismatch)?,
                         input_tokens: usage.input_tokens,

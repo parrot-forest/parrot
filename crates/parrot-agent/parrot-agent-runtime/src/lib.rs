@@ -190,6 +190,13 @@ impl CancellationFlag {
     }
 }
 
+/// A prepared step must perform no external work until its future is polled.
+/// The runner commits the input floor together with the pending request.
+pub struct JournalExecution<'a> {
+    pub provider_input_bytes: u64,
+    pub task: futures::future::BoxFuture<'a, Result<NodeResult, RuntimeError>>,
+}
+
 #[async_trait]
 pub trait NodeExecutor: Send + Sync {
     fn provider_id(&self) -> Option<&str> {
@@ -197,6 +204,16 @@ pub trait NodeExecutor: Send + Sync {
     }
     fn retry_safe(&self) -> bool {
         false
+    }
+    fn prepare_journal<'a>(
+        &'a self,
+        node: &'a NodeDefinition,
+        context: NodeContext,
+    ) -> Result<JournalExecution<'a>, RuntimeError> {
+        Ok(JournalExecution {
+            provider_input_bytes: 0,
+            task: self.execute(node, context),
+        })
     }
     async fn execute(
         &self,
@@ -885,6 +902,14 @@ impl NodeExecutor for ProviderNodeAdapter {
         node: &NodeDefinition,
         context: NodeContext,
     ) -> Result<NodeResult, RuntimeError> {
+        self.prepare_journal(node, context)?.task.await
+    }
+
+    fn prepare_journal<'a>(
+        &'a self,
+        node: &'a NodeDefinition,
+        context: NodeContext,
+    ) -> Result<JournalExecution<'a>, RuntimeError> {
         let started = Instant::now();
         let request_id = context.step_id.clone();
         let request = ModelRequest {
@@ -938,10 +963,6 @@ impl NodeExecutor for ProviderNodeAdapter {
                 reason: "unsupported provider input".into(),
             });
         }
-        let budget_error = |error: parrot_agent_core::BudgetError| RuntimeError::Node {
-            node: node.id.clone(),
-            reason: error.to_string(),
-        };
         let provider_id = self.provider.id();
         let deadline = [
             self.timeout,
@@ -953,8 +974,8 @@ impl NodeExecutor for ProviderNodeAdapter {
         .filter_map(|limit| started.checked_add(limit))
         .chain(EXECUTION_DEADLINE.try_with(|at| *at).ok())
         .min();
-        let expired = || deadline.is_some_and(|at| Instant::now() >= at);
-        let before_dispatch = || RuntimeError::Node {
+        let expired = move || deadline.is_some_and(|at| Instant::now() >= at);
+        let before_dispatch = move || RuntimeError::Node {
             node: node.id.clone(),
             reason: "provider deadline expired before dispatch".into(),
         };
@@ -971,62 +992,75 @@ impl NodeExecutor for ProviderNodeAdapter {
         if expired() {
             return Err(before_dispatch());
         }
-        RunUsage::reserve_call_with_input(reserved).map_err(budget_error)?;
-        let mut call = self.provider.complete(request);
-        let response = match deadline {
-            Some(at) => {
-                let guarded = std::future::poll_fn(|cx| {
-                    if expired() {
-                        return std::task::Poll::Ready(Err(ProviderError::Timeout));
-                    }
-                    call.as_mut().poll(cx)
-                });
-                tokio::time::timeout_at(at, guarded)
-                    .await
-                    .unwrap_or(Err(ProviderError::Timeout))
+        let task = Box::pin(async move {
+            if expired() {
+                return Err(before_dispatch());
             }
-            None => call.await,
-        };
-        // A synchronous driver may have held the executor past every timer.
-        // Preserve the pending journal step for independent reconciliation.
-        if expired() {
-            return Err(RuntimeError::ProviderOutcomeUnknown {
-                provider_id: provider_id.into(),
-                request_id,
-            });
-        }
-        let response = match response {
-            Ok(response)
-                if response.request_id == request_id && response.provider_id == provider_id =>
-            {
-                response
-            }
-            Ok(_) => {
+            let budget_error = |error: parrot_agent_core::BudgetError| RuntimeError::Node {
+                node: node.id.clone(),
+                reason: error.to_string(),
+            };
+            RunUsage::reserve_call_with_input(reserved).map_err(budget_error)?;
+            let mut call = self.provider.complete(request);
+            let response = match deadline {
+                Some(at) => {
+                    let guarded = std::future::poll_fn(|cx| {
+                        if expired() {
+                            return std::task::Poll::Ready(Err(ProviderError::Timeout));
+                        }
+                        call.as_mut().poll(cx)
+                    });
+                    tokio::time::timeout_at(at, guarded)
+                        .await
+                        .unwrap_or(Err(ProviderError::Timeout))
+                }
+                None => call.await,
+            };
+            // A synchronous driver may have held the executor past every timer.
+            // Preserve the pending journal step for independent reconciliation.
+            if expired() {
                 return Err(RuntimeError::ProviderOutcomeUnknown {
                     provider_id: provider_id.into(),
                     request_id,
-                })
+                });
             }
-            Err(error) => {
-                return Err(match error.for_attempt(provider_id, &request_id, false) {
-                    ProviderError::OutcomeUnknown {
-                        provider_id,
+            let response = match response {
+                Ok(response)
+                    if response.request_id == request_id && response.provider_id == provider_id =>
+                {
+                    response
+                }
+                Ok(_) => {
+                    return Err(RuntimeError::ProviderOutcomeUnknown {
+                        provider_id: provider_id.into(),
                         request_id,
-                    } => RuntimeError::ProviderOutcomeUnknown {
-                        provider_id,
-                        request_id,
-                    },
-                    other => RuntimeError::Node {
-                        node: node.id.clone(),
-                        reason: other.to_string(),
-                    },
-                })
-            }
-        };
-        let mut delta = response.usage.clone();
-        delta.input_bytes = delta.input_bytes.saturating_sub(reserved);
-        RunUsage::account_response(&delta).map_err(budget_error)?;
-        Ok(provider_result(context.run_id, response))
+                    })
+                }
+                Err(error) => {
+                    return Err(match error.for_attempt(provider_id, &request_id, false) {
+                        ProviderError::OutcomeUnknown {
+                            provider_id,
+                            request_id,
+                        } => RuntimeError::ProviderOutcomeUnknown {
+                            provider_id,
+                            request_id,
+                        },
+                        other => RuntimeError::Node {
+                            node: node.id.clone(),
+                            reason: other.to_string(),
+                        },
+                    })
+                }
+            };
+            let mut delta = response.usage.clone();
+            delta.input_bytes = delta.input_bytes.saturating_sub(reserved);
+            RunUsage::account_response(&delta).map_err(budget_error)?;
+            Ok(provider_result(context.run_id, response))
+        });
+        Ok(JournalExecution {
+            provider_input_bytes: reserved,
+            task,
+        })
     }
 }
 

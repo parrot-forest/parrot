@@ -86,6 +86,78 @@ fn child() -> ChildRunRecord {
     }
 }
 
+#[cfg(feature = "receipt-http")]
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn provider_reservation_survives_independent_settlement() {
+    use parrot_agent_durable::{Journal, JournalUsage};
+    use parrot_agent_providers::{text_request, MockProvider};
+    let app = uuid::Uuid::new_v4().to_string();
+    let db = store(&app, "merchant").await;
+    let peer = store(&app, "merchant").await;
+    db.admit_bound(child(), [1; 32]).await.unwrap();
+    let mut journal =
+        Journal::create(agent_graph(), "child".into(), AgentValue::Text("q".into())).unwrap();
+    journal.usage = Some(JournalUsage {
+        limit: parrot_agent_core::UsageBudget {
+            max_bytes: 16,
+            max_calls: 1,
+            ..Default::default()
+        },
+        totals: Default::default(),
+    });
+    db.commit(&mut journal).await.unwrap();
+    journal
+        .record(parrot_agent_core::AgentEvent::NodeStarted {
+            event_id: "child:step:1:start".into(),
+            run_id: "child".into(),
+            step_id: "child:step:1".into(),
+            node_id: "agent-node".into(),
+        })
+        .unwrap();
+    journal.status = JournalStatus::ProviderReserved {
+        provider_id: "p".into(),
+        request_id: "child:step:1".into(),
+        input_bytes: 12,
+    };
+    db.commit(&mut journal).await.unwrap();
+    let mut cancelled = child();
+    cancelled.status = ChildRunStatus::Cancelled;
+    assert!(peer.update_if_revision(cancelled, 0).await.is_err());
+    let mut downgrade = peer.restore("child").await.unwrap();
+    downgrade.status = JournalStatus::ProviderPending {
+        provider_id: "p".into(),
+        request_id: "child:step:1".into(),
+    };
+    assert!(peer.commit(&mut downgrade).await.is_err());
+    let version = journal.checkpoint.version;
+    let left = GraphRunner::new(agent_graph())
+        .unwrap()
+        .with_journal(db.clone());
+    let right = GraphRunner::new(agent_graph())
+        .unwrap()
+        .with_journal(peer.clone());
+    let mut response = MockProvider::response(&text_request("child:step:1", "q"), "answer", "p");
+    response.usage.input_bytes = 2;
+    response.usage.output_bytes = 5;
+    assert!(left
+        .resolve_provider_receipt("child", version, response.clone())
+        .await
+        .is_err());
+    assert_eq!(peer.restore("child").await.unwrap(), journal);
+    response.usage.output_bytes = 4;
+    let (a, b) = tokio::join!(
+        left.resolve_provider_receipt("child", version, response.clone()),
+        right.resolve_provider_receipt("child", version, response)
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let saved = peer.restore("child").await.unwrap();
+    assert_eq!(saved, a.or(b).unwrap());
+    assert_eq!(saved.status, JournalStatus::Completed);
+    let totals = saved.usage.unwrap().totals;
+    assert_eq!((totals.calls, totals.bytes), (1, 16));
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn shared_admission_cas_quarantine_and_tenant_isolation() {

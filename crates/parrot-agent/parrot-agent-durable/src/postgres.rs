@@ -229,7 +229,9 @@ impl PostgresAgentStore {
                     JournalStatus::Cancelled => record.status == ChildRunStatus::Cancelled,
                     // A queue lease can expire while a node is committing a billable
                     // effect. A matching child revision alone is not a receipt.
-                    JournalStatus::Executing | JournalStatus::ProviderPending { .. } => false,
+                    JournalStatus::Executing
+                    | JournalStatus::ProviderPending { .. }
+                    | JournalStatus::ProviderReserved { .. } => false,
                     JournalStatus::Ready | JournalStatus::Paused => true,
                 };
                 if !consistent {

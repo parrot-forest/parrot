@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 #[path = "runner/provider_deadline.rs"]
 mod provider_deadline;
+#[path = "runner/provider_reservation.rs"]
+mod provider_reservation;
 
 fn schema(id: &str) -> AgentSchema {
     AgentSchema::from_scheme_datum(id, 1, b"(any)".to_vec(), CanonicalSchema::Any).unwrap()

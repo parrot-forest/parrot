@@ -86,7 +86,10 @@ async fn check(limit: &str, prepare: bool, durable: bool) {
         let pending = store.restore("late").await.unwrap();
         assert!(matches!(
             pending.status,
-            JournalStatus::ProviderPending { .. }
+            JournalStatus::ProviderReserved {
+                input_bytes: 12,
+                ..
+            }
         ));
         assert!(matches!(
             run().await,

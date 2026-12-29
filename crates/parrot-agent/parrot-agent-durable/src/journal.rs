@@ -22,6 +22,32 @@ pub enum JournalStatus {
         provider_id: String,
         request_id: String,
     },
+    /// A metered pending request with a positive, immutable input floor.
+    /// A separate variant prevents older readers from silently losing it.
+    ProviderReserved {
+        provider_id: String,
+        request_id: String,
+        input_bytes: u64,
+    },
+}
+
+impl JournalStatus {
+    /// Provider, request and minimum input charge. Legacy pending records
+    /// contain no byte floor, so their receipts must supply the full usage.
+    pub fn pending_provider(&self) -> Option<(&str, &str, u64)> {
+        match self {
+            Self::ProviderPending {
+                provider_id,
+                request_id,
+            } => Some((provider_id, request_id, 0)),
+            Self::ProviderReserved {
+                provider_id,
+                request_id,
+                input_bytes,
+            } => Some((provider_id, request_id, *input_bytes)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,12 +63,51 @@ pub struct Journal {
 impl Journal {
     pub(crate) fn validate_usage(&self, prior: Option<&Journal>) -> Result<(), StoreError> {
         let invalid = || StoreError::Failure("invalid or regressing journal usage".into());
+        if let JournalStatus::ProviderReserved {
+            provider_id,
+            request_id,
+            input_bytes,
+        } = &self.status
+        {
+            if self.usage.is_none()
+                || *input_bytes == 0
+                || provider_id.trim().is_empty()
+                || !matches!(self.events.last(), Some(AgentEvent::NodeStarted { run_id, step_id, node_id, .. })
+                    if *run_id == self.checkpoint.run_id && step_id == request_id && self.next.as_ref() == Some(node_id))
+            {
+                return Err(invalid());
+            }
+        }
         if let Some(current) = self.usage {
             UsageTotals::default()
                 .accumulate(current.limit, current.totals)
                 .map_err(|_| invalid())?;
         }
         if let Some(old) = prior {
+            if let JournalStatus::ProviderReserved { input_bytes, .. } = old.status {
+                // Definitive pre-dispatch failures can carry zero charges.
+                // The reservation cannot be rewritten or downgraded in place.
+                if self.status != JournalStatus::Failed {
+                    let before = old.usage.ok_or_else(invalid)?.totals;
+                    let after = self.usage.ok_or_else(invalid)?.totals;
+                    if !matches!(
+                        self.status,
+                        JournalStatus::Ready | JournalStatus::Paused | JournalStatus::Completed
+                    ) || self.checkpoint.state.version
+                        != old
+                            .checkpoint
+                            .state
+                            .version
+                            .checked_add(1)
+                            .ok_or_else(invalid)?
+                        || after.calls != before.calls.checked_add(1).ok_or_else(invalid)?
+                        || after.bytes
+                            < before.bytes.checked_add(input_bytes).ok_or_else(invalid)?
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
             if let Some(previous) = old.usage {
                 let next = self.usage.ok_or_else(invalid)?;
                 let a = previous.limit;
