@@ -9,11 +9,13 @@ mod authority;
 mod lookup;
 pub(super) use lookup::Route;
 pub use lookup::{OperationReceiptLookup, OperationReceiptQuery};
-#[cfg(feature = "receipt-http")]
+#[cfg(feature = "receipt-http-core")]
 mod http;
 pub(super) use authority::check_expiry;
-#[cfg(feature = "receipt-http")]
-pub use http::{HttpExternalReceiptLookup, HttpOperationReceiptLookup};
+#[cfg(all(feature = "receipt-http-core", feature = "workflow"))]
+pub use http::HttpExternalReceiptLookup;
+#[cfg(feature = "receipt-http-core")]
+pub use http::HttpOperationReceiptLookup;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationReceiptKey {

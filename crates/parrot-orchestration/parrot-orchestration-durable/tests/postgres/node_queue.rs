@@ -290,11 +290,11 @@ pub(super) async fn process_recovery(bounded: bool, pull: bool) {
                 next = next.with_recovery_window(1).unwrap();
             }
             if pull {
-                #[cfg(feature = "receipt-http")]
+                #[cfg(feature = "receipt-http-core")]
                 {
                     report = operation_receipts::lookup::pull_after_crash(&db, next, &stop).await;
                 }
-                #[cfg(not(feature = "receipt-http"))]
+                #[cfg(not(feature = "receipt-http-core"))]
                 unreachable!();
             } else {
                 if bounded {

@@ -1031,6 +1031,9 @@ jobs:
         run: |
           cargo test --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --test postgres --test runtime_atomic -- --nocapture
           cargo clippy --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --all-targets -- -D warnings
+          cargo test --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --lib postgres::receipt_http::tests
+          cargo test --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --test postgres production::operation_receipts:: -- --nocapture
+          cargo clippy --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --all-targets -- -D warnings
           cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
           cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres production::operation_receipts:: -- --nocapture
           cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::http:: -- --nocapture

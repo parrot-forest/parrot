@@ -29,7 +29,7 @@ tokio = { workspace = true }
 [features]
 default = []
 postgres = ["parrot-agent-durable/postgres", "dep:sqlx", "dep:parrot-orchestration-durable"]
-receipt-http = ["postgres", "parrot-orchestration-durable/receipt-http", "dep:parrot-agent-provider-api", "dep:parrot-agent-providers", "dep:ring"]
+receipt-http = ["postgres", "parrot-orchestration-durable/receipt-http-core", "dep:parrot-agent-provider-api", "dep:parrot-agent-providers", "dep:ring"]
 
 [dev-dependencies]
 parrot-decision-core = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-core" }

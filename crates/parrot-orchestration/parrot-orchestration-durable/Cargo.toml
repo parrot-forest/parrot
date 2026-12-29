@@ -23,7 +23,8 @@ uuid = { version = "1", features = ["v4"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
 
 [features]
-receipt-http = ["postgres", "dep:reqwest"]
+receipt-http = ["postgres", "receipt-http-core"]
+receipt-http-core = ["postgres-core", "dep:reqwest"]
 default = ["workflow"]
 workflow = ["dep:parrot-workflow-core"]
 postgres = ["workflow", "postgres-core"]

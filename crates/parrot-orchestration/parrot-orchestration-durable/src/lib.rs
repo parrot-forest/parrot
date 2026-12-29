@@ -10,6 +10,8 @@
 //! checks. Enable `postgres-core` without defaults for the generic PostgreSQL
 //! store, supervisor, operation receipts and worker queue. Use `postgres` for
 //! Workflow deployments, including mixed graphs and their recovery.
+//! For read-only operation receipt lookup use `receipt-http-core` without
+//! defaults. The `receipt-http` feature also includes Workflow subflow lookup.
 //!
 //! # Recover a local lease without giving the previous owner write access
 //!

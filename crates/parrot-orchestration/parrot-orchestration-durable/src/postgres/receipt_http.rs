@@ -40,7 +40,7 @@ impl ReceiptHttpClient {
         Ok(Self { client, url, token })
     }
 
-    /// The path contains only a fixed resource name, a 256-bit hex identifier
+    /// The path contains only a fixed resource name, a 256-bit lowercase hex identifier
     /// and a positive signing generation. The optional challenge is per read.
     pub async fn read<T: serde::de::DeserializeOwned>(
         &self,
@@ -55,7 +55,7 @@ impl ReceiptHttpClient {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b == b'-')
             || id.len() != 64
-            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             || generation == 0
         {
             return Err(DurableError::Conflict);
@@ -101,4 +101,96 @@ impl ReceiptHttpClient {
 
 fn unavailable() -> DurableError {
     DurableError::Store("receipt service unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    async fn local() -> (ReceiptHttpClient, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/billing/", listener.local_addr().unwrap());
+        (
+            ReceiptHttpClient::new(&endpoint, "read-only").unwrap(),
+            listener,
+        )
+    }
+
+    async fn exchange(reply: &[u8]) -> Result<Option<bool>, DurableError> {
+        let (client, listener) = local().await;
+        let id = "ab".repeat(32);
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                assert!(socket.read_buf(&mut buf).await.unwrap() > 0 && buf.len() < 8192);
+            }
+            let request = String::from_utf8(buf).unwrap();
+            assert!(request.starts_with(&format!("GET /billing/v1/result/{id}/7 HTTP/1.1\r\n")));
+            assert!(request.contains("cache-control: no-store\r\n"));
+            assert!(request.contains("authorization: Bearer read-only\r\n"));
+            // The client may close immediately after reaching the size limit.
+            let _ = socket.write_all(reply).await;
+        };
+        timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(client.read("result", &id, 7, None), serve);
+            result
+        })
+        .await
+        .expect("one GET without a retry")
+    }
+
+    #[tokio::test]
+    async fn noncanonical_identity_is_rejected_before_connecting() {
+        let (client, listener) = local().await;
+        let id = "AB".repeat(32);
+        tokio::select! {
+            result = client.read::<bool>("result", &id, 7, None) =>
+                assert!(matches!(result, Err(DurableError::Conflict))),
+            _ = listener.accept() => panic!("noncanonical request reached the server"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("validation timed out"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_json_respects_exact_cumulative_limit() {
+        for extra in [0, 1] {
+            let mut reply =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntrue\r\n".to_vec();
+            let padding = MAX_REPLY - 4 + extra;
+            reply.extend_from_slice(format!("{padding:x}\r\n").as_bytes());
+            reply.resize(reply.len() + padding, b' ');
+            reply.extend_from_slice(b"\r\n0\r\n\r\n");
+            let result = exchange(&reply).await;
+            if extra == 0 {
+                assert_eq!(result.unwrap(), Some(true));
+            } else {
+                assert!(matches!(result, Err(DurableError::Conflict)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_outage_and_incomplete_body_are_distinct() {
+        for code in [202, 204, 404] {
+            let response = format!("HTTP/1.1 {code} pending\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(exchange(response.as_bytes()).await.unwrap(), None);
+        }
+        for response in [
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ntrue",
+        ] {
+            assert!(matches!(
+                exchange(response.as_bytes()).await,
+                Err(DurableError::Store(_))
+            ));
+        }
+        assert!(matches!(
+            exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\noops").await,
+            Err(DurableError::Conflict)
+        ));
+    }
 }

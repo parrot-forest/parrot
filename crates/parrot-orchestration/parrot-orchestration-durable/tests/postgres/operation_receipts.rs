@@ -7,7 +7,7 @@ use parrot_orchestration_durable::postgres::{
 use parrot_orchestration_runtime::{ResolutionProof, ResourceCost};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(feature = "receipt-http")]
+#[cfg(feature = "receipt-http-core")]
 #[path = "operation_lookup.rs"]
 pub(super) mod lookup;
 

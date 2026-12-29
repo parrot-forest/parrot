@@ -1,8 +1,10 @@
 //! Read-only HTTP clients for independent business and charge receipts.
 use super::*;
+use crate::postgres::ReceiptHttpClient;
+#[cfg(feature = "workflow")]
 use crate::postgres::{
     ExternalReceiptLookup, ExternalReceiptQuery, ExternalSubflowKey, ExternalSubflowPart,
-    ReceiptHttpClient, SignedExternalReceipt,
+    SignedExternalReceipt,
 };
 
 impl OperationReceiptKey {
@@ -14,6 +16,7 @@ impl OperationReceiptKey {
     }
 }
 
+#[cfg(feature = "workflow")]
 impl ExternalSubflowKey {
     /// Share this opaque identity with the two authorities at dispatch.
     pub fn lookup_id(&self) -> Result<String, DurableError> {
@@ -68,8 +71,10 @@ impl OperationReceiptLookup for HttpOperationReceiptLookup {
 
 /// Reads external child receipts. The workflow store checks signatures, expiry
 /// and current signing keys under lock before accepting either part.
+#[cfg(feature = "workflow")]
 pub struct HttpExternalReceiptLookup(HttpOperationReceiptLookup);
 
+#[cfg(feature = "workflow")]
 impl HttpExternalReceiptLookup {
     pub fn new(
         result_url: &str,
@@ -82,6 +87,7 @@ impl HttpExternalReceiptLookup {
     }
 }
 
+#[cfg(feature = "workflow")]
 #[async_trait]
 impl ExternalReceiptLookup for HttpExternalReceiptLookup {
     async fn lookup(
