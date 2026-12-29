@@ -11,24 +11,10 @@ fn decode(row: &PgRow, ns: &DurableNamespace, run: &str) -> Result<FeedSnapshot,
         return Err(DurableError::Conflict);
     }
     let saved: FeedSnapshot = serde_json::from_slice(&bytes).map_err(json_error)?;
-    if saved.schema_version != 1
-        || saved.through != db_u64(row.try_get("through").map_err(sql_error)?, "through")?
-        || saved
-            .counts
-            .values()
-            .try_fold(0u64, |n, v| n.checked_add(*v))
-            != Some(saved.through)
-        || saved.latest.len() != saved.counts.len()
-        || saved.latest.values().map(|e| e.sequence).max() != Some(saved.through)
-    {
+    if saved.through != db_u64(row.try_get("through").map_err(sql_error)?, "through")? {
         return Err(DurableError::Conflict);
     }
-    for (kind, e) in &saved.latest {
-        validate(ns, run, e, e.sequence)?;
-        if e.event_type != *kind || !saved.counts.get(kind).is_some_and(|n| *n > 0) {
-            return Err(DurableError::Conflict);
-        }
-    }
+    saved.validate(ns, run)?;
     Ok(saved)
 }
 

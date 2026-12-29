@@ -129,6 +129,48 @@ async fn subscription_handoff() {
 }
 
 #[tokio::test]
+async fn stream_rejects_cursor_rollback_while_waiting_for_ack() {
+    use parrot_orchestration_runtime::CancellationHandle;
+    use tokio::time::{timeout, Duration};
+
+    let Some(db) = store().await else { return };
+    db.commit(request()).await.unwrap();
+    let page = db.read_feed(RUN, 0, 2).await.unwrap();
+    db.ack_feed(RUN, "billing", 1, &page[0].event_id)
+        .await
+        .unwrap();
+    let (send, mut recv) = tokio::sync::mpsc::channel(1);
+    let reader = db.clone();
+    let task = tokio::spawn(async move {
+        reader
+            .stream_feed(RUN, "billing", send, &CancellationHandle::new())
+            .await
+    });
+    let limit = Duration::from_secs(3);
+    assert_eq!(timeout(limit, recv.recv()).await.unwrap().unwrap(), page[1]);
+    // Simulate reconnecting to a replica that lost the already observed ack.
+    let removed = sqlx::query(
+        "delete from orchestration_feed_acks where application_id=$1 and consumer='billing'",
+    )
+    .bind(&db.namespace().application_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    assert!(matches!(
+        timeout(limit, task)
+            .await
+            .expect("stalled after rollback")
+            .unwrap(),
+        Err(DurableError::Conflict)
+    ));
+    assert!(recv.recv().await.is_none());
+    assert_eq!(db.feed_cursor(RUN, "billing").await.unwrap(), 0);
+    // A fresh subscription can replay from the surviving durable cursor.
+    assert_eq!(db.read_feed(RUN, 0, 2).await.unwrap(), page);
+}
+
+#[tokio::test]
 async fn cursor_rejects_acknowledgement_beyond_the_feed_head() {
     let Some(db) = store().await else { return };
     db.commit(request()).await.unwrap();

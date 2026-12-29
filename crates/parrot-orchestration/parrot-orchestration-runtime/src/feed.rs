@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use parrot_orchestration_core::{EventEnvelope, EventType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_orchestration as tokio;
 mod local;
 pub use local::{check_scope, LocalFeed};
@@ -41,22 +41,92 @@ pub fn validate_envelope(
     e: &EventEnvelope,
     n: u64,
 ) -> Result<(), DurableError> {
+    envelope_identity(Some(ns), run, e, n).map(|_| ())
+}
+
+fn envelope_identity(
+    ns: Option<&DurableNamespace>,
+    run: &str,
+    e: &EventEnvelope,
+    n: u64,
+) -> Result<uuid::Uuid, DurableError> {
     if e.schema_version != 1
-        || e.application_id != ns.application_id
-        || e.runtime_id != ns.runtime_id
-        || e.tenant_id != ns.tenant_id
+        || ns.is_some_and(|ns| {
+            e.application_id != ns.application_id
+                || e.runtime_id != ns.runtime_id
+                || e.tenant_id != ns.tenant_id
+        })
         || e.run_id != run
         || e.sequence != n
         || n == 0
         || e.payload.is_some()
-        || uuid::Uuid::parse_str(&e.event_id).is_err()
     {
         return Err(DurableError::Conflict);
+    }
+    uuid::Uuid::parse_str(&e.event_id).map_err(|_| DurableError::Conflict)
+}
+
+/// Validate the scope, order and distinct identities of a replay response.
+pub fn validate_event_page(
+    ns: &DurableNamespace,
+    run: &str,
+    after: u64,
+    limit: usize,
+    events: &[EventEnvelope],
+) -> Result<(), DurableError> {
+    check_scope(ns, run)?;
+    if !(1..=1024).contains(&limit) || events.len() > limit {
+        return Err(DurableError::Conflict);
+    }
+    let mut ids = BTreeSet::new();
+    for (i, event) in events.iter().enumerate() {
+        let n = after
+            .checked_add(i as u64 + 1)
+            .ok_or(DurableError::Conflict)?;
+        if !ids.insert(envelope_identity(Some(ns), run, event, n)?) {
+            return Err(DurableError::Conflict);
+        }
     }
     Ok(())
 }
 
 impl FeedSnapshot {
+    /// Check a nonempty prefix without loading its history. Verifying the
+    /// prefix digest still requires replay or a trusted stored snapshot.
+    pub fn validate(&self, ns: &DurableNamespace, run: &str) -> Result<(), DurableError> {
+        check_scope(ns, run)?;
+        if self.schema_version != 1 || self.through == 0 || self.counts.len() != self.latest.len() {
+            return Err(DurableError::Conflict);
+        }
+        let mut ids = BTreeSet::new();
+        let mut by_sequence = BTreeMap::new();
+        for (kind, e) in &self.latest {
+            let id = envelope_identity(Some(ns), run, e, e.sequence)?;
+            let count = *self.counts.get(kind).ok_or(DurableError::Conflict)?;
+            if e.event_type != *kind
+                || count == 0
+                || !ids.insert(id)
+                || by_sequence.insert(e.sequence, count).is_some()
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+        // All occurrences of a kind must fit at or before its last position.
+        let mut total = 0u64;
+        for (&sequence, &count) in &by_sequence {
+            total = total.checked_add(count).ok_or(DurableError::Conflict)?;
+            if total > sequence {
+                return Err(DurableError::Conflict);
+            }
+        }
+        if total != self.through
+            || by_sequence.last_key_value().map(|(&n, _)| n) != Some(self.through)
+        {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
     pub fn extend(&mut self, event: EventEnvelope) -> Result<(), DurableError> {
         if self.through.checked_add(1) != Some(event.sequence) || event.payload.is_some() {
             return Err(DurableError::Conflict);
@@ -131,6 +201,8 @@ pub trait EventFeed: Send + Sync {
     /// Follow one consumer with at most one unacknowledged delivery per stream.
     /// Reconnecting before ack redelivers the same identity. Each logical
     /// consumer should use one stream or deduplicate by event id.
+    /// A regression of the observed durable cursor stops this stream with a
+    /// conflict. Reconcile the backing store before opening a new stream.
     async fn stream_feed(
         &self,
         run: &str,
@@ -139,12 +211,27 @@ pub trait EventFeed: Send + Sync {
         stop: &CancellationHandle,
     ) -> Result<(), DurableError> {
         consumer_id(consumer)?;
+        let ns = self.feed_namespace();
+        if let Some(ns) = ns {
+            check_scope(ns, run)?;
+        }
         let follow = async {
             let mut sent = 0;
+            let mut observed = 0;
             loop {
                 let cursor = self.feed_cursor(run, consumer).await?;
+                if cursor < observed {
+                    return Err(DurableError::Conflict);
+                }
+                observed = cursor;
                 if cursor >= sent {
-                    if let Some(event) = self.read_feed(run, cursor, 1).await?.pop() {
+                    let mut page = self.read_feed(run, cursor, 1).await?;
+                    if page.len() > 1 {
+                        return Err(DurableError::Conflict);
+                    }
+                    if let Some(event) = page.pop() {
+                        let next = cursor.checked_add(1).ok_or(DurableError::Conflict)?;
+                        envelope_identity(ns, run, &event, next)?;
                         sent = event.sequence;
                         let occurred = event.occurred_unix_ms;
                         if output.send(event).await.is_err() {

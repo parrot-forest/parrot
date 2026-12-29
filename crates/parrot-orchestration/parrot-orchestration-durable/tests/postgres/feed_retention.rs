@@ -185,6 +185,47 @@ async fn feed_service_handoff_keeps_cursor_across_pools_and_rejects_stale_snapsh
 }
 
 #[tokio::test]
+async fn impossible_snapshot_blocks_both_read_and_ack_even_with_matching_digest() {
+    use sha2::{Digest, Sha256};
+    let Some((db, owner, _)) = run().await else {
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let mut owner = configure(&db, owner, &dir).await;
+    assert!(owner.archive_feed_page().await.unwrap().events > 1);
+    let FeedPage::CursorExpired(mut snap) = db.read_feed_page(RUN, 0, 1).await.unwrap() else {
+        panic!("expected a retained prefix");
+    };
+    let through = snap.through;
+    snap.latest
+        .values_mut()
+        .find(|e| e.sequence < through)
+        .unwrap()
+        .sequence = through;
+    let body = serde_json::to_vec(&snap).unwrap();
+    let count = sqlx::query(
+        "update orchestration_feed_snapshots set body=$2,digest=$3 where application_id=$1",
+    )
+    .bind(&db.namespace().application_id)
+    .bind(&body)
+    .bind(Sha256::digest(&body).to_vec())
+    .execute(db.pool())
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(count, 1);
+    assert!(matches!(
+        db.read_feed_page(RUN, 0, 1).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.ack_feed_snapshot(RUN, "monitor", 0, &snap).await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(db.feed_cursor(RUN, "monitor").await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn fully_archived_cursor_requires_the_matching_head() {
     let Some((db, owner, _)) = run().await else {
         return;

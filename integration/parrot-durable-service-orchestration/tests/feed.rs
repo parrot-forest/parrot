@@ -1,6 +1,6 @@
 //! External feed consumer. Each child binds only one authenticated route.
 use async_trait::async_trait;
-use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue};
+use parrot_orchestration_core::{EventKind, EventType, OrchestrationEvent, OrchestrationValue};
 use parrot_orchestration_durable::{
     service::{
         serve_tcp, DurableServiceClient, DurableServiceHandler, DurableServiceOperation,
@@ -11,7 +11,7 @@ use parrot_orchestration_durable::{
     FileAtomicDurableStore,
 };
 use parrot_orchestration_runtime::{
-    feed::{EventFeed, FeedPage},
+    feed::{EventFeed, FeedPage, FeedSnapshot},
     CheckpointStore, DurableError, DurableNamespace, EventStore,
 };
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -212,6 +212,12 @@ impl DurableServiceTransport for InvalidReply {
                     0 => page[0].tenant_id.push('x'),
                     1 => page[0].sequence += 1,
                     2 => page[0].payload = Some(OrchestrationValue::text("private")),
+                    4 => {
+                        let mut second = page[0].clone();
+                        second.sequence = 2;
+                        second.event_id = second.event_id.replace('-', "");
+                        page.push(second);
+                    }
                     _ => page.push(page[0].clone()),
                 }
                 FeedReply::Page(FeedPage::Events(page))
@@ -231,6 +237,94 @@ impl DurableServiceTransport for InvalidReply {
             result: Ok(DurableServiceValue::Feed(Box::new(reply))),
         })
     }
+}
+
+struct SnapshotReply(FeedSnapshot);
+#[async_trait]
+impl DurableServiceTransport for SnapshotReply {
+    async fn call(
+        &self,
+        request: DurableServiceRequest,
+    ) -> Result<DurableServiceResponse, DurableError> {
+        assert!(matches!(
+            request.operation,
+            DurableServiceOperation::Feed(FeedOperation::Page { .. })
+        ));
+        Ok(DurableServiceResponse {
+            version: request.version,
+            request_id: request.request_id,
+            result: Ok(DurableServiceValue::Feed(Box::new(FeedReply::Page(
+                FeedPage::CursorExpired(Box::new(self.0.clone())),
+            )))),
+        })
+    }
+}
+
+#[tokio::test]
+async fn impossible_snapshot_is_not_installed_or_acknowledged() {
+    let root = TempDir::new().unwrap();
+    let db = seed(&root).await;
+    let events = db.read_feed(RUN, 0, 4).await.unwrap();
+    let mut valid = FeedSnapshot::default();
+    for (mut event, kind) in events.into_iter().zip([
+        EventType::NodeStarted,
+        EventType::NodeCompleted,
+        EventType::NodeCompleted,
+        EventType::RunCompleted,
+    ]) {
+        event.event_type = kind;
+        valid.extend(event).unwrap();
+    }
+    let client = |s| DurableServiceClient::new(Arc::new(SnapshotReply(s)), ns());
+    assert_eq!(
+        client(valid.clone())
+            .read_feed_page(RUN, 0, 1)
+            .await
+            .unwrap(),
+        FeedPage::CursorExpired(Box::new(valid.clone()))
+    );
+    let mut invalid = vec![valid.clone(); 3];
+    // Two kinds cannot share a sequence or the same UUID under different spellings.
+    invalid[0]
+        .latest
+        .get_mut(&EventType::NodeStarted)
+        .unwrap()
+        .sequence = 3;
+    invalid[1]
+        .latest
+        .get_mut(&EventType::NodeStarted)
+        .unwrap()
+        .event_id = valid.latest[&EventType::RunCompleted]
+        .event_id
+        .replace('-', "");
+    // Three events from two kinds cannot all have occurred by sequence two.
+    invalid[2]
+        .latest
+        .get_mut(&EventType::NodeCompleted)
+        .unwrap()
+        .sequence = 2;
+    for snapshot in invalid {
+        let remote = client(snapshot.clone());
+        assert!(matches!(
+            remote.read_feed_page(RUN, 0, 1).await,
+            Err(DurableError::Unknown { .. })
+        ));
+        assert!(matches!(
+            remote.ack_feed_snapshot(RUN, "summary", 0, &snapshot).await,
+            Err(DurableError::Conflict)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn replay_rejects_duplicate_identity_with_different_uuid_spelling() {
+    let root = TempDir::new().unwrap();
+    let db = Arc::new(seed(&root).await);
+    let client = DurableServiceClient::new(Arc::new(InvalidReply(db, 4)), ns());
+    assert!(matches!(
+        client.read_feed(RUN, 0, 2).await,
+        Err(DurableError::Unknown { .. })
+    ));
 }
 
 #[tokio::test]

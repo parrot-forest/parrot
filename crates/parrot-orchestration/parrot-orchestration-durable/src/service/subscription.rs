@@ -3,7 +3,7 @@
 use super::*;
 use parrot_orchestration_core::EventEnvelope;
 use parrot_orchestration_runtime::feed::{
-    check_scope, consumer_id, validate_envelope, EventFeed, FeedPage, FeedSnapshot,
+    check_scope, consumer_id, validate_event_page, EventFeed, FeedPage, FeedSnapshot,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,19 +47,7 @@ pub enum FeedReply {
 }
 
 fn snapshot_ok(ns: &DurableNamespace, after: u64, s: &FeedSnapshot) -> bool {
-    s.schema_version == 1
-        && s.through > after
-        && s.counts.len() == s.latest.len()
-        && s.counts
-            .values()
-            .try_fold(0u64, |acc, n| acc.checked_add(*n))
-            == Some(s.through)
-        && s.latest.values().map(|e| e.sequence).max() == Some(s.through)
-        && s.latest.iter().all(|(kind, e)| {
-            e.event_type == *kind
-                && s.counts.get(kind).is_some_and(|n| *n > 0)
-                && validate_envelope(ns, &ns.run_id, e, e.sequence).is_ok()
-        })
+    s.through > after && s.validate(ns, &ns.run_id).is_ok()
 }
 
 impl FeedOperation {
@@ -89,16 +77,7 @@ impl FeedOperation {
             (
                 Self::Replay { after, limit } | Self::Page { after, limit },
                 FeedReply::Page(FeedPage::Events(events)),
-            ) => {
-                let mut ids = std::collections::BTreeSet::new();
-                events.len() <= *limit
-                    && events.iter().enumerate().all(|(i, e)| {
-                        ids.insert(&e.event_id)
-                            && after
-                                .checked_add(i as u64 + 1)
-                                .is_some_and(|n| validate_envelope(ns, &ns.run_id, e, n).is_ok())
-                    })
-            }
+            ) => validate_event_page(ns, &ns.run_id, *after, *limit, events).is_ok(),
             (Self::Page { after, .. }, FeedReply::Page(FeedPage::CursorExpired(snapshot))) => {
                 snapshot_ok(ns, *after, snapshot)
             }

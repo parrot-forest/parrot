@@ -1,10 +1,11 @@
 #[path = "support/feed.rs"]
 mod contract;
+use parrot_orchestration_core::EventEnvelope;
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue};
 use parrot_orchestration_durable::FileAtomicDurableStore;
 use parrot_orchestration_runtime::{
-    feed::{EventFeed, FeedPage},
-    DurableNamespace, EventStore, MemoryAtomicDurableStore,
+    feed::{EventFeed, FeedPage, FeedSnapshot},
+    CancellationHandle, DurableError, DurableNamespace, EventStore, MemoryAtomicDurableStore,
 };
 use std::path::Path;
 
@@ -23,6 +24,68 @@ fn event(n: u32) -> OrchestrationEvent {
         node_id: None,
         kind: EventKind::NodeCompleted,
         payload: Some(OrchestrationValue::text("private")),
+    }
+}
+
+struct FaultyReader(Option<DurableNamespace>, Vec<EventEnvelope>);
+
+#[async_trait::async_trait]
+impl EventFeed for FaultyReader {
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        self.0.as_ref()
+    }
+    async fn read_feed(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<Vec<EventEnvelope>, DurableError> {
+        Ok(self.1.clone())
+    }
+    async fn feed_cursor(&self, _: &str, _: &str) -> Result<u64, DurableError> {
+        Ok(0)
+    }
+    async fn read_feed_page(&self, _: &str, _: u64, _: usize) -> Result<FeedPage, DurableError> {
+        unreachable!()
+    }
+    async fn ack_feed(&self, _: &str, _: &str, _: u64, _: &str) -> Result<(), DurableError> {
+        unreachable!()
+    }
+    async fn ack_feed_snapshot(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: &FeedSnapshot,
+    ) -> Result<(), DurableError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn stream_rejects_invalid_backend_pages_before_delivery() {
+    let mem = MemoryAtomicDurableStore::new_scoped(&ns());
+    prepare(&mem).await;
+    let pair = mem.read_feed("order", 0, 2).await.unwrap();
+    let mut private = pair[0].clone();
+    private.payload = Some(OrchestrationValue::text("private"));
+    let mut other = pair[0].clone();
+    other.tenant_id.push('x');
+    for reader in [
+        FaultyReader(None, vec![pair[1].clone()]),
+        FaultyReader(None, vec![private]),
+        FaultyReader(Some(ns()), vec![other]),
+        FaultyReader(Some(ns()), pair),
+    ] {
+        let (send, mut recv) = tokio::sync::mpsc::channel(1);
+        let stop = CancellationHandle::new();
+        let result = tokio::select! {
+            result = reader.stream_feed("order", "jobs", send, &stop) => result,
+            Some(_) = recv.recv() => panic!("invalid event delivered"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("stalled"),
+        };
+        assert!(matches!(result, Err(DurableError::Conflict)));
+        assert!(recv.recv().await.is_none());
     }
 }
 async fn prepare(db: &(impl EventFeed + EventStore)) {
