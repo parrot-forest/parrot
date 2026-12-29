@@ -21,7 +21,103 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
     import release_native
     import native_contracts
     import release_registry as registry
+    import release_orchestration as orchestration
     import release_inventory as inventory
+
+
+class OrchestrationArchiveTests(unittest.TestCase):
+    def test_all_consumer_manifests_preserve_features_aliases_and_constraints(self):
+        versions = archives.release_plan()
+        self.assertEqual(len(orchestration.CASES), 6)
+        for case in orchestration.CASES:
+            with self.subTest(case=case):
+                path = archives.ROOT / f'integration/parrot-{case}-orchestration/Cargo.toml'
+                data = tomllib.loads(path.read_text())
+                text, required = orchestration.registry_manifest(path.read_text(), versions)
+                projected = tomllib.loads(text)
+                self.assertIn('parrot-orchestration-runtime', required)
+                for group in ('dependencies', 'dev-dependencies'):
+                    for key, dep in data.get(group, {}).items():
+                        actual = projected[group][key]
+                        if isinstance(dep, dict) and 'path' in dep:
+                            dep.pop('path')
+                            dep.setdefault('version', '=' + versions[dep.get('package', key)])
+                        self.assertEqual(actual, dep)
+
+    def test_unrecognized_sources_and_overrides_are_not_staged(self):
+        base = '[workspace]\n[dependencies]\nparrot-test = { path = "../../crates/test" }\n'
+        for text in (base + '[patch.crates-io]\n', base.replace('parrot-test', 'unknown'),
+                     base.replace('../../crates/test', '/var/tmp/other')):
+            with self.assertRaises(ValueError):
+                orchestration.registry_manifest(text, {'parrot-test': '1.0.0'})
+
+    def test_consumer_lock_requires_exact_archives_and_single_root(self):
+        def check(lock):
+            return orchestration.verify_lock(
+                lock, 'fixture', {'parrot-test'}, {'parrot-test': '1.0.0'},
+                {'parrot-test-1.0.0.crate': 'expected'},
+            )
+        root = '[[package]]\nname="fixture"\nversion="0.0.0"\n'
+        candidate = ('[[package]]\nname="parrot-test"\nversion="1.0.0"\n'
+                     f'source="{registry.CRATES_IO}"\nchecksum="expected"\n')
+        self.assertEqual(check(root + candidate), {'parrot-test': 'expected'})
+        for altered in ('', candidate * 2, candidate.replace('expected', 'other'),
+                        candidate.replace('1.0.0', '1.0.1'),
+                        candidate.replace(registry.CRATES_IO, 'git+file:///local'),
+                        candidate.split('source=')[0], candidate + root):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                check(root + altered)
+
+    def test_success_requires_a_real_complete_test_run(self):
+        passed = 'test nested::restart ... ok\n'
+        summary = 'test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured\n'
+        self.assertEqual(orchestration.test_names(passed + summary, 'restart'),
+                         (['nested::restart'], 2))
+        for output in ('', summary, passed, passed.replace('restart', 'other') + summary,
+                       passed + summary.replace('1 passed', '2 passed')):
+            with self.assertRaises(ValueError):
+                orchestration.test_names(output, 'restart')
+
+    def test_receipt_binds_each_lock_commit_and_test(self):
+        versions = archives.release_plan()
+        hashes = {f'{name}-{ver}.crate': hashlib.sha256(name.encode()).hexdigest()
+                  for name, ver in versions.items()}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            locks = root / 'orchestration-locks'
+            locks.mkdir()
+            records = {}
+            for case, test in orchestration.CASES.items():
+                fixture = f'parrot-{case}-orchestration'
+                path = archives.ROOT / 'integration' / fixture / 'Cargo.toml'
+                _, required = orchestration.registry_manifest(path.read_text(), versions)
+                lock = locks / f'{case}.lock'
+                rows = [f'[[package]]\nname="{fixture}-integration"\nversion="0.1.0"\n']
+                selected = {}
+                for name in sorted(required):
+                    version = versions[name]
+                    selected[name] = hashes[f'{name}-{version}.crate']
+                    rows.append(f'[[package]]\nname="{name}"\nversion="{version}"\n'
+                                f'source="{registry.CRATES_IO}"\nchecksum="{selected[name]}"\n')
+                lock.write_text(''.join(rows))
+                records[case] = dict(archives=selected, lock=registry.digest(lock),
+                                     tests=[test], ignored=0)
+
+            def verify():
+                (root / 'orchestration.json').write_text(json.dumps(
+                    dict(commit='current', records=records)))
+                orchestration.verify_report(root, 'current', versions, hashes)
+
+            verify()
+            with self.assertRaises(ValueError):
+                orchestration.verify_report(root, 'old', versions, hashes)
+            with patch.dict(records['scheme-rust'], tests=[]), self.assertRaises(ValueError):
+                verify()
+            with patch.dict(records['mcp'], archives={}), self.assertRaises(ValueError):
+                verify()
+            lock.write_text(lock.read_text() + '\n')
+            with self.assertRaises(ValueError):
+                verify()
 
 
 class ArchiveTests(unittest.TestCase):
@@ -531,6 +627,7 @@ class RegistryTests(unittest.TestCase):
         # These transaction tests use name-only archive bytes. InventoryTests
         # exercises real tar members independently of registry calls.
         self.inventory = self.enterContext(patch.object(release, 'verify_inventory'))
+        self.consumers = self.enterContext(patch.object(release, 'verify_report'))
         self.native = self.enterContext(patch.object(release, 'verify_release'))
         self.run_cargo = self.enterContext(patch.object(release.subprocess, 'run'))
         self.enterContext(patch.dict(os.environ, CARGO_REGISTRY_TOKEN='not-a-real-token'))
@@ -579,6 +676,16 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'different release inputs'):
                 release.publish(self.root, self.root / 'native')
             self.native.assert_called_once()
+            lookup.assert_not_called()
+        self.run_cargo.assert_not_called()
+
+    def test_orchestration_evidence_required_before_preflight_and_upload(self):
+        self.consumers.side_effect = ValueError('consumer evidence differs')
+        with patch.object(release, 'registry_version') as lookup:
+            with self.assertRaisesRegex(ValueError, 'consumer evidence'):
+                release.preflight(self.root)
+            with self.assertRaisesRegex(ValueError, 'consumer evidence'):
+                release.publish(self.root, self.root / 'native')
             lookup.assert_not_called()
         self.run_cargo.assert_not_called()
 

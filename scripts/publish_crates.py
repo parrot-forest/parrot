@@ -20,6 +20,7 @@ import urllib.request
 from check_release_archives import MANIFESTS, prepare_source, release_plan, require, unpack
 from release_inventory import inventory
 from release_native import verify_release
+from release_orchestration import verify_report
 
 
 def verify_inventory(verified, versions, hashes, source):
@@ -79,6 +80,7 @@ def verified_archives(verified):
         expected = json.loads((verified / 'source.json').read_bytes())
         require(prepare_source(source, env) == expected, 'release commit or lockfile changed')
         verify_inventory(verified, versions, hashes, source)
+        verify_report(verified, expected['commit'], versions, hashes)
         yield versions, hashes, source, env, expected
 
 

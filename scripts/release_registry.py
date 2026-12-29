@@ -108,21 +108,26 @@ def receipt(prefix, version, profile):
                 profile=profile, binaries=binaries)
 
 
+def offline_environment(root, registry, env, target):
+    home = root / 'cargo'
+    home.mkdir()
+    (home / 'config.toml').write_text(
+        '[source.crates-io]\nreplace-with = "candidate"\n'
+        '[source.candidate]\nlocal-registry = ' + json.dumps(str(registry)) + '\n')
+    clean = {k: v for k, v in env.items() if not k.startswith(('CARGO_REGISTR', 'CARGO_SOURCE_'))}
+    clean.update(CARGO_HOME=str(home), CARGO_NET_OFFLINE='true', CARGO_TARGET_DIR=str(target))
+    toolchain = Path(__file__).resolve().parents[1] / 'rust-toolchain.toml'
+    clean['RUSTUP_TOOLCHAIN'] = tomllib.loads(toolchain.read_text())['toolchain']['channel']
+    return clean
+
+
 def install(packages, versions, hashes, lock, prefix, env, optimized):
     with tempfile.TemporaryDirectory(prefix='parrot-registry-') as temp:
         root = Path(temp).resolve()
         registry = root / 'registry'
         cache = Path(env.get('CARGO_HOME', Path.home() / '.cargo')).resolve() / 'registry'
         stage(registry, packages, versions, hashes, lock, cache)
-        home = root / 'cargo'
-        home.mkdir()
-        (home / 'config.toml').write_text(
-            '[source.crates-io]\nreplace-with = "candidate"\n'
-            '[source.candidate]\nlocal-registry = ' + json.dumps(str(registry)) + '\n')
-        clean = {k: v for k, v in env.items() if not k.startswith(('CARGO_REGISTR', 'CARGO_SOURCE_'))}
-        clean.update(CARGO_HOME=str(home), CARGO_NET_OFFLINE='true', CARGO_TARGET_DIR=str(root / 'target'))
-        toolchain = Path(__file__).resolve().parents[1] / 'rust-toolchain.toml'
-        clean['RUSTUP_TOOLCHAIN'] = tomllib.loads(toolchain.read_text())['toolchain']['channel']
+        clean = offline_environment(root, registry, env, root / 'target')
         version = versions['parrot-node']
         command = ['cargo', 'install', '--frozen', '--root', str(prefix),
                    '--version', '=' + version, 'parrot-node']

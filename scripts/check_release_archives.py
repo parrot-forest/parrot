@@ -14,7 +14,8 @@ import tempfile
 import time
 import tomllib
 
-from release_registry import install
+from release_registry import install, offline_environment, stage
+from release_orchestration import exercise as exercise_orchestration, verify_report
 from release_inventory import EXTERNAL_PARROT_CRATES, checked_graph, inventory, release_graph
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -288,6 +289,13 @@ def verify(output, offline, optimized=False):
             hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
         sbom = inventory(folders, hashes, (source / 'Cargo.lock').read_text())
         print(f'Checked {len(folders)} embedded lockfiles')
+        registry = root / 'registry'
+        cache = Path(env.get('CARGO_HOME', Path.home() / '.cargo')).resolve() / 'registry'
+        stage(registry, target / 'package', versions, hashes, source / 'Cargo.lock', cache)
+        clean = offline_environment(root, registry, env, root / 'consumer-target')
+        consumers = exercise_orchestration(ROOT, root, provenance['commit'], versions, hashes, clean, output)
+        (output / 'orchestration.json').write_text(json.dumps(consumers, indent=2, sort_keys=True) + '\n')
+        verify_report(output, provenance['commit'], versions, hashes)
         vendor = [p.name for name, p in folders.items() if MANIFESTS[name].startswith('vendor/')]
         members = [p.name for p in folders.values() if p.name not in vendor]
         workspace = ['[workspace]', 'resolver = "2"', 'members = ' + json.dumps(members),

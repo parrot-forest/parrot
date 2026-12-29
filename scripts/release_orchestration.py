@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Exercise the external orchestration fixtures against the staged archives."""
+
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tomllib
+
+from release_registry import CRATES_IO, digest, is_local_release_member
+
+
+CASES = {
+    "scheme-rust": "outer_timeout_does_not_reissue_scheme_call",
+    "actor": "real_actor_checkpoint_and_task_share_trace_and_retry_without_business_fields",
+    "mcp": "restart_queries_status_then_replays_offline",
+    "fsm": "temporal_actor_lost_receipt_never_refires_during_lookup",
+    "fsm-process": "decision_recovers_lost_receipt_without_reexecuting_after_target_exit",
+    "durable-service": "order_survives_lost_ack_and_process_restart",
+}
+
+
+def registry_manifest(text, versions):
+    data = tomllib.loads(text)
+    if data.get("workspace") != {} or data.keys() - {
+        "package", "workspace", "dependencies", "dev-dependencies", "bin", "features"
+    }:
+        raise ValueError("unexpected fixture manifest layout")
+    required = set()
+    for section in ("dependencies", "dev-dependencies"):
+        for alias, dep in data.get(section, {}).items():
+            if not isinstance(dep, dict) or "path" not in dep:
+                continue
+            name = dep.get("package", alias)
+            path = dep.pop("path")
+            if name not in versions or not path.startswith("../../"):
+                raise ValueError(f"{alias}: dependency is not a release member")
+            required.add(name)
+            # Keep any original version constraint. The registry contains only
+            # the candidate version, so an incompatible constraint must fail.
+            if "version" in dep:
+                text = text.replace(', path = ' + json.dumps(path), '')
+            else:
+                dep["version"] = "=" + versions[name]
+                text = text.replace('path = ' + json.dumps(path),
+                                    'version = ' + json.dumps(dep["version"]))
+    if not required or tomllib.loads(text) != data:
+        raise ValueError("fixture projection changed more than its dependency sources")
+    return text, required
+
+
+def verify_lock(lock, package, required, versions, hashes):
+    selected = {}
+    roots = []
+    for row in tomllib.loads(lock)["package"]:
+        name, version = row["name"], row["version"]
+        if row.get("source") is None:
+            roots.append(name)
+            continue
+        if row["source"] != CRATES_IO:
+            raise ValueError(f"{name}: unexpected repository")
+        if name in versions or is_local_release_member(name):
+            filename = f"{name}-{version}.crate"
+            if (name in selected or versions.get(name) != version
+                    or row.get("checksum") != hashes[filename]):
+                raise ValueError(f"{name}: unexpected release archive")
+            selected[name] = row["checksum"]
+    if roots != [package] or not required.issubset(selected):
+        raise ValueError("missing candidate or unexpected local dependency")
+    return selected
+
+
+def test_names(output, sentinel):
+    names = re.findall(r"^test ([\w:]+) \.\.\. ok$", output, re.MULTILINE)
+    summaries = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;",
+                           output, re.MULTILINE)
+    if (not any(n.split("::")[-1] == sentinel for n in names)
+            or sum(int(n) for n, _ in summaries) != len(names)):
+        raise ValueError(f"missing or incomplete fixture results for {sentinel}")
+    return sorted(names), sum(int(n) for _, n in summaries)
+
+
+def verify_report(output, commit, versions, hashes):
+    report = json.loads((output / "orchestration.json").read_text())
+    records = report["records"]
+    if report["commit"] != commit or records.keys() != CASES.keys():
+        raise ValueError("orchestration evidence is stale or incomplete")
+    for case, sentinel in CASES.items():
+        record = records[case]
+        fixture = f"parrot-{case}-orchestration"
+        manifest = Path(__file__).resolve().parents[1] / "integration" / fixture / "Cargo.toml"
+        _, required = registry_manifest(manifest.read_text(), versions)
+        lock = output / "orchestration-locks" / f"{case}.lock"
+        selected = verify_lock(lock.read_text(), fixture + "-integration", required, versions, hashes)
+        if (record["lock"] != digest(lock) or record["archives"] != selected
+                or not any(t.split("::")[-1] == sentinel for t in record["tests"])):
+            raise ValueError(f"{case}: consumer evidence differs from release")
+
+
+def exercise(repo, root, commit, versions, hashes, env, output):
+    fixtures = {case: Path(f"integration/parrot-{case}-orchestration") for case in CASES}
+    archive = root / "consumers.tar"
+    subprocess.run(["git", "archive", "--format=tar", "--output", archive, commit, "--",
+                    *fixtures.values()], cwd=repo, check=True)
+    with tarfile.open(archive) as source:
+        source.extractall(root, filter="data")
+    locks = output / "orchestration-locks"
+    locks.mkdir()
+    records = {}
+    for case, fixture in fixtures.items():
+        directory = root / fixture
+        manifest = directory / "Cargo.toml"
+        text, required = registry_manifest(manifest.read_text(), versions)
+        manifest.write_text(text)
+        lock = directory / "Cargo.lock"
+        lock.unlink()
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=directory,
+                       env=env, check=True)
+        selected = verify_lock(lock.read_text(), tomllib.loads(text)["package"]["name"],
+                               required, versions, hashes)
+        result = subprocess.run(
+            ["cargo", "test", "--frozen", "--all-targets", "--no-fail-fast", "--color", "never"],
+            cwd=directory, env=env, stdout=subprocess.PIPE, text=True,
+        )
+        print(result.stdout, flush=True)
+        result.check_returncode()
+        tests, ignored = test_names(result.stdout, CASES[case])
+        shutil.copyfile(lock, locks / f"{case}.lock")
+        records[case] = dict(lock=digest(lock), archives=selected, tests=tests, ignored=ignored)
+        print(f"Verified packaged {case}: {len(tests)} passed, {ignored} ignored", flush=True)
+    return dict(commit=commit, records=records)
