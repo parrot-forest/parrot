@@ -412,7 +412,12 @@ def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
 
 
 def fsm(args, env, root, index):
-    fault, code = ("after-commit", 72) if index % 4 < 2 else ("before-compute", 71)
+    temporal_case = args.case == "fsm-temporal"
+    committed = index % 4 < 2
+    if temporal_case:
+        fault, code = ("after-fire", 74) if committed else ("before-fire", 73)
+    else:
+        fault, code = ("after-commit", 72) if committed else ("before-compute", 71)
     origin = index % 2 == 0
     target = root / "parrot-fsm-process-target"
     config = {**env, "PARROT_FSM_PROCESS_LEDGER": str(root / "fsm-ledger"),
@@ -425,11 +430,19 @@ def fsm(args, env, root, index):
     cmd = [args.exe, "--exact", case, "--nocapture"]
     ledger = [args.server, str(root / "client"), "127.0.0.1:0", "fixture", "fsm", "tenant-a", ""]
     roles = {}
+    codecs = {}
 
     def execute(address, store, role, away):
         settings = {"PARROT_FSM_HANDOFF_ROLE": role, "PARROT_FSM_TLS_DIR": str(root)}
+        output = []
+        if temporal_case:
+            codec = "datum" if (role == "dispatch") == committed else "json"
+            settings["PARROT_FSM_TEMPORAL_CODEC"] = codec
+            codecs[role] = codec
         roles[role] = run(args, env, address, "PARROT_FSM_ENDPOINT", settings, case,
-                          "FSM_FINISHED " + role, away, {"PARROT_FSM_LEDGER": store})
+                          "FSM_FINISHED " + role, away, {"PARROT_FSM_LEDGER": store}, output)
+        if temporal_case and output.count(f"TEMPORAL_FINISHED {role} {codec}") != 1:
+            raise RuntimeError(f"missing temporal confirmation for {role}")
 
     crash = {**config, "PARROT_FSM_CRASH": fault, "PARROT_FSM_NEW_CA": str(root)}
     with service(ledger, env, root / "ledger.log", "READY") as store:
@@ -441,10 +454,12 @@ def fsm(args, env, root, index):
         with service(cmd, config, root / "target.log", "FSM_READY") as address:
             execute(address, store, fault, not origin)
     calls = (root / "fsm-ledger.calls").read_text().splitlines()
-    if calls != ["dispatch", "entered", "lookup"]:
+    expected = ["fire"] if temporal_case else ["dispatch", "entered", "lookup"]
+    if calls != expected:
         raise RuntimeError(f"unexpected FSM calls {calls}")
     return dict(roles=roles, fault=fault, exit=code, calls=calls,
-                result="Unknown" if code == 71 else "committed")
+                result="committed" if committed else "Unknown",
+                **({"codecs": codecs} if temporal_case else {}))
 
 
 def mcp(args, env, root, index):
@@ -474,7 +489,7 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-grant", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-grant", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "fsm-temporal", "mcp"], default="scheme")
     parser.add_argument("--local-only", action="store_true", help="run Scheme partition, grant or step checks on loopback")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
@@ -514,8 +529,8 @@ def main():
                        "scheme-partition": (scheme_dispatch, SCHEME),
                        "temporal": (temporal, AUDIT),
                        "actor": (actor, ACTOR), "actor-receipt": (actor_receipt, ACTOR),
-                       "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
-    if args.case in ("audit", "temporal", "fsm", "mcp"):
+                       "fsm": (fsm, FSM), "fsm-temporal": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
+    if args.case in ("audit", "temporal", "fsm", "fsm-temporal", "mcp"):
         contract = None
         if args.service_bin is None or (manifest == AUDIT and not args.local_bin):
             contract = build(AUDIT, "--test", "contract")

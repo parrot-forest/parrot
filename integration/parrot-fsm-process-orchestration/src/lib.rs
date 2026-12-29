@@ -29,7 +29,7 @@ mod tests {
         FsmBackend, FsmNode, FsmOperation, FsmProbabilityBackend, FsmRequest, FsmResponse,
         FsmTemporalStateBridge,
     };
-    use parrot_orchestration_runtime::NodeExecutor;
+    use parrot_orchestration_runtime::{IdempotencyStore, NodeExecutor};
     use parrot_remote::{
         tls::TlsConfig, LocalLookup, NodeAddr, RemoteActorRef, RemoteActorSystem, RemoteConfig,
     };
@@ -679,7 +679,7 @@ mod tests {
     fn temporal_store(
         system: &Arc<RemoteActorSystem>,
         datum: bool,
-        ledger: Option<FileIdempotencyStore>,
+        ledger: Option<Arc<dyn IdempotencyStore>>,
     ) -> FsmTemporalStateBridge {
         let uri = format!("parrot://{TARGET_ID}/user/parrot-fsm");
         let client = RemoteFsmClient::new(
@@ -694,7 +694,7 @@ mod tests {
         let native = Arc::new(DynEngineBackend::new(Arc::new(client)));
         let backend: Arc<dyn FsmBackend> = match ledger {
             None => native,
-            Some(ledger) => Arc::new(DurableFsmBackend::new(native, Arc::new(ledger), "temporal")),
+            Some(ledger) => Arc::new(DurableFsmBackend::new(native, ledger, "temporal")),
         };
         FsmTemporalStateBridge::new(
             backend,
@@ -742,10 +742,75 @@ mod tests {
         system.shutdown().await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn temporal_process_reconciles_only_committed_state_after_lost_reply() {
+    async fn temporal_handoff(
+        system: &Arc<RemoteActorSystem>,
+        ledger: Arc<dyn IdempotencyStore>,
+        role: &str,
+        datum: bool,
+    ) {
         use parrot_decision_core::DecisionError;
 
+        let open = || temporal_store(system, datum, Some(ledger.clone()));
+        let store = open();
+        let mut ctx = ProbabilityRequestContext::for_policy("credit", "v1", None, 1);
+        ctx.tenant_id = "tenant-a".into();
+        ctx.idempotency_key = Some("original-cas".into());
+        let unknown = |err| {
+            assert!(
+                matches!(err, DecisionError::OutcomeUnknown {
+                    operation_id: Some(ref id), ..
+                } if id == "original-cas"),
+                "{role}: {err:?}"
+            )
+        };
+        // The new owner must observe the prior intent even after lease expiry.
+        unknown(
+            store
+                .compare_and_set("credit", 0, counter(1), &ctx)
+                .await
+                .unwrap_err(),
+        );
+        if role == "dispatch" {
+            system.shutdown().await.unwrap();
+            return;
+        }
+        let committed = match role {
+            "after-fire" => true,
+            "before-fire" => false,
+            _ => panic!("unexpected temporal handoff role"),
+        };
+        ctx.trace_id = "new-owner".into();
+        assert_eq!(
+            store.load("credit", &ctx).await.unwrap(),
+            committed.then(|| counter(1))
+        );
+        let mut different = counter(1);
+        different.count += 1;
+        assert!(matches!(
+            store.reconcile_compare_and_set("credit", 0, &different, &ctx).await,
+            Err(DecisionError::Temporal(reason)) if reason.contains("different request")
+        ));
+        ctx.deadline_unix_ms = Some(1);
+        let result = store
+            .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
+            .await;
+        if committed {
+            assert!(result.unwrap());
+        } else {
+            unknown(result.unwrap_err());
+        }
+        let offline = open();
+        system.shutdown().await.unwrap();
+        if committed {
+            assert!(offline
+                .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
+                .await
+                .unwrap());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_process_reconciles_only_committed_state_after_lost_reply() {
         for (fault, exit_code, datum) in [("before-fire", 73, true), ("after-fire", 74, false)] {
             let root = tempfile::tempdir().unwrap();
             let root = root.path();
@@ -755,23 +820,13 @@ mod tests {
             let mut target = Target(child);
             let first = source(1, address, root).await;
             const TTL: u64 = 1500;
-            let store = temporal_store(&first, datum, Some(ledger().with_lease_ttl_ms(TTL)));
-            let mut ctx = ProbabilityRequestContext::for_policy("credit", "v1", None, 1);
-            ctx.idempotency_key = Some("original-cas".into());
-            let unknown = |err| {
-                assert!(
-                    matches!(err, DecisionError::OutcomeUnknown {
-                operation_id: Some(ref id), ..
-            } if id == "original-cas"),
-                    "{fault}: {err:?}"
-                )
-            };
-            unknown(
-                store
-                    .compare_and_set("credit", 0, counter(1), &ctx)
-                    .await
-                    .unwrap_err(),
-            );
+            temporal_handoff(
+                &first,
+                Arc::new(ledger().with_lease_ttl_ms(TTL)),
+                "dispatch",
+                datum,
+            )
+            .await;
             let lease_expired = tokio::time::Instant::now() + Duration::from_millis(TTL + 50);
             let status = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -784,50 +839,18 @@ mod tests {
             .await
             .expect("fault must terminate the original process");
             assert_eq!(status.code(), Some(exit_code));
-            first.shutdown().await.unwrap();
-            drop(store);
             drop(target);
 
             let (child, address) = spawn_target(root, 2);
             let target = Target(child);
             let second = source(2, address, root).await;
-            let open = || temporal_store(&second, !datum, Some(ledger()));
-            let store = open();
             tokio::time::sleep_until(lease_expired).await;
-            unknown(
-                store
-                    .compare_and_set("credit", 0, counter(1), &ctx)
-                    .await
-                    .unwrap_err(),
-            );
-            ctx.trace_id = "new-owner".into();
-            let committed = fault == "after-fire";
-            assert_eq!(
-                store.load("credit", &ctx).await.unwrap(),
-                committed.then(|| counter(1))
-            );
-            ctx.deadline_unix_ms = Some(1);
-            let result = store
-                .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
-                .await;
-            if committed {
-                assert!(result.unwrap());
-            } else {
-                unknown(result.unwrap_err());
-            }
+            temporal_handoff(&second, Arc::new(ledger()), fault, !datum).await;
             assert_eq!(
                 fs::read_to_string(root.join("fsm-ledger.calls")).unwrap(),
                 "fire\n"
             );
-            let offline = open();
-            second.shutdown().await.unwrap();
             drop(target);
-            if committed {
-                assert!(offline
-                    .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
-                    .await
-                    .unwrap());
-            }
         }
     }
 
@@ -1243,6 +1266,16 @@ mod tests {
             )),
             DurableNamespace::new("fixture", "fsm", "tenant-a", ""),
         ));
+        if let Ok(codec) = std::env::var("PARROT_FSM_TEMPORAL_CODEC") {
+            let datum = match codec.as_str() {
+                "json" => false,
+                "datum" => true,
+                _ => panic!("invalid temporal codec"),
+            };
+            temporal_handoff(&system, client, role, datum).await;
+            println!("TEMPORAL_FINISHED {role} {codec}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let version = engine(dir.path())
             .definition()
