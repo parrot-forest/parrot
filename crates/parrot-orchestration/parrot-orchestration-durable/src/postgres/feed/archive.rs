@@ -1,99 +1,35 @@
 //! Retained subscription prefixes. Recovery history is never renumbered.
 use super::*;
 use crate::postgres::retention::Binding;
-use serde::{Deserialize, Serialize};
+use parrot_orchestration_runtime::feed::validate_envelope as validate;
 
 const SEGMENT: i64 = 128;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FeedSnapshot {
-    pub schema_version: u32,
-    pub through: u64,
-    pub counts: BTreeMap<EventType, u64>,
-    pub latest: BTreeMap<EventType, EventEnvelope>,
-    pub prefix_digest: [u8; 32],
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum FeedPage {
-    Events(Vec<EventEnvelope>),
-    CursorExpired(Box<FeedSnapshot>),
-}
-
-impl Default for FeedSnapshot {
-    fn default() -> Self {
-        Self {
-            schema_version: 1,
-            through: 0,
-            counts: BTreeMap::new(),
-            latest: BTreeMap::new(),
-            prefix_digest: [0; 32],
-        }
+fn decode(row: &PgRow, ns: &DurableNamespace, run: &str) -> Result<FeedSnapshot, DurableError> {
+    let bytes: Vec<u8> = row.try_get("body").map_err(sql_error)?;
+    let digest: Vec<u8> = row.try_get("digest").map_err(sql_error)?;
+    if Sha256::digest(&bytes)[..] != digest {
+        return Err(DurableError::Conflict);
     }
-}
-
-fn validate(
-    ns: &DurableNamespace,
-    run: &str,
-    e: &EventEnvelope,
-    n: u64,
-) -> Result<(), DurableError> {
-    if e.schema_version != 1
-        || e.application_id != ns.application_id
-        || e.runtime_id != ns.runtime_id
-        || e.tenant_id != ns.tenant_id
-        || e.run_id != run
-        || e.sequence != n
-        || n == 0
-        || e.payload.is_some()
-        || uuid::Uuid::parse_str(&e.event_id).is_err()
+    let saved: FeedSnapshot = serde_json::from_slice(&bytes).map_err(json_error)?;
+    if saved.schema_version != 1
+        || saved.through != db_u64(row.try_get("through").map_err(sql_error)?, "through")?
+        || saved
+            .counts
+            .values()
+            .try_fold(0u64, |n, v| n.checked_add(*v))
+            != Some(saved.through)
+        || saved.latest.len() != saved.counts.len()
+        || saved.latest.values().map(|e| e.sequence).max() != Some(saved.through)
     {
         return Err(DurableError::Conflict);
     }
-    Ok(())
-}
-
-impl FeedSnapshot {
-    fn extend(&mut self, event: EventEnvelope) -> Result<(), DurableError> {
-        if self.through.checked_add(1) != Some(event.sequence) {
+    for (kind, e) in &saved.latest {
+        validate(ns, run, e, e.sequence)?;
+        if e.event_type != *kind || !saved.counts.get(kind).is_some_and(|n| *n > 0) {
             return Err(DurableError::Conflict);
         }
-        self.through = event.sequence;
-        self.prefix_digest = Sha256::new()
-            .chain_update(self.prefix_digest)
-            .chain_update(serde_json::to_vec(&event).map_err(json_error)?)
-            .finalize()
-            .into();
-        *self.counts.entry(event.event_type).or_default() += 1;
-        self.latest.insert(event.event_type, event);
-        Ok(())
     }
-    fn decode(row: &PgRow, ns: &DurableNamespace, run: &str) -> Result<Self, DurableError> {
-        let bytes: Vec<u8> = row.try_get("body").map_err(sql_error)?;
-        let digest: Vec<u8> = row.try_get("digest").map_err(sql_error)?;
-        if Sha256::digest(&bytes)[..] != digest {
-            return Err(DurableError::Conflict);
-        }
-        let saved: Self = serde_json::from_slice(&bytes).map_err(json_error)?;
-        if saved.schema_version != 1
-            || saved.through != db_u64(row.try_get("through").map_err(sql_error)?, "through")?
-            || saved
-                .counts
-                .values()
-                .try_fold(0u64, |n, v| n.checked_add(*v))
-                != Some(saved.through)
-            || saved.latest.len() != saved.counts.len()
-            || saved.latest.values().map(|e| e.sequence).max() != Some(saved.through)
-        {
-            return Err(DurableError::Conflict);
-        }
-        for (kind, e) in &saved.latest {
-            validate(ns, run, e, e.sequence)?;
-            if e.event_type != *kind || !saved.counts.get(kind).is_some_and(|n| *n > 0) {
-                return Err(DurableError::Conflict);
-            }
-        }
-        Ok(saved)
-    }
+    Ok(saved)
 }
 
 fn key(
@@ -137,7 +73,7 @@ impl PostgresAtomicDurableStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(sql_error)?;
-        row.map(|r| FeedSnapshot::decode(&r, ns, run))
+        row.map(|r| decode(&r, ns, run))
             .transpose()
             .map(Option::unwrap_or_default)
     }
@@ -302,7 +238,7 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
-        if FeedSnapshot::decode(&row, ns, run)? != *snapshot {
+        if decode(&row, ns, run)? != *snapshot {
             return Err(DurableError::Conflict);
         }
         let count=sqlx::query("insert into orchestration_feed_acks as c(application_id,runtime_id,tenant_id,run_id,consumer,sequence)

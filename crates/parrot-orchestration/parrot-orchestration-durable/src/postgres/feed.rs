@@ -4,14 +4,8 @@ use parrot_orchestration_core::{EventEnvelope, EventType};
 use parrot_orchestration_runtime::CheckpointStatus;
 use sha2::{Digest, Sha256};
 mod archive;
-pub use archive::{FeedPage, FeedSnapshot};
-
-fn consumer_id(name: &str) -> Result<(), DurableError> {
-    if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-        return Err(DurableError::Conflict);
-    }
-    Ok(())
-}
+use parrot_orchestration_runtime::feed::{consumer_id, EventFeed};
+pub use parrot_orchestration_runtime::feed::{FeedPage, FeedSnapshot};
 
 impl PostgresAtomicDurableStore {
     pub(super) fn timer_event(&self, c: &TimerClaim, kind: EventType) -> EventEnvelope {
@@ -190,29 +184,7 @@ impl PostgresAtomicDurableStore {
         stop: &parrot_orchestration_runtime::CancellationHandle,
     ) -> Result<(), DurableError> {
         self.check_run(run)?;
-        consumer_id(consumer)?;
-        let follow = async {
-            let mut sent = 0;
-            loop {
-                let cursor = self.feed_cursor(run, consumer).await?;
-                if cursor >= sent {
-                    if let Some(event) = self.read_feed(run, cursor, 1).await?.pop() {
-                        sent = event.sequence;
-                        if output.send(event).await.is_err() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        };
-        tokio::select! {
-            biased;
-            _=stop.cancelled()=>Ok(()),
-            _=output.closed()=>Ok(()),
-            result=follow=>result,
-        }
+        EventFeed::stream_feed(self, run, consumer, output, stop).await
     }
 
     /// Last contiguous sequence acknowledged by a named consumer, initially zero.
@@ -277,5 +249,47 @@ impl PostgresAtomicDurableStore {
             sequence,
         )
         .await
+    }
+}
+
+#[async_trait]
+impl EventFeed for PostgresAtomicDurableStore {
+    async fn read_feed(
+        &self,
+        run: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>, DurableError> {
+        self.read_feed(run, after, limit).await
+    }
+    async fn read_feed_page(
+        &self,
+        run: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<FeedPage, DurableError> {
+        self.read_feed_page(run, after, limit).await
+    }
+    async fn feed_cursor(&self, run: &str, consumer: &str) -> Result<u64, DurableError> {
+        self.feed_cursor(run, consumer).await
+    }
+    async fn ack_feed(
+        &self,
+        run: &str,
+        consumer: &str,
+        sequence: u64,
+        event_id: &str,
+    ) -> Result<(), DurableError> {
+        self.ack_feed(run, consumer, sequence, event_id).await
+    }
+    async fn ack_feed_snapshot(
+        &self,
+        run: &str,
+        consumer: &str,
+        expected: u64,
+        snapshot: &FeedSnapshot,
+    ) -> Result<(), DurableError> {
+        self.ack_feed_snapshot(run, consumer, expected, snapshot)
+            .await
     }
 }

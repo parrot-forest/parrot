@@ -3,6 +3,28 @@ use parrot_orchestration_core::EventType::*;
 const RUN: &str = "run-1";
 
 #[tokio::test]
+async fn direct_append_publishes_only_the_committed_suffix() {
+    let Some(db) = store().await else { return };
+    let original = request().events;
+    for _ in 0..2 {
+        db.append_batch_if(RUN, 0, original.clone()).await.unwrap();
+    }
+    let mut conflict = original[0].clone();
+    conflict.payload = None;
+    assert!(db
+        .append_batch_if(RUN, 1, vec![event(RUN, "new"), conflict])
+        .await
+        .is_err());
+    assert_eq!(db.read(RUN).await.unwrap(), original);
+    let page = db.read_feed(RUN, 0, 10).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].attempt, Some(2));
+    assert_eq!(page[0].checkpoint_version, None);
+    assert!(page[0].payload.is_none());
+    assert_eq!(page[0].event_type, NodeCompleted);
+}
+
+#[tokio::test]
 async fn stream_waits_for_ack_and_reconnects_after_interruption() {
     use parrot_orchestration_runtime::CancellationHandle;
     use tokio::time::{timeout, Duration};

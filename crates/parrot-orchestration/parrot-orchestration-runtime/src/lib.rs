@@ -22,6 +22,7 @@ pub mod observation;
 pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
 pub use node_queue::{DispatchQueue, DispatchReceipt, DispatchState, DispatchTicket};
 mod deployment;
+pub mod feed;
 pub use deployment::{DeploymentCatalog, NodeContract};
 mod commit;
 pub use commit::OutboxProjection;
@@ -1286,10 +1287,12 @@ impl<T: AtomicDurableStore + EventStore> RuntimeAtomicStore for T {}
 #[derive(Default, Clone)]
 pub struct MemoryAtomicDurableStore {
     state: Arc<RwLock<MemoryAtomicState>>,
+    namespace: Option<DurableNamespace>,
 }
 
 #[derive(Default)]
 struct MemoryAtomicState {
+    feeds: HashMap<String, feed::LocalFeed>,
     checkpoints: HashMap<String, RunCheckpoint>,
     tenants: HashMap<String, String>,
     events: HashMap<String, Vec<OrchestrationEvent>>,
@@ -1351,6 +1354,14 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
                     return Err(DurableError::Conflict);
                 }
             }
+        }
+        if let Some(ns) = &self.namespace {
+            state.feeds.entry(run_id.clone()).or_default().publish(
+                ns,
+                &run_id,
+                Some(&request.checkpoint),
+                &new_events,
+            )?;
         }
         state.checkpoints.insert(run_id.clone(), request.checkpoint);
         state.events.entry(run_id).or_default().extend(new_events);
@@ -1500,9 +1511,8 @@ impl CheckpointStore for MemoryAtomicDurableStore {
 #[async_trait]
 impl EventStore for MemoryAtomicDurableStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
-        let mut state = self.state.write().await;
-        let events = state.events.entry(event.run_id.clone()).or_default();
-        append_event_checked(events, event)
+        self.append_unique(&event.run_id, None, std::slice::from_ref(&event))
+            .await
     }
 
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
@@ -1515,26 +1525,42 @@ impl EventStore for MemoryAtomicDurableStore {
         expected_sequence: u64,
         events: Vec<OrchestrationEvent>,
     ) -> Result<(), DurableError> {
+        self.append_unique(run_id, Some(expected_sequence), &events)
+            .await
+    }
+}
+
+impl MemoryAtomicDurableStore {
+    async fn append_unique(
+        &self,
+        run_id: &str,
+        expected: Option<u64>,
+        events: &[OrchestrationEvent],
+    ) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
-        let current = state.events.entry(run_id.to_owned()).or_default();
-        validate_event_batch(run_id, current, &events)?;
-        let replay = events.iter().all(|event| {
-            current
-                .iter()
-                .find(|existing| existing.event_id == event.event_id)
-                .is_some_and(|existing| existing == event)
-        });
-        if current.len() as u64 != expected_sequence && !replay {
-            return Err(DurableError::Conflict);
-        }
+        let current = state
+            .events
+            .get(run_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        validate_event_batch(run_id, current, events)?;
+        let mut added = Vec::new();
         for event in events {
-            if !current
-                .iter()
-                .any(|existing| existing.event_id == event.event_id)
-            {
-                current.push(event);
+            if !current.iter().any(|e| e.event_id == event.event_id) {
+                append_event_checked(&mut added, event.clone())?;
             }
         }
+        if expected.is_some_and(|n| n != current.len() as u64) && !added.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        if let Some(ns) = &self.namespace {
+            state
+                .feeds
+                .entry(run_id.into())
+                .or_default()
+                .publish(ns, run_id, None, &added)?;
+        }
+        state.events.entry(run_id.into()).or_default().extend(added);
         Ok(())
     }
 }

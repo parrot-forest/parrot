@@ -1376,7 +1376,27 @@ impl EventStore for PostgresAtomicDurableStore {
         if count != expected_sequence && !new_events.is_empty() {
             return Err(DurableError::Conflict);
         }
+        // Direct appends have no checkpoint. Publish only the deduplicated
+        // suffix under the same run lock and database transaction.
+        let mut batch = Vec::with_capacity(new_events.len());
         for (offset, (event_id, value)) in new_events.into_iter().enumerate() {
+            let e: OrchestrationEvent =
+                serde_json::from_value(value.clone()).map_err(json_error)?;
+            let mut item = self.observation(run_id, (&e.kind).into(), &event_id);
+            item.payload_digest = <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&e.payload).map_err(json_error)?,
+            )
+            .into();
+            item.attempt = e
+                .step_id
+                .as_deref()
+                .and_then(|s| event_id.strip_prefix(s))
+                .and_then(|s| s.strip_prefix(":attempt:"))
+                .and_then(|s| s.split_once(':'))
+                .and_then(|(s, _)| s.parse().ok());
+            item.step_id = e.step_id;
+            item.node_id = e.node_id;
+            batch.push(item);
             sqlx::query(
                 "insert into orchestration_events
                  (application_id, runtime_id, tenant_id, run_id, sequence, event_id, event)
@@ -1393,6 +1413,7 @@ impl EventStore for PostgresAtomicDurableStore {
             .await
             .map_err(sql_error)?;
         }
+        self.publish_feed(&mut tx, &batch).await?;
         self.finish_write(tx, "append", run_id, expected_sequence)
             .await
     }

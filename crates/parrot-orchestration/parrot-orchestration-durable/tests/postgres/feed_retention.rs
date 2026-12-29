@@ -1,5 +1,7 @@
 use super::*;
 use parrot_orchestration_durable::postgres::FeedPage;
+#[path = "../support/feed.rs"]
+mod contract;
 
 async fn configure(
     db: &PostgresAtomicDurableStore,
@@ -77,6 +79,7 @@ async fn expired_monitor_and_lossless_consumer_cross_the_same_boundary() {
         .with_event_archive(policy(), backend(&dir))
         .unwrap();
     assert_eq!(reader.read_feed(RUN, 1, 4).await.unwrap(), initial[1..5]);
+    contract::shared_contract(&reader, RUN).await;
     assert!(reader
         .ack_feed(RUN, "jobs", 3, &initial[2].event_id)
         .await

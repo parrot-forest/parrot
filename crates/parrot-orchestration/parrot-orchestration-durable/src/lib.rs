@@ -31,6 +31,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 mod activity;
+mod feed;
 mod profile;
 pub use profile::{SingleProcessRuntime, SingleProcessTestConfig};
 #[cfg(feature = "postgres")]
@@ -72,6 +73,10 @@ struct FileStore {
 
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 struct FileAtomicRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feed_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feed: Option<feed::StoredFeed>,
     checkpoint: Option<RunCheckpoint>,
     events: Vec<parrot_orchestration_core::OrchestrationEvent>,
     effects: std::collections::BTreeMap<String, OutboxRecord>,
@@ -83,6 +88,7 @@ struct FileAtomicRecord {
 #[derive(Clone)]
 pub struct FileAtomicDurableStore {
     store: FileStore,
+    namespace: Option<DurableNamespace>,
 }
 
 impl FileAtomicDurableStore {
@@ -152,12 +158,14 @@ impl FileAtomicDurableStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            namespace: None,
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            namespace: Some(namespace.clone()),
         }
     }
 
@@ -485,8 +493,8 @@ impl AtomicDurableStore for FileAtomicDurableStore {
         if record.events.len() as u64 != request.expected_event_sequence && !new_events.is_empty() {
             return Err(DurableError::Conflict);
         }
+        self.stage(&run_id, &mut record, Some(&request.checkpoint), new_events)?;
         record.checkpoint = Some(request.checkpoint);
-        record.events.extend(new_events);
         if !request.effects.is_empty() {
             let mut added: BTreeMap<_, _> = request
                 .effects
@@ -672,7 +680,11 @@ impl EventStore for FileAtomicDurableStore {
             .await
             .map_err(DurableError::from)?;
         let mut record = self.load_record(&run_id).await?;
-        append_event_checked(&mut record.events, event)?;
+        validate_event_batch(&run_id, &record.events, std::slice::from_ref(&event))?;
+        if record.events.iter().any(|e| e.event_id == event.event_id) {
+            return Ok(());
+        }
+        self.stage(&run_id, &mut record, None, vec![event])?;
         self.store
             .write(&self.store.path("atomic", &run_id), &record)
             .await
@@ -711,15 +723,17 @@ impl EventStore for FileAtomicDurableStore {
         if record.events.len() as u64 != expected_sequence && !replay {
             return Err(DurableError::Conflict);
         }
+        let mut added = Vec::new();
         for event in events {
             if !record
                 .events
                 .iter()
                 .any(|existing| existing.event_id == event.event_id)
             {
-                record.events.push(event);
+                append_event_checked(&mut added, event)?;
             }
         }
+        self.stage(run_id, &mut record, None, added)?;
         self.store
             .write(&self.store.path("atomic", run_id), &record)
             .await

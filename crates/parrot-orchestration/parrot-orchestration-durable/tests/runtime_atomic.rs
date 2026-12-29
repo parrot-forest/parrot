@@ -12,6 +12,49 @@ use std::sync::Arc;
 struct Payment;
 
 #[tokio::test]
+async fn atomic_feed_uses_committed_run_and_redacts_payment() {
+    use parrot_orchestration_core::EventType;
+    use parrot_orchestration_runtime::{
+        feed::EventFeed, DurableNamespace, MemoryAtomicDurableStore,
+    };
+    async fn check<T: CheckpointStore + EventFeed + 'static>(store: Arc<T>) {
+        let result = run("app", store.clone()).await.unwrap();
+        let events = store.read_feed("order", 0, 1024).await.unwrap();
+        assert_eq!(events[0].event_type, EventType::RunAdmitted);
+        assert_eq!(events[1].event_type, EventType::RunStarted);
+        assert!(events.iter().all(|e| e.payload.is_none()
+            && e.tenant_id == "merchant"
+            && e.checkpoint_version.is_some()));
+        assert_eq!(
+            events.last().unwrap().event_type,
+            EventType::CheckpointWritten
+        );
+        let cp = store.load("order").await.unwrap().unwrap();
+        assert_eq!(cp.events, result.events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == EventType::CheckpointWritten)
+                .count() as u64,
+            cp.checkpoint_version
+        );
+    }
+    let ns = DurableNamespace::new("app", "runtime", "merchant", "order");
+    let root = tempfile::tempdir().unwrap();
+    check(Arc::new(MemoryAtomicDurableStore::new_scoped(&ns))).await;
+    check(Arc::new(FileAtomicDurableStore::new_scoped(
+        root.path(),
+        &ns,
+    )))
+    .await;
+    let bad = DurableNamespace::new("app", "runtime", "wrong", "order");
+    let wrong = Arc::new(FileAtomicDurableStore::new_scoped(root.path(), &bad));
+    assert!(run("app", wrong.clone()).await.is_err());
+    assert!(wrong.load("order").await.unwrap().is_none());
+    assert!(wrong.read_feed("order", 0, 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn deployment_profile_rejects_cached_cross_tenant_result() {
     use parrot_orchestration_durable::FileIdempotencyStore;
     use parrot_orchestration_runtime::{DurableNamespace, DurableRuntime};
