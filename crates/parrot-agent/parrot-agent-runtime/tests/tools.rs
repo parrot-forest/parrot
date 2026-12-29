@@ -149,9 +149,12 @@ async fn tool_runner_enforces_definition_timeout() {
 async fn new_runner_after_restart_uses_file_ledger() {
     use parrot_agent_durable::FileStore;
     let root = std::env::temp_dir().join(format!(
-        "agent-ledger-{}-{:?}",
+        "agent-ledger-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let calls = Arc::new(AtomicUsize::new(0));
     let reg = ToolRegistry::default();

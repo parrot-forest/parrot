@@ -13077,7 +13077,8 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_runtime_automatically_renews_configured_idempotency_lease() {
-        struct LeaseSlowNode;
+        const TTL_MS: u64 = 1_000;
+        struct LeaseSlowNode(Arc<MemoryIdempotencyStore>);
         #[async_trait]
         impl NodeExecutor for LeaseSlowNode {
             async fn execute(
@@ -13085,7 +13086,16 @@ mod tests {
                 _node: &NodeSpec,
                 context: NodeContext,
             ) -> Result<NodeOutcome, NodeError> {
-                tokio_orchestration::time::sleep(Duration::from_millis(80)).await;
+                let key = "auto-renew";
+                let initial = self.0.claims.read().await[key].clone();
+                // Observe the actual persisted lease across its original expiry.
+                // A final renewal at commit cannot satisfy this assertion.
+                let remaining = initial.expires_unix_ms.saturating_sub(now_unix_ms());
+                tokio_orchestration::time::sleep(Duration::from_millis(remaining + 50)).await;
+                let renewed = self.0.claims.read().await[key].clone();
+                assert_eq!(renewed.token, initial.token);
+                assert!(renewed.expires_unix_ms > initial.expires_unix_ms);
+                assert!(self.0.claim_lease(key).await.unwrap().is_none());
                 Ok(NodeOutcome::Completed {
                     output: context.input,
                     state_patch: None,
@@ -13093,17 +13103,18 @@ mod tests {
             }
         }
 
+        let idempotency = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(TTL_MS));
         let runtime = InlineRuntime::new(
             "app",
             "durable",
             flow(vec![node("slow")], vec![]),
-            NodeRegistry::default().with_executor("replace", Arc::new(LeaseSlowNode)),
+            NodeRegistry::default()
+                .with_executor("replace", Arc::new(LeaseSlowNode(idempotency.clone()))),
         )
         .unwrap();
         let checkpoints = Arc::new(MemoryCheckpointStore::default());
-        let idempotency = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(20));
         let durable = DurableRuntime::new(runtime, checkpoints, idempotency.clone())
-            .with_idempotency_lease_ttl_ms(20);
+            .with_idempotency_lease_ttl_ms(TTL_MS);
 
         let result = durable
             .run(

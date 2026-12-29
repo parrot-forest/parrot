@@ -72,7 +72,7 @@ async fn file_resume_cannot_reissue_or_widen_spent_allowance() {
     )
     .unwrap();
     let write = store.clone();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         runtime
             .run_with_cancel_and_budget_context_and_checkpoint(
                 "order",
@@ -95,15 +95,17 @@ async fn file_resume_cannot_reissue_or_widen_spent_allowance() {
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let paused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(cp) = store.load("order").await.unwrap() {
                 if cp.status == CheckpointStatus::Paused {
-                    break;
+                    break cp;
                 }
             }
-            assert!(!task.is_finished());
-            tokio::task::yield_now().await;
+            tokio::select! {
+                result = &mut task => panic!("run ended before the durable pause: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => (),
+            }
         }
     })
     .await
@@ -113,6 +115,10 @@ async fn file_resume_cannot_reissue_or_widen_spent_allowance() {
     drop(store);
     let reopened = Arc::new(FileCheckpointStore::new(root.path()));
     let cp = reopened.load("order").await.unwrap().unwrap();
+    assert_eq!(
+        cp, paused,
+        "reopening must preserve the entire paused checkpoint"
+    );
     let saved = cp.admission.as_ref().unwrap();
     assert_eq!(saved.context.tenant_id, "tenant");
     assert_eq!(saved.budget.consumed_steps, 1);

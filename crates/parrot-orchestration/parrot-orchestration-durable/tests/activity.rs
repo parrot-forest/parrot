@@ -265,7 +265,7 @@ async fn missed_heartbeat_requires_a_verified_result_and_never_redispatches() {
         store.clone(),
         payment.clone(),
         "w1",
-        300,
+        2_000,
         ActivityEffect::ExternalWrite,
     );
     let cp = Arc::new(FileCheckpointStore::new(root.path()));
@@ -280,6 +280,7 @@ async fn missed_heartbeat_requires_a_verified_result_and_never_redispatches() {
     let record = store.load_activity(&key).await.unwrap().unwrap();
     assert_eq!(record.status, ActivityStatus::Unknown);
     assert_eq!(record.details, Some(Value::Integer(1)));
+    assert_eq!(record.revision, 3, "start, heartbeat, expiry");
     assert_eq!(record.operation_id, operation_id);
     let (new_rt, activity) = runtime(
         Arc::new(FileActivityStore::new(root.path())),
