@@ -1,10 +1,176 @@
 use super::*;
-use parrot_orchestration_core::{CompatibilityMode, SchemaRegistry};
+use parrot_orchestration_core::{CompatibilityMode, MediaValue, SchemaRegistry, SchemaValidator};
 use parrot_orchestration_runtime::{
     CheckpointStore, DurableRuntime, MemoryCheckpointStore, MemoryIdempotencyStore, MemoryNode,
     RuntimeError,
 };
 use parrot_orchestration_scheme_adapter::SchemeSchema;
+
+fn attachment() -> OrchestrationValue {
+    OrchestrationValue::Media(MediaValue {
+        media_type: "audio/ogg".into(),
+        uri: None,
+        bytes: Some(vec![1, 2, 3]),
+        reference: None,
+        metadata: BTreeMap::new(),
+    })
+}
+
+#[test]
+fn portable_schema_direct_null_is_not_a_wildcard() {
+    let schema = SchemeSchema::compile("attachment", 1, "null").unwrap();
+    assert!(schema.validate(&OrchestrationValue::Null).is_ok());
+    assert!(schema.validate(&attachment()).is_err());
+}
+
+#[test]
+fn portable_schema_direct_media_rejects_untyped_values() {
+    let schema = SchemeSchema::compile("attachment", 1, "(media)").unwrap();
+    assert!(schema.validate(&attachment()).is_ok());
+    assert!(schema.validate(&OrchestrationValue::Null).is_err());
+}
+
+#[test]
+fn portable_schema_registry_rejects_ambiguous_media_source() {
+    let mut registry = SchemaRegistry::default();
+    let schema = Arc::new(SchemeSchema::compile("attachment", 1, "(media)").unwrap());
+    let key = registry
+        .register_validator(schema.clone(), CompatibilityMode::Exact, vec![])
+        .unwrap();
+    registry.freeze(&key).unwrap();
+    let mut value = attachment();
+    let OrchestrationValue::Media(item) = &mut value else {
+        unreachable!()
+    };
+    item.uri = Some("media:1".into());
+    assert!(registry.validate(schema.descriptor(), &value).is_err());
+}
+
+#[test]
+fn portable_schema_nested_optional_attachments() {
+    let schema =
+        SchemeSchema::compile("message", 1, "(record (files (list (one-of media null))))").unwrap();
+    let message = |item| {
+        OrchestrationValue::Map(BTreeMap::from([(
+            "files".into(),
+            OrchestrationValue::List(vec![OrchestrationValue::Null, item]),
+        )]))
+    };
+    assert!(schema.validate(&message(attachment())).is_ok());
+    assert!(schema
+        .validate(&message(OrchestrationValue::List(vec![
+            OrchestrationValue::text("media")
+        ])))
+        .is_err());
+    assert!(schema
+        .validate(&message(OrchestrationValue::text("null")))
+        .is_err());
+}
+
+#[test]
+fn portable_schema_budget_applies_to_whole_list() {
+    let schema = SchemeSchema::compile("payload", 1, "(list text)").unwrap();
+    let value = OrchestrationValue::List(vec![OrchestrationValue::text("x".repeat(600_000)); 2]);
+    assert!(schema.validate(&value).is_err());
+}
+
+#[test]
+fn portable_schema_any_can_read_records_without_losing_media_distinctions() {
+    let compile = |version, source| SchemeSchema::compile("message", version, source).unwrap();
+    let record = compile(1, "(record (amount integer))");
+    let any = compile(2, "any");
+    assert!(any.accepts_schema(record.descriptor()));
+    let media = compile(3, "media");
+    let null = compile(4, "null");
+    let either = compile(5, "(one-of media null)");
+    assert!(!media.accepts_schema(null.descriptor()));
+    assert!(!null.accepts_schema(media.descriptor()));
+    assert!(either.accepts_schema(media.descriptor()));
+    assert!(either.accepts_schema(null.descriptor()));
+    assert!(!either.accepts_schema(any.descriptor()));
+    assert!(!either.accepts_schema(record.descriptor()));
+}
+
+#[test]
+fn portable_schema_frozen_union_evolution_preserves_transport_types() {
+    let mut schemas = SchemaRegistry::default();
+    let mut install = |v, source, mode| {
+        let schema = Arc::new(SchemeSchema::compile("attachments", v, source).unwrap());
+        let key = schemas.register_validator(schema, mode, vec![]).unwrap();
+        schemas.freeze(&key).unwrap();
+        key
+    };
+    let media = install(1, "(list media)", CompatibilityMode::Exact);
+    let union = install(2, "(list (one-of null media))", CompatibilityMode::Backward);
+    let narrow = install(3, "(list null)", CompatibilityMode::Backward);
+    let reverse = install(4, "(list (one-of media null))", CompatibilityMode::Full);
+    assert!(schemas.check_compatibility(&media, &union).unwrap());
+    assert!(!schemas.check_compatibility(&union, &narrow).unwrap());
+    assert!(!schemas.check_compatibility(&media, &narrow).unwrap());
+    assert!(schemas.check_compatibility(&union, &reverse).unwrap());
+}
+
+#[tokio::test]
+async fn portable_schema_vm_multimedia_contract_round_trip() {
+    let mut registry = Registry::new();
+    registry
+        .scheme(
+            "message.schema/v1",
+            &[],
+            "(import (rnrs)) '(record (title text) (files (list (one-of null media))))",
+        )
+        .unwrap();
+    let host = registry
+        .for_tenant_with_options(
+            "tenant",
+            parrot_scheme::HostOptions::default()
+                .with_protocol_profile(parrot_scheme::ProtocolProfile::PortableSExpr1),
+        )
+        .unwrap();
+    let shape = host
+        .scope(
+            &["message.schema/v1"],
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .invoke("message.schema/v1", Datum::Boolean(false))
+        .await
+        .unwrap();
+    let compiled = Arc::new(SchemeSchema::from_datum("message", 1, &shape).unwrap());
+    let mut schemas = SchemaRegistry::default();
+    let key = schemas
+        .register_validator(compiled.clone(), CompatibilityMode::Exact, vec![])
+        .unwrap();
+    schemas.freeze(&key).unwrap();
+    let image = OrchestrationValue::Media(MediaValue {
+        media_type: "image/png".into(),
+        uri: Some("media:image".into()),
+        bytes: None,
+        reference: None,
+        metadata: BTreeMap::new(),
+    });
+    let video = OrchestrationValue::Media(MediaValue {
+        media_type: "video/mp4".into(),
+        uri: None,
+        bytes: None,
+        reference: Some(parrot_orchestration_core::MediaReference {
+            namespace: "tenant".into(),
+            key: "clip".into(),
+        }),
+        metadata: BTreeMap::new(),
+    });
+    let message = OrchestrationValue::Map(BTreeMap::from([
+        ("title".into(), OrchestrationValue::text("media")),
+        (
+            "files".into(),
+            OrchestrationValue::List(vec![image, video, attachment(), OrchestrationValue::Null]),
+        ),
+    ]));
+    let encoded = parrot_scheme::render_portable_sexpr(&to_datum(&message).unwrap()).unwrap();
+    let replay = from_datum(&parrot_scheme::parse_portable_sexpr(&encoded).unwrap()).unwrap();
+    assert_eq!(message, replay);
+    schemas.validate(compiled.descriptor(), &replay).unwrap();
+}
 
 #[test]
 fn frozen_scheme_invoice_expression_replays_at_exact_window_end() {
