@@ -1,7 +1,7 @@
 use super::{
     codec, protocol,
     rpc::{self, Frame, Peer},
-    McpPeerHandler,
+    McpPeerHandler, McpSessionGuard,
 };
 use crate::{
     metering::Owner, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse,
@@ -66,8 +66,18 @@ struct Write {
     ack: Option<oneshot::Sender<()>>,
 }
 
-async fn writer(mut input: ChildStdin, mut queue: mpsc::Receiver<Write>, shared: Arc<Shared>) {
+async fn writer(
+    mut input: ChildStdin,
+    mut queue: mpsc::Receiver<Write>,
+    shared: Arc<Shared>,
+    peer: Arc<Peer>,
+) {
     while let Some(write) = queue.recv().await {
+        // A queued frame may have outlived its reservation. Check after
+        // dequeue and before touching the registration or child stdin.
+        if !matches!(timeout(LIMIT, peer.check()).await, Ok(Ok(()))) {
+            return;
+        }
         if let Some(id) = write.id {
             let mut state = shared.state.lock().unwrap();
             let Some(call) = state.calls.get_mut(&id) else {
@@ -234,7 +244,7 @@ impl JsonRpcStdioTransport {
         args: &[&str],
         handler: Option<Arc<dyn McpPeerHandler>>,
     ) -> Result<Self, McpError> {
-        Self::spawn_configured(program, args, handler, None).await
+        Self::spawn_configured(program, args, handler, None, None).await
     }
 
     /// Attach the shared budget before the child can send its first message.
@@ -244,7 +254,18 @@ impl JsonRpcStdioTransport {
         handler: Option<Arc<dyn McpPeerHandler>>,
         meter: McpSessionMeter,
     ) -> Result<Self, McpError> {
-        Self::spawn_configured(program, args, handler, Some(meter)).await
+        Self::spawn_configured(program, args, handler, Some(meter), None).await
+    }
+
+    /// Install authority checks before starting the subprocess and its workers.
+    pub async fn spawn_guarded(
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        handler: Option<Arc<dyn McpPeerHandler>>,
+        meter: McpSessionMeter,
+        guard: Arc<dyn McpSessionGuard>,
+    ) -> Result<Self, McpError> {
+        Self::spawn_configured(program, args, handler, Some(meter), Some(guard)).await
     }
 
     async fn spawn_configured(
@@ -252,8 +273,14 @@ impl JsonRpcStdioTransport {
         args: &[&str],
         handler: Option<Arc<dyn McpPeerHandler>>,
         meter: Option<McpSessionMeter>,
+        guard: Option<Arc<dyn McpSessionGuard>>,
     ) -> Result<Self, McpError> {
         Owner::session(&meter).charge(0, false)?;
+        let mut peer = Peer::default();
+        peer.handler = handler;
+        peer.guard = guard;
+        peer.check().await?;
+        let peer = Arc::new(peer);
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -275,14 +302,11 @@ impl JsonRpcStdioTransport {
         let (stop, stopped) = oneshot::channel();
         let shared = Arc::new(Shared {
             meter,
-            progress: handler.is_some(),
+            progress: peer.handler.is_some(),
             ..Default::default()
         });
-        let mut peer = Peer::default();
-        peer.handler = handler;
-        let peer = Arc::new(peer);
         let mut tasks = JoinSet::new();
-        tasks.spawn(writer(input, writes, shared.clone()));
+        tasks.spawn(writer(input, writes, shared.clone(), peer.clone()));
         tasks.spawn(reader(output, shared.clone(), incoming));
         tasks.spawn(callbacks(peer.clone(), events, queue.clone()));
         let monitor = shared.clone();

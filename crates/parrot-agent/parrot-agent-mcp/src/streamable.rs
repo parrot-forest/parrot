@@ -11,8 +11,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
-pub use rpc::McpPeerHandler;
 use rpc::{Call, Frame, Peer};
+pub use rpc::{McpPeerHandler, McpSessionGuard};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::RwLock, time::timeout};
@@ -67,6 +67,12 @@ impl StreamableHttpTransport {
 
     pub fn with_handler(mut self, handler: Arc<dyn McpPeerHandler>) -> Self {
         self.peer.handler = Some(handler);
+        self
+    }
+
+    /// Recheck authority for each outgoing exchange and inbound callback.
+    pub fn with_session_guard(mut self, guard: Arc<dyn McpSessionGuard>) -> Self {
+        self.peer.guard = Some(guard);
         self
     }
 
@@ -135,6 +141,7 @@ impl StreamableHttpTransport {
         binding: Option<&Binding>,
         body: Vec<u8>,
     ) -> Result<Response, McpError> {
+        self.peer.check().await?;
         self.builder(Method::POST, binding)
             .header("Content-Type", "application/json")
             .body(body)
@@ -252,6 +259,7 @@ impl StreamableHttpTransport {
             } else {
                 owner.charge(0, true)?;
             }
+            self.peer.check().await?;
             response = self
                 .builder(Method::GET, Some(binding))
                 .header("Last-Event-ID", id)
@@ -379,6 +387,7 @@ impl McpTransport for StreamableHttpTransport {
         if binding.id.is_some() {
             let owner = Owner::current(&self.meter);
             let status = timeout(self.limit, async {
+                self.peer.check().await?;
                 let response = self
                     .builder(Method::DELETE, Some(&binding))
                     .send()

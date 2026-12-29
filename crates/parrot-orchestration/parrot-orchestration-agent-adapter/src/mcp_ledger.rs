@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use parrot_agent_core::{UsageBudget, UsageTotals};
 use parrot_agent_mcp::{
     JsonRpcStdioTransport, McpError, McpNotification, McpPeerHandler, McpRequest, McpResponse,
-    McpSessionMeter, McpSessionRates, McpTransport, StreamableHttpTransport,
+    McpSessionGuard, McpSessionMeter, McpSessionRates, McpTransport, StreamableHttpTransport,
 };
 use parrot_orchestration_core::{
     EventKind, OrchestrationEvent, OrchestrationValue as Value, RunState,
@@ -367,11 +367,14 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
                 .map_err(|_| unknown(&record.operation_id))?;
         }
         let meter = self.meter(record.totals);
+        let owner = LedgerOwner::new(self.clone(), record);
+        let http = http
+            .with_session_guard(owner.clone())
+            .with_session_meter(meter.clone());
         Ok(LedgerTransport::new(
-            self.clone(),
-            record,
-            meter.clone(),
-            Box::new(http.with_session_meter(meter)),
+            owner,
+            meter,
+            Box::new(http),
             if billing {
                 Connection::BillingHttp
             } else {
@@ -390,12 +393,19 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
     ) -> Result<LedgerTransport<S>, DurableError> {
         let record = self.claim(expected).await?;
         let meter = self.meter(record.totals);
-        let transport = JsonRpcStdioTransport::spawn_metered(program, args, handler, meter.clone())
-            .await
-            .map_err(|_| unknown(&record.operation_id))?;
+        let operation = record.operation_id.clone();
+        let owner = LedgerOwner::new(self.clone(), record);
+        let transport = JsonRpcStdioTransport::spawn_guarded(
+            program,
+            args,
+            handler,
+            meter.clone(),
+            owner.clone(),
+        )
+        .await
+        .map_err(|_| unknown(&operation))?;
         Ok(LedgerTransport::new(
-            self.clone(),
-            record,
+            owner,
             meter,
             Box::new(transport),
             Connection::Stdio,
@@ -450,14 +460,44 @@ enum Connection {
 /// Use with McpSession. Explicit close waits for requests and freezes the
 /// meter. Dropping the transport intentionally leaves a reservation behind.
 pub struct LedgerTransport<S> {
-    ledger: Arc<McpSessionLedger<S>>,
+    owner: Arc<LedgerOwner<S>>,
     inner: Box<dyn McpTransport>,
     meter: McpSessionMeter,
+    closed: RwLock<bool>,
+    connection: Connection,
+}
+
+struct LedgerOwner<S> {
+    ledger: Arc<McpSessionLedger<S>>,
     base: UsageTotals,
     current: Mutex<McpAccountRecord>,
-    closed: RwLock<bool>,
     uncertain: AtomicBool,
-    connection: Connection,
+}
+
+impl<S> LedgerOwner<S> {
+    fn new(ledger: Arc<McpSessionLedger<S>>, record: McpAccountRecord) -> Arc<Self> {
+        Arc::new(Self {
+            ledger,
+            base: record.totals,
+            current: Mutex::new(record),
+            uncertain: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait]
+impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionGuard for LedgerOwner<S> {
+    async fn check(&self) -> Result<(), McpError> {
+        let current = self.current.lock().await;
+        if self.uncertain.load(Ordering::Acquire)
+            || !matches!(self.ledger.inspect().await, Ok(Some(record)) if record == *current)
+            || self.uncertain.load(Ordering::Acquire)
+        {
+            self.uncertain.store(true, Ordering::Release);
+            return Err(McpError::OutcomeUnknown);
+        }
+        Ok(())
+    }
 }
 
 struct Attempt<'a> {
@@ -475,46 +515,26 @@ impl Drop for Attempt<'_> {
 
 impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
     fn new(
-        ledger: Arc<McpSessionLedger<S>>,
-        record: McpAccountRecord,
+        owner: Arc<LedgerOwner<S>>,
         meter: McpSessionMeter,
         inner: Box<dyn McpTransport>,
         connection: Connection,
     ) -> Self {
         Self {
-            ledger,
+            owner,
             inner,
             meter,
-            base: record.totals,
-            current: Mutex::new(record),
             closed: RwLock::new(false),
-            uncertain: AtomicBool::new(false),
             connection,
         }
     }
 
-    async fn verify(&self) -> Result<(), McpError> {
-        let current = self.current.lock().await;
-        if self.uncertain.load(Ordering::Acquire)
-            || self
-                .ledger
-                .inspect()
-                .await
-                .map_err(|_| McpError::OutcomeUnknown)?
-                .as_ref()
-                != Some(&*current)
-        {
-            return Err(McpError::OutcomeUnknown);
-        }
-        Ok(())
-    }
-
     async fn flush(&self, finish: bool) -> Result<(), McpError> {
-        let mut current = self.current.lock().await;
+        let mut current = self.owner.current.lock().await;
         let mut next = current.clone();
-        let mut totals = self.base;
+        let mut totals = self.owner.base;
         totals
-            .accumulate(self.ledger.account.budget, self.meter.totals())
+            .accumulate(self.owner.ledger.account.budget, self.meter.totals())
             .map_err(|_| McpError::OutcomeUnknown)?;
         next.totals = totals;
         if finish {
@@ -526,6 +546,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
         }
         if next == *current {
             if self
+                .owner
                 .ledger
                 .inspect()
                 .await
@@ -541,7 +562,8 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
             .revision
             .checked_add(1)
             .ok_or(McpError::OutcomeUnknown)?;
-        self.ledger
+        self.owner
+            .ledger
             .commit(&next)
             .await
             .map_err(|_| McpError::OutcomeUnknown)?;
@@ -557,9 +579,9 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
         if *closed {
             return Err(McpError::NotInitialized);
         }
-        self.verify().await?;
+        self.owner.check().await?;
         let mut attempt = Attempt {
-            uncertain: &self.uncertain,
+            uncertain: &self.owner.uncertain,
             done: false,
         };
         let result = work.await;
@@ -586,7 +608,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpTransport for LedgerT
     async fn close(&self) -> Result<(), McpError> {
         let mut closed = self.closed.write().await;
         if *closed {
-            return if self.current.lock().await.status == McpAccountStatus::Reserved {
+            return if self.owner.current.lock().await.status == McpAccountStatus::Reserved {
                 Err(McpError::OutcomeUnknown)
             } else {
                 Ok(())
@@ -595,7 +617,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpTransport for LedgerT
         *closed = true;
         // HTTP close can send DELETE. A stale or uncertain owner must not
         // touch a remote session. Always reap a locally owned stdio child.
-        let result = if self.connection == Connection::Stdio || self.verify().await.is_ok() {
+        let result = if self.connection == Connection::Stdio || self.owner.check().await.is_ok() {
             self.inner.close().await
         } else {
             Err(McpError::OutcomeUnknown)
@@ -603,7 +625,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpTransport for LedgerT
         self.meter.seal();
         let settled = self.connection != Connection::BillingHttp
             && result.is_ok()
-            && !self.uncertain.load(Ordering::Acquire);
+            && !self.owner.uncertain.load(Ordering::Acquire);
         self.flush(settled).await?;
         if settled {
             Ok(())

@@ -4,6 +4,8 @@
 mod dispatch;
 #[path = "settlement/handoff.rs"]
 mod handoff;
+#[path = "settlement/inflight.rs"]
+mod inflight;
 
 use parrot_agent_core::{UsageBudget, UsageTotals};
 use parrot_agent_provider_api::{ProviderError, Usage};

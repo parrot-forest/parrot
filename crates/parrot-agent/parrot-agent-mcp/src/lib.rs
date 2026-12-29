@@ -22,7 +22,9 @@ use tokio::time::{sleep, Duration};
 mod metering;
 pub use metering::{McpSessionMeter, McpSessionRates};
 mod streamable;
-pub use streamable::{JsonRpcStdioTransport, McpPeerHandler, StreamableHttpTransport};
+pub use streamable::{
+    JsonRpcStdioTransport, McpPeerHandler, McpSessionGuard, StreamableHttpTransport,
+};
 
 // Count encoded payloads, including SSE framing and stdio line terminators.
 // Call reservations belong to the session, separate from transport bytes.

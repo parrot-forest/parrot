@@ -21,9 +21,18 @@ pub trait McpPeerHandler: Send + Sync {
     }
 }
 
+/// Check authority before each protocol write and peer callback, including
+/// work triggered by a prior request. The gateway must also fence the writer
+/// at the point of effect. This check cannot revoke bytes already in flight.
+#[async_trait]
+pub trait McpSessionGuard: Send + Sync {
+    async fn check(&self) -> Result<(), McpError>;
+}
+
 #[derive(Default)]
 pub(super) struct Peer {
     pub handler: Option<Arc<dyn McpPeerHandler>>,
+    pub guard: Option<Arc<dyn McpSessionGuard>>,
     next: AtomicU64,
     seen: Mutex<HashSet<String>>,
 }
@@ -177,6 +186,13 @@ pub(super) fn admit(
 }
 
 impl Peer {
+    pub async fn check(&self) -> Result<(), McpError> {
+        if let Some(guard) = &self.guard {
+            guard.check().await?;
+        }
+        Ok(())
+    }
+
     pub fn reset(&self) {
         self.seen.lock().unwrap().clear();
     }
@@ -219,6 +235,7 @@ impl Peer {
         let Frame::Incoming { id, method, params } = frame else {
             return Err(protocol("unexpected reply"));
         };
+        self.check().await?;
         let Some(id) = id else {
             if !method.starts_with("notifications/") {
                 return Err(protocol("invalid MCP notification"));
