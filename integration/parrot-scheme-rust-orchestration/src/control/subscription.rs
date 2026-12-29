@@ -10,6 +10,8 @@ use parrot_orchestration_scheme_adapter::{
 };
 use parrot_scheme::{Host, HostOptions, ProtocolProfile};
 
+#[cfg(all(feature = "postgres-contracts", unix))]
+mod archive;
 #[cfg(feature = "postgres-contracts")]
 mod handoff;
 
@@ -24,6 +26,7 @@ struct FaultStore {
     ambiguous_at: AtomicUsize,
     writes: AtomicUsize,
     damage: AtomicUsize,
+    truncate_on_commit: Option<Arc<Feed>>,
 }
 
 #[async_trait]
@@ -60,6 +63,9 @@ impl AtomicDurableStore for FaultStore {
         let revision = request.checkpoint.checkpoint_version;
         self.store.commit(request).await?;
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if let Some(feed) = &self.truncate_on_commit {
+            feed.length.store(0, Ordering::SeqCst);
+        }
         if revision == self.ambiguous_at.load(Ordering::SeqCst) as u64 {
             return Err(DurableError::Unknown {
                 operation_id: "cursor".into(),
@@ -108,6 +114,47 @@ impl OrchestrationControlPlane for Feed {
             })
             .collect())
     }
+}
+
+#[tokio::test]
+async fn subscription_reconciles_source_loss_during_poll_and_ack() {
+    let feed = Arc::new(Feed::default());
+    let store = Arc::new(FaultStore {
+        truncate_on_commit: Some(feed.clone()),
+        ..Default::default()
+    });
+    let (_host, ctx) = subscriber(feed_control(feed.clone()), store.clone(), "audit", "shop");
+    let poll = args(r#"("42" 0)"#);
+    feed.length.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        ctx.invoke(POLL, poll.clone()).await,
+        Err(Error::OutcomeUnknown)
+    ));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+    feed.length.store(2, Ordering::SeqCst);
+    let batch = ctx.invoke(READ, poll.clone()).await.unwrap();
+    assert_eq!(unpack(&batch).1, args(r#"("event-0" "NodeCompleted")"#));
+    assert_eq!(ctx.invoke(READ, poll.clone()).await.unwrap(), batch);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        ctx.invoke(ACK, ack(&batch)).await,
+        Err(Error::OutcomeUnknown)
+    ));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 2);
+    feed.length.store(2, Ordering::SeqCst);
+    assert_eq!(
+        ctx.invoke(CONFIRM, ack(&batch)).await.unwrap(),
+        Datum::Boolean(true)
+    );
+    assert_eq!(store.writes.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        ctx.invoke(POLL, poll.clone()).await,
+        Err(Error::OutcomeUnknown)
+    ));
+    feed.length.store(2, Ordering::SeqCst);
+    let next = ctx.invoke(READ, poll).await.unwrap();
+    assert_eq!(unpack(&next).1, args(r#"("event-1" "NodeCompleted")"#));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

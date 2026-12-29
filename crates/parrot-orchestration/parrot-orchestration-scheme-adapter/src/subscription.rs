@@ -319,7 +319,16 @@ impl<S: AtomicDurableStore + CheckpointStore + 'static> SchemeEventSubscription<
             };
             ctx.remaining()?;
             if self.commit(&key, rev, &cursor).await? {
-                ctx.remaining()?;
+                // The cursor and source can live in different stores. While
+                // committing we may have lost access to the source. Recheck
+                // the issued batch or the new ack anchor before replying.
+                ctx.remaining().map_err(|_| Error::OutcomeUnknown)?;
+                let count = cursor.pending.as_ref().map_or(0, |batch| batch.count);
+                cursor
+                    .read(control, ctx, run, count)
+                    .await
+                    .map_err(|_| Error::OutcomeUnknown)?;
+                ctx.remaining().map_err(|_| Error::OutcomeUnknown)?;
                 return Ok(result);
             }
             // A competing reader or acknowledger advanced the same cursor.
