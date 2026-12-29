@@ -677,6 +677,9 @@ impl PostgresWorkflowStore {
             };
             let id = &wait.key;
             match active.node.kind.as_str() {
+                _ if self.store.passive(active) => {
+                    self.store.cancel_passive_wait(tx, active, command).await?
+                }
                 TIMER | WAIT_EVENT => self.store.cancel_passive_wait(tx, active, command).await?,
                 HUMAN_TASK => {
                     self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {

@@ -6,7 +6,7 @@ use parrot_orchestration_runtime::{ActiveNode, ActiveNodeOutcome};
 use parrot_workflow_core::{TIMER, WAIT_EVENT};
 use sha2::{Digest, Sha256};
 
-fn identity(active: &ActiveNode, command: &str) -> Result<String, DurableError> {
+fn identity(active: &ActiveNode, command: &str, passive: bool) -> Result<String, DurableError> {
     let ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
         return Err(DurableError::Conflict);
     };
@@ -17,6 +17,7 @@ fn identity(active: &ActiveNode, command: &str) -> Result<String, DurableError> 
     }
     match node.kind.as_str() {
         TIMER if wait.key == format!("{}:timer:{}", ctx.run_id, node.id) => {}
+        _ if passive && !wait.key.trim().is_empty() => {}
         WAIT_EVENT => {
             let prefix = format!("{}:", node.id);
             let route = wait
@@ -59,7 +60,14 @@ impl PostgresAtomicDurableStore {
     ) -> Result<(), DurableError> {
         let ns = &self.namespace;
         let ctx = &active.context;
-        let op = identity(active, command)?;
+        let passive = self.passive(active);
+        let op = identity(active, command, passive)?;
+        if passive {
+            let ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
+                return Err(DurableError::Conflict);
+            };
+            self.stage_wake(tx, active, &wait.key, true).await?;
+        }
         let inserted = sqlx::query(
             "insert into orchestration_workflow_receipts
             (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
@@ -96,7 +104,7 @@ impl PostgresAtomicDurableStore {
             if count != 1 {
                 return Err(DurableError::Conflict);
             }
-        } else {
+        } else if active.node.kind == WAIT_EVENT {
             sqlx::query("update orchestration_inbox set receipt=null,expires=0,consumer=null
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and consumer=$4 and not consumed")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id)
@@ -110,7 +118,7 @@ impl PostgresAtomicDurableStore {
         &self,
         active: &ActiveNode,
     ) -> Result<bool, DurableError> {
-        if !matches!(active.node.kind.as_str(), TIMER | WAIT_EVENT)
+        if (!matches!(active.node.kind.as_str(), TIMER | WAIT_EVENT) && !self.passive(active))
             || !matches!(active.outcome, ActiveNodeOutcome::Waiting { .. })
         {
             return Ok(false);
@@ -135,7 +143,9 @@ impl PostgresAtomicDurableStore {
         let Some((command, op, body)) = row else {
             return Ok(false);
         };
-        if op != Some(identity(active, &command)?) || body.as_deref() != Some(command.as_bytes()) {
+        if op != Some(identity(active, &command, self.passive(active))?)
+            || body.as_deref() != Some(command.as_bytes())
+        {
             return Err(DurableError::Conflict);
         }
         Ok(true)

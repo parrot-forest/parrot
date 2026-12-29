@@ -51,7 +51,8 @@ mod start_queue;
 mod supervisor;
 pub use start_queue::{StartState, StartTicket};
 pub use supervisor::{
-    PostgresRunSupervisor, RecoveryReport, RecoveryStatus, RetentionChange, SupervisorPolicy,
+    ApplicationWaitPolicy, PostgresRunSupervisor, RecoveryReport, RecoveryStatus, RetentionChange,
+    SupervisorPolicy,
 };
 mod worker;
 pub use worker::{
@@ -103,6 +104,12 @@ create table if not exists orchestration_feed_acks (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   consumer text not null, sequence bigint not null check(sequence>0),
   primary key(application_id,runtime_id,tenant_id,run_id,consumer)
+);
+create table if not exists orchestration_application_wakes (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  step_id text not null, attempt bigint not null check(attempt>0), operation_id text not null,
+  passive boolean not null, notified boolean not null,
+  primary key(application_id,runtime_id,tenant_id,run_id,step_id,attempt)
 );
 create table if not exists orchestration_workflow_records (
   application_id text not null, runtime_id text not null, tenant_id text not null,
@@ -354,6 +361,7 @@ $upgrade$;
 /// Transactional PostgreSQL durable backend.
 #[derive(Clone)]
 pub struct PostgresAtomicDurableStore {
+    waits: supervisor::applications::WaitRoutes,
     pool: PgPool,
     namespace: DurableNamespace,
     control: Option<parrot_orchestration_runtime::CancellationHandle>,
@@ -375,6 +383,7 @@ impl PostgresAtomicDurableStore {
     /// runs.  A non-empty value is an admission guard for single-run workers.
     pub fn new(pool: PgPool, namespace: DurableNamespace) -> Self {
         Self {
+            waits: Default::default(),
             pool,
             namespace,
             control: None,

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "application_wait.rs"]
+mod application_wait;
 use parrot_orchestration_core::{
     BudgetSnapshot, ExecutionProfile, FlowDefinition, NodeSpec, SchemaDescriptor, SchemaKind,
 };
