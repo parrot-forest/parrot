@@ -67,7 +67,8 @@ pub struct ProviderAttempt {
     pub input_floor: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderBill {
     pub key: ProviderAttemptKey,
     pub receipt: String,

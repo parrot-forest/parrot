@@ -6,6 +6,8 @@
 pub mod mcp_fact;
 pub mod mcp_ledger;
 mod recovery;
+#[cfg(feature = "receipt-http")]
+pub mod settlement;
 #[cfg(feature = "postgres")]
 mod worker;
 

@@ -61,6 +61,8 @@ pub struct McpAccountRecord {
 
 /// Returned only after the authority has fenced the old connection and
 /// authenticated the original billing receipt. No bearer material is persisted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpSettlement {
     pub operation_id: String,
     pub binding: [u8; 32],

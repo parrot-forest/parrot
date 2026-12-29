@@ -5,6 +5,9 @@ use parrot_orchestration_durable::postgres::{
     SignedExternalReceipt as Signed,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
+#[cfg(feature = "receipt-http")]
+#[path = "signed/http.rs"]
+mod http;
 use std::{
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},

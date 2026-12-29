@@ -35,11 +35,15 @@ mod node_queue;
 mod operation_receipts;
 pub use inbox::PostgresExternalEventInbox;
 #[cfg(feature = "receipt-http")]
-pub use operation_receipts::HttpOperationReceiptLookup;
+pub use operation_receipts::{HttpExternalReceiptLookup, HttpOperationReceiptLookup};
+#[cfg(feature = "receipt-http")]
+mod receipt_http;
 pub use operation_receipts::{
     OperationFact, OperationReceiptKey, OperationReceiptLookup, OperationReceiptQuery,
     OperationStatement, PostgresOperationReceipts, SignedOperationFact,
 };
+#[cfg(feature = "receipt-http")]
+pub use receipt_http::ReceiptHttpClient;
 mod workflow;
 pub use workflow::external::signed::{
     ExternalReceiptKeys, ExternalReceiptLookup, ExternalReceiptQuery, ExternalReceiptRole,

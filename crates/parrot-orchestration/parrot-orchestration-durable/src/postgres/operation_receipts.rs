@@ -13,7 +13,7 @@ pub use lookup::{OperationReceiptLookup, OperationReceiptQuery};
 mod http;
 pub(super) use authority::check_expiry;
 #[cfg(feature = "receipt-http")]
-pub use http::HttpOperationReceiptLookup;
+pub use http::{HttpExternalReceiptLookup, HttpOperationReceiptLookup};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationReceiptKey {
