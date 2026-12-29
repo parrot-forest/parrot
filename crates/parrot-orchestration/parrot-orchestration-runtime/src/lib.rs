@@ -11,7 +11,8 @@ extern crate tokio_orchestration as tokio;
 
 mod authority;
 pub use authority::{
-    AuthorityError, CapabilityAuthority, MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
+    AuthorityError, CapabilityAuthority, EventWritePolicy, MemoryCapabilityAuthority, PolicyScope,
+    PolicySnapshot,
 };
 mod command_journal;
 mod concurrency;
@@ -1281,7 +1282,20 @@ impl DurableNamespace {
 /// Implementors must override `append_batch_if`: the default read-then-write
 /// implementation cannot arbitrate concurrent writers. Identical event replays
 /// may succeed, but a stale batch with any new event must fail with Conflict.
-pub trait AtomicEventStore: EventStore {}
+#[async_trait]
+pub trait AtomicEventStore: EventStore {
+    /// Serialize this CAS with policy publication, including revocation.
+    /// Unsupported stores must not emulate this with a separate lookup.
+    async fn append_batch_if_authorized(
+        &self,
+        _run_id: &str,
+        _expected_sequence: u64,
+        _events: Vec<OrchestrationEvent>,
+        _policy: &EventWritePolicy<'_>,
+    ) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
+    }
+}
 
 impl AtomicEventStore for MemoryEventStore {}
 impl AtomicEventStore for MemoryAtomicDurableStore {}

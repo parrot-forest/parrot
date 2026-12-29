@@ -18,6 +18,21 @@ impl PostgresCapabilityAuthority {
         Self { pool }
     }
 
+    async fn begin(&self) -> Result<Tx<'static>> {
+        // The advisory lock may wait for a publication. The subsequent
+        // SELECT must see that commit even on repeatable-read pools.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AuthorityError::Unavailable)?;
+        Ok(tx)
+    }
+
     pub(super) async fn read_locked(
         tx: &mut Tx<'_>,
         scope: &PolicyScope,
@@ -71,11 +86,7 @@ impl PostgresCapabilityAuthority {
         if let Some(p) = &policy {
             scope.validate_policy(p)?;
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AuthorityError::Unavailable)?;
+        let mut tx = self.begin().await?;
         let current = Self::read_locked(&mut tx, scope, true).await?;
         if current.as_ref().map_or(0, |p| p.revision) != expected
             || policy.is_none() && current.as_ref().is_none_or(|p| p.policy.is_none())
@@ -106,14 +117,45 @@ impl PostgresCapabilityAuthority {
 
 #[async_trait]
 impl CapabilityAuthority for PostgresCapabilityAuthority {
+    fn requires_atomic_event_policy(&self) -> bool {
+        true
+    }
+
     async fn current(&self, scope: &PolicyScope) -> Result<Option<PolicySnapshot>> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| AuthorityError::Unavailable)?;
+        let mut tx = self.begin().await?;
         let result = Self::read_locked(&mut tx, scope, false).await?;
         tx.commit().await.map_err(|_| AuthorityError::Unavailable)?;
         Ok(result)
+    }
+}
+
+impl PostgresAtomicDurableStore {
+    pub(super) async fn check_event_policy(
+        &self,
+        tx: &mut Tx<'_>,
+        policy: &parrot_orchestration_runtime::EventWritePolicy<'_>,
+    ) -> std::result::Result<(), DurableError> {
+        let scope = policy.scope;
+        if scope.application != self.namespace.application_id
+            || scope.runtime != self.namespace.runtime_id
+            || scope.tenant != self.namespace.tenant_id
+        {
+            return Err(DurableError::Fenced);
+        }
+        // lock_run selected READ COMMITTED. After waiting for a publisher
+        // the next statement sees its revision. Keep the shared lock to commit.
+        let snapshot = PostgresCapabilityAuthority::read_locked(tx, scope, false)
+            .await
+            .map_err(|_| DurableError::Fenced)?
+            .ok_or(DurableError::Fenced)?;
+        let now = sqlx::query_scalar::<_, i64>(
+            "select floor(extract(epoch from clock_timestamp())*1000)::bigint",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(sql_error)?;
+        policy
+            .check(&snapshot, db_u64(now, "policy time")?)
+            .map_err(|_| DurableError::Fenced)
     }
 }

@@ -85,6 +85,48 @@ impl PolicySnapshot {
 pub trait CapabilityAuthority: Send + Sync {
     /// Ok(None) means never provisioned. Lookup failures must return an error.
     async fn current(&self, scope: &PolicyScope) -> Result<Option<PolicySnapshot>, AuthorityError>;
+
+    /// Require the journal to serialize authorized appends with policy changes.
+    /// An authority decorator must preserve this requirement.
+    fn requires_atomic_event_policy(&self) -> bool {
+        false
+    }
+}
+
+/// Host-supplied requirements for one event CAS. The store verifies the
+/// pinned scope, grant and time under the same transaction as the append.
+pub struct EventWritePolicy<'a> {
+    pub scope: &'a PolicyScope,
+    pub revision: u64,
+    pub capabilities: &'a CapabilitySet,
+    pub capability: &'a str,
+    pub resource: &'a str,
+    pub operations: &'a [&'a str],
+    pub deadline_unix_ms: Option<u64>,
+}
+
+impl EventWritePolicy<'_> {
+    pub fn check(&self, current: &PolicySnapshot, now: u64) -> Result<(), AuthorityError> {
+        if self.revision != current.revision
+            || self.operations.is_empty()
+            || self.deadline_unix_ms.is_some_and(|limit| now >= limit)
+        {
+            return Err(AuthorityError::Denied);
+        }
+        current.check(self.scope, self.capabilities)?;
+        for operation in self.operations {
+            self.capabilities
+                .require_scoped(
+                    &self.scope.tenant,
+                    self.capability,
+                    self.resource,
+                    operation,
+                    now,
+                )
+                .map_err(|_| AuthorityError::Denied)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

@@ -1337,13 +1337,25 @@ impl CheckpointStore for PostgresAtomicDurableStore {
     }
 }
 
-impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableStore {}
+#[async_trait]
+impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableStore {
+    async fn append_batch_if_authorized(
+        &self,
+        run_id: &str,
+        expected_sequence: u64,
+        events: Vec<OrchestrationEvent>,
+        policy: &parrot_orchestration_runtime::EventWritePolicy<'_>,
+    ) -> Result<(), DurableError> {
+        self.append_events(run_id, Some(expected_sequence), events, Some(policy))
+            .await
+    }
+}
 
 #[async_trait]
 impl EventStore for PostgresAtomicDurableStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         let run_id = event.run_id.clone();
-        self.append_events(&run_id, None, vec![event]).await
+        self.append_events(&run_id, None, vec![event], None).await
     }
 
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
@@ -1432,7 +1444,7 @@ impl EventStore for PostgresAtomicDurableStore {
         expected_sequence: u64,
         events: Vec<OrchestrationEvent>,
     ) -> Result<(), DurableError> {
-        self.append_events(run_id, Some(expected_sequence), events)
+        self.append_events(run_id, Some(expected_sequence), events, None)
             .await
     }
 }
@@ -1443,6 +1455,7 @@ impl PostgresAtomicDurableStore {
         run_id: &str,
         expected_sequence: Option<u64>,
         events: Vec<OrchestrationEvent>,
+        policy: Option<&parrot_orchestration_runtime::EventWritePolicy<'_>>,
     ) -> Result<(), DurableError> {
         self.check_run(run_id)?;
         // Inbox proofs can enter the log only through an authenticated
@@ -1547,6 +1560,9 @@ impl PostgresAtomicDurableStore {
             .map_err(sql_error)?;
         }
         self.publish_feed(&mut tx, &batch).await?;
+        if let Some(policy) = policy {
+            self.check_event_policy(&mut tx, policy).await?;
+        }
         self.finish_write(tx, "append", run_id, expected_sequence)
             .await
     }

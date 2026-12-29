@@ -6,7 +6,9 @@ use parrot_orchestration_durable::service::{
     DurableServiceRequest, DurableServiceResponse, DurableServiceValue as Value,
     DURABLE_SERVICE_PROTOCOL_VERSION,
 };
-use parrot_orchestration_runtime::{CapabilityAuthority, DurableNamespace, PolicyScope};
+use parrot_orchestration_runtime::{
+    CapabilityAuthority, DurableNamespace, EventWritePolicy, PolicyScope,
+};
 use std::{sync::Arc, time::Duration};
 
 mod route;
@@ -67,6 +69,8 @@ impl SchemeContinuationService {
     /// The resource is the procedure name. Operations are read, create,
     /// resolve and cancel under the capability "scheme.continuation".
     /// Trusted host callbacks additionally require dispatch or reconcile.
+    /// A transactional authority requires a compatible atomic journal in
+    /// the same policy domain. Unsupported journals reject protected writes.
     pub fn with_live_authority(
         mut self,
         authority: Arc<dyn CapabilityAuthority>,
@@ -99,6 +103,29 @@ impl SchemeContinuationService {
             capabilities,
         });
         Ok(self)
+    }
+
+    fn write_policy<'a>(
+        &'a self,
+        operations: &'a [&'a str],
+        check_deadline: bool,
+    ) -> Option<EventWritePolicy<'a>> {
+        let live = self.live.as_ref()?;
+        live.authority
+            .requires_atomic_event_policy()
+            .then_some(EventWritePolicy {
+                scope: &live.scope,
+                revision: live.revision,
+                capabilities: &live.capabilities,
+                capability: "scheme.continuation",
+                resource: &self.expected.procedure,
+                operations,
+                deadline_unix_ms: if check_deadline {
+                    self.expected.deadline_unix_ms
+                } else {
+                    None
+                },
+            })
     }
 
     async fn authorize(&self, operation: &str) -> Result<(), ServiceError> {
@@ -194,9 +221,13 @@ impl SchemeContinuationService {
         {
             return Err(ServiceError::Fenced);
         }
+        let operations = ["read", operation];
+        let policy = self.write_policy(
+            &operations,
+            sequence == 0 || matches!(proposed.state, State::Completed { .. }),
+        );
         self.journal
-            .events
-            .append_batch_if(&self.stream, sequence, events)
+            .write_batch(&self.stream, sequence, events, policy)
             .await?;
         // A successful append cannot be undone by revocation during storage I/O.
         if self.authorize(operation).await.is_err() {

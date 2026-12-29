@@ -52,6 +52,31 @@ terminal record before replay into a new VM. A pending record alone does
 not authorize a second business effect. Production CA, key custody and
 business reconciliation require separate deployment tests.
 
+### PostgreSQL policy and journal
+
+Set `PARROT_ORCHESTRATION_DATABASE_URL` to a disposable PostgreSQL database.
+The test account must be able to migrate the schema, append policy revisions
+and observe locks held by its other sessions. The tests write data and use
+unique application IDs. Run from the repository root.
+
+```sh
+cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts live::mtls::policy -- --nocapture
+```
+
+Use `PostgresCapabilityAuthority` and `PostgresAtomicDurableStore` in the
+same database, schema and policy domain. Never route either one to a stale
+replica. A transactional authority requires the journal to implement
+`AtomicEventStore::append_batch_if_authorized`. A wrapper must preserve the
+authority's `requires_atomic_event_policy` requirement. The raw journal is
+trusted host storage. Expose only the scoped service to clients.
+
+The service checks permissions before doing work. At commit the database
+rechecks the policy revision, required operations, grant expiry and applicable
+deadline after writing the feed. A revocation that won the policy lock rolls
+back the transaction. An already dispatched business effect still requires
+reconciliation under its original operation ID. Memory and file tests with
+external authorization only check before and after I/O.
+
 ## Process handoff
 
 ```sh

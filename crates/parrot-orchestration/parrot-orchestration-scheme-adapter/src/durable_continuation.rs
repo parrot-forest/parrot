@@ -4,7 +4,9 @@ use super::{
 };
 use async_trait::async_trait;
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue};
-use parrot_orchestration_runtime::{AtomicEventStore, DurableError, DurableNamespace};
+use parrot_orchestration_runtime::{
+    AtomicEventStore, DurableError, DurableNamespace, EventWritePolicy,
+};
 use std::sync::Arc;
 
 #[cfg(feature = "durable-service")]
@@ -58,6 +60,30 @@ impl DurableSchemeContinuationStore {
     }
 
     async fn append(&self, record: &Record) -> Result<(), Error> {
+        self.append_with_policy(record, None).await
+    }
+
+    async fn write_batch(
+        &self,
+        stream: &str,
+        sequence: u64,
+        events: Vec<OrchestrationEvent>,
+        policy: Option<EventWritePolicy<'_>>,
+    ) -> Result<(), DurableError> {
+        if let Some(policy) = policy {
+            self.events
+                .append_batch_if_authorized(stream, sequence, events, &policy)
+                .await
+        } else {
+            self.events.append_batch_if(stream, sequence, events).await
+        }
+    }
+
+    async fn append_with_policy(
+        &self,
+        record: &Record,
+        policy: Option<EventWritePolicy<'_>>,
+    ) -> Result<(), Error> {
         let id = &record.continuation_id;
         let stream = self.stream(id)?;
         let payload = serde_json::to_string(record).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -80,8 +106,7 @@ impl DurableSchemeContinuationStore {
         };
         let expected = record.version - 1;
         match self
-            .events
-            .append_batch_if(&stream, expected, vec![event])
+            .write_batch(&stream, expected, vec![event], policy)
             .await
         {
             Ok(()) => Ok(()),

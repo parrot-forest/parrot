@@ -9,6 +9,8 @@ use parrot_orchestration_durable::service::{
 use parrot_orchestration_runtime::CancellationHandle;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use tokio::sync::Notify;
+#[cfg(feature = "postgres-contracts")]
+mod policy;
 mod restart_tls;
 
 struct Ca {

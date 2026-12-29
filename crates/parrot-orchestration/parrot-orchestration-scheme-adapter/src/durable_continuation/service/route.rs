@@ -139,7 +139,10 @@ impl SchemeContinuationService {
         }
         // Do not add another storage read between the live check and the CAS.
         let next = latest.resolved(state)?;
-        self.journal.append(&next).await?;
+        let operations = ["read", "resolve", action];
+        self.journal
+            .append_with_policy(&next, self.write_policy(&operations, true))
+            .await?;
         self.check_grants(action).await?;
         Ok(next)
     }
@@ -230,8 +233,12 @@ impl SchemeContinuationService {
         let stream = claim.run_id.clone();
         match self
             .journal
-            .events
-            .append_batch_if(&stream, 0, vec![claim])
+            .write_batch(
+                &stream,
+                0,
+                vec![claim],
+                self.write_policy(&["read", "resolve", "dispatch"], true),
+            )
             .await
         {
             Ok(()) => (),
@@ -303,8 +310,12 @@ impl SchemeContinuationService {
             service.authorize("create").await.map_err(|_| fenced())?;
             route.pending.validate_create()?;
             match journal
-                .events
-                .append_batch_if(&stream, 0, vec![event])
+                .write_batch(
+                    &stream,
+                    0,
+                    vec![event],
+                    service.write_policy(&["read", "create"], true),
+                )
                 .await
             {
                 Ok(()) => {
