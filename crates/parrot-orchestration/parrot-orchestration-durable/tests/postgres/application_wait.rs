@@ -71,6 +71,127 @@ async fn wake_count(db: &PostgresAtomicDurableStore) -> i64 {
 }
 
 #[tokio::test]
+async fn shared_wait_key_survives_takeover_and_step_resolution() {
+    let Some(db) = store().await else { return };
+    let mut graph = runtime(&db).flow().clone();
+    let mut second = graph.nodes[0].clone();
+    second.kind = "second".into();
+    second.id = "step-b".into();
+    graph.nodes.push(second);
+    let first = Arc::new(Inventory::default());
+    let last = Arc::new(Inventory::default());
+    let build = |pool, owner| {
+        let rt = InlineRuntime::new(
+            &db.namespace().application_id,
+            "runtime",
+            graph.clone(),
+            NodeRegistry::default()
+                .with_executor("work", first.clone())
+                .with_executor("second", last.clone()),
+        )
+        .unwrap();
+        PostgresRunSupervisor::new(
+            pool,
+            "tenant-a",
+            rt,
+            SupervisorPolicy {
+                parallel: true,
+                ..policy(owner)
+            },
+        )
+        .unwrap()
+        .with_application_wait("work", "1", ApplicationWaitPolicy::Receipt)
+        .unwrap()
+        .with_application_wait("second", "1", ApplicationWaitPolicy::Receipt)
+        .unwrap()
+    };
+    let stop = CancellationHandle::new();
+    let result = build(db.pool().clone(), "origin")
+        .start(
+            "run-1",
+            OrchestrationValue::Null,
+            BudgetSnapshot {
+                max_concurrency: 2,
+                ..BudgetSnapshot::new(10, 30000)
+            },
+            context(),
+            &stop,
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{result:?}"
+    );
+    let initial = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(initial.active_nodes.len(), 2);
+    assert_eq!(wake_count(&db).await, 2);
+    let independent = PgPoolOptions::new()
+        .max_connections(6)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let mut reader = build(independent, "receiver");
+    let rev = initial.checkpoint_version;
+    let ctx = &initial.active_nodes[1].context;
+    assert_eq!(ctx.node_id, "step-b");
+    last.ready.store(true, Ordering::SeqCst);
+    let denied = reader
+        .resolve(
+            "run-1",
+            rev,
+            "stock".into(),
+            OrchestrationValue::text("in stock"),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            denied,
+            RecoveryStatus::Runtime(RuntimeError::InvalidInput(_))
+        ),
+        "{denied:?}"
+    );
+    assert_eq!(db.load("run-1").await.unwrap(), Some(initial.clone()));
+    reader
+        .notify_application_wait("run-1", rev, &ctx.step_id, ctx.attempt, "stock")
+        .await
+        .unwrap();
+    let reports = reader.recover_page(&stop).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    let partial = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(
+        partial.state.updated_by.as_deref(),
+        Some("step-b"),
+        "{reports:?}"
+    );
+    assert_eq!(partial.active_nodes.len(), 1);
+    assert_eq!(partial.active_nodes[0].node.id, "step");
+    assert_eq!(wake_count(&db).await, 1);
+    first.ready.store(true, Ordering::SeqCst);
+    let resolution = parrot_orchestration_runtime::StepResolution {
+        step_id: partial.active_nodes[0].context.step_id.clone(),
+        operation_id: "stock".into(),
+        output: OrchestrationValue::text("in stock"),
+    };
+    let stale = reader
+        .resolve_step("run-1", rev, resolution.clone(), &stop)
+        .await;
+    assert!(!matches!(stale, RecoveryStatus::Completed(_)));
+    assert_eq!(db.load("run-1").await.unwrap(), Some(partial.clone()));
+    let result = reader
+        .resolve_step("run-1", partial.checkpoint_version, resolution, &stop)
+        .await;
+    assert!(matches!(result, RecoveryStatus::Completed(_)), "{result:?}");
+    assert_eq!(wake_count(&db).await, 0);
+    assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(last.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn migration_pins_legacy_wait_and_preserves_existing_notification() {
     let Some(db) = store().await else { return };
     let node = Arc::new(Inventory::default());

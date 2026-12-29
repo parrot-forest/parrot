@@ -151,9 +151,24 @@ pub enum ResolutionProof {
     },
 }
 
+/// A verified result for one active step. Copy both identifiers from the
+/// same checkpoint entry, especially when parallel waits share a key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepResolution {
+    pub step_id: String,
+    pub operation_id: String,
+    pub output: OrchestrationValue,
+}
+
 enum ResolutionRequest {
-    Output(OrchestrationValue),
-    Receipt(ResolutionProof),
+    Output {
+        step_id: Option<String>,
+        value: OrchestrationValue,
+    },
+    Receipt {
+        step_id: String,
+        proof: ResolutionProof,
+    },
 }
 
 /// Evidence of an external input reserved by this exact execution attempt.
@@ -622,6 +637,42 @@ impl CheckpointStatus {
 }
 
 impl RunCheckpoint {
+    fn resolution_index(&self, operation: &str, step: Option<&str>) -> Result<usize, RuntimeError> {
+        let mut matches = self.active_nodes.iter().enumerate().filter(|(_, active)| {
+            if step.is_some_and(|id| active.context.step_id != id) {
+                return false;
+            }
+            match &active.outcome {
+                ActiveNodeOutcome::Waiting { wait } => wait.key == operation,
+                ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id == operation,
+                ActiveNodeOutcome::RetryScheduled { .. } => false,
+                // Old snapshots omitted the active outcome. Only the node
+                // named in the checkpoint status can inherit that outcome.
+                ActiveNodeOutcome::InFlight => match &self.status {
+                    CheckpointStatus::Waiting { node_id, wait } => {
+                        *node_id == active.node.id && wait.key == operation
+                    }
+                    CheckpointStatus::Unknown {
+                        node_id,
+                        operation_id,
+                        ..
+                    } => *node_id == active.node.id && operation_id == operation,
+                    _ => false,
+                },
+            }
+        });
+        let (index, _) = matches.next().ok_or_else(|| RuntimeError::NodeFailed {
+            node: self.run_id.clone(),
+            message: "resolution operation id does not match active checkpoint node".into(),
+        })?;
+        if matches.next().is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "ambiguous active resolution, supply a unique step_id and operation_id".into(),
+            ));
+        }
+        Ok(index)
+    }
+
     /// Accept a loaded snapshot or an already incremented candidate. A CAS
     /// always writes precisely the successor of the observed version.
     pub fn for_cas(mut self, run_id: &str, expected: u64) -> Result<Self, DurableError> {
@@ -2551,9 +2602,42 @@ where
         operation_id: impl Into<String>,
         output: OrchestrationValue,
     ) -> Result<RunResult, RuntimeError> {
-        let idempotency_key = idempotency_key.into();
-        let run_id = run_id.into();
-        let operation_id = operation_id.into();
+        self.resolve_inner(
+            idempotency_key.into(),
+            run_id.into(),
+            operation_id.into(),
+            None,
+            output,
+        )
+        .await
+    }
+
+    /// Resolve one step, retaining the same idempotency protocol as `resolve`.
+    /// Use a different idempotency key for each distinct resolution command.
+    pub async fn resolve_step(
+        &self,
+        idempotency_key: impl Into<String>,
+        run_id: impl Into<String>,
+        resolution: StepResolution,
+    ) -> Result<RunResult, RuntimeError> {
+        self.resolve_inner(
+            idempotency_key.into(),
+            run_id.into(),
+            resolution.operation_id,
+            Some(resolution.step_id),
+            resolution.output,
+        )
+        .await
+    }
+
+    async fn resolve_inner(
+        &self,
+        idempotency_key: String,
+        run_id: String,
+        operation_id: String,
+        step_id: Option<String>,
+        output: OrchestrationValue,
+    ) -> Result<RunResult, RuntimeError> {
         if let Some(result) = self.replay_cached(&idempotency_key, &run_id).await? {
             return Ok(result);
         }
@@ -2600,40 +2684,24 @@ where
             let _ = self.idempotency.release_lease(&lease).await;
             return Err(error);
         }
-        let expected = match &checkpoint.status {
-            CheckpointStatus::Unknown { operation_id, .. } => Some(operation_id.clone()),
-            CheckpointStatus::Waiting { wait, .. } => Some(wait.key.clone()),
-            CheckpointStatus::InFlight { .. } => None,
-            _ => None,
-        };
-        let active_match = checkpoint
-            .active_nodes
-            .iter()
-            .any(|active| match &active.outcome {
-                ActiveNodeOutcome::Waiting { wait } => wait.key == operation_id,
-                ActiveNodeOutcome::Unknown {
-                    operation_id: active_operation,
-                    ..
-                } => active_operation == &operation_id,
-                ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. } => false,
-            });
-        if expected.as_deref() != Some(operation_id.as_str()) && !active_match {
+        if let Err(error) = checkpoint.resolution_index(&operation_id, step_id.as_deref()) {
             let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: checkpoint.run_id,
-                message: "resolution operation id does not match checkpoint".into(),
-            });
+            return Err(error);
         }
         let renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let result = match self
             .runtime
-            .resume_from_checkpoint_with_resolution(
+            .resume_resolution(
                 checkpoint,
-                operation_id.clone(),
-                output,
+                operation_id,
+                ResolutionRequest::Output {
+                    step_id,
+                    value: output,
+                },
                 &CancellationHandle::new(),
                 false,
                 self.checkpoints.clone(),
+                None,
             )
             .await
         {
@@ -5297,11 +5365,28 @@ impl InlineRuntime {
         &self,
         cp: &RunCheckpoint,
     ) -> Result<Option<(String, OrchestrationValue)>, RuntimeError> {
+        let Some(ready) = self.ready_step_resolution(cp).await? else {
+            return Ok(None);
+        };
+        cp.resolution_index(&ready.operation_id, None)?;
+        Ok(Some((ready.operation_id, ready.output)))
+    }
+
+    /// Inspect one ready result without losing the identity of its active step.
+    pub async fn ready_step_resolution(
+        &self,
+        cp: &RunCheckpoint,
+    ) -> Result<Option<StepResolution>, RuntimeError> {
         Ok(match self.ready_receipt(cp, false, None).await? {
             Some((
-                id,
+                operation_id,
+                step_id,
                 ResolutionProof::Ready(output) | ResolutionProof::Metered { output, .. },
-            )) => Some((id, output)),
+            )) => Some(StepResolution {
+                operation_id,
+                step_id,
+                output,
+            }),
             _ => None,
         })
     }
@@ -5352,7 +5437,7 @@ impl InlineRuntime {
         cp: &RunCheckpoint,
         include_stops: bool,
         store: Option<&dyn CheckpointStore>,
-    ) -> Result<Option<(String, ResolutionProof)>, RuntimeError> {
+    ) -> Result<Option<(String, String, ResolutionProof)>, RuntimeError> {
         self.validate_checkpoint(cp)?;
         if cp.flow_id != self.flow.id || cp.flow_version != self.flow.version || cp.completed {
             return Err(RuntimeError::InvalidInput(
@@ -5385,7 +5470,10 @@ impl InlineRuntime {
             match proof {
                 ResolutionProof::Pending | ResolutionProof::External => continue,
                 ResolutionProof::Stopped { .. } if !include_stops => continue,
-                _ => return Ok(Some((operation.clone(), proof))),
+                _ => {
+                    cp.resolution_index(operation, Some(&ctx.step_id))?;
+                    return Ok(Some((operation.clone(), ctx.step_id.clone(), proof)));
+                }
             }
         }
         Ok(None)
@@ -5401,7 +5489,7 @@ impl InlineRuntime {
         store: Arc<dyn CheckpointStore>,
         context_override: Option<RunContextOverrides>,
     ) -> Result<Option<RunResult>, RuntimeError> {
-        let Some((id, proof)) = self
+        let Some((id, step_id, proof)) = self
             .ready_receipt(&checkpoint, true, Some(store.as_ref()))
             .await?
         else {
@@ -5420,7 +5508,7 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
-            Some((id, ResolutionRequest::Receipt(proof))),
+            Some((id, ResolutionRequest::Receipt { step_id, proof })),
             None,
             Some(context),
             None,
@@ -5508,6 +5596,57 @@ impl InlineRuntime {
         store: Arc<dyn CheckpointStore>,
         context_override: Option<RunContextOverrides>,
     ) -> Result<RunResult, RuntimeError> {
+        self.resume_resolution(
+            checkpoint,
+            operation_id.into(),
+            ResolutionRequest::Output {
+                step_id: None,
+                value: resolved_output,
+            },
+            cancellation,
+            parallel,
+            store,
+            context_override,
+        )
+        .await
+    }
+
+    /// Resume exactly one step when an operation or wait key is shared.
+    pub async fn resume_from_checkpoint_with_step_resolution(
+        &self,
+        checkpoint: RunCheckpoint,
+        resolution: StepResolution,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+        context_override: Option<RunContextOverrides>,
+    ) -> Result<RunResult, RuntimeError> {
+        self.resume_resolution(
+            checkpoint,
+            resolution.operation_id,
+            ResolutionRequest::Output {
+                step_id: Some(resolution.step_id),
+                value: resolution.output,
+            },
+            cancellation,
+            parallel,
+            store,
+            context_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resume_resolution(
+        &self,
+        checkpoint: RunCheckpoint,
+        operation_id: String,
+        request: ResolutionRequest,
+        cancellation: &CancellationHandle,
+        parallel: bool,
+        store: Arc<dyn CheckpointStore>,
+        context_override: Option<RunContextOverrides>,
+    ) -> Result<RunResult, RuntimeError> {
         let input = checkpoint
             .input
             .clone()
@@ -5520,10 +5659,7 @@ impl InlineRuntime {
             parallel,
             Some(checkpoint),
             Some(store),
-            Some((
-                operation_id.into(),
-                ResolutionRequest::Output(resolved_output),
-            )),
+            Some((operation_id, request)),
             None,
             Some(context),
             None,
@@ -5852,33 +5988,14 @@ impl InlineRuntime {
             .as_ref()
             .and_then(|cp| cp.admission.as_ref()?.deferred_failure.clone());
         if let Some((operation_id, request)) = resolution {
-            let active_index = active_nodes
-                .iter()
-                .position(|active| match &active.outcome {
-                    ActiveNodeOutcome::Waiting { wait } => wait.key == operation_id,
-                    ActiveNodeOutcome::Unknown {
-                        operation_id: active_operation,
-                        ..
-                    } => active_operation == &operation_id,
-                    ActiveNodeOutcome::RetryScheduled { .. } => false,
-                    ActiveNodeOutcome::InFlight => {
-                        initial_checkpoint.as_ref().is_some_and(|checkpoint| {
-                            matches!(
-                                &checkpoint.status,
-                                CheckpointStatus::Waiting { ref wait, .. }
-                                    if wait.key == operation_id
-                            ) || matches!(
-                                checkpoint.status,
-                                CheckpointStatus::Unknown { operation_id: ref active_operation, .. }
-                                    if active_operation == &operation_id
-                            )
-                        })
-                    }
-                })
-                .ok_or_else(|| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: "resolution operation id does not match active checkpoint node".into(),
-                })?;
+            let step = match &request {
+                ResolutionRequest::Output { step_id, .. } => step_id.as_deref(),
+                ResolutionRequest::Receipt { step_id, .. } => Some(step_id.as_str()),
+            };
+            let active_index = initial_checkpoint
+                .as_ref()
+                .ok_or_else(|| RuntimeError::InvalidInput("resolution needs a checkpoint".into()))?
+                .resolution_index(&operation_id, step)?;
             let active = active_nodes.remove(active_index);
             let executor = self.registry.executor_for(&active.node)?;
             let mismatch = || RuntimeError::NodeFailed {
@@ -5895,8 +6012,10 @@ impl InlineRuntime {
                 )
                 .await?;
             let proof = match request {
-                ResolutionRequest::Receipt(expected) if expected == proof => proof,
-                ResolutionRequest::Output(value) => match proof {
+                ResolutionRequest::Receipt {
+                    proof: expected, ..
+                } if expected == proof => proof,
+                ResolutionRequest::Output { value, .. } => match proof {
                     ResolutionProof::External => ResolutionProof::Ready(value),
                     ResolutionProof::Ready(ref output)
                     | ResolutionProof::Metered { ref output, .. }
@@ -8280,6 +8399,7 @@ mod tests {
     mod commit_tests;
     mod concurrency_tests;
     mod deployment_tests;
+    mod resolution_tests;
     mod retry_tests;
     mod wave_tests;
 

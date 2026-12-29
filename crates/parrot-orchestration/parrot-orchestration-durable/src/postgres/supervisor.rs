@@ -32,6 +32,7 @@ enum Action {
     Recover,
     Resume,
     Resolve(String, OrchestrationValue),
+    ResolveStep(parrot_orchestration_runtime::StepResolution),
 }
 
 #[derive(Debug)]
@@ -718,6 +719,24 @@ impl PostgresRunSupervisor {
         .await
     }
 
+    /// Resolve one specific active step under the same checkpoint version
+    /// and lease checks as an operation-only resolution.
+    pub async fn resolve_step(
+        &self,
+        id: &str,
+        version: u64,
+        resolution: parrot_orchestration_runtime::StepResolution,
+        stop: &CancellationHandle,
+    ) -> RecoveryStatus {
+        self.advance(
+            id,
+            i64::try_from(version).unwrap_or(-1),
+            Action::ResolveStep(resolution),
+            stop,
+        )
+        .await
+    }
+
     async fn advance(
         &self,
         id: &str,
@@ -776,7 +795,7 @@ impl PostgresRunSupervisor {
                         CheckpointStatus::InProgress | CheckpointStatus::InFlight { .. }
                     ) | (Action::Resume | Action::Recover, CheckpointStatus::Paused)
                         | (
-                            Action::Resolve(..) | Action::Recover,
+                            Action::Resolve(..) | Action::ResolveStep(_) | Action::Recover,
                             CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
                         )
                 )
@@ -875,6 +894,20 @@ impl PostgresRunSupervisor {
                     }
                     Err(error) => outcome(Err(error)),
                 };
+            }
+            if let Action::ResolveStep(resolution) = action {
+                return outcome(
+                    runtime
+                        .resume_from_checkpoint_with_step_resolution(
+                            cp,
+                            resolution,
+                            &signal,
+                            self.policy.parallel,
+                            db.clone(),
+                            Some(context),
+                        )
+                        .await,
+                );
             }
             if let Action::Resolve(operation, output) = action {
                 return outcome(
