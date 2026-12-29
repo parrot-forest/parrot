@@ -1,10 +1,12 @@
 //! Owned local ray interoperability probe; see interop/README.md for prerequisites and deadlines.
 
-use std::sync::Arc;
-
-use parrot_api::address::ActorRef;
 use parrot_api::types::BoxedMessage;
-use parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    parrot_api::address::ActorRef,
+    parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig},
+    std::sync::Arc,
+};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UPing(pub u64);
@@ -95,8 +97,10 @@ parrot_api::message::inventory::submit! {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct NoopLookup;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[async_trait::async_trait]
 impl LocalLookup for NoopLookup {
     async fn lookup(&self, _path: &str) -> Option<Box<dyn ActorRef>> {
@@ -104,6 +108,7 @@ impl LocalLookup for NoopLookup {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "interop_probe/options.rs"]
 mod options;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

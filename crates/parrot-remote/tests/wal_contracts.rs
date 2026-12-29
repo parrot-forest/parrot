@@ -2,7 +2,7 @@ use parrot_remote::durable::{Wal, WalRecord};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 struct Scratch(PathBuf);
 impl Scratch {
@@ -386,6 +386,8 @@ fn special_files_and_symlink_segments_never_block_or_escape_the_directory() {
 #[cfg(unix)]
 #[test]
 fn process_crash_releases_writer_lock_and_preserves_synced_records() {
+    use std::time::Instant;
+
     const KEY: &str = "PARROT_WAL_CRASH_CHILD";
     if let Some(path) = std::env::var_os(KEY) {
         let wal = Wal::open(&path).unwrap();

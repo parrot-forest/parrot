@@ -943,6 +943,12 @@ jobs:
       - name: Exercise adapter and application contracts
         if: matrix.packages
         run: cargo test --locked --all-targets --no-fail-fast ${{ matrix.packages }}
+      - name: Create and reopen remote actor receipt journals on Windows
+        if: ${{ !cancelled() && matrix.consumer == 'actor' }}
+        run: cargo test --locked -p parrot-remote --lib mirror_control::receipts::tests
+      - name: Check portable interop codecs and WAL contracts on Windows
+        if: ${{ !cancelled() && matrix.consumer == 'actor' }}
+        run: cargo test --locked -p parrot-remote --bin interop-ray --bin interop-erl --bin interop-matrix --test wal_contracts --no-fail-fast
       - name: Run external consumer and process recovery tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --manifest-path integration/parrot-${{ matrix.consumer }}-orchestration/Cargo.toml --all-targets --no-fail-fast

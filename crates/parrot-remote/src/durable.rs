@@ -929,7 +929,7 @@ fn scan_segment(
     })
 }
 
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|f| f.sync_all())

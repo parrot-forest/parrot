@@ -17,6 +17,36 @@ mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    #[test]
+    fn child_journal_preserves_exclusion_and_requires_initialized_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let name = "mirror-journal";
+        assert!(open_child(parent, name, false).is_err());
+        assert!(!parent.join(name).exists());
+        std::fs::create_dir(parent.join("uninitialized")).unwrap();
+        assert!(open_child(parent, "uninitialized", false).is_err());
+        let writer = open_child(parent, name, true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(parent.join(name)).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o077, 0);
+        }
+        assert!(open_child(parent, name, false).is_err());
+        assert!(open_child(parent, name, true).is_err());
+        drop(writer);
+        let reopened = open_child(parent, name, false).unwrap();
+        assert_eq!(reopened.pending_len().unwrap(), 0);
+        drop(reopened);
+        std::fs::write(parent.join("regular-file"), b"unchanged").unwrap();
+        assert!(open_child(parent, "regular-file", true).is_err());
+        assert_eq!(
+            std::fs::read(parent.join("regular-file")).unwrap(),
+            b"unchanged"
+        );
+    }
+
     #[tokio::test]
     async fn source_receipts_require_exclusive_intact_storage_and_original_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -216,20 +246,19 @@ pub(super) fn child_directory(
 ) -> Result<std::path::PathBuf, String> {
     let dir = parent.join(directory);
     if create {
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
         }
-        std::fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
+        crate::durable::sync_dir(parent)?;
     }
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
         || (!create && !dir.join(".parrot-wal.lock").is_file())

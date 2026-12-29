@@ -10,13 +10,15 @@
 //! classpath: PARROT_JVM_CP, otherwise PARROT_JVM_JAR plus sibling cp.txt;
 //! default jar is resolved from the source workspace. Startup and cleanup are owned.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use parrot_api::address::ActorRef;
 use parrot_api::types::BoxedMessage;
-use parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    parrot_api::address::ActorRef,
+    parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig},
+    std::path::PathBuf,
+    std::sync::Arc,
+    std::time::{Duration, Instant},
+};
 
 /// Newtype messages use bincode standard u64 encoding (one to nine bytes).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -87,8 +89,10 @@ parrot_api::message::inventory::submit! {
 }
 
 /// 本地空 lookup（interop 客户端无需本地 actor）。
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct NoopLookup;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[async_trait::async_trait]
 impl LocalLookup for NoopLookup {
     async fn lookup(&self, _path: &str) -> Option<Box<dyn ActorRef>> {
@@ -98,6 +102,7 @@ impl LocalLookup for NoopLookup {
 
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn classpath() -> Result<std::ffi::OsString> {
     if let Some(cp) = std::env::var_os("PARROT_JVM_CP") {
         return if cp.is_empty() {
@@ -125,12 +130,14 @@ fn classpath() -> Result<std::ffi::OsString> {
     std::env::join_paths(paths).map_err(|e| e.to_string())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "interop_probe/options.rs"]
 mod options;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "interop_probe/owner.rs"]
 mod owner;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn exercise(client: &Arc<RemoteActorSystem>, port: u16) -> Result<()> {
     client.start().await.map_err(|e| e.to_string())?;
     client
