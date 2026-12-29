@@ -66,6 +66,10 @@ async fn worker(pool: PgPool, app: &str, crash: bool) {
     })
     .await
     .unwrap();
+    if std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref() == Ok("owner") {
+        println!("AGENT_CLAIM {}", serde_json::to_string(&item).unwrap());
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    }
     assert!(old.bind(&item).is_err());
     for field in 0..6 {
         let mut changed = item.clone();
@@ -119,9 +123,23 @@ async fn process_receipt_and_crash_recovery_settle_once() {
         .await;
         return;
     }
+    let role = std::env::var("PARROT_TEST_HANDOFF_ROLE").ok();
+    let role = role.as_deref();
+    let app_id = || std::env::var("PARROT_TEST_HANDOFF_APP").unwrap();
+    if role == Some("owner") {
+        worker(pool, &app_id(), true).await;
+        panic!("worker did not exit at the journal boundary");
+    }
     prepare_charges(&pool).await;
     for crash in [false, true] {
-        let app = uuid::Uuid::new_v4().to_string();
+        if role.is_some() && !crash {
+            continue;
+        }
+        let app = if role.is_some() {
+            app_id()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
         let cp = Arc::new(PostgresAtomicDurableStore::new(
             pool.clone(),
             DurableNamespace::new(&app, "runtime", "merchant", "parent"),
@@ -147,6 +165,42 @@ async fn process_receipt_and_crash_recovery_settle_once() {
         };
         let cancel = CancellationHandle::new();
         let runtime = build();
+        if role == Some("stale") {
+            use parrot_orchestration_runtime::{WorkItem, WorkResult};
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            let item: WorkItem = serde_json::from_str(&line).unwrap();
+            deployed.bind(&item).unwrap();
+            let saved = cp.load("parent").await.unwrap().unwrap();
+            assert!(saved.completed);
+            let result = WorkResult {
+                work_id: item.work_id,
+                run_id: item.run_id,
+                expected_checkpoint_version: item.checkpoint_version,
+                fencing_token: item.fencing_token,
+                outcome: NodeOutcome::Cancelled,
+                events: vec![],
+                usage: Default::default(),
+            };
+            assert!(matches!(
+                q.finish("worker", &result).await,
+                Err(parrot_orchestration_runtime::WorkerError::StaleWorker)
+            ));
+            let id = format!("parent/agent/agent/{}", item.context.step_id);
+            let mut late = db.get(&id).await.unwrap().unwrap();
+            assert_eq!(late.status, ChildRunStatus::Completed);
+            late.status = ChildRunStatus::Cancelled;
+            late.error = Some("late cancellation".into());
+            late.result = None;
+            assert!(db.update_if_revision(late, 0).await.is_err());
+            assert_eq!(
+                db.get(&id).await.unwrap().unwrap().status,
+                ChildRunStatus::Completed
+            );
+            assert_eq!(cp.load("parent").await.unwrap().unwrap(), saved);
+            println!("AGENT_STALE_REJECTED");
+            return;
+        }
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -169,7 +223,7 @@ async fn process_receipt_and_crash_recovery_settle_once() {
                 max_external_calls: 9,
                 max_bytes: 250,
                 max_cost_micros: 500,
-                ..BudgetSnapshot::new(10, 5000)
+                ..BudgetSnapshot::new(10, if role.is_some() { 20_000 } else { 5000 })
             },
             RunContextOverrides {
                 tenant_id: "merchant".into(),
@@ -177,32 +231,56 @@ async fn process_receipt_and_crash_recovery_settle_once() {
             },
             cp.clone(),
         );
-        let (result, status) = tokio::join!(parent, command.status());
-        assert_eq!(
-            status.unwrap().code(),
-            Some(if crash { 77 } else { 0 }),
-            "{result:?}"
-        );
-        let output = if crash {
+        let output = if role == Some("scheduler") {
+            println!("AGENT_SCHEDULER_READY");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            let result = parent.await;
             assert!(
                 matches!(result, Err(RuntimeError::Unknown { .. })),
                 "{result:?}"
             );
             let saved = cp.load("parent").await.unwrap().unwrap();
             assert!(matches!(saved.status, CheckpointStatus::Unknown { .. }));
-            let rt = build();
-            let resumed = rt
-                .resume_ready_checkpoint(saved.clone(), &cancel, true, cp.clone(), None)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(rt
-                .resume_ready_checkpoint(saved, &cancel, true, cp.clone(), None)
-                .await
-                .is_err());
-            resumed
+            assert_eq!(saved.admission.unwrap().child_reservations.len(), 1);
+            println!("AGENT_PENDING");
+            return;
         } else {
-            result.unwrap()
+            let result = match role {
+                None => {
+                    let (result, status) = tokio::join!(parent, command.status());
+                    assert_eq!(
+                        status.unwrap().code(),
+                        Some(if crash { 77 } else { 0 }),
+                        "{result:?}"
+                    );
+                    Some(result)
+                }
+                Some("recover") => None,
+                _ => panic!("unexpected agent handoff role"),
+            };
+            if !crash {
+                result.unwrap().unwrap()
+            } else {
+                if let Some(result) = result {
+                    assert!(
+                        matches!(result, Err(RuntimeError::Unknown { .. })),
+                        "{result:?}"
+                    );
+                }
+                let saved = cp.load("parent").await.unwrap().unwrap();
+                assert!(matches!(saved.status, CheckpointStatus::Unknown { .. }));
+                let rt = build();
+                let resumed = rt
+                    .resume_ready_checkpoint(saved.clone(), &cancel, true, cp.clone(), None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(rt
+                    .resume_ready_checkpoint(saved, &cancel, true, cp.clone(), None)
+                    .await
+                    .is_err());
+                resumed
+            }
         };
         assert_eq!(output.output, OrchestrationValue::text("paid"));
         assert_eq!(output.steps, 2);
@@ -219,6 +297,9 @@ async fn process_receipt_and_crash_recovery_settle_once() {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        if role == Some("recover") {
+            println!("AGENT_RECOVERED 1 2 32 123");
+        }
     }
 }
 

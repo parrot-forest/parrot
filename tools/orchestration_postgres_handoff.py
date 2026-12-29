@@ -11,9 +11,11 @@ import tempfile
 from urllib.parse import quote
 import uuid
 
-from orchestration_postgres_failover import build, instance, sql, wait_until
+from orchestration_postgres_failover import ROOT, build, instance, sql, wait_until
 
 CASE = ["--ignored", "--exact", "handoff::two_host_lease_handoff", "--nocapture"]
+AGENT = ["--ignored", "--exact", "postgres::worker::process_receipt_and_crash_recovery_settle_once",
+         "--nocapture"]
 ROLE = "PARROT_TEST_HANDOFF_ROLE"
 APP = "PARROT_TEST_HANDOFF_APP"
 URL = "PARROT_ORCHESTRATION_DATABASE_URL"
@@ -34,8 +36,9 @@ def remote(args, *cmd):
 
 
 def invocation(args, env, exe, role, sockets, remote_owner):
+    case = AGENT if args.case == "agent" else CASE
     if (role in ("owner", "stale")) != remote_owner:
-        return [str(exe), *CASE], {**env, ROLE: role}
+        return [str(exe), *case], {**env, ROLE: role}
     sock = remote(args, "mktemp", "-d", "/tmp/parrot-lease.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-lease\.[a-zA-Z0-9]{8}", sock):
         raise RuntimeError("unexpected remote socket directory")
@@ -47,8 +50,64 @@ def invocation(args, env, exe, role, sockets, remote_owner):
                   "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
                   "-e", f"{URL}=postgresql://fixture@localhost:55433/postgres?host=%2Fdb",
                   "-e", f"{APP}={env[APP]}", "-e", f"{ROLE}={role}",
-                  "--entrypoint", "/worker", args.image, *CASE, forwarding=link)
+                  "--entrypoint", "/worker", args.image, *case, forwarding=link)
     return command, env
+
+
+def agent_binary():
+    cmd = ["cargo", "test", "--locked", "-p", "parrot-orchestration-agent-adapter",
+           "--features", "postgres", "--test", "application_stack", "--no-run", "--message-format=json"]
+    lines = subprocess.check_output(cmd, text=True, cwd=ROOT).splitlines()
+    exe, = [a["executable"] for a in map(json.loads, lines)
+            if a.get("executable") and a["profile"]["test"]]
+    return Path(exe)
+
+
+def agent_cycle(args, exe, env, root, remote_owner, sockets):
+    def command(role):
+        return invocation(args, env, exe, role, sockets, remote_owner)
+
+    def run(role, marker, data=""):
+        cmd, settings = command(role)
+        result = subprocess.run(cmd, input=data, env=settings, timeout=35, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if (result.returncode or result.stdout.splitlines().count(marker) != 1
+                or "1 passed; 0 failed; 0 ignored" not in result.stdout):
+            raise RuntimeError(f"{role}: {result.stdout}")
+
+    cmd, settings = command("scheduler")
+    log = root / "scheduler.log"
+    with log.open("wb") as stream, subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+            env=settings) as parent:
+        try:
+            def ready():
+                if parent.poll() is not None:
+                    raise RuntimeError(log.read_text())
+                return "AGENT_SCHEDULER_READY" in log.read_text().splitlines()
+
+            wait_until(ready, "scheduler did not start")
+            cmd, settings = command("owner")
+            owner = subprocess.run(cmd, env=settings, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if owner.returncode != 77:
+                raise RuntimeError(owner.stdout)
+            claim, = [s for s in owner.stdout.splitlines() if s.startswith("AGENT_CLAIM ")]
+            status = parent.wait(timeout=30)
+            result = log.read_text()
+            if status or "AGENT_PENDING" not in result.splitlines() or "1 passed; 0 failed" not in result:
+                raise RuntimeError(result)
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait()
+    run("recover", "AGENT_RECOVERED 1 2 32 123")
+    run("stale", "AGENT_STALE_REJECTED", claim.split(" ", 1)[1] + "\n")
+    if sql(env, 55433, f"select count(*) from agent_test_charges where app='{env[APP]}'") != "1":
+        raise RuntimeError("unexpected Agent billing count after stale delivery")
+    return dict(worker="remote" if remote_owner else "local", owner_exit=77,
+                recovery="local" if remote_owner else "remote", stale_rejected=2,
+                bills=1, calls=2, charged_bytes=32, cost_micros=123)
 
 
 def cycle(args, exe, env, root, remote_owner):
@@ -68,6 +127,8 @@ def cycle(args, exe, env, root, remote_owner):
         return line.split(" ", 1)[1]
 
     try:
+        if args.case == "agent":
+            return agent_cycle(args, exe, env, root, remote_owner, sockets)
         cmd, child_env = invocation(args, env, exe, "owner", sockets, remote_owner)
         log = root / "owner.log"
         with log.open("wb") as stream, subprocess.Popen(
@@ -109,6 +170,7 @@ def cycle(args, exe, env, root, remote_owner):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=["lease", "agent"], default="lease")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -119,14 +181,14 @@ def main():
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("specify a positive cycle count and an absolute remote test executable path")
     args.uid = remote(args, "id", "-u")
-    exe = build()
-    print(json.dumps(dict(local=os.uname().sysname, local_arch=os.uname().machine,
+    exe = agent_binary() if args.case == "agent" else build()
+    print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"),
                           local_binary=hashlib.sha256(exe.read_bytes()).hexdigest(),
                           remote_binary=remote(args, "sha256sum", args.remote_bin).split()[0],
                           image=remote(args, "docker", "image", "inspect", "--format",
                                        "{{.Id}}", args.image))), flush=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "PARROT_TEST_"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "PARROT_TEST_", "PARROT_WORKER_FIXTURE_"))
            and k not in ("DATABASE_URL", URL)}
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="parrot-handoff-") as tmp:
         env.update(PGHOST=tmp, PGUSER="fixture", PGDATABASE="postgres", PGPORT="55433")
