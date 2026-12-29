@@ -136,12 +136,16 @@ impl StreamableHttpTransport {
         builder
     }
 
+    async fn before_send(&self, owner: &Owner) -> Result<(), McpError> {
+        self.peer.check().await?;
+        owner.check_active(&self.meter)
+    }
+
     async fn post_reserved(
         &self,
         binding: Option<&Binding>,
         body: Vec<u8>,
     ) -> Result<Response, McpError> {
-        self.peer.check().await?;
         self.builder(Method::POST, binding)
             .header("Content-Type", "application/json")
             .body(body)
@@ -159,6 +163,7 @@ impl StreamableHttpTransport {
     ) -> Result<(), McpError> {
         let body = rpc::encode(&value)?;
         owner.charge(body.len(), first)?;
+        self.before_send(owner).await?;
         let response = self.post_reserved(Some(binding), body).await?;
         let status = response.status();
         discard_body(response, owner).await?;
@@ -242,6 +247,7 @@ impl StreamableHttpTransport {
                         owner.clone()
                     };
                     charges.assign(&target, shared, byte)?;
+                    self.before_send(&target).await?;
                     if let Some(reply) = target
                         .scope(self.peer.incoming(frame, binding.caps.as_ref()))
                         .await?
@@ -259,7 +265,7 @@ impl StreamableHttpTransport {
             } else {
                 owner.charge(0, true)?;
             }
-            self.peer.check().await?;
+            self.before_send(owner).await?;
             response = self
                 .builder(Method::GET, Some(binding))
                 .header("Last-Event-ID", id)
@@ -285,6 +291,7 @@ impl StreamableHttpTransport {
         *guard = None;
         self.peer.reset();
         self.peer.started(&call);
+        self.before_send(&owner).await?;
         let response = self.post_reserved(None, call.body.clone()).await?;
         let id = match session_id(&response) {
             Ok(id) => id,
@@ -354,12 +361,17 @@ impl McpTransport for StreamableHttpTransport {
         self.peer.started(&call);
         let body = std::mem::take(&mut call.body);
         let frame = timeout(self.limit, async {
-            let response = self.post_reserved(Some(binding), body).await?;
-            self.read(response, binding, &call, &owner).await
+            self.before_send(&owner).await?;
+            let response = self
+                .post_reserved(Some(binding), body)
+                .await
+                .map_err(|e| call.lost(e))?;
+            self.read(response, binding, &call, &owner)
+                .await
+                .map_err(|e| call.lost(e))
         })
         .await
-        .unwrap_or(Err(McpError::Disconnected))
-        .map_err(|e| call.lost(e))?;
+        .unwrap_or_else(|_| Err(call.lost(McpError::Disconnected)))?;
         call.finish(&request, frame)
     }
 
@@ -387,7 +399,7 @@ impl McpTransport for StreamableHttpTransport {
         if binding.id.is_some() {
             let owner = Owner::current(&self.meter);
             let status = timeout(self.limit, async {
-                self.peer.check().await?;
+                self.before_send(&owner).await?;
                 let response = self
                     .builder(Method::DELETE, Some(&binding))
                     .send()

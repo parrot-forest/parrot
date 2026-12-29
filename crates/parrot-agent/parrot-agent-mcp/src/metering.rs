@@ -70,6 +70,15 @@ impl Owner {
         RunUsage::current().map_or_else(|| Self::session(meter), Self::Run)
     }
 
+    /// Queuing and authority checks can outlive either budget. Recheck the
+    /// original owners without charging the frame a second time.
+    pub(crate) fn check_active(&self, meter: &Option<McpSessionMeter>) -> Result<(), McpError> {
+        if matches!(self, Self::Run(_)) {
+            Self::session(meter).charge(0, false)?;
+        }
+        self.charge(0, false)
+    }
+
     /// A scoped caller already reserved the logical call in McpSession.
     /// For a connection-owned exchange, reserve the call with its first frame.
     pub(crate) fn charge(&self, bytes: usize, first: bool) -> Result<(), McpError> {

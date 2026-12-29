@@ -30,8 +30,13 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 struct InFlight {
     sent: bool,
-    sender: oneshot::Sender<Result<Frame, McpError>>,
+    sender: oneshot::Sender<Delivery>,
     owner: Owner,
+}
+
+enum Delivery {
+    Rejected(McpError),
+    Reply(Result<Frame, McpError>),
 }
 
 struct Callback {
@@ -63,7 +68,8 @@ impl Drop for Registration<'_> {
 struct Write {
     bytes: Vec<u8>,
     id: Option<String>,
-    ack: Option<oneshot::Sender<()>>,
+    ack: Option<oneshot::Sender<Result<(), McpError>>>,
+    owner: Owner,
 }
 
 async fn writer(
@@ -77,6 +83,22 @@ async fn writer(
         // dequeue and before touching the registration or child stdin.
         if !matches!(timeout(LIMIT, peer.check()).await, Ok(Ok(()))) {
             return;
+        }
+        if write.ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            continue;
+        }
+        if let Err(error) = write.owner.check_active(&shared.meter) {
+            if let Some(id) = write.id {
+                if let Some(call) = shared.state.lock().unwrap().calls.remove(&id) {
+                    let _ = call.sender.send(Delivery::Rejected(error));
+                }
+            } else if let Some(ack) = write.ack {
+                let _ = ack.send(Err(error));
+            } else {
+                // A mandatory reply to the peer cannot be delivered.
+                return;
+            }
+            continue;
         }
         if let Some(id) = write.id {
             let mut state = shared.state.lock().unwrap();
@@ -92,7 +114,7 @@ async fn writer(
             return;
         }
         if let Some(ack) = write.ack {
-            let _ = ack.send(());
+            let _ = ack.send(Ok(()));
         }
     }
 }
@@ -129,7 +151,7 @@ async fn reader(
                 return;
             }
             let result = call.owner.charge(bytes.len(), false).map(|_| frame);
-            let _ = call.sender.send(result);
+            let _ = call.sender.send(Delivery::Reply(result));
         } else {
             let related = frame
                 .notification_owner(shared.progress && shared.session.get().is_some())
@@ -187,9 +209,13 @@ async fn callbacks(
     peer: Arc<Peer>,
     mut events: mpsc::Receiver<Callback>,
     queue: mpsc::Sender<Write>,
+    meter: Option<McpSessionMeter>,
 ) {
     while let Some(Callback { frame, caps, owner }) = events.recv().await {
-        if owner.charge(0, false).is_err() {
+        if !matches!(timeout(LIMIT, peer.check()).await, Ok(Ok(()))) {
+            return;
+        }
+        if owner.check_active(&meter).is_err() {
             if matches!(owner, Owner::Run(_)) {
                 continue;
             }
@@ -211,6 +237,7 @@ async fn callbacks(
                     bytes,
                     id: None,
                     ack: None,
+                    owner,
                 })
                 .await
                 .is_err()
@@ -308,7 +335,12 @@ impl JsonRpcStdioTransport {
         let mut tasks = JoinSet::new();
         tasks.spawn(writer(input, writes, shared.clone(), peer.clone()));
         tasks.spawn(reader(output, shared.clone(), incoming));
-        tasks.spawn(callbacks(peer.clone(), events, queue.clone()));
+        tasks.spawn(callbacks(
+            peer.clone(),
+            events,
+            queue.clone(),
+            shared.meter.clone(),
+        ));
         let monitor = shared.clone();
         let supervisor = tokio::spawn(async move {
             tokio::select! {
@@ -342,17 +374,19 @@ impl JsonRpcStdioTransport {
 
     async fn write(&self, bytes: Vec<u8>, first: bool) -> Result<(), McpError> {
         Owner::session(&self.shared.meter).charge(0, false)?;
-        Owner::current(&self.shared.meter).charge(bytes.len() + 1, first)?;
+        let owner = Owner::current(&self.shared.meter);
+        owner.charge(bytes.len() + 1, first)?;
         let (ack, done) = oneshot::channel();
         self.queue
             .send(Write {
                 bytes,
                 id: None,
                 ack: Some(ack),
+                owner,
             })
             .await
             .map_err(|_| McpError::Disconnected)?;
-        done.await.map_err(|_| McpError::Disconnected)
+        done.await.map_err(|_| McpError::Disconnected)?
     }
 
     async fn dispatch(&self, request: McpRequest) -> Result<McpResponse, McpError> {
@@ -372,6 +406,7 @@ impl JsonRpcStdioTransport {
         };
         let mut call = self.peer.prepare(&request)?;
         let (sender, response) = oneshot::channel();
+        let owner = Owner::current(&self.shared.meter);
         {
             let mut state = self.shared.state.lock().unwrap();
             if state.closed {
@@ -381,14 +416,13 @@ impl JsonRpcStdioTransport {
                 return Err(protocol("too many outstanding MCP requests"));
             }
             Owner::session(&self.shared.meter).charge(0, false)?;
-            let owner = Owner::current(&self.shared.meter);
             owner.charge(call.body.len() + 1, true)?;
             state.calls.insert(
                 call.id.clone(),
                 InFlight {
                     sent: false,
                     sender,
-                    owner,
+                    owner: owner.clone(),
                 },
             );
         }
@@ -397,16 +431,20 @@ impl JsonRpcStdioTransport {
             bytes: std::mem::take(&mut call.body),
             id: Some(call.id.clone()),
             ack: None,
+            owner,
         };
         self.queue
             .send(write)
             .await
             .map_err(|_| McpError::Disconnected)?;
         self.peer.started(&call);
-        let frame = response
+        let frame = match response
             .await
             .map_err(|_| call.lost(McpError::Disconnected))?
-            .map_err(|e| call.lost(e))?;
+        {
+            Delivery::Rejected(error) => return Err(error),
+            Delivery::Reply(result) => result.map_err(|e| call.lost(e))?,
+        };
         let completions = matches!(&frame,Frame::Reply{result:Ok(v),..} if v["capabilities"]["completions"].is_object());
         let result = call.finish(&request, frame)?;
         if let McpResponse::Initialized { capabilities, .. } = &result {

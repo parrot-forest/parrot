@@ -235,7 +235,6 @@ impl Peer {
         let Frame::Incoming { id, method, params } = frame else {
             return Err(protocol("unexpected reply"));
         };
-        self.check().await?;
         let Some(id) = id else {
             if !method.starts_with("notifications/") {
                 return Err(protocol("invalid MCP notification"));
