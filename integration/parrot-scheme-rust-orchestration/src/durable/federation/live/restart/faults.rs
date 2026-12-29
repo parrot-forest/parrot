@@ -1,6 +1,162 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// Resolve through a second client while the permission check is suspended,
+// after the dispatch claim and the first read of the pending record.
+#[derive(Default)]
+struct ClaimedRead {
+    claimed: AtomicBool,
+    seen: AtomicBool,
+    resolved: AtomicBool,
+}
+
+struct WatchRead {
+    transport: TcpDurableServiceTransport,
+    state: Arc<ClaimedRead>,
+    revoke: Option<Arc<MemoryCapabilityAuthority>>,
+}
+
+#[async_trait::async_trait]
+impl DurableServiceTransport for WatchRead {
+    async fn call(
+        &self,
+        request: DurableServiceRequest,
+    ) -> Result<DurableServiceResponse, DurableError> {
+        let claim = matches!(
+            &request.operation,
+            DurableServiceOperation::EventAppendBatchIf {run_id, ..}
+            | DurableServiceOperation::EventReadFrom {run_id, ..}
+            if run_id.starts_with("scheme-dispatch:")
+        );
+        let read = matches!(
+            &request.operation,
+            DurableServiceOperation::EventReadFrom {run_id, ..}
+            if run_id.starts_with("scheme-continuation:")
+        );
+        let response = self.transport.call(request).await?;
+        if response.result.is_ok() {
+            if claim {
+                self.state.claimed.store(true, Ordering::SeqCst);
+            } else if read && self.state.claimed.load(Ordering::SeqCst) {
+                if self.state.resolved.load(Ordering::SeqCst) {
+                    if let Some(authority) = &self.revoke {
+                        authority.publish(&scope(), 1, None).await.unwrap();
+                    }
+                }
+                self.state.seen.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(response)
+    }
+}
+
+struct ResolveDuringCheck {
+    state: Arc<ClaimedRead>,
+    client: Store,
+    terminal: State,
+    source: Arc<MemoryCapabilityAuthority>,
+}
+
+#[async_trait::async_trait]
+impl CapabilityAuthority for ResolveDuringCheck {
+    async fn current(&self, scope: &PolicyScope) -> Result<Option<PolicySnapshot>, AuthorityError> {
+        if self.state.seen.load(Ordering::SeqCst)
+            && !self.state.resolved.swap(true, Ordering::SeqCst)
+        {
+            self.client
+                .resolve("handoff", 1, self.terminal.clone())
+                .await
+                .unwrap();
+        }
+        self.source.current(scope).await
+    }
+}
+
+async fn resolve_at_grant(lookup: bool, terminal: State, revoke: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, endpoint) = spawn(&root).await;
+    let direct = client(TcpDurableServiceTransport::new(&endpoint));
+    let (original, pending, source) = dispatch_route(&direct).await;
+    if lookup {
+        let lost = original
+            .dispatch_once(|_, _| async { Err(Error::Store("lost".into())) })
+            .await;
+        assert!(matches!(lost, Err(Error::OutcomeUnknown { .. })));
+    }
+    let state = Arc::new(ClaimedRead::default());
+    let route = Service::restore(
+        client(WatchRead {
+            transport: TcpDurableServiceTransport::new(endpoint),
+            revoke: revoke.then(|| source.clone()),
+            state: state.clone(),
+        }),
+        "handoff",
+        Arc::new(ResolveDuringCheck {
+            state: state.clone(),
+            client: direct.clone(),
+            terminal: terminal.clone(),
+            source,
+        }),
+    )
+    .await
+    .unwrap();
+    let called = AtomicBool::new(false);
+    let outcome = if lookup {
+        route
+            .reconcile_dispatch(|_, _, _| async {
+                called.store(true, Ordering::SeqCst);
+                Ok(None)
+            })
+            .await
+    } else {
+        route
+            .dispatch_once(|_, _| async {
+                called.store(true, Ordering::SeqCst);
+                Ok(complete())
+            })
+            .await
+    };
+    let winner = direct.load("handoff").await.unwrap().unwrap();
+    server.kill().await.unwrap();
+    assert!(state.resolved.load(Ordering::SeqCst));
+    assert_eq!(winner.state, terminal);
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "callback ran after durable resolution"
+    );
+    if revoke {
+        assert!(matches!(outcome, Err(Error::Fenced(_))));
+    } else if lookup {
+        assert_eq!(outcome.unwrap(), winner);
+    } else {
+        assert!(
+            matches!(outcome, Err(Error::OutcomeUnknown { operation_id, .. })
+            if operation_id == pending.operation_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_live_check_prevents_submission() {
+    resolve_at_grant(false, State::Cancelled, false).await;
+}
+
+#[tokio::test]
+async fn cancel_during_live_check_prevents_lookup() {
+    resolve_at_grant(true, State::Cancelled, false).await;
+}
+
+#[tokio::test]
+async fn completion_during_live_check_prevents_repeat_calls() {
+    resolve_at_grant(false, complete(), false).await;
+    resolve_at_grant(true, complete(), false).await;
+}
+
+#[tokio::test]
+async fn revocation_during_live_check_hides_concurrent_winner() {
+    resolve_at_grant(true, complete(), true).await;
+}
+
 enum Fault {
     Concurrent(Box<Record>, Store),
     LoseAck,

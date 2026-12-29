@@ -146,6 +146,10 @@ impl SchemeContinuationService {
     }
 
     async fn authorize(&self, operation: &str) -> Result<(), ServiceError> {
+        self.authorize_operations(&[operation]).await
+    }
+
+    async fn authorize_operations(&self, operations: &[&str]) -> Result<(), ServiceError> {
         let Some(live) = &self.live else {
             if self.journal.events.event_policy_domain().is_some() {
                 return Err(ServiceError::Fenced);
@@ -166,15 +170,24 @@ impl SchemeContinuationService {
         policy
             .check(&live.scope, &live.capabilities)
             .map_err(|_| ServiceError::Fenced)?;
-        live.capabilities
-            .require_scoped(
-                &live.scope.tenant,
-                "scheme.continuation",
-                &self.expected.procedure,
-                operation,
-                crate::now_unix_ms(),
-            )
-            .map_err(|_| ServiceError::Fenced)
+        self.check_scopes(operations)
+    }
+
+    fn check_scopes(&self, operations: &[&str]) -> Result<(), ServiceError> {
+        let live = self.live.as_ref().ok_or(ServiceError::Fenced)?;
+        let now = crate::now_unix_ms();
+        for operation in operations {
+            live.capabilities
+                .require_scoped(
+                    &live.scope.tenant,
+                    "scheme.continuation",
+                    &self.expected.procedure,
+                    operation,
+                    now,
+                )
+                .map_err(|_| ServiceError::Fenced)?;
+        }
+        Ok(())
     }
 
     async fn dispatch(&self, request: DurableServiceRequest) -> Result<Value, ServiceError> {

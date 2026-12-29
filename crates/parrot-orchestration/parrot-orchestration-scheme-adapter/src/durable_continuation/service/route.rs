@@ -104,12 +104,9 @@ impl SchemeContinuationService {
     }
 
     async fn check_grants(&self, action: &str) -> Result<(), Error> {
-        for op in ["read", "resolve", action] {
-            self.authorize(op)
-                .await
-                .map_err(|_| Error::Fenced(self.expected.continuation_id.clone()))?;
-        }
-        Ok(())
+        self.authorize_operations(&["read", "resolve", action])
+            .await
+            .map_err(|_| Error::Fenced(self.expected.continuation_id.clone()))
     }
 
     async fn authorized_pending(&self, action: &str) -> Result<(Record, Duration), Error> {
@@ -125,6 +122,27 @@ impl SchemeContinuationService {
         self.check_grants(action).await?;
         let remaining = current.authorize_dispatch(&self.expected)?;
         Ok((current, remaining))
+    }
+
+    // The live policy lookup can block while another host cancels or resolves
+    // this wait. A claim is not permission to call back on a stale snapshot.
+    async fn refresh_for_callback(&self, prior: &Record, action: &str) -> Result<Record, Error> {
+        let id = &self.expected.continuation_id;
+        let fenced = || Error::Fenced(id.clone());
+        let latest = self.journal.load(id).await?.ok_or_else(fenced)?;
+        latest.verify_binding(&self.expected)?;
+        if latest != *prior {
+            if matches!(latest.state, State::Pending) {
+                return Err(fenced());
+            }
+            // Reauthorize before disclosing a concurrently committed result.
+            self.check_grants(action).await?;
+            return Ok(latest);
+        }
+        // Check expiry again after I/O without opening a new async gap.
+        self.check_scopes(&["read", "resolve", action])
+            .map_err(|_| fenced())?;
+        Ok(latest)
     }
 
     async fn commit_checked(
@@ -187,6 +205,10 @@ impl SchemeContinuationService {
         if !matches!(pending.state, State::Pending) {
             return Ok(pending);
         }
+        let pending = self.refresh_for_callback(&pending, "reconcile").await?;
+        if !matches!(pending.state, State::Pending) {
+            return Ok(pending);
+        }
         let remaining = pending.authorize_dispatch(&self.expected)?;
         let scope = self.journal.scope.clone();
         let receipt = tokio::time::timeout(remaining, async {
@@ -246,7 +268,14 @@ impl SchemeContinuationService {
             Err(error) => return Err(super::super::map_error(id, error)),
         }
         // Never turn a lost claim acknowledgement into another permit.
-        let (pending, remaining) = check().await.map_err(|_| unknown())?;
+        let (pending, _) = check().await.map_err(|_| unknown())?;
+        let pending = self
+            .refresh_for_callback(&pending, "dispatch")
+            .await
+            .map_err(|_| unknown())?;
+        let remaining = pending
+            .authorize_dispatch(&self.expected)
+            .map_err(|_| unknown())?;
         let state = tokio::time::timeout(remaining, async {
             submit(pending.clone(), remaining).await
         })
