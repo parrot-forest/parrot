@@ -6,10 +6,9 @@ use parrot_orchestration_core::{
     EventKind, OrchestrationEvent, OrchestrationValue as Value, RunState,
 };
 use parrot_orchestration_runtime::{
-    AtomicDurableStore, CheckpointStatus, CheckpointStore, DurableCommitRequest, DurableError,
-    EventCursor, EventStore, RunCheckpoint,
+    AtomicDurableStore, CancellationHandle, CheckpointStatus, CheckpointStore,
+    DurableCommitRequest, DurableError, EventCursor, EventStore, RunCheckpoint,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -218,7 +217,7 @@ impl ActorStreamJournal {
         let key = key_for(&id, consumer)?;
         Ok(Arc::new(JournaledStreamSink {
             journal: self.clone(),
-            cancelled: AtomicBool::new(false),
+            cancellation: CancellationHandle::new(),
             id,
             key,
             sink,
@@ -319,8 +318,10 @@ struct Delivery {
 
 /// A receiver with a separate durable offset per subscriber. Terminal delivery
 /// is acknowledged only after both send and close succeed.
+/// Cancellation interrupts pending delivery. A cursor commit already submitted
+/// to storage must be reconciled by replaying the same subscription.
 pub struct JournaledStreamSink {
-    cancelled: AtomicBool,
+    cancellation: CancellationHandle,
     journal: ActorStreamJournal,
     id: ActorStreamId,
     key: String,
@@ -329,6 +330,26 @@ pub struct JournaledStreamSink {
 }
 
 impl JournaledStreamSink {
+    fn cancelled() -> StreamSinkError {
+        StreamSinkError::Rejected("stream delivery cancelled".into())
+    }
+
+    async fn deliver(
+        &self,
+        delivery: impl std::future::Future<Output = Result<(), StreamSinkError>>,
+    ) -> Result<(), StreamSinkError> {
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(Self::cancelled()),
+            result = delivery => result?,
+        }
+        // A sink may have completed in the same poll that observed cancellation.
+        if self.cancellation.is_cancelled() {
+            return Err(Self::cancelled());
+        }
+        Ok(())
+    }
+
     async fn ack(&self, next: u64, summary: Option<Value>) -> Result<(), StreamSinkError> {
         self.journal
             .commit(&self.id, &self.key, next, summary, None)
@@ -377,18 +398,24 @@ impl StreamSink for JournaledStreamSink {
     async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
         let mut delivery = self.delivery.lock().await;
         if delivery.closed
-            || self.cancelled.load(Ordering::Acquire)
+            || self.cancellation.is_cancelled()
             || delivery.final_value.is_some()
             || chunk.request_id != self.id.operation_id
             || chunk.sequence != delivery.next
         {
             return Err(StreamSinkError::Rejected("stream cursor mismatch".into()));
         }
-        self.verify(&chunk)
-            .await
-            .map_err(|error| StreamSinkError::Rejected(error.to_string()))?;
         let final_value = chunk.is_final.then(|| chunk.content.clone());
-        self.sink.send(chunk).await?;
+        self.deliver(async {
+            self.verify(&chunk)
+                .await
+                .map_err(|error| StreamSinkError::Rejected(error.to_string()))?;
+            if self.cancellation.is_cancelled() {
+                return Err(Self::cancelled());
+            }
+            self.sink.send(chunk).await
+        })
+        .await?;
         if final_value.is_some() {
             delivery.final_value = final_value;
         } else {
@@ -402,16 +429,16 @@ impl StreamSink for JournaledStreamSink {
         let summary = delivery
             .final_value
             .as_ref()
-            .filter(|_| !delivery.closed && !self.cancelled.load(Ordering::Acquire))
+            .filter(|_| !delivery.closed)
             .ok_or_else(|| StreamSinkError::Rejected("missing terminal frame".into()))?;
-        self.sink.close().await?;
+        self.deliver(self.sink.close()).await?;
         self.ack(delivery.next, Some(summary.clone())).await?;
         delivery.closed = true;
         Ok(())
     }
 
     async fn cancel(&self, reason: &str) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancellation.cancel();
         self.sink.cancel(reason).await;
     }
 }
@@ -528,6 +555,74 @@ mod tests {
             }
         );
         assert_eq!(sink.0.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_send_keeps_data_unacknowledged() {
+        cancel_in_flight(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_close_keeps_summary_unacknowledged() {
+        cancel_in_flight(true).await;
+    }
+
+    async fn cancel_in_flight(terminal: bool) {
+        struct Blocked(tokio::sync::Notify);
+
+        #[async_trait]
+        impl StreamSink for Blocked {
+            async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+                if !chunk.is_final {
+                    self.0.notified().await;
+                }
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), StreamSinkError> {
+                self.0.notified().await;
+                Ok(())
+            }
+            async fn cancel(&self, _: &str) {
+                self.0.notify_one();
+            }
+        }
+
+        let db = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(db.clone());
+        let id = id();
+        journal.begin(&id).await.unwrap();
+        journal
+            .append(&id, 0, Value::Integer(42), terminal)
+            .await
+            .unwrap();
+        let receiver = journal
+            .subscribe(id.clone(), "c", Arc::new(Blocked(Default::default())))
+            .unwrap();
+        let frame = StreamChunk {
+            is_final: terminal,
+            ..chunk(0)
+        };
+        let mut delivery = Box::pin(async {
+            receiver.send(frame.clone()).await?;
+            if terminal {
+                receiver.close().await?;
+            }
+            Ok::<_, StreamSinkError>(())
+        });
+        assert!(futures::poll!(&mut delivery).is_pending());
+        receiver.cancel("lease revoked").await;
+        let result = delivery.await;
+        assert!(result.is_err(), "cancelled delivery was acknowledged");
+        assert!(db
+            .load(&key_for(&id, "c").unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        let sink = Arc::new(Sink::default());
+        let progress = journal.replay(&id, "c", sink.clone(), 1).await.unwrap();
+        assert_eq!(progress.next_sequence, 1);
+        assert_eq!(progress.summary.is_some(), terminal);
+        assert_eq!(*sink.0.lock().await, vec![frame]);
     }
 
     #[tokio::test]

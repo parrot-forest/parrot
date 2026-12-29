@@ -1,6 +1,7 @@
 use super::super::tests::{id, LoseReply};
 use super::*;
 use parrot_orchestration_runtime::MemoryAtomicDurableStore;
+use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn imported_summary_checks_every_page_and_recovers_lost_ack() {

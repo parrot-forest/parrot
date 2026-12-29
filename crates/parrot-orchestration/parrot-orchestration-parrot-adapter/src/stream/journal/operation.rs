@@ -356,6 +356,7 @@ mod tests {
     use super::super::tests::LoseReply;
     use super::*;
     use parrot_orchestration_core::{ExecutionProfile, SchemaDescriptor, SchemaKind, SchemaSource};
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn lost_admission_reply_and_damaged_identity_never_allow_second_open() {

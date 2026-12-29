@@ -1,5 +1,6 @@
 //! The target, durable store and recovery client have independent lifetimes.
 use super::*;
+use parrot_orchestration_parrot_adapter::ActorStreamRecoveryError;
 use parrot_orchestration_runtime::{
     CheckpointStatus, CheckpointStore, DurableError, RunContextOverrides, RuntimeError,
 };
@@ -98,6 +99,59 @@ async fn dispatch(store: Arc<Client>, run: &str) {
     assert!(!engine.has_ready_receipt(&cp).await.unwrap());
     println!("STALE_VERSION {}", cp.checkpoint_version);
     source.shutdown().await.unwrap();
+}
+
+async fn fail_delivery(store: Arc<Client>, run: &str) {
+    struct Full;
+    #[async_trait]
+    impl StreamSink for Full {
+        async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+            assert_eq!(chunk.sequence, 1);
+            assert!(chunk.is_final);
+            assert_eq!(chunk.content, OrchestrationValue::text("charged"));
+            Err(StreamSinkError::Retryable("full".into()))
+        }
+    }
+
+    assert_eq!(run, "partial-success");
+    let cp = store.load(run).await.unwrap().unwrap();
+    assert!(matches!(cp.status, CheckpointStatus::Unknown { .. }));
+    let ctx = &cp.active_nodes[0].context;
+    let recovery = Arc::new(
+        ActorStreamRecovery::new(address(), ActorStreamJournal::new(store.clone()), "primary")
+            .unwrap(),
+    );
+    let engine = runtime(recovery.clone());
+    let raw = std::env::var("PARROT_ACTOR_BUSINESS_PROOF").unwrap();
+    let (id, receipt): (ActorStreamId, ActorStreamReceipt) = serde_json::from_str(&raw).unwrap();
+    assert_eq!(recovery.invocation(&node(), ctx).await.unwrap(), id);
+    recovery.reconcile(&node(), ctx, &receipt).await.unwrap();
+    let lost = Arc::new(Consumer {
+        lose_close: true,
+        ..Default::default()
+    });
+    let sinks: [(Arc<dyn StreamSink>, &str); 2] = [
+        (Arc::new(Full), "full"),
+        (lost.clone(), "lost consumer close"),
+    ];
+    for (sink, expected) in sinks {
+        let error = recovery
+            .replay_stream(&node(), ctx, 1, |_| sink)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ActorStreamRecoveryError::Sink(
+            StreamSinkError::Retryable(ref reason)) if reason == expected),
+            "{error:?}"
+        );
+        assert!(!engine.has_ready_receipt(&cp).await.unwrap());
+        assert_eq!(store.load(run).await.unwrap().unwrap(), cp);
+    }
+    let chunks = lost.chunks.lock().unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].sequence, 1);
+    assert!(chunks[0].is_final);
+    println!("UNACKNOWLEDGED 1");
 }
 
 async fn recover(store: Arc<Client>, run: &str) {
@@ -212,6 +266,7 @@ pub(super) async fn run(role: &str) {
     let run = std::env::var("PARROT_ACTOR_BUSINESS_RUN").unwrap();
     match role {
         "dispatch" => dispatch(store, &run).await,
+        "fail-delivery" => fail_delivery(store, &run).await,
         "recover" => recover(store, &run).await,
         "verify" => verify(store, &run).await,
         _ => panic!("unexpected business role"),

@@ -232,7 +232,13 @@ def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
     proof = json.loads(raw)
     if case == "lost-reply":
         proof = [path.name, proof]
-    with journal("restart") as address:
+    if case == "partial-success":
+        with journal("restart") as address:
+            lines = execute("fail-delivery", address, origin,
+                            PARROT_ACTOR_BUSINESS_PROOF=json.dumps(proof))
+            if lines.count("UNACKNOWLEDGED 1") != 1:
+                raise RuntimeError("failed sink did not preserve the unacknowledged tail")
+    with journal("retry" if case == "partial-success" else "restart") as address:
         execute("recover", address, not origin, PARROT_ACTOR_BUSINESS_PROOF=json.dumps(proof))
     with journal("verify") as address:
         lines = execute("verify", address, origin, PARROT_ACTOR_STALE_VERSION=str(stale))
