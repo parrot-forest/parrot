@@ -1,5 +1,6 @@
 """Run independent orchestration consumers on two hosts over private SSH sockets."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -26,6 +27,10 @@ SERVICE = "durable::service_restart_after_lost_ack"
 DEADLINE = "PARROT_SCHEME_FEDERATION_DEADLINE"
 ENDPOINT = "PARROT_SCHEME_FEDERATION_ENDPOINT"
 ROLE = "PARROT_SCHEME_FEDERATION_ROLE"
+DISPATCH = "durable::federation::live::restart::dispatch::dispatch_once_across_services"
+LEDGER = "PARROT_SCHEME_DISPATCH_LEDGER"
+FAULT = "PARROT_SCHEME_DISPATCH_FAULT"
+DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit")
 
 
 def build(manifest, *target):
@@ -89,19 +94,25 @@ def on_remote(args, endpoints, env, test):
         remote(args, "rmdir", link)
 
 
-def run(args, env, endpoint, variable, settings, case, marker, away, extra=None, output=None):
+def invoke(args, env, endpoints, settings, case, away):
     test = ["--exact", case, "--nocapture"]
-    endpoints = {variable: endpoint, **(extra or {})}
     if away:
-        result = on_remote(args, endpoints, settings, test)
-    else:
-        result = subprocess.run([args.exe, *test], text=True, timeout=30,
-                                env={**env, **settings, **endpoints},
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
+        return on_remote(args, endpoints, settings, test)
+    return subprocess.run([args.exe, *test], text=True, timeout=30,
+                          env={**env, **settings, **endpoints},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT)
+
+
+def check_result(result, marker):
     if (result.returncode or result.stdout.splitlines().count(marker) != 1
             or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1):
         raise RuntimeError(f"{marker} missing or test failed: {result.stdout}")
+
+
+def run(args, env, endpoint, variable, settings, case, marker, away, extra=None, output=None):
+    result = invoke(args, env, {variable: endpoint, **(extra or {})}, settings, case, away)
+    check_result(result, marker)
     if output is not None:
         output.extend(result.stdout.splitlines())
     return "remote" if away else "local"
@@ -126,6 +137,53 @@ def scheme(args, env, root, index):
     with service(cmd, config, root / "second.log", "SERVICE_READY") as address:
         execute(address, "cancelled" if cancel else "resume", not origin)
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
+
+
+def scheme_dispatch(args, env, root, index):
+    fault = DISPATCH_CASES[index % len(DISPATCH_CASES)]
+    first_remote = bool(index // len(DISPATCH_CASES) % 2)
+    sites = {"a": first_remote, "b": not first_remote}
+    config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
+    cmd = [args.exe, "--exact", SERVICE, "--nocapture"]
+
+    @contextmanager
+    def both(phase):
+        def start(name):
+            settings = {**env, "PARROT_SCHEME_DURABLE_CHILD": str(root / name)}
+            return service(cmd, settings, root / f"{name}-{phase}.log", "SERVICE_READY")
+        with start("journal") as journal, start("business") as business:
+            yield {ENDPOINT: journal, LEDGER: business}
+
+    def compete(role):
+        result = invoke(args, env, endpoints, {**config, ROLE: role}, DISPATCH, sites[role])
+        lines = result.stdout.splitlines()
+        if fault == "exit" and result.returncode == 86 and lines.count(f"DISPATCH_EXIT {role}") == 1:
+            return True
+        check_result(result, f"DISPATCH_FINISHED {role}")
+        won = lines.count(f"DISPATCH_WIN {role}")
+        lost = lines.count(f"DISPATCH_LOST {role}")
+        if won + lost != 1 or (fault == "exit" and won):
+            raise RuntimeError(f"unexpected claim result: {result.stdout}")
+        return bool(won)
+
+    with both("race") as endpoints:
+        check_result(invoke(args, env, endpoints, {**config, ROLE: "init"}, DISPATCH, first_remote),
+                     "DISPATCH_FINISHED init")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            wins = list(pool.map(compete, sites))
+        if sum(wins) != 1:
+            raise RuntimeError(f"expected one successful claim, got {wins}")
+        winner = "a" if wins[0] else "b"
+    with both("restart") as endpoints:
+        result = invoke(args, env, endpoints, {**config, ROLE: "recover"}, DISPATCH, not sites[winner])
+        check_result(result, "DISPATCH_FINISHED recover")
+        pending = fault == "claim-ack"
+        marker = "DISPATCH_PENDING 0" if pending else f"DISPATCH_RECOVERED {winner} 1 2/3"
+        if result.stdout.splitlines().count(marker) != 1:
+            raise RuntimeError(f"wrong ledger or replay: {result.stdout}")
+    return dict(fault=fault, claimant="remote" if sites[winner] else "local",
+                recovery="local" if sites[winner] else "remote", effects=0 if pending else 1,
+                result="Pending" if pending else "2/3", version=1 if pending else 2)
 
 
 def temporal(args, env, root, index):
@@ -318,7 +376,7 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--case", choices=["scheme", "scheme-dispatch", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -328,13 +386,15 @@ def main():
     parser.add_argument("--cycles", type=int)
     args = parser.parse_args()
     if args.cycles is None:
-        args.cycles = 2 * len(ACTOR_CASES) if args.case == "actor-receipt" else 4
+        args.cycles = {"actor-receipt": 2 * len(ACTOR_CASES),
+                       "scheme-dispatch": 2 * len(DISPATCH_CASES)}.get(args.case, 4)
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("need a positive cycle count and absolute remote executable path")
     args.uid = remote(args, "id", "-u")
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "scheme-dispatch": (scheme_dispatch, SCHEME),
                        "temporal": (temporal, AUDIT),
                        "actor": (actor, ACTOR), "actor-receipt": (actor_receipt, ACTOR),
                        "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]

@@ -1,5 +1,6 @@
 use super::*;
 use std::path::Path;
+mod dispatch;
 mod faults;
 
 const ROOT: &str = "PARROT_SCHEME_ROUTE_STORE";
@@ -16,7 +17,7 @@ async fn source() -> Arc<MemoryCapabilityAuthority> {
     source
 }
 
-async fn dispatch_route(store: &Store) -> (Service, Record, Arc<MemoryCapabilityAuthority>) {
+async fn dispatch_authority() -> (CapabilitySet, Arc<MemoryCapabilityAuthority>) {
     let mut policy = policy();
     policy.grants[0].operations.insert("dispatch".into());
     let authority = Arc::new(MemoryCapabilityAuthority::default());
@@ -24,7 +25,11 @@ async fn dispatch_route(store: &Store) -> (Service, Record, Arc<MemoryCapability
         .publish(&scope(), 0, Some(policy.clone()))
         .await
         .unwrap();
-    let caps = CapabilitySet::scoped(policy).unwrap();
+    (CapabilitySet::scoped(policy).unwrap(), authority)
+}
+
+async fn dispatch_route(store: &Store) -> (Service, Record, Arc<MemoryCapabilityAuthority>) {
+    let (caps, authority) = dispatch_authority().await;
     let record = bound(&caps);
     let service = Service::provision(store.clone(), record.clone(), authority.clone(), 1, caps)
         .await
@@ -67,10 +72,7 @@ async fn dispatch_once_two_recovery_processes_share_one_claim() {
     const WORK: &str = "PARROT_SCHEME_DISPATCH_TEST_ROOT";
     if let Some(dir) = std::env::var_os(WORK) {
         let root = Path::new(&dir);
-        let mut policy = policy();
-        policy.grants[0].operations.insert("dispatch".into());
-        let live = Arc::new(MemoryCapabilityAuthority::default());
-        live.publish(&scope(), 0, Some(policy)).await.unwrap();
+        let (_, live) = dispatch_authority().await;
         let service = Service::restore(journal(root), "handoff", live)
             .await
             .unwrap();
