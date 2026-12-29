@@ -33,7 +33,7 @@ class ArchiveTests(unittest.TestCase):
             index = root / 'index/pa/rr'
             index.mkdir(parents=True)
             for name, version in versions.items():
-                (index / name).write_text(json.dumps(dict(name=name, vers=version, yanked=False)))
+                (index / name).write_text(json.dumps(dict(name=name, vers=version, yanked=None)))
             local = tomllib.loads(legacy.consumer_manifest(root, False))['dependencies']
             for name, version in versions.items():
                 self.assertEqual(local[name], '=' + version)
@@ -49,7 +49,7 @@ class ArchiveTests(unittest.TestCase):
             index = root / 'index/pa/rr/parrot-flume'
             index.parent.mkdir(parents=True)
             entry = dict(name=index.name, vers='0.1.2', yanked=False)
-            for rows in [[], [dict(entry, yanked=True)], [dict(entry, name='parrot-actor')],
+            for rows in [[], [dict(entry, yanked=True)], [dict(entry, yanked=0)], [dict(entry, name='parrot-actor')],
                          [entry, dict(entry, vers='0.1.3')]]:
                 index.write_text('\n'.join(map(json.dumps, rows)))
                 with self.subTest(rows=rows), self.assertRaises(ValueError):

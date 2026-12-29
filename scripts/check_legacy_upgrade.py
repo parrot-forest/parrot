@@ -129,7 +129,9 @@ def candidate_version(registry, name):
     entries = [json.loads(line) for line in index.read_bytes().splitlines() if line]
     if any(entry["name"] != name for entry in entries):
         raise ValueError(f"wrong index identity for {name}")
-    versions = [entry["vers"] for entry in entries if entry.get("yanked", False) is False]
+    # Cargo's temporary registry writes null for an unpublished candidate.
+    versions = [entry["vers"] for entry in entries
+                if entry.get("yanked") is None or entry["yanked"] is False]
     if len(versions) != 1:
         raise ValueError(f"expected one candidate {name} version, found {versions}")
     return versions[0]
