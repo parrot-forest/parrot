@@ -1,10 +1,10 @@
 //! Native Scheme graph composition over a host-authorized deployment catalog.
 
 use super::control::{identifier, natural, SchemeControl, SchemeOperation};
-use super::{decode_portable_datum, encode_portable_datum, SchemeProjection};
+use super::{decode_portable_datum, encode_portable_datum, SchemeNode, SchemeProjection};
 use parrot_orchestration_core::{
-    BudgetSnapshot, CapabilitySet, EventKind, FlowDefinition, OrchestrationEvent,
-    OrchestrationValue, TransitionCondition, TransitionSpec,
+    BudgetSnapshot, CapabilitySet, EventKind, ExecutionProfile, FlowDefinition, NodeSpec,
+    OrchestrationEvent, OrchestrationValue, TransitionCondition, TransitionSpec,
 };
 use parrot_orchestration_runtime::{
     AtomicEventStore, CheckpointStore, DurableError, EventCursor, IdempotencyStore, InlineRuntime,
@@ -16,9 +16,30 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 struct Deployment {
+    registration: bool,
     flow: FlowDefinition,
     control: Arc<SchemeControl>,
     source: Option<OrchestrationValue>,
+}
+
+#[derive(serde::Serialize)]
+struct Procedure {
+    #[serde(skip)]
+    context: Context,
+    spec: NodeSpec,
+    source_name: String,
+    sha256: String,
+    input: SchemeProjection,
+    output: SchemeProjection,
+}
+
+type Deployments = BTreeMap<(String, u64), Deployment>;
+
+impl SchemeNode {
+    /// Digest of the exact UTF-8 procedure source supplied by the trusted host.
+    pub fn source_sha256(&self) -> String {
+        format!("{:x}", Sha256::digest(self.source.as_bytes()))
+    }
 }
 
 struct Catalog {
@@ -31,8 +52,8 @@ struct Catalog {
     tail: tokio::sync::Mutex<String>,
 }
 
-/// One tenant, application and runtime per host. The template's nodes form the
-/// complete allowlist, including their executor, profile, config and schemas.
+/// One tenant, application and runtime per host. Only template nodes and
+/// explicitly approved, registered in-memory procedures can be composed.
 pub struct SchemeGraphHost {
     tenant: String,
     actor: String,
@@ -41,7 +62,8 @@ pub struct SchemeGraphHost {
     grants: CapabilitySet,
     limit: usize,
     catalog: Option<Catalog>,
-    deployments: Mutex<BTreeMap<(String, u64), Deployment>>,
+    procedures: BTreeMap<String, BTreeMap<u64, Procedure>>,
+    deployments: Mutex<Deployments>,
 }
 
 impl SchemeGraphHost {
@@ -70,8 +92,80 @@ impl SchemeGraphHost {
             grants,
             limit,
             catalog: None,
+            procedures: BTreeMap::new(),
             deployments: Mutex::default(),
         })
+    }
+
+    /// Authorize an inline Scheme procedure before opening the catalog.
+    /// The host supplies the source and a tenant-scoped Context. Use a
+    /// distinct kind for each procedure version. Registration is separate.
+    pub fn with_memory_procedure(mut self, spec: NodeSpec, node: SchemeNode) -> Result<Self> {
+        let version: u64 = spec.version.parse().map_err(|_| Error::InvalidValue)?;
+        if version == 0
+            || version.to_string() != spec.version
+            || spec.id.trim().is_empty()
+            || spec.id.len() > 1024
+            || spec.kind.trim().is_empty()
+            || node.source.trim().is_empty()
+            || node.source_name.trim().is_empty()
+        {
+            return Err(Error::InvalidValue);
+        }
+        if self.catalog.is_some()
+            || !self
+                .deployments
+                .get_mut()
+                .map_err(|_| Error::Denied)?
+                .is_empty()
+            || self.template.flow().node(&spec.id).is_some()
+            || spec.execution != ExecutionProfile::Inline
+            || node.context.tenant() != self.tenant
+            || !spec
+                .required_capabilities
+                .names
+                .is_subset(&self.grants.names)
+        {
+            return Err(Error::Denied);
+        }
+        node.context.remaining()?;
+        let versions = self.procedures.entry(spec.id.clone()).or_default();
+        if versions.contains_key(&version) {
+            return Err(Error::Denied);
+        }
+        let procedure = Procedure {
+            context: node.context.clone(),
+            source_name: node.source_name.to_string(),
+            sha256: node.source_sha256(),
+            input: node.input_projection,
+            output: node.output_projection,
+            spec,
+        };
+        self.template = self
+            .template
+            .with_additional_executor(procedure.spec.kind.clone(), Arc::new(node))
+            .map_err(|_| Error::Denied)?;
+        versions.insert(version, procedure);
+        Ok(self)
+    }
+
+    /// Bind an independently grantable (procedure-id version source-sha256)
+    /// operation. Each registration publishes one versioned single-node graph.
+    pub fn bind_register(self: &Arc<Self>, registry: &mut Registry, key: &str) -> Result<()> {
+        let host = self.clone();
+        registry.service(
+            Binding::new(
+                key,
+                Contract {
+                    access: Access::Write,
+                    ..Default::default()
+                },
+            ),
+            move |ctx, value| {
+                let host = host.clone();
+                async move { host.deploy(ctx, value, true).await }
+            },
+        )
     }
 
     /// Open an append-only deployment catalog before registering any bindings.
@@ -105,7 +199,7 @@ impl SchemeGraphHost {
         }
         let stream = format!("scheme-graphs-v1-{:x}", namespace.finalize());
         // Only Rust policy metadata is hashed here. The persisted graph is +datum.
-        let policy = Sha256::digest(
+        let policy: [u8; 32] = Sha256::digest(
             serde_json::to_vec(&(
                 &stream,
                 release,
@@ -118,6 +212,16 @@ impl SchemeGraphHost {
             .map_err(|_| Error::InvalidValue)?,
         )
         .into();
+        // Keep the digest of catalogs without procedure support unchanged.
+        let policy = if self.procedures.is_empty() {
+            policy
+        } else {
+            let mut hash = Sha256::new();
+            hash.update(b"scheme-graph-procedures-v1");
+            hash.update(policy);
+            hash.update(serde_json::to_vec(&self.procedures).map_err(|_| Error::InvalidValue)?);
+            hash.finalize().into()
+        };
         self.catalog = Some(Catalog {
             stream,
             policy,
@@ -148,7 +252,7 @@ impl SchemeGraphHost {
             ),
             move |ctx, value| {
                 let host = host.clone();
-                async move { host.deploy(ctx, value).await }
+                async move { host.deploy(ctx, value, false).await }
             },
         )
     }
@@ -215,10 +319,40 @@ impl SchemeGraphHost {
         Ok(())
     }
 
-    fn compile(&self, value: &Datum) -> Result<Deployment> {
+    fn compile(&self, value: &Datum, additions: &Deployments) -> Result<Deployment> {
+        if let [name, version, sha256] = list(value)? {
+            let name = identifier(name)?;
+            let version = natural(version)?;
+            let approved = self
+                .procedures
+                .get(name)
+                .and_then(|versions| versions.get(&version))
+                .ok_or(Error::Denied)?;
+            if identifier(sha256)? != approved.sha256 {
+                return Err(Error::Denied);
+            }
+            approved.context.remaining()?;
+            if self.budget.steps_remaining() == 0 {
+                return Err(Error::Limit);
+            }
+            return self.prepare(
+                value,
+                FlowDefinition {
+                    id: name.into(),
+                    version,
+                    nodes: vec![approved.spec.clone()],
+                    transitions: vec![],
+                    ..self.template.flow().clone()
+                },
+                true,
+            );
+        }
         let [name, version, nodes, edges] = list(value)? else {
             return Err(Error::InvalidValue);
         };
+        if self.procedures.contains_key(identifier(name)?) {
+            return Err(Error::Denied);
+        }
         let (nodes, edges) = (list(nodes)?, list(edges)?);
         if nodes.len() > self.budget.steps_remaining() as usize
             || nodes.len() > 1024
@@ -238,10 +372,35 @@ impl SchemeGraphHost {
             let [id, binding, options @ ..] = list(node)? else {
                 return Err(Error::InvalidValue);
             };
-            let mut spec = template
-                .node(identifier(binding)?)
-                .ok_or(Error::Denied)?
-                .clone();
+            let mut spec = if let Datum::List(_, None) = binding {
+                let [procedure, version] = list(binding)? else {
+                    return Err(Error::InvalidValue);
+                };
+                let key = (identifier(procedure)?.to_owned(), natural(version)?);
+                self.procedures
+                    .get(&key.0)
+                    .and_then(|versions| versions.get(&key.1))
+                    .ok_or(Error::Denied)?
+                    .context
+                    .remaining()?;
+                let deployed = self.deployments.lock().map_err(|_| Error::Denied)?;
+                let registration = additions
+                    .get(&key)
+                    .or_else(|| deployed.get(&key))
+                    .filter(|d| d.registration)
+                    .ok_or(Error::Denied)?;
+                registration
+                    .flow
+                    .nodes
+                    .first()
+                    .ok_or(Error::Integrity)?
+                    .clone()
+            } else {
+                template
+                    .node(identifier(binding)?)
+                    .ok_or(Error::Denied)?
+                    .clone()
+            };
             if !spec
                 .required_capabilities
                 .names
@@ -361,6 +520,15 @@ impl SchemeGraphHost {
                 None => transition,
             });
         }
+        self.prepare(value, flow, false)
+    }
+
+    fn prepare(
+        &self,
+        value: &Datum,
+        flow: FlowDefinition,
+        registration: bool,
+    ) -> Result<Deployment> {
         let runtime = self
             .template
             .deploy_flow(flow.clone())
@@ -387,6 +555,7 @@ impl SchemeGraphHost {
             self.grants.clone(),
         )?);
         Ok(Deployment {
+            registration,
             flow,
             control,
             source,
@@ -427,7 +596,7 @@ impl SchemeGraphHost {
                     return Err(Error::Integrity);
                 }
                 let value = decode_portable_datum(source).map_err(|_| Error::Integrity)?;
-                let deployment = self.compile(&value)?;
+                let deployment = self.compile(&value, &additions)?;
                 let key = (deployment.flow.id.clone(), deployment.flow.version);
                 if deployment.source.as_ref() != Some(source)
                     || additions.insert(key, deployment).is_some()
@@ -448,12 +617,23 @@ impl SchemeGraphHost {
         }
     }
 
-    async fn deploy(&self, ctx: Context, value: Datum) -> Result<Datum> {
+    async fn deploy(&self, ctx: Context, value: Datum, registration: bool) -> Result<Datum> {
         self.check(&ctx)?;
-        let deployment = self.compile(&value)?;
+        if list(&value)?.len() != if registration { 3 } else { 4 } {
+            return Err(Error::InvalidValue);
+        }
+        // A different catalog writer may have registered a procedure.
+        if !registration && !self.procedures.is_empty() {
+            self.refresh().await?;
+            self.check(&ctx)?;
+        }
+        let deployment = self.compile(&value, &Deployments::new())?;
         let key = (deployment.flow.id.clone(), deployment.flow.version);
         let existing = |old: &Deployment| {
-            if old.flow == deployment.flow && old.source == deployment.source {
+            if old.registration == deployment.registration
+                && old.flow == deployment.flow
+                && old.source == deployment.source
+            {
                 Ok(Datum::Boolean(true))
             } else {
                 Err(Error::Denied)

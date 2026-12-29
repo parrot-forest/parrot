@@ -18,6 +18,7 @@ use parrot_workflow_core::{WorkflowDefinition, ACTIVITY};
 use parrot_workflow_runtime::{workflow_registry, WorkflowRuntime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod registration;
 mod remote;
 
 struct AgentStep(Arc<AtomicUsize>);

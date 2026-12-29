@@ -4377,6 +4377,18 @@ impl InlineRuntime {
         Ok(self)
     }
 
+    /// Add a host-approved executor to this deployment template. Existing
+    /// runtimes retain their bindings. Duplicate kinds and frozen catalogs
+    /// are rejected under the same rules as NodeRegistry::register.
+    pub fn with_additional_executor(
+        mut self,
+        kind: impl Into<String>,
+        executor: Arc<dyn NodeExecutor>,
+    ) -> Result<Self, RuntimeError> {
+        self.registry.register(kind, executor)?;
+        Ok(self)
+    }
+
     /// Deploy another graph with the same executor bindings and runtime policy.
     /// The caller is responsible for authorizing the submitted node definitions.
     pub fn deploy_flow(&self, flow: FlowDefinition) -> Result<Self, RuntimeError> {
