@@ -52,17 +52,9 @@ async fn receipt_headers_require_opt_in_and_reservation() {
     assert!(result.is_err());
 }
 
-#[tokio::test]
-#[ignore = "requires PostgreSQL"]
-async fn successful_inference_holds_budget_until_independent_confirmation() {
-    let db = sqlx::PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
-    prepare(&db).await;
-    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
+async fn billing_router(db: &sqlx::PgPool, scope: &str, url: &str) -> ProviderRouter {
     let registry = ProviderRegistry::default();
-    registry.register_billing_gateway(gateway(&url)).unwrap();
+    registry.register_billing_gateway(gateway(url)).unwrap();
     let policy = RoutePolicy {
         budget: UsageBudget {
             max_cost_micros: 100,
@@ -70,12 +62,11 @@ async fn successful_inference_holds_budget_until_independent_confirmation() {
         },
         ..Default::default()
     };
-    let scope = uuid::Uuid::new_v4().to_string();
-    let router = ProviderRouter::postgres(
+    ProviderRouter::postgres(
         registry,
         policy,
         db.clone(),
-        &scope,
+        scope,
         UsageTotals {
             calls: 1,
             input_tokens: 100,
@@ -87,7 +78,51 @@ async fn successful_inference_holds_budget_until_independent_confirmation() {
     .await
     .unwrap()
     .for_run("private-tenant", "app", "run")
-    .unwrap();
+    .unwrap()
+}
+
+async fn confirm(
+    server: &TcpListener,
+    router: &ProviderRouter,
+    auth: &HttpProviderBillingAuthority,
+    bill: ProviderCharge,
+) -> Result<ProviderAttempt, ProviderError> {
+    exchange(
+        server,
+        &format!("provider-charge/{}", bill.lookup_id),
+        router.reconcile_provider_bill("one", auth),
+        |challenge| {
+            let stmt = statement(challenge, bill);
+            let signature = signer()
+                .sign(&stmt.signing_bytes().unwrap())
+                .as_ref()
+                .to_vec();
+            (
+                200,
+                serde_json::to_vec(&SignedSettlement {
+                    statement: stmt,
+                    signature,
+                })
+                .unwrap(),
+            )
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn successful_inference_holds_budget_until_independent_confirmation() {
+    let mut db =
+        sqlx::PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+    prepare(&db).await;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let scope = uuid::Uuid::new_v4().to_string();
+    let mut router = billing_router(&db, &scope, &url).await;
+    let mode = std::env::var("PARROT_TEST_PROVIDER_PROMOTION").ok();
     let request = text_request("one", "hello");
     let serve = async {
         let (mut stream, id, _) = receive(&server, "POST").await;
@@ -128,39 +163,81 @@ async fn successful_inference_holds_budget_until_independent_confirmation() {
         .unwrap()
         .with_opaque_receipts();
     usage.estimated_cost_micros = 42;
-    let result = exchange(
-        &server,
-        &format!("provider-charge/{id}"),
-        router.reconcile_provider_bill("one", &auth),
-        |challenge| {
-            let stmt = statement(
-                challenge,
-                ProviderCharge {
-                    lookup_id: id,
-                    receipt: "paid".into(),
-                    usage,
-                },
-            );
-            let signature = signer()
-                .sign(&stmt.signing_bytes().unwrap())
-                .as_ref()
-                .to_vec();
-            (
-                200,
-                serde_json::to_vec(&SignedSettlement {
-                    statement: stmt,
-                    signature,
-                })
+    assert_eq!(record.key.lookup_id().unwrap(), id);
+    let bill = || ProviderCharge {
+        lookup_id: id.clone(),
+        receipt: "paid".into(),
+        usage: usage.clone(),
+    };
+    let result = if let Some(mode) = mode {
+        promotion_step("PROVIDER_READY", "post");
+        let ambiguous = confirm(&server, &router, &auth, bill()).await;
+        assert!(
+            matches!(&ambiguous, Err(ProviderError::OutcomeUnknown { request_id, provider_id })
+            if request_id == "one" && provider_id == "gateway"),
+            "{ambiguous:?}"
+        );
+        drop(router);
+        drop(db);
+        promotion_step("PROVIDER_UNKNOWN", "recover");
+        db = sqlx::PgPool::connect(&std::env::var("PARROT_TEST_STANDBY_URL").unwrap())
+            .await
+            .unwrap();
+        router = billing_router(&db, &scope, &url).await;
+        let latest = router.provider_attempt("one").await.unwrap().unwrap();
+        assert_eq!(latest.key, record.key);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), router.complete(request.clone()))
+                .await
                 .unwrap(),
-            )
-        },
-    )
-    .await
-    .unwrap();
+            Err(RouteError::Provider(ProviderError::OutcomeUnknown { .. }))
+        ));
+        match mode.as_str() {
+            "retained" => {
+                assert!(matches!(
+                    latest.state,
+                    ProviderBillingState::Verified { .. }
+                ));
+                latest
+            }
+            "absent" => {
+                assert_eq!(latest, record);
+                assert!(matches!(
+                    router.complete(text_request("two", "new")).await,
+                    Err(RouteError::Provider(ProviderError::BudgetExceeded(_)))
+                ));
+                confirm(&server, &router, &auth, bill()).await.unwrap()
+            }
+            _ => panic!("unrecognized promotion mode"),
+        }
+    } else {
+        confirm(&server, &router, &auth, bill()).await.unwrap()
+    };
     assert!(matches!(
-        result.state,
-        ProviderBillingState::Verified { .. }
+        &result.state,
+        ProviderBillingState::Verified { receipt } if receipt == "paid"
     ));
+    assert_eq!(result.usage, usage);
+    assert_eq!(
+        router.durable_usage_for("gateway", "mock").await.unwrap(),
+        Some(result.charged().unwrap())
+    );
+    // Replay must return the durable result without opening another HTTP connection.
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            router.reconcile_provider_bill("one", &auth)
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        result
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), server.accept())
+            .await
+            .is_err()
+    );
     let allocated: i64 = sqlx::query_scalar(
         "select (allocated->>'cost_micros')::bigint from parrot_provider_budgets where scope=$1",
     )
@@ -169,6 +246,16 @@ async fn successful_inference_holds_budget_until_independent_confirmation() {
     .await
     .unwrap();
     assert_eq!(allocated, 42);
+    println!("PROVIDER_SETTLED");
+}
+
+fn promotion_step(marker: &str, expected: &str) {
+    use std::io::Write;
+    println!("{marker}");
+    std::io::stdout().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), expected);
 }
 
 #[tokio::test]

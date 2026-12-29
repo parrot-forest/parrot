@@ -148,6 +148,68 @@ impl ProviderBillingAuthority for Source {
     }
 }
 
+async fn check_receipt_binding(verified: bool, replacement: Option<Vec<u8>>) {
+    let pool = database().await;
+    let s = scope(&pool).await;
+    let p = Arc::new(MockProvider::new("p"));
+    let router = bind(&open(&pool, &s, vec![p.clone()], 3).await);
+    let request = text_request("invoice", "x");
+    router.complete(request.clone()).await.unwrap();
+    if verified {
+        let attempt = router.provider_attempt("invoice").await.unwrap().unwrap();
+        let bill = ProviderBill {
+            key: attempt.key,
+            receipt: "invoice-1".into(),
+            usage: attempt.usage,
+        };
+        router
+            .reconcile_provider_bill("invoice", &Source(Some(bill)))
+            .await
+            .unwrap();
+    }
+    let changed = sqlx::query("update parrot_provider_attempts set receipt=$2 where scope=$1")
+        .bind(&s)
+        .bind(replacement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let reader = bind(&open(&database().await, &s, vec![p.clone()], 3).await);
+    assert!(matches!(
+        reader.provider_attempt("invoice").await,
+        Err(ProviderError::Protocol(_))
+    ));
+    assert!(matches!(
+        reader
+            .reconcile_provider_bill("invoice", &Source(None))
+            .await,
+        Err(ProviderError::Protocol(_))
+    ));
+    assert!(matches!(
+        reader.complete(request).await,
+        Err(RouteError::Provider(ProviderError::Protocol(_)))
+    ));
+    assert_eq!(p.call_count(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn receipt_binding_rejects_missing_verified_receipt() {
+    check_receipt_binding(true, None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn receipt_binding_rejects_wrong_verified_receipt() {
+    check_receipt_binding(true, Some(vec![7; 32])).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn receipt_binding_rejects_receipt_on_unverified_attempt() {
+    check_receipt_binding(false, Some(vec![8; 32])).await;
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn retry_is_bound_to_the_actual_provider_and_receipts_are_unique() {

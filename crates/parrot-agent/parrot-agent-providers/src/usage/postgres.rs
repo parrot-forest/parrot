@@ -147,6 +147,18 @@ impl ProviderAttemptKey {
 }
 
 impl ProviderAttempt {
+    fn receipt_key(&self) -> Result<Option<Vec<u8>>> {
+        let ProviderBillingState::Verified { receipt } = &self.state else {
+            return Ok(None);
+        };
+        if label(receipt).is_err() || receipt.contains('\0') {
+            return Err(conflict());
+        }
+        Ok(Some(
+            digest((&self.key.tenant, &self.key.provider, receipt))?.to_vec(),
+        ))
+    }
+
     /// The admitted call and monotone usage so far, excluding unused headroom.
     pub fn charged(&self) -> Result<UsageTotals> {
         Ok(UsageTotals {
@@ -298,7 +310,7 @@ impl ProviderRouter {
             .await
             .map_err(|_| prior.key.unknown())?
             .ok_or_else(|| prior.key.unknown())?;
-        if bill.key != prior.key || label(&bill.receipt).is_err() || bill.receipt.contains('\0') {
+        if bill.key != prior.key {
             return Err(conflict());
         }
         let mut next = prior.clone();
@@ -350,8 +362,8 @@ impl Store {
     }
 
     async fn latest(&self, tx: &mut Tx<'_>, op: &[u8; 32]) -> Result<Option<ProviderAttempt>> {
-        let row = sqlx::query_as::<_, (i64, Vec<u8>, Json<ProviderAttempt>)>(
-            "SELECT attempt,account,record FROM parrot_provider_attempts
+        let row = sqlx::query_as::<_, (i64, Vec<u8>, Json<ProviderAttempt>, Option<Vec<u8>>)>(
+            "SELECT attempt,account,record,receipt FROM parrot_provider_attempts
              WHERE scope=$1 AND operation=$2 ORDER BY attempt DESC LIMIT 1",
         )
         .bind(&self.scope)
@@ -359,13 +371,14 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await
         .map_err(unavailable)?;
-        let Some((attempt, account, Json(record))) = row else {
+        let Some((attempt, account, Json(record), receipt)) = row else {
             return Ok(None);
         };
         if record.key.scope != self.scope
             || record.key.operation()? != *op
             || record.key.attempt != attempt
             || record.key.account()?.as_slice() != account
+            || record.receipt_key()? != receipt
         {
             return Err(conflict());
         }
@@ -506,12 +519,7 @@ impl Store {
         validity: Option<std::ops::Range<u64>>,
     ) -> Result<()> {
         let key = &prior.key;
-        let receipt = match &next.state {
-            ProviderBillingState::Verified { receipt } => {
-                Some(digest((&key.tenant, &key.provider, receipt))?.to_vec())
-            }
-            _ => None,
-        };
+        let receipt = next.receipt_key()?;
         let charge = next.charged()?;
         subtract(self.hold, charge).map_err(|_| exhausted())?;
         let mut tx = self.begin().await?;
