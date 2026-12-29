@@ -102,6 +102,52 @@ def promote_after_stop(env, primary, promote_standby):
     promote_standby()
 
 
+def interrupt_commit(phase, command, env, root):
+    """Drop the worker connection while its own write awaits standby replay."""
+    statements = {"journal": "COMMIT", "charge": "INSERT INTO AGENT_TEST_CHARGES%"}
+    statement = statements[phase]
+    cmd, settings = command(f"owner-{phase}")
+    log = root / "worker.log"
+    with log.open("wb") as stream, subprocess.Popen(
+            cmd, env=settings, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
+            text=True) as worker:
+        try:
+            def ready():
+                if worker.poll() is not None:
+                    raise RuntimeError(log.read_text())
+                return f"AGENT_BEFORE_COMMIT {phase}" in log.read_text().splitlines()
+
+            wait_until(ready, "worker missed the requested write")
+            sql(env, 55434, "select pg_wal_replay_pause()")
+            try:
+                wait_until(lambda: sql(env, 55434, "select pg_get_wal_replay_pause_state()") == "paused",
+                           "standby did not pause")
+                worker.stdin.write("commit\n")
+                worker.stdin.flush()
+
+                def disconnect():
+                    if worker.poll() is not None:
+                        raise RuntimeError(log.read_text())
+                    result = sql(env, 55433, f"""with target as materialized (
+                        select pid from pg_stat_activity where datname = current_database()
+                        and application_name = 'agent-owner-{phase}' and state = 'active'
+                        and wait_event = 'SyncRep' and upper(trim(query)) like '{statement}')
+                        select pg_terminate_backend(pid, 5000) from target
+                        where (select count(*) from target) = 1""")
+                    return result == "t"
+
+                wait_until(disconnect, "no uniquely identified Agent commit waiting for replay")
+                status = worker.wait(timeout=10)
+                result = log.read_text()
+                if status != 78 or result.splitlines().count(f"AGENT_ACK_LOST {phase}") != 1:
+                    raise RuntimeError(result)
+            finally:
+                sql(env, 55434, "select pg_wal_replay_resume()")
+        finally:
+            stop(worker)
+    return result, status
+
+
 def promote(env, primary, replication, promote_standby):
     app = env[APP]
     snapshot = f"""select r.checkpoint_version, md5(r.checkpoint::text),
@@ -154,6 +200,8 @@ def main():
     parser.add_argument("--remote-bin", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--standby-image", default="postgres:17")
+    parser.add_argument("--interrupt", choices=["charge", "journal"],
+                        help="drop a worker acknowledgement before the replication outage")
     parser.add_argument("--cycles", type=int, default=2)
     args = parser.parse_args()
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
@@ -178,8 +226,17 @@ def main():
             connect(env, 55433)
             with instance(env, "primary", 55433) as primary, replica(args, env) as pair:
                 version = sql(env, 55433, "show server_version")
+                def failover(active):
+                    evidence = promote(active, primary, *pair)
+                    if args.interrupt:
+                        evidence.update(lost_ack=args.interrupt, worker_wait="SyncRep")
+                    return evidence
+
+                def interrupt(command, active, root):
+                    return interrupt_commit(args.interrupt, command, active, root)
+
                 result = cycle(args, exe, env, Path(tmp), remote_owner=index % 2 == 0,
-                               promote=lambda active: promote(active, primary, *pair))
+                               promote=failover, interrupt=interrupt if args.interrupt else None)
             if digest != remote(args, "sha256sum", args.remote_bin).split()[0]:
                 raise RuntimeError("test worker changed during promotion")
             print(json.dumps(dict(cycle=index+1, primary_version=version, **result)), flush=True)

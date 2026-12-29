@@ -141,8 +141,71 @@ async fn independent_journals_reject_stale_or_substituted_history() {
     ));
 }
 
-// The worker exits only after the PostgreSQL Journal has durably committed
-// the response, before the parent relationship CAS.
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn executing_child_rejects_late_terminal_writes_until_journal_settles() {
+    use parrot_agent_durable::Journal;
+    let app = uuid::Uuid::new_v4().to_string();
+    let db = store(&app, "merchant").await;
+    let stale = store(&app, "merchant").await;
+    db.admit_bound(child(), [1; 32]).await.unwrap();
+    let mut journal = Journal::create(
+        agent_graph(),
+        "child".into(),
+        AgentValue::Text("order".into()),
+    )
+    .unwrap();
+    db.commit(&mut journal).await.unwrap();
+    journal.status = JournalStatus::Executing;
+    db.commit(&mut journal).await.unwrap();
+    for status in [
+        ChildRunStatus::Cancelled,
+        ChildRunStatus::Failed,
+        ChildRunStatus::Completed,
+    ] {
+        let mut late = child();
+        late.status = status;
+        if late.status == ChildRunStatus::Completed {
+            late.result = Some(AgentValue::Text("unverified".into()));
+        } else {
+            late.error = Some("late worker".into());
+        }
+        let result = stale.update_if_revision(late, 0).await;
+        assert!(matches!(result, Err(StoreError::Failure(_))), "{result:?}");
+        assert_eq!(
+            db.read_bound("child", [1; 32]).await.unwrap(),
+            Some((child(), 0))
+        );
+    }
+    journal
+        .transition(JournalStatus::Cancelled, "confirmed cancellation")
+        .unwrap();
+    db.commit(&mut journal).await.unwrap();
+    let mut terminal = child();
+    terminal.status = ChildRunStatus::Cancelled;
+    terminal.error = Some("confirmed cancellation".into());
+    assert_eq!(db.update_if_revision(terminal, 0).await.unwrap(), 1);
+}
+
+// The controller pauses standby replay before allowing a specific test write.
+fn handoff_barrier(phase: &str) -> bool {
+    if std::env::var("PARROT_TEST_HANDOFF_ROLE").ok() != Some(format!("owner-{phase}")) {
+        return false;
+    }
+    println!("AGENT_BEFORE_COMMIT {phase}");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "commit");
+    true
+}
+
+fn lost_ack(phase: &str) -> ! {
+    println!("AGENT_ACK_LOST {phase}");
+    std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    std::process::exit(78)
+}
+
 struct CrashAfterCommit(Arc<PostgresAgentStore>);
 #[async_trait]
 impl RunJournal for CrashAfterCommit {
@@ -150,6 +213,15 @@ impl RunJournal for CrashAfterCommit {
         self.0.restore(id).await
     }
     async fn commit(&self, run: &mut parrot_agent_durable::Journal) -> Result<(), StoreError> {
+        if run.status == JournalStatus::Completed && handoff_barrier("journal") {
+            let result = self.0.commit(run).await;
+            assert!(
+                matches!(&result, Err(StoreError::CommitUnknown(id))
+                if id == &run.checkpoint.run_id),
+                "{result:?}"
+            );
+            lost_ack("journal");
+        }
         self.0.commit(run).await?;
         if run.status == JournalStatus::Completed {
             std::process::exit(77);
@@ -176,10 +248,22 @@ impl AgentNodeExecutor for Once {
             output_tokens: 4,
         })
         .unwrap();
-        self.0
+        let interrupted = handoff_barrier("charge");
+        let result = self
+            .0
             .execute(sqlx::query("insert into agent_test_charges(app) values($1)").bind(app))
-            .await
-            .unwrap();
+            .await;
+        if interrupted {
+            assert!(
+                matches!(
+                    &result,
+                    Err(sqlx::Error::Io(_)) | Err(sqlx::Error::Database(_))
+                ),
+                "{result:?}"
+            );
+            lost_ack("charge");
+        }
+        result.unwrap();
         Ok(NodeResult {
             output: AgentValue::Text("paid".into()),
             events: vec![],

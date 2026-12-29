@@ -66,7 +66,10 @@ async fn worker(pool: PgPool, app: &str, crash: bool) {
     })
     .await
     .unwrap();
-    if std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref() == Ok("owner") {
+    if matches!(
+        std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref(),
+        Ok("owner" | "owner-journal" | "owner-charge")
+    ) {
         println!("AGENT_CLAIM {}", serde_json::to_string(&item).unwrap());
         std::io::Write::flush(&mut std::io::stdout()).unwrap();
     }
@@ -126,7 +129,7 @@ async fn process_receipt_and_crash_recovery_settle_once() {
     let role = std::env::var("PARROT_TEST_HANDOFF_ROLE").ok();
     let role = role.as_deref();
     let app_id = || std::env::var("PARROT_TEST_HANDOFF_APP").unwrap();
-    if role == Some("owner") {
+    if matches!(role, Some("owner" | "owner-journal" | "owner-charge")) {
         worker(pool, &app_id(), true).await;
         panic!("worker did not exit at the journal boundary");
     }
@@ -165,14 +168,50 @@ async fn process_receipt_and_crash_recovery_settle_once() {
         };
         let cancel = CancellationHandle::new();
         let runtime = build();
-        if role == Some("stale") {
+        if role == Some("verify-pending") {
+            let saved = cp.load("parent").await.unwrap().unwrap();
+            let [active] = saved.active_nodes.as_slice() else {
+                panic!("lost active child")
+            };
+            let op = format!("parent:{}", active.context.step_id);
+            assert!(
+                matches!(&saved.status, CheckpointStatus::Unknown { operation_id, .. } if operation_id == &op)
+            );
+            assert_eq!(
+                saved.admission.as_ref().unwrap().child_reservations.len(),
+                1
+            );
+            assert!(!runtime.has_ready_receipt(&saved).await.unwrap());
+            for _ in 0..2 {
+                assert!(runtime
+                    .resume_ready_checkpoint(saved.clone(), &cancel, true, cp.clone(), None)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            let id = format!("parent/agent/agent/{}", active.context.step_id);
+            assert_eq!(
+                db.restore(&id).await.unwrap().status,
+                JournalStatus::Executing
+            );
+            assert_eq!(
+                db.get(&id).await.unwrap().unwrap().status,
+                ChildRunStatus::Running
+            );
+            assert_eq!(db.revision(&id).await.unwrap(), 0);
+            assert_eq!(cp.load("parent").await.unwrap().unwrap(), saved);
+            println!("AGENT_UNRESOLVED");
+            return;
+        }
+        if matches!(role, Some("stale" | "stale-pending")) {
             use parrot_orchestration_runtime::{WorkItem, WorkResult};
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).unwrap();
             let item: WorkItem = serde_json::from_str(&line).unwrap();
             deployed.bind(&item).unwrap();
             let saved = cp.load("parent").await.unwrap().unwrap();
-            assert!(saved.completed);
+            let pending = role == Some("stale-pending");
+            assert_eq!(saved.completed, !pending);
             let result = WorkResult {
                 work_id: item.work_id,
                 run_id: item.run_id,
@@ -188,15 +227,17 @@ async fn process_receipt_and_crash_recovery_settle_once() {
             ));
             let id = format!("parent/agent/agent/{}", item.context.step_id);
             let mut late = db.get(&id).await.unwrap().unwrap();
-            assert_eq!(late.status, ChildRunStatus::Completed);
+            let expected = if pending {
+                ChildRunStatus::Running
+            } else {
+                ChildRunStatus::Completed
+            };
+            assert_eq!(late.status, expected);
             late.status = ChildRunStatus::Cancelled;
             late.error = Some("late cancellation".into());
             late.result = None;
             assert!(db.update_if_revision(late, 0).await.is_err());
-            assert_eq!(
-                db.get(&id).await.unwrap().unwrap().status,
-                ChildRunStatus::Completed
-            );
+            assert_eq!(db.get(&id).await.unwrap().unwrap().status, expected);
             assert_eq!(cp.load("parent").await.unwrap().unwrap(), saved);
             println!("AGENT_STALE_REJECTED");
             return;

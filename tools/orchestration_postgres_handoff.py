@@ -37,8 +37,9 @@ def remote(args, *cmd):
 
 def invocation(args, env, exe, role, sockets, remote_owner):
     case = AGENT if args.case == "agent" else CASE
-    if (role in ("owner", "stale")) != remote_owner:
-        return [str(exe), *case], {**env, ROLE: role}
+    tag = f"&application_name=agent-{role}" if role in ("owner-charge", "owner-journal") else ""
+    if (role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending")) != remote_owner:
+        return [str(exe), *case], {**env, ROLE: role, URL: env[URL] + tag}
     sock = remote(args, "mktemp", "-d", "/tmp/parrot-lease.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-lease\.[a-zA-Z0-9]{8}", sock):
         raise RuntimeError("unexpected remote socket directory")
@@ -48,7 +49,7 @@ def invocation(args, env, exe, role, sockets, remote_owner):
     command = ssh(args, "docker", "run", "--rm", "--network", "none", "--read-only",
                   "--user", args.uid, "-i", "--mount", f"type=bind,source={sock},target=/db,readonly",
                   "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
-                  "-e", f"{URL}=postgresql://fixture@localhost:55433/postgres?host=%2Fdb",
+                  "-e", f"{URL}=postgresql://fixture@localhost:55433/postgres?host=%2Fdb{tag}",
                   "-e", f"{APP}={env[APP]}", "-e", f"{ROLE}={role}",
                   "--entrypoint", "/worker", args.image, *case, forwarding=link)
     return command, env
@@ -63,7 +64,7 @@ def agent_binary():
     return Path(exe)
 
 
-def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None):
+def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None, interrupt=None):
     def command(role):
         return invocation(args, env, exe, role, sockets, remote_owner)
 
@@ -87,12 +88,16 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None):
                 return "AGENT_SCHEDULER_READY" in log.read_text().splitlines()
 
             wait_until(ready, "scheduler did not start")
-            cmd, settings = command("owner")
-            owner = subprocess.run(cmd, env=settings, text=True, timeout=30, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            if owner.returncode != 77:
-                raise RuntimeError(owner.stdout)
-            claim, = [s for s in owner.stdout.splitlines() if s.startswith("AGENT_CLAIM ")]
+            if interrupt:
+                worker_log, exit_code = interrupt(command, env, root)
+            else:
+                cmd, settings = command("owner")
+                owner = subprocess.run(cmd, env=settings, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if owner.returncode != 77:
+                    raise RuntimeError(owner.stdout)
+                worker_log, exit_code = owner.stdout, owner.returncode
+            claim, = [s for s in worker_log.splitlines() if s.startswith("AGENT_CLAIM ")]
             status = parent.wait(timeout=30)
             result = log.read_text()
             if status or "AGENT_PENDING" not in result.splitlines() or "1 passed; 0 failed" not in result:
@@ -102,16 +107,24 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None):
                 parent.kill()
                 parent.wait()
     database = promote(env) if promote else {}
-    run("recover", "AGENT_RECOVERED 1 2 32 123")
-    run("stale", "AGENT_STALE_REJECTED", claim.split(" ", 1)[1] + "\n")
+    pending = database.get("lost_ack") == "charge"
+    if pending:
+        run("verify-pending", "AGENT_UNRESOLVED")
+    else:
+        run("recover", "AGENT_RECOVERED 1 2 32 123")
+    run("stale-pending" if pending else "stale", "AGENT_STALE_REJECTED", claim.split(" ", 1)[1] + "\n")
+    if pending:
+        run("verify-pending", "AGENT_UNRESOLVED")
     if sql(env, int(env["PGPORT"]), f"select count(*) from agent_test_charges where app='{env[APP]}'") != "1":
         raise RuntimeError("unexpected Agent billing count after stale delivery")
-    return dict(worker="remote" if remote_owner else "local", owner_exit=77,
+    usage = dict(settlement="Unknown", reservation_retained=True) if pending else dict(
+        settlement="Completed", calls=2, charged_bytes=32, cost_micros=123)
+    return dict(worker="remote" if remote_owner else "local", owner_exit=exit_code,
                 recovery="local" if remote_owner else "remote", stale_rejected=2,
-                bills=1, calls=2, charged_bytes=32, cost_micros=123, **database)
+                bills=1, **usage, **database)
 
 
-def cycle(args, exe, env, root, remote_owner, promote=None):
+def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
     sockets = []
     env = {**env, APP: "parrot-handoff-" + uuid.uuid4().hex}
 
@@ -129,7 +142,7 @@ def cycle(args, exe, env, root, remote_owner, promote=None):
 
     try:
         if args.case == "agent":
-            return agent_cycle(args, exe, env, root, remote_owner, sockets, promote)
+            return agent_cycle(args, exe, env, root, remote_owner, sockets, promote, interrupt)
         cmd, child_env = invocation(args, env, exe, "owner", sockets, remote_owner)
         log = root / "owner.log"
         with log.open("wb") as stream, subprocess.Popen(
