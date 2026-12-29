@@ -1,4 +1,4 @@
-"""Run the PostgreSQL fencing contract on two hosts over a private SSH socket."""
+"""Run PostgreSQL handoff contracts in separate processes locally or across hosts."""
 import argparse
 import hashlib
 import json
@@ -149,7 +149,8 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None, inter
     usage = dict(settlement="Unknown", reservation_retained=True) if pending else dict(
         settlement="Completed", calls=2, charged_bytes=32, cost_micros=123)
     return dict(worker="remote" if remote_owner else "local", owner_exit=exit_code,
-                recovery="local" if remote_owner else "remote", stale_rejected=2,
+                recovery="local" if remote_owner or getattr(args, "local_only", False) else "remote",
+                stale_rejected=2,
                 bills=1, **usage, **database)
 
 
@@ -263,26 +264,41 @@ def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
             remote(args, "rmdir", sock)
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=["lease", "agent", "mcp"], default="lease")
-    parser.add_argument("--host", required=True)
+    parser.add_argument("--local-only", action="store_true",
+                        help="run both sides as local processes using the isolated PostgreSQL socket")
+    parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
-    parser.add_argument("--remote-bin", required=True)
-    parser.add_argument("--image", required=True)
+    parser.add_argument("--remote-bin")
+    parser.add_argument("--image")
     parser.add_argument("--cycles", type=int, default=4,
-                        help="alternate the initial owner on each cycle")
-    args = parser.parse_args()
-    if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
-        parser.error("specify a positive cycle count and an absolute remote test executable path")
-    args.uid = remote(args, "id", "-u")
+                        help="alternate the initial owner on each two-host cycle")
+    args = parser.parse_args(argv)
+    if args.cycles < 1:
+        parser.error("specify a positive cycle count")
+    if args.local_only:
+        if args.host or args.image or args.remote_bin:
+            parser.error("--local-only cannot be combined with a remote target")
+    elif not (args.host and args.image and args.remote_bin and args.remote_bin.startswith("/")
+              and "," not in args.remote_bin):
+        parser.error("supply --host --image and an absolute --remote-bin path or use --local-only")
+    return args
+
+
+def main():
+    args = options()
+    metadata = dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
+                    topology="local-processes" if args.local_only else "two-host")
+    if not args.local_only:
+        args.uid = remote(args, "id", "-u")
+        args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
+        metadata.update(remote=remote(args, "uname", "-sm"), image=args.image,
+                        remote_binary=remote(args, "sha256sum", args.remote_bin).split()[0])
     exe = agent_binary(args.case == "mcp") if args.case in ("agent", "mcp") else build()
-    print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
-                          remote=remote(args, "uname", "-sm"),
-                          local_binary=hashlib.sha256(exe.read_bytes()).hexdigest(),
-                          remote_binary=remote(args, "sha256sum", args.remote_bin).split()[0],
-                          image=remote(args, "docker", "image", "inspect", "--format",
-                                       "{{.Id}}", args.image))), flush=True)
+    metadata.update(local_binary=hashlib.sha256(exe.read_bytes()).hexdigest())
+    print(json.dumps(metadata), flush=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PG", "PARROT_TEST_", "PARROT_WORKER_FIXTURE_"))
            and k not in ("DATABASE_URL", URL)}
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="parrot-handoff-") as tmp:
@@ -290,7 +306,10 @@ def main():
         env[URL] = "postgresql://fixture@localhost:55433/postgres?host=" + quote(tmp, safe="")
         with instance(env, "primary", 55433, hold_ack=True):
             for i in range(args.cycles):
-                result = cycle(args, exe, env, Path(tmp), remote_owner=i % 2 == 0)
+                result = cycle(args, exe, env, Path(tmp), remote_owner=not args.local_only and i % 2 == 0)
+                if not args.local_only and metadata["remote_binary"] != remote(
+                        args, "sha256sum", args.remote_bin).split()[0]:
+                    raise RuntimeError("remote worker changed during handoff")
                 print(json.dumps(dict(cycle=i+1, **result)), flush=True)
 
 

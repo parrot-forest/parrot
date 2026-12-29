@@ -49,6 +49,7 @@ jobs:
           python3 -B -m unittest discover -s tools/tests -p test_progress_tracker_http.py -v
           python3 -B -m unittest discover -s tools/tests -p test_orchestration_soak_audit.py -v
           python3 -B -m unittest discover -s tools/tests -p test_orchestration_agent_failover.py -v
+          python3 -B -m unittest discover -s tools/tests -p test_orchestration_postgres_handoff.py -v
           python3 -B -m unittest discover -s tools/tests -p test_orchestration_scheme_partition.py -v
           python3 -B -m unittest discover -s tools/tests -p test_orchestration_scheme_failover.py -v
           python3 -B -m unittest discover -s tools/tests -p test_orchestration_settlement_handoff.py -v
@@ -1140,6 +1141,7 @@ jobs:
           export PATH="$pg_bin:$PATH"
           python3 tools/orchestration_postgres_failover.py --cycles 3
           python3 tools/orchestration_postgres_failover.py --lost-ack --cycles 3
+          python3 -B tools/orchestration_postgres_handoff.py --case lease --local-only --cycles 3
           python3 -B tools/orchestration_payment_failover.py
           python3 -B tools/orchestration_queue_failover.py --local-only
           python3 -B tools/orchestration_queue_failover.py --case classes --local-only
