@@ -26,7 +26,8 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 receipt-http = ["postgres", "dep:reqwest"]
 default = ["workflow"]
 workflow = ["dep:parrot-workflow-core"]
-postgres = ["workflow", "dep:sqlx", "dep:ring", "dep:futures"]
+postgres = ["workflow", "postgres-core"]
+postgres-core = ["dep:sqlx", "dep:ring", "dep:futures"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }

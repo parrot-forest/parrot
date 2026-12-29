@@ -4,18 +4,6 @@ use parrot_orchestration_runtime::CancellationHandle;
 use parrot_workflow_core::payment::PaymentIntent;
 use ring::signature::{UnparsedPublicKey, ED25519};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExternalReceiptRole {
-    Result,
-    Charge,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalReceiptKeys {
-    pub result: [u8; 32],
-    pub charge: [u8; 32],
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalReceiptQuery {
     pub key: ExternalSubflowKey,

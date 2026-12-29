@@ -17,6 +17,7 @@ use parrot_orchestration_runtime::{
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "workflow")]
 mod activity;
 mod authority;
 mod production;
@@ -30,9 +31,11 @@ mod wait_cancel;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
 pub use retention::{EventArchive, FileEventArchive, PayloadArchiveReport};
+#[cfg(feature = "workflow")]
 mod inbox;
 mod node_queue;
 mod operation_receipts;
+#[cfg(feature = "workflow")]
 pub use inbox::PostgresExternalEventInbox;
 #[cfg(feature = "receipt-http")]
 pub use operation_receipts::{HttpExternalReceiptLookup, HttpOperationReceiptLookup};
@@ -44,12 +47,27 @@ pub use operation_receipts::{
 };
 #[cfg(feature = "receipt-http")]
 pub use receipt_http::ReceiptHttpClient;
+#[cfg(feature = "workflow")]
 mod workflow;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExternalReceiptRole {
+    Result,
+    Charge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalReceiptKeys {
+    pub result: [u8; 32],
+    pub charge: [u8; 32],
+}
+
+#[cfg(feature = "workflow")]
 pub use workflow::external::signed::{
-    ExternalReceiptKeys, ExternalReceiptLookup, ExternalReceiptQuery, ExternalReceiptRole,
-    ExternalReceiptStatement, SignedExternalReceipt,
+    ExternalReceiptLookup, ExternalReceiptQuery, ExternalReceiptStatement, SignedExternalReceipt,
 };
+#[cfg(feature = "workflow")]
 pub use workflow::external::{ExternalSubflowKey, ExternalSubflowPart, ExternalSubflowResult};
+#[cfg(feature = "workflow")]
 pub use workflow::{PostgresWorkflowStore, WorkflowReceipt};
 mod start_queue;
 mod supervisor;
@@ -59,9 +77,11 @@ pub use supervisor::{
     SupervisorPolicy,
 };
 mod worker;
+#[cfg(feature = "workflow")]
+pub use worker::ClaimedActivityStore;
 pub use worker::{
-    ClaimedActivityStore, DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue,
-    WorkDisposition, WorkRouting, WorkerServicePolicy, WorkerShutdownReport,
+    DispatchPolicy, PostgresQueueDispatcher, PostgresWorkerQueue, WorkDisposition, WorkRouting,
+    WorkerServicePolicy, WorkerShutdownReport,
 };
 
 /// Schema used by the adapter.  All identity columns are part of the primary
@@ -480,6 +500,20 @@ impl PostgresAtomicDurableStore {
         self.finish_write(tx, "migrate", "", 0).await
     }
 
+    #[cfg(not(feature = "workflow"))]
+    async fn consume_inputs(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        cp: &RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        // Node execution belongs to the host. A generic checkpoint store
+        // cannot authenticate bound Workflow inbox receipts.
+        if cp.events.iter().any(crate::is_workflow_input) {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
     fn check_run(&self, run_id: &str) -> Result<(), DurableError> {
         if !self.namespace.run_id.is_empty() && self.namespace.run_id != run_id {
             return Err(DurableError::Conflict);
@@ -846,6 +880,9 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         let run_id = request.checkpoint.run_id.as_str();
         self.check_run(run_id)?;
         if request.events.iter().any(|event| event.run_id != run_id)
+            || request.events.iter().any(|event| {
+                crate::is_workflow_input(event) && !request.checkpoint.events.contains(event)
+            })
             || request
                 .effects
                 .iter()
@@ -1395,6 +1432,11 @@ impl EventStore for PostgresAtomicDurableStore {
         events: Vec<OrchestrationEvent>,
     ) -> Result<(), DurableError> {
         self.check_run(run_id)?;
+        // Inbox proofs can enter the log only through an authenticated
+        // checkpoint in the same transaction.
+        if events.iter().any(crate::is_workflow_input) {
+            return Err(DurableError::Conflict);
+        }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
         self.lock_run(&mut tx, run_id).await?;
         self.verify_run_lease(&mut tx, run_id, None).await?;

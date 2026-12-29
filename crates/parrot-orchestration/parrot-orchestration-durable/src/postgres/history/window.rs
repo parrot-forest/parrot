@@ -174,6 +174,7 @@ impl PostgresAtomicDurableStore {
 
     /// The child deployment cannot evaluate a parent's graph. Verify its
     /// entire event prefix, retaining only the header for the relationship.
+    #[cfg(feature = "workflow")]
     pub(in crate::postgres) async fn parent_header(
         &self,
         run: &str,

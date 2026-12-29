@@ -7,6 +7,7 @@ use parrot_orchestration_runtime::{
 use sha2::{Digest, Sha256};
 
 const CHILD_CANCEL: &str = "parrot:subflow-cancel:";
+#[cfg(feature = "workflow")]
 mod subflows;
 
 impl PostgresAtomicDurableStore {
@@ -236,7 +237,10 @@ impl PostgresAtomicDurableStore {
             let enrollment =
                 derived && cp.checkpoint_version == 1 && row.get::<i64, _>("expected_version") == 1;
             if derived {
+                #[cfg(feature = "workflow")]
                 subflows::verify_child_intent(cp, &row)?;
+                #[cfg(not(feature = "workflow"))]
+                return Err(DurableError::Conflict);
             }
             if row.get::<String, _>("flow_id") != cp.flow_id
                 || row.get::<String, _>("flow_version") != cp.flow_version.to_string()

@@ -1,8 +1,11 @@
 //! Fenced cancellation of passive waits under the run advisory lock.
 use super::*;
 use crate::EventConsumer;
-use parrot_orchestration_core::{EventKind, OrchestrationValue};
+use parrot_orchestration_core::EventKind;
+#[cfg(feature = "workflow")]
+use parrot_orchestration_core::OrchestrationValue;
 use parrot_orchestration_runtime::{ActiveNode, ActiveNodeOutcome};
+#[cfg(feature = "workflow")]
 use parrot_workflow_core::{TIMER, WAIT_EVENT};
 use sha2::{Digest, Sha256};
 
@@ -15,29 +18,39 @@ fn identity(active: &ActiveNode, command: &str, passive: bool) -> Result<String,
     if ctx.step_id.trim().is_empty() || ctx.node_id != node.id || command.trim().is_empty() {
         return Err(DurableError::Conflict);
     }
-    match node.kind.as_str() {
-        TIMER if wait.key == format!("{}:timer:{}", ctx.run_id, node.id) => {}
-        _ if passive && !wait.key.trim().is_empty() => {}
-        WAIT_EVENT => {
-            let prefix = format!("{}:", node.id);
-            let route = wait
-                .key
-                .strip_prefix(&prefix)
-                .ok_or(DurableError::Conflict)?;
-            if !route.contains(':') {
-                return Err(DurableError::Conflict);
-            }
-            if let OrchestrationValue::Map(config) = &node.config {
-                if let (Some(OrchestrationValue::Text(kind)), Some(OrchestrationValue::Text(key))) =
-                    (config.get("event_type"), config.get("correlation_key"))
-                {
-                    if route != format!("{kind}:{key}") {
-                        return Err(DurableError::Conflict);
+    if passive {
+        if wait.key.trim().is_empty() {
+            return Err(DurableError::Conflict);
+        }
+    } else {
+        #[cfg(not(feature = "workflow"))]
+        return Err(DurableError::Conflict);
+        #[cfg(feature = "workflow")]
+        match node.kind.as_str() {
+            TIMER if wait.key == format!("{}:timer:{}", ctx.run_id, node.id) => {}
+            WAIT_EVENT => {
+                let prefix = format!("{}:", node.id);
+                let route = wait
+                    .key
+                    .strip_prefix(&prefix)
+                    .ok_or(DurableError::Conflict)?;
+                if !route.contains(':') {
+                    return Err(DurableError::Conflict);
+                }
+                if let OrchestrationValue::Map(config) = &node.config {
+                    if let (
+                        Some(OrchestrationValue::Text(kind)),
+                        Some(OrchestrationValue::Text(key)),
+                    ) = (config.get("event_type"), config.get("correlation_key"))
+                    {
+                        if route != format!("{kind}:{key}") {
+                            return Err(DurableError::Conflict);
+                        }
                     }
                 }
             }
+            _ => return Err(DurableError::Conflict),
         }
-        _ => return Err(DurableError::Conflict),
     }
     let evidence = serde_json::to_vec(&(
         command,
@@ -52,6 +65,50 @@ fn identity(active: &ActiveNode, command: &str, passive: bool) -> Result<String,
 }
 
 impl PostgresAtomicDurableStore {
+    pub(super) fn check_wait_scope<'a>(
+        &self,
+        cp: &RunCheckpoint,
+        active: &'a ActiveNode,
+    ) -> Result<Option<&'a parrot_orchestration_core::WaitHandle>, DurableError> {
+        let ns = self.namespace();
+        let ctx = &active.context;
+        if ns.application_id != ctx.application_id
+            || ns.runtime_id != ctx.runtime_id
+            || ns.tenant_id != ctx.tenant_id
+            || ns.run_id != ctx.run_id
+            || ctx.node_id != active.node.id
+            || ctx.flow_version != cp.flow_version
+            || cp.run_id != ctx.run_id
+        {
+            return Err(DurableError::Conflict);
+        }
+        let wait = match &active.outcome {
+            ActiveNodeOutcome::Unknown { .. } => return Ok(None),
+            ActiveNodeOutcome::Waiting { wait } => wait,
+            _ => return Err(DurableError::Conflict),
+        };
+
+        Ok(Some(wait))
+    }
+
+    #[cfg(not(feature = "workflow"))]
+    pub(super) async fn cascade_cancel(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cp: &RunCheckpoint,
+        command: &str,
+    ) -> Result<(), DurableError> {
+        for active in &cp.active_nodes {
+            if self.check_wait_scope(cp, active)?.is_some() {
+                if !self.passive(active) {
+                    return Err(DurableError::Conflict);
+                }
+                self.cancel_passive_wait(tx, active, command).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn cancel_passive_wait(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -92,57 +149,66 @@ impl PostgresAtomicDurableStore {
                 Err(DurableError::Conflict)
             };
         }
-        let inserted = sqlx::query(
-            "insert into orchestration_workflow_receipts
+        #[cfg(not(feature = "workflow"))]
+        return Err(DurableError::Conflict);
+        #[cfg(feature = "workflow")]
+        {
+            let inserted = sqlx::query(
+                "insert into orchestration_workflow_receipts
             (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
             values($1,$2,$3,$4,'wait_cancel',$5,$6,$7,true)
             on conflict(application_id,runtime_id,tenant_id,run_id,kind,object_id) do nothing",
-        )
-        .bind(&ns.application_id)
-        .bind(&ns.runtime_id)
-        .bind(&ns.tenant_id)
-        .bind(&ctx.run_id)
-        .bind(&ctx.step_id)
-        .bind(&op)
-        .bind(command.as_bytes())
-        .execute(&mut **tx)
-        .await
-        .map_err(sql_error)?
-        .rows_affected();
-        if inserted == 0 {
-            let same:bool=sqlx::query_scalar("select operation_id=$6 and body=$7 and resumable from orchestration_workflow_receipts
+            )
+            .bind(&ns.application_id)
+            .bind(&ns.runtime_id)
+            .bind(&ns.tenant_id)
+            .bind(&ctx.run_id)
+            .bind(&ctx.step_id)
+            .bind(&op)
+            .bind(command.as_bytes())
+            .execute(&mut **tx)
+            .await
+            .map_err(sql_error)?
+            .rows_affected();
+            if inserted == 0 {
+                let same:bool=sqlx::query_scalar("select operation_id=$6 and body=$7 and resumable from orchestration_workflow_receipts
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='wait_cancel' and object_id=$5")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ctx.run_id)
                 .bind(&ctx.step_id).bind(&op).bind(command.as_bytes()).fetch_one(&mut **tx).await.map_err(sql_error)?;
-            return if same {
-                Ok(())
-            } else {
-                Err(DurableError::Conflict)
-            };
-        }
-        if active.node.kind == TIMER {
-            let count=sqlx::query("delete from orchestration_timers where application_id=$1 and runtime_id=$2 and tenant_id=$3
+                return if same {
+                    Ok(())
+                } else {
+                    Err(DurableError::Conflict)
+                };
+            }
+            if active.node.kind == TIMER {
+                let count=sqlx::query("delete from orchestration_timers where application_id=$1 and runtime_id=$2 and tenant_id=$3
                 and run_id=$4 and timer_id=$5")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ctx.run_id)
                 .bind(format!("{}:timer:{}",ctx.run_id,ctx.node_id)).execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
-            if count != 1 {
-                return Err(DurableError::Conflict);
-            }
-        } else if active.node.kind == WAIT_EVENT {
-            sqlx::query("update orchestration_inbox set receipt=null,expires=0,consumer=null
+                if count != 1 {
+                    return Err(DurableError::Conflict);
+                }
+            } else if active.node.kind == WAIT_EVENT {
+                sqlx::query("update orchestration_inbox set receipt=null,expires=0,consumer=null
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and consumer=$4 and not consumed")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id)
                 .bind(serde_json::to_value(EventConsumer::from(ctx)).map_err(json_error)?)
                 .execute(&mut **tx).await.map_err(sql_error)?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     pub(super) async fn cancelled_attempt(
         &self,
         active: &ActiveNode,
     ) -> Result<bool, DurableError> {
-        if (!matches!(active.node.kind.as_str(), TIMER | WAIT_EVENT) && !self.passive(active))
+        #[cfg(feature = "workflow")]
+        let built_in = matches!(active.node.kind.as_str(), TIMER | WAIT_EVENT);
+        #[cfg(not(feature = "workflow"))]
+        let built_in = false;
+        if (!built_in && !self.passive(active))
             || !matches!(active.outcome, ActiveNodeOutcome::Waiting { .. })
         {
             return Ok(false);

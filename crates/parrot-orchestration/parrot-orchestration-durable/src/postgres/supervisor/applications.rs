@@ -50,7 +50,7 @@ impl PostgresAtomicDurableStore {
         for active in &cp.active_nodes {
             let id = match &active.outcome {
                 ActiveNodeOutcome::Waiting { wait }
-                    if workflow::waits::cancellable(&active.node.kind)
+                    if cancellable_workflow_wait(&active.node.kind)
                         || (self.waits.first().is_some_and(|r| r.flow == cp.flow_id)
                             && self.passive(active)) =>
                 {
@@ -187,6 +187,18 @@ impl PostgresAtomicDurableStore {
     }
 }
 
+fn cancellable_workflow_wait(kind: &str) -> bool {
+    #[cfg(feature = "workflow")]
+    {
+        workflow::waits::cancellable(kind)
+    }
+    #[cfg(not(feature = "workflow"))]
+    {
+        let _ = kind;
+        false
+    }
+}
+
 fn operation(active: &ActiveNode) -> Option<&str> {
     match &active.outcome {
         ActiveNodeOutcome::Waiting { wait } => Some(&wait.key),
@@ -207,7 +219,7 @@ impl PostgresRunSupervisor {
         let flow = self.runtime.flow();
         if kind.trim().is_empty()
             || version.trim().is_empty()
-            || workflow::waits::reserved(kind)
+            || kind.starts_with("workflow.")
             || !flow
                 .nodes
                 .iter()
@@ -323,7 +335,7 @@ impl PostgresRunSupervisor {
             {
                 return Err(DurableError::Conflict);
             }
-            if workflow::waits::reserved(&active.node.kind) {
+            if active.node.kind.starts_with("workflow.") {
                 continue;
             }
             if db.policy(active).is_none() || !attempts.insert((&ctx.step_id, ctx.attempt)) {
@@ -425,6 +437,7 @@ impl PostgresRunSupervisor {
                    where a->'outcome' ? 'Unknown'
                    and r.checkpoint->'admission'->'operations'->(a#>>'{context,step_id}') ? 'reservation')");
         }
+        #[cfg(feature = "workflow")]
         workflow::waits::add_candidates(&mut query, flow, self.receipt_lookup.is_some());
         if !self.waits.is_empty() {
             query.push(" or exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a join unnest(")

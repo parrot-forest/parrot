@@ -9,6 +9,7 @@ mod node_queue;
 mod operation_receipts;
 #[path = "start_queue.rs"]
 mod start_queue;
+#[cfg(feature = "workflow")]
 #[path = "subflow_window.rs"]
 mod subflow_window;
 use parrot_orchestration_core::{

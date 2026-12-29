@@ -11,8 +11,10 @@ use parrot_orchestration_runtime::{
     BudgetDelta, CancellationHandle, ExecutionDispatcher, NodeError, NodeExecutor,
 };
 use std::{sync::Arc, time::Duration};
+#[cfg(feature = "workflow")]
 mod activity;
 mod service;
+#[cfg(feature = "workflow")]
 pub use activity::ClaimedActivityStore;
 pub use service::{WorkerServicePolicy, WorkerShutdownReport};
 

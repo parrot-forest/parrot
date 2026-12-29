@@ -7,6 +7,7 @@ use parrot_orchestration_runtime::{
 use std::{sync::Arc, time::Duration};
 pub(super) mod applications;
 mod maintenance;
+#[cfg(feature = "workflow")]
 mod subflows;
 pub use applications::ApplicationWaitPolicy;
 mod queued;
@@ -60,7 +61,9 @@ pub struct PostgresRunSupervisor {
     feed_after: Option<String>,
     retention: Option<retention::Binding>,
     recovery_page_size: Option<usize>,
+    #[cfg(feature = "workflow")]
     after_child: (String, String),
+    #[cfg(feature = "workflow")]
     receipt_lookup: Option<(Arc<dyn ExternalReceiptLookup>, Duration)>,
     operation_routes: Vec<operation_receipts::Route>,
     bound_run: Option<String>,
@@ -100,6 +103,15 @@ impl PostgresRunSupervisor {
         runtime: InlineRuntime,
         policy: SupervisorPolicy,
     ) -> Result<Self, DurableError> {
+        #[cfg(not(feature = "workflow"))]
+        if runtime
+            .flow()
+            .nodes
+            .iter()
+            .any(|node| node.kind.starts_with("workflow."))
+        {
+            return Err(DurableError::Conflict);
+        }
         if tenant.trim().is_empty()
             || policy.owner.trim().is_empty()
             || policy.lease_ms < 3
@@ -123,7 +135,9 @@ impl PostgresRunSupervisor {
             feed_after: None,
             retention: None,
             recovery_page_size: None,
+            #[cfg(feature = "workflow")]
             after_child: Default::default(),
+            #[cfg(feature = "workflow")]
             receipt_lookup: None,
             operation_routes: Vec::new(),
             bound_run: None,
@@ -833,6 +847,7 @@ impl PostgresRunSupervisor {
                     CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
                 )
             {
+                #[cfg(feature = "workflow")]
                 match self
                     .poll_application_receipts(&runtime, &db, &cp, stop)
                     .await

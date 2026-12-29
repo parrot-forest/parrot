@@ -1,4 +1,5 @@
-#![cfg(feature = "postgres")]
+#![cfg(feature = "postgres-core")]
+#[cfg(feature = "workflow")]
 #[path = "postgres/activity.rs"]
 mod activity;
 #[path = "postgres/feed.rs"]
@@ -6,8 +7,10 @@ mod feed;
 
 #[path = "postgres/handoff.rs"]
 mod handoff;
+#[cfg(feature = "workflow")]
 #[path = "postgres/inbox.rs"]
 mod inbox;
+#[cfg(feature = "workflow")]
 #[path = "postgres/migration.rs"]
 mod migration;
 #[path = "postgres/production.rs"]
@@ -16,6 +19,7 @@ mod production;
 mod supervisor;
 #[path = "postgres/worker.rs"]
 mod worker;
+#[cfg(feature = "workflow")]
 #[path = "postgres/workflow.rs"]
 mod workflow;
 
@@ -96,6 +100,47 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
     let store = PostgresAtomicDurableStore::new(pool, namespace);
     store.migrate().await.expect("apply orchestration schema");
     Some(store)
+}
+
+#[tokio::test]
+async fn postgres_detached_inbox_receipts_cannot_enter_event_history() {
+    let Some(db) = store().await else { return };
+    let mut receipt = event("run-1", "parrot.workflow.receipt.v1:unverified");
+    receipt.kind = EventKind::ExternalEventAccepted;
+    receipt.payload = None;
+    let mut request = DurableCommitRequest {
+        checkpoint: checkpoint("run-1", 0, 0),
+        expected_checkpoint_version: 0,
+        expected_event_sequence: 0,
+        events: vec![receipt.clone()],
+        effects: leased_commit(1).effects,
+        fencing_token: 1,
+    };
+    assert!(matches!(
+        db.commit(request.clone()).await,
+        Err(DurableError::Conflict)
+    ));
+    request.checkpoint.events.push(receipt.clone());
+    assert!(matches!(
+        db.commit(request.clone()).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.append(receipt.clone()).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.append_batch_if("run-1", 0, vec![event("run-1", "normal"), receipt])
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(db.load("run-1").await.unwrap().is_none());
+    assert!(db.read("run-1").await.unwrap().is_empty());
+    assert!(db.pending("tenant-a", 10).await.unwrap().is_empty());
+    request.events[0].event_id = "another-application".into();
+    request.checkpoint.events.clone_from(&request.events);
+    db.commit(request).await.unwrap();
+    assert_eq!(db.read("run-1").await.unwrap().len(), 1);
 }
 
 #[tokio::test]

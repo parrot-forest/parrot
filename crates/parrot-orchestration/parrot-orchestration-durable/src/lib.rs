@@ -7,7 +7,9 @@
 //!
 //! Disable default features for the standalone file stores and service protocol.
 //! The default `workflow` feature retains the workflow files and inbox proof
-//! checks. The integrated PostgreSQL supervisor also enables this feature.
+//! checks. Enable `postgres-core` without defaults for the generic PostgreSQL
+//! store, supervisor, operation receipts and worker queue. Use `postgres` for
+//! Workflow deployments, including mixed graphs and their recovery.
 //!
 //! # Recover a local lease without giving the previous owner write access
 //!
@@ -68,8 +70,32 @@ use tokio::sync::Mutex;
 mod activity;
 #[cfg(feature = "workflow")]
 mod workflow_files;
-#[cfg(feature = "postgres")]
-use workflow_files::EventConsumer;
+#[cfg(any(feature = "workflow", feature = "postgres-core"))]
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
+struct EventConsumer {
+    application: String,
+    runtime: String,
+    run: String,
+    version: u64,
+    node: String,
+    step: String,
+    attempt: u32,
+}
+
+#[cfg(any(feature = "workflow", feature = "postgres-core"))]
+impl From<&parrot_orchestration_core::NodeContext> for EventConsumer {
+    fn from(ctx: &parrot_orchestration_core::NodeContext) -> Self {
+        Self {
+            application: ctx.application_id.clone(),
+            runtime: ctx.runtime_id.clone(),
+            run: ctx.run_id.clone(),
+            version: ctx.flow_version,
+            node: ctx.node_id.clone(),
+            step: ctx.step_id.clone(),
+            attempt: ctx.attempt,
+        }
+    }
+}
 #[cfg(feature = "workflow")]
 use workflow_files::{event_digest, StoredEventClaim};
 #[cfg(feature = "workflow")]
@@ -80,7 +106,7 @@ pub use workflow_files::{
 mod feed;
 mod profile;
 pub use profile::{SingleProcessRuntime, SingleProcessTestConfig};
-#[cfg(feature = "postgres")]
+#[cfg(feature = "postgres-core")]
 pub mod postgres;
 #[cfg(feature = "workflow")]
 pub use activity::FileActivityStore;

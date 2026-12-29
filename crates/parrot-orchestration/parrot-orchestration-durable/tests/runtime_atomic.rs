@@ -322,7 +322,7 @@ async fn file_runtime_atomic_reopen() {
     assert_eq!(pending[0].payload, OrchestrationValue::text("paid"));
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(feature = "postgres-core")]
 #[tokio::test]
 async fn postgres_control_plane_pages_past_checkpoint_and_rejects_sequence_gaps() {
     use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
@@ -385,7 +385,7 @@ async fn postgres_control_plane_pages_past_checkpoint_and_rejects_sequence_gaps(
     }
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(feature = "postgres-core")]
 #[tokio::test]
 async fn postgres_runtime_atomic_reopen_and_rollback() {
     use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;

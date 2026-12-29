@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "workflow")]
 #[path = "worker_activity.rs"]
 mod activity_claim;
 #[path = "worker_shutdown.rs"]

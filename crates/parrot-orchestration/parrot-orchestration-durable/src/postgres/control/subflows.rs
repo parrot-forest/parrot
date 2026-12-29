@@ -33,26 +33,11 @@ impl PostgresAtomicDurableStore {
         cp: &RunCheckpoint,
         command: &str,
     ) -> Result<Vec<(String, parrot_workflow_core::SubflowStart)>, DurableError> {
-        use parrot_orchestration_runtime::ActiveNodeOutcome;
         let mut children = Vec::new();
         let mut workflow = None;
-        let ns = self.namespace();
         for active in &cp.active_nodes {
-            let ctx = &active.context;
-            if ns.application_id != ctx.application_id
-                || ns.runtime_id != ctx.runtime_id
-                || ns.tenant_id != ctx.tenant_id
-                || ns.run_id != ctx.run_id
-                || ctx.node_id != active.node.id
-                || ctx.flow_version != cp.flow_version
-                || cp.run_id != ctx.run_id
-            {
-                return Err(DurableError::Conflict);
-            }
-            let wait = match &active.outcome {
-                ActiveNodeOutcome::Unknown { .. } => continue,
-                ActiveNodeOutcome::Waiting { wait } => wait,
-                _ => return Err(DurableError::Conflict),
+            let Some(wait) = self.check_wait_scope(cp, active)? else {
+                continue;
             };
             if self.passive(active) {
                 self.cancel_passive_wait(tx, active, command).await?;

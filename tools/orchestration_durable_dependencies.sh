@@ -19,7 +19,7 @@ check_tree() {
         echo "Workflow leaked into $consumer" >&2
         exit 1
     fi
-    if [[ $consumer == durable ]]; then
+    if [[ $consumer == durable || $consumer == postgres-core ]]; then
         if grep '^parrot' <<<"$packages" | grep -Ev '^parrot-orchestration-(core|runtime|durable)$'; then
             echo "Unexpected Parrot crate in standalone Durable" >&2
             exit 1
@@ -28,7 +28,9 @@ check_tree() {
 }
 
 check_tree durable -p parrot-orchestration-durable --no-default-features
+check_tree postgres-core -p parrot-orchestration-durable --no-default-features --features postgres-core
 check_tree scheme -p parrot-orchestration-scheme-adapter --features durable-service
+check_tree agent -p parrot-orchestration-agent-adapter --features postgres
 for consumer in actor fsm-process mcp; do
     check_tree "$consumer" --manifest-path "integration/parrot-$consumer-orchestration/Cargo.toml"
 done

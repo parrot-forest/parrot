@@ -82,31 +82,6 @@ pub struct FileExternalEventInbox {
     consumer: Option<EventConsumer>,
 }
 
-#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
-pub(super) struct EventConsumer {
-    pub(super) application: String,
-    pub(super) runtime: String,
-    run: String,
-    version: u64,
-    node: String,
-    step: String,
-    attempt: u32,
-}
-
-impl From<&parrot_orchestration_core::NodeContext> for EventConsumer {
-    fn from(ctx: &parrot_orchestration_core::NodeContext) -> Self {
-        Self {
-            application: ctx.application_id.clone(),
-            runtime: ctx.runtime_id.clone(),
-            run: ctx.run_id.clone(),
-            version: ctx.flow_version,
-            node: ctx.node_id.clone(),
-            step: ctx.step_id.clone(),
-            attempt: ctx.attempt,
-        }
-    }
-}
-
 #[derive(Serialize, serde::Deserialize)]
 pub(super) struct StoredEventClaim {
     #[serde(flatten)]

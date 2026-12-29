@@ -250,13 +250,36 @@ fn cancel() -> CommandEnvelope {
 }
 
 #[tokio::test]
+#[cfg(not(feature = "workflow"))]
+async fn standalone_rejects_reserved_nodes_before_supervisor_admission() {
+    let Some(db) = store().await else { return };
+    let mut graph = runtime(&db).flow().clone();
+    graph.nodes[0].kind = "workflow.timer".into();
+    let mixed = InlineRuntime::new(
+        &db.namespace().application_id,
+        "runtime",
+        graph,
+        NodeRegistry::default().with_executor("workflow.timer", Arc::new(ReplaceNode)),
+    )
+    .unwrap();
+    assert!(matches!(
+        PostgresRunSupervisor::new(db.pool().clone(), "tenant-a", mixed, policy("standalone")),
+        Err(DurableError::Conflict)
+    ));
+    assert!(db.load("run-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn same_key_workflow_receipts_do_not_wake_an_independent_application() {
     for (kind, unknown, mixed) in [
         ("approval", false, false),
         ("subflow", false, false),
         ("subflow", true, false),
+        #[cfg(feature = "workflow")]
         ("approval", false, true),
+        #[cfg(feature = "workflow")]
         ("subflow", false, true),
+        #[cfg(feature = "workflow")]
         ("subflow", true, true),
     ] {
         let Some(db) = store().await else { return };
@@ -270,9 +293,9 @@ async fn same_key_workflow_receipts_do_not_wake_an_independent_application() {
             let mut other = graph.nodes[0].clone();
             other.id = "other".into();
             other.kind = if kind == "approval" {
-                parrot_workflow_core::HUMAN_TASK
+                "workflow.human_task"
             } else {
-                parrot_workflow_core::SUBFLOW
+                "workflow.subflow"
             }
             .into();
             let registry = NodeRegistry::default()

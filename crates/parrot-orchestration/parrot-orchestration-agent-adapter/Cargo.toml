@@ -17,7 +17,7 @@ ring = { version = "0.17", optional = true }
 parrot-agent-runtime = { version = "0.1.1", path = "../../parrot-agent/parrot-agent-runtime" }
 parrot-decision-core = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-core" }
 parrot-orchestration-core = { version = "0.1.1", path = "../parrot-orchestration-core" }
-parrot-orchestration-durable = { version = "0.1.1", path = "../parrot-orchestration-durable", features = ["postgres"], optional = true }
+parrot-orchestration-durable = { version = "0.1.1", path = "../parrot-orchestration-durable", default-features = false, features = ["postgres-core"], optional = true }
 parrot-orchestration-runtime = { version = "0.1.1", path = "../parrot-orchestration-runtime" }
 serde_json = { workspace = true }
 serde = { workspace = true }
