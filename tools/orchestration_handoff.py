@@ -34,6 +34,8 @@ FAULT = "PARROT_SCHEME_DISPATCH_FAULT"
 PARTITION_CASES = ("business-before", "business-after", "journal-before", "journal-after")
 SETTLEMENT_CASES = ("race", "claim-ack", "terminal-ack", "exit")
 DISPATCH_CASES = (*SETTLEMENT_CASES, *PARTITION_CASES)
+GRANT_TEST = "durable::federation::live::restart::faults::grant_handoff"
+GRANT_CASES = ("cancel-submit", "cancel-lookup", "complete-submit", "complete-lookup", "revoke-lookup")
 
 
 def build(manifest, *target):
@@ -140,6 +142,27 @@ def scheme(args, env, root, index):
     with service(cmd, config, root / "second.log", "SERVICE_READY") as address:
         execute(address, "cancelled" if cancel else "resume", not origin)
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
+
+
+def scheme_grant(args, env, root, index):
+    case = GRANT_CASES[index % len(GRANT_CASES)]
+    owner_remote = not args.local_only and (index // len(GRANT_CASES)) % 2 == 1
+    other_remote = not args.local_only and not owner_remote
+    config = {**env, "PARROT_SCHEME_DURABLE_CHILD": str(root / "store")}
+    cmd = [args.exe, "--exact", SERVICE, "--nocapture"]
+
+    def execute(addr, role, away):
+        return run(args, env, addr, ENDPOINT, {ROLE: role, "PARROT_SCHEME_GRANT_CASE": case},
+                   GRANT_TEST, f"GRANT_FINISHED {case} {role}", away)
+
+    with service(cmd, config, root / "before.log", "SERVICE_READY") as address:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            peer = pool.submit(execute, address, "peer", other_remote)
+            owner = execute(address, "owner", owner_remote)
+            resolver = peer.result()
+    with service(cmd, config, root / "after.log", "SERVICE_READY") as address:
+        verifier = execute(address, "verify", other_remote)
+    return dict(scenario=case, owner=owner, resolver=resolver, after_restart=verifier)
 
 
 def scheme_step(args, env, root, index):
@@ -451,8 +474,8 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
-    parser.add_argument("--local-only", action="store_true", help="run Scheme partition or step checks on loopback")
+    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-grant", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--local-only", action="store_true", help="run Scheme partition, grant or step checks on loopback")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin")
@@ -463,14 +486,15 @@ def main():
     args = parser.parse_args()
     if args.cycles is None:
         args.cycles = {"actor-receipt": 2 * len(ACTOR_CASES),
+                       "scheme-grant": (1 if args.local_only else 2) * len(GRANT_CASES),
                        "scheme-partition": (1 if args.local_only else 2) * len(PARTITION_CASES),
                        "scheme-dispatch": 3 * len(DISPATCH_CASES)}.get(args.case, 4)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     if args.local_only:
-        loopback = {"scheme-step": scheme_step, "scheme-partition": scheme_dispatch}
+        loopback = {"scheme-step": scheme_step, "scheme-grant": scheme_grant, "scheme-partition": scheme_dispatch}
         if (args.case not in loopback or args.cycles < 1 or args.host
                 or args.image or args.remote_bin or args.service_bin):
-            parser.error("loopback requires Scheme partition or step tests without SSH options")
+            parser.error("loopback requires Scheme partition, grant or step tests without SSH options")
         args.exe = args.local_bin or build(SCHEME, "--lib")
         for i in range(args.cycles):
             with tempfile.TemporaryDirectory(prefix="parrot-loopback-") as tmp:
@@ -484,6 +508,7 @@ def main():
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "scheme-grant": (scheme_grant, SCHEME),
                        "scheme-step": (scheme_step, SCHEME),
                        "scheme-dispatch": (scheme_dispatch, SCHEME),
                        "scheme-partition": (scheme_dispatch, SCHEME),

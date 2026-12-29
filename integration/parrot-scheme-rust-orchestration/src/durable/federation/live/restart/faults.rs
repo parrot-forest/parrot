@@ -55,6 +55,7 @@ struct ResolveDuringCheck {
     client: Store,
     terminal: State,
     source: Arc<MemoryCapabilityAuthority>,
+    peer: Option<DurableServiceClient<TcpDurableServiceTransport>>,
 }
 
 #[async_trait::async_trait]
@@ -63,10 +64,23 @@ impl CapabilityAuthority for ResolveDuringCheck {
         if self.state.seen.load(Ordering::SeqCst)
             && !self.state.resolved.swap(true, Ordering::SeqCst)
         {
-            self.client
-                .resolve("handoff", 1, self.terminal.clone())
-                .await
-                .unwrap();
+            if let Some(peer) = &self.peer {
+                // Signal only after the route observed both the claim and Pending.
+                peer.append(grant_barrier("grant-ready")).await.unwrap();
+                loop {
+                    let latest = self.client.load("handoff").await.unwrap().unwrap();
+                    if latest.state != State::Pending {
+                        assert_eq!(latest.state, self.terminal);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            } else {
+                self.client
+                    .resolve("handoff", 1, self.terminal.clone())
+                    .await
+                    .unwrap();
+            }
         }
         self.source.current(scope).await
     }
@@ -75,6 +89,22 @@ impl CapabilityAuthority for ResolveDuringCheck {
 async fn resolve_at_grant(lookup: bool, terminal: State, revoke: bool) {
     let root = tempfile::tempdir().unwrap();
     let (mut server, endpoint) = spawn(&root).await;
+    check_grant(endpoint, lookup, terminal, revoke, false).await;
+    server.kill().await.unwrap();
+}
+
+async fn check_grant(
+    endpoint: String,
+    lookup: bool,
+    terminal: State,
+    revoke: bool,
+    separate_peer: bool,
+) {
+    let peer = separate_peer.then(|| barrier_client(&endpoint));
+    if let Some(events) = &peer {
+        // Worker startup must not consume the live authorization timeout.
+        wait_for_marker(events, "peer-ready").await;
+    }
     let direct = client(TcpDurableServiceTransport::new(&endpoint));
     let (original, pending, source) = dispatch_route(&direct).await;
     if lookup {
@@ -96,6 +126,7 @@ async fn resolve_at_grant(lookup: bool, terminal: State, revoke: bool) {
             client: direct.clone(),
             terminal: terminal.clone(),
             source,
+            peer,
         }),
     )
     .await
@@ -117,8 +148,9 @@ async fn resolve_at_grant(lookup: bool, terminal: State, revoke: bool) {
             .await
     };
     let winner = direct.load("handoff").await.unwrap().unwrap();
-    server.kill().await.unwrap();
     assert!(state.resolved.load(Ordering::SeqCst));
+    assert_eq!(winner.version, 2);
+    assert_eq!(winner.operation_id, pending.operation_id);
     assert_eq!(winner.state, terminal);
     assert!(
         !called.load(Ordering::SeqCst),
@@ -155,6 +187,107 @@ async fn completion_during_live_check_prevents_repeat_calls() {
 #[tokio::test]
 async fn revocation_during_live_check_hides_concurrent_winner() {
     resolve_at_grant(true, complete(), true).await;
+}
+
+fn barrier_client(endpoint: &str) -> DurableServiceClient<TcpDurableServiceTransport> {
+    DurableServiceClient::new(
+        Arc::new(TcpDurableServiceTransport::new(endpoint)),
+        namespace(""),
+    )
+}
+
+fn grant_barrier(marker: &str) -> parrot_orchestration_core::OrchestrationEvent {
+    parrot_orchestration_core::OrchestrationEvent {
+        event_id: marker.into(),
+        run_id: format!("grant-barrier-{marker}"),
+        step_id: None,
+        node_id: None,
+        kind: parrot_orchestration_core::EventKind::CommandClaimed,
+        payload: None,
+    }
+}
+
+async fn wait_for_marker(events: &DurableServiceClient<TcpDurableServiceTransport>, marker: &str) {
+    let expected = grant_barrier(marker);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let markers = events.read(&expected.run_id).await.unwrap();
+            if !markers.is_empty() {
+                assert_eq!(markers, [expected]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {marker}"));
+}
+
+async fn grant_peer(endpoint: &str, terminal: State) {
+    let events = barrier_client(endpoint);
+    let store = client(TcpDurableServiceTransport::new(endpoint));
+    events.append(grant_barrier("peer-ready")).await.unwrap();
+    wait_for_marker(&events, "grant-ready").await;
+    let pending = store.load("handoff").await.unwrap().unwrap();
+    assert_eq!((pending.version, pending.state), (1, State::Pending));
+    let winner = store.resolve("handoff", 1, terminal.clone()).await.unwrap();
+    assert_eq!(winner.operation_id, pending.operation_id);
+    assert_eq!((winner.version, winner.state), (2, terminal));
+}
+
+#[tokio::test]
+async fn grant_handoff() {
+    let Ok(case) = std::env::var("PARROT_SCHEME_GRANT_CASE") else {
+        let root = tempfile::tempdir().unwrap();
+        let (mut server, endpoint) = spawn(&root).await;
+        tokio::join!(
+            check_grant(endpoint.clone(), false, State::Cancelled, false, true),
+            grant_peer(&endpoint, State::Cancelled)
+        );
+        server.kill().await.unwrap();
+        return;
+    };
+    let (lookup, terminal, revoke) = match case.as_str() {
+        "cancel-submit" => (false, State::Cancelled, false),
+        "cancel-lookup" => (true, State::Cancelled, false),
+        "complete-submit" => (false, complete(), false),
+        "complete-lookup" => (true, complete(), false),
+        "revoke-lookup" => (true, complete(), true),
+        _ => panic!("unknown grant handoff case"),
+    };
+    let role = std::env::var(ROLE).unwrap();
+    let endpoint = std::env::var(ENDPOINT).unwrap();
+    match role.as_str() {
+        "owner" => check_grant(endpoint, lookup, terminal, revoke, true).await,
+        "peer" => grant_peer(&endpoint, terminal).await,
+        "verify" => {
+            let store = client(TcpDurableServiceTransport::new(endpoint));
+            let winner = store.load("handoff").await.unwrap().unwrap();
+            assert_eq!(winner.version, 2);
+            assert_eq!(winner.state, terminal);
+            let (_, authority) = dispatch_authority().await;
+            if revoke {
+                authority.publish(&scope(), 1, None).await.unwrap();
+                assert!(matches!(
+                    Service::restore(store, "handoff", authority).await,
+                    Err(Error::Fenced(_))
+                ));
+            } else {
+                let service = Service::restore(store, "handoff", authority).await.unwrap();
+                assert!(service
+                    .dispatch_once(|_, _| async { panic!("repeat submit") })
+                    .await
+                    .is_err());
+                let replay = service
+                    .reconcile_dispatch(|_, _, _| async { panic!("repeat lookup") })
+                    .await
+                    .unwrap();
+                assert_eq!(winner, replay);
+            }
+        }
+        _ => panic!("unknown grant handoff role"),
+    }
+    println!("GRANT_FINISHED {case} {role}");
 }
 
 enum Fault {

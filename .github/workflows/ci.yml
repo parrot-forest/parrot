@@ -722,6 +722,9 @@ jobs:
       - name: Check Scheme dispatch during asymmetric TCP partitions
         if: matrix.profile == 'debug' && matrix.features == 'default'
         run: python3 -B tools/orchestration_handoff.py --case scheme-partition --local-only
+      - name: Check Scheme cancellation and completion during authorization
+        if: matrix.profile == 'debug' && matrix.features == 'default'
+        run: python3 -B tools/orchestration_handoff.py --case scheme-grant --local-only
       - name: Replay Scheme step receipts after durable service and host restarts
         if: matrix.profile == 'debug' && matrix.features == 'default'
         run: python3 -B tools/orchestration_handoff.py --case scheme-step --local-only
