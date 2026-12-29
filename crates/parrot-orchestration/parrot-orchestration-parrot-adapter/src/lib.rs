@@ -790,9 +790,11 @@ impl NodeExecutor for ActorNodeAdapter {
             return Err(NodeError::Cancelled);
         }
         use parrot_orchestration_runtime::observation::{observe, Outcome};
+        // Keep the full exchange out of both the observer and dispatcher
+        // futures on a nested, inline runtime worker.
         observe(
             "orchestration.actor",
-            self.execute_inner(node, context, &AtomicBool::new(false), cancellation),
+            Box::pin(self.execute_inner(node, context, &AtomicBool::new(false), cancellation)),
             |r| match r {
                 Ok(outcome) => Outcome::node(outcome),
                 Err(NodeError::Cancelled) => Outcome::Cancelled,
@@ -886,7 +888,7 @@ impl ActorNodeAdapter {
                 biased;
                 _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
                 outcome = tokio::time::timeout(Duration::from_millis(remaining),
-                    subscription.admit(&path,node,&context,nonce)) => outcome,
+                    Box::pin(subscription.admit(&path,node,&context,nonce))) => outcome,
             };
             match outcome {
                 Ok(Ok(None)) => (),
