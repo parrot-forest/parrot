@@ -100,6 +100,124 @@ fn proof(query: &Query, result: Outcome, key: u8) -> Signed {
 }
 
 #[tokio::test]
+async fn saved_result_expires_while_charge_waits_for_record() {
+    blocked_payment(Expires::SavedResult).await;
+}
+
+#[tokio::test]
+async fn incoming_charge_expires_while_waiting_for_record() {
+    blocked_payment(Expires::FinalCharge).await;
+}
+
+#[tokio::test]
+async fn first_charge_expires_before_partial_write() {
+    blocked_payment(Expires::FirstCharge).await;
+}
+
+enum Expires {
+    SavedResult,
+    FinalCharge,
+    FirstCharge,
+}
+
+async fn blocked_payment(expiry_case: Expires) {
+    let Some(base) = store().await else { return };
+    let intent = capture();
+    let (writer, r, c) = begin_payment(&base, &intent).await;
+    let output = intent.receipt("ledger-1").unwrap();
+    let result = proof(&r, Outcome::Completed(output.clone()), 1);
+    let cost = signed(&c, 2);
+    let before = base.load("run-1").await.unwrap().unwrap();
+    assert!(matches!(before.status, CheckpointStatus::Unknown { .. }));
+    let expiry: i64 = sqlx::query_scalar(
+        "select floor(extract(epoch from clock_timestamp())*1000)::bigint + 1000",
+    )
+    .fetch_one(base.pool())
+    .await
+    .unwrap();
+    let shortened = |receipt: &Signed, seed| {
+        let mut statement = receipt.statement.clone();
+        statement.expires_unix_ms = expiry as u64;
+        sign(statement, seed)
+    };
+    let saved = match expiry_case {
+        Expires::SavedResult => Some(shortened(&result, 1)),
+        Expires::FinalCharge => Some(result.clone()),
+        Expires::FirstCharge => None,
+    };
+    let incoming = if matches!(expiry_case, Expires::SavedResult) {
+        cost.clone()
+    } else {
+        shortened(&cost, 2)
+    };
+    if let Some(saved) = saved {
+        writer.accept_signed_external_receipt(saved).await.unwrap();
+    }
+
+    // A row lock lets verification read the previous version, then blocks its upsert.
+    let mut gate = base.pool().begin().await.unwrap();
+    let ns = base.namespace();
+    let (pid, revision): (i32, i64) = sqlx::query_as(
+        "select pg_backend_pid(),revision from orchestration_workflow_records
+         where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+         and kind='subflow' and object_id=$5 for update",
+    )
+    .bind(&ns.application_id)
+    .bind(&ns.runtime_id)
+    .bind(&ns.tenant_id)
+    .bind(&ns.run_id)
+    .bind(&r.key.child_run_id)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let (attempt, ()) = tokio::join!(writer.accept_signed_external_receipt(incoming), async {
+        crate::wait_for_blocked_expiry(&base, pid, expiry as u64).await;
+        gate.rollback().await.unwrap();
+    });
+    assert!(
+        matches!(attempt, Err(DurableError::Conflict)),
+        "{attempt:?}"
+    );
+    let current: i64 = sqlx::query_scalar(
+        "select revision from orchestration_workflow_records
+         where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+         and kind='subflow' and object_id=$5",
+    )
+    .bind(&ns.application_id)
+    .bind(&ns.runtime_id)
+    .bind(&ns.tenant_id)
+    .bind(&ns.run_id)
+    .bind(&r.key.child_run_id)
+    .fetch_one(base.pool())
+    .await
+    .unwrap();
+    assert_eq!(current, revision);
+    assert_eq!(base.load("run-1").await.unwrap().unwrap(), before);
+    let peer = reopen(ns.clone()).await;
+    let need_result = !matches!(expiry_case, Expires::FinalCharge);
+    let expected = if need_result { vec![r, c] } else { vec![c] };
+    assert_eq!(peer.missing_external_receipts().await.unwrap(), expected);
+    if need_result {
+        peer.accept_signed_external_receipt(result).await.unwrap();
+    }
+    let settled = peer
+        .accept_signed_external_receipt(cost.clone())
+        .await
+        .unwrap();
+    assert_eq!(settled.result, Some(output));
+    assert_eq!(
+        writer.accept_signed_external_receipt(cost).await.unwrap(),
+        settled
+    );
+    let stop = CancellationHandle::new();
+    let reports = owner(&base).recover_page(&stop).await.unwrap();
+    assert!(matches!(&reports[..], [r] if matches!(r.status, RecoveryStatus::Completed(_))));
+    assert!(owner(&base).recover_page(&stop).await.unwrap().is_empty());
+    let cp = base.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.admission.unwrap().budget.consumed_cost_micros, 40);
+}
+
+#[tokio::test]
 async fn authenticated_mismatches_never_release_parent_reservation() {
     let Some(base) = store().await else { return };
     let original = capture();

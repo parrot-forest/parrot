@@ -156,22 +156,35 @@ impl PostgresWorkflowStore {
             .prior_input_checkpoint(&mut tx, &ns.run_id)
             .await?;
         let id = &key.child_run_id;
-        let (record, revision) = self
+        let ((record, validity), revision) = self
             .change_locked::<Child, _>(&mut tx, "subflow", id, |row, receipt, now| {
                 let child = row.as_mut().ok_or("external child not registered")?;
                 let evidence = child.external.as_mut().ok_or("not an external child")?;
-                match (&mut evidence.signed, proof) {
+                let validity = match (&mut evidence.signed, proof) {
                     (Some(policy), Some(proof)) => {
-                        policy.verify(key, &part, proof, now, receipt.is_some())?
+                        Some(policy.verify(key, &part, proof, now, receipt.is_some())?)
                     }
-                    (None, None) => {}
+                    (None, None) => None,
                     _ => return Err("external receipt mode mismatch".into()),
-                }
-                self.merge_external(child, receipt, &cp, key, part, now)
+                };
+                let record = self.merge_external(child, receipt, &cp, key, part, now)?;
+                Ok((record, validity))
             })
             .await
             .map_err(DurableError::Store)?;
         if let Some(version) = revision {
+            // The record upsert and immutable receipt insert can both wait on locks.
+            if let Some(window) = validity {
+                let now: i64 = sqlx::query_scalar(
+                    "select floor(extract(epoch from clock_timestamp())*1000)::bigint",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(sql_error)?;
+                if !u64::try_from(now).is_ok_and(|ms| window.contains(&ms)) {
+                    return Err(DurableError::Conflict);
+                }
+            }
             self.store.finish_write(tx, "subflow", id, version).await?;
         }
         Ok(record)

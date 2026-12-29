@@ -182,7 +182,7 @@ impl Policy {
         proof: Proof,
         now: u64,
         terminal: bool,
-    ) -> Result<(), String> {
+    ) -> Result<std::ops::Range<u64>, String> {
         let role = role_of(part);
         let authority = match role {
             ExternalReceiptRole::Result => self.result.signer_mut(),
@@ -211,6 +211,7 @@ impl Policy {
         UnparsedPublicKey::new(&ED25519, public)
             .verify(&bytes, &proof.signature)
             .map_err(|_| "invalid external receipt signature")?;
+        let mut valid = proof.issued_unix_ms..proof.expires_unix_ms;
         if !terminal
             && authority
                 .proof
@@ -219,7 +220,16 @@ impl Policy {
         {
             authority.proof = Some(proof);
         }
-        Ok(())
+        // A terminal write relies on both stored proofs, including the one
+        // delivered in an earlier transaction. A partial write only needs its own.
+        if self.complete(now) {
+            for signer in [self.result.signer(), &self.charge] {
+                let saved = signer.proof.as_ref().ok_or("missing external proof")?;
+                valid.start = valid.start.max(saved.issued_unix_ms);
+                valid.end = valid.end.min(saved.expires_unix_ms);
+            }
+        }
+        Ok(valid)
     }
 }
 
