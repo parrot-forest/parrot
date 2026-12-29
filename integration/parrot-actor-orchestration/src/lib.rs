@@ -382,6 +382,15 @@ mod tests {
         }
     }
 
+    // Multiple round trips and journal flushes share one node deadline.
+    // Keep the short tell and explicit timeout fixtures independent.
+    fn stream_node() -> NodeSpec {
+        NodeSpec {
+            timeout_ms: Some(15_000),
+            ..node()
+        }
+    }
+
     fn context() -> NodeContext {
         NodeContext {
             application_id: "actor-federation".into(),
@@ -492,9 +501,9 @@ mod tests {
         let token = CancellationHandle::new();
         let cancellation = token.clone();
         let task = tokio::spawn(async move {
-            let mut spec = node();
-            spec.timeout_ms = Some(15_000);
-            adapter.execute_with_cancel(&spec, context(), &token).await
+            adapter
+                .execute_with_cancel(&stream_node(), context(), &token)
+                .await
         });
         let first = tokio::time::timeout(Duration::from_secs(3), chunks.recv())
             .await
@@ -642,9 +651,10 @@ mod tests {
         });
         let mut ctx = context();
         ctx.step_id = "durable-step".into();
-        let outcome = adapter.execute(&node(), ctx).await.unwrap();
+        let outcome = adapter.execute(&stream_node(), ctx).await.unwrap();
         assert!(
-            matches!(outcome,parrot_orchestration_core::NodeOutcome::Unknown { ref reason, .. } if reason.contains("lost consumer close"))
+            matches!(&outcome, parrot_orchestration_core::NodeOutcome::Unknown { reason, .. } if reason.contains("lost consumer close")),
+            "expected a lost close acknowledgement, got {outcome:?}"
         );
         assert_eq!(sink.chunks.lock().unwrap().len(), 2);
         drop(child);
@@ -823,12 +833,19 @@ mod tests {
     }
 
     fn runtime(adapter: Arc<dyn NodeExecutor>) -> parrot_orchestration_runtime::InlineRuntime {
+        runtime_with_node(adapter, node())
+    }
+
+    fn runtime_with_node(
+        adapter: Arc<dyn NodeExecutor>,
+        spec: NodeSpec,
+    ) -> parrot_orchestration_runtime::InlineRuntime {
         use parrot_orchestration_core::FlowDefinition;
         use parrot_orchestration_runtime::{InlineRuntime, NodeRegistry};
         let flow = FlowDefinition {
             id: "bound-stream".into(),
             version: 1,
-            nodes: vec![node()],
+            nodes: vec![spec],
             input_schema: schema("input"),
             state_schema: schema("state"),
             output_schema: schema("output"),
@@ -1029,11 +1046,14 @@ mod tests {
         let mut ctx = context();
         ctx.run_id = "journal-run".into();
         let (a, b) = (client(), client());
-        let spec = node();
+        let spec = stream_node();
         let (first, second) =
             tokio::join!(a.execute(&spec, ctx.clone()), b.execute(&spec, ctx.clone()));
         let output = client().execute(&spec, ctx.clone()).await.unwrap();
-        assert!(matches!(output, NodeOutcome::Completed { .. }));
+        assert!(
+            matches!(output, NodeOutcome::Completed { .. }),
+            "retry returned {output:?} after {first:?} and {second:?}"
+        );
         let results = [first.unwrap(), second.unwrap()];
         assert!(results.contains(&output));
         assert!(results
@@ -1071,7 +1091,7 @@ mod tests {
                 .with_durable_stream(journal(root.path()), "primary", move |_| target.clone())
                 .unwrap(),
         );
-        let engine = runtime(adapter.clone());
+        let engine = runtime_with_node(adapter.clone(), stream_node());
         let store = Arc::new(FileAtomicDurableStore::new(root.path().join("runtime")));
         let result = engine
             .run_with_cancel_and_budget_context_and_checkpoint(
@@ -1094,7 +1114,7 @@ mod tests {
         let cp = store.load("journal-run").await.unwrap().unwrap();
         assert!(!engine.has_ready_receipt(&cp).await.unwrap());
         let ctx = cp.active_nodes[0].context.clone();
-        let retried = adapter.execute(&node(), ctx).await.unwrap();
+        let retried = adapter.execute(&stream_node(), ctx).await.unwrap();
         assert!(matches!(
             retried,
             parrot_orchestration_core::NodeOutcome::Unknown { .. }
@@ -1131,10 +1151,11 @@ mod tests {
             .unwrap(),
         );
         let deliver = |_: &ActorStreamId| -> Arc<dyn StreamSink> { sink.clone() };
-        let engine = runtime(adapter.clone());
+        let spec = stream_node();
+        let engine = runtime_with_node(adapter.clone(), spec.clone());
         assert!(engine.ready_resolution(&cp).await.unwrap().is_none());
         assert!(matches!(
-            adapter.execute(&node(), ctx.clone()).await,
+            adapter.execute(&spec, ctx.clone()).await,
             Err(NodeError::NonRetryable(_))
         ));
         for (actor, consumer) in [
@@ -1142,7 +1163,7 @@ mod tests {
             ("different".into(), "primary"),
         ] {
             let wrong = ActorStreamRecovery::new(actor, journal(root), consumer).unwrap();
-            assert!(wrong.replay_stream(&node(), ctx, 1, deliver).await.is_err());
+            assert!(wrong.replay_stream(&spec, ctx, 1, deliver).await.is_err());
         }
         for field in 0..5 {
             let mut changed = ctx.clone();
@@ -1156,22 +1177,16 @@ mod tests {
                 _ => changed.attempt += 1,
             }
             assert!(adapter
-                .replay_stream(&node(), &changed, 1, deliver)
+                .replay_stream(&spec, &changed, 1, deliver)
                 .await
                 .is_err());
         }
         assert!(sink.chunks.lock().unwrap().is_empty());
-        let progress = adapter
-            .replay_stream(&node(), ctx, 1, deliver)
-            .await
-            .unwrap();
+        let progress = adapter.replay_stream(&spec, ctx, 1, deliver).await.unwrap();
         assert_eq!(progress.next_sequence, 2);
         assert!(progress.summary.is_some());
         assert_eq!(
-            adapter
-                .replay_stream(&node(), ctx, 1, deliver)
-                .await
-                .unwrap(),
+            adapter.replay_stream(&spec, ctx, 1, deliver).await.unwrap(),
             progress
         );
         assert_eq!(sink.chunks.lock().unwrap().len(), 1);
