@@ -2,8 +2,8 @@
 use super::*;
 use parrot_orchestration_durable::postgres::{PostgresQueueDispatcher, PostgresWorkerQueue};
 use parrot_orchestration_runtime::{
-    ExecutionDispatcher, PolicyScope, ResolutionProof, ResolutionStop, RuntimeError, WorkItem,
-    WorkerDescriptor, WorkerError,
+    PolicyScope, ResolutionProof, ResolutionStop, RuntimeError, WorkItem, WorkerDescriptor,
+    WorkerError,
 };
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -236,16 +236,13 @@ impl NodeExecutor for RemoteAgentActivity {
         if ctx.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
             return Ok(pending(op));
         }
-        let outcome = self
+        let Some(outcome) = self
             .dispatcher
-            .dispatch(
-                &node.execution,
-                self.deployment.activity.clone(),
-                node,
-                ctx.clone(),
-                cancel,
-            )
-            .await?;
+            .dispatch_admitted(self.deployment.activity.clone(), node, ctx.clone(), cancel)
+            .await?
+        else {
+            return Ok(NodeOutcome::Cancelled);
+        };
         match &outcome {
             NodeOutcome::Completed {
                 output,
@@ -261,24 +258,25 @@ impl NodeExecutor for RemoteAgentActivity {
                 }
                 Ok(pending(op))
             }
-            NodeOutcome::Cancelled => Ok(outcome),
-            NodeOutcome::Failed(_) => match self.resolution_proof(node, &ctx, &op).await {
-                Ok(ResolutionProof::Stopped {
-                    cause: ResolutionStop::Failed(message),
-                    ..
-                }) => Ok(NodeOutcome::Failed(
-                    parrot_orchestration_core::NodeFailure {
-                        code: "agent_child_failed".into(),
-                        message,
-                        retryable: false,
-                    },
-                )),
-                Ok(ResolutionProof::Stopped {
-                    cause: ResolutionStop::Cancelled,
-                    ..
-                }) => Ok(NodeOutcome::Cancelled),
-                _ => Ok(pending(op)),
-            },
+            NodeOutcome::Cancelled | NodeOutcome::Failed(_) => {
+                match self.resolution_proof(node, &ctx, &op).await {
+                    Ok(ResolutionProof::Stopped {
+                        cause: ResolutionStop::Failed(message),
+                        ..
+                    }) => Ok(NodeOutcome::Failed(
+                        parrot_orchestration_core::NodeFailure {
+                            code: "agent_child_failed".into(),
+                            message,
+                            retryable: false,
+                        },
+                    )),
+                    Ok(ResolutionProof::Stopped {
+                        cause: ResolutionStop::Cancelled,
+                        ..
+                    }) => Ok(NodeOutcome::Cancelled),
+                    _ => Ok(pending(op)),
+                }
+            }
             _ => Ok(pending(op)),
         }
     }

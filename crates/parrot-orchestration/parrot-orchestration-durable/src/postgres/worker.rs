@@ -351,6 +351,24 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
         ctx: NodeContext,
         cancel: &CancellationHandle,
     ) -> std::result::Result<NodeOutcome, NodeError> {
+        Ok(self
+            .dispatch_admitted(executor, node, ctx, cancel)
+            .await?
+            .unwrap_or(NodeOutcome::Cancelled))
+    }
+}
+
+impl PostgresQueueDispatcher {
+    /// None means the queue confirmed cancellation before inserting work.
+    /// A worker-reported cancellation is Some(Cancelled) and may require
+    /// application-specific evidence before releasing a reservation.
+    pub async fn dispatch_admitted(
+        &self,
+        executor: Arc<dyn NodeExecutor>,
+        node: &NodeSpec,
+        ctx: NodeContext,
+        cancel: &CancellationHandle,
+    ) -> std::result::Result<Option<NodeOutcome>, NodeError> {
         if cancel.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
@@ -409,18 +427,18 @@ impl ExecutionDispatcher for PostgresQueueDispatcher {
         }
         match self.queue.admit(&item, &route).await {
             Ok(true) => {}
-            Ok(false) => return Ok(NodeOutcome::Cancelled),
-            Err(WorkerError::OutcomeUnknown(_)) => return Ok(uncertain()),
+            Ok(false) => return Ok(None),
+            Err(WorkerError::OutcomeUnknown(_)) => return Ok(Some(uncertain())),
             Err(error) => return Err(NodeError::NonRetryable(error.to_string())),
         }
         loop {
             match self.queue.inspect(&ctx.tenant_id, &work_id).await {
-                Ok(WorkDisposition::Finished { result, .. }) => return Ok(result.outcome),
+                Ok(WorkDisposition::Finished { result, .. }) => return Ok(Some(result.outcome)),
                 Ok(WorkDisposition::Running { .. } | WorkDisposition::Ready) => {}
-                _ => return Ok(uncertain()),
+                _ => return Ok(Some(uncertain())),
             }
             tokio::select! {
-                _=cancel.cancelled()=>return Ok(uncertain()),
+                _=cancel.cancelled()=>return Ok(Some(uncertain())),
                 _=tokio::time::sleep(Duration::from_millis(10))=>{}
             }
         }

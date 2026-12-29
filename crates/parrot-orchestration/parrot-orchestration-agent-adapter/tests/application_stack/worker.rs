@@ -364,7 +364,37 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
                 )
                 .await;
             let saved = cp.load(id).await.unwrap().unwrap();
-            if id == "missing" {
+            if id == "4" {
+                // The child committed usage before a conflicting cancellation arrived.
+                assert!(
+                    matches!(result, Err(RuntimeError::Unknown { .. })),
+                    "{result:?}"
+                );
+                assert!(matches!(saved.status, CheckpointStatus::Unknown { .. }));
+                assert_eq!(
+                    saved.admission.as_ref().unwrap().child_reservations.len(),
+                    1
+                );
+                assert!(rt.has_ready_receipt(&saved).await.unwrap());
+                let cancel = CancellationHandle::new();
+                let recovered = rt
+                    .resume_ready_checkpoint(saved.clone(), &cancel, true, cp.clone(), None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(recovered.output, OrchestrationValue::text(id));
+                assert!(rt
+                    .resume_ready_checkpoint(saved, &cancel, true, cp.clone(), None)
+                    .await
+                    .is_err());
+                let final_run = cp.load(id).await.unwrap().unwrap();
+                assert!(final_run.completed);
+                let admission = final_run.admission.unwrap();
+                assert!(admission.child_reservations.is_empty());
+                assert_eq!(admission.budget.consumed_external_calls, 4);
+                assert_eq!(admission.budget.consumed_bytes, 20);
+                assert_eq!(admission.budget.consumed_cost_micros, 44);
+            } else if matches!(id, "missing" | "missing-cancel") {
                 assert!(
                     matches!(result, Err(RuntimeError::Unknown { .. })),
                     "{result:?}"
@@ -383,15 +413,32 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
         }
     };
     let serve = async {
-        let d = deployed.descriptor("worker", 3);
-        for _ in 0..3 {
+        let d = deployed.descriptor("worker", 5);
+        for _ in 0..5 {
             let item = loop {
                 if let Some(item) = q.poll(&d, 1).await.unwrap().pop() {
                     break item;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };
-            if item.run_id == "missing" {
+            if matches!(item.run_id.as_str(), "missing" | "missing-cancel" | "4") {
+                if item.run_id == "4" {
+                    let completed = deployed
+                        .bind(&item)
+                        .unwrap()
+                        .execute(&item.node, item.context.clone())
+                        .await
+                        .unwrap();
+                    assert!(matches!(completed, NodeOutcome::Completed { .. }));
+                }
+                let outcome = if item.run_id != "missing" {
+                    NodeOutcome::Cancelled
+                } else {
+                    NodeOutcome::Completed {
+                        output: OrchestrationValue::text("missing"),
+                        state_patch: None,
+                    }
+                };
                 q.finish(
                     "worker",
                     &WorkResult {
@@ -399,10 +446,7 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
                         run_id: item.run_id,
                         expected_checkpoint_version: item.checkpoint_version,
                         fencing_token: item.fencing_token,
-                        outcome: NodeOutcome::Completed {
-                            output: OrchestrationValue::text("missing"),
-                            state_patch: None,
-                        },
+                        outcome,
                         events: vec![],
                         usage: Default::default(),
                     },
@@ -422,9 +466,16 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
             }
         }
     };
-    tokio::join!(parent("2"), parent("3"), parent("missing"), async {
-        tokio::time::timeout(Duration::from_secs(5), serve)
-            .await
-            .unwrap();
-    });
+    tokio::join!(
+        parent("2"),
+        parent("3"),
+        parent("4"),
+        parent("missing"),
+        parent("missing-cancel"),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), serve)
+                .await
+                .unwrap();
+        }
+    );
 }
