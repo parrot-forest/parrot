@@ -28,9 +28,18 @@ pub struct HttpProvider {
     url: reqwest::Url,
     token: String,
     gateway: Option<(String, Arc<dyn GatewayCodec>)>,
+    #[cfg(feature = "postgres")]
+    receipt: ReceiptBinding,
     #[cfg(feature = "native-media")]
     media: Option<NativeMedia>,
     caps: ProviderCapabilities,
+}
+
+#[cfg(feature = "postgres")]
+enum ReceiptBinding {
+    Disabled,
+    Required,
+    Bound(String),
 }
 fn protocol() -> ProviderError {
     ProviderError::Protocol("invalid provider response".into())
@@ -95,6 +104,8 @@ impl HttpProvider {
             client,
             token: token.into(),
             gateway: None,
+            #[cfg(feature = "postgres")]
+            receipt: ReceiptBinding::Disabled,
             #[cfg(feature = "native-media")]
             media: None,
             caps: ProviderCapabilities {
@@ -136,6 +147,39 @@ impl HttpProvider {
         self.gateway = Some((tenant.to_owned(), codec));
         Ok(self)
     }
+    #[cfg(feature = "postgres")]
+    pub(super) fn require_receipt(mut self) -> Result<Self, ProviderError> {
+        if self.gateway.is_none()
+            || self.token.is_empty()
+            || !self.token.bytes().all(|b| b.is_ascii_graphic())
+            || self.url.query().is_some()
+            || self.url.fragment().is_some()
+            || !self.url.username().is_empty()
+            || self.url.password().is_some()
+        {
+            return Err(ProviderError::InvalidRequest(
+                "authenticated gateway required".into(),
+            ));
+        }
+        self.receipt = ReceiptBinding::Required;
+        Ok(self)
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(super) fn bind_receipt(&self, id: String) -> Self {
+        Self {
+            id: self.id.clone(),
+            client: self.client.clone(),
+            url: self.url.clone(),
+            token: self.token.clone(),
+            gateway: self.gateway.clone(),
+            caps: self.caps.clone(),
+            receipt: ReceiptBinding::Bound(id),
+            #[cfg(feature = "native-media")]
+            media: None,
+        }
+    }
+
     async fn send(
         &self,
         request: &ModelRequest,
@@ -203,6 +247,16 @@ impl HttpProvider {
         }
         if stream && self.gateway.is_some() {
             post = post.header("Accept", gateway::MIME);
+        }
+        #[cfg(feature = "postgres")]
+        match &self.receipt {
+            ReceiptBinding::Disabled => {}
+            ReceiptBinding::Required => {
+                return Err(ProviderError::InvalidRequest(
+                    "missing durable reservation".into(),
+                ))
+            }
+            ReceiptBinding::Bound(id) => post = post.header("parrot-receipt-id", id),
         }
         let response = post.send().await.map_err(|e| {
             if e.is_connect() {

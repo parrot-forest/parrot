@@ -1,5 +1,8 @@
 #![cfg(feature = "receipt-http")]
 
+#[path = "settlement/dispatch.rs"]
+mod dispatch;
+
 use parrot_agent_core::{UsageBudget, UsageTotals};
 use parrot_agent_provider_api::{ProviderError, Usage};
 use parrot_agent_providers::*;
@@ -206,10 +209,7 @@ fn authority_configuration_fails_closed() {
 async fn provider_lost_reply_is_reconciled_without_another_dispatch() {
     let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
     let db = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::raw_sql(PROVIDER_USAGE_SCHEMA)
-        .execute(&db)
-        .await
-        .unwrap();
+    dispatch::prepare(&db).await;
     let scope = uuid::Uuid::new_v4().to_string();
     let provider = Arc::new(MockProvider::new("p"));
     provider.push_response(Err(ProviderError::Timeout));

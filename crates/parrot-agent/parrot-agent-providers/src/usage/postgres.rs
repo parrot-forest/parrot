@@ -48,7 +48,8 @@ pub struct ProviderAttemptKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderBillingState {
-    /// The full reservation remains held. A dropped future stays here indefinitely.
+    /// Full reservation held. This includes successful externally billed
+    /// gateway calls awaiting their independent receipt.
     Pending,
     /// The adapter guaranteed no dispatch. Only the original loop may retry.
     NotDispatched,
@@ -109,6 +110,13 @@ fn digest(value: impl Serialize) -> Result<[u8; 32]> {
 }
 
 impl ProviderAttemptKey {
+    /// Stable opaque identity shared by the dispatch and the read-only bill.
+    pub fn lookup_id(&self) -> Result<String> {
+        let bytes =
+            serde_json::to_vec(&("parrot.provider-lookup.v1", self)).map_err(|_| invalid())?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     fn operation(&self) -> Result<[u8; 32]> {
         digest((&self.tenant, &self.application, &self.run, &self.request_id))
     }

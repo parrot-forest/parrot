@@ -40,6 +40,7 @@ struct Binding {
 /// reissuing the original operation. Use one transport per logical session.
 pub struct StreamableHttpTransport {
     http: HttpTransport,
+    receipt_id: Option<String>,
     peer: Peer,
     session: RwLock<Option<Binding>>,
     meter: Option<McpSessionMeter>,
@@ -56,6 +57,7 @@ impl StreamableHttpTransport {
         }
         Ok(Self {
             http: HttpTransport::new(endpoint, token)?,
+            receipt_id: None,
             peer: Peer::default(),
             session: RwLock::new(None),
             meter: None,
@@ -66,6 +68,24 @@ impl StreamableHttpTransport {
     pub fn with_handler(mut self, handler: Arc<dyn McpPeerHandler>) -> Self {
         self.peer.handler = Some(handler);
         self
+    }
+
+    /// Use only for a trusted billing gateway. The identifier is scoped to a
+    /// single logical connection, not an individual JSON-RPC method.
+    pub fn with_receipt_id(mut self, id: String) -> Result<Self, McpError> {
+        if self.receipt_id.is_some()
+            || self.http.token.is_none()
+            || self.http.endpoint.query().is_some()
+            || self.session.get_mut().is_some()
+            || id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(protocol("invalid MCP receipt binding"));
+        }
+        self.receipt_id = Some(id);
+        Ok(self)
     }
 
     /// Bill unsolicited server traffic and unscoped requests to this session.
@@ -97,6 +117,9 @@ impl StreamableHttpTransport {
             .header("Accept", accept);
         if let Some(token) = &self.http.token {
             builder = builder.bearer_auth(token);
+        }
+        if let Some(id) = &self.receipt_id {
+            builder = builder.header("parrot-receipt-id", id);
         }
         if let Some(binding) = binding {
             builder = builder.header(VERSION, &binding.version);

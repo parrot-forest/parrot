@@ -55,9 +55,16 @@ async fn before<T>(
 
 pub type SharedProvider = Arc<dyn Provider>;
 
+#[derive(Clone)]
+struct Registration {
+    provider: SharedProvider,
+    #[cfg(feature = "postgres")]
+    billing: Option<Arc<HttpProvider>>,
+}
+
 #[derive(Default, Clone)]
 pub struct ProviderRegistry {
-    providers: Arc<Mutex<HashMap<ProviderId, SharedProvider>>>,
+    providers: Arc<Mutex<HashMap<ProviderId, Registration>>>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -72,20 +79,45 @@ pub enum RegistryError {
 
 impl ProviderRegistry {
     pub fn register(&self, provider: SharedProvider) -> Result<(), RegistryError> {
-        if provider.id().trim().is_empty() {
+        self.insert(Registration {
+            provider,
+            #[cfg(feature = "postgres")]
+            billing: None,
+        })
+    }
+
+    /// Require a durable attempt for this gateway. Ordinary registrations
+    /// never receive a billing header, including native vendor endpoints.
+    /// A successful inference still holds its reservation until reconciliation.
+    #[cfg(feature = "postgres")]
+    pub fn register_billing_gateway(&self, gateway: HttpProvider) -> Result<(), RouteError> {
+        let provider = Arc::new(gateway.require_receipt()?);
+        self.insert(Registration {
+            provider: provider.clone(),
+            billing: Some(provider),
+        })?;
+        Ok(())
+    }
+
+    fn insert(&self, entry: Registration) -> Result<(), RegistryError> {
+        let id = entry.provider.id();
+        if id.trim().is_empty() {
             return Err(RegistryError::EmptyId);
         }
         let mut providers = self
             .providers
             .lock()
             .expect("provider registry mutex poisoned");
-        if providers.contains_key(provider.id()) {
-            return Err(RegistryError::Duplicate(provider.id().into()));
+        if providers.contains_key(id) {
+            return Err(RegistryError::Duplicate(id.into()));
         }
-        providers.insert(provider.id().into(), provider);
+        providers.insert(id.into(), entry);
         Ok(())
     }
     pub fn get(&self, id: &str) -> Result<SharedProvider, RegistryError> {
+        Ok(self.entry(id)?.provider)
+    }
+    fn entry(&self, id: &str) -> Result<Registration, RegistryError> {
         self.providers
             .lock()
             .expect("provider registry mutex poisoned")
@@ -223,22 +255,22 @@ impl ProviderRouter {
             {
                 continue;
             }
-            let Ok(provider) = self.registry.get(id) else {
+            let Ok(entry) = self.registry.entry(id) else {
                 continue;
             };
-            let caps = provider.capabilities();
+            let caps = entry.provider.capabilities();
             if caps.supports_parts(&request.messages)
                 && (request.tools.is_empty() || caps.tool_calling)
                 && (request.output_schema.is_none() || caps.structured_output)
             {
-                candidates.push(provider);
+                candidates.push(entry);
             }
         }
         if candidates.is_empty() {
             return Err(RouteError::NoProvider);
         }
         if out.is_some() {
-            candidates.retain(|p| p.capabilities().streaming);
+            candidates.retain(|p| p.provider.capabilities().streaming);
             if candidates.is_empty() {
                 return Err(ProviderError::UnsupportedCapability("streaming".into()).into());
             }
@@ -258,7 +290,15 @@ impl ProviderRouter {
                     delay.await;
                 }
             }
-            for provider in &candidates {
+            for entry in &candidates {
+                let provider = &entry.provider;
+                #[cfg(feature = "postgres")]
+                if entry.billing.is_some() && self.durable.is_none() {
+                    return Err(ProviderError::InvalidRequest(
+                        "durable billing router required".into(),
+                    )
+                    .into());
+                }
                 if out.is_some_and(|tx| tx.is_closed()) {
                     return Err(ProviderError::Cancelled.into());
                 }
@@ -312,6 +352,19 @@ impl ProviderRouter {
                     ),
                     None => None,
                 };
+                #[cfg(feature = "postgres")]
+                let bound: SharedProvider;
+                #[cfg(feature = "postgres")]
+                let provider = if let Some(gateway) = &entry.billing {
+                    let key = &ticket
+                        .as_ref()
+                        .ok_or_else(|| ProviderError::InvalidRequest("missing reservation".into()))?
+                        .key;
+                    bound = Arc::new(gateway.bind_receipt(key.lookup_id()?));
+                    &bound
+                } else {
+                    provider
+                };
                 let mut attempt = Attempt {
                     key: key.as_ref(),
                     #[cfg(feature = "postgres")]
@@ -353,7 +406,11 @@ impl ProviderRouter {
                 match result {
                     Ok(response) => {
                         #[cfg(feature = "postgres")]
-                        if let (Some(store), Some(key)) = (&self.durable, &attempt.ticket) {
+                        // A gateway response reports usage but cannot release
+                        // the reservation owned by an independent billing service.
+                        if let (Some(store), Some(key), None) =
+                            (&self.durable, &attempt.ticket, &entry.billing)
+                        {
                             before(deadline, store.finish(key, true))
                                 .await
                                 .map_err(|_| unknown())?;

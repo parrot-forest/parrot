@@ -59,6 +59,19 @@ pub struct McpAccountRecord {
     pub receipt_id: Option<String>,
 }
 
+impl McpAccountRecord {
+    /// Identity of the reservation, independent of cumulative meter updates.
+    pub fn lookup_id(&self) -> Result<String, DurableError> {
+        let key = encode(&(
+            "parrot.mcp-lookup.v1",
+            self.binding,
+            &self.operation_id,
+            self.generation,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(key)))
+    }
+}
+
 /// Returned only after the authority has fenced the old connection and
 /// authenticated the original billing receipt. No bearer material is persisted.
 #[derive(Clone, Serialize, Deserialize)]
@@ -315,18 +328,51 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
         token: Option<String>,
         handler: Option<Arc<dyn McpPeerHandler>>,
     ) -> Result<LedgerTransport<S>, DurableError> {
+        self.http_session(expected, token, handler, false).await
+    }
+
+    /// Supply an opaque billing identity on every HTTP exchange with an
+    /// authenticated gateway, including initialization and session close.
+    /// Even a clean close returns OutcomeUnknown until the host reconciles
+    /// the original operation through an independent settlement authority.
+    pub async fn open_billing_http(
+        self: &Arc<Self>,
+        expected: u64,
+        token: String,
+        handler: Option<Arc<dyn McpPeerHandler>>,
+    ) -> Result<LedgerTransport<S>, DurableError> {
+        if self.account.route.contains('?') {
+            return Err(invalid());
+        }
+        self.http_session(expected, Some(token), handler, true)
+            .await
+    }
+
+    async fn http_session(
+        self: &Arc<Self>,
+        expected: u64,
+        token: Option<String>,
+        handler: Option<Arc<dyn McpPeerHandler>>,
+        billing: bool,
+    ) -> Result<LedgerTransport<S>, DurableError> {
         let mut http =
             StreamableHttpTransport::new(&self.account.route, token).map_err(|_| invalid())?;
         if let Some(handler) = handler {
             http = http.with_handler(handler);
         }
         let record = self.claim(expected).await?;
+        if billing {
+            http = http
+                .with_receipt_id(record.lookup_id()?)
+                .map_err(|_| unknown(&record.operation_id))?;
+        }
         let meter = self.meter(record.totals);
         Ok(LedgerTransport::new(
             self.clone(),
             record,
             meter.clone(),
             Box::new(http.with_session_meter(meter)),
+            billing,
         ))
     }
 
@@ -348,6 +394,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
             record,
             meter,
             Box::new(transport),
+            false,
         ))
     }
 
@@ -399,6 +446,7 @@ pub struct LedgerTransport<S> {
     current: Mutex<McpAccountRecord>,
     closed: RwLock<bool>,
     uncertain: AtomicBool,
+    external_billing: bool,
 }
 
 struct Attempt<'a> {
@@ -420,6 +468,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
         record: McpAccountRecord,
         meter: McpSessionMeter,
         inner: Box<dyn McpTransport>,
+        external_billing: bool,
     ) -> Self {
         Self {
             ledger,
@@ -429,6 +478,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
             current: Mutex::new(record),
             closed: RwLock::new(false),
             uncertain: AtomicBool::new(false),
+            external_billing,
         }
     }
 
@@ -534,7 +584,8 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpTransport for LedgerT
         *closed = true;
         let result = self.inner.close().await;
         self.meter.seal();
-        let settled = result.is_ok() && !self.uncertain.load(Ordering::Acquire);
+        let settled =
+            !self.external_billing && result.is_ok() && !self.uncertain.load(Ordering::Acquire);
         self.flush(settled).await?;
         if settled {
             Ok(())

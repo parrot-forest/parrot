@@ -5,13 +5,13 @@ use crate::mcp_ledger::{
     McpAccountRecord, McpAccountStatus, McpSettlement, McpSettlementAuthority,
 };
 use async_trait::async_trait;
-use parrot_agent_provider_api::ProviderError;
+use parrot_agent_core::UsageTotals;
+use parrot_agent_provider_api::{ProviderError, Usage};
 use parrot_agent_providers::{ProviderAttemptKey, ProviderBill, ProviderBillingAuthority};
 use parrot_orchestration_durable::postgres::ReceiptHttpClient;
 use parrot_orchestration_runtime::DurableError;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -35,6 +35,37 @@ pub struct SignedSettlement<T> {
     pub signature: Vec<u8>,
 }
 
+/// A gateway can settle using only the id received on the original POST.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCharge {
+    pub lookup_id: String,
+    pub receipt: String,
+    pub usage: Usage,
+}
+
+/// Cumulative totals across the logical account, including prior generations.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCharge {
+    pub lookup_id: String,
+    pub receipt_id: String,
+    pub cumulative: UsageTotals,
+    pub exhausted: bool,
+}
+
+impl SettlementStatement<ProviderCharge> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, DurableError> {
+        bytes(("parrot.provider-charge.v1", self))
+    }
+}
+
+impl SettlementStatement<McpCharge> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, DurableError> {
+        bytes(("parrot.mcp-charge.v1", self))
+    }
+}
+
 fn bytes(value: impl Serialize) -> Result<Vec<u8>, DurableError> {
     serde_json::to_vec(&value).map_err(|_| DurableError::Conflict)
 }
@@ -55,6 +86,7 @@ impl SettlementStatement<McpSettlement> {
 
 struct Authority {
     client: ReceiptHttpClient,
+    opaque: bool,
     key: [u8; 32],
     generation: u64,
 }
@@ -66,6 +98,7 @@ impl Authority {
         }
         Ok(Self {
             client: ReceiptHttpClient::new(base, bearer)?,
+            opaque: false,
             key,
             generation,
         })
@@ -110,6 +143,11 @@ impl Authority {
 pub struct HttpProviderBillingAuthority(Authority);
 
 impl HttpProviderBillingAuthority {
+    /// Accept only the signed provider-charge format for this endpoint.
+    pub fn with_opaque_receipts(mut self) -> Self {
+        self.0.opaque = true;
+        self
+    }
     pub fn new(
         base: &str,
         bearer: &str,
@@ -120,10 +158,7 @@ impl HttpProviderBillingAuthority {
     }
     /// Use the exact durable attempt, including its actual provider after rerouting.
     pub fn lookup_id(key: &ProviderAttemptKey) -> Result<String, DurableError> {
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(bytes(("parrot.provider-lookup.v1", key))?)
-        ))
+        key.lookup_id().map_err(|_| DurableError::Conflict)
     }
 }
 
@@ -135,20 +170,43 @@ impl ProviderBillingAuthority for HttpProviderBillingAuthority {
     ) -> Result<Option<ProviderBill>, ProviderError> {
         let conflict = || ProviderError::Protocol("invalid signed provider bill".into());
         let id = Self::lookup_id(key).map_err(|_| conflict())?;
-        let bill = self
-            .0
-            .read(
-                "provider-bill",
-                id,
-                SettlementStatement::<ProviderBill>::signing_bytes,
-            )
-            .await
-            .map_err(|e| match e {
-                DurableError::Store(_) => {
-                    ProviderError::Unavailable("billing authority unavailable".into())
-                }
-                _ => conflict(),
-            })?;
+        let bill = if self.0.opaque {
+            self.0
+                .read(
+                    "provider-charge",
+                    id.clone(),
+                    SettlementStatement::<ProviderCharge>::signing_bytes,
+                )
+                .await
+                .and_then(|charge| {
+                    charge
+                        .map(|c| {
+                            if c.lookup_id != id {
+                                return Err(DurableError::Conflict);
+                            }
+                            Ok(ProviderBill {
+                                key: key.clone(),
+                                receipt: c.receipt,
+                                usage: c.usage,
+                            })
+                        })
+                        .transpose()
+                })
+        } else {
+            self.0
+                .read(
+                    "provider-bill",
+                    id,
+                    SettlementStatement::<ProviderBill>::signing_bytes,
+                )
+                .await
+        }
+        .map_err(|e| match e {
+            DurableError::Store(_) => {
+                ProviderError::Unavailable("billing authority unavailable".into())
+            }
+            _ => conflict(),
+        })?;
         if bill.as_ref().is_some_and(|b| {
             b.key != *key || b.receipt.trim().is_empty() || b.receipt.chars().any(char::is_control)
         }) {
@@ -162,6 +220,11 @@ impl ProviderBillingAuthority for HttpProviderBillingAuthority {
 pub struct HttpMcpSettlementAuthority(Authority);
 
 impl HttpMcpSettlementAuthority {
+    /// Accept only the signed mcp-charge format for this endpoint.
+    pub fn with_opaque_receipts(mut self) -> Self {
+        self.0.opaque = true;
+        self
+    }
     pub fn new(
         base: &str,
         bearer: &str,
@@ -172,13 +235,7 @@ impl HttpMcpSettlementAuthority {
     }
     /// Excludes mutable counters so a single operation retains its identity.
     pub fn lookup_id(record: &McpAccountRecord) -> Result<String, DurableError> {
-        let input = bytes((
-            "parrot.mcp-lookup.v1",
-            record.binding,
-            &record.operation_id,
-            record.generation,
-        ))?;
-        Ok(format!("{:x}", Sha256::digest(input)))
+        record.lookup_id()
     }
 }
 
@@ -191,18 +248,45 @@ impl McpSettlementAuthority for HttpMcpSettlementAuthority {
         if record.status != McpAccountStatus::Reserved {
             return Err(DurableError::Conflict);
         }
-        let bill = self
-            .0
-            .read(
-                "mcp-settlement",
-                Self::lookup_id(record)?,
-                SettlementStatement::<McpSettlement>::signing_bytes,
-            )
-            .await
-            .map_err(|_| DurableError::Unknown {
-                operation_id: record.operation_id.clone(),
-                reason: "unverified MCP billing response".into(),
-            })?;
+        let id = Self::lookup_id(record)?;
+        let bill = if self.0.opaque {
+            self.0
+                .read(
+                    "mcp-charge",
+                    id.clone(),
+                    SettlementStatement::<McpCharge>::signing_bytes,
+                )
+                .await
+                .and_then(|charge| {
+                    charge
+                        .map(|c| {
+                            if c.lookup_id != id {
+                                return Err(DurableError::Conflict);
+                            }
+                            Ok(McpSettlement {
+                                operation_id: record.operation_id.clone(),
+                                binding: record.binding,
+                                generation: record.generation,
+                                receipt_id: c.receipt_id,
+                                cumulative: c.cumulative,
+                                exhausted: c.exhausted,
+                            })
+                        })
+                        .transpose()
+                })
+        } else {
+            self.0
+                .read(
+                    "mcp-settlement",
+                    id,
+                    SettlementStatement::<McpSettlement>::signing_bytes,
+                )
+                .await
+        }
+        .map_err(|_| DurableError::Unknown {
+            operation_id: record.operation_id.clone(),
+            reason: "unverified MCP billing response".into(),
+        })?;
         if bill.as_ref().is_some_and(|b| {
             b.binding != record.binding
                 || b.generation != record.generation
