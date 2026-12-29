@@ -11,6 +11,7 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use tokio::sync::Notify;
 #[cfg(feature = "postgres-contracts")]
 mod policy;
+mod promotion;
 mod restart_tls;
 
 struct Ca {

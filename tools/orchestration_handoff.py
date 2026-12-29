@@ -68,13 +68,13 @@ def service(cmd, env, log, marker, expected_exit=None):
                 child.wait(timeout=5)
 
 
-def on_remote(args, endpoints, env, test):
+def on_remote(args, endpoints, env, test, *, stdin_material=None):
     link = remote(args, "mktemp", "-d", "/tmp/parrot-handoff.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-handoff\.[a-zA-Z0-9]{8}", link):
         raise RuntimeError("unexpected private forwarding directory")
     try:
         env = env.copy()
-        material = {}
+        material = {} if stdin_material is None else stdin_material
         if "PARROT_FSM_HANDOFF_ROLE" in env:
             root = Path(env.pop("PARROT_FSM_TLS_DIR"))
             generation = 1 if env["PARROT_FSM_HANDOFF_ROLE"] == "dispatch" else 2

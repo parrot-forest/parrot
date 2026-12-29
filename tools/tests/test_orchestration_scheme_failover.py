@@ -7,6 +7,50 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from orchestration_scheme_commit import check_target, history as split_history
 from orchestration_scheme_failover import check_recovery, verify
+from orchestration_scheme_mtls import CASES, verify as verify_mtls
+
+
+def mtls_snapshot(case):
+    scope = dict(application_id="scheme-consumer", runtime_id="runtime-a", tenant_id="tenant-a")
+    state = dict(events=[], feed=[], heads=[], policies=[])
+    versions = ["p1"]
+    if case in ("revoke", "reissue"):
+        versions.append(None)
+    if case == "reissue":
+        versions.append("p2")
+    for i, v in enumerate(versions, 1):
+        state["policies"].append(dict(scope, revision=i, version=v, policy=dict(policy_version=v) if v else None))
+    for stream, size in [("scheme-route:v1:a", 1), ("scheme-continuation:v1:b", 1 if case == "pending" else 2)]:
+        state["heads"].append(dict(scope, run_id=stream, last_sequence=size))
+        for seq in range(size):
+            event = dict(run_id=stream, event_id=f"{stream}-{seq}")
+            state["events"].append(dict(scope, **event, sequence=seq, event=event))
+            state["feed"].append(dict(scope, **event, sequence=seq + 1))
+    return state
+
+
+class AuthenticatedPromotionTests(unittest.TestCase):
+    def test_snapshots_cannot_substitute_another_outcome(self):
+        for original in CASES:
+            raw = json.dumps(mtls_snapshot(original))
+            for case in CASES:
+                with self.subTest(original=original, case=case):
+                    if original == case:
+                        self.assertEqual(verify_mtls(raw, case)["version"], 1 if case == "pending" else 2)
+                    else:
+                        with self.assertRaises(ValueError):
+                            verify_mtls(raw, case)
+
+    def test_rejects_wrong_tenant_cursor_policy_or_event(self):
+        for table, field, value in (
+            ("events", "tenant_id", "other"), ("events", "event_id", "swapped"),
+            ("feed", "sequence", 9), ("heads", "last_sequence", 0),
+            ("policies", "revision", 6), ("policies", "version", "old"),
+        ):
+            snapshot = mtls_snapshot("reissue")
+            snapshot[table][-1][field] = value
+            with self.subTest(table=table, field=field), self.assertRaises(ValueError):
+                verify_mtls(json.dumps(snapshot), "reissue")
 
 
 def history(complete=False):

@@ -86,6 +86,28 @@ back the transaction. An already dispatched business effect still requires
 reconciliation under its original operation ID. Memory and file tests with
 external authorization only check before and after I/O.
 
+### Authenticated recovery after PostgreSQL promotion
+
+With PostgreSQL 17 tools in PATH and an unprivileged account, run
+`python3 -B tools/orchestration_scheme_mtls.py --local-only` from the repository
+root. This creates disposable Unix-socket clusters with synchronous replay.
+The two ignored Rust process entry points in `mtls::promotion` require the
+controller. It supplies ephemeral client credentials over a private pipe.
+The owner exits before or after the terminal CAS. Recovery must preserve
+the exact policy, events, feed and heads. Revocation or reissue of an
+otherwise identical grant must prevent restoration of the old route.
+
+For the two-host run, build the external test executable on the Linux worker
+using `cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --lib --no-run`.
+Use a compatible worker image with Python 3, Docker, a trusted SSH connection
+and a local PostgreSQL 17 standby image on that host. Replace `--local-only`
+with `--host "$TEST_HOST" --port "$TEST_PORT" --remote-bin "$REMOTE_BIN" --image "$WORKER_IMAGE"`.
+The standby runs on Linux, the two service processes run successively on
+the controller and the client roles alternate hosts. A private replication
+link is interrupted before a probe commit. The controller confirms the old
+primary has stopped before manually promoting the standby. This does not
+test automatic leader election or production certificate distribution.
+
 ## Process handoff
 
 ```sh
