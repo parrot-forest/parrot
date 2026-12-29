@@ -116,13 +116,23 @@ impl DispatchQueue for PostgresAtomicDurableStore {
     ) -> Result<DispatchState, DurableError> {
         let ns = &self.namespace;
         let key = binding(ctx, t)?;
-        let row=sqlx::query("select claimed_by,result,result_digest from orchestration_node_attempts
+        let row=sqlx::query("select claimed_by,result,result_digest,
+           exists(select from orchestration_operation_receipts
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and step_id=$5 and attempt=$6) as external
+           from orchestration_node_attempts
            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and step_id=$5 and attempt=$6 and binding=$7 and expires=$8")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ns.run_id)
             .bind(&ctx.step_id).bind(i64::from(ctx.attempt)).bind(&key).bind(t.expires_unix_ms as i64)
             .fetch_optional(&self.pool).await.map_err(sql_error)?.ok_or(DurableError::Fenced)?;
         let claimed: Option<i64> = row.try_get("claimed_by").map_err(sql_error)?;
         let result: Option<Vec<u8>> = row.try_get("result").map_err(sql_error)?;
+        // An earlier writer could leave two sources of settlement. Never
+        // prefer either source or redispatch an externally observed attempt.
+        if row.try_get::<bool, _>("external").map_err(sql_error)?
+            && (claimed.is_none() || result.is_some())
+        {
+            return Err(DurableError::Conflict);
+        }
         match (claimed, result) {
             (Some(_), Some(bytes)) => {
                 let digest: Vec<u8> = row.try_get("result_digest").map_err(sql_error)?;
@@ -156,6 +166,9 @@ impl DispatchQueue for PostgresAtomicDurableStore {
             "update orchestration_node_attempts set claimed_by=$8
             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and step_id=$5
               and attempt=$6 and binding=$7 and claimed_by is null and expires=$9
+              and not exists(select from orchestration_operation_receipts
+                  where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+                  and step_id=$5 and attempt=$6)
             returning expires>floor(extract(epoch from clock_timestamp())*1000)::bigint",
         )
         .bind(&ctx.application_id)

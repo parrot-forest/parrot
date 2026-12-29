@@ -140,6 +140,23 @@ impl PostgresAtomicDurableStore {
         next: &RunCheckpoint,
     ) -> Result<Option<Validity>, DurableError> {
         let ns = &self.namespace;
+        // Recheck under the run lock before advancing or deleting the attempt
+        // rows. A prior reader may have inspected a different snapshot.
+        let conflict: bool = sqlx::query_scalar(concat!(
+            "select exists(select from (",
+            include_str!("../../../sql/receipt_conflicts.sql"),
+            ") conflicts where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4)",
+        ))
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .bind(&ns.tenant_id)
+        .bind(&next.run_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(sql_error)?;
+        if conflict {
+            return Err(DurableError::Conflict);
+        }
         let rows = sqlx::query(
             "select o.step_id,o.attempt,o.operation_id,o.result,o.charge,a as active
           from orchestration_operation_receipts o

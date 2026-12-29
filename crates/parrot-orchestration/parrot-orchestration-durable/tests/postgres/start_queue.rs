@@ -10,19 +10,37 @@ fn context(tenant: &str) -> RunContextOverrides {
 
 struct ExitBeforeCheckpoint;
 
-struct PauseCommit {
-    reached: Notify,
+pub(super) struct PauseCommit {
+    pub(super) reached: Notify,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     calls: AtomicUsize,
+    completed_only: bool,
+}
+
+impl PauseCommit {
+    pub(super) fn new(completed_only: bool) -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (release, rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                reached: Notify::new(),
+                release: std::sync::Mutex::new(rx),
+                calls: AtomicUsize::new(0),
+                completed_only,
+            }),
+            release,
+        )
+    }
 }
 
 impl parrot_orchestration_runtime::OutboxProjection for PauseCommit {
     fn project(
         &self,
         _: &str,
-        _: &parrot_orchestration_core::OrchestrationEvent,
+        event: &parrot_orchestration_core::OrchestrationEvent,
     ) -> Result<Vec<parrot_orchestration_runtime::OutboxRecord>, RuntimeError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        if (!self.completed_only || event.kind == EventKind::NodeCompleted)
+            && self.calls.fetch_add(1, Ordering::SeqCst) == 0
+        {
             tokio::task::block_in_place(|| {
                 self.reached.notify_one();
                 self.release
@@ -41,12 +59,7 @@ async fn durable_queue_cancel_wins_after_claim_before_checkpoint() {
     let Some(db) = store().await else { return };
     let a = "tenant-a";
     authorize(&db, a).await;
-    let (release, rx) = std::sync::mpsc::channel();
-    let pause = Arc::new(PauseCommit {
-        reached: Notify::new(),
-        release: std::sync::Mutex::new(rx),
-        calls: AtomicUsize::new(0),
-    });
+    let (pause, release) = PauseCommit::new(false);
     let gate = Arc::new(Gate::default());
     let control = class_owner(&db, a, gate.clone(), 1).await.unwrap();
     let s = class_owner_projected(&db, a, gate.clone(), 1, Some(pause.clone()))

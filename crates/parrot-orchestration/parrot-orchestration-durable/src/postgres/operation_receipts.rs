@@ -323,7 +323,10 @@ impl PostgresOperationReceipts {
         tx: &mut Transaction<'_, Postgres>,
         k: &OperationReceiptKey,
     ) -> Result<([Option<SignedOperationFact>; 2], u64), DurableError> {
-        let row=sqlx::query("select operation_id,result,charge,floor(extract(epoch from clock_timestamp())*1000)::bigint as now_ms
+        let row=sqlx::query("select operation_id,result,charge,floor(extract(epoch from clock_timestamp())*1000)::bigint as now_ms,
+            exists(select from orchestration_node_attempts
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+                and step_id=$5 and attempt=$6 and (claimed_by is null or result is not null)) as incompatible
             from orchestration_operation_receipts where application_id=$1 and runtime_id=$2 and tenant_id=$3
             and run_id=$4 and step_id=$5 and attempt=$6")
             .bind(&k.application).bind(&k.runtime).bind(&k.tenant).bind(&k.run).bind(&k.step)
@@ -331,10 +334,11 @@ impl PostgresOperationReceipts {
         let Some(row) = row else {
             return Ok(([None, None], 0));
         };
-        if row
-            .try_get::<String, _>("operation_id")
-            .map_err(sql_error)?
-            != k.operation
+        if row.try_get::<bool, _>("incompatible").map_err(sql_error)?
+            || row
+                .try_get::<String, _>("operation_id")
+                .map_err(sql_error)?
+                != k.operation
         {
             return Err(DurableError::Conflict);
         }

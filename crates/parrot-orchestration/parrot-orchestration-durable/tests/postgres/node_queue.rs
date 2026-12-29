@@ -185,6 +185,7 @@ async fn external_charge_prevents_late_local_settlement() {
         "{status:?}"
     );
     let before = db.load("run-1").await.unwrap().unwrap();
+    assert!(operation_receipts::conflicts(&db).await.is_empty());
     assert_eq!(
         before
             .admission
@@ -279,8 +280,13 @@ pub(super) async fn process_recovery(bounded: bool, pull: bool) {
 }
 
 async fn run_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool, pull: bool) {
+    interrupt(&db, exit).await;
+    recover_crash(db, exit, bounded, pull).await;
+}
+
+pub(super) async fn interrupt(db: &PostgresAtomicDurableStore, exit: i32) {
     let app = &db.namespace().application_id;
-    initialize(&db, "tenant-a").await;
+    initialize(db, "tenant-a").await;
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -297,7 +303,27 @@ async fn run_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool, pul
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    recover_crash(db, exit, bounded, pull).await;
+}
+
+pub(super) async fn receipt_owner(
+    db: &PostgresAtomicDurableStore,
+    projection: Option<Arc<dyn OutboxProjection>>,
+) -> PostgresRunSupervisor {
+    let owner = class_owner_projected(
+        db,
+        "tenant-a",
+        Arc::new(ReceiptNode {
+            pool: db.pool().clone(),
+            fault: Fault::None,
+            receipts: true,
+            measured: true,
+        }),
+        1,
+        projection,
+    )
+    .await
+    .unwrap();
+    (*owner).clone()
 }
 
 #[tokio::test]

@@ -64,6 +64,169 @@ fn cost(n: u64) -> ResourceCost {
         bytes: 0,
     }
 }
+// Recreate pre-upgrade rows without using today's mutually exclusive writers.
+async fn legacy_pair(db: &PostgresAtomicDurableStore) -> (RunCheckpoint, Signed) {
+    node_queue::interrupt(db, 82).await;
+    insert_legacy_pair(db).await
+}
+
+async fn insert_legacy_pair(db: &PostgresAtomicDurableStore) -> (RunCheckpoint, Signed) {
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let n = &cp.active_nodes[0];
+    let key = Key::new(&n.node, &n.context, "payment-step").unwrap();
+    let result = signed(&key, Fact::Completed(OrchestrationValue::text("external")));
+    let charge = signed(
+        &key,
+        Fact::Charge(ResourceCost {
+            cost_micros: 2,
+            ..Default::default()
+        }),
+    );
+    sqlx::query(
+        "insert into orchestration_operation_receipts
+        (application_id,runtime_id,tenant_id,run_id,step_id,attempt,operation_id,result,charge)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(&key.application)
+    .bind(&key.runtime)
+    .bind(&key.tenant)
+    .bind(&key.run)
+    .bind(&key.step)
+    .bind(i64::from(key.attempt))
+    .bind(&key.operation)
+    .bind(serde_json::to_vec(&result).unwrap())
+    .bind(serde_json::to_vec(&charge).unwrap())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    (cp, result)
+}
+
+pub(super) async fn conflicts(db: &PostgresAtomicDurableStore) -> Vec<String> {
+    sqlx::query_scalar(concat!(
+        "select conflict from (",
+        include_str!("../../sql/receipt_conflicts.sql"),
+        ") conflicts where application_id=$1",
+    ))
+    .bind(&db.namespace().application_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn legacy_conflict_between_recovery_and_commit_keeps_both_sources() {
+    let Some(db) = store().await else { return };
+    node_queue::interrupt(&db, 82).await;
+    wait_for_expiry(&db).await;
+    assert!(conflicts(&db).await.is_empty());
+    let (pause, release) = start_queue::PauseCommit::new(true);
+    let mut owner = node_queue::receipt_owner(&db, Some(pause.clone())).await;
+    let task = tokio::spawn(async move { owner.recover_page(&CancellationHandle::new()).await });
+    timeout(Duration::from_secs(4), pause.reached.notified())
+        .await
+        .unwrap();
+    let (before, _) = insert_legacy_pair(&db).await;
+    release.send(()).unwrap();
+    let report = task.await.unwrap().unwrap().pop().unwrap();
+    assert!(
+        matches!(&report.status, RecoveryStatus::Runtime(RuntimeError::NodeFailed { node, message })
+            if node == "durable-checkpoint" && message == &DurableError::Conflict.to_string()),
+        "{:?}",
+        report.status
+    );
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), before);
+    assert_eq!(conflicts(&db).await, ["dual_settlement"]);
+}
+
+#[tokio::test]
+async fn legacy_conflict_cannot_authorize_external_proof_or_replay() {
+    let Some(db) = store().await else { return };
+    let (cp, result) = legacy_pair(&db).await;
+    let receipts = ledger(&db, 1);
+    let n = &cp.active_nodes[0];
+    let proof = receipts.proof(&n.node, &n.context, "payment-step").await;
+    assert!(matches!(proof, Err(DurableError::Conflict)), "{proof:?}");
+    assert!(matches!(
+        receipts.record(&result).await,
+        Err(DurableError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn legacy_conflict_stops_local_settlement() {
+    legacy_recovery(false).await;
+}
+
+#[tokio::test]
+async fn legacy_conflict_stops_redispatch_after_lost_claim() {
+    legacy_recovery(true).await;
+}
+
+async fn legacy_recovery(lost_claim: bool) {
+    let Some(db) = store().await else { return };
+    let (before, result) = legacy_pair(&db).await;
+    let key = &result.statement.key;
+    if lost_claim {
+        let rows = sqlx::query(
+            "update orchestration_node_attempts set claimed_by=null,
+            result=null,result_digest=null where application_id=$1 and step_id=$2",
+        )
+        .bind(&key.application)
+        .bind(&key.step)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows.rows_affected(), 1);
+    }
+    wait_for_expiry(&db).await;
+    assert_eq!(
+        conflicts(&db).await,
+        [if lost_claim {
+            "missing_claim"
+        } else {
+            "dual_settlement"
+        }]
+    );
+    for _ in 0..2 {
+        let mut owner = node_queue::receipt_owner(&db, None).await;
+        let report = owner
+            .recover_page(&CancellationHandle::new())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            matches!(&report.status, RecoveryStatus::Runtime(RuntimeError::Unknown { operation_id, .. })
+            if operation_id == "payment-step"),
+            "{:?}",
+            report.status
+        );
+        assert_eq!(db.load("run-1").await.unwrap().unwrap(), before);
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "select
+            (select count(*) from dispatch_test_effects where app=$1),
+            (select count(*) from orchestration_node_attempts where application_id=$1),
+            (select count(*) from orchestration_operation_receipts where application_id=$1)",
+        )
+        .bind(&key.application)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 2, 1));
+    }
+}
+
+async fn wait_for_expiry(db: &PostgresAtomicDurableStore) {
+    timeout(Duration::from_secs(4), async {
+        while db.production_usage("tenant-a").await.unwrap().global_slots != 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 struct Payment {
     ledger: Ledger,
     calls: AtomicUsize,
