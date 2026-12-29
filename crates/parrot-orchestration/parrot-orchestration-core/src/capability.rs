@@ -79,6 +79,28 @@ impl CapabilityPolicy {
 }
 
 impl CapabilitySet {
+    /// Check a scoped service operation without constructing a synthetic node.
+    /// A legacy grant containing only a name cannot authorize an RPC.
+    pub fn require_scoped(
+        &self,
+        tenant: &str,
+        name: &str,
+        resource: &str,
+        operation: &str,
+        now: u64,
+    ) -> Result<(), CapabilityError> {
+        self.require(name)?;
+        let denied = || CapabilityError::Denied(name.into());
+        let policy = self.policy.as_ref().ok_or_else(denied)?;
+        policy.validate()?;
+        if ![tenant, name, resource, operation].into_iter().all(valid)
+            || !policy.permits(tenant, name, resource, operation, now)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub fn for_tenant(&self, tenant: &str) -> Self {
         let mut scoped = self.clone();
         if let Some(policy) = &mut scoped.policy {

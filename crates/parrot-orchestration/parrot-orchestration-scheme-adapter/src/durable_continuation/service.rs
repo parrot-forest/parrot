@@ -1,11 +1,20 @@
 use super::{DurableSchemeContinuationStore, Error, Record, State};
 use async_trait::async_trait;
+use parrot_orchestration_core::CapabilitySet;
 use parrot_orchestration_durable::service::{
     DurableServiceError as ServiceError, DurableServiceHandler, DurableServiceOperation as Op,
     DurableServiceRequest, DurableServiceResponse, DurableServiceValue as Value,
     DURABLE_SERVICE_PROTOCOL_VERSION,
 };
-use parrot_orchestration_runtime::DurableNamespace;
+use parrot_orchestration_runtime::{CapabilityAuthority, DurableNamespace, PolicyScope};
+use std::{sync::Arc, time::Duration};
+
+struct LivePolicy {
+    authority: Arc<dyn CapabilityAuthority>,
+    capabilities: CapabilitySet,
+    revision: u64,
+    scope: PolicyScope,
+}
 
 /// Dedicated route for one authorized operation. Authentication and selection
 /// of the trusted pending record belong to the deployment's RPC router.
@@ -15,6 +24,7 @@ pub struct SchemeContinuationService {
     expected: Record,
     namespace: DurableNamespace,
     stream: String,
+    live: Option<LivePolicy>,
 }
 
 impl SchemeContinuationService {
@@ -36,7 +46,72 @@ impl SchemeContinuationService {
             expected,
             namespace,
             stream,
+            live: None,
         })
+    }
+
+    /// Enable live admission for the exact capability snapshot from the
+    /// parent checkpoint. The host authenticates the route's caller separately.
+    /// The resource is the procedure name. Operations are read, create,
+    /// resolve and cancel under the capability "scheme.continuation".
+    pub fn with_live_authority(
+        mut self,
+        authority: Arc<dyn CapabilityAuthority>,
+        revision: u64,
+        capabilities: CapabilitySet,
+    ) -> Result<Self, Error> {
+        let scope = PolicyScope::new(
+            &self.namespace.application_id,
+            &self.namespace.runtime_id,
+            &self.namespace.tenant_id,
+        );
+        let digest = crate::SchemeContinuationAdmission::digest_capabilities(&capabilities)?;
+        if self.live.is_some()
+            || revision == 0
+            || scope.validate().is_err()
+            || capabilities.policy.is_none()
+            || !capabilities.allows("scheme.continuation")
+            || !self
+                .expected
+                .admission
+                .as_ref()
+                .is_some_and(|a| a.capability_digest == digest)
+        {
+            return Err(Error::Fenced(self.expected.continuation_id.clone()));
+        }
+        self.live = Some(LivePolicy {
+            authority,
+            revision,
+            scope,
+            capabilities,
+        });
+        Ok(self)
+    }
+
+    async fn authorize(&self, operation: &str) -> Result<(), ServiceError> {
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let policy =
+            tokio::time::timeout(Duration::from_secs(5), live.authority.current(&live.scope))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .filter(|p| p.revision == live.revision)
+                .ok_or(ServiceError::Fenced)?;
+        policy
+            .check(&live.scope, &live.capabilities)
+            .map_err(|_| ServiceError::Fenced)?;
+        live.capabilities
+            .require_scoped(
+                &live.scope.tenant,
+                "scheme.continuation",
+                &self.expected.procedure,
+                operation,
+                crate::now_unix_ms(),
+            )
+            .map_err(|_| ServiceError::Fenced)
     }
 
     async fn dispatch(&self, request: DurableServiceRequest) -> Result<Value, ServiceError> {
@@ -62,6 +137,7 @@ impl SchemeContinuationService {
             _ => return Err(ServiceError::Fenced),
         };
         let id = &self.expected.continuation_id;
+        self.authorize("read").await?;
         let mut page = self.journal.events.read_from(&self.stream, None, 2).await?;
         let check = |record: &Record| {
             record
@@ -77,6 +153,7 @@ impl SchemeContinuationService {
             check(&current)?;
         }
         let Some((sequence, events)) = append else {
+            self.authorize("read").await?;
             return Ok(Value::EventPage(page));
         };
         if page.events.len() as u64 != sequence {
@@ -87,6 +164,12 @@ impl SchemeContinuationService {
         page.events.extend_from_slice(&events);
         let proposed = decode(&page)?.ok_or(ServiceError::Fenced)?;
         check(&proposed)?;
+        let operation = match proposed.state {
+            State::Pending => "create",
+            State::Cancelled => "cancel",
+            _ => "resolve",
+        };
+        self.authorize(operation).await?;
         if sequence == 0 {
             proposed
                 .validate_create()
@@ -102,6 +185,13 @@ impl SchemeContinuationService {
             .events
             .append_batch_if(&self.stream, sequence, events)
             .await?;
+        // A successful append cannot be undone by revocation during storage I/O.
+        if self.authorize(operation).await.is_err() {
+            return Err(ServiceError::Unknown {
+                operation_id: request.request_id,
+                reason: "continuation authorization changed during commit".into(),
+            });
+        }
         Ok(Value::Unit)
     }
 }

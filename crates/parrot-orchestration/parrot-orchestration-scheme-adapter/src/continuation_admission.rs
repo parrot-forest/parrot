@@ -35,21 +35,12 @@ impl SchemeContinuationAdmission {
         {
             return Err(Error::Invalid("empty continuation admission input".into()));
         }
-        let names = if let Some(policy) = &capabilities.policy {
-            policy
-                .validate()
-                .map_err(|e| Error::Invalid(e.to_string()))?;
-            serde_json::to_string(capabilities)
-        } else {
-            serde_json::to_string(&capabilities.names)
-        }
-        .map_err(|e| Error::Invalid(e.to_string()))?;
         let admission = Self {
             flow_version,
             flow_digest: Self::digest(flow_source),
             procedure_version: procedure_version.into(),
             procedure_digest: Self::digest(procedure_source),
-            capability_digest: Self::digest(&names),
+            capability_digest: Self::digest_capabilities(capabilities)?,
             budget,
             projection,
         };
@@ -60,6 +51,19 @@ impl SchemeContinuationAdmission {
     /// Digest the exact UTF-8 source or canonical portable S-expression.
     pub fn digest(source: &str) -> String {
         format!("sha256:{}", hash_id(source))
+    }
+
+    pub(crate) fn digest_capabilities(capabilities: &CapabilitySet) -> Result<String, Error> {
+        let names = if let Some(policy) = &capabilities.policy {
+            policy
+                .validate()
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            serde_json::to_string(capabilities)
+        } else {
+            serde_json::to_string(&capabilities.names)
+        }
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(Self::digest(&names))
     }
 
     fn validate(&self) -> Result<(), Error> {

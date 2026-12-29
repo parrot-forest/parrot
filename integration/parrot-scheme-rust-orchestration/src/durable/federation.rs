@@ -7,6 +7,7 @@ use parrot_orchestration_scheme_adapter::{
     SchemeProjection::PortableDatum,
 };
 use parrot_scheme::{HostOptions, ProtocolProfile};
+mod live;
 
 pub(super) const DEADLINE: &str = "PARROT_SCHEME_FEDERATION_DEADLINE";
 const ROLE: &str = "PARROT_SCHEME_FEDERATION_ROLE";
