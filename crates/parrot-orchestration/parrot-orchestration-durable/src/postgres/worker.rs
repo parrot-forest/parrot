@@ -137,6 +137,18 @@ impl PostgresWorkerQueue {
         if denied || !batch.is_empty() {
             sqlx::query("update orchestration_dispatch set last_tenant=$3,remaining=$4 where application_id=$1 and runtime_id=$2")
                 .bind(&self.app).bind(&self.runtime).bind(last).bind(remaining).execute(&mut *tx).await.map_err(store)?;
+            // Later row locks can outlive earlier claims. Roll back the entire
+            // batch before publishing any owner or advancing the fair cursor.
+            // Policy rows remain locked, but grants can expire while we wait.
+            let now = clock(&mut tx).await? as u64;
+            if stop.is_some_and(CancellationHandle::is_cancelled)
+                || batch
+                    .iter()
+                    .any(|item| item.lease_expires_unix_ms <= now || !Self::grants_valid(item, now))
+            {
+                tx.rollback().await.map_err(store)?;
+                return Ok(vec![]);
+            }
             commit(tx, &d.worker_id).await?;
         }
         Ok(batch)
@@ -605,15 +617,18 @@ impl PostgresWorkerQueue {
             None => {}
         }
         let now = clock(tx).await?;
-        if caps
-            .for_node(&item.node, &item.tenant_id, now as u64)
-            .as_ref()
-            .ok()
-            != Some(caps)
-        {
+        if !Self::grants_valid(item, now as u64) {
             return Err(reject("worker capabilities changed or expired"));
         }
         Ok(now)
+    }
+
+    fn grants_valid(item: &WorkItem, now: u64) -> bool {
+        let caps = &item.context.capabilities;
+        caps.for_node(&item.node, &item.tenant_id, now)
+            .as_ref()
+            .ok()
+            == Some(caps)
     }
 
     async fn lock(&self, tx: &mut Tx<'_>) -> Result<(String, i32)> {

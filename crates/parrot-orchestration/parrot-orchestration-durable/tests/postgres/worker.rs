@@ -1181,6 +1181,14 @@ async fn worker_scoped_capability_expires_after_claim() {
 }
 
 async fn scoped_item(base: &PostgresAtomicDurableStore, id: &str) -> WorkItem {
+    scoped_item_until(base, id, None).await
+}
+
+async fn scoped_item_until(
+    base: &PostgresAtomicDurableStore,
+    id: &str,
+    expires_unix_ms: Option<u64>,
+) -> WorkItem {
     use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy, CapabilitySet};
     let mut task = item(base, "a", id, None).await;
     let backend = tenant_store(base, "a", id);
@@ -1195,7 +1203,7 @@ async fn scoped_item(base: &PostgresAtomicDurableStore, id: &str) -> WorkItem {
             tenant_id: "a".into(),
             resource: Some("node".into()),
             operations: ["work".into()].into(),
-            expires_unix_ms: None,
+            expires_unix_ms,
             delegation_depth: 0,
         }],
     })
@@ -1210,6 +1218,146 @@ async fn scoped_item(base: &PostgresAtomicDurableStore, id: &str) -> WorkItem {
         .unwrap();
 
     task
+}
+
+#[derive(Clone, Copy)]
+enum BatchExpiry {
+    Lease,
+    Deadline,
+    Grant,
+}
+
+async fn blocked_batch(expiry: BatchExpiry) {
+    let Some(base) = store().await else { return };
+    let lease = if matches!(expiry, BatchExpiry::Lease) {
+        300
+    } else {
+        30_000
+    };
+    let q = queue(&base, lease).await;
+    let second = item(&base, "b", "second", None).await;
+    let now: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+    let until = now as u64 + 750;
+    let first = match expiry {
+        BatchExpiry::Lease => item(&base, "a", "first", None).await,
+        BatchExpiry::Deadline => item(&base, "a", "first", Some(until)).await,
+        BatchExpiry::Grant => {
+            let task = scoped_item_until(&base, "first", Some(until)).await;
+            let admin = PostgresCapabilityAuthority::new(base.pool().clone());
+            let scope = PolicyScope::new(&base.namespace().application_id, "runtime", "a");
+            admin
+                .publish(&scope, 0, task.context.capabilities.policy.clone())
+                .await
+                .unwrap();
+            task
+        }
+    };
+    let mut payment = route(1);
+    payment.operation_id = Some("charge-01".into());
+    q.enqueue(&first, &payment).await.unwrap();
+    q.enqueue(&second, &route(1)).await.unwrap();
+    let mut blocker = base.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from orchestration_work
+        where application_id=$1 and work_id='second' for update",
+    )
+    .bind(&base.namespace().application_id)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let reader = q.clone();
+    let pending = tokio::spawn(async move { reader.poll(&descriptor("blocked"), 2).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists(select from pg_stat_activity where $1=any(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("poll did not wait for the second item");
+    // The first claim must already be held by the poll transaction.
+    let free: bool = sqlx::query_scalar(
+        "select exists(select from orchestration_work
+        where application_id=$1 and work_id='first' for update skip locked)",
+    )
+    .bind(&base.namespace().application_id)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    assert!(!free);
+    sqlx::query("select pg_sleep(0.8)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.rollback().await.unwrap();
+    let delivered = pending.await.unwrap().unwrap();
+    assert!(
+        delivered.is_empty(),
+        "stale batch delivered {} claims",
+        delivered.len()
+    );
+    let claimed: i64 = sqlx::query_scalar(
+        "select count(*) from orchestration_work
+        where application_id=$1 and (owner is not null or started or result is not null)",
+    )
+    .bind(&base.namespace().application_id)
+    .fetch_one(base.pool())
+    .await
+    .unwrap();
+    assert_eq!(claimed, 0, "an unissued payment must not become Unknown");
+    let retry = q.poll(&descriptor("retry"), 2).await.unwrap();
+    let ids = retry
+        .iter()
+        .map(|item| item.work_id.as_str())
+        .collect::<Vec<_>>();
+    match expiry {
+        BatchExpiry::Lease => assert_eq!(ids, ["first", "second"]),
+        BatchExpiry::Deadline => {
+            assert_eq!(ids, ["second"]);
+            assert!(matches!(
+                q.inspect("a", "first").await.unwrap(),
+                WorkDisposition::Expired
+            ));
+        }
+        BatchExpiry::Grant => {
+            assert_eq!(ids, ["second"]);
+            let WorkDisposition::Finished { result, .. } = q.inspect("a", "first").await.unwrap()
+            else {
+                panic!("expected a durable denial")
+            };
+            assert!(
+                matches!(result.outcome, NodeOutcome::Failed(ref failure) if failure.code=="capability_denied")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_batch_rechecks_lease_before_returning_payment() {
+    blocked_batch(BatchExpiry::Lease).await;
+}
+
+#[tokio::test]
+async fn worker_batch_rechecks_parent_deadline_before_returning_payment() {
+    blocked_batch(BatchExpiry::Deadline).await;
+}
+
+#[tokio::test]
+async fn worker_batch_rechecks_grant_before_returning_payment() {
+    blocked_batch(BatchExpiry::Grant).await;
 }
 
 #[tokio::test]
