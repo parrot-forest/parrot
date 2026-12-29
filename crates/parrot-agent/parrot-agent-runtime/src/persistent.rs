@@ -157,6 +157,35 @@ impl GraphRunner {
         cancel: &CancellationFlag,
         overrides: RunOverrides,
     ) -> Result<GraphRunResult, RuntimeError> {
+        let deadline = self.journal_deadline(&overrides)?;
+        self.run_journal_until(run, store, cancel, overrides, deadline)
+            .await
+    }
+
+    pub(super) fn journal_deadline(
+        &self,
+        overrides: &RunOverrides,
+    ) -> Result<Instant, RuntimeError> {
+        let limit = self.graph.budgets.max_wall_time_ms;
+        let ms = overrides.max_wall_time_ms.unwrap_or(limit).min(limit);
+        if ms == 0 {
+            return Err(RuntimeError::InvalidInput(
+                "agent run budget must be non-zero".into(),
+            ));
+        }
+        Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .ok_or(RuntimeError::WallTimeExceeded)
+    }
+
+    pub(super) async fn run_journal_until(
+        &self,
+        run: &mut Journal,
+        store: &dyn RunJournal,
+        cancel: &CancellationFlag,
+        overrides: RunOverrides,
+        deadline: Instant,
+    ) -> Result<GraphRunResult, RuntimeError> {
         if *self.graph != run.graph {
             return Err(RuntimeError::InvalidInput(
                 "graph migration required".into(),
@@ -201,10 +230,11 @@ impl GraphRunner {
                 totals: meter.totals(),
             });
             meter
-                .scope(self.drive_journal(run, store, cancel, overrides))
+                .scope(self.drive_journal(run, store, cancel, overrides, deadline))
                 .await
         } else {
-            self.drive_journal(run, store, cancel, overrides).await
+            self.drive_journal(run, store, cancel, overrides, deadline)
+                .await
         }
     }
 
@@ -214,6 +244,7 @@ impl GraphRunner {
         store: &dyn RunJournal,
         cancel: &CancellationFlag,
         overrides: RunOverrides,
+        deadline: Instant,
     ) -> Result<GraphRunResult, RuntimeError> {
         if let Status::ProviderPending {
             provider_id,
@@ -233,18 +264,11 @@ impl GraphRunner {
             .max_steps
             .unwrap_or(self.graph.budgets.max_steps)
             .min(self.graph.budgets.max_steps);
-        let max_wall_time_ms = overrides
-            .max_wall_time_ms
-            .unwrap_or(self.graph.budgets.max_wall_time_ms)
-            .min(self.graph.budgets.max_wall_time_ms);
-        if max_steps == 0 || max_wall_time_ms == 0 {
+        if max_steps == 0 {
             return Err(RuntimeError::InvalidInput(
                 "agent run budget must be non-zero".into(),
             ));
         }
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(max_wall_time_ms))
-            .ok_or(RuntimeError::WallTimeExceeded)?;
         let mut signal = cancel.0.subscribe();
         while let Some(current) = run.next.clone() {
             if cancel.is_cancelled() || run.status == Status::Cancelled {
@@ -256,6 +280,9 @@ impl GraphRunner {
             }
             if !matches!(run.status, Status::Ready | Status::Executing) {
                 return Err(RuntimeError::InvalidInput("run cannot advance".into()));
+            }
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::WallTimeExceeded);
             }
             if run.checkpoint.state.version >= max_steps as u64 {
                 return Err(RuntimeError::StepBudgetExceeded);
@@ -335,6 +362,11 @@ impl GraphRunner {
                 },
                 None => error,
             };
+            // Storage may block synchronously, so the caller's timer has not
+            // necessarily been polled since recording NodeStarted.
+            if Instant::now() >= deadline {
+                return Err(interrupted(RuntimeError::WallTimeExceeded));
+            }
             let mut task = executor.execute(node, context);
             let mut executor_cancelled = false;
             let result = loop {

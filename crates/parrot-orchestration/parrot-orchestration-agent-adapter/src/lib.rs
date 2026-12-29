@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentActivityError {
@@ -138,6 +139,7 @@ pub struct AgentActivity {
 }
 
 struct ActivityGuard {
+    deadline: Instant,
     controls: Arc<Mutex<Controls>>,
     key: ControlKey,
     owner: Arc<()>,
@@ -175,16 +177,22 @@ impl Drop for ActivityGuard {
             return;
         }
         let pending = self.pending_outcome();
-        let unresolved = matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
+        let expired = Instant::now() >= self.deadline;
+        let unresolved =
+            expired || matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active && Arc::ptr_eq(&self.owner, &control.owner) {
                 control.active = false;
                 if unresolved {
                     control.inspection.status = AgentActivityStatus::Unknown;
-                    control.inspection.last_error = Some(
-                        pending.unwrap_or_else(|| "agent child persistence interrupted".into()),
-                    );
+                    control.inspection.last_error = Some(pending.unwrap_or_else(|| {
+                        if expired {
+                            "AgentActivity deadline expired".into()
+                        } else {
+                            "agent child persistence interrupted".into()
+                        }
+                    }));
                 } else {
                     control.inspection.status = AgentActivityStatus::Cancelled;
                     control.inspection.last_error = Some("agent activity future dropped".into());
@@ -852,8 +860,55 @@ impl NodeExecutor for AgentActivity {
         if cancellation.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        let control_key = ControlKey::from_context(&context);
+        let started = Instant::now();
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
+        let budget = &context.budget;
+        let available = budget
+            .max_wall_time_ms
+            .saturating_sub(budget.consumed_wall_time_ms);
+        if budget.steps_remaining() == 0
+            || available == 0
+            || budget.consumed_external_calls > budget.max_external_calls
+            || budget.consumed_cost_micros > budget.max_cost_micros
+            || budget.consumed_bytes > budget.max_bytes
+        {
+            return Err(NodeError::NonRetryable(
+                AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
+            ));
+        }
+        let window = context
+            .deadline_unix_ms
+            .map(|end| end.saturating_sub(now_unix_ms()))
+            .unwrap_or(available)
+            .min(available)
+            .min(node.timeout_ms.unwrap_or(u64::MAX));
+        let deadline = started
+            .checked_add(std::time::Duration::from_millis(window))
+            .ok_or_else(|| NodeError::NonRetryable("AgentActivity deadline overflow".into()))?;
+        // Cover admission, journal I/O and the final child CAS with the same
+        // clock. A missing acknowledgement cannot prove the child stopped.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Ok(NodeOutcome::Unknown {
+                operation_id: operation_id.clone(),
+                reason: "AgentActivity deadline expired".into(),
+            }),
+            result = self.execute_before(node, context, cancellation, deadline, &operation_id) => result,
+        }
+    }
+}
+
+impl AgentActivity {
+    async fn execute_before(
+        &self,
+        node: &NodeSpec,
+        context: NodeContext,
+        cancellation: &CancellationHandle,
+        deadline: Instant,
+        id: &str,
+    ) -> Result<NodeOutcome, NodeError> {
+        let operation_id = id.to_owned();
+        let control_key = ControlKey::from_context(&context);
         if let Some(store) = &self.child_runs {
             store
                 .validate_scope(
@@ -870,10 +925,10 @@ impl NodeExecutor for AgentActivity {
                 &context.tenant_id,
             )
             .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
-        let now_ms = now_unix_ms();
-        if context
-            .deadline_unix_ms
-            .is_some_and(|deadline| deadline <= now_ms)
+        if Instant::now() >= deadline
+            || context
+                .deadline_unix_ms
+                .is_some_and(|end| end <= now_unix_ms())
         {
             return Ok(NodeOutcome::Unknown {
                 operation_id,
@@ -887,50 +942,17 @@ impl NodeExecutor for AgentActivity {
             });
         };
 
-        if context.budget.consumed_steps > context.budget.max_steps
-            || context.budget.consumed_wall_time_ms > context.budget.max_wall_time_ms
-        {
-            return Err(NodeError::NonRetryable(
-                AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
-            ));
-        }
-        let remaining_steps = Some(
-            context
-                .budget
-                .max_steps
-                .saturating_sub(context.budget.consumed_steps),
-        );
-        let remaining_budget_ms = Some(
-            context
-                .budget
-                .max_wall_time_ms
-                .saturating_sub(context.budget.consumed_wall_time_ms),
-        );
-        let remaining_deadline_ms = context
-            .deadline_unix_ms
-            .map(|deadline| deadline.saturating_sub(now_ms));
-        let remaining_wall_time_ms = match (remaining_budget_ms, remaining_deadline_ms) {
-            (Some(budget), Some(deadline)) => Some(budget.min(deadline)),
-            (Some(budget), None) => Some(budget),
-            (None, Some(deadline)) => Some(deadline),
-            (None, None) => None,
-        };
-        if remaining_steps == Some(0) || remaining_wall_time_ms == Some(0) {
-            return Err(NodeError::NonRetryable(
-                AgentActivityError::Agent("orchestration budget exhausted".into()).to_string(),
-            ));
-        }
-
         // Media authorization and policy conversion can perform blocking or
         // remote work. Re-check the absolute parent deadline immediately
         // before creating the child control/relationship record so that this
         // work cannot move an already-expired request into Agent execution.
-        if context
-            .deadline_unix_ms
-            .is_some_and(|deadline| deadline <= now_unix_ms())
+        if Instant::now() >= deadline
+            || context
+                .deadline_unix_ms
+                .is_some_and(|deadline| deadline <= now_unix_ms())
         {
             return Ok(NodeOutcome::Unknown {
-                operation_id: format!("{}:{}", context.run_id, context.step_id),
+                operation_id,
                 reason: "AgentActivity parent deadline expired during admission".into(),
             });
         }
@@ -939,7 +961,7 @@ impl NodeExecutor for AgentActivity {
         }
 
         let parent_span_id = Some(context.trace.span_id.clone());
-        let overrides = RunOverrides {
+        let mut overrides = RunOverrides {
             trace: Some(AgentTraceContext {
                 trace_id: context.trace.trace_id.clone(),
                 span_id: context.trace.span_id.clone(),
@@ -949,12 +971,13 @@ impl NodeExecutor for AgentActivity {
                 parent_span_id,
             }),
             metadata,
-            max_steps: remaining_steps,
-            max_wall_time_ms: remaining_wall_time_ms,
+            max_steps: Some(context.budget.steps_remaining()),
+            max_wall_time_ms: None,
         };
         let agent_cancellation = AgentCancellationFlag::new();
         let owner = self.register_run(&control_key, context.attempt, agent_cancellation.clone())?;
         let mut guard = ActivityGuard {
+            deadline,
             owner,
             controls: self.controls.clone(),
             key: control_key.clone(),
@@ -1139,10 +1162,14 @@ impl NodeExecutor for AgentActivity {
             );
             return Err(NodeError::Cancelled);
         }
-        if context
-            .deadline_unix_ms
-            .is_some_and(|deadline| deadline <= now_unix_ms())
-        {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining_ms = (remaining.as_nanos().div_ceil(1_000_000) as u64).min(
+            context
+                .deadline_unix_ms
+                .map(|end| end.saturating_sub(now_unix_ms()))
+                .unwrap_or(u64::MAX),
+        );
+        if remaining_ms == 0 {
             if let Err(error) = guard
                 .mark(
                     ChildRunStatus::Cancelled,
@@ -1168,6 +1195,7 @@ impl NodeExecutor for AgentActivity {
                 reason: "AgentActivity parent deadline expired before Agent start".into(),
             });
         }
+        overrides.max_wall_time_ms = Some(remaining_ms);
         let usage = parrot_agent_runtime::RunUsage::new(Self::delegated_usage(&context.budget));
         let usage = match parrot_orchestration_runtime::metrics::Metrics::current() {
             Some(m) => usage.with_provider_token_counter(m.provider_token_counter()),
@@ -1220,6 +1248,23 @@ impl NodeExecutor for AgentActivity {
                 return Err(NodeError::Cancelled);
             }
         };
+        if Instant::now() >= deadline
+            || context
+                .deadline_unix_ms
+                .is_some_and(|end| end <= now_unix_ms())
+        {
+            guard.on_drop = DropAction::Finished;
+            let reason = "AgentActivity deadline expired during execution".to_string();
+            self.finish_run(
+                &control_key,
+                AgentActivityStatus::Unknown,
+                Some(reason.clone()),
+            );
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason,
+            });
+        }
         if let Err(parrot_agent_runtime::RuntimeError::Storage(
             parrot_agent_durable::StoreError::CommitUnknown(id),
         )) = &result

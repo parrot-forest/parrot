@@ -5,6 +5,9 @@ use parrot_orchestration_runtime::ResolutionProof;
 use parrot_orchestration_runtime::{CheckpointStatus, CheckpointStore, MemoryCheckpointStore};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "deadline.rs"]
+mod deadline;
+
 pub(super) fn context(app: &str) -> NodeContext {
     NodeContext {
         application_id: app.into(),

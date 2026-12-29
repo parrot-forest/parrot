@@ -258,6 +258,8 @@ impl GraphRunner {
     ) -> Result<GraphRunResult, RuntimeError> {
         if let Some(store) = &self.journal {
             let id = run_id.into();
+            let overrides = RunOverrides::default();
+            let deadline = self.journal_deadline(&overrides)?;
             let mut run = match store.restore(&id).await {
                 Ok(r) => {
                     if !matches!(r.events.first(),Some(AgentEvent::RunStarted{input:old,..}) if old==&input)
@@ -272,6 +274,9 @@ impl GraphRunner {
                     r
                 }
                 Err(parrot_agent_durable::StoreError::NotFound(_)) => {
+                    if Instant::now() >= deadline {
+                        return Err(RuntimeError::WallTimeExceeded);
+                    }
                     let mut r =
                         parrot_agent_durable::Journal::create((*self.graph).clone(), id, input)?;
                     Self::initialize_usage(&mut r)?;
@@ -281,7 +286,7 @@ impl GraphRunner {
                 Err(e) => return Err(e.into()),
             };
             return self
-                .run_journal(&mut run, store.as_ref(), cancellation)
+                .run_journal_until(&mut run, store.as_ref(), cancellation, overrides, deadline)
                 .await;
         }
         self.schedule(run_id.into(), input, cancellation, false)
@@ -297,6 +302,7 @@ impl GraphRunner {
     ) -> Result<GraphRunResult, RuntimeError> {
         let id = run_id.into();
         if let Some(store) = &self.journal {
+            let deadline = self.journal_deadline(&overrides)?;
             let mut run = match store.restore(&id).await {
                 Ok(run) => {
                     if !matches!(
@@ -310,6 +316,9 @@ impl GraphRunner {
                     run
                 }
                 Err(parrot_agent_durable::StoreError::NotFound(_)) => {
+                    if Instant::now() >= deadline {
+                        return Err(RuntimeError::WallTimeExceeded);
+                    }
                     let mut run = parrot_agent_durable::Journal::create_with_metadata(
                         (*self.graph).clone(),
                         id.clone(),
@@ -323,7 +332,7 @@ impl GraphRunner {
                 Err(error) => return Err(error.into()),
             };
             return self
-                .run_journal_with_overrides(&mut run, store.as_ref(), cancellation, overrides)
+                .run_journal_until(&mut run, store.as_ref(), cancellation, overrides, deadline)
                 .await;
         }
         self.schedule_with_overrides(id, input, cancellation, false, overrides)

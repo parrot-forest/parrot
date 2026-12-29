@@ -32,6 +32,7 @@ postgres = ["parrot-agent-durable/postgres", "dep:sqlx", "dep:parrot-orchestrati
 receipt-http = ["postgres", "parrot-orchestration-durable/receipt-http-core", "dep:parrot-agent-provider-api", "dep:parrot-agent-providers", "dep:ring"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 parrot-decision-core = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-core" }
 parrot-decision-runtime = { version = "0.1.1", path = "../../parrot-decision/parrot-decision-runtime" }
 parrot-workflow-core = { version = "0.1.1", path = "../../parrot-workflow/parrot-workflow-core" }
