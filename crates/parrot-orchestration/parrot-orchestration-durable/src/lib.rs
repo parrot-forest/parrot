@@ -31,6 +31,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 mod activity;
+mod profile;
+pub use profile::{SingleProcessRuntime, SingleProcessTestConfig};
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub use activity::FileActivityStore;
@@ -63,6 +65,7 @@ impl From<FileStoreError> for DurableError {
 #[derive(Clone)]
 struct FileStore {
     root: Arc<PathBuf>,
+    fail_write: Option<Arc<std::sync::atomic::AtomicBool>>,
     ambiguous_legacy_root: Option<Arc<PathBuf>>,
     lock: Arc<Mutex<()>>,
 }
@@ -842,6 +845,7 @@ impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Arc::new(root.into()),
+            fail_write: None,
             ambiguous_legacy_root: None,
             lock: Arc::new(Mutex::new(())),
         }
@@ -970,6 +974,13 @@ impl FileStore {
 
     async fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), FileStoreError> {
         self.check_legacy().await?;
+        if self
+            .fail_write
+            .as_ref()
+            .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel))
+        {
+            return Err(std::io::Error::other("injected checkpoint write failure").into());
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }

@@ -8,6 +8,46 @@ use tokio::time::timeout;
 const LIMIT: Duration = Duration::from_secs(3);
 
 #[tokio::test]
+async fn deployment_profile_actor_owns_mailbox_and_retires_probes() {
+    use parrot_orchestration_parrot_adapter::DedicatedActorConfig;
+    let registry = ActorRuntimeRegistry::default();
+    let mut config: DedicatedActorConfig = serde_json::from_value(serde_json::json!({
+        "profile":"actor-dedicated","runtime_id":"dedicated","actor_runtime_mode":"dedicated",
+        "mailbox_capacity":32,"max_actor_concurrency":2
+    }))
+    .unwrap();
+    let handle = config.start(&registry, "tenant", "app").unwrap();
+    assert_eq!(handle.system().config().default_mailbox_capacity, 32);
+    assert_eq!(handle.health().limit, 2);
+    assert_eq!(handle.probe().response("/readyz"), (200, "ok"));
+    assert!(config.start(&registry, "tenant", "app").is_err());
+    let actor = handle
+        .system()
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let (mut node, ctx) = stream_fixture();
+    node.execution = handle.profile();
+    let bound = handle
+        .bind("tenant", "app", &node.kind, &actor.path())
+        .unwrap();
+    assert!(
+        matches!(bound.execute(&node,ctx.clone()).await.unwrap(), NodeOutcome::Completed {output,..} if output==ctx.input)
+    );
+    registry.shutdown("dedicated", LIMIT).await.unwrap();
+    assert_eq!(handle.probe().response("/readyz").0, 503);
+    assert_eq!(handle.probe().response("/livez").0, 503);
+    config.actor_runtime_mode = "shared".into();
+    assert!(config.start(&registry, "tenant", "app").is_err());
+    config.actor_runtime_mode = "dedicated".into();
+    for bad in [0, usize::MAX] {
+        config.mailbox_capacity = bad;
+        assert!(config.start(&registry, "tenant", "app").is_err());
+    }
+    assert!(registry.resolve("dedicated").is_err());
+}
+
+#[tokio::test]
 async fn scoped_bindings_reject_wrong_owners_profiles_and_retired_generations() {
     let registry = ActorRuntimeRegistry::default();
     let shared = ThreadActorSystem::shared(Default::default());

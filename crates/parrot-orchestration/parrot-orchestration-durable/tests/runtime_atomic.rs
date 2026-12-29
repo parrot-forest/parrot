@@ -10,6 +10,141 @@ use parrot_orchestration_runtime::{
 use std::sync::Arc;
 
 struct Payment;
+
+#[tokio::test]
+async fn deployment_profile_rejects_cached_cross_tenant_result() {
+    use parrot_orchestration_durable::FileIdempotencyStore;
+    use parrot_orchestration_runtime::{DurableNamespace, DurableRuntime};
+    let root = tempfile::tempdir().unwrap();
+    let build = |owner: &str, caller: &str| {
+        let scope = DurableNamespace::new("app", "runtime", owner, "");
+        DurableRuntime::new(
+            runtime("app"),
+            Arc::new(FileAtomicDurableStore::new_scoped(root.path(), &scope)),
+            Arc::new(FileIdempotencyStore::new_scoped(root.path(), &scope)),
+        )
+        .with_tenant(caller)
+        .unwrap()
+    };
+    let a = build("a", "a");
+    a.run("payment", "run", OrchestrationValue::text("a"))
+        .await
+        .unwrap();
+    let wrong = build("a", "b");
+    assert!(wrong.checkpoint("run").await.is_err());
+    assert!(wrong
+        .run("payment", "run", OrchestrationValue::text("b"))
+        .await
+        .is_err());
+    assert!(wrong
+        .run("new-key", "run", OrchestrationValue::text("b"))
+        .await
+        .is_err());
+    let b = build("b", "b");
+    assert_eq!(
+        b.run("payment", "run", OrchestrationValue::text("b"))
+            .await
+            .unwrap()
+            .output,
+        OrchestrationValue::text("b")
+    );
+    assert_eq!(
+        a.checkpoint("run")
+            .await
+            .unwrap()
+            .unwrap()
+            .admission
+            .unwrap()
+            .context
+            .tenant_id,
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn deployment_profile_inline_limits_events_and_checks_resources() {
+    use parrot_orchestration_runtime::InlineDevConfig;
+    let mut config: InlineDevConfig = serde_json::from_str(
+        r#"{"profile":"inline-dev","durable":"memory","event_bus_capacity":1,"max_concurrency":1}"#,
+    )
+    .unwrap();
+    let flow = runtime("app").flow().clone();
+    let registry = || NodeRegistry::default().with_executor("work", Arc::new(ReplaceNode));
+    let deployed = config.build("app", "rt", flow.clone(), registry()).unwrap();
+    let mut sub = deployed.events.subscribe();
+    assert_eq!(deployed.health().response("/readyz").0, 200);
+    assert_eq!(deployed.health().response("/other").0, 404);
+    let result = deployed
+        .runtime
+        .run("one", OrchestrationValue::text("data"))
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("data"));
+    assert!(matches!(
+        sub.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    assert_eq!(deployed.usage().active_units, 0);
+    assert_eq!(
+        deployed.runtime.concurrency_policy().unwrap().global_limit,
+        1
+    );
+    let mut heavy = flow.clone();
+    heavy.nodes[0] = heavy.nodes[0].clone().with_resource("cpu", 2).unwrap();
+    assert!(config.build("app", "rt", heavy, registry()).is_err());
+    assert!(config
+        .build("app", "rt", flow.clone(), NodeRegistry::default())
+        .is_err());
+    for bad in [0, 65537, usize::MAX] {
+        config.event_bus_capacity = bad;
+        assert!(config.build("app", "rt", flow.clone(), registry()).is_err());
+    }
+    config.event_bus_capacity = 256;
+    config.durable = "postgres".into();
+    assert!(config.validate().is_err());
+    let mut raw = serde_json::to_value(&config).unwrap();
+    raw["unknown"] = true.into();
+    assert!(serde_json::from_value::<InlineDevConfig>(raw).is_err());
+}
+
+#[tokio::test]
+async fn deployment_profile_file_exclusive_reopen_and_injected_failure() {
+    use parrot_orchestration_durable::SingleProcessTestConfig;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: SingleProcessTestConfig = serde_json::from_value(serde_json::json!({
+        "profile":"single-process-test", "durable":"file","file_root":dir.path(),
+        "worker_count":1,"enable_fault_injection":true
+    }))
+    .unwrap();
+    let file = config.start(runtime("app"), "merchant").await.unwrap();
+    assert_eq!(file.health().await.response("/readyz").0, 200);
+    assert!(config.start(runtime("app"), "merchant").await.is_err());
+    assert!(config.start(runtime("another"), "merchant").await.is_ok());
+    file.fail_next_write().unwrap();
+    assert!(file.fail_next_write().is_err());
+    let value = OrchestrationValue::text("paid");
+    let result = file.run("once", "r", value.clone()).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("injected checkpoint write failure"));
+    assert!(file.checkpoint("r").await.unwrap().is_none());
+    let done = file.run("once", "r", value.clone()).await.unwrap();
+    drop(file);
+    config.enable_fault_injection = false;
+    let again = config.start(runtime("app"), "merchant").await.unwrap();
+    assert!(again.fail_next_write().is_err());
+    assert_eq!(again.run("once", "r", value).await.unwrap(), done);
+    assert!(again.checkpoint("r").await.unwrap().unwrap().completed);
+    config.worker_count = 2;
+    assert!(config.validate().is_err());
+    config.worker_count = 1;
+    config.file_root = "relative".into();
+    assert!(config.validate().is_err());
+    config.file_root = dir.path().into();
+    config.profile = "durable-production".into();
+    assert!(config.validate().is_err());
+}
 impl OutboxProjection for Payment {
     fn project(
         &self,

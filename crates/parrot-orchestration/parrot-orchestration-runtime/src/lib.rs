@@ -15,6 +15,8 @@ pub use authority::{
 };
 mod command_journal;
 mod concurrency;
+mod profile;
+pub use profile::{HealthStatus, InlineDevConfig, InlineDevRuntime};
 mod node_queue;
 pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
 pub use node_queue::{DispatchQueue, DispatchReceipt, DispatchState, DispatchTicket};
@@ -2133,6 +2135,7 @@ impl RuntimeRegistry {
 #[derive(Clone)]
 pub struct DurableRuntime<S, I: ?Sized> {
     runtime: InlineRuntime,
+    tenant: Option<String>,
     checkpoints: Arc<S>,
     idempotency: Arc<I>,
     idempotency_lease_ttl_ms: Option<u64>,
@@ -2162,10 +2165,33 @@ where
     pub fn new(runtime: InlineRuntime, checkpoints: Arc<S>, idempotency: Arc<I>) -> Self {
         Self {
             runtime,
+            tenant: None,
             checkpoints,
             idempotency,
             idempotency_lease_ttl_ms: None,
         }
+    }
+
+    /// Pin an authenticated tenant. Supply stores scoped to this same tenant.
+    pub fn with_tenant(mut self, tenant: &str) -> Result<Self, RuntimeError> {
+        if tenant.trim().is_empty()
+            || tenant.len() > 1024
+            || tenant.chars().any(char::is_control)
+            || self.tenant.as_deref().is_some_and(|old| old != tenant)
+        {
+            return Err(RuntimeError::InvalidInput("invalid durable tenant".into()));
+        }
+        self.tenant = Some(tenant.into());
+        Ok(self)
+    }
+
+    fn check_tenant(&self, cp: &RunCheckpoint) -> Result<(), RuntimeError> {
+        if let Some(tenant) = &self.tenant {
+            if cp.admission.as_ref().map(|a| &a.context.tenant_id) != Some(tenant) {
+                return Err(RuntimeError::InvalidInput("durable tenant mismatch".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Enables automatic renewal for long-running idempotent work. Renewal is
@@ -2181,6 +2207,7 @@ where
         run: &str,
         cp: &RunCheckpoint,
     ) -> Result<(), RuntimeError> {
+        self.check_tenant(cp)?;
         if cp.run_id != run {
             return Err(RuntimeError::NodeFailed {
                 node: run.into(),
@@ -2348,17 +2375,25 @@ where
                     })
                 }
             },
-            None => {
-                self.runtime
-                    .run_with_checkpoint_store(
-                        run_id.clone(),
-                        input,
-                        &CancellationHandle::new(),
-                        false,
-                        self.checkpoints.clone(),
-                    )
-                    .await
-            }
+            None => self
+                .runtime
+                .run_internal(
+                    run_id.clone(),
+                    input,
+                    &CancellationHandle::new(),
+                    false,
+                    None,
+                    Some(self.checkpoints.clone()),
+                    None,
+                    None,
+                    self.tenant.as_ref().map(|tenant| RunContextOverrides {
+                        tenant_id: tenant.clone(),
+                        ..Default::default()
+                    }),
+                    None,
+                )
+                .await
+                .map(|(result, _)| result),
         };
         let result = match result {
             Ok(result) => result,
@@ -2393,6 +2428,7 @@ where
     pub async fn checkpoint(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         let result = self.checkpoints.load(run_id).await?;
         if let Some(cp) = &result {
+            self.check_tenant(cp).map_err(|_| DurableError::Conflict)?;
             self.runtime
                 .check_live_checkpoint(cp)
                 .await

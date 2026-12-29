@@ -16,10 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod managed;
+mod profile;
 pub use managed::{
     ActorRuntimeError, ActorRuntimeHandle, ActorRuntimeHealth, ActorRuntimePhase,
     ActorRuntimeRegistry, ManagedActorNode,
 };
+pub use profile::DedicatedActorConfig;
 mod stream;
 mod tell;
 pub use stream::journal::{
