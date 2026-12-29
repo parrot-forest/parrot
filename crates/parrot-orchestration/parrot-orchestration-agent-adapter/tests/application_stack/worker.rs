@@ -1,0 +1,430 @@
+use super::*;
+use parrot_orchestration_agent_adapter::AgentWorker;
+use parrot_orchestration_durable::postgres::{
+    DispatchPolicy, PostgresAtomicDurableStore, PostgresWorkerQueue,
+};
+use parrot_orchestration_runtime::{
+    CheckpointStatus, CheckpointStore, DefaultExecutionDispatcher, DurableNamespace, InlineRuntime,
+    NodeError, NodeRegistry, PolicyScope, WorkerQueue,
+};
+
+async fn queue(pool: PgPool, app: &str) -> PostgresWorkerQueue {
+    PostgresWorkerQueue::open(
+        pool,
+        app,
+        "runtime",
+        DispatchPolicy {
+            capacity: 8,
+            lease_ms: 750,
+            weights: Default::default(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn deployment(
+    app: &str,
+    db: Arc<PostgresAgentStore>,
+    journal: Arc<dyn RunJournal>,
+    runner: Arc<GraphRunner>,
+    release: u8,
+) -> Arc<AgentWorker> {
+    Arc::new(
+        AgentWorker::new(
+            PolicyScope::new(app, "runtime", "merchant"),
+            1,
+            [release; 32],
+            workflow_node("agent", ACTIVITY),
+            AgentActivity::new(runner),
+            journal,
+            db,
+        )
+        .unwrap(),
+    )
+}
+
+async fn worker(pool: PgPool, app: &str, crash: bool) {
+    let db = store(app, "merchant").await;
+    let journal: Arc<dyn RunJournal> = if crash {
+        Arc::new(CrashAfterCommit(db.clone()))
+    } else {
+        db.clone()
+    };
+    let runner = child_runner(Arc::new(Once(pool.clone())));
+    let deployed = deployment(app, db.clone(), journal, runner.clone(), 1);
+    let old = deployment(app, db.clone(), db, runner, 2);
+    let q = queue(pool, app).await;
+    let descriptor = deployed.descriptor("worker", 1);
+    let item = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(item) = q.poll(&descriptor, 1).await.unwrap().pop() {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(old.bind(&item).is_err());
+    for field in 0..6 {
+        let mut changed = item.clone();
+        match field {
+            0 => changed.context.tenant_id.push('x'),
+            1 => changed.context.runtime_id.push('x'),
+            2 => changed.context.application_id.push('x'),
+            3 => changed.context.flow_version += 1,
+            4 => changed.node.metadata.clear(),
+            _ => changed.fencing_token = 0,
+        }
+        assert!(deployed.bind(&changed).is_err());
+    }
+    let result = q
+        .execute_claim(
+            "worker",
+            &item,
+            deployed.bind(&item).unwrap(),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, NodeOutcome::Completed { .. }));
+}
+
+struct ParentOnly;
+#[async_trait]
+impl AgentNodeExecutor for ParentOnly {
+    async fn execute(
+        &self,
+        _: &AgentNodeDefinition,
+        _: AgentNodeContext,
+    ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+        panic!("scheduler must never execute the Agent")
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn process_receipt_and_crash_recovery_settle_once() {
+    let pool = PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    if let Ok(app) = std::env::var("PARROT_WORKER_FIXTURE_APP") {
+        worker(
+            pool,
+            &app,
+            std::env::var_os("PARROT_WORKER_FIXTURE_CRASH").is_some(),
+        )
+        .await;
+        return;
+    }
+    prepare_charges(&pool).await;
+    for crash in [false, true] {
+        let app = uuid::Uuid::new_v4().to_string();
+        let cp = Arc::new(PostgresAtomicDurableStore::new(
+            pool.clone(),
+            DurableNamespace::new(&app, "runtime", "merchant", "parent"),
+        ));
+        cp.migrate().await.unwrap();
+        let db = store(&app, "merchant").await;
+        let deployed = deployment(
+            &app,
+            db.clone(),
+            db.clone(),
+            child_runner(Arc::new(ParentOnly)),
+            1,
+        );
+        let q = queue(pool.clone(), &app).await;
+        let build = || {
+            InlineRuntime::new(
+                &app,
+                "runtime",
+                workflow_definition(vec![deployed.node().clone()], vec![]).flow,
+                NodeRegistry::default().with_executor(ACTIVITY, deployed.remote(q.clone(), 5)),
+            )
+            .unwrap()
+        };
+        let cancel = CancellationHandle::new();
+        let runtime = build();
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "postgres::worker::process_receipt_and_crash_recovery_settle_once",
+                "--ignored",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .env("PARROT_WORKER_FIXTURE_APP", &app);
+        if crash {
+            command.env("PARROT_WORKER_FIXTURE_CRASH", "1");
+        }
+        let parent = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+            "parent",
+            OrchestrationValue::text("order"),
+            &cancel,
+            true,
+            BudgetSnapshot {
+                max_external_calls: 9,
+                max_bytes: 250,
+                max_cost_micros: 500,
+                ..BudgetSnapshot::new(10, 5000)
+            },
+            RunContextOverrides {
+                tenant_id: "merchant".into(),
+                ..Default::default()
+            },
+            cp.clone(),
+        );
+        let (result, status) = tokio::join!(parent, command.status());
+        assert_eq!(
+            status.unwrap().code(),
+            Some(if crash { 77 } else { 0 }),
+            "{result:?}"
+        );
+        let output = if crash {
+            assert!(
+                matches!(result, Err(RuntimeError::Unknown { .. })),
+                "{result:?}"
+            );
+            let saved = cp.load("parent").await.unwrap().unwrap();
+            assert!(matches!(saved.status, CheckpointStatus::Unknown { .. }));
+            let rt = build();
+            let resumed = rt
+                .resume_ready_checkpoint(saved.clone(), &cancel, true, cp.clone(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rt
+                .resume_ready_checkpoint(saved, &cancel, true, cp.clone(), None)
+                .await
+                .is_err());
+            resumed
+        } else {
+            result.unwrap()
+        };
+        assert_eq!(output.output, OrchestrationValue::text("paid"));
+        assert_eq!(output.steps, 2);
+        let saved = cp.load("parent").await.unwrap().unwrap();
+        assert!(saved.completed);
+        let admission = saved.admission.unwrap();
+        assert!(admission.child_reservations.is_empty());
+        assert_eq!(admission.budget.consumed_external_calls, 2);
+        assert_eq!(admission.budget.consumed_bytes, 32);
+        assert_eq!(admission.budget.consumed_cost_micros, 123);
+        let count: i64 = sqlx::query_scalar("select count(*) from agent_test_charges where app=$1")
+            .bind(&app)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn reject_invalid_scope_cancellation_deadline_and_permissions_before_dispatch() {
+    let app = uuid::Uuid::new_v4().to_string();
+    let db = store(&app, "merchant").await;
+    let pool = PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    PostgresAtomicDurableStore::new(
+        pool.clone(),
+        DurableNamespace::new(&app, "runtime", "merchant", "parent"),
+    )
+    .migrate()
+    .await
+    .unwrap();
+    let q = queue(pool.clone(), &app).await;
+    let runner = child_runner(Arc::new(ParentOnly));
+    let mut node = workflow_node("agent", ACTIVITY);
+    node.required_capabilities.names.insert("charge".into());
+    let scoped = |tenant| {
+        AgentWorker::new(
+            PolicyScope::new(&app, "runtime", tenant),
+            1,
+            [1; 32],
+            node.clone(),
+            AgentActivity::new(runner.clone()),
+            db.clone(),
+            db.clone(),
+        )
+    };
+    assert!(scoped("wrong").is_err());
+    let deployment = Arc::new(scoped("merchant").unwrap());
+    let executor = deployment.remote(q, 5);
+    let n = deployment.node();
+    let mut ctx = context(&app);
+    let cancelled = CancellationHandle::new();
+    cancelled.cancel();
+    assert!(matches!(
+        executor
+            .execute_with_cancel(n, ctx.clone(), &cancelled)
+            .await,
+        Err(NodeError::Cancelled)
+    ));
+    assert!(matches!(
+        executor.execute(n, ctx.clone()).await,
+        Err(NodeError::NonRetryable(_))
+    ));
+    ctx.capabilities.names.insert("charge".into());
+    ctx.deadline_unix_ms = Some(1);
+    assert!(matches!(
+        executor.execute(n, ctx).await.unwrap(),
+        NodeOutcome::Unknown { .. }
+    ));
+    assert!(db.get("parent/agent/agent/one").await.unwrap().is_none());
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from orchestration_work where application_id=$1")
+            .bind(&app)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+}
+
+struct VariableUsage;
+#[async_trait]
+impl AgentNodeExecutor for VariableUsage {
+    async fn execute(
+        &self,
+        _: &AgentNodeDefinition,
+        ctx: AgentNodeContext,
+    ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+        let AgentValue::Text(id) = &ctx.state.value else {
+            panic!()
+        };
+        let n = id.parse::<u64>().unwrap();
+        parrot_agent_runtime::RunUsage::charge(parrot_agent_core::UsageTotals {
+            calls: n,
+            bytes: 5 * n,
+            cost_micros: 11 * n,
+            ..Default::default()
+        })
+        .unwrap();
+        Ok(NodeResult {
+            output: ctx.state.value,
+            events: vec![],
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
+    use parrot_orchestration_runtime::WorkResult;
+    let app = uuid::Uuid::new_v4().to_string();
+    let db = store(&app, "merchant").await;
+    let pool = PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let cp = Arc::new(PostgresAtomicDurableStore::new(
+        pool.clone(),
+        DurableNamespace::new(&app, "runtime", "merchant", ""),
+    ));
+    cp.migrate().await.unwrap();
+    let q = queue(pool, &app).await;
+    let deployed = deployment(
+        &app,
+        db.clone(),
+        db,
+        child_runner(Arc::new(VariableUsage)),
+        1,
+    );
+    let rt = InlineRuntime::new(
+        &app,
+        "runtime",
+        workflow_definition(vec![deployed.node().clone()], vec![]).flow,
+        NodeRegistry::default().with_executor(ACTIVITY, deployed.remote(q.clone(), 5)),
+    )
+    .unwrap();
+    let parent = |id: &'static str| {
+        let cp = cp.clone();
+        let rt = &rt;
+        async move {
+            let result = rt
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    id,
+                    OrchestrationValue::text(id),
+                    &CancellationHandle::new(),
+                    true,
+                    BudgetSnapshot {
+                        max_external_calls: 9,
+                        max_bytes: 250,
+                        max_cost_micros: 500,
+                        ..BudgetSnapshot::new(10, 5000)
+                    },
+                    RunContextOverrides {
+                        tenant_id: "merchant".into(),
+                        ..Default::default()
+                    },
+                    cp.clone(),
+                )
+                .await;
+            let saved = cp.load(id).await.unwrap().unwrap();
+            if id == "missing" {
+                assert!(
+                    matches!(result, Err(RuntimeError::Unknown { .. })),
+                    "{result:?}"
+                );
+                assert!(!rt.has_ready_receipt(&saved).await.unwrap());
+                assert!(matches!(saved.status, CheckpointStatus::Unknown { .. }));
+                assert_eq!(saved.admission.unwrap().child_reservations.len(), 1);
+            } else {
+                assert_eq!(result.unwrap().output, OrchestrationValue::text(id));
+                let n = id.parse::<u64>().unwrap();
+                let budget = saved.admission.unwrap().budget;
+                assert_eq!(budget.consumed_external_calls, n as u32);
+                assert_eq!(budget.consumed_bytes, 5 * n);
+                assert_eq!(budget.consumed_cost_micros, 11 * n);
+            }
+        }
+    };
+    let serve = async {
+        let d = deployed.descriptor("worker", 3);
+        for _ in 0..3 {
+            let item = loop {
+                if let Some(item) = q.poll(&d, 1).await.unwrap().pop() {
+                    break item;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            if item.run_id == "missing" {
+                q.finish(
+                    "worker",
+                    &WorkResult {
+                        work_id: item.work_id,
+                        run_id: item.run_id,
+                        expected_checkpoint_version: item.checkpoint_version,
+                        fencing_token: item.fencing_token,
+                        outcome: NodeOutcome::Completed {
+                            output: OrchestrationValue::text("missing"),
+                            state_patch: None,
+                        },
+                        events: vec![],
+                        usage: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                q.execute_claim(
+                    "worker",
+                    &item,
+                    deployed.bind(&item).unwrap(),
+                    &DefaultExecutionDispatcher,
+                    &CancellationHandle::new(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    };
+    tokio::join!(parent("2"), parent("3"), parent("missing"), async {
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .unwrap();
+    });
+}

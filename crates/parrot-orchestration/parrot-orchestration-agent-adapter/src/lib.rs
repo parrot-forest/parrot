@@ -6,6 +6,11 @@
 pub mod mcp_fact;
 pub mod mcp_ledger;
 mod recovery;
+#[cfg(feature = "postgres")]
+mod worker;
+
+#[cfg(feature = "postgres")]
+pub use worker::AgentWorker;
 
 pub use mcp_fact::McpFactProvider;
 
@@ -81,6 +86,7 @@ struct AgentActivityControl {
 }
 
 pub struct AgentActivity {
+    worker_binding: Option<String>,
     receipt: std::sync::OnceLock<(ResourceCost, u32)>,
     runner: Arc<GraphRunner>,
     controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
@@ -208,6 +214,7 @@ fn terminal_persistence_unknown(
 impl AgentActivity {
     pub fn new(runner: Arc<GraphRunner>) -> Self {
         Self {
+            worker_binding: None,
             receipt: Default::default(),
             runner,
             controls: Arc::new(Mutex::new(BTreeMap::new())),
@@ -553,6 +560,12 @@ impl AgentActivity {
             "parrot.step_id".into(),
             AgentValue::Text(context.step_id.clone()),
         );
+        if let Some(binding) = &self.worker_binding {
+            metadata.insert(
+                "parrot.agent.worker".into(),
+                AgentValue::Text(binding.clone()),
+            );
+        }
 
         Ok(Some((input, metadata)))
     }
@@ -669,6 +682,7 @@ impl NodeExecutor for AgentActivity {
     }
     fn child_attempt(&self) -> Option<Arc<dyn NodeExecutor>> {
         Some(Arc::new(Self {
+            worker_binding: self.worker_binding.clone(),
             receipt: Default::default(),
             runner: self.runner.clone(),
             controls: self.controls.clone(),

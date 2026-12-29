@@ -5,6 +5,9 @@ use parrot_agent_durable::{
 };
 use parrot_orchestration_core::NodeOutcome;
 
+#[path = "worker.rs"]
+mod worker;
+
 async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
     let url =
         std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").expect("isolated PostgreSQL required");
@@ -170,6 +173,19 @@ impl AgentNodeExecutor for Once {
 }
 use sqlx::Executor;
 
+async fn prepare_charges(pool: &PgPool) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtext('agent_test_charges'))")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("create table if not exists agent_test_charges(app text not null)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn restart_between_journal_and_child_commit_does_not_charge_twice() {
@@ -185,9 +201,7 @@ async fn restart_between_journal_and_child_commit_does_not_charge_twice() {
         let _ = activity.execute(&node, context(&app)).await;
         panic!("worker did not exit at commit");
     }
-    pool.execute("create table if not exists agent_test_charges(app text not null)")
-        .await
-        .unwrap();
+    prepare_charges(&pool).await;
     let app = uuid::Uuid::new_v4().to_string();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([

@@ -103,6 +103,11 @@ impl AgentActivity {
         } else {
             return Ok(Proof::Pending);
         };
+        // A remote child needs a metered journal before even the relationship
+        // CAS. Local activities may still read legacy unmetered completions.
+        if self.worker_binding.is_some() && usage.is_none() {
+            return Ok(Proof::Pending);
+        }
         self.runner
             .graph()
             .output_schema

@@ -2522,6 +2522,7 @@ dependencies = [
  "parrot-decision-core",
  "parrot-decision-runtime",
  "parrot-orchestration-core",
+ "parrot-orchestration-durable",
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
  "parrot-workflow-runtime",
