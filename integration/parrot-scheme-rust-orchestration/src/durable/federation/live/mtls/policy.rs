@@ -4,6 +4,7 @@ use parrot_orchestration_durable::postgres::{
 };
 use sqlx::{PgPool, Postgres, Transaction};
 mod domain;
+mod read_expiry;
 
 struct Fixture {
     pool: PgPool,
@@ -17,6 +18,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_read_ttl(None).await
+    }
+
+    async fn with_read_ttl(ttl_ms: Option<u64>) -> Self {
         let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
             .expect("postgres-contracts requires a disposable PostgreSQL database");
         let pool = PgPool::connect(&url).await.unwrap();
@@ -33,6 +38,13 @@ impl Fixture {
         p.grants[0]
             .operations
             .extend(["dispatch".into(), "reconcile".into()]);
+        if let Some(ttl) = ttl_ms {
+            let mut read = p.grants[0].clone();
+            p.grants[0].operations.remove("read");
+            read.operations = ["read".to_owned()].into();
+            read.expires_unix_ms = Some(read_expiry::db_time(&pool).await + ttl);
+            p.grants.push(read);
+        }
         admin.publish(&scope, 0, Some(p.clone())).await.unwrap();
         let caps = CapabilitySet::scoped(p).unwrap();
         let mut expected = bound(&caps);

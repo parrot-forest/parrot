@@ -357,13 +357,15 @@ impl SchemeContinuationService {
                 Ok(()) => {
                     // A post-commit denial cannot roll back the immutable route.
                     // Never report that it was definitely refused before CAS.
-                    if service.authorize_operations(&operations).await.is_err() {
-                        return Err(Error::Unknown {
+                    service
+                        .check_restored_for(&operations)
+                        .await
+                        .map_err(|_| Error::Unknown {
                             id: id.clone(),
                             request_id,
-                            reason: "route authorization changed during commit".into(),
-                        });
-                    }
+                            reason: "route could not be confirmed after commit".into(),
+                        })?;
+                    return Ok(service);
                 }
                 Err(DurableError::Conflict)
                     if Route::read(&journal, id).await?.as_ref() == Some(&route) => {}
@@ -397,13 +399,21 @@ impl SchemeContinuationService {
     }
 
     async fn check_restored(&self) -> Result<(), Error> {
+        self.check_restored_for(&["read"]).await
+    }
+
+    async fn check_restored_for(&self, operations: &[&str]) -> Result<(), Error> {
         let id = &self.expected.continuation_id;
         let fenced = || Error::Fenced(id.clone());
-        self.authorize("read").await.map_err(|_| fenced())?;
+        self.authorize_operations(operations)
+            .await
+            .map_err(|_| fenced())?;
         match self.journal.load(id).await? {
             Some(record) => record.verify_binding(&self.expected)?,
             None => self.expected.validate_create()?,
         }
-        self.authorize("read").await.map_err(|_| fenced())
+        self.authorize_operations(operations)
+            .await
+            .map_err(|_| fenced())
     }
 }
