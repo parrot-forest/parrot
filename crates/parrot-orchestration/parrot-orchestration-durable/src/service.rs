@@ -10,9 +10,10 @@
 use async_trait::async_trait;
 use parrot_orchestration_core::OrchestrationEvent;
 use parrot_orchestration_runtime::{
-    AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, DurableNamespace,
-    EventCursor, EventPage, EventStore, IdempotencyLease, IdempotencyStore, Lease, LeaseStore,
-    OutboxRecord, OutboxStore, RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
+    AtomicDurableStore, CheckpointStore, DispatchInspection, DurableCommitRequest, DurableError,
+    DurableNamespace, EventCursor, EventPage, EventStore, IdempotencyLease, IdempotencyStore,
+    Lease, LeaseStore, OutboxRecord, OutboxStore, RunCheckpoint, RunResult, TimerClaim,
+    TimerRecord, TimerStore,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -215,6 +216,11 @@ pub enum DurableServiceOperation {
     },
     /// Served only by an authenticated, consumer-specific feed handler.
     Feed(FeedOperation),
+    InspectDispatch {
+        run_id: String,
+        revision: u64,
+        fence: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,6 +238,7 @@ pub enum DurableServiceValue {
     TimerClaims(Vec<TimerClaim>),
     Bool(bool),
     Feed(Box<FeedReply>),
+    Dispatch(DispatchInspection),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +299,7 @@ pub trait DurableServiceTransport: Send + Sync {
 pub struct DurableServiceClient<T> {
     transport: Arc<T>,
     namespace: DurableNamespace,
+    inspect_dispatch: bool,
 }
 
 impl<T> DurableServiceClient<T>
@@ -302,7 +310,14 @@ where
         Self {
             transport,
             namespace,
+            inspect_dispatch: false,
         }
+    }
+
+    /// Opt in after upgrading the service to support InspectDispatch.
+    pub fn with_dispatch_inspection(mut self) -> Self {
+        self.inspect_dispatch = true;
+        self
     }
 
     pub fn namespace(&self) -> &DurableNamespace {
@@ -373,6 +388,31 @@ impl<T> CheckpointStore for DurableServiceClient<T>
 where
     T: DurableServiceTransport + 'static,
 {
+    async fn inspect_dispatch(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+    ) -> Result<DispatchInspection, DurableError> {
+        if !self.inspect_dispatch {
+            return Ok(DispatchInspection::default());
+        }
+        if scope != &self.namespace {
+            return Err(DurableError::Conflict);
+        }
+        match self
+            .request(DurableServiceOperation::InspectDispatch {
+                run_id: scope.run_id.clone(),
+                revision,
+                fence,
+            })
+            .await?
+        {
+            (_, DurableServiceValue::Dispatch(value)) => Ok(value),
+            (id, _) => Err(Self::wrong_value(id, "dispatch inspection")),
+        }
+    }
+
     fn atomic_store(&self) -> Option<&dyn parrot_orchestration_runtime::RuntimeAtomicStore> {
         Some(self)
     }
@@ -985,6 +1025,7 @@ impl<S> StoreBackedDurableService<S> {
                 }
             }
             DurableServiceOperation::CheckpointLoad { run_id }
+            | DurableServiceOperation::InspectDispatch { run_id, .. }
             | DurableServiceOperation::CheckpointTenant { run_id }
             | DurableServiceOperation::EventRead { run_id } => check_run(run_id)?,
             DurableServiceOperation::CheckpointCompareAndSet {
@@ -1130,6 +1171,16 @@ where
             let operation = request.operation;
             match operation {
                 DurableServiceOperation::Feed(_) => Err(DurableError::Conflict),
+                DurableServiceOperation::InspectDispatch {
+                    run_id,
+                    revision,
+                    fence,
+                } => {
+                    let mut scope = request.namespace;
+                    scope.run_id = run_id;
+                    let value = self.store.inspect_dispatch(&scope, revision, fence).await?;
+                    Ok(DurableServiceValue::Dispatch(value))
+                }
                 DurableServiceOperation::Commit(request) => {
                     self.store.commit(request).await?;
                     Ok(DurableServiceValue::Unit)

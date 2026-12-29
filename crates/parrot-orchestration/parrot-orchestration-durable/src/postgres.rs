@@ -1034,6 +1034,62 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for PostgresAtomicDurableStore {
+    async fn inspect_dispatch(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+    ) -> Result<parrot_orchestration_runtime::DispatchInspection, DurableError> {
+        use parrot_orchestration_runtime::{DispatchInspection, LeaseSnapshot};
+        self.check_run(&scope.run_id)?;
+        if scope != &self.namespace {
+            return Err(DurableError::Conflict);
+        }
+        // A single MVCC snapshot and database clock for both hints. Worker
+        // placement is relative to this tenant before worker-specific filters.
+        let (position, owner, token, expires) = sqlx::query_as::<_, (
+            Option<i64>, Option<String>, Option<i64>, Option<i64>
+        )>(
+            "with sample as (select floor(extract(epoch from statement_timestamp())*1000)::bigint as stamp),
+            eligible as (
+              select w.run_id, row_number() over (order by w.priority desc,w.deadline,w.position) as rank
+              from orchestration_work w join orchestration_runs r
+              using(application_id,runtime_id,tenant_id,run_id), sample
+              where w.application_id=$1 and w.runtime_id=$2 and w.tenant_id=$3
+                and w.revision=r.checkpoint_version and w.result is null and w.deadline>stamp
+                and (w.owner is null or (w.operation_id is null and w.expires<=stamp))
+                and not exists(select 1 from orchestration_run_commands c
+                    where c.application_id=w.application_id and c.runtime_id=w.runtime_id
+                      and c.tenant_id=w.tenant_id and c.run_id=w.run_id
+                      and c.signal='cancel' and c.receipt is null)
+            )
+            select (select min(rank) from eligible where run_id=$4), l.owner,l.fencing_token,l.expires_unix_ms
+            from orchestration_runs r cross join sample
+            left join orchestration_leases l on l.application_id=r.application_id and l.runtime_id=r.runtime_id
+              and l.tenant_id=r.tenant_id and l.lease_key=$7 and l.expires_unix_ms>stamp
+            where r.application_id=$1 and r.runtime_id=$2 and r.tenant_id=$3 and r.run_id=$4
+              and r.checkpoint_version=$5 and r.fencing_token=$6"
+        )
+        .bind(&scope.application_id).bind(&scope.runtime_id).bind(&scope.tenant_id).bind(&scope.run_id)
+        .bind(i64::try_from(revision).map_err(|_| DurableError::Conflict)?)
+        .bind(i64::try_from(fence).map_err(|_| DurableError::Conflict)?)
+        .bind(format!("{RUN_LEASE_PREFIX}{}",scope.run_id))
+        .fetch_optional(&self.pool).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
+        let lease = match (owner, token, expires) {
+            (Some(owner), Some(token), Some(expires)) => Some(LeaseSnapshot {
+                owner,
+                fencing_token: db_u64(token, "lease fence")?,
+                expires_unix_ms: db_u64(expires, "lease expiry")?,
+            }),
+            (None, None, None) => None,
+            _ => return Err(DurableError::Conflict),
+        };
+        Ok(DispatchInspection {
+            queue_position: position.map(|v| db_u64(v, "queue position")).transpose()?,
+            lease,
+        })
+    }
+
     fn verified_history_len(&self, cp: &RunCheckpoint) -> Result<Option<usize>, DurableError> {
         self.window.as_ref().map(|w| w.verified_len(cp)).transpose()
     }

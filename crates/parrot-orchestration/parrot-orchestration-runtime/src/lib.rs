@@ -627,6 +627,17 @@ impl RunCheckpoint {
 
 #[async_trait]
 pub trait CheckpointStore: Send + Sync {
+    /// Return dispatch metadata for the exact admitted checkpoint. Backends
+    /// must reject stale versions and scope mismatches. Unbound stores return
+    /// no hints. These values never confer permission to write or claim work.
+    async fn inspect_dispatch(
+        &self,
+        _scope: &DurableNamespace,
+        _revision: u64,
+        _fence: u64,
+    ) -> Result<DispatchInspection, DurableError> {
+        Ok(DispatchInspection::default())
+    }
     /// Absolute length of a verified historical prefix represented by the
     /// recovery evidence in this checkpoint. Only for scoped atomic writers.
     fn verified_history_len(&self, _cp: &RunCheckpoint) -> Result<Option<usize>, DurableError> {
@@ -751,10 +762,35 @@ where
 pub struct MemoryCheckpointStore {
     entries: Arc<RwLock<HashMap<String, RunCheckpoint>>>,
     tenants: Arc<RwLock<HashMap<String, String>>>,
+    worker_queue: Option<MemoryWorkerQueue>,
+}
+
+impl MemoryCheckpointStore {
+    /// Show outstanding work on this queue in control-plane inspections.
+    pub fn with_worker_queue(mut self, queue: MemoryWorkerQueue) -> Self {
+        self.worker_queue = Some(queue);
+        self
+    }
 }
 
 #[async_trait]
 impl CheckpointStore for MemoryCheckpointStore {
+    async fn inspect_dispatch(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+    ) -> Result<DispatchInspection, DurableError> {
+        let Some(queue) = &self.worker_queue else {
+            return Ok(DispatchInspection::default());
+        };
+        let tenants = self.tenants.read().await;
+        let entries = self.entries.read().await;
+        queue
+            .inspect_bound(scope, revision, fence, &entries, &tenants)
+            .await
+    }
+
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         Ok(self.entries.read().await.get(run_id).cloned())
     }
@@ -1289,6 +1325,7 @@ impl<T: AtomicDurableStore + EventStore> RuntimeAtomicStore for T {}
 pub struct MemoryAtomicDurableStore {
     state: Arc<RwLock<MemoryAtomicState>>,
     namespace: Option<DurableNamespace>,
+    worker_queue: Option<MemoryWorkerQueue>,
 }
 
 #[derive(Default)]
@@ -1377,6 +1414,11 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
 }
 
 impl MemoryAtomicDurableStore {
+    pub fn with_worker_queue(mut self, queue: MemoryWorkerQueue) -> Self {
+        self.worker_queue = Some(queue);
+        self
+    }
+
     pub async fn checkpoint(&self, run_id: &str) -> Option<RunCheckpoint> {
         self.state.read().await.checkpoints.get(run_id).cloned()
     }
@@ -1405,6 +1447,24 @@ impl MemoryAtomicDurableStore {
 
 #[async_trait]
 impl CheckpointStore for MemoryAtomicDurableStore {
+    async fn inspect_dispatch(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+    ) -> Result<DispatchInspection, DurableError> {
+        let Some(queue) = &self.worker_queue else {
+            return Ok(DispatchInspection::default());
+        };
+        if self.namespace.as_ref().is_some_and(|ns| ns != scope) {
+            return Err(DurableError::Conflict);
+        }
+        let state = self.state.read().await;
+        queue
+            .inspect_bound(scope, revision, fence, &state.checkpoints, &state.tenants)
+            .await
+    }
+
     fn atomic_store(&self) -> Option<&dyn RuntimeAtomicStore> {
         Some(self)
     }
@@ -3060,6 +3120,14 @@ pub struct LeaseSnapshot {
     pub expires_unix_ms: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DispatchInspection {
+    /// One-based position of the first eligible item within this tenant.
+    pub queue_position: Option<u64>,
+    /// Live run-level lease at read time, possibly newer than the checkpoint.
+    pub lease: Option<LeaseSnapshot>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RunInspection {
     pub checkpoint: RunCheckpoint,
@@ -3275,6 +3343,56 @@ impl MemoryWorkerQueue {
 }
 
 impl MemoryWorkerQueue {
+    async fn inspect_bound(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+        entries: &HashMap<String, RunCheckpoint>,
+        tenants: &HashMap<String, String>,
+    ) -> Result<DispatchInspection, DurableError> {
+        if tenants.get(&scope.run_id) != Some(&scope.tenant_id)
+            || !entries
+                .get(&scope.run_id)
+                .is_some_and(|cp| cp.checkpoint_version == revision && cp.fencing_token == fence)
+        {
+            return Err(DurableError::Conflict);
+        }
+        let claims = self.claims.lock().await;
+        let queue = self.queue.lock().await;
+        let now = now_unix_ms();
+        let position = queue
+            .iter()
+            .map(|entry| &entry.item)
+            .filter(|item| {
+                let ctx = &item.context;
+                ctx.application_id == scope.application_id
+                    && ctx.runtime_id == scope.runtime_id
+                    && item.tenant_id == scope.tenant_id
+                    && ctx.tenant_id == scope.tenant_id
+                    && ctx.run_id == item.run_id
+                    && tenants.get(&item.run_id) == Some(&scope.tenant_id)
+                    && ctx.deadline_unix_ms.is_none_or(|until| until > now)
+                    && claims
+                        .get(&item.work_id)
+                        .is_none_or(|c| c.expires_unix_ms <= now)
+                    && entries.get(&item.run_id).is_some_and(|cp| {
+                        cp.checkpoint_version == item.checkpoint_version
+                            && matches!(cp.status, CheckpointStatus::InFlight { .. })
+                            && cp.active_nodes.iter().any(|n| {
+                                n.context.step_id == ctx.step_id
+                                    && n.context.attempt == ctx.attempt
+                                    && n.node.id == item.node.id
+                            })
+                    })
+            })
+            .position(|item| item.run_id == scope.run_id);
+        Ok(DispatchInspection {
+            queue_position: position.map(|n| n as u64 + 1),
+            lease: None,
+        })
+    }
+
     /// Refresh both gauges under the queue's normal claim lock ordering.
     pub async fn sample_metrics(&self, meter: &metrics::Metrics) {
         let claims = self.claims.lock().await;
@@ -3526,6 +3644,15 @@ struct CheckpointStoreAdapter(Arc<dyn CheckpointStore>);
 
 #[async_trait]
 impl CheckpointStore for CheckpointStoreAdapter {
+    async fn inspect_dispatch(
+        &self,
+        scope: &DurableNamespace,
+        revision: u64,
+        fence: u64,
+    ) -> Result<DispatchInspection, DurableError> {
+        self.0.inspect_dispatch(scope, revision, fence).await
+    }
+
     async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
         self.0.load(run_id).await
     }
@@ -4364,6 +4491,34 @@ impl OrchestrationControlPlane for MemoryControlPlane {
         run_id: &str,
     ) -> Result<RunInspection, ControlPlaneError> {
         let checkpoint = self.admitted_checkpoint(tenant_id, run_id).await?;
+        let scope = DurableNamespace::new(
+            self.runtime.application_id(),
+            self.runtime.runtime_id(),
+            tenant_id,
+            run_id,
+        );
+        let dispatch = self
+            .checkpoints
+            .inspect_dispatch(
+                &scope,
+                checkpoint.checkpoint_version,
+                checkpoint.fencing_token,
+            )
+            .await
+            .map_err(|e| ControlPlaneError::Durable(e.to_string()))?;
+        if dispatch.queue_position == Some(0)
+            || dispatch.lease.as_ref().is_some_and(|l| {
+                l.owner.trim().is_empty()
+                    || l.fencing_token == 0
+                    || l.fencing_token < checkpoint.fencing_token
+                    || l.expires_unix_ms == 0
+            })
+        {
+            return Err(ControlPlaneError::Durable(
+                "invalid dispatch snapshot".into(),
+            ));
+        }
+        self.check_live_tenant(tenant_id).await?;
         let active_nodes = checkpoint
             .active_nodes
             .iter()
@@ -4381,8 +4536,8 @@ impl OrchestrationControlPlane for MemoryControlPlane {
             },
             checkpoint,
             active_nodes,
-            queue_position: None,
-            lease: None,
+            queue_position: dispatch.queue_position,
+            lease: dispatch.lease,
         })
     }
 
@@ -11230,6 +11385,121 @@ mod tests {
                 .fencing_token,
             100
         );
+    }
+
+    #[tokio_orchestration::test]
+    async fn inspection_tracks_only_current_memory_work() {
+        let queue = MemoryWorkerQueue::default();
+        let stores: Vec<Arc<dyn CheckpointStore>> = vec![
+            Arc::new(MemoryCheckpointStore::default().with_worker_queue(queue.clone())),
+            Arc::new(MemoryAtomicDurableStore::default().with_worker_queue(queue.clone())),
+        ];
+        let node = node("work");
+        let context = NodeContext {
+            application_id: "app".into(),
+            runtime_id: "runtime".into(),
+            flow_version: 1,
+            tenant_id: "a".into(),
+            run_id: "order".into(),
+            node_id: node.id.clone(),
+            step_id: "s".into(),
+            attempt: 1,
+            input: OrchestrationValue::text("input"),
+            state: RunState::new(OrchestrationValue::text("state")),
+            metadata: Default::default(),
+            capabilities: Default::default(),
+            budget: BudgetSnapshot::new(10, 1000),
+            trace: Default::default(),
+            deadline_unix_ms: None,
+        };
+        let cp = RunCheckpoint {
+            admission: None,
+            run_id: "order".into(),
+            flow_id: "test".into(),
+            flow_version: 1,
+            state: context.state.clone(),
+            checkpoint_version: 2,
+            fencing_token: 1,
+            steps: 1,
+            completed: false,
+            input: Some(context.input.clone()),
+            output: None,
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: vec![],
+            events: vec![],
+            active_nodes: vec![ActiveNode {
+                node: node.clone(),
+                context: context.clone(),
+                outcome: ActiveNodeOutcome::InFlight,
+            }],
+            status: CheckpointStatus::InFlight {
+                node_ids: vec![node.id.clone()],
+            },
+        };
+        let runtime = InlineRuntime::new(
+            "app",
+            "runtime",
+            flow(vec![node.clone()], vec![]),
+            NodeRegistry::default(),
+        )
+        .unwrap();
+        let mut views = Vec::new();
+        for store in stores {
+            store.bind_run_tenant("order", "a").await.unwrap();
+            store.save(cp.clone()).await.unwrap();
+            assert!(store
+                .inspect_dispatch(&DurableNamespace::new("app", "runtime", "a", "order"), 1, 1)
+                .await
+                .is_err());
+            views.push(MemoryControlPlane::new(runtime.clone()).with_checkpoint_store(store));
+        }
+        for rev in [1, 2] {
+            queue
+                .enqueue(WorkItem {
+                    work_id: format!("work-{rev}"),
+                    tenant_id: "a".into(),
+                    run_id: "order".into(),
+                    checkpoint_version: rev,
+                    node: node.clone(),
+                    context: context.clone(),
+                    fencing_token: 0,
+                    lease_expires_unix_ms: 0,
+                })
+                .await
+                .unwrap();
+            for view in &views {
+                assert_eq!(
+                    view.inspect("a", "order").await.unwrap().queue_position,
+                    (rev == 2).then_some(1)
+                );
+                assert!(view.inspect("b", "order").await.is_err());
+            }
+        }
+        let descriptor = WorkerDescriptor {
+            worker_id: "worker".into(),
+            runtime_ids: Default::default(),
+            node_kinds: Default::default(),
+            resource_classes: Default::default(),
+            max_concurrency: 2,
+            version: "1".into(),
+        };
+        let claimed = queue.poll(&descriptor, 2).await.unwrap();
+        for view in &views {
+            let snapshot = view.inspect("a", "order").await.unwrap();
+            assert_eq!(snapshot.queue_position, None);
+            assert_eq!(snapshot.lease, None);
+        }
+        queue
+            .nack("work-2", claimed[1].fencing_token, "retry".into())
+            .await
+            .unwrap();
+        for view in views {
+            assert_eq!(
+                view.inspect("a", "order").await.unwrap().queue_position,
+                Some(1)
+            );
+        }
     }
 
     #[tokio_orchestration::test]

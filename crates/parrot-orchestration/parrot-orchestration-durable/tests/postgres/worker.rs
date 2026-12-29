@@ -48,6 +48,107 @@ fn route(priority: i32) -> WorkRouting {
     }
 }
 
+#[tokio::test]
+async fn inspection_tracks_tenant_queue_and_live_run_lease_over_tcp() {
+    use parrot_orchestration_core::FlowDefinition;
+    use parrot_orchestration_runtime::{
+        InlineRuntime, MemoryControlPlane, NodeRegistry, OrchestrationControlPlane,
+    };
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 30000).await;
+    let work = item(&base, "a", "inspect", None).await;
+    let high = item(&base, "a", "urgent", None).await;
+    let other = item(&base, "b", "private", None).await;
+    q.enqueue(&work, &route(1)).await.unwrap();
+    q.enqueue(&high, &route(5)).await.unwrap();
+    q.enqueue(&other, &route(10)).await.unwrap();
+    let db = Arc::new(tenant_store(&base, "a", "inspect"));
+    let ns = db.namespace().clone();
+    let schema = work.node.input_schema.clone();
+    let runtime = InlineRuntime::new(
+        &ns.application_id,
+        "runtime",
+        FlowDefinition {
+            id: "flow".into(),
+            version: 1,
+            input_schema: schema.clone(),
+            state_schema: schema.clone(),
+            output_schema: schema,
+            nodes: vec![work.node],
+            transitions: vec![],
+            policies: Default::default(),
+        },
+        NodeRegistry::default(),
+    )
+    .unwrap();
+    let direct = MemoryControlPlane::new(runtime.clone()).with_checkpoint_store(db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = Arc::new(TcpDurableServiceTransport::new(
+        listener.local_addr().unwrap().to_string(),
+    ));
+    let service = StoreBackedDurableService::new(db.clone(), ns.clone());
+    let server = tokio::spawn(serve_tcp(listener, Arc::new(service)));
+    let client = DurableServiceClient::new(transport, ns.clone());
+    assert_eq!(
+        client
+            .inspect_dispatch(&ns, 1, 0)
+            .await
+            .unwrap()
+            .queue_position,
+        None
+    );
+    let client = Arc::new(client.with_dispatch_inspection());
+    let remote = MemoryControlPlane::new(runtime).with_checkpoint_store(client.clone());
+    assert!(remote.inspect("b", "inspect").await.is_err());
+    assert!(client.inspect_dispatch(&ns, 2, 0).await.is_err());
+    assert!(client.inspect_dispatch(&ns, 1, 1).await.is_err());
+    let mut wrong = ns.clone();
+    wrong.tenant_id = "b".into();
+    assert!(db.inspect_dispatch(&wrong, 1, 0).await.is_err());
+    let view = direct.inspect("a", "inspect").await.unwrap();
+    assert_eq!(view.queue_position, Some(2));
+    assert_eq!(view.lease, None);
+    assert_eq!(view, remote.inspect("a", "inspect").await.unwrap());
+    let first = db
+        .acquire_run_lease("inspect", "first", 30000)
+        .await
+        .unwrap();
+    let view = remote.inspect("a", "inspect").await.unwrap();
+    assert_eq!(view.lease.as_ref().unwrap().owner, "first");
+    assert_eq!(view.lease.unwrap().fencing_token, first.fencing_token);
+    db.release_fenced(&first).await.unwrap();
+    assert!(remote
+        .inspect("a", "inspect")
+        .await
+        .unwrap()
+        .lease
+        .is_none());
+    let second = db
+        .acquire_run_lease("inspect", "second", 30000)
+        .await
+        .unwrap();
+    let claimed = q.poll(&descriptor("worker"), 1).await.unwrap();
+    assert_eq!(claimed[0].work_id, "urgent");
+    let view = remote.inspect("a", "inspect").await.unwrap();
+    assert_eq!(view.queue_position, Some(1));
+    assert_eq!(view.lease.unwrap().fencing_token, second.fencing_token);
+    q.poll(&descriptor("worker"), 5).await.unwrap();
+    assert_eq!(
+        direct.inspect("a", "inspect").await.unwrap().queue_position,
+        None
+    );
+    sqlx::query("update orchestration_leases set expires_unix_ms=1 where application_id=$1 and owner='second'")
+        .bind(&ns.application_id).execute(db.pool()).await.unwrap();
+    assert!(remote
+        .inspect("a", "inspect")
+        .await
+        .unwrap()
+        .lease
+        .is_none());
+    server.abort();
+    let _ = server.await;
+}
+
 fn tenant_store(
     base: &PostgresAtomicDurableStore,
     tenant: &str,

@@ -930,7 +930,9 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p parrot-fsm-core -p parrot-orchestration-core
           cargo check --locked --target wasm32-wasip1 -p parrot-fsm-core -p parrot-orchestration-core
       - name: Execute the inline orchestration tutorial as a Rust doctest
-        run: cargo test --locked -p parrot-orchestration-runtime --doc
+        run: |
+          cargo test --locked -p parrot-orchestration-runtime --lib
+          cargo test --locked -p parrot-orchestration-runtime --doc
       - name: Run the exact workspace all-targets matrix
         env:
           CARGO_INCREMENTAL: '0'
