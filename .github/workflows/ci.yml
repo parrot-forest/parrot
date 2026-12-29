@@ -9,6 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
+  # Keep the interpreter and its sysroot identical across all Miri gates.
+  PARROT_MIRI_TOOLCHAIN: nightly-2026-12-15
   PARROT_SCHEME_REVISION: 3a51e9f6868adaa798cf1025701a9d749f0b71b5
 
 # A superseded pull-request push should not keep an obsolete 50-job matrix in
@@ -458,24 +460,25 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.PARROT_MIRI_TOOLCHAIN }}
           components: miri
       - name: Interpret allocator contracts with strict provenance and leak detection
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           rustc -Vv
-          cargo +nightly miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked --manifest-path poc/Mx-poc/core-lab/Cargo.toml -p erased-alloc
           ./scripts/miri.sh
       - name: Check engine context borrows and trace scope disposal
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           set -o pipefail
-          cargo +nightly miri test --locked -p parrot-api --lib actor::engine_context_handle_tests:: -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --lib actor::engine_context_handle_tests:: -- --show-output |
             python3 scripts/require_libtest_cases.py actor::engine_context_handle_tests::raw_handle_preserves_an_owned_value_across_reborrow_and_unwind
-          cargo +nightly miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --test trace_scope_contracts -- --show-output |
             python3 scripts/require_libtest_cases.py pinned_future_migrates_without_leaking_context_into_either_poller nested_scopes_restore_some_and_none_after_unwind
 
       - name: Check typed ASK close, cancellation and waker disposal
@@ -483,7 +486,7 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           set -o pipefail
-          cargo +nightly miri test --locked -p parrot-api --lib typed_channel::tests::closure:: -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --lib typed_channel::tests::closure:: -- --show-output |
             python3 scripts/require_libtest_cases.py \
               typed_channel::tests::closure::cancellation_contains_waiter_retirement \
               typed_channel::tests::closure::cancelling_full_ask_contains_registration_failure \
@@ -513,9 +516,9 @@ jobs:
             typed_channel::wake_contracts::synchronous_cancellations_forward_capacity_without_nested_wakes
             typed_channel::wake_contracts::capacity_during_waker_clone_or_replacement_is_not_lost
           )
-          cargo +nightly miri test --locked -p parrot-api --lib -- --exact "${capacity_cases[@]}" --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --lib -- --exact "${capacity_cases[@]}" --show-output |
             python3 scripts/require_libtest_cases.py --exact "${capacity_cases[@]}"
-          cargo +nightly miri test --locked -p parrot-api --lib -- deferred_mpsc::registration_contracts:: typed_channel::registration_contracts:: --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --lib -- deferred_mpsc::registration_contracts:: typed_channel::registration_contracts:: --show-output |
             python3 scripts/require_libtest_cases.py \
               deferred_mpsc::registration_contracts::cancelling_a_queue_retires_all_values_before_resuming_the_first_failure \
               deferred_mpsc::registration_contracts::registration_rechecks_a_send_inside_waker_clone \
@@ -532,13 +535,13 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           set -o pipefail
-          cargo +nightly miri test --locked --manifest-path vendor/flume/Cargo.toml --lib handoff_ -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked --manifest-path vendor/flume/Cargo.toml --lib handoff_ -- --show-output |
             python3 scripts/require_libtest_cases.py \
               'r#async::notification_tests::handoff_notifies_all_after_batch_receive' \
               'r#async::notification_tests::handoff_refills_after_query' \
               'r#async::notification_tests::handoff_refills_after_cancellation' \
               'r#async::notification_tests::handoff_keeps_queued_send_ahead_of_new_send'
-          cargo +nightly miri test --locked -p parrot-api --test mailbox_capacity -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-api --test mailbox_capacity -- --show-output |
             python3 scripts/require_libtest_cases.py --unfiltered \
               try_send_respects_capacity_with_parked_receivers \
               deferred_send_respects_capacity_with_parked_receivers \
@@ -565,7 +568,7 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           set -o pipefail
-          cargo +nightly miri test --locked --manifest-path vendor/flume/Cargo.toml --lib select::wake_contracts:: -- --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked --manifest-path vendor/flume/Cargo.toml --lib select::wake_contracts:: -- --show-output |
             python3 scripts/require_libtest_cases.py \
               select::wake_contracts::stolen_receive_rearms_once_and_last_sender_delivers \
               select::wake_contracts::choice_transfers_queued_wake_before_mapper \
@@ -587,8 +590,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.PARROT_MIRI_TOOLCHAIN }}
           components: miri
       - name: Check native service event writeback and generation retirement
         env:
@@ -598,7 +602,7 @@ jobs:
           suite=host::dylib::services::tests
           closed="$suite::scope_closing_during_dequeue_retires_the_handle_before_publishing"
           retry="$suite::retry_writes_exact_path_bytes_once_after_capacity_or_budget_refusal"
-          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-app --features dylib --lib -- --exact "$closed" "$retry" --show-output |
             python3 scripts/require_libtest_cases.py "$closed" "$retry"
 
       - name: Check native message views and reply publication
@@ -609,7 +613,7 @@ jobs:
           suite=host::dylib::messaging::tests
           views="$suite::invalid_ffi_views_count_attempts_and_clear_failed_output"
           reply="$suite::borrowed_views_and_reply_publication_preserve_bounds_and_account_encoded_bytes"
-          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$views" "$reply" --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-app --features dylib --lib -- --exact "$views" "$reply" --show-output |
             python3 scripts/require_libtest_cases.py "$views" "$reply"
 
       - name: Check native instance ownership through unload
@@ -618,7 +622,7 @@ jobs:
         run: |
           set -o pipefail
           case_name=loader::inflight_tests::cleanup_owns_constructor_pointers_through_cached_and_implicit_drain
-          cargo +nightly miri test --locked -p parrot-abi --features loader --lib -- --exact "$case_name" --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-abi --features loader --lib -- --exact "$case_name" --show-output |
             python3 scripts/require_libtest_cases.py "$case_name"
 
       - name: Check native recording handles and panic cleanup
@@ -630,7 +634,7 @@ jobs:
           suite=host::dylib::recording::tests
           handles="$suite::callback_handles_and_abandoned_children_follow_the_invocation_outcome"
           cleanup="$suite::exhausted_handles_and_callback_panics_do_not_escape_or_leak_owners"
-          cargo +nightly miri test --locked -p parrot-app --features dylib --lib -- --exact "$handles" "$cleanup" --show-output |
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-app --features dylib --lib -- --exact "$handles" "$cleanup" --show-output |
             python3 scripts/require_libtest_cases.py "$handles" "$cleanup"
 
   abi-view-miri:
@@ -642,19 +646,20 @@ jobs:
         target: [x86_64-unknown-linux-gnu, i686-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.PARROT_MIRI_TOOLCHAIN }}
           components: miri, rust-src
       - name: Check borrowed views, repeated writes and C field offsets
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
         run: |
-          cargo +nightly miri test --locked --target ${{ matrix.target }} -p parrot-abi --lib -- --skip loader::
+          cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked --target ${{ matrix.target }} -p parrot-abi --lib -- --skip loader::
       - name: Check C inbox callback borrowing and state copies
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo +nightly miri test --locked -p parrot-cpp-tls --lib
+        run: cargo "+$PARROT_MIRI_TOOLCHAIN" miri test --locked -p parrot-cpp-tls --lib
 
   envelope-fuzz:
     name: Single-allocation envelope ownership
