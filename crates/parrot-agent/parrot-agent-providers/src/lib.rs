@@ -409,18 +409,22 @@ impl ProviderRouter {
                         // A gateway response reports usage but cannot release
                         // the reservation owned by an independent billing service.
                         if let (Some(store), Some(key), None) =
-                            (&self.durable, &attempt.ticket, &entry.billing)
+                            (&self.durable, &mut attempt.ticket, &entry.billing)
                         {
                             before(deadline, store.finish(key, true))
                                 .await
                                 .map_err(|_| unknown())?;
+                            key.state = ProviderBillingState::Reported;
                         }
                         if let Some(out) = out {
-                            before(deadline, async {
-                                out.send(ProviderEvent::Completed(response.clone()))
-                                    .await
-                                    .map_err(|_| ProviderError::Cancelled)
-                            })
+                            before(
+                                deadline,
+                                self.emit(
+                                    &attempt,
+                                    out,
+                                    ProviderEvent::Completed(response.clone()),
+                                ),
+                            )
                             .await
                             .map_err(|_| unknown())?;
                         }
@@ -447,6 +451,28 @@ impl ProviderRouter {
         Err(last
             .map(RouteError::Provider)
             .unwrap_or(RouteError::NoProvider))
+    }
+
+    async fn emit(
+        &self,
+        _attempt: &Attempt<'_>,
+        out: &tokio::sync::mpsc::Sender<ProviderEvent>,
+        event: ProviderEvent,
+    ) -> Result<(), ProviderError> {
+        // Never hold a billing lock across downstream backpressure. Once a
+        // slot is reserved, enqueue synchronously under the attempt row lock.
+        let permit = out.reserve().await.map_err(|_| ProviderError::Cancelled)?;
+        #[cfg(feature = "postgres")]
+        let _guard = match (&self.durable, &_attempt.ticket) {
+            (Some(store), Some(ticket)) => Some(store.lock_frame(ticket).await?),
+            (Some(_), None) => return Err(ProviderError::Protocol("missing stream ticket".into())),
+            (None, _) => None,
+        };
+        if out.is_closed() {
+            return Err(ProviderError::Cancelled);
+        }
+        permit.send(event);
+        Ok(())
     }
 
     async fn stream_attempt(
@@ -491,9 +517,7 @@ impl ProviderRouter {
                 }
                 ProviderEvent::Usage(usage) => {
                     self.account_increment(attempt, &mut used, &usage).await?;
-                    out.send(ProviderEvent::Usage(usage))
-                        .await
-                        .map_err(|_| ProviderError::Cancelled)?;
+                    self.emit(attempt, out, ProviderEvent::Usage(usage)).await?;
                 }
                 ProviderEvent::Delta {
                     request_id,
@@ -502,12 +526,15 @@ impl ProviderRouter {
                     content
                         .validate(Default::default())
                         .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-                    out.send(ProviderEvent::Delta {
-                        request_id,
-                        content,
-                    })
-                    .await
-                    .map_err(|_| ProviderError::Cancelled)?;
+                    self.emit(
+                        attempt,
+                        out,
+                        ProviderEvent::Delta {
+                            request_id,
+                            content,
+                        },
+                    )
+                    .await?;
                 }
                 _ => {
                     return Err(ProviderError::Protocol(

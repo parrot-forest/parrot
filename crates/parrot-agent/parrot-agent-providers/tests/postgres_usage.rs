@@ -267,7 +267,25 @@ impl Provider for Streaming {
         if let Some(gate) = &self.1 {
             gate.notified().await;
         }
-        tx.send(ProviderEvent::Usage(u.clone())).await.unwrap();
+        match r.request_id.as_str() {
+            "late-delta" => {
+                tx.send(ProviderEvent::Delta {
+                    request_id: r.request_id.clone(),
+                    content: parrot_agent_core::ContentPart::Text {
+                        text: "late".into(),
+                    },
+                })
+                .await
+                .unwrap();
+            }
+            "late-completion" => {}
+            id => {
+                if id == "late-usage" {
+                    u.output_tokens = 4;
+                }
+                tx.send(ProviderEvent::Usage(u.clone())).await.unwrap();
+            }
+        }
         let mut response = MockProvider::response(&r, "ok", "p");
         u.output_tokens = match r.request_id.as_str() {
             "backwards" => 1,
@@ -296,6 +314,86 @@ fn gated_stream(gate: Option<Arc<tokio::sync::Notify>>) -> Arc<dyn Provider> {
 }
 
 struct RacingBills(tokio::sync::Barrier);
+
+async fn check_late_frame(id: &'static str) {
+    let pool = database().await;
+    let s = scope(&pool).await;
+    let gate = (id == "late-delta").then(|| Arc::new(tokio::sync::Notify::new()));
+    let writer = bind(&open(&pool, &s, vec![gated_stream(gate.clone())], 3).await);
+    let reader = bind(&open(&database().await, &s, vec![], 3).await);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let producer = tokio::spawn(async move { writer.stream_into(text_request(id, "x"), tx).await });
+    let first = if gate.is_some() {
+        rx.recv().await
+    } else {
+        None
+    };
+    let prior = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = reader.provider_attempt(id).await.unwrap() {
+                let ready = match id {
+                    "late-usage" => row.usage.output_tokens == 4,
+                    "late-completion" => row.state == ProviderBillingState::Reported,
+                    _ => row.usage.output_tokens == 3,
+                };
+                if ready {
+                    break row;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stream did not reach the expected billing state");
+    let authority = Source(Some(ProviderBill {
+        key: prior.key,
+        receipt: format!("receipt-{id}"),
+        usage: prior.usage,
+    }));
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.reconcile_provider_bill(id, &authority),
+    )
+    .await
+    .expect("backpressure must not hold the billing lock")
+    .unwrap();
+    let delivered = if let Some(gate) = gate {
+        gate.notify_one();
+        first
+    } else {
+        rx.recv().await
+    };
+    assert!(matches!(delivered, Some(ProviderEvent::Usage(u)) if u.output_tokens == 3));
+    let late = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap();
+    assert!(
+        late.is_none(),
+        "{id} frame after bill verification: {late:?}"
+    );
+    assert!(matches!(producer.await.unwrap(),
+        Err(RouteError::Provider(ProviderError::OutcomeUnknown { request_id, .. })) if request_id == id
+    ));
+    assert_eq!(reader.provider_attempt(id).await.unwrap(), Some(settled));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn verified_bill_fences_late_delta() {
+    check_late_frame("late-delta").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn verified_bill_fences_buffered_usage() {
+    check_late_frame("late-usage").await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn verified_bill_fences_buffered_completion() {
+    check_late_frame("late-completion").await;
+}
 
 #[async_trait]
 impl ProviderBillingAuthority for RacingBills {

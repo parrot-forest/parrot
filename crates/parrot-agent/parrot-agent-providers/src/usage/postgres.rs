@@ -464,6 +464,29 @@ impl Store {
         Ok(())
     }
 
+    /// The returned read transaction keeps verification from committing
+    /// between checking the producer snapshot and enqueueing its frame.
+    pub(crate) async fn lock_frame(&self, prior: &ProviderAttempt) -> Result<Tx<'_>> {
+        let key = &prior.key;
+        let mut tx = self.begin().await.map_err(|_| key.unknown())?;
+        let current = sqlx::query(
+            "SELECT 1 FROM parrot_provider_attempts
+             WHERE scope=$1 AND operation=$2 AND attempt=$3 AND record=$4 AND receipt IS NULL
+             FOR SHARE",
+        )
+        .bind(&self.scope)
+        .bind(key.operation()?.as_slice())
+        .bind(key.attempt)
+        .bind(Json(prior))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| key.unknown())?;
+        if current.is_none() {
+            return Err(key.unknown());
+        }
+        Ok(tx)
+    }
+
     pub(crate) async fn finish(&self, prior: &ProviderAttempt, success: bool) -> Result<()> {
         let mut next = prior.clone();
         next.state = if success {
