@@ -837,8 +837,10 @@ mod tests {
             let (request, mut ctx) = credit_request();
             ctx.idempotency_key = Some("receipt-1".into());
             ctx.request_id = "run-1".into();
-            let open = |remote: RemoteActorRef| {
-                let ledger = FileIdempotencyStore::new(root.join("client")).with_lease_ttl_ms(500);
+            // Initial dispatch includes several synced files before the RPC.
+            // Only the first client needs a short lease to exercise takeover.
+            const INITIAL_TTL_MS: u64 = 5_000;
+            let open = |remote: RemoteActorRef, ledger: FileIdempotencyStore| {
                 FsmProbabilityBackend::new(
                     Arc::new(DurableFsmBackend::new(
                         Arc::new(RemoteDecision(remote)),
@@ -861,14 +863,23 @@ mod tests {
             let (child, addr) = spawn_fault_target(root, 1, fault);
             let mut target = Target(child);
             let first = source(1, addr, root).await;
-            let policy = open(first.remote_ref(&uri).unwrap());
+            let client = || FileIdempotencyStore::new(root.join("client"));
+            let policy = open(
+                first.remote_ref(&uri).unwrap(),
+                client().with_lease_ttl_ms(INITIAL_TTL_MS),
+            );
+            let started = tokio::time::Instant::now();
             unknown(
                 policy
                     .evaluate_probability_with_context(request.clone(), ctx.clone())
                     .await
                     .unwrap_err(),
             );
-            let status = tokio::time::timeout(Duration::from_secs(3), async {
+            // This client has no renewal task. The claim was created before the
+            // response, so this upper bound also covers time spent reconnecting.
+            let after_expiry =
+                tokio::time::Instant::now() + Duration::from_millis(INITIAL_TTL_MS + 30);
+            let status = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(status) = target.0.try_wait().unwrap() {
                         break status;
@@ -877,8 +888,22 @@ mod tests {
                 }
             })
             .await
-            .expect("target did not reach fault point");
-            assert_eq!(status.code(), Some(exit_code));
+            .unwrap_or_else(|_| {
+                let calls = fs::read_to_string(root.join("fsm-ledger.calls")).unwrap_or_default();
+                panic!(
+                    "target did not exit at {fault} after {:?}, dispatches={}, entries={}",
+                    started.elapsed(),
+                    calls.lines().filter(|line| *line == "dispatch").count(),
+                    calls.lines().filter(|line| *line == "entered").count()
+                );
+            });
+            assert_eq!(status.code(), Some(exit_code), "{fault}");
+            let calls = fs::read_to_string(root.join("fsm-ledger.calls")).unwrap();
+            assert_eq!(
+                calls.lines().collect::<Vec<_>>(),
+                ["dispatch", "entered"],
+                "{fault}"
+            );
             first.shutdown().await.unwrap();
             drop(policy);
             drop(target);
@@ -886,9 +911,9 @@ mod tests {
             let target = Target(child);
             let second = source(2, addr, root).await;
             let remote = second.remote_ref(&uri).unwrap();
-            let a = open(remote.clone());
-            let b = open(remote.clone());
-            tokio::time::sleep(Duration::from_millis(530)).await;
+            let a = open(remote.clone(), client());
+            let b = open(remote.clone(), client());
+            tokio::time::sleep_until(after_expiry).await;
             // Even an ordinary retry after the client lease expires must not dispatch.
             unknown(
                 a.evaluate_probability_with_context(request.clone(), ctx.clone())
@@ -920,7 +945,7 @@ mod tests {
             }
             second.shutdown().await.unwrap();
             drop(target);
-            let offline = open(remote);
+            let offline = open(remote, client());
             let replay = offline
                 .reconcile_probability_with_context(request.clone(), ctx.clone())
                 .await;
