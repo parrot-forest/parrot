@@ -4,6 +4,7 @@
 //! Agent crates.
 
 pub mod mcp_fact;
+pub mod mcp_ledger;
 mod recovery;
 
 pub use mcp_fact::McpFactProvider;

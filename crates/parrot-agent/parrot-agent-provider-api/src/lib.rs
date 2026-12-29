@@ -29,6 +29,7 @@ pub struct RunUsage {
 struct UsageState {
     totals: UsageTotals,
     failure: Option<BudgetError>,
+    sealed: bool,
 }
 
 impl RunUsage {
@@ -66,6 +67,9 @@ impl RunUsage {
             max_cost_micros: self.limit.max_cost_micros.min(saved.max_cost_micros),
         };
         let mut state = self.state.lock().unwrap();
+        if state.sealed {
+            return Err(BudgetError::Exceeded("closed usage meter"));
+        }
         if let Some(error) = state.failure.clone() {
             return Err(error);
         }
@@ -84,6 +88,13 @@ impl RunUsage {
         self.state.lock().unwrap().failure.clone()
     }
 
+    /// Freeze all clones before publishing a final durable settlement.
+    pub fn seal(&self) -> (UsageTotals, Option<BudgetError>) {
+        let mut state = self.state.lock().unwrap();
+        state.sealed = true;
+        (state.totals, state.failure.clone())
+    }
+
     pub fn charge(delta: UsageTotals) -> Result<(), BudgetError> {
         Self::apply(Ok(delta))
     }
@@ -98,6 +109,9 @@ impl RunUsage {
     /// calculation latches the same failure as exceeding the owner's budget.
     pub fn record(&self, delta: Result<UsageTotals, BudgetError>) -> Result<(), BudgetError> {
         let mut state = self.state.lock().unwrap();
+        if state.sealed {
+            return Err(BudgetError::Exceeded("closed usage meter"));
+        }
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }

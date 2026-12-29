@@ -35,6 +35,11 @@ impl McpSessionMeter {
         self.usage.failure()
     }
 
+    /// Stop all clones and return the immutable local settlement.
+    pub fn seal(&self) -> (UsageTotals, Option<BudgetError>) {
+        self.usage.seal()
+    }
+
     fn price(&self, calls: u64, bytes: u64) -> Result<u64, BudgetError> {
         self.rates
             .per_call_micros
