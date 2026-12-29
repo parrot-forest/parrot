@@ -8,9 +8,11 @@
 #include <windows.h>
 #include <process.h>
 typedef HANDLE worker_t;
+static DWORD caller;
 #else
 #include <pthread.h>
 typedef pthread_t worker_t;
+static pthread_t caller;
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +81,11 @@ static void join_worker(worker_t thread) {
 }
 
 static int32_t reply(void *arg, int32_t kind, uint64_t id, const uint8_t *p, size_t n) {
+#ifdef _WIN32
+    assert(GetCurrentThreadId() == caller);
+#else
+    assert(pthread_equal(pthread_self(), caller));
+#endif
     fixture *f = arg;
     if (kind == ORCH_CALL) {
         assert(n == 3 && !memcmp(p, "1/3", 3));
@@ -101,7 +108,12 @@ static int32_t reply(void *arg, int32_t kind, uint64_t id, const uint8_t *p, siz
     return ORCH_OK;
 }
 
-int main(void) {
+static int exercise(void) {
+#ifdef _WIN32
+    caller = GetCurrentThreadId();
+#else
+    caller = pthread_self();
+#endif
     assert(parrot_orch_abi_version() == PARROT_ORCH_ABI);
     parrot_orch_host_t *host = NULL;
     assert(parrot_orch_host_create(BYTES("(1)"), &host) == ORCH_VERSION && !host);
@@ -164,5 +176,35 @@ int main(void) {
     assert(parrot_orch_run_complete(expired.run, expired.token, BYTES("1/3")) == ORCH_STATE);
     parrot_orch_host_free(host);
     puts("native Scheme ABI v2 passed: exact datum, callbacks, cancellation, deadline, replay, ownership");
+    return 0;
+}
+
+#ifdef _WIN32
+static unsigned __stdcall small_stack(void *arg) {
+#else
+static void *small_stack(void *arg) {
+#endif
+    (void)arg;
+    assert(exercise() == 0);
+    return 0;
+}
+
+int main(void) {
+    assert(exercise() == 0);
+    const unsigned bytes = 512 * 1024;
+    worker_t thread;
+#ifdef _WIN32
+    thread = (HANDLE)_beginthreadex(NULL, bytes, small_stack, NULL,
+                                    STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    assert(thread != NULL);
+#else
+    pthread_attr_t attr;
+    assert(!pthread_attr_init(&attr));
+    assert(!pthread_attr_setstacksize(&attr, bytes));
+    assert(!pthread_create(&thread, &attr, small_stack, NULL));
+    assert(!pthread_attr_destroy(&attr));
+#endif
+    join_worker(thread);
+    puts("native 512 KiB stack and caller-thread delivery passed");
     return 0;
 }

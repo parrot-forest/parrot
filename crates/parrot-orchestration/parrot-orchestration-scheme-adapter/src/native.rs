@@ -65,6 +65,7 @@ type Delivery = (Datum, Reply);
 static RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(4 * 1024 * 1024)
         .enable_all()
         .build()
 });
@@ -85,6 +86,17 @@ pub struct Host {
 
 impl Host {
     pub fn from_config(bytes: Vec<u8>) -> Result<Self> {
+        // VM initialization can exceed the stack of a foreign caller. Only
+        // owned bytes cross into the shared blocking pool.
+        let rt = RUNTIME.as_ref().map_err(|_| Error::Internal)?;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        rt.spawn_blocking(move || {
+            let _ = send.send(Self::build(bytes));
+        });
+        receive.recv().map_err(|_| Error::Internal)?
+    }
+
+    fn build(bytes: Vec<u8>) -> Result<Self> {
         let args = arguments(parse(bytes)?)?;
         let [_, Datum::String(tenant), timeout, Datum::Boolean(lookup), Datum::String(source)] =
             args.as_slice()
@@ -349,7 +361,7 @@ impl Run {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Internal)?;
-        let flow = self.host.flow(deadline)?;
+        let host = self.host.clone();
         let context = RunContextOverrides {
             tenant_id: self.host.tenant.clone(),
             deadline_unix_ms: Some(now.as_millis() as u64 + ms),
@@ -357,37 +369,49 @@ impl Run {
             ..Default::default()
         };
         let (tx, mut rx) = mpsc::channel(1);
-        let future = REQUESTS.scope(
-            tx,
-            flow.run_with_cancel_and_budget_context_and_checkpoint(
-                &self.id,
-                self.input.clone(),
-                &self.cancel,
+        // A native caller may have a small stack. Construct and poll the graph
+        // on the shared runtime, leaving callback delivery on the calling thread.
+        let id = self.id.clone();
+        let input = self.input.clone();
+        let cancel = self.cancel.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(REQUESTS.scope(tx, async move {
+            let flow = host.flow(deadline)?;
+            let outcome = Box::pin(flow.run_with_cancel_and_budget_context_and_checkpoint(
+                &id,
+                input,
+                &cancel,
                 false,
                 BudgetSnapshot::new(1, ms),
                 context,
                 store,
-            ),
-        );
-        tokio::pin!(future);
-        let outcome = loop {
+            ))
+            .await;
+            match outcome {
+                Ok(result) => match result.output {
+                    OrchestrationValue::Bytes(bytes) => Ok(bytes),
+                    _ => Err(Error::Internal),
+                },
+                Err(RuntimeError::Cancelled(_)) => Err(Error::Cancelled),
+                Err(RuntimeError::Unknown { .. }) => Err(Error::Unknown),
+                Err(RuntimeError::WallTimeExceeded | RuntimeError::NodeTimeout { .. }) => {
+                    Err(Error::Deadline)
+                }
+                Err(_) => Err(Error::Failed),
+            }
+        }));
+        loop {
             tokio::select! {
                 biased;
-                result = &mut future => break result,
-                Some(request) = rx.recv() => self.deliver(request, deadline, cb)?,
+                result = tasks.join_next() => return result.ok_or(Error::Internal)?.map_err(|_| Error::Internal)?,
+                Some(request) = rx.recv() => {
+                    if let Err(error) = self.deliver(request, deadline, cb) {
+                        self.cancel.cancel();
+                        tasks.shutdown().await;
+                        return Err(error);
+                    }
+                }
             }
-        };
-        match outcome {
-            Ok(result) => match result.output {
-                OrchestrationValue::Bytes(bytes) => Ok(bytes),
-                _ => Err(Error::Internal),
-            },
-            Err(RuntimeError::Cancelled(_)) => Err(Error::Cancelled),
-            Err(RuntimeError::Unknown { .. }) => Err(Error::Unknown),
-            Err(RuntimeError::WallTimeExceeded | RuntimeError::NodeTimeout { .. }) => {
-                Err(Error::Deadline)
-            }
-            Err(_) => Err(Error::Failed),
         }
     }
 
