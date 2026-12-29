@@ -175,6 +175,39 @@ fn failed_segment_roll_poison_cannot_ack_away_unconfirmed_data() {
 }
 
 #[test]
+fn repaired_tail_accepts_same_segment_append_and_reopen() {
+    use std::io::Write;
+    let scratch = Scratch::new();
+    let wal = Wal::open(&scratch.0).unwrap();
+    wal.append(rec(1)).unwrap();
+    wal.sync().unwrap();
+    drop(wal);
+    let path = scratch.0.join("seg-00000001.log");
+    let prefix = std::fs::read(&path).unwrap();
+    let mut repaired = None;
+    for bytes in 1..8 {
+        drop(repaired.take());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0; 7][..bytes])
+            .unwrap();
+        let wal = Wal::open(&scratch.0).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), prefix);
+        assert_eq!(wal.replay("edge").unwrap(), vec![rec(1)]);
+        repaired = Some(wal);
+    }
+    let wal = repaired.unwrap();
+    wal.append(rec(2)).unwrap();
+    wal.sync().unwrap();
+    drop(wal);
+    assert!(std::fs::read(&path).unwrap().starts_with(&prefix));
+    let wal = Wal::open(&scratch.0).unwrap();
+    assert_eq!(wal.replay("edge").unwrap(), vec![rec(1), rec(2)]);
+}
+
+#[test]
 fn incomplete_final_body_is_repaired_but_sealed_damage_is_preserved() {
     use std::io::Write;
     let scratch = Scratch::new();

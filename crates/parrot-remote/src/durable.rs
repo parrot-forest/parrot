@@ -311,7 +311,9 @@ impl Wal {
         }
         // No repair until the complete recovery input and resource budgets pass.
         if let Some((sid, good, length)) = tail {
-            let file = open_regular(&segment_path(&dir, sid), OpenKind::Append)?;
+            // Windows append handles do not grant FILE_WRITE_DATA for set_len.
+            // Repair only the validated tail, then reopen for append below.
+            let file = open_regular(&segment_path(&dir, sid), OpenKind::Repair)?;
             file.set_len(good)
                 .map_err(|e| format!("wal truncate: {e}"))?;
             file.sync_all()
@@ -818,6 +820,7 @@ fn list_segments(dir: &Path, max: usize) -> Result<Vec<u64>, String> {
 }
 enum OpenKind {
     Read,
+    Repair,
     Append,
     New,
     Lock,
@@ -827,6 +830,9 @@ fn open_regular(path: &Path, kind: OpenKind) -> Result<std::fs::File, String> {
     options.read(true);
     match kind {
         OpenKind::Read => {}
+        OpenKind::Repair => {
+            options.write(true);
+        }
         OpenKind::Append => {
             options.append(true);
         }

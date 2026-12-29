@@ -8,11 +8,9 @@ use tokio::{
 #[tokio::test]
 async fn stdio_json_lines_complete_initialize() {
     let response = r#"{"Initialized":{"protocol_version":"2025-06-18","capabilities":{"tools":true,"resources":true,"prompts":true,"sampling":false,"elicitation":false,"tasks":false}}}"#;
-    let command = format!(
-        "while IFS= read -r line; do printf '%s\\n' '{}'; done",
-        response
-    );
-    let transport = StdioTransport::spawn("sh", &["-c", &command])
+    let program = if cfg!(windows) { "python" } else { "python3" };
+    let command = "import sys\nfor line in sys.stdin: print(sys.argv[1], flush=True)";
+    let transport = StdioTransport::spawn(program, &["-u", "-c", command, response])
         .await
         .unwrap();
     let mut session = McpSession::new(transport);
