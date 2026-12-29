@@ -141,9 +141,12 @@ def scheme(args, env, root, index):
 
 def scheme_dispatch(args, env, root, index):
     fault = DISPATCH_CASES[index % len(DISPATCH_CASES)]
-    first_remote = bool(index // len(DISPATCH_CASES) % 2)
+    order = index // len(DISPATCH_CASES) % 3
+    first_remote = order == 2
     sites = {"a": first_remote, "b": not first_remote}
     config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
+    if order:
+        config["PARROT_SCHEME_DISPATCH_ORDERED"] = "1"
     cmd = [args.exe, "--exact", SERVICE, "--nocapture"]
 
     @contextmanager
@@ -174,6 +177,8 @@ def scheme_dispatch(args, env, root, index):
         if sum(wins) != 1:
             raise RuntimeError(f"expected one successful claim, got {wins}")
         winner = "a" if wins[0] else "b"
+        if order and winner != "a":
+            raise RuntimeError("late worker unexpectedly won the claim")
     with both("restart") as endpoints:
         result = invoke(args, env, endpoints, {**config, ROLE: "recover"}, DISPATCH, not sites[winner])
         check_result(result, "DISPATCH_FINISHED recover")
@@ -181,7 +186,7 @@ def scheme_dispatch(args, env, root, index):
         marker = "DISPATCH_PENDING 0" if pending else f"DISPATCH_RECOVERED {winner} 1 2/3"
         if result.stdout.splitlines().count(marker) != 1:
             raise RuntimeError(f"wrong ledger or replay: {result.stdout}")
-    return dict(fault=fault, claimant="remote" if sites[winner] else "local",
+    return dict(fault=fault, ordered=bool(order), claimant="remote" if sites[winner] else "local",
                 recovery="local" if sites[winner] else "remote", effects=0 if pending else 1,
                 result="Pending" if pending else "2/3", version=1 if pending else 2)
 
@@ -387,7 +392,7 @@ def main():
     args = parser.parse_args()
     if args.cycles is None:
         args.cycles = {"actor-receipt": 2 * len(ACTOR_CASES),
-                       "scheme-dispatch": 2 * len(DISPATCH_CASES)}.get(args.case, 4)
+                       "scheme-dispatch": 3 * len(DISPATCH_CASES)}.get(args.case, 4)
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("need a positive cycle count and absolute remote executable path")
     args.uid = remote(args, "id", "-u")

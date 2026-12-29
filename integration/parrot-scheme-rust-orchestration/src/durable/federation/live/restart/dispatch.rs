@@ -40,9 +40,15 @@ impl DurableServiceTransport for Contender {
         &self,
         request: DurableServiceRequest,
     ) -> Result<DurableServiceResponse, DurableError> {
-        let claim = matches!(&request.operation,
-            DurableServiceOperation::EventAppendBatchIf { run_id, expected_sequence: 0, .. }
-            if run_id.starts_with("scheme-dispatch:"));
+        let claim_stream = match &request.operation {
+            DurableServiceOperation::EventAppendBatchIf {
+                run_id,
+                expected_sequence: 0,
+                ..
+            } if run_id.starts_with("scheme-dispatch:") => Some(run_id),
+            _ => None,
+        };
+        let claim = claim_stream.is_some();
         let terminal = matches!(
             &request.operation,
             DurableServiceOperation::EventAppendBatchIf {
@@ -50,7 +56,7 @@ impl DurableServiceTransport for Contender {
                 ..
             }
         );
-        if claim {
+        if let Some(stream) = claim_stream {
             // No worker can send the CAS until both have validated the same live wait.
             let sync = events(&self.endpoint);
             sync.append(event("ready", &self.role, &self.fault)).await?;
@@ -60,6 +66,14 @@ impl DurableServiceTransport for Contender {
                     if both.len() == 2 {
                         for peer in ["a", "b"] {
                             assert!(both.contains(&event("ready", peer, &self.fault)));
+                        }
+                        if self.role == "b"
+                            && std::env::var_os("PARROT_SCHEME_DISPATCH_ORDERED").is_some()
+                        {
+                            // Also exercise a stale CAS after the other host has won.
+                            while sync.read(stream).await.unwrap().is_empty() {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
                         }
                         break;
                     }
