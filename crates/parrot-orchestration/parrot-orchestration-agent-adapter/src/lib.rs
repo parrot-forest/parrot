@@ -439,6 +439,9 @@ impl AgentActivity {
     /// method intentionally does not resolve the parent orchestration
     /// checkpoint. The caller must pass the verified output to the runtime's
     /// resolution API using the original operation id.
+    ///
+    /// For journaled runs, use `recover_attempt` with the original node and
+    /// context. An id-only report cannot prove the input binding or usage.
     pub async fn reconcile_child(
         &self,
         child_run_id: &str,
@@ -448,6 +451,11 @@ impl AgentActivity {
             .child_runs
             .as_ref()
             .ok_or(AgentActivityError::ReconciliationUnavailable)?;
+        if self.runner.has_journal() {
+            return Err(AgentActivityError::ReconciliationConflict(
+                "journaled child requires recovery with its original node and context".into(),
+            ));
+        }
         let existing = store
             .get(child_run_id)
             .await
@@ -1038,6 +1046,18 @@ impl AgentActivity {
                         .await
                     {
                         Ok(Some(outcome)) => return Ok(outcome),
+                        Ok(None) if self.runner.has_journal() => {
+                            let reason = "Agent child journal has no confirmed terminal receipt";
+                            self.finish_run(
+                                &control_key,
+                                AgentActivityStatus::Unknown,
+                                Some(reason.into()),
+                            );
+                            return Ok(NodeOutcome::Unknown {
+                                operation_id,
+                                reason: reason.into(),
+                            });
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             return Ok(terminal_persistence_unknown(

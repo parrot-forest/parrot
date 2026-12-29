@@ -139,6 +139,12 @@ impl GraphRunner {
         self
     }
 
+    /// A configured journal remains authoritative even if a particular
+    /// run is missing or has no confirmed terminal entry yet.
+    pub fn has_journal(&self) -> bool {
+        self.journal.is_some()
+    }
+
     /// Continue a sequential graph from the last committed node boundary.
     pub async fn run_journal(
         &self,

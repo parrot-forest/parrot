@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "deadline.rs"]
 mod deadline;
 
+#[cfg(feature = "receipt-http")]
+#[path = "provider_pending.rs"]
+pub(super) mod provider_pending;
+
 pub(super) fn context(app: &str) -> NodeContext {
     NodeContext {
         application_id: app.into(),

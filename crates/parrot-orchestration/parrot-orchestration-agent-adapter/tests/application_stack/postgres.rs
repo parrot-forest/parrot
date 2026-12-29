@@ -19,6 +19,19 @@ async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
 
 use super::agent_receipt::context;
 
+#[cfg(feature = "receipt-http")]
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn provider_pending_restores_meter_across_connections() {
+    let app = uuid::Uuid::new_v4().to_string();
+    super::agent_receipt::provider_pending::settle(
+        store(&app, "merchant").await,
+        store(&app, "merchant").await,
+        &app,
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn journal_interruption_independent_connections() {
