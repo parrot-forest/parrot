@@ -9,6 +9,8 @@ use parrot_orchestration_durable::service::{
 use parrot_orchestration_runtime::{CapabilityAuthority, DurableNamespace, PolicyScope};
 use std::{sync::Arc, time::Duration};
 
+mod route;
+
 struct LivePolicy {
     authority: Arc<dyn CapabilityAuthority>,
     capabilities: CapabilitySet,

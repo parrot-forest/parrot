@@ -5,6 +5,7 @@ use parrot_orchestration_runtime::{
     PolicyScope, PolicySnapshot,
 };
 use parrot_orchestration_scheme_adapter::SchemeContinuationService as Service;
+mod restart;
 
 fn scope() -> PolicyScope {
     PolicyScope::new("scheme-consumer", "runtime-a", "tenant-a")
