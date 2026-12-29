@@ -11,8 +11,9 @@ python3 -B scripts/check_release_archives.py --output-dir /tmp/parrot-release
 
 Add `--offline` on a machine with the complete Cargo registry cache. The test
 uses two ephemeral loopback listeners and needs no registry credentials.
-The release workspace combines the ten public crates and two forks so Cargo
-can generate their checksums in dependency order. It takes package sources
+The release workspace combines the 39 entries in the ordered `MANIFESTS` plan,
+including the two forks, so Cargo can generate their checksums in dependency
+order. It takes package sources
 from the Git commit, records the commit and release lock digest in
 `source.json`, and keeps the repository's native Tokio patch out of the public
 build. For native plugin applications see [Tokio patch distribution](../../TOKIO_PATCH.md).
@@ -57,6 +58,29 @@ without rewriting the state, and allow the new voter to restart.
 The installation receipt records the target, profile and executable digests.
 No package is uploaded. Downloads from the public registry, native plugin
 unload and release signing require separate checks.
+
+## Read-only registry preflight
+
+After the rehearsal, run this command at the same commit. It requires network
+access to the public crates.io API and needs no registry token.
+
+```sh
+python3 -B scripts/publish_crates.py --verified-dir /tmp/parrot-release --preflight
+```
+
+The command checks local archive digests, commit, release lock and CycloneDX
+inventory before issuing any registry requests. It prints JSON with a row
+per package in release order. Only an HTTP 404 counts as `missing`. An
+existing, active version with identical bytes is `matched`. A `conflict`
+requires version review, including generated locks and downstream packages.
+A `yanked` version cannot be reused. An `error` means the lookup could not
+establish identity or availability. Recheck those rows before proceeding.
+
+Exit code 0 means all rows are matched or missing. Conflicts, withdrawals
+and lookup errors produce a full report and exit code 1. A local verification
+failure stops before the report. This snapshot grants no publication authority.
+The separate `--publish` command requires `--native-dir` and a registry token,
+revalidates all evidence and queries the registry again before uploading.
 
 ## Native release evidence
 

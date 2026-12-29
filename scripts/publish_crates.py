@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Publish only after the separate archive job succeeds."""
+"""Inspect candidate versions or publish after archive and native verification."""
 import argparse
+from collections import Counter
+from contextlib import contextmanager
 import email.utils
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -27,29 +30,41 @@ def verify_inventory(verified, versions, hashes, source):
                 inventory(folders, hashes, (source / 'Cargo.lock').read_text()), 'release inventory mismatch')
 
 
-def published(name, version, checksum):
+def registry_version(name, version):
     url = f'https://crates.io/api/v1/crates/{name}/{version}'
     request = urllib.request.Request(url, headers={'User-Agent': 'parrot-forest-release'})
     for attempt in range(4):
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 require(response.status == 200, f'{name}: unexpected registry response')
-                record = json.load(response)['version']
-            require(record['crate'] == name and record['num'] == version and record['yanked'] is False,
-                    f'{name} {version}: invalid or yanked version')
-            require(record['checksum'] == checksum,
-                    f'{name} {version}: archive checksum differs, review the version before publishing')
-            return True
+                data = json.load(response)
+            record = data.get('version') if isinstance(data, dict) else None
+            require(isinstance(record, dict) and record.get('crate') == name and record.get('num') == version
+                    and isinstance(record.get('yanked'), bool) and isinstance(record.get('checksum'), str)
+                    and re.fullmatch('[0-9a-f]{64}', record['checksum']),
+                    f'{name} {version}: invalid registry record')
+            return record
         except urllib.error.HTTPError as error:
             if error.code == 404:
-                return False
+                return None
             if error.code != 429 or attempt == 3:
                 raise
             delay = error.headers.get('Retry-After', '')
             time.sleep(min(int(delay), 620) if delay.isdigit() else 60 * (attempt + 1))
 
 
-def publish(verified, native):
+def published(name, version, checksum):
+    record = registry_version(name, version)
+    if record is None:
+        return False
+    require(not record['yanked'], f'{name} {version}: yanked version')
+    require(record['checksum'] == checksum,
+            f'{name} {version}: archive checksum differs, review the version before publishing')
+    return True
+
+
+@contextmanager
+def verified_archives(verified):
     versions = release_plan()
     hashes = json.loads((verified / 'checksums.json').read_bytes())
     require(set(hashes) == {f'{n}-{v}.crate' for n, v in versions.items()}, 'unexpected archive list')
@@ -64,6 +79,41 @@ def publish(verified, native):
         expected = json.loads((verified / 'source.json').read_bytes())
         require(prepare_source(source, env) == expected, 'release commit or lockfile changed')
         verify_inventory(verified, versions, hashes, source)
+        yield versions, hashes, source, env, expected
+
+
+def preflight(verified):
+    """Read-only snapshot. Never use this report as authority to publish."""
+    with verified_archives(verified) as (versions, hashes, _, _, provenance):
+        rows = []
+        for name, version in versions.items():
+            checksum = hashes[f'{name}-{version}.crate']
+            row = dict(name=name, version=version, archive_sha256=checksum)
+            rows.append(row)
+            try:
+                record = registry_version(name, version)
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                row.update(status='error', error=type(error).__name__)
+                if isinstance(error, urllib.error.HTTPError):
+                    row['http_status'] = error.code
+                continue
+            if record is None:
+                row['status'] = 'missing'
+            else:
+                row['registry_sha256'] = record['checksum']
+                if record['yanked']:
+                    row['status'] = 'yanked'
+                elif record['checksum'] != checksum:
+                    row['status'] = 'conflict'
+                else:
+                    row['status'] = 'matched'
+        counts = Counter(row['status'] for row in rows)
+        return dict(source=provenance, packages=rows, counts=counts,
+                    blocked=bool(set(counts) - {'matched', 'missing'}))
+
+
+def publish(verified, native):
+    with verified_archives(verified) as (versions, hashes, source, env, _):
         verify_release(verified, native, versions, hashes)
         pending = []
         for name, version in versions.items():
@@ -107,11 +157,26 @@ def upload(source, pending, env):
             raise RuntimeError(f'{name} {version} was not confirmed in the registry')
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--verified-dir', type=Path, required=True)
-    parser.add_argument('--native-dir', type=Path, required=True)
-    parser.add_argument('--publish', required=True, action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('--native-dir', type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--preflight', action='store_true', help='report registry conflicts without uploading')
+    mode.add_argument('--publish', action='store_true')
+    args = parser.parse_args(argv)
+    if args.preflight:
+        if args.native_dir is not None:
+            parser.error('--native-dir is only used with --publish')
+        report = preflight(args.verified_dir)
+        print(json.dumps(report, indent=2))
+        return int(report['blocked'])
+    if args.native_dir is None:
+        parser.error('--publish requires --native-dir')
     require(os.environ.get('CARGO_REGISTRY_TOKEN'), 'missing crates.io token')
     publish(args.verified_dir, args.native_dir)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

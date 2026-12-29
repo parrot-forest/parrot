@@ -450,7 +450,7 @@ class NativeReleaseTests(unittest.TestCase):
 
 class RegistryTests(unittest.TestCase):
     def response(self, **fields):
-        data = dict(crate='sample', num='1.0.0', checksum='expected', yanked=False)
+        data = dict(crate='sample', num='1.0.0', checksum='a' * 64, yanked=False)
         data.update(fields)
         response = io.BytesIO(json.dumps({'version': data}).encode())
         response.status = 200
@@ -458,7 +458,7 @@ class RegistryTests(unittest.TestCase):
 
     def lookup(self, *replies):
         with patch.object(release.urllib.request, 'urlopen', side_effect=replies):
-            return release.published('sample', '1.0.0', 'expected')
+            return release.published('sample', '1.0.0', 'a' * 64)
 
     @staticmethod
     def http(code):
@@ -470,7 +470,8 @@ class RegistryTests(unittest.TestCase):
         for status in [401, 403, 500, 503]:
             with self.subTest(status=status), self.assertRaises(urllib.error.HTTPError):
                 self.lookup(self.http(status))
-        for fields in [dict(yanked=True), dict(crate='other'), dict(num='1.2.0'), dict(checksum='other')]:
+        for fields in [dict(yanked=True), dict(yanked=0), dict(crate='other'), dict(num='1.2.0'),
+                       dict(checksum='b' * 64), dict(checksum='invalid')]:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.lookup(self.response(**fields))
 
@@ -554,6 +555,68 @@ class RegistryTests(unittest.TestCase):
         with patch.object(release, 'published', side_effect=[False, ValueError('conflict')]):
             with self.assertRaisesRegex(ValueError, 'conflict'):
                 release.publish(self.root, self.root / 'native')
+        self.run_cargo.assert_not_called()
+
+    def candidate(self, name, **fields):
+        fields.setdefault('checksum', hashlib.sha256(name.encode()).hexdigest())
+        return self.response(crate=name, num=self.versions[name], **fields)
+
+    def inspect(self, *replies, expected_exit):
+        with patch.object(release.urllib.request, 'urlopen', side_effect=replies) as calls, \
+                patch.object(release, 'upload') as upload, patch('sys.stdout', new_callable=io.StringIO) as out:
+            result = release.main(['--preflight', '--verified-dir', str(self.root)])
+        self.assertEqual(result, expected_exit)
+        self.assertEqual(calls.call_count, len(self.versions))
+        for call in calls.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertFalse(request.has_header('Authorization'))
+        self.native.assert_not_called()
+        upload.assert_not_called()
+        self.run_cargo.assert_not_called()
+        report = json.loads(out.getvalue())
+        self.assertEqual(report['source'], self.source)
+        self.assertEqual([row['name'] for row in report['packages']], list(self.versions))
+        self.assertEqual(report['blocked'], bool(expected_exit))
+        return report
+
+    def test_preflight_does_not_require_token_or_publish(self):
+        with patch.dict(os.environ, {}, clear=True):
+            report = self.inspect(self.candidate('parrot-api'), self.http(404), expected_exit=0)
+        self.inventory.assert_called_once()
+        self.assertEqual(report['counts'], {'matched': 1, 'missing': 1})
+        row = report['packages'][0]
+        self.assertEqual(row['archive_sha256'], row['registry_sha256'])
+
+    def test_preflight_reports_every_conflict_with_credentials_present(self):
+        report = self.inspect(self.candidate('parrot-api', checksum='0' * 64),
+                              self.candidate('parrot-actor', yanked=True), expected_exit=1)
+        self.assertEqual(report['counts'], {'conflict': 1, 'yanked': 1})
+        self.assertEqual(report['packages'][0]['registry_sha256'], '0' * 64)
+
+    def test_preflight_keeps_registry_errors_distinct_from_missing(self):
+        for failure in [self.http(503), TimeoutError(), self.candidate('parrot-actor'),
+                        self.candidate('parrot-api', checksum=None), self.candidate('parrot-api', yanked=0)]:
+            with self.subTest(failure=failure):
+                report = self.inspect(failure, self.http(404), expected_exit=1)
+                self.assertEqual(report['counts'], {'error': 1, 'missing': 1})
+                if isinstance(failure, urllib.error.HTTPError):
+                    self.assertEqual(report['packages'][0]['http_status'], 503)
+
+    def test_preflight_rejects_invalid_inventory_before_lookup(self):
+        self.inventory.side_effect = ValueError('inventory mismatch')
+        with patch.object(release.urllib.request, 'urlopen') as lookup, self.assertRaisesRegex(ValueError, 'inventory'):
+            release.preflight(self.root)
+        lookup.assert_not_called()
+
+    def test_preflight_and_publish_are_disjoint(self):
+        for options in [['--preflight', '--publish'], ['--publish'], ['--preflight', '--native-dir', '.'],
+                        ['--pub', '--native-dir', '.']]:
+            with self.subTest(options=options), patch('sys.stderr', new_callable=io.StringIO), \
+                    self.assertRaises(SystemExit) as exc:
+                release.main(['--verified-dir', str(self.root), *options])
+            self.assertEqual(exc.exception.code, 2)
+        self.prepare.assert_not_called()
         self.run_cargo.assert_not_called()
 
     def test_local_archive_change_stops_all_uploads(self):
