@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 use parrot_orchestration_core::{
-    MediaReference, MediaValue, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue,
+    MediaReference, MediaValue, NodeContext, NodeOutcome, NodeSpec, OrchestrationValue, ValueLimits,
 };
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor};
 use parrot_scheme::{
@@ -611,6 +611,17 @@ fn generation_exhausted() -> NodeError {
 /// values as `(media (type ...) (uri ...) (bytes ...) (metadata ...))` so no
 /// information is silently collapsed into a JSON string.
 pub fn to_datum(value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError> {
+    validate_native(value)?;
+    to_datum_inner(value)
+}
+
+fn validate_native(value: &OrchestrationValue) -> Result<(), SchemeAdapterError> {
+    value
+        .validate(ValueLimits::default())
+        .map_err(|e| SchemeAdapterError::Conversion(e.to_string()))
+}
+
+fn to_datum_inner(value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError> {
     Ok(match value {
         OrchestrationValue::Null => Datum::Symbol("null".into()),
         OrchestrationValue::Bool(value) => Datum::Boolean(*value),
@@ -624,14 +635,17 @@ pub fn to_datum(value: &OrchestrationValue) -> Result<Datum, SchemeAdapterError>
         OrchestrationValue::Text(value) => Datum::String(value.clone()),
         OrchestrationValue::Bytes(value) => Datum::Bytevector(value.clone()),
         OrchestrationValue::List(values) => Datum::List(
-            values.iter().map(to_datum).collect::<Result<Vec<_>, _>>()?,
+            values
+                .iter()
+                .map(to_datum_inner)
+                .collect::<Result<Vec<_>, _>>()?,
             None,
         ),
         OrchestrationValue::Map(values) => {
             let mut items = vec![Datum::Symbol("map".into())];
             for (key, value) in values {
                 items.push(Datum::List(
-                    vec![Datum::String(key.clone()), to_datum(value)?],
+                    vec![Datum::String(key.clone()), to_datum_inner(value)?],
                     None,
                 ));
             }
@@ -766,7 +780,31 @@ pub fn decode_wire_datum(
 }
 
 /// Project to native orchestration values without approximating exact numbers.
+/// Symbols and strings share a map key namespace. Repeated names are ambiguous.
 pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterError> {
+    let limits = ValueLimits::default();
+    let mut remaining = limits.max_nodes;
+    let projected = from_datum_inner(value, limits.max_depth, &mut remaining)?;
+    validate_native(&projected)?;
+    Ok(projected)
+}
+
+fn from_datum_inner(
+    value: &Datum,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<OrchestrationValue, SchemeAdapterError> {
+    // Bound descent before allocating the native tree. Map tags and media
+    // fields describe one native value, not additional orchestration nodes.
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| SchemeAdapterError::Conversion("native node limit".into()))?;
+    let mut child = |item: &Datum| {
+        let next = depth
+            .checked_sub(1)
+            .ok_or_else(|| SchemeAdapterError::Conversion("native depth limit".into()))?;
+        from_datum_inner(item, next, remaining)
+    };
     match value {
         Datum::Boolean(value) => Ok(OrchestrationValue::Bool(*value)),
         Datum::Number(Number::Exact(value)) if value.is_integer() => i64::try_from(value.numer())
@@ -800,7 +838,11 @@ pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterErro
                         "map key must be text".into(),
                     ));
                 };
-                map.insert(key.clone(), from_datum(&pair[1])?);
+                let std::collections::btree_map::Entry::Vacant(entry) = map.entry(key.clone())
+                else {
+                    return Err(SchemeAdapterError::Conversion("duplicate map key".into()));
+                };
+                entry.insert(child(&pair[1])?);
             }
             Ok(OrchestrationValue::Map(map))
         }
@@ -810,6 +852,7 @@ pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterErro
             let mut bytes = None;
             let mut reference = None;
             let mut metadata = BTreeMap::new();
+            let mut fields = std::collections::BTreeSet::new();
             for field in &values[1..] {
                 let Datum::List(pair, None) = field else {
                     return Err(SchemeAdapterError::Conversion("invalid media field".into()));
@@ -824,6 +867,11 @@ pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterErro
                         "media field name must be a symbol".into(),
                     ));
                 };
+                if !fields.insert(name.as_str()) {
+                    return Err(SchemeAdapterError::Conversion(
+                        "duplicate media field".into(),
+                    ));
+                }
                 match name.as_str() {
                     "type" => {
                         if let Datum::String(value) = &pair[1] {
@@ -905,7 +953,11 @@ pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterErro
                                     "media metadata value must be text".into(),
                                 ));
                             };
-                            metadata.insert(key.clone(), value.clone());
+                            if metadata.insert(key.clone(), value.clone()).is_some() {
+                                return Err(SchemeAdapterError::Conversion(
+                                    "duplicate media metadata key".into(),
+                                ));
+                            }
                         }
                     }
                     _ => return Err(SchemeAdapterError::Conversion("unknown media field".into())),
@@ -931,7 +983,7 @@ pub fn from_datum(value: &Datum) -> Result<OrchestrationValue, SchemeAdapterErro
             }))
         }
         Datum::List(values, None) => Ok(OrchestrationValue::List(
-            values.iter().map(from_datum).collect::<Result<_, _>>()?,
+            values.iter().map(child).collect::<Result<_, _>>()?,
         )),
         _ => Err(SchemeAdapterError::Conversion(
             "unsupported Scheme datum".into(),

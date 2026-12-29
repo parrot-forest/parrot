@@ -206,12 +206,10 @@ impl SchemaValidator for SchemeSchema {
 
     fn validate(&self, value: &OrchestrationValue) -> Result<(), SchemaError> {
         // Per-field checks cannot bound the aggregate wire representation.
-        if value.validate(Default::default()).is_ok()
-            && to_datum(value).is_ok_and(|datum| {
-                parrot_scheme::render_portable_sexpr(&datum).is_ok()
-                    && accepts(&self.shape, value, &datum)
-            })
-        {
+        if to_datum(value).is_ok_and(|datum| {
+            parrot_scheme::render_portable_sexpr(&datum).is_ok()
+                && accepts(&self.shape, value, &datum)
+        }) {
             Ok(())
         } else {
             Err(SchemaError::InvalidValue {
