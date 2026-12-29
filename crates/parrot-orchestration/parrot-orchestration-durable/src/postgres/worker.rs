@@ -140,6 +140,7 @@ impl PostgresWorkerQueue {
             // Later row locks can outlive earlier claims. Roll back the entire
             // batch before publishing any owner or advancing the fair cursor.
             // Policy rows remain locked, but grants can expire while we wait.
+            let sampled = std::time::Instant::now();
             let now = clock(&mut tx).await? as u64;
             if stop.is_some_and(CancellationHandle::is_cancelled)
                 || batch
@@ -150,6 +151,14 @@ impl PostgresWorkerQueue {
                 return Ok(vec![]);
             }
             commit(tx, &d.worker_id).await?;
+            let confirmed = confirmation_time(sampled, now);
+            if batch.iter().any(|item| {
+                item.lease_expires_unix_ms <= confirmed || !Self::grants_valid(item, confirmed)
+            }) {
+                // Ownership was committed. Do not expose a partial batch or
+                // automatically retry a potentially non-repeatable operation.
+                return Err(WorkerError::OutcomeUnknown(d.worker_id.clone()));
+            }
         }
         Ok(batch)
     }
@@ -203,10 +212,12 @@ impl WorkerQueue for PostgresWorkerQueue {
         if self.cancel_pending(&mut tx, &item).await? {
             return Err(WorkerError::StaleWorker);
         }
-        let expires: i64 = sqlx::query_scalar(
+        let sampled = std::time::Instant::now();
+        let (expires, stamp): (i64, i64) = sqlx::query_as(
             "update orchestration_work set expires=least(deadline,greatest(expires,$4))
            where application_id=$1 and runtime_id=$2 and work_id=$3
-             and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint returning expires",
+             and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint
+             returning expires, floor(extract(epoch from clock_timestamp())*1000)::bigint",
         )
         .bind(&self.app)
         .bind(&self.runtime)
@@ -214,8 +225,13 @@ impl WorkerQueue for PostgresWorkerQueue {
         .bind(now + integer(ttl.min(self.policy.lease_ms.into()))?)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(store)?.ok_or(WorkerError::StaleWorker)?;
+        .map_err(store)?
+        .ok_or(WorkerError::StaleWorker)?;
         commit(tx, id).await?;
+        let confirmed = confirmation_time(sampled, stamp as u64);
+        if expires as u64 <= confirmed || !Self::grants_valid(&item, confirmed) {
+            return Err(WorkerError::StaleWorker);
+        }
         item.fencing_token = token;
         item.lease_expires_unix_ms = expires as u64;
         Ok(item)
@@ -485,6 +501,13 @@ async fn clock(tx: &mut Tx<'_>) -> Result<i64> {
         .fetch_one(&mut **tx)
         .await
         .map_err(store)
+}
+
+// Charge the full SQL round trip and commit delay against the database
+// timestamp. The worker's wall clock need not agree with PostgreSQL.
+fn confirmation_time(sampled: std::time::Instant, database_ms: u64) -> u64 {
+    let elapsed = sampled.elapsed().as_nanos().div_ceil(1_000_000);
+    database_ms.saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX))
 }
 
 impl PostgresWorkerQueue {
@@ -957,7 +980,7 @@ impl PostgresWorkerQueue {
             }
             return Err(reject("worker stopped before execution"));
         }
-        let now = match self.authorize(&mut tx, item).await {
+        match self.authorize(&mut tx, item).await {
             Err(e @ WorkerError::Rejected(_)) if !row.get::<bool, _>("started") => {
                 self.reject_unadmitted(&mut tx, item, false).await?;
                 commit(tx, &item.work_id).await?;
@@ -975,13 +998,17 @@ impl PostgresWorkerQueue {
             commit(tx, &item.work_id).await?;
             return Ok(None);
         }
-        let rows=sqlx::query("update orchestration_work set started=true where application_id=$1 and runtime_id=$2
-            and work_id=$3 and not started and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint")
-            .bind(&self.app).bind(&self.runtime).bind(&item.work_id).execute(&mut *tx).await.map_err(store)?.rows_affected();
-        if rows != 1 {
+        let sampled = std::time::Instant::now();
+        let stamp: i64 = sqlx::query_scalar("update orchestration_work set started=true where application_id=$1 and runtime_id=$2
+            and work_id=$3 and not started and expires>floor(extract(epoch from clock_timestamp())*1000)::bigint
+            returning floor(extract(epoch from clock_timestamp())*1000)::bigint")
+            .bind(&self.app).bind(&self.runtime).bind(&item.work_id)
+            .fetch_optional(&mut *tx).await.map_err(store)?.ok_or(WorkerError::StaleWorker)?;
+        commit(tx, &item.work_id).await?;
+        let now = confirmation_time(sampled, stamp as u64);
+        if item.lease_expires_unix_ms <= now || !Self::grants_valid(item, now) {
             return Err(WorkerError::StaleWorker);
         }
-        commit(tx, &item.work_id).await?;
         let started = tokio::time::Instant::now();
         let ttl = u64::from(self.policy.lease_ms);
         let tick = Duration::from_millis((ttl / 3).max(1));
@@ -993,7 +1020,7 @@ impl PostgresWorkerQueue {
         let duration = item
             .context
             .deadline_unix_ms
-            .map(|d| d.saturating_sub(now as u64))
+            .map(|d| d.saturating_sub(now))
             .unwrap_or(remaining)
             .min(remaining)
             .min(item.node.timeout_ms.unwrap_or(u64::MAX));

@@ -1360,6 +1360,96 @@ async fn worker_batch_rechecks_grant_before_returning_payment() {
     blocked_batch(BatchExpiry::Grant).await;
 }
 
+// The deferred trigger and the queue rows are private to this one connection.
+// Other tests use the normal tables and never see the artificial delay.
+async fn delayed_worker() -> Option<(PostgresAtomicDurableStore, PostgresWorkerQueue)> {
+    let base = store().await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url()?)
+        .await
+        .unwrap();
+    sqlx::query("create temp table orchestration_work (like orchestration_work including all)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = PostgresAtomicDurableStore::new(pool, base.namespace().clone());
+    let q = queue(&db, 300).await;
+    q.enqueue(&item(&db, "a", "delayed", None).await, &route(1))
+        .await
+        .unwrap();
+    Some((db, q))
+}
+
+async fn delay_commit(db: &PostgresAtomicDurableStore) {
+    sqlx::raw_sql("create function pg_temp.delay_worker_commit() returns trigger language plpgsql
+         as $$ begin perform pg_sleep(0.45); return new; end $$;
+         create constraint trigger slow_commit after update on pg_temp.orchestration_work
+         deferrable initially deferred for each row execute function pg_temp.delay_worker_commit();")
+        .execute(db.pool()).await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_commit_delay_prevents_delivery_of_stale_batch() {
+    let Some((db, q)) = delayed_worker().await else {
+        return;
+    };
+    delay_commit(&db).await;
+    let reply = q.poll(&descriptor("late"), 1).await;
+    assert!(
+        matches!(reply, Err(WorkerError::OutcomeUnknown(_))),
+        "stale batch returned"
+    );
+    assert_eq!(
+        q.inspect("a", "delayed").await.unwrap(),
+        WorkDisposition::Ready
+    );
+}
+
+#[tokio::test]
+async fn worker_commit_delay_does_not_confirm_an_expired_renewal() {
+    let Some((db, q)) = delayed_worker().await else {
+        return;
+    };
+    let work = q.poll(&descriptor("late"), 1).await.unwrap().remove(0);
+    delay_commit(&db).await;
+    let reply = q.renew(&work.work_id, work.fencing_token, 300).await;
+    assert!(
+        matches!(reply, Err(WorkerError::StaleWorker)),
+        "expired renewal confirmed"
+    );
+}
+
+#[tokio::test]
+async fn worker_commit_delay_cannot_start_a_stale_executor() {
+    use parrot_orchestration_runtime::{
+        CancellationHandle, DefaultExecutionDispatcher, MemoryNode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some((db, q)) = delayed_worker().await else {
+        return;
+    };
+    let work = q.poll(&descriptor("late"), 1).await.unwrap().remove(0);
+    delay_commit(&db).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let executor = MemoryNode::new(move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(OrchestrationValue::Null)
+    });
+    let reply = q
+        .execute_claim(
+            "late",
+            &work,
+            Arc::new(executor),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "stale executor invoked");
+    assert!(matches!(reply, Err(WorkerError::StaleWorker)));
+}
+
 #[tokio::test]
 async fn revoked_claim_cannot_renew_or_commit_new_results() {
     let Some(base) = store().await else { return };
