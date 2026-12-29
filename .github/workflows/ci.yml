@@ -1121,6 +1121,7 @@ jobs:
           python3 tools/orchestration_postgres_failover.py --lost-ack --cycles 3
           python3 -B tools/orchestration_actor_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only
+          python3 -B tools/orchestration_scheme_failover.py --local-only --interrupt-commit
       - name: Check PostgreSQL durable contracts with strict Clippy
         env:
           CARGO_INCREMENTAL: '0'

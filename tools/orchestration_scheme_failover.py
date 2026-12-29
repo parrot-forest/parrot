@@ -9,22 +9,28 @@ import subprocess
 import tempfile
 
 from orchestration_agent_failover import connect, failover_with_probe, promote_after_stop, replica
-from orchestration_handoff import ENDPOINT, LEDGER, SCHEME, SETTLEMENT_CASES, build, scheme_dispatch, service
+from orchestration_handoff import (ENDPOINT, LEDGER, PARTITION_CASES, SCHEME, SETTLEMENT_CASES,
+                                   build, scheme_dispatch, service)
 from orchestration_postgres_failover import build as build_pg, instance, sql, wait_until
 from orchestration_postgres_handoff import URL, remote
+from orchestration_scheme_commit import cycle as interrupt_cycle
 
 SNAPSHOT = """select jsonb_agg(to_jsonb(e) order by run_id,sequence)
               from orchestration_events e"""
+RECONCILE = ("exit", "business-after", "journal-before")
 
 
 def verify(raw, fault, final=False):
     rows = json.loads(raw)
     versions = {}
     seen = set()
-    expected = 1 if fault == "claim-ack" or (fault == "exit" and not final) else 2
+    pending = fault in ("claim-ack", "business-before")
+    expected = 1 if pending or (fault in RECONCILE and not final) else 2
     counts = {"ready": 2, "scheme-route": 1, "scheme-dispatch": 1, "scheme-continuation": expected}
-    if fault != "claim-ack":
+    if not pending:
         counts["effect"] = 1
+    if fault.startswith("journal-"):
+        counts["lost"] = 1
     for row in rows:
         if (row["application_id"], row["runtime_id"], row["tenant_id"]) != (
                 "scheme-consumer", "runtime-a", "tenant-a"):
@@ -56,7 +62,7 @@ def check_recovery(before, after, fault):
     current = json.loads(after)
     if any(row not in current for row in json.loads(before)):
         raise RuntimeError("recovery modified an existing event")
-    if fault != "exit" and previous != final:
+    if fault not in RECONCILE and previous != final:
         raise RuntimeError("recovery wrote an unexpected event")
     return final
 
@@ -85,6 +91,8 @@ def cycle(args, index):
         db = {**env, "PGHOST": tmp, "PGUSER": "fixture", "PGDATABASE": "postgres"}
         connect(db, 55433)
         with instance(db, "primary", 55433) as primary, standby(args, db) as (link, promote):
+            if args.interrupt_commit:
+                return interrupt_cycle(args, env, root, index, db, primary, link, promote, check_recovery)
             before = None
             info = {"primary": sql(db, 55433, "show server_version")}
 
@@ -120,6 +128,8 @@ def cycle(args, index):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--interrupt-commit", action="store_true",
+                        help="stop a primary during an actual ledger or journal COMMIT")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--image")
@@ -145,7 +155,8 @@ def main():
     metadata.update(server_binary=hashlib.sha256(args.server.read_bytes()).hexdigest(),
                     local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest())
     print(json.dumps(metadata), flush=True)
-    for i in range(len(SETTLEMENT_CASES) * (1 if args.local_only else 2)):
+    cases = PARTITION_CASES if args.interrupt_commit else SETTLEMENT_CASES
+    for i in range(len(cases) * (1 if args.local_only else 2)):
         print(json.dumps(dict(cycle=i + 1, **cycle(args, i))), flush=True)
 
 

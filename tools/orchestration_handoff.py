@@ -142,9 +142,9 @@ def scheme(args, env, root, index):
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
 
 
-def scheme_dispatch(args, env, root, index, backend=None):
+def scheme_dispatch(args, env, root, index, backend=None, interrupt=None):
     isolated = args.case == "scheme-partition"
-    cases = SETTLEMENT_CASES if backend else PARTITION_CASES if isolated else DISPATCH_CASES
+    cases = PARTITION_CASES if isolated or interrupt else SETTLEMENT_CASES if backend else DISPATCH_CASES
     fault = cases[index % len(cases)]
     group = index // len(cases)
     order = 1 + group % 2 if isolated or backend else group % 3
@@ -152,7 +152,9 @@ def scheme_dispatch(args, env, root, index, backend=None):
     sites = {"a": first_remote, "b": not first_remote} if not args.local_only else {"a": False, "b": False}
     config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
     target, _, boundary = fault.partition("-")
-    crash = not isolated and fault in PARTITION_CASES
+    crash = not isolated and not interrupt and fault in PARTITION_CASES
+    if interrupt:
+        config["PARROT_SCHEME_PG_COMMIT"] = "1"
     status = {"before": 87, "after": 88}[boundary] if crash else None
     if order:
         config["PARROT_SCHEME_DISPATCH_ORDERED"] = "1"
@@ -184,6 +186,11 @@ def scheme_dispatch(args, env, root, index, backend=None):
         check_result(result, f"DISPATCH_FINISHED {role}")
         won = lines.count(f"DISPATCH_WIN {role}")
         lost = lines.count(f"DISPATCH_LOST {role}")
+        if interrupt:
+            markers = [line for line in lines if line.startswith("DISPATCH_COMMIT_UNKNOWN ")]
+            expected = "0" if target == "business" else "1"
+            if markers != ([f"DISPATCH_COMMIT_UNKNOWN {expected}"] if won else []):
+                raise RuntimeError(f"missing PostgreSQL Unknown outcome: {result.stdout}")
         if won + lost != 1 or (fault == "exit" and won):
             raise RuntimeError(f"unexpected claim result: {result.stdout}")
         return bool(won)
@@ -204,7 +211,10 @@ def scheme_dispatch(args, env, root, index, backend=None):
         check_result(invoke(args, env, endpoints, {**config, ROLE: "init"}, DISPATCH, first_remote),
                      "DISPATCH_FINISHED init")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            wins = list(pool.map(compete, sites))
+            tasks = [pool.submit(compete, role) for role in sites]
+            if interrupt:
+                interrupt()
+            wins = [task.result() for task in tasks]
         if sum(wins) != 1:
             raise RuntimeError(f"expected one successful claim, got {wins}")
         winner = "a" if wins[0] else "b"

@@ -1,13 +1,33 @@
 //! Two trusted hosts share a journal. A second service records business calls.
 use super::*;
 use parrot_orchestration_core::{EventKind, OrchestrationEvent};
+use parrot_orchestration_durable::service::DurableServiceError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const CASE: &str = "durable::federation::live::restart::dispatch::dispatch_once_across_services";
 const LEDGER: &str = "PARROT_SCHEME_DISPATCH_LEDGER";
 const FAULT: &str = "PARROT_SCHEME_DISPATCH_FAULT";
+const PG_COMMIT: &str = "PARROT_SCHEME_PG_COMMIT";
 const EXIT: i32 = 86;
 type Events = DurableServiceClient<TcpDurableServiceTransport>;
+
+fn confirm_unknown(operation_id: &str, expected: &str, sequence: u64) {
+    let raw = operation_id.strip_prefix("postgres:v1:").unwrap();
+    let identity: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        identity,
+        serde_json::json!([
+            "scheme-consumer",
+            "runtime-a",
+            "tenant-a",
+            "",
+            "append",
+            expected,
+            sequence
+        ])
+    );
+    println!("DISPATCH_COMMIT_UNKNOWN {sequence}");
+}
 
 fn events(endpoint: &str) -> Events {
     DurableServiceClient::new(
@@ -83,9 +103,23 @@ impl DurableServiceTransport for Contender {
             .await
             .expect("other dispatcher did not reach the claim");
         }
+        let check_commit = match &request.operation {
+            DurableServiceOperation::EventAppendBatchIf { run_id, .. }
+                if terminal && std::env::var_os(PG_COMMIT).is_some() =>
+            {
+                Some(run_id.clone())
+            }
+            _ => None,
+        };
         let reply = TcpDurableServiceTransport::new(&self.endpoint)
             .call(request)
             .await?;
+        if let Some(stream) = check_commit {
+            let Err(DurableServiceError::Unknown { operation_id, .. }) = &reply.result else {
+                panic!("missing interrupted journal commit: {reply:?}");
+            };
+            confirm_unknown(operation_id, &stream, 1);
+        }
         if reply.result.is_ok() {
             if claim {
                 assert!(!self.won.swap(true, Ordering::SeqCst));
@@ -128,10 +162,12 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
             ));
             let written = ledger.append(receipt).await;
             if fault.starts_with("business-") {
-                assert!(
-                    matches!(written, Err(DurableError::Unknown { .. })),
-                    "{written:?}"
-                );
+                let Err(DurableError::Unknown { operation_id, .. }) = &written else {
+                    panic!("unexpected ledger result: {written:?}");
+                };
+                if std::env::var_os(PG_COMMIT).is_some() {
+                    confirm_unknown(operation_id, "effect", 0);
+                }
                 return Err(Error::OutcomeUnknown {
                     operation_id: settlement.pending.operation_id,
                     reason: "ledger connection closed".into(),
