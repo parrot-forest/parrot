@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from urllib.parse import quote
 
-from orchestration_handoff import ACTOR, actor_receipt, build, service
+from orchestration_handoff import ACTOR, ACTOR_CASES, ACTOR_TELLS, actor_receipt, build, service
 from orchestration_postgres_failover import build as build_postgres, instance, sql, wait_until
 from orchestration_postgres_handoff import remote
 
@@ -29,11 +29,13 @@ def verify_state(raw, resolved):
     if any((r["application_id"], r["runtime_id"], r["tenant_id"]) !=
            ("actor-federation", "remote-runtime", "tenant-a") for r in rows.values()):
         raise RuntimeError("unexpected namespace")
-    expected = {"lost-reply": 5, "partial-success": 5, "partial-cancel": 4, "partial-failed": 4}
-    version = expected[main] if resolved else 3
+    if main not in ACTOR_CASES:
+        raise RuntimeError("unexpected actor operation")
+    completed = main in ACTOR_TELLS or main == "partial-success"
+    version = (5 if completed else 4) if resolved else 3
     if rows[main]["checkpoint_version"] != version:
         raise RuntimeError("runtime checkpoint revision changed")
-    if main == "lost-reply":
+    if main in ACTOR_TELLS:
         key, = [k for k in rows if k.startswith("actor-tell-v1-")]
         revisions = {key: 3 if resolved else 2}
     else:
@@ -49,7 +51,7 @@ def verify_state(raw, resolved):
         if (row["checkpoint_version"], row["fencing_token"]) != (revision, revision):
             raise RuntimeError("operation or consumption cursor regressed")
     events = [e for e in data["events"] if e["run_id"] == key]
-    count = revisions[key] - int(main != "lost-reply")
+    count = revisions[key] - int(main not in ACTOR_TELLS)
     if len(events) != count or len({e["event_id"] for e in events}) != count:
         raise RuntimeError("lost or duplicated business events")
     return {"checkpoint": version, "business_events": count,
@@ -57,9 +59,9 @@ def verify_state(raw, resolved):
 
 
 def cycle(args, env, index):
-    # Each matrix covers four business decisions and both promotion windows.
+    # Every business case runs on both sides of promotion.
     width = 1 if args.local_only else 2
-    after = (index // (4 * width)) % 2 == 1
+    after = index >= len(ACTOR_CASES) * width
     case_index = index * 2 if args.local_only else index
     stage = "verify" if after else "restart"
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="parrot-actor-ha-") as tmp:
@@ -128,7 +130,7 @@ def main():
                     postgres=subprocess.check_output(["pg_ctl", "--version"], text=True).strip())
     print(json.dumps(metadata), flush=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
-    for index in range(8 if args.local_only else 16):
+    for index in range(len(ACTOR_CASES) * (2 if args.local_only else 4)):
         print(json.dumps(dict(cycle=index + 1, **cycle(args, env, index))), flush=True)
 
 

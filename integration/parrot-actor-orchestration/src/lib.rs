@@ -19,10 +19,10 @@ mod tests {
         FileAtomicDurableStore, FileDurableServiceStore,
     };
     use parrot_orchestration_parrot_adapter::{
-        ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse, ActorStreamCommand,
-        ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamJournal, ActorStreamServer,
-        ActorTellJournal, ActorTellOutcome, ActorTellReceipt, ChannelStreamSink, StreamChunk,
-        StreamSink, StreamSinkError,
+        ActorCancelRequest, ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
+        ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamJournal,
+        ActorStreamServer, ActorTellJournal, ActorTellOutcome, ActorTellReceipt, ChannelStreamSink,
+        StreamChunk, StreamSink, StreamSinkError,
     };
     use parrot_orchestration_parrot_adapter::{
         ActorStreamManifest, ActorStreamOutcome, ActorStreamReceipt, ActorStreamRecovery,
@@ -181,6 +181,11 @@ mod tests {
                 if request.run_id == "lost-reply" {
                     std::process::exit(72);
                 }
+                if request.run_id == "tell-timeout" {
+                    // No transport reply. Only a matching cancellation can end this process.
+                    fs::write(self.ledger.with_extension("waiting"), request.operation_id).unwrap();
+                    return std::future::pending().await;
+                }
                 claim.settle(&receipt).await.unwrap();
                 return Ok(ActorNodeResponse {
                     output: OrchestrationValue::Null,
@@ -230,6 +235,24 @@ mod tests {
 
         fn deliver<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
             Box::pin(async move {
+                if message.is::<ActorCancelRequest>() {
+                    let cancel = message.downcast::<ActorCancelRequest>().unwrap();
+                    if cancel.operation_id.starts_with("direct-timeout") {
+                        assert_eq!(cancel.reason, "actor exchange timed out");
+                        fs::write(self.ledger.with_extension("cancelled"), cancel.operation_id)
+                            .unwrap();
+                        return Ok(());
+                    }
+                    let path = self.ledger.with_extension("waiting");
+                    if path.exists() {
+                        assert_eq!(fs::read_to_string(path).unwrap(), cancel.operation_id);
+                        assert_eq!(cancel.reason, "actor exchange timed out");
+                        fs::write(self.ledger.with_extension("cancelled"), cancel.operation_id)
+                            .unwrap();
+                        std::process::exit(74);
+                    }
+                    return Ok(());
+                }
                 if message.is::<ActorStreamCommand>() {
                     self.stream(*message.downcast().unwrap()).await;
                     return Ok(());
@@ -237,6 +260,20 @@ mod tests {
                 let request = message.downcast::<ActorNodeRequest>().map_err(|_| {
                     ActorError::MessageHandlingError("unexpected ActorNodeRequest".into())
                 })?;
+                if matches!(
+                    request.run_id.as_str(),
+                    "direct-timeout" | "direct-timeout-detail"
+                ) {
+                    assert!(
+                        self.record(&request.operation_id).unwrap(),
+                        "duplicate dispatch"
+                    );
+                    return Err(if request.run_id == "direct-timeout" {
+                        ActorError::Timeout
+                    } else {
+                        ActorError::TimeoutDetail("ack expired".into())
+                    });
+                }
                 let _ = self.handle(*request).await?;
                 Ok(())
             })
@@ -260,6 +297,61 @@ mod tests {
 
         fn as_any(&self) -> &dyn Any {
             self
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_tell_timeout_cancels_the_original_operation_without_redispatch() {
+        use parrot_orchestration_runtime::{
+            CheckpointStatus, CheckpointStore, RunContextOverrides, RuntimeError,
+        };
+        for run in ["direct-timeout", "direct-timeout-detail"] {
+            let root = tempfile::tempdir().unwrap();
+            let ledger = root.path().join("ledger");
+            let target = DurableService {
+                ledger: ledger.clone(),
+                streams: ActorStreamServer::new(
+                    std::num::NonZeroUsize::MIN,
+                    Duration::from_secs(5),
+                ),
+            };
+            let engine = runtime(Arc::new(
+                ActorNodeAdapter::new(Box::new(target)).with_tell(),
+            ));
+            let store = Arc::new(FileAtomicDurableStore::new(root.path().join("store")));
+            let result = engine
+                .run_with_cancel_and_budget_context_and_checkpoint(
+                    run,
+                    OrchestrationValue::text("charge"),
+                    &CancellationHandle::new(),
+                    false,
+                    parrot_orchestration_core::BudgetSnapshot::new(20, 60_000),
+                    RunContextOverrides {
+                        tenant_id: "tenant-a".into(),
+                        ..Default::default()
+                    },
+                    store.clone(),
+                )
+                .await;
+            let cp = store.load(run).await.unwrap().unwrap();
+            assert!(
+                matches!(cp.status, CheckpointStatus::Unknown { .. }),
+                "{result:?}"
+            );
+            let operation = format!("{run}:{}", cp.active_nodes[0].context.step_id);
+            assert!(
+                matches!(&result, Err(RuntimeError::Unknown { operation_id, .. })
+                if operation_id == &operation),
+                "{result:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(ledger.with_extension("cancelled")).unwrap(),
+                operation
+            );
+            assert_eq!(
+                fs::read_to_string(ledger).unwrap(),
+                format!("{operation}\n")
+            );
         }
     }
 

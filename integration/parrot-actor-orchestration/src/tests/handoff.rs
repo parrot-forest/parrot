@@ -48,10 +48,16 @@ async fn dispatch(store: Arc<Client>, run: &str) {
     let source = source_for(10, endpoint.parse().unwrap(), dir.path()).await;
     let remote = source.remote_ref(&address()).unwrap();
     let sink = Arc::new(Consumer::default());
-    let adapter = if run == "lost-reply" {
-        ActorNodeAdapter::remote_tell(remote)
+    let is_tell = matches!(run, "lost-reply" | "tell-timeout");
+    let adapter = if is_tell {
+        let adapter = ActorNodeAdapter::remote_tell(remote)
             .with_durable_tell(tell(store.clone()))
-            .unwrap()
+            .unwrap();
+        if run == "tell-timeout" {
+            adapter.with_timeout(Duration::from_millis(1000))
+        } else {
+            adapter
+        }
     } else {
         let target = sink.clone();
         ActorNodeAdapter::new(Box::new(remote))
@@ -92,10 +98,14 @@ async fn dispatch(store: Arc<Client>, run: &str) {
         matches!(&result,Err(RuntimeError::Unknown{operation_id,..}) if operation_id==&expected),
         "{result:?}"
     );
-    assert_eq!(
-        sink.chunks.lock().unwrap().len(),
-        usize::from(run != "lost-reply")
-    );
+    assert_eq!(sink.chunks.lock().unwrap().len(), usize::from(!is_tell));
+    if run == "tell-timeout" {
+        assert!(!tell(store.clone())
+            .withdraw_unclaimed(&node(), ctx)
+            .await
+            .unwrap());
+        println!("TIMED_OUT {expected}");
+    }
     assert!(!engine.has_ready_receipt(&cp).await.unwrap());
     println!("STALE_VERSION {}", cp.checkpoint_version);
     source.shutdown().await.unwrap();
@@ -161,7 +171,7 @@ async fn recover(store: Arc<Client>, run: &str) {
     let mut altered = ctx.clone();
     altered.tenant_id.push('x');
     let raw = std::env::var("PARROT_ACTOR_BUSINESS_PROOF").unwrap();
-    let engine = if run == "lost-reply" {
+    let engine = if matches!(run, "lost-reply" | "tell-timeout") {
         let recovery = Arc::new(tell(store.clone()));
         let engine = runtime(recovery.clone());
         let (key, receipt): (String, ActorTellReceipt) = serde_json::from_str(&raw).unwrap();
@@ -222,7 +232,10 @@ async fn recover(store: Arc<Client>, run: &str) {
     assert!(
         matches!(
             (run, &result),
-            ("lost-reply" | "partial-success", Ok(Some(_)))
+            (
+                "lost-reply" | "tell-timeout" | "partial-success",
+                Ok(Some(_))
+            )
         ) || matches!((run,&result),
         ("partial-failed",Err(RuntimeError::NodeFailed{message,..})) if message=="declined")
             || matches!(
@@ -243,7 +256,7 @@ async fn verify(store: Arc<Client>, run: &str) {
     assert!(matches!(
         (run, &current.status),
         (
-            "lost-reply" | "partial-success",
+            "lost-reply" | "tell-timeout" | "partial-success",
             CheckpointStatus::Completed
         ) | ("partial-failed", CheckpointStatus::Failed { .. })
             | ("partial-cancel", CheckpointStatus::Cancelled)

@@ -17,6 +17,8 @@ WORKER = Path(__file__).with_name("orchestration_handoff_worker.py")
 SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
 AUDIT = "integration/parrot-durable-service-orchestration/Cargo.toml"
 ACTOR = "integration/parrot-actor-orchestration/Cargo.toml"
+ACTOR_TELLS = ("lost-reply", "tell-timeout")
+ACTOR_CASES = (*ACTOR_TELLS, "partial-success", "partial-cancel", "partial-failed")
 FSM = "integration/parrot-fsm-process-orchestration/Cargo.toml"
 MCP = "integration/parrot-mcp-orchestration/Cargo.toml"
 TEST = "durable::federation::exact_recovery_after_lost_ack"
@@ -193,8 +195,7 @@ def actor(args, env, root, index):
 
 def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
     """Restart the journal between actor death and offline settlement."""
-    cases = ["lost-reply", "partial-success", "partial-cancel", "partial-failed"]
-    case = cases[(index // 2) % len(cases)]
+    case = ACTOR_CASES[(index // 2) % len(ACTOR_CASES)]
     origin = index % 2 == 0
     cmd = [args.exe, "--exact", "tests::actor_federation_child", "--nocapture"]
     def journal(stage):
@@ -216,7 +217,7 @@ def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
                             away and not local_only, extra, lines)
         return lines
 
-    exit_code = 72 if case == "lost-reply" else 73
+    exit_code = {"lost-reply": 72, "tell-timeout": 74}.get(case, 73)
     with journal("store") as address:
         target = {**env, "PARROT_ACTOR_STORE": address,
                   "PARROT_ACTOR_FEDERATION_READY": str(root / "ready"),
@@ -224,13 +225,18 @@ def actor_receipt(args, env, root, index, *, backend=None, local_only=False):
         with service(cmd, target, root / "actor.log", "ACTOR_READY", exit_code) as actor_address:
             lines = execute("dispatch", address, origin, {"PARROT_ACTOR_ENDPOINT": actor_address})
             stale, = [int(s.split()[1]) for s in lines if s.startswith("STALE_VERSION ")]
+        if case == "tell-timeout":
+            operation, = [s.split(" ", 1)[1] for s in lines if s.startswith("TIMED_OUT ")]
+            if (not operation.startswith(case + ":")
+                    or ledger.with_suffix(".cancelled").read_text() != operation):
+                raise RuntimeError("timeout and remote cancellation identities differ")
 
     # Only synthetic test receipts enter this isolated worker. No actor endpoint
     # is available to recovery or verification, even on the dispatch host.
     path, = [*root.glob("actor-tell-v1-*"), *root.glob("*.receipt")]
     raw = path.read_bytes()
     proof = json.loads(raw)
-    if case == "lost-reply":
+    if case in ACTOR_TELLS:
         proof = [path.name, proof]
     if case == "partial-success":
         with journal("restart") as address:
@@ -319,8 +325,10 @@ def main():
     parser.add_argument("--local-bin", type=Path, help="prebuilt test executable for this case")
     parser.add_argument("--service-bin", type=Path, help="prebuilt durable_service for audit, temporal, FSM or MCP")
     parser.add_argument("--image", required=True)
-    parser.add_argument("--cycles", type=int, default=4)
+    parser.add_argument("--cycles", type=int)
     args = parser.parse_args()
+    if args.cycles is None:
+        args.cycles = 2 * len(ACTOR_CASES) if args.case == "actor-receipt" else 4
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("need a positive cycle count and absolute remote executable path")
     args.uid = remote(args, "id", "-u")
