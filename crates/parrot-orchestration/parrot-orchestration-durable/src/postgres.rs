@@ -36,6 +36,8 @@ mod inbox;
 mod node_queue;
 mod operation_receipts;
 #[cfg(feature = "workflow")]
+pub mod payment;
+#[cfg(feature = "workflow")]
 pub use inbox::PostgresExternalEventInbox;
 #[cfg(all(feature = "receipt-http-core", feature = "workflow"))]
 pub use operation_receipts::HttpExternalReceiptLookup;
