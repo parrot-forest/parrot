@@ -18,6 +18,18 @@ mod service;
 pub use activity::ClaimedActivityStore;
 pub use service::{WorkerServicePolicy, WorkerShutdownReport};
 
+/// A caller may drop the worker future while a downstream task still holds
+/// a clone of its signal. Notify it before dropping the execution future.
+struct CancelOnDrop<'a>(Option<&'a CancellationHandle>);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(signal) = self.0 {
+            signal.cancel();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DispatchPolicy {
     pub capacity: u32,
@@ -1045,6 +1057,7 @@ impl PostgresWorkerQueue {
             );
             let execution = std::panic::AssertUnwindSafe(execution).catch_unwind();
             tokio::pin!(execution);
+            let mut guard = CancelOnDrop(Some(&cancel));
             let timeout = tokio::time::sleep(Duration::from_millis(duration));
             tokio::pin!(timeout);
             let drain = async {
@@ -1054,12 +1067,34 @@ impl PostgresWorkerQueue {
                     tokio::time::sleep(grace).await;
                 }
             };
-            tokio::pin!(drain);
-            loop {
-                tokio::select! {
-                    biased;
-                    _=&mut timeout=>{cancel.cancel();break interrupted()}
-                    response=&mut execution=>break match response {
+            // Keep renewal in the same select. Awaiting SQL inside a selected
+            // branch would stop polling the deadline, drain and executor.
+            let heartbeat = async {
+                let initial_window = item.lease_expires_unix_ms - now;
+                let mut delay = tick.min(Duration::from_millis((initial_window / 3).max(1)));
+                loop {
+                    tokio::time::sleep(delay).await;
+                    match tokio::time::timeout(
+                        delay,
+                        self.renew(&item.work_id, item.fencing_token, ttl),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => delay = tick,
+                        Ok(Err(error)) => return error,
+                        Err(_) => return WorkerError::OutcomeUnknown(item.work_id.clone()),
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _=&mut timeout=>interrupted(),
+                error=heartbeat=>return Err(error),
+                response=&mut execution=>{
+                    if response.is_ok() {
+                        guard.0 = None;
+                    }
+                    match response {
                         Ok(Ok(NodeOutcome::Cancelled)) if op.is_some() && cancel.is_cancelled()=>interrupted(),
                         Ok(Ok(value))=>value,
                         Ok(Err(NodeError::Cancelled))=>interrupted(),
@@ -1067,16 +1102,9 @@ impl PostgresWorkerQueue {
                         Ok(Err(e))=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
                         Err(_) if op.is_some()=>interrupted(),
                         Err(_)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:"executor panicked".into(),retryable:false}),
-                    },
-                    _=&mut drain=>break interrupted(),
-                    _=tokio::time::sleep(tick)=>{
-                        match tokio::time::timeout(tick,self.renew(&item.work_id,item.fencing_token,ttl)).await{
-                            Ok(Ok(_))=>{},
-                            Ok(Err(e))=>{cancel.cancel();return Err(e)}
-                            Err(_)=>{cancel.cancel();return Err(WorkerError::OutcomeUnknown(item.work_id.clone()))}
-                        }
                     }
-                }
+                },
+                _=drain=>interrupted(),
             }
         };
         let result = WorkResult {

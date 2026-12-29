@@ -8,6 +8,194 @@ use tokio::sync::mpsc;
 
 struct Probe(mpsc::UnboundedSender<String>);
 
+enum PaymentMode {
+    Pending,
+    Panic,
+    Completed,
+}
+
+struct ObservedPayment(mpsc::UnboundedSender<CancellationHandle>, PaymentMode);
+
+#[async_trait::async_trait]
+impl NodeExecutor for ObservedPayment {
+    fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+        Some("pay-lost".into())
+    }
+    async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+        unreachable!()
+    }
+    async fn execute_with_cancel(
+        &self,
+        _: &NodeSpec,
+        _: NodeContext,
+        cancel: &CancellationHandle,
+    ) -> Result<NodeOutcome, NodeError> {
+        self.0.send(cancel.clone()).unwrap();
+        match self.1 {
+            PaymentMode::Pending => std::future::pending().await,
+            PaymentMode::Panic => panic!("injected payment failure"),
+            PaymentMode::Completed => Ok(NodeOutcome::Completed {
+                output: OrchestrationValue::text("paid"),
+                state_patch: None,
+            }),
+        }
+    }
+}
+
+async fn running_payment(
+    q: &PostgresWorkerQueue,
+    stop: &CancellationHandle,
+    mode: PaymentMode,
+) -> (
+    CancellationHandle,
+    tokio::task::JoinHandle<Result<WorkResult, WorkerError>>,
+) {
+    let work = q.poll(&descriptor("busy"), 1).await.unwrap().remove(0);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let q = q.clone();
+    let stop = stop.clone();
+    let execution = tokio::spawn(async move {
+        q.execute_claim(
+            "busy",
+            &work,
+            Arc::new(ObservedPayment(tx, mode)),
+            &DefaultExecutionDispatcher,
+            &stop,
+        )
+        .await
+    });
+    let signal = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    (signal, execution)
+}
+
+#[tokio::test]
+async fn worker_interrupt_executor_panic_notifies_child_and_keeps_operation() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 3000).await;
+    enqueue(&base, &q, "lost").await;
+    let (child, execution) =
+        running_payment(&q, &CancellationHandle::new(), PaymentMode::Panic).await;
+    let result = execution.await.unwrap().unwrap();
+    assert!(
+        matches!(result.outcome, NodeOutcome::Unknown { ref operation_id, .. } if operation_id=="pay-lost")
+    );
+    assert!(child.is_cancelled(), "child not notified after panic");
+}
+
+#[tokio::test]
+async fn worker_interrupt_normal_completion_does_not_cancel() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 3000).await;
+    enqueue(&base, &q, "lost").await;
+    let (child, execution) =
+        running_payment(&q, &CancellationHandle::new(), PaymentMode::Completed).await;
+    let result = execution.await.unwrap().unwrap();
+    assert!(matches!(result.outcome, NodeOutcome::Completed { .. }));
+    assert!(!child.is_cancelled());
+}
+
+#[tokio::test]
+async fn worker_interrupt_dropped_task_notifies_child_and_does_not_reissue() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 350).await;
+    enqueue(&base, &q, "lost").await;
+    let (child, execution) =
+        running_payment(&q, &CancellationHandle::new(), PaymentMode::Pending).await;
+    execution.abort();
+    assert!(execution.await.unwrap_err().is_cancelled());
+    assert!(child.is_cancelled(), "child not notified on drop");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        q.inspect("a", "lost").await.unwrap(),
+        WorkDisposition::Unknown {
+            operation_id: "pay-lost".into()
+        }
+    );
+    assert!(q.poll(&descriptor("next"), 1).await.unwrap().is_empty());
+}
+
+async fn blocked_renewal(deadline: bool) {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 1800).await;
+    let mut task = item(&base, "a", "lost", None).await;
+    if deadline {
+        let db = tenant_store(&base, "a", "lost");
+        let mut cp = db.load("lost").await.unwrap().unwrap();
+        task.node.timeout_ms = Some(850);
+        cp.active_nodes[0].node = task.node.clone();
+        cp.checkpoint_version += 1;
+        task.checkpoint_version = cp.checkpoint_version;
+        db.compare_and_set("lost", 1, cp).await.unwrap();
+    }
+    let mut routing = route(1);
+    routing.operation_id = Some("pay-lost".into());
+    q.enqueue(&task, &routing).await.unwrap();
+    let stop = CancellationHandle::new();
+    let (child, execution) = running_payment(&q, &stop, PaymentMode::Pending).await;
+    let mut gate = base.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from orchestration_work
+        where application_id=$1 and work_id='lost' and started for update",
+    )
+    .bind(&base.namespace().application_id)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists(select from pg_stat_activity where $1=any(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(base.pool())
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("heartbeat never waited for the row");
+    if !deadline {
+        stop.cancel();
+    }
+    let wait = Duration::from_millis(if deadline { 420 } else { 160 });
+    let notified = tokio::time::timeout(wait, child.cancelled()).await.is_ok();
+    gate.rollback().await.unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(3), execution)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(notified, "renewal blocked interruption");
+    let result = receipt.unwrap();
+    assert!(
+        matches!(result.outcome, NodeOutcome::Unknown { ref operation_id, .. } if operation_id=="pay-lost")
+    );
+    assert!(matches!(
+        q.inspect("a", "lost").await.unwrap(),
+        WorkDisposition::Finished {
+            acknowledged: true,
+            ..
+        }
+    ));
+    assert!(q.poll(&descriptor("next"), 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn worker_interrupt_shutdown_while_renewal_is_locked() {
+    blocked_renewal(false).await;
+}
+
+#[tokio::test]
+async fn worker_interrupt_node_timeout_while_renewal_is_locked() {
+    blocked_renewal(true).await;
+}
+
 #[async_trait::async_trait]
 impl NodeExecutor for Probe {
     fn interrupted_operation_id(&self, _: &NodeSpec, ctx: &NodeContext) -> Option<String> {
