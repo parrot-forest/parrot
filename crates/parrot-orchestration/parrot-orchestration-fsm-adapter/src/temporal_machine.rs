@@ -175,6 +175,7 @@ fn dispatch(
     engine: &dyn parrot_fsm_actor::DynFsmEngine,
     req: &FsmRequest,
     lookup: bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<FsmResponse, FsmAdapterError> {
     let version = temporal_machine(engine.machine_id())
         .build_compiled()
@@ -207,13 +208,14 @@ fn dispatch(
         "temporal-v1:{}",
         digest((&req.machine_id, &req.tenant_id, key))?
     );
-    let expired = || !lookup && req.deadline_unix_ms.is_some_and(|end| end <= now_unix_ms());
-    if expired() {
+    let stopped =
+        || cancelled() || (!lookup && req.deadline_unix_ms.is_some_and(|end| end <= now_unix_ms()));
+    if stopped() {
         return Err(FsmAdapterError::Cancelled);
     }
     let mut snapshot = engine.get_json(&id).map_err(backend_error)?;
     if snapshot.is_none() && cas.is_some() && !lookup {
-        if expired() {
+        if stopped() {
             return Err(FsmAdapterError::Cancelled);
         }
         let context = ContextMap::from([("protocol".into(), Value::from(CAS))]);
@@ -222,7 +224,7 @@ fn dispatch(
             Err(
                 parrot_fsm_core::FsmError::InstanceAlreadyExists(_)
                 | parrot_fsm_core::FsmError::VersionConflict { .. },
-            ) => engine.get_json(&id).map_err(backend_error)?,
+            ) if !stopped() => engine.get_json(&id).map_err(backend_error)?,
             Err(error) => return Err(backend_error(error)),
         };
     }
@@ -256,7 +258,7 @@ fn dispatch(
         .find(|entry| entry["event_id"] == cas.event_id)
     {
         cas.receipt(&entry["result"])
-    } else if lookup || expired() || snap["status"] != "RUNNING" {
+    } else if lookup || stopped() || snap["status"] != "RUNNING" {
         None
     } else {
         engine
@@ -289,12 +291,18 @@ impl DynEngineBackend {
     ) -> Result<FsmResponse, FsmAdapterError> {
         let engine = self.engine.clone();
         let deadline = req.deadline_unix_ms.filter(|_| !lookup);
-        let task = tokio::task::spawn_blocking(move || dispatch(engine.as_ref(), &req, lookup));
+        // Dropping a JoinHandle detaches blocking work. Use the receiver's
+        // lifetime to prevent the next RPC after a timeout or lease loss.
+        let (tx, response) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = dispatch(engine.as_ref(), &req, lookup, || tx.is_closed());
+            let _ = tx.send(result);
+        });
         let result = match deadline {
-            None => task.await,
+            None => response.await,
             Some(end) => tokio::time::timeout(
                 Duration::from_millis(end.saturating_sub(now_unix_ms())),
-                task,
+                response,
             )
             .await
             .map_err(|_| FsmAdapterError::Cancelled)?,

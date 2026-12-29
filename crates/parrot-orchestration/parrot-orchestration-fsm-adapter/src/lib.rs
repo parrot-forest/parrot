@@ -153,16 +153,28 @@ impl FsmTemporalStateBridge {
 
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, DecisionError> {
         let operation_id = request.idempotency_key.clone();
-        if request
-            .deadline_unix_ms
-            .is_some_and(|end| end <= now_unix_ms())
-        {
-            return Err(temporal_unknown(operation_id));
-        }
-        let response = if request.operation == FsmOperation::Evaluate {
-            self.backend.load_temporal(request).await
-        } else {
-            self.backend.execute(request).await
+        let deadline = request.deadline_unix_ms;
+        let call = async {
+            if request.operation == FsmOperation::Evaluate {
+                self.backend.load_temporal(request).await
+            } else {
+                self.backend.execute(request).await
+            }
+        };
+        let response = match deadline {
+            None => call.await,
+            Some(end) => {
+                let remaining = end.saturating_sub(now_unix_ms());
+                if remaining == 0 {
+                    return Err(temporal_unknown(operation_id));
+                }
+                let result = tokio::time::timeout(Duration::from_millis(remaining), call).await;
+                // A backend can finish synchronously in a single long poll.
+                if now_unix_ms() >= end {
+                    return Err(temporal_unknown(operation_id));
+                }
+                result.map_err(|_| temporal_unknown(operation_id.clone()))?
+            }
         }
         .map_err(|error| match error {
             FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {

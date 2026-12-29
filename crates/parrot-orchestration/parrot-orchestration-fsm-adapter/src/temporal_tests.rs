@@ -117,6 +117,45 @@ async fn native_temporal_reopen_evict_and_verify_definition() {
 }
 
 #[tokio_orchestration::test]
+async fn temporal_parent_deadline_includes_async_backend_waits() {
+    let store = FsmTemporalStateBridge::new(
+        Arc::new(FnFsmBackend::new(|_request: FsmRequest| async {
+            std::future::pending().await
+        })),
+        "risk",
+        "v1",
+    );
+    let mut ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+    for write in [false, true] {
+        ctx.deadline_unix_ms = Some(now_unix_ms() + 50);
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            if write {
+                store
+                    .compare_and_set("risk", 0, state(1), &ctx)
+                    .await
+                    .map(|_| ())
+            } else {
+                store.load("risk", &ctx).await.map(|_| ())
+            }
+        })
+        .await
+        .expect("backend outlived temporal deadline");
+        let Err(DecisionError::OutcomeUnknown {
+            operation_id: Some(id),
+            ..
+        }) = result
+        else {
+            panic!("missing temporal operation identity");
+        };
+        if write {
+            assert_eq!(Some(id), ctx.idempotency_key);
+        } else {
+            assert!(id.starts_with("temporal-read:"));
+        }
+    }
+}
+
+#[tokio_orchestration::test]
 async fn loads_observe_new_state_across_a_durable_backend() {
     let (store, _) = durable();
     let ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);

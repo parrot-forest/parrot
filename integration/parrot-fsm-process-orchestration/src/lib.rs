@@ -11,7 +11,7 @@ mod tests {
         types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
     };
     use parrot_decision_core::{
-        DecisionProbabilityBackend, ProbabilityRequest, ProbabilityRequestContext,
+        DecisionProbabilityBackend, ProbabilityRequest, ProbabilityRequestContext, TemporalState,
     };
     use parrot_fsm_actor::{
         DynFsmEngine, FsmEngineRegistry, FsmServiceActor, FsmWireRequest, FsmWireTransport,
@@ -25,8 +25,9 @@ mod tests {
     };
     use parrot_orchestration_durable::FileIdempotencyStore;
     use parrot_orchestration_fsm_adapter::{
-        DurableFsmBackend, DynEngineBackend, FnFsmBackend, FsmAdapterError, FsmBackend, FsmNode,
-        FsmOperation, FsmProbabilityBackend, FsmRequest, FsmResponse,
+        temporal_machine, DurableFsmBackend, DynEngineBackend, FnFsmBackend, FsmAdapterError,
+        FsmBackend, FsmNode, FsmOperation, FsmProbabilityBackend, FsmRequest, FsmResponse,
+        FsmTemporalStateBridge,
     };
     use parrot_orchestration_runtime::NodeExecutor;
     use parrot_remote::{
@@ -80,23 +81,6 @@ mod tests {
                 )))
                 .build_engine()
                 .expect("fixture FSM definition"),
-        )
-    }
-
-    fn operation_key(request: &FsmWireRequest) -> String {
-        let payload = String::from_utf8_lossy(&request.payload);
-        let event_id = serde_json::from_str::<Value>(&payload)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("eventId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-        format!(
-            "{}:{}",
-            request.type_key,
-            event_id.unwrap_or_else(|| payload.to_string())
         )
     }
 
@@ -211,15 +195,19 @@ mod tests {
         }
 
         async fn forward(&self, request: FsmWireRequest) -> ActorResult<BoxedMessage> {
-            let key = operation_key(&request);
-            let existing = fs::read_to_string(&self.ledger).unwrap_or_default();
-            if let Some(line) = existing
-                .lines()
-                .find(|line| line.starts_with(&format!("{key}\t")))
-            {
-                let reply: RemoteFsmReply = serde_json::from_str(line.split_once('\t').unwrap().1)
-                    .map_err(|error| ActorError::MessageHandlingError(error.to_string()))?;
-                return Ok(Box::new(reply) as BoxedMessage);
+            // Observe wire traffic only. Caching responses here would hide
+            // stale reads and prevent retries from reaching the real FSM.
+            let key = format!(
+                "{}:{}",
+                request.type_key,
+                String::from_utf8_lossy(&request.payload)
+            );
+            let fire = request.type_key.starts_with(parrot_fsm_actor::TYPE_FIRE);
+            if fire {
+                record(&self.ledger, "fire");
+                if std::env::var("PARROT_FSM_CRASH").as_deref() == Ok("before-fire") {
+                    std::process::exit(73);
+                }
             }
             let response = self.actor.send(Box::new(request)).await?;
             let result = response
@@ -244,6 +232,9 @@ mod tests {
                 },
             };
             if reply.error.is_none() {
+                if fire && std::env::var("PARROT_FSM_CRASH").as_deref() == Ok("after-fire") {
+                    std::process::exit(74);
+                }
                 let mut file = OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -659,13 +650,16 @@ mod tests {
             .execute(&node("instance", "event-1"), context("run-1"))
             .await
             .expect("replayed FSM orchestration operation");
-        assert!(matches!(replay, NodeOutcome::Completed { .. }));
+        assert!(
+            matches!(replay, NodeOutcome::Completed { output: OrchestrationValue::Map(ref fields), .. }
+            if fields.get("duplicate") == Some(&OrchestrationValue::Bool(true)))
+        );
         assert_eq!(
             fs::read_to_string(root.path().join("fsm-ledger"))
                 .unwrap()
                 .lines()
                 .count(),
-            2
+            3
         );
         let restored = client_two
             .get_json("instance")
@@ -680,6 +674,161 @@ mod tests {
         let mut child_two = child_two;
         let _ = child_two.kill();
         let _ = child_two.wait();
+    }
+
+    fn temporal_store(
+        system: &Arc<RemoteActorSystem>,
+        datum: bool,
+        ledger: Option<FileIdempotencyStore>,
+    ) -> FsmTemporalStateBridge {
+        let uri = format!("parrot://{TARGET_ID}/user/parrot-fsm");
+        let client = RemoteFsmClient::new(
+            &uri,
+            "windows",
+            datum,
+            Arc::new(ActorWire {
+                remote: system.remote_ref(&uri).unwrap(),
+                runtime: tokio::runtime::Handle::current(),
+            }),
+        );
+        let native = Arc::new(DynEngineBackend::new(Arc::new(client)));
+        let backend: Arc<dyn FsmBackend> = match ledger {
+            None => native,
+            Some(ledger) => Arc::new(DurableFsmBackend::new(native, Arc::new(ledger), "temporal")),
+        };
+        FsmTemporalStateBridge::new(
+            backend,
+            "windows",
+            temporal_machine("windows")
+                .build_compiled()
+                .unwrap()
+                .definition_version(),
+        )
+    }
+
+    fn counter(sequence: u64) -> TemporalState {
+        TemporalState {
+            sequence,
+            count: sequence,
+            last_event_at: Some(sequence * 100),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_process_reads_committed_revisions() {
+        let root = tempfile::tempdir().unwrap();
+        create_tls_material(root.path());
+        let (child, address) = spawn_target(root.path(), 1);
+        let _target = Target(child);
+        let system = source(1, address, root.path()).await;
+        let mut ctx = ProbabilityRequestContext::for_policy("credit", "v1", None, 1);
+        for datum in [false, true] {
+            let store = temporal_store(&system, datum, None);
+            let key = if datum { "datum" } else { "json" };
+            for sequence in 1..=3 {
+                ctx.idempotency_key = Some(format!("attempt-{sequence}"));
+                let next = counter(sequence);
+                assert!(store
+                    .compare_and_set(key, sequence - 1, next.clone(), &ctx)
+                    .await
+                    .unwrap());
+                assert_eq!(
+                    store.load(key, &ctx).await.unwrap(),
+                    Some(next),
+                    "stale snapshot {key}"
+                );
+            }
+        }
+        system.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_process_reconciles_only_committed_state_after_lost_reply() {
+        use parrot_decision_core::DecisionError;
+
+        for (fault, exit_code, datum) in [("before-fire", 73, true), ("after-fire", 74, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            create_tls_material(root);
+            let ledger = || FileIdempotencyStore::new(root.join("journal"));
+            let (child, address) = spawn_fault_target(root, 1, fault);
+            let mut target = Target(child);
+            let first = source(1, address, root).await;
+            const TTL: u64 = 1500;
+            let store = temporal_store(&first, datum, Some(ledger().with_lease_ttl_ms(TTL)));
+            let mut ctx = ProbabilityRequestContext::for_policy("credit", "v1", None, 1);
+            ctx.idempotency_key = Some("original-cas".into());
+            let unknown = |err| {
+                assert!(
+                    matches!(err, DecisionError::OutcomeUnknown {
+                operation_id: Some(ref id), ..
+            } if id == "original-cas"),
+                    "{fault}: {err:?}"
+                )
+            };
+            unknown(
+                store
+                    .compare_and_set("credit", 0, counter(1), &ctx)
+                    .await
+                    .unwrap_err(),
+            );
+            let lease_expired = tokio::time::Instant::now() + Duration::from_millis(TTL + 50);
+            let status = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(status) = target.0.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("fault must terminate the original process");
+            assert_eq!(status.code(), Some(exit_code));
+            first.shutdown().await.unwrap();
+            drop(store);
+            drop(target);
+
+            let (child, address) = spawn_target(root, 2);
+            let target = Target(child);
+            let second = source(2, address, root).await;
+            let open = || temporal_store(&second, !datum, Some(ledger()));
+            let store = open();
+            tokio::time::sleep_until(lease_expired).await;
+            unknown(
+                store
+                    .compare_and_set("credit", 0, counter(1), &ctx)
+                    .await
+                    .unwrap_err(),
+            );
+            ctx.trace_id = "new-owner".into();
+            let committed = fault == "after-fire";
+            assert_eq!(
+                store.load("credit", &ctx).await.unwrap(),
+                committed.then(|| counter(1))
+            );
+            ctx.deadline_unix_ms = Some(1);
+            let result = store
+                .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
+                .await;
+            if committed {
+                assert!(result.unwrap());
+            } else {
+                unknown(result.unwrap_err());
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("fsm-ledger.calls")).unwrap(),
+                "fire\n"
+            );
+            let offline = open();
+            second.shutdown().await.unwrap();
+            drop(target);
+            if committed {
+                assert!(offline
+                    .reconcile_compare_and_set("credit", 0, &counter(1), &ctx)
+                    .await
+                    .unwrap());
+            }
+        }
     }
 
     fn credit_request() -> (ProbabilityRequest, ProbabilityRequestContext) {
@@ -996,6 +1145,12 @@ mod tests {
             std::env::var_os("PARROT_FSM_PROCESS_STATE_ROOT").expect("FSM state root"),
         );
         let machine = registry.register(engine(&state_root));
+        registry.register(Arc::new(
+            temporal_machine("windows")
+                .persistence(Arc::new(FilePersistence::new(state_root.join("windows"))))
+                .build_engine()
+                .unwrap(),
+        ));
         let definition_version = machine.definition_version().to_owned();
         let ledger = PathBuf::from(ledger);
         if let Some(root) = std::env::var_os("PARROT_FSM_NEW_CA") {

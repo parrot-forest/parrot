@@ -309,6 +309,111 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_actor_abort_before_creation() {
+        abort_temporal_at(parrot_fsm_actor::TYPE_GET, false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporal_actor_abort_after_creation() {
+        abort_temporal_at(parrot_fsm_actor::TYPE_CREATE, true, 1).await;
+    }
+
+    async fn abort_temporal_at(pause_after: &'static str, datum: bool, expected_creates: usize) {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct PausedWire {
+            wire: ActorWire,
+            pause_after: &'static str,
+            paused: Arc<Notify>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            done: Arc<Notify>,
+            creates: Arc<AtomicUsize>,
+            fires: Arc<AtomicUsize>,
+        }
+        impl Drop for PausedWire {
+            fn drop(&mut self) {
+                self.done.notify_one();
+            }
+        }
+        impl FsmWireTransport for PausedWire {
+            fn send_wire(
+                &self,
+                uri: &str,
+                kind: &str,
+                payload: Vec<u8>,
+                trace: Option<&str>,
+            ) -> Result<WireReply, WireError> {
+                if kind.starts_with(parrot_fsm_actor::TYPE_CREATE) {
+                    self.creates.fetch_add(1, Ordering::SeqCst);
+                }
+                if kind.starts_with(parrot_fsm_actor::TYPE_FIRE) {
+                    self.fires.fetch_add(1, Ordering::SeqCst);
+                }
+                let result = self.wire.send_wire(uri, kind, payload, trace);
+                if kind.starts_with(self.pause_after) {
+                    self.paused.notify_one();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                result
+            }
+        }
+        let (system, actor) = setup().await;
+        let paused = Arc::new(Notify::new());
+        let done = Arc::new(Notify::new());
+        let creates = Arc::new(AtomicUsize::new(0));
+        let fires = Arc::new(AtomicUsize::new(0));
+        let (resume, receiver) = mpsc::channel();
+        let wire = Arc::new(PausedWire {
+            wire: ActorWire {
+                actor,
+                runtime: tokio::runtime::Handle::current(),
+            },
+            pause_after,
+            paused: paused.clone(),
+            resume: Mutex::new(receiver),
+            done: done.clone(),
+            creates: creates.clone(),
+            fires: fires.clone(),
+        });
+        let client = RemoteFsmClient::new("parrot://local/user/parrot-fsm", "windows", datum, wire);
+        let backend = Arc::new(DynEngineBackend::new(Arc::new(client)));
+        let definition = temporal_machine("windows").build_compiled().unwrap();
+        let store =
+            FsmTemporalStateBridge::new(backend, "windows", definition.definition_version());
+        let worker = tokio::spawn(async move {
+            let ctx = ProbabilityRequestContext::for_policy("risk", "v1", None, 1);
+            let next = TemporalState {
+                sequence: 1,
+                count: 1,
+                last_event_at: None,
+            };
+            store.compare_and_set("risk", 0, next, &ctx).await
+        });
+        tokio::time::timeout(Duration::from_secs(10), paused.notified())
+            .await
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), done.notified())
+            .await
+            .unwrap();
+        system.shutdown_internal().await.unwrap();
+        assert_eq!(
+            creates.load(Ordering::SeqCst),
+            expected_creates,
+            "created after drop"
+        );
+        assert_eq!(fires.load(Ordering::SeqCst), 0, "fired after drop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn temporal_actor_one_winner_per_tenant_and_key() {
         let (system, actor) = setup().await;
         let wire = Arc::new(ActorWire {
