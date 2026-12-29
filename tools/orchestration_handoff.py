@@ -30,7 +30,8 @@ ROLE = "PARROT_SCHEME_FEDERATION_ROLE"
 DISPATCH = "durable::federation::live::restart::dispatch::dispatch_once_across_services"
 LEDGER = "PARROT_SCHEME_DISPATCH_LEDGER"
 FAULT = "PARROT_SCHEME_DISPATCH_FAULT"
-DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit")
+DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit",
+                  "business-before", "business-after", "journal-before", "journal-after")
 
 
 def build(manifest, *target):
@@ -145,6 +146,9 @@ def scheme_dispatch(args, env, root, index):
     first_remote = order == 2
     sites = {"a": first_remote, "b": not first_remote}
     config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
+    target, _, boundary = fault.partition("-")
+    crash = target in ("business", "journal")
+    status = {"before": 87, "after": 88}[boundary] if crash else None
     if order:
         config["PARROT_SCHEME_DISPATCH_ORDERED"] = "1"
     cmd = [args.exe, "--exact", SERVICE, "--nocapture"]
@@ -153,7 +157,11 @@ def scheme_dispatch(args, env, root, index):
     def both(phase):
         def start(name):
             settings = {**env, "PARROT_SCHEME_DURABLE_CHILD": str(root / name)}
-            return service(cmd, settings, root / f"{name}-{phase}.log", "SERVICE_READY")
+            inject = crash and target == name and phase == "race"
+            if inject:
+                settings["PARROT_SCHEME_SERVICE_CRASH_AT"] = fault
+            return service(cmd, settings, root / f"{name}-{phase}.log", "SERVICE_READY",
+                           expected_exit=status if inject else None)
         with start("journal") as journal, start("business") as business:
             yield {ENDPOINT: journal, LEDGER: business}
 
@@ -179,16 +187,23 @@ def scheme_dispatch(args, env, root, index):
         winner = "a" if wins[0] else "b"
         if order and winner != "a":
             raise RuntimeError("late worker unexpectedly won the claim")
+        if crash:
+            probe = invoke(args, env, endpoints, {**config, ROLE: "offline"}, DISPATCH,
+                           not sites[winner])
+            check_result(probe, "DISPATCH_FINISHED offline")
+            if probe.stdout.splitlines().count(f"DISPATCH_OFFLINE {fault}") != 1:
+                raise RuntimeError(f"missing offline evidence: {probe.stdout}")
     with both("restart") as endpoints:
         result = invoke(args, env, endpoints, {**config, ROLE: "recover"}, DISPATCH, not sites[winner])
         check_result(result, "DISPATCH_FINISHED recover")
-        pending = fault == "claim-ack"
+        pending = fault in ("claim-ack", "business-before")
         marker = "DISPATCH_PENDING 0" if pending else f"DISPATCH_RECOVERED {winner} 1 2/3"
         if result.stdout.splitlines().count(marker) != 1:
             raise RuntimeError(f"wrong ledger or replay: {result.stdout}")
     return dict(fault=fault, ordered=bool(order), claimant="remote" if sites[winner] else "local",
                 recovery="local" if sites[winner] else "remote", effects=0 if pending else 1,
-                result="Pending" if pending else "2/3", version=1 if pending else 2)
+                result="Pending" if pending else "2/3", version=1 if pending else 2,
+                service_exit=status, offline_checked=crash)
 
 
 def temporal(args, env, root, index):

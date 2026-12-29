@@ -126,7 +126,29 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
             receipt.payload = Some(OrchestrationValue::Text(
                 serde_json::to_string(&settlement).unwrap(),
             ));
-            ledger.append(receipt).await.unwrap();
+            let written = ledger.append(receipt).await;
+            if fault.starts_with("business-") {
+                assert!(
+                    matches!(written, Err(DurableError::Unknown { .. })),
+                    "{written:?}"
+                );
+                return Err(Error::OutcomeUnknown {
+                    operation_id: settlement.pending.operation_id,
+                    reason: "ledger connection closed".into(),
+                });
+            }
+            written.unwrap();
+            if fault.starts_with("journal-") {
+                // Lose only the terminal CAS connection, never the peer's claim response.
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let peer = if role == "a" { "b" } else { "a" };
+                    while ledger.read("lost").await.unwrap() != [event("lost", peer, fault)] {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
             if fault == "exit" {
                 println!("DISPATCH_EXIT {role}");
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
@@ -138,7 +160,8 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
     if won.load(Ordering::SeqCst) {
         match fault {
             "race" => assert_eq!(result.unwrap().state, complete()),
-            "terminal-ack" => assert!(
+            "terminal-ack" | "business-before" | "business-after" | "journal-before"
+            | "journal-after" => assert!(
                 matches!(result, Err(Error::OutcomeUnknown { operation_id, .. })
                 if operation_id == "run-1:scheme:step-1")
             ),
@@ -153,6 +176,9 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
             if operation_id == "run-1:scheme:step-1"),
             "{result:?}"
         );
+        if fault.starts_with("journal-") {
+            ledger.append(event("lost", role, fault)).await.unwrap();
+        }
         println!("DISPATCH_LOST {role}");
     }
 }
@@ -170,7 +196,10 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     let saved = store.load("handoff").await.unwrap().unwrap();
     saved.verify_binding(&expected).unwrap();
     let effects = ledger.read("effect").await.unwrap();
-    if matches!(fault, "exit" | "claim-ack") {
+    if matches!(
+        fault,
+        "exit" | "claim-ack" | "business-before" | "business-after" | "journal-before"
+    ) {
         assert!(
             matches!(retry, Err(Error::OutcomeUnknown { operation_id, .. })
             if operation_id == expected.operation_id)
@@ -181,7 +210,7 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
         assert!(matches!(retry, Err(Error::Invalid(_))));
         assert_eq!(saved.state, complete());
     }
-    if fault == "claim-ack" {
+    if matches!(fault, "claim-ack" | "business-before") {
         assert!(effects.is_empty());
         assert!(matches!(
             service.reconcile_dispatch(|_, _, _| async { Ok(None) }).await,
@@ -205,7 +234,10 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     assert_eq!(receipt.outcome, complete());
     let settled = service
         .reconcile_dispatch(|scope, pending, remaining| async move {
-            assert_eq!(fault, "exit");
+            assert!(matches!(
+                fault,
+                "exit" | "business-after" | "journal-before"
+            ));
             assert_eq!(scope, receipt.scope);
             assert_eq!(pending, receipt.pending);
             assert!(!remaining.is_zero());
@@ -217,6 +249,48 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     assert_eq!(settled.state, complete());
     recover(store, &expected, false).await;
     println!("DISPATCH_RECOVERED {owner} 1 2/3");
+}
+
+async fn offline(store: &Store, ledger: &Events, fault: &str) {
+    let (_, live) = dispatch_authority().await;
+    if fault.starts_with("journal-") {
+        assert!(
+            matches!(Service::restore(store.clone(), "handoff", live).await,
+            Err(Error::Unknown { id, request_id, .. }) if id == "handoff" && !request_id.is_empty())
+        );
+        assert_eq!(ledger.read("effect").await.unwrap().len(), 1);
+    } else {
+        assert!(fault.starts_with("business-"));
+        let service = Service::restore(store.clone(), "handoff", live)
+            .await
+            .unwrap();
+        let saved = store.load("handoff").await.unwrap().unwrap();
+        assert_eq!(saved.state, State::Pending);
+        assert_eq!(saved.version, 1);
+        for _ in 0..2 {
+            let mut queried = false;
+            let observed = &mut queried;
+            let previous = &saved;
+            let result = service
+                .reconcile_dispatch(|_, pending, _| async move {
+                    assert_eq!(&pending, previous);
+                    *observed = true;
+                    assert!(matches!(
+                        ledger.read("effect").await,
+                        Err(DurableError::Unknown { .. })
+                    ));
+                    Err(Error::Store("ledger unavailable".into()))
+                })
+                .await;
+            assert!(queried);
+            assert!(
+                matches!(result, Err(Error::OutcomeUnknown { operation_id, .. })
+                if operation_id == saved.operation_id)
+            );
+            assert_eq!(store.load("handoff").await.unwrap(), Some(saved.clone()));
+        }
+    }
+    println!("DISPATCH_OFFLINE {fault}");
 }
 
 async fn worker_role(role: &str) {
@@ -235,6 +309,7 @@ async fn worker_role(role: &str) {
             store.create(record).await.unwrap();
         }
         "a" | "b" => compete(role, &endpoint, &ledger, &fault).await,
+        "offline" => offline(&store, &ledger, &fault).await,
         "recover" => reconcile(&store, &ledger, &fault).await,
         _ => panic!("unexpected dispatcher role"),
     }
@@ -280,11 +355,24 @@ async fn dispatch_once_across_services() {
         worker_role(&role).await;
         return;
     }
-    for fault in ["race", "claim-ack", "terminal-ack", "exit"] {
+    for fault in [
+        "race",
+        "claim-ack",
+        "terminal-ack",
+        "exit",
+        "business-before",
+        "business-after",
+        "journal-before",
+        "journal-after",
+    ] {
         let journal = tempfile::tempdir().unwrap();
         let business = tempfile::tempdir().unwrap();
-        let (mut server, addr) = spawn(&journal).await;
-        let (mut ledger, ledger_addr) = spawn(&business).await;
+        let journal_crash = fault.starts_with("journal-");
+        let ledger_crash = fault.starts_with("business-");
+        let (mut server, addr) =
+            spawn_configured(&journal, None, journal_crash.then_some(fault)).await;
+        let (mut ledger, ledger_addr) =
+            spawn_configured(&business, None, ledger_crash.then_some(fault)).await;
         let until = deadline().to_string();
         launch("init", &addr, &ledger_addr, fault, &until).await;
         let (a, b) = tokio::join!(
@@ -299,12 +387,36 @@ async fn dispatch_once_across_services() {
         let a = a.lines().any(|s| s == format!("{marker} a"));
         let b = b.lines().any(|s| s == format!("{marker} b"));
         assert_ne!(a, b, "{fault}: expected one successful claim");
-        server.kill().await.unwrap();
-        ledger.kill().await.unwrap();
+        if journal_crash || ledger_crash {
+            let (dead, live) = if journal_crash {
+                (&mut server, &mut ledger)
+            } else {
+                (&mut ledger, &mut server)
+            };
+            let status = tokio::time::timeout(Duration::from_secs(5), dead.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                status.code(),
+                Some(if fault.ends_with("-before") { 87 } else { 88 })
+            );
+            let log = launch("offline", &addr, &ledger_addr, fault, &until).await;
+            assert_eq!(
+                log.lines()
+                    .filter(|s| *s == format!("DISPATCH_OFFLINE {fault}"))
+                    .count(),
+                1
+            );
+            live.kill().await.unwrap();
+        } else {
+            server.kill().await.unwrap();
+            ledger.kill().await.unwrap();
+        }
         let (mut server, addr) = spawn(&journal).await;
         let (mut ledger, ledger_addr) = spawn(&business).await;
         let log = launch("recover", &addr, &ledger_addr, fault, &until).await;
-        let expected = if fault == "claim-ack" {
+        let expected = if matches!(fault, "claim-ack" | "business-before") {
             "DISPATCH_PENDING 0".to_owned()
         } else {
             format!("DISPATCH_RECOVERED {} 1 2/3", if a { "a" } else { "b" })

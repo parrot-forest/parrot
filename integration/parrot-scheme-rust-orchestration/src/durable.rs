@@ -1,9 +1,9 @@
 use super::*;
 use parrot_orchestration_durable::{
     service::{
-        serve_tcp, DurableServiceClient, DurableServiceOperation, DurableServiceRequest,
-        DurableServiceResponse, DurableServiceTransport, StoreBackedDurableService,
-        TcpDurableServiceTransport,
+        serve_tcp, DurableServiceClient, DurableServiceHandler, DurableServiceOperation,
+        DurableServiceRequest, DurableServiceResponse, DurableServiceTransport,
+        StoreBackedDurableService, TcpDurableServiceTransport,
     },
     FileDurableServiceStore,
 };
@@ -18,6 +18,38 @@ use tokio::process::{Child, Command};
 mod federation;
 
 const CHILD_ROOT: &str = "PARROT_SCHEME_DURABLE_CHILD";
+const CRASH_AT: &str = "PARROT_SCHEME_SERVICE_CRASH_AT";
+
+struct CrashService<H> {
+    inner: H,
+    fault: String,
+}
+
+#[async_trait::async_trait]
+impl<H: DurableServiceHandler> DurableServiceHandler for CrashService<H> {
+    async fn handle(&self, request: DurableServiceRequest) -> DurableServiceResponse {
+        let target = match &request.operation {
+            DurableServiceOperation::EventAppend { event } if event.run_id == "effect" => {
+                "business"
+            }
+            DurableServiceOperation::EventAppendBatchIf {
+                run_id,
+                expected_sequence: 1,
+                ..
+            } if run_id.starts_with("scheme-continuation:v1:") => "journal",
+            _ => return self.inner.handle(request).await,
+        };
+        if self.fault == format!("{target}-before") {
+            std::process::exit(87);
+        }
+        let reply = self.inner.handle(request).await;
+        if reply.result.is_ok() && self.fault == format!("{target}-after") {
+            // The request has committed, but serve_tcp hasn't written a response.
+            std::process::exit(88);
+        }
+        reply
+    }
+}
 
 fn namespace(run: &str) -> DurableNamespace {
     DurableNamespace::new("scheme-consumer", "runtime-a", "tenant-a", run)
@@ -33,7 +65,19 @@ async fn spawn(root: &tempfile::TempDir) -> (Child, String) {
 }
 
 async fn spawn_service(root: &tempfile::TempDir, deadline: Option<u64>) -> (Child, String) {
+    spawn_configured(root, deadline, None).await
+}
+
+async fn spawn_configured(
+    root: &tempfile::TempDir,
+    deadline: Option<u64>,
+    crash: Option<&str>,
+) -> (Child, String) {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_remove(CRASH_AT);
+    if let Some(point) = crash {
+        command.env(CRASH_AT, point);
+    }
     if let Some(deadline) = deadline {
         command.env(federation::DEADLINE, deadline.to_string());
     }
@@ -102,6 +146,12 @@ async fn service_restart_after_lost_ack() {
                 federation::request(deadline.parse().unwrap()),
             )
             .unwrap();
+            serve_tcp(listener, Arc::new(service)).await.unwrap();
+        } else if let Ok(fault) = std::env::var(CRASH_AT) {
+            let service = CrashService {
+                inner: StoreBackedDurableService::new(backend, ns),
+                fault,
+            };
             serve_tcp(listener, Arc::new(service)).await.unwrap();
         } else {
             serve_tcp(
