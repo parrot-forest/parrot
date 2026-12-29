@@ -1,4 +1,157 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default)]
+struct ReceiptProbe {
+    reads: AtomicUsize,
+    confirmations: AtomicUsize,
+}
+
+#[async_trait]
+impl NodeExecutor for ReceiptProbe {
+    fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+        Some("original".into())
+    }
+
+    async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+        Ok(NodeOutcome::Unknown {
+            operation_id: "original".into(),
+            reason: "missing reply".into(),
+        })
+    }
+
+    async fn resolution_proof(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &str,
+    ) -> Result<ResolutionProof, RuntimeError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(ResolutionProof::Ready(OrchestrationValue::text("settled")))
+    }
+
+    async fn confirm_resolution(
+        &self,
+        _: &NodeSpec,
+        _: &NodeContext,
+        _: &str,
+        _: &OrchestrationValue,
+    ) -> Result<(), RuntimeError> {
+        self.confirmations.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+async fn unknown_checkpoint(legacy: bool) -> (InlineRuntime, Arc<ReceiptProbe>, RunCheckpoint) {
+    let probe = Arc::new(ReceiptProbe::default());
+    let rt = InlineRuntime::new(
+        "app",
+        "runtime",
+        flow(vec![node("charge")], vec![]),
+        NodeRegistry::default().with_executor("replace", probe.clone()),
+    )
+    .unwrap();
+    let store = Arc::new(MemoryCheckpointStore::default());
+    assert!(matches!(
+        rt.run_with_checkpoint_store(
+            "billing",
+            OrchestrationValue::Null,
+            &CancellationHandle::new(),
+            false,
+            store.clone(),
+        )
+        .await,
+        Err(RuntimeError::Unknown { .. })
+    ));
+    let mut cp = store.load("billing").await.unwrap().unwrap();
+    if legacy {
+        let mut wire = serde_json::to_value(cp).unwrap();
+        wire["active_nodes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("outcome");
+        cp = serde_json::from_value(wire).unwrap();
+    }
+    (rt, probe, cp)
+}
+
+#[tokio_orchestration::test]
+async fn recovery_identity_legacy_receipt_is_discoverable() {
+    let (rt, probe, cp) = unknown_checkpoint(true).await;
+    let ready = rt
+        .ready_step_resolution(&cp)
+        .await
+        .unwrap()
+        .expect("missing receipt");
+    assert_eq!(ready.operation_id, "original");
+    assert_eq!(ready.step_id, cp.active_nodes[0].context.step_id);
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio_orchestration::test]
+async fn recovery_identity_legacy_receipt_requires_confirmation() {
+    let (rt, probe, cp) = unknown_checkpoint(true).await;
+    let store = Arc::new(MemoryCheckpointStore::default());
+    store.save(cp.clone()).await.unwrap();
+    let result = rt
+        .resume_from_checkpoint_with_resolution(
+            cp,
+            "original",
+            OrchestrationValue::text("settled"),
+            &CancellationHandle::new(),
+            false,
+            store,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::text("settled"));
+    assert_eq!(probe.confirmations.load(Ordering::SeqCst), 1);
+}
+
+async fn reject_mismatch(legacy: bool) {
+    let (rt, probe, mut cp) = unknown_checkpoint(legacy).await;
+    if let CheckpointStatus::Unknown { operation_id, .. } = &mut cp.status {
+        *operation_id = "other".into();
+    }
+    if let ActiveNodeOutcome::Unknown { operation_id, .. } = &mut cp.active_nodes[0].outcome {
+        *operation_id = "other".into();
+    }
+    let store = Arc::new(MemoryCheckpointStore::default());
+    store.save(cp.clone()).await.unwrap();
+    let result = rt
+        .resume_from_checkpoint_with_resolution(
+            cp.clone(),
+            "other",
+            OrchestrationValue::text("settled"),
+            &CancellationHandle::new(),
+            false,
+            store.clone(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeError::Unknown { ref operation_id, .. }) if operation_id == "original"),
+        "{result:?}"
+    );
+    assert_eq!(
+        probe.reads.load(Ordering::SeqCst),
+        0,
+        "queried wrong operation"
+    );
+    assert!(rt.ready_step_resolution(&cp).await.is_err());
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.confirmations.load(Ordering::SeqCst), 0);
+    assert_eq!(store.load("billing").await.unwrap().unwrap(), cp);
+}
+
+#[tokio_orchestration::test]
+async fn recovery_identity_checks_binding_before_query() {
+    reject_mismatch(false).await;
+}
+
+#[tokio_orchestration::test]
+async fn recovery_identity_legacy_mismatch_preserves_checkpoint() {
+    reject_mismatch(true).await;
+}
 
 struct SharedWait {
     right_ready: bool,
@@ -578,6 +731,28 @@ async fn precise_durable_resolution_survives_wrong_target_retry_and_replay() {
     let final_cp = store.load("shared").await.unwrap().unwrap();
     assert!(final_cp.completed);
     assert!(final_cp.active_nodes.is_empty());
+}
+
+#[tokio_orchestration::test]
+async fn recovery_identity_resolving_sibling_preserves_inherited_wait() {
+    let (rt, _, mut cp) = setup(true).await;
+    cp.active_nodes[0].outcome = ActiveNodeOutcome::InFlight;
+    let store = Arc::new(MemoryCheckpointStore::default());
+    store.save(cp.clone()).await.unwrap();
+    let result = rt
+        .resume_ready_checkpoint(cp, &CancellationHandle::new(), true, store.clone(), None)
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeError::Waiting { ref node, .. }) if node == "left"),
+        "{result:?}"
+    );
+    let pending = store.load("shared").await.unwrap().unwrap();
+    assert_eq!(pending.active_nodes.len(), 1);
+    assert_eq!(pending.state.updated_by.as_deref(), Some("right"));
+    assert!(matches!(
+        &pending.active_nodes[0].outcome,
+        ActiveNodeOutcome::Waiting { wait } if wait.key == "approval"
+    ));
 }
 
 #[tokio_orchestration::test]

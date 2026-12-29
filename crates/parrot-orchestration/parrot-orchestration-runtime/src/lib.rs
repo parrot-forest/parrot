@@ -698,28 +698,41 @@ impl CheckpointStatus {
 }
 
 impl RunCheckpoint {
+    // Older checkpoints stored only the leading wait or unknown in status.
+    // Never infer an outcome for any of its parallel siblings.
+    fn inherited_outcome(&self, active: &ActiveNode) -> Option<ActiveNodeOutcome> {
+        if !matches!(active.outcome, ActiveNodeOutcome::InFlight) {
+            return None;
+        }
+        match &self.status {
+            CheckpointStatus::Waiting { node_id, wait } if *node_id == active.node.id => {
+                Some(ActiveNodeOutcome::Waiting { wait: wait.clone() })
+            }
+            CheckpointStatus::Unknown {
+                node_id,
+                operation_id,
+                reason,
+            } if *node_id == active.node.id => Some(ActiveNodeOutcome::Unknown {
+                operation_id: operation_id.clone(),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     fn resolution_index(&self, operation: &str, step: Option<&str>) -> Result<usize, RuntimeError> {
         let mut matches = self.active_nodes.iter().enumerate().filter(|(_, active)| {
             if step.is_some_and(|id| active.context.step_id != id) {
                 return false;
             }
-            match &active.outcome {
+            match self
+                .inherited_outcome(active)
+                .as_ref()
+                .unwrap_or(&active.outcome)
+            {
                 ActiveNodeOutcome::Waiting { wait } => wait.key == operation,
                 ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id == operation,
-                ActiveNodeOutcome::RetryScheduled { .. } => false,
-                // Old snapshots omitted the active outcome. Only the node
-                // named in the checkpoint status can inherit that outcome.
-                ActiveNodeOutcome::InFlight => match &self.status {
-                    CheckpointStatus::Waiting { node_id, wait } => {
-                        *node_id == active.node.id && wait.key == operation
-                    }
-                    CheckpointStatus::Unknown {
-                        node_id,
-                        operation_id,
-                        ..
-                    } => *node_id == active.node.id && operation_id == operation,
-                    _ => false,
-                },
+                ActiveNodeOutcome::InFlight | ActiveNodeOutcome::RetryScheduled { .. } => false,
             }
         });
         let (index, _) = matches.next().ok_or_else(|| RuntimeError::NodeFailed {
@@ -5097,20 +5110,6 @@ impl InlineRuntime {
         }
         for active in &cp.active_nodes {
             self.recheck_node(&active.node, &active.context)?;
-            if active.node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown) {
-                let binding = cp
-                    .admission
-                    .as_ref()
-                    .and_then(|a| a.operations.get(&active.context.step_id))
-                    .ok_or_else(|| {
-                        RuntimeError::InvalidInput("missing failure operation".into())
-                    })?;
-                if matches!(&active.outcome, ActiveNodeOutcome::Unknown { operation_id, .. }
-                            if *operation_id != binding.operation_id)
-                {
-                    return Err(binding.mismatch(&active.node));
-                }
-            }
             if flow.node(&active.node.id) != Some(&active.node)
                 || active.context.run_id != cp.run_id
             {
@@ -5120,6 +5119,37 @@ impl InlineRuntime {
             }
             check(&active.node.input_schema, &active.context.input)?;
             check(&flow.state_schema, &active.context.state.value)?;
+            let saved = cp
+                .admission
+                .as_ref()
+                .and_then(|a| a.operations.get(&active.context.step_id));
+            if active.node.failure_policy()? == Some(EdgeErrorPolicy::MarkUnknown)
+                && saved.is_none()
+            {
+                return Err(RuntimeError::InvalidInput(
+                    "missing failure operation".into(),
+                ));
+            }
+            // Both receipt discovery and manual resolution must verify the
+            // identity before invoking any application-owned proof callback.
+            if let ActiveNodeOutcome::Unknown { operation_id, .. } = cp
+                .inherited_outcome(active)
+                .as_ref()
+                .unwrap_or(&active.outcome)
+            {
+                let executor = self.registry.executor_for(&active.node)?;
+                if let Some(binding) = retry::bind(
+                    &active.node,
+                    &active.context,
+                    executor.as_ref(),
+                    saved,
+                    true,
+                )? {
+                    if binding.operation_id != *operation_id {
+                        return Err(binding.mismatch(&active.node));
+                    }
+                }
+            }
         }
         for (id, value) in &cp.terminal {
             let node = flow
@@ -5611,6 +5641,11 @@ impl InlineRuntime {
             ));
         }
         for active in &cp.active_nodes {
+            let inherited = cp.inherited_outcome(active).map(|outcome| ActiveNode {
+                outcome,
+                ..active.clone()
+            });
+            let active = inherited.as_ref().unwrap_or(active);
             let operation = match &active.outcome {
                 ActiveNodeOutcome::Waiting { wait } => &wait.key,
                 ActiveNodeOutcome::Unknown { operation_id, .. } => operation_id,
@@ -6111,6 +6146,13 @@ impl InlineRuntime {
             .as_ref()
             .map(|checkpoint| checkpoint.active_nodes.clone())
             .unwrap_or_default();
+        if let Some(cp) = &initial_checkpoint {
+            for active in &mut active_nodes {
+                if let Some(outcome) = cp.inherited_outcome(active) {
+                    active.outcome = outcome;
+                }
+            }
+        }
         let mut checkpoint_revision = initial_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.checkpoint_version)
@@ -6207,21 +6249,6 @@ impl InlineRuntime {
                 }
                 _ => return Err(mismatch()),
             };
-            if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
-                let saved = admission.operations.get(&active.context.step_id);
-                retry::bind(
-                    &active.node,
-                    &active.context,
-                    executor.as_ref(),
-                    saved,
-                    true,
-                )?;
-                if let Some(binding) = saved {
-                    if binding.operation_id != operation_id {
-                        return Err(binding.mismatch(&active.node));
-                    }
-                }
-            }
             if let ResolutionProof::Stopped {
                 ref cause,
                 metering,
