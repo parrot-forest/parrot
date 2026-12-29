@@ -51,7 +51,17 @@ async fn worker(pool: PgPool, app: &str, crash: bool) {
     } else {
         db.clone()
     };
-    let runner = child_runner(Arc::new(Once(pool.clone())));
+    let billing = if std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref() == Ok("owner-charge") {
+        let opts = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
+            .unwrap()
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .application_name("agent-billing");
+        PgPool::connect_with(opts).await.unwrap()
+    } else {
+        pool.clone()
+    };
+    let runner = child_runner(Arc::new(Once(billing)));
     let deployed = deployment(app, db.clone(), journal, runner.clone(), 1);
     let old = deployment(app, db.clone(), db, runner, 2);
     let q = queue(pool, app).await;
@@ -114,9 +124,15 @@ impl AgentNodeExecutor for ParentOnly {
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn process_receipt_and_crash_recovery_settle_once() {
-    let pool = PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let pool = PgPool::connect_with(
+        std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
+            .unwrap()
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .application_name("agent-queue"),
+    )
+    .await
+    .unwrap();
     if let Ok(app) = std::env::var("PARROT_WORKER_FIXTURE_APP") {
         worker(
             pool,

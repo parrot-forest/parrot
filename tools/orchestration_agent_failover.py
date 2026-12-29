@@ -104,8 +104,10 @@ def promote_after_stop(env, primary, promote_standby):
 
 def interrupt_commit(phase, command, env, root):
     """Drop the worker connection while its own write awaits standby replay."""
-    statements = {"journal": "COMMIT", "charge": "INSERT INTO AGENT_TEST_CHARGES%"}
-    statement = statements[phase]
+    name, statement = {
+        "journal": ("agent-owner-journal", "COMMIT"),
+        "charge": ("agent-billing", "INSERT INTO AGENT_TEST_CHARGES%"),
+    }[phase]
     cmd, settings = command(f"owner-{phase}")
     log = root / "worker.log"
     with log.open("wb") as stream, subprocess.Popen(
@@ -123,26 +125,38 @@ def interrupt_commit(phase, command, env, root):
                 wait_until(lambda: sql(env, 55434, "select pg_get_wal_replay_pause_state()") == "paused",
                            "standby did not pause")
                 worker.stdin.write("commit\n")
-                worker.stdin.flush()
+                worker.stdin.close()
+
+                seen = set()
 
                 def disconnect():
                     if worker.poll() is not None:
                         raise RuntimeError(log.read_text())
+                    diagnostic = sql(env, 55433, """select application_name, state, wait_event,
+                                    left(upper(trim(query)), 45) from pg_stat_activity
+                                    where datname=current_database() and wait_event='SyncRep'
+                                    order by pid""")
+                    if diagnostic and diagnostic not in seen:
+                        print("Worker sync wait:", diagnostic, flush=True)
+                        seen.add(diagnostic)
                     result = sql(env, 55433, f"""with target as materialized (
                         select pid from pg_stat_activity where datname = current_database()
-                        and application_name = 'agent-owner-{phase}' and state = 'active'
+                        and application_name = '{name}' and state = 'active'
                         and wait_event = 'SyncRep' and upper(trim(query)) like '{statement}')
                         select pg_terminate_backend(pid, 5000) from target
                         where (select count(*) from target) = 1""")
                     return result == "t"
 
                 wait_until(disconnect, "no uniquely identified Agent commit waiting for replay")
-                status = worker.wait(timeout=10)
-                result = log.read_text()
-                if status != 78 or result.splitlines().count(f"AGENT_ACK_LOST {phase}") != 1:
-                    raise RuntimeError(result)
             finally:
                 sql(env, 55434, "select pg_wal_replay_resume()")
+            try:
+                status = worker.wait(timeout=10)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"worker did not exit: {log.read_text()}") from error
+            result = log.read_text()
+            if status != 78 or result.splitlines().count(f"AGENT_ACK_LOST {phase}") != 1:
+                raise RuntimeError(result)
         finally:
             stop(worker)
     return result, status
