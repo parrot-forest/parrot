@@ -24,6 +24,8 @@ use tokio_orchestration as tokio;
 mod effects;
 #[cfg(test)]
 mod lease_tests;
+#[cfg(test)]
+mod receipt_tests;
 pub use effects::{
     recover_fsm_transition, stage_fsm_transition, FsmEffectIntent, FsmEffectPublisher,
     FsmTransitionReceipt,
@@ -513,6 +515,9 @@ pub struct FsmResponse {
 /// a retry cannot silently duplicate an external FSM effect before recovery.
 /// Stores must support fenced renewal even without periodic heartbeats. The
 /// target still needs idempotency: ownership can change after the last check.
+/// If a backend provides an operation ID, it must echo the request's
+/// idempotency key. Only a synchronous success may omit that ID, and such
+/// receipts are never proof for a remote ledger lookup.
 pub struct DurableFsmBackend {
     inner: Arc<dyn FsmBackend>,
     idempotency: Arc<dyn IdempotencyStore>,
@@ -599,8 +604,8 @@ impl DurableFsmBackend {
         lease: &mut IdempotencyLease,
         response: FsmResponse,
     ) -> Result<FsmResponse, FsmAdapterError> {
-        if !response.valid_accounting(request) {
-            return Ok(Self::unknown(request, "invalid FSM probability receipt"));
+        if !response.valid_terminal(request) {
+            return Ok(Self::unknown(request, "unconfirmed FSM receipt"));
         }
         let result = Self::encode_response(&response)?;
         if self.lease_ttl_ms.is_some() && self.confirm_lease(lease).await.is_err() {
@@ -644,10 +649,7 @@ impl DurableFsmBackend {
         let bytes = serde_json::to_vec(response)
             .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
         Ok(RunResult {
-            run_id: response
-                .operation_id
-                .clone()
-                .unwrap_or_else(|| "fsm-operation".into()),
+            run_id: response.ledger_run_id().to_owned(),
             output: OrchestrationValue::Bytes(bytes),
             state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
             steps: 1,
@@ -711,11 +713,10 @@ impl DurableFsmBackend {
                 "legacy result without a request digest requires reconciliation",
             ));
         }
-        let response = Self::decode_response(result)?;
-        if !response.valid_accounting(request) {
-            return Ok(Self::unknown(request, "invalid stored probability receipt"));
-        }
-        Ok(response)
+        // Never redispatch or overwrite an existing but unverifiable receipt.
+        Ok(Self::decode_response(result)
+            .filter(|response| response.valid_terminal(request))
+            .unwrap_or_else(|| Self::unknown(request, "invalid stored FSM receipt")))
     }
 
     async fn record_dispatch(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
@@ -737,14 +738,12 @@ impl DurableFsmBackend {
         Ok(self.idempotency.put_lease(&lease, intent).await.is_ok())
     }
 
-    fn decode_response(result: RunResult) -> Result<FsmResponse, FsmAdapterError> {
+    fn decode_response(result: RunResult) -> Option<FsmResponse> {
         let OrchestrationValue::Bytes(bytes) = result.output else {
-            return Err(FsmAdapterError::Conversion(
-                "durable FSM idempotency result is not bytes".into(),
-            ));
+            return None;
         };
-        serde_json::from_slice(&bytes)
-            .map_err(|error| FsmAdapterError::Conversion(error.to_string()))
+        let response: FsmResponse = serde_json::from_slice(&bytes).ok()?;
+        (result.run_id == response.ledger_run_id()).then_some(response)
     }
 
     fn unknown(request: &FsmRequest, reason: impl Into<String>) -> FsmResponse {
@@ -846,20 +845,28 @@ impl DurableFsmBackend {
 }
 
 impl FsmResponse {
+    fn ledger_run_id(&self) -> &str {
+        self.operation_id.as_deref().unwrap_or("fsm-operation")
+    }
+
     // Legacy synchronous engines can omit accounting. Explicit fields must
     // agree before caching, otherwise a bad response poisons every replay.
-    fn valid_accounting(&self, request: &FsmRequest) -> bool {
+    fn valid_terminal(&self, request: &FsmRequest) -> bool {
+        if self.unknown
+            || self
+                .operation_id
+                .as_ref()
+                .is_some_and(|id| id != &request.idempotency_key)
+        {
+            return false;
+        }
         if request.operation != FsmOperation::Distribution
             || request.metadata.get("policy_id").is_none()
         {
             return true;
         }
-        self.operation_id
-            .as_ref()
-            .is_none_or(|id| id == &request.idempotency_key)
-            && self
-                .seed
-                .is_none_or(|seed| Some(seed) == request.metadata["seed"].as_u64())
+        self.seed
+            .is_none_or(|seed| Some(seed) == request.metadata["seed"].as_u64())
             && self
                 .samples
                 .is_none_or(|n| n > 0 && n <= request.budget.steps_remaining())
@@ -871,9 +878,7 @@ impl FsmResponse {
     }
 
     fn confirms(&self, request: &FsmRequest) -> bool {
-        !self.unknown
-            && self.operation_id.as_ref() == Some(&request.idempotency_key)
-            && self.valid_accounting(request)
+        self.operation_id.is_some() && self.valid_terminal(request)
     }
 }
 
@@ -943,7 +948,6 @@ impl FsmBackend for DurableFsmBackend {
                 let _ = self.idempotency.release_lease(&lease).await;
                 Err(error)
             }
-            Ok(Ok(response)) if response.unknown => Ok(response),
             Ok(Ok(response)) => self.persist_terminal(&request, &mut lease, response).await,
         }
     }
