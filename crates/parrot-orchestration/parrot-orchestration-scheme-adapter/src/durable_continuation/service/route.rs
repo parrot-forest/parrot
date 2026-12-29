@@ -165,6 +165,14 @@ impl SchemeContinuationService {
         state: State,
         action: &str,
     ) -> Result<Record, Error> {
+        // An inconclusive callback must leave the original claim and wait
+        // intact. A persisted Unknown would permanently close reconciliation.
+        if !matches!(state, State::Completed { .. } | State::Failed { .. }) {
+            return Err(Error::OutcomeUnknown {
+                operation_id: pending.operation_id.clone(),
+                reason: "no confirmed continuation settlement".into(),
+            });
+        }
         let (latest, _) = self.authorized_pending(action).await?;
         if &latest != pending {
             return Err(Error::Fenced(self.expected.continuation_id.clone()));
@@ -236,12 +244,6 @@ impl SchemeContinuationService {
         if receipt.scope != scope || receipt.pending != pending {
             return Err(fenced());
         }
-        if !matches!(
-            receipt.outcome,
-            State::Completed { .. } | State::Failed { .. }
-        ) {
-            return Err(unknown());
-        }
         self.commit_checked(&pending, receipt.outcome, "reconcile")
             .await
             .map_err(|_| unknown())
@@ -252,6 +254,8 @@ impl SchemeContinuationService {
     /// A claim is never recycled, even after a crash before the callback.
     /// Reconcile an uncertain claim with the external ledger by operation id.
     /// The callback must pass that id to the downstream service for deduplication.
+    /// Only Completed and Failed settle the wait. Pending, Cancelled and Unknown
+    /// return OutcomeUnknown without releasing the claim, regardless of retryability.
     pub async fn dispatch_once<F, Fut>(&self, submit: F) -> Result<Record, Error>
     where
         F: FnOnce(Record, Duration) -> Fut,
@@ -296,9 +300,6 @@ impl SchemeContinuationService {
         .await
         .map_err(|_| unknown())?
         .map_err(|_| unknown())?;
-        if matches!(state, State::Pending | State::Cancelled) {
-            return Err(unknown());
-        }
         self.commit_checked(&pending, state, "dispatch")
             .await
             .map_err(|_| unknown())

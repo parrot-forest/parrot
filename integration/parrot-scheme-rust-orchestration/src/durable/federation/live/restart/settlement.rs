@@ -18,6 +18,124 @@ fn receipt(pending: &Record) -> SchemeDispatchReceipt {
 }
 
 #[tokio::test]
+async fn dispatch_unconfirmed_keeps_the_claim_and_can_settle_after_restart() {
+    for reported in [
+        State::Unknown {
+            reason: "awaiting receipt".into(),
+            retryable: true,
+        },
+        State::Unknown {
+            reason: "awaiting receipt".into(),
+            retryable: false,
+        },
+        State::Pending,
+        State::Cancelled,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, pending, live) = dispatch_route(&journal(root.path())).await;
+        let mut calls = 0;
+        let result = service
+            .dispatch_once(|record, _| {
+                calls += 1;
+                assert_eq!(record, pending);
+                async move { Ok(reported) }
+            })
+            .await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(&result, Err(Error::OutcomeUnknown { operation_id, .. })
+                if operation_id == &pending.operation_id),
+            "unconfirmed dispatch must stay reconcilable: {result:?}"
+        );
+        drop(service);
+        let store = journal(root.path());
+        let restored = Service::restore(store.clone(), "handoff", live.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load("handoff").await.unwrap().as_ref(),
+            Some(&pending)
+        );
+        assert!(matches!(
+            restored.dispatch_once(|_, _| async { panic!("redispatch") }).await,
+            Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == pending.operation_id
+        ));
+        assert!(matches!(
+            restored.reconcile_dispatch(|_, _, _| async { Ok(None) }).await,
+            Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == pending.operation_id
+        ));
+        assert_eq!(
+            store.load("handoff").await.unwrap().as_ref(),
+            Some(&pending)
+        );
+        let settled = restored
+            .reconcile_dispatch(|scope, record, _| {
+                assert_eq!(scope, namespace("run-1"));
+                assert_eq!(record, pending);
+                async { Ok(Some(receipt(&pending))) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(settled.version, 2);
+        assert_eq!(settled.state, complete());
+        drop(restored);
+        drop(store);
+        let store = journal(root.path());
+        let reopened = Service::restore(store.clone(), "handoff", live)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .reconcile_dispatch(|_, _, _| async { panic!("duplicate lookup") })
+                .await
+                .unwrap(),
+            settled
+        );
+        recover(&store, &pending, false).await;
+    }
+}
+
+#[tokio::test]
+async fn dispatch_unconfirmed_does_not_change_explicit_terminals() {
+    for final_state in [
+        State::Failed {
+            code: "DECLINED".into(),
+            message: "declined".into(),
+            retryable: true,
+        },
+        State::Unknown {
+            reason: "explicit terminal".into(),
+            retryable: false,
+        },
+    ] {
+        let store = local();
+        let (service, _, live) = dispatch_route(&store).await;
+        let saved = if matches!(final_state, State::Unknown { .. }) {
+            interrupt(&service).await;
+            store
+                .resolve("handoff", 1, final_state.clone())
+                .await
+                .unwrap()
+        } else {
+            service
+                .dispatch_once(|_, _| async { Ok(final_state.clone()) })
+                .await
+                .unwrap()
+        };
+        assert_eq!(saved.version, 2);
+        assert_eq!(saved.state, final_state);
+        let restored = Service::restore(store, "handoff", live).await.unwrap();
+        assert_eq!(
+            restored
+                .reconcile_dispatch(|_, _, _| async { panic!("terminal lookup") })
+                .await
+                .unwrap(),
+            saved
+        );
+    }
+}
+
+#[tokio::test]
 async fn reconcile_dispatch_requires_own_claim_and_explicit_grant() {
     let store = local();
     let (service, mut pending, authority) = dispatch_route(&store).await;

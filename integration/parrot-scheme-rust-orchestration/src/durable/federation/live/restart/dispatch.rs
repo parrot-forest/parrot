@@ -174,6 +174,12 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
                 });
             }
             written.unwrap();
+            if fault == "reported-unknown" {
+                return Ok(State::Unknown {
+                    reason: "awaiting confirmation".into(),
+                    retryable: true,
+                });
+            }
             if fault.starts_with("journal-") {
                 // Lose only the terminal CAS connection, never the peer's claim response.
                 tokio::time::timeout(Duration::from_secs(15), async {
@@ -197,7 +203,7 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
         match fault {
             "race" => assert_eq!(result.unwrap().state, complete()),
             "terminal-ack" | "business-before" | "business-after" | "journal-before"
-            | "journal-after" => assert!(
+            | "journal-after" | "reported-unknown" => assert!(
                 matches!(result, Err(Error::OutcomeUnknown { operation_id, .. })
                 if operation_id == "run-1:scheme:step-1")
             ),
@@ -233,7 +239,11 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str, rejoined: bool) 
     saved.verify_binding(&expected).unwrap();
     let effects = ledger.read("effect").await.unwrap();
     if matches!(fault, "claim-ack" | "business-before")
-        || (!rejoined && matches!(fault, "exit" | "business-after" | "journal-before"))
+        || (!rejoined
+            && matches!(
+                fault,
+                "exit" | "business-after" | "journal-before" | "reported-unknown"
+            ))
     {
         assert!(
             matches!(retry, Err(Error::OutcomeUnknown { operation_id, .. })
@@ -271,7 +281,7 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str, rejoined: bool) 
         .reconcile_dispatch(|scope, pending, remaining| async move {
             assert!(matches!(
                 fault,
-                "exit" | "business-after" | "journal-before"
+                "exit" | "business-after" | "journal-before" | "reported-unknown"
             ));
             assert_eq!(scope, receipt.scope);
             assert_eq!(pending, receipt.pending);
@@ -394,6 +404,7 @@ async fn dispatch_once_across_services() {
         "race",
         "claim-ack",
         "terminal-ack",
+        "reported-unknown",
         "exit",
         "business-before",
         "business-after",
