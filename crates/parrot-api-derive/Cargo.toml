@@ -25,7 +25,8 @@ toml_edit = { version = "0.22", default-features = false, features = ["parse"] }
 darling = "0.20"
 
 [dev-dependencies]
-# Doc examples exercise the generated code paths, which reference parrot_api.
-parrot-api = { version = "0.1.2", path = "../parrot-api", features = ["remote-protobuf"] }
+# Workspace doctests use the API, which depends on this macro crate. A version
+# here would require the downstream API to be published before its own macros.
+parrot-api = { path = "../parrot-api", features = ["remote-protobuf"] }
 serde = { version = "1", features = ["derive"] }
 prost = "0.14.4"

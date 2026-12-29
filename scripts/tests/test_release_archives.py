@@ -24,6 +24,35 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_reverse_dev_dependencies_do_not_require_unpublished_packages(self):
+        manifests = {name: tomllib.loads((archives.ROOT / path).read_text())
+                     for name, path in archives.MANIFESTS.items()}
+        dependencies = {}
+        dev_edges = []
+        for name, data in manifests.items():
+            dependencies[name] = set()
+            for table in [data, *data.get('target', {}).values()]:
+                for section in ('dependencies', 'build-dependencies', 'dev-dependencies'):
+                    for alias, dep in table.get(section, {}).items():
+                        if not isinstance(dep, dict) or 'path' not in dep:
+                            continue
+                        target = dep.get('package', alias)
+                        if section == 'dev-dependencies':
+                            dev_edges.append((name, target, dep))
+                        else:
+                            dependencies[name].add(target)
+        for name, target, dep in dev_edges:
+            pending, seen = [target], set()
+            while pending:
+                current = pending.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                pending.extend(dependencies.get(current, ()))
+            if name in seen:
+                with self.subTest(package=name, dev_dependency=target):
+                    self.assertNotIn('version', dep)
+
     def test_local_self_dev_dependencies_are_omitted_from_archives(self):
         # With a version, Cargo looks up the package itself on the registry
         # before it has been published. A warm index can hide this failure.
