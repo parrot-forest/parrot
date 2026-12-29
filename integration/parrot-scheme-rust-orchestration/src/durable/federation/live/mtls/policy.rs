@@ -83,14 +83,7 @@ impl Fixture {
         &self,
         handler: Service,
     ) -> (Store, CancellationHandle, tokio::task::JoinHandle<()>) {
-        let ca = Ca::new();
-        let worker = ca.issue("worker.test");
-        let server = ca.issue("journal.test");
-        let config = MtlsServiceConfig::new(ca.roots.clone(), vec![server.0], server.1)
-            .unwrap()
-            .with_route(&worker.0, self.ns.clone(), Arc::new(handler))
-            .unwrap();
-        let (addr, stop, task) = launch(MtlsDurableServer::new(config), Default::default()).await;
+        let (addr, ca, worker, stop, task) = self.serve(handler).await;
         let transport = ca.transport(&addr, &worker, "journal.test");
         let mut run = self.ns.clone();
         run.run_id = self.expected.run_id.clone();
@@ -103,6 +96,27 @@ impl Fixture {
         )
         .unwrap();
         (remote, stop, task)
+    }
+
+    async fn serve(
+        &self,
+        handler: Service,
+    ) -> (
+        String,
+        Ca,
+        Identity,
+        CancellationHandle,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let ca = Ca::new();
+        let worker = ca.issue("worker.test");
+        let server = ca.issue("journal.test");
+        let config = MtlsServiceConfig::new(ca.roots.clone(), vec![server.0], server.1)
+            .unwrap()
+            .with_route(&worker.0, self.ns.clone(), Arc::new(handler))
+            .unwrap();
+        let (addr, stop, task) = launch(MtlsDurableServer::new(config), Default::default()).await;
+        (addr, ca, worker, stop, task)
     }
 
     async fn block_feed(&self) -> (Transaction<'static, Postgres>, i32) {

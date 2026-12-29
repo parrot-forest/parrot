@@ -56,6 +56,47 @@ async fn worker() {
         PrivateKeyDer::try_from(key).unwrap(),
     )
     .unwrap();
+    if let Some(case) = phase.strip_prefix("expiry-") {
+        let (when, operation) = case.split_once('-').unwrap();
+        let mut ns = namespace("");
+        ns.application_id.clone_from(&expected.application_id);
+        let mut run = ns.clone();
+        run.run_id.clone_from(&expected.run_id);
+        let remote = Store::new(
+            Arc::new(DurableServiceClient::new(Arc::new(transport), ns)),
+            run,
+        )
+        .unwrap();
+        let result = match operation {
+            "create" => remote.create(expected).await,
+            "resolve" => remote.resolve("handoff", 1, complete()).await.map(|_| ()),
+            "cancel" => remote
+                .resolve("handoff", 1, State::Cancelled)
+                .await
+                .map(|_| ()),
+            _ => panic!("unexpected mutation"),
+        };
+        let outcome = match (when, result) {
+            ("before", Err(Error::Fenced(_))) => "fenced",
+            (
+                "after",
+                Err(Error::Unknown {
+                    request_id, reason, ..
+                }),
+            ) if request_id.starts_with("durable-client-")
+                && reason == "continuation authorization changed during commit" =>
+            {
+                "unknown"
+            }
+            other => panic!("unexpected acknowledgement: {other:?}"),
+        };
+        assert!(matches!(
+            remote.load("handoff").await,
+            Err(Error::Fenced(_))
+        ));
+        println!("MTLS_OUTCOME {outcome}");
+        return;
+    }
     let remote = client(transport);
     match phase.as_str() {
         "owner" => {

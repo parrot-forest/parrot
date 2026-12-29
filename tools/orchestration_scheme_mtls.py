@@ -72,8 +72,11 @@ def test(name):
 
 
 def worker(args, db, endpoint, phase, material, away):
-    marker = {"owner": "unknown", "complete": "recovered 2/3", "pending": "pending",
-              "retired": "retired-rejected"}[phase]
+    if phase.startswith("expiry-"):
+        marker = {"before": "fenced", "after": "unknown"}[phase.split("-")[1]]
+    else:
+        marker = {"owner": "unknown", "complete": "recovered 2/3", "pending": "pending",
+                  "retired": "retired-rejected"}[phase]
     if away:
         result = on_remote(args, {ENDPOINT: endpoint}, {PHASE: phase}, test("worker"),
                            stdin_material=material)
@@ -83,6 +86,39 @@ def worker(args, db, endpoint, phase, material, away):
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     check_result(result, "MTLS_OUTCOME " + marker)
     return marker
+
+
+def expiry_cycle(args, operation, when, away):
+    phase = f"expiry-{when}-{operation}"
+    server = "durable::federation::live::mtls::policy::read_expiry::server"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="scheme-expiry-") as tmp:
+        db = {k: v for k, v in os.environ.items()
+              if not k.startswith(("PG", "PARROT_")) and k != "DATABASE_URL"}
+        path, log = Path(tmp) / "worker.client", Path(tmp) / "server.log"
+        db.update(PGHOST=tmp, PGUSER="fixture", PGDATABASE="postgres")
+        connect(db, 55433)
+        settings = {**db, PHASE: phase, "PARROT_MTLS_CLIENT": str(path)}
+        cmd = [args.exe, "--ignored", "--exact", server, "--nocapture"]
+        with instance(db, "primary", 55433, hold_ack=True):
+            with service(cmd, settings, log, "MTLS_READY", 0) as endpoint:
+                material = json.loads(path.read_bytes())
+                path.unlink()
+                result = worker(args, db, endpoint, phase, material, away)
+                path.with_suffix(".done").touch(exist_ok=False)
+        output = log.read_text()
+    expected = (1 if operation == "create" else 2) + int(when == "after")
+    if (output.splitlines().count(f"MTLS_JOURNAL {phase} {expected}") != 1 or
+            output.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1):
+        raise RuntimeError("missing committed history proof")
+    pattern = (r"^read expiry: blocked=(\d+) expires=(\d+) release=(\d+)$"
+               if when == "before" else
+               rf"^committed rows={expected} observed=(\d+) expires=(\d+) ack=(\d+)$")
+    times, = re.findall(pattern, output, re.M)
+    start, expiry, end = map(int, times)
+    if not 0 < start < expiry <= end:
+        raise RuntimeError("read did not expire during the observed operation")
+    return dict(case=phase, client="remote" if away else "local", outcome=result,
+                events=expected, start_ms=start, expires_ms=expiry, end_ms=end)
 
 
 def policy(args, db, phase):
@@ -258,6 +294,8 @@ def cycle(args, case, away):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--read-expiry", action="store_true",
+                        help="check independent read expiry before and after PostgreSQL commit")
     parser.add_argument("--migrate-service", action="store_true",
                         help="restore the service on the promoted Linux database host")
     parser.add_argument("--host")
@@ -266,6 +304,8 @@ def main():
     parser.add_argument("--standby-image", default="postgres:17")
     parser.add_argument("--remote-bin")
     args = parser.parse_args()
+    if args.read_expiry and args.migrate_service:
+        parser.error("read expiry runs against a single database")
     if args.local_only and args.migrate_service:
         parser.error("--migrate-service requires a remote standby")
     metadata = dict(local=os.uname().sysname, arch=os.uname().machine)
@@ -278,14 +318,20 @@ def main():
             parser.error("standby requires an unprivileged user")
         args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
         args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
-        args.standby_image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}",
-                                    args.standby_image)
-        metadata.update(remote=remote(args, "uname", "-sm"), image=args.image,
-                        standby_image=args.standby_image, remote_binary=args.digest)
+        if not args.read_expiry:
+            args.standby_image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}",
+                                        args.standby_image)
+            metadata.update(standby_image=args.standby_image)
+        metadata.update(remote=remote(args, "uname", "-sm"), image=args.image, remote_binary=args.digest)
     args.exe = build(SCHEME, "--features", "postgres-contracts", "--lib")
     metadata.update(local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest())
     print(json.dumps(metadata), flush=True)
     for away in ([False] if args.local_only else [False, True]):
+        if args.read_expiry:
+            for operation in ("create", "resolve", "cancel"):
+                for when in ("before", "after"):
+                    print(json.dumps(expiry_cycle(args, operation, when, away)), flush=True)
+            continue
         for case in CASES:
             print(json.dumps(cycle(args, case, away)), flush=True)
 

@@ -265,3 +265,100 @@ async fn resolve_ack_after_read_expiry_is_unknown() {
 async fn cancel_ack_after_read_expiry_is_unknown() {
     check_ack(3, 1, Some(State::Cancelled)).await;
 }
+
+#[tokio::test]
+#[ignore = "requires the independent read expiry controller"]
+async fn server() {
+    let phase = std::env::var("PARROT_MTLS_PHASE").unwrap();
+    let (when, op) = phase
+        .strip_prefix("expiry-")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let terminal = match op {
+        "create" => None,
+        "resolve" => Some(complete()),
+        "cancel" => Some(State::Cancelled),
+        _ => panic!("unexpected mutation"),
+    };
+    let f = Fixture::with_read_ttl(Some(3500)).await;
+    let prior = if terminal.is_some() { 2 } else { 1 };
+    let authority: Arc<dyn CapabilityAuthority> = match when {
+        "after" => Arc::new(AfterCommit {
+            inner: f.authority(),
+            pool: f.pool.clone(),
+            rows: prior + 1,
+            expires: f.caps.policy.as_ref().unwrap().grants[1]
+                .expires_unix_ms
+                .unwrap(),
+            pause_at: 1,
+            observed: Default::default(),
+        }),
+        "before" => f.authority(),
+        _ => panic!("unexpected stage"),
+    };
+    let handler = Service::provision(
+        f.store.clone(),
+        f.expected.clone(),
+        authority,
+        1,
+        f.caps.clone(),
+    )
+    .await
+    .unwrap();
+    if terminal.is_some() {
+        f.store.create(f.expected.clone()).await.unwrap();
+    }
+    let (addr, ca, worker, stop, task) = f.serve(handler).await;
+    let lock = if when == "after" {
+        None
+    } else if terminal.is_some() {
+        Some(f.block_feed().await)
+    } else {
+        Some(f.block_first_feed(false).await)
+    };
+    let path = std::env::var_os("PARROT_MTLS_CLIENT").unwrap();
+    serde_json::to_writer(
+        std::fs::File::create_new(&path).unwrap(),
+        &(
+            ca.root.as_ref(),
+            worker.0.as_ref(),
+            worker.1.secret_der(),
+            &f.expected,
+        ),
+    )
+    .unwrap();
+    println!("MTLS_READY {addr}");
+    if let Some((tx, pid)) = lock {
+        f.release_after_read_expiry(tx, pid).await;
+    }
+    let done = std::path::Path::new(&path).with_extension("done");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    task.await.unwrap();
+    let rows = prior + i64::from(when == "after");
+    f.assert_journal_counts(rows).await;
+    let saved = f.store.load("handoff").await.unwrap();
+    match rows {
+        1 => assert!(saved.is_none()),
+        2 => assert_eq!(saved, Some(f.expected.clone())),
+        3 => {
+            let record = saved.unwrap();
+            assert_eq!(record.operation_id, f.expected.operation_id);
+            assert_eq!(record.version, 2);
+            assert_eq!(record.state, terminal.unwrap());
+        }
+        _ => unreachable!(),
+    }
+    assert!(matches!(
+        Service::restore(f.store.clone(), "handoff", f.authority()).await,
+        Err(Error::Fenced(_))
+    ));
+    println!("MTLS_JOURNAL {phase} {rows}");
+}

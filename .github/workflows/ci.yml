@@ -1140,6 +1140,7 @@ jobs:
           python3 -B tools/orchestration_scheme_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only --interrupt-commit
           python3 -B tools/orchestration_scheme_mtls.py --local-only
+          python3 -B tools/orchestration_scheme_mtls.py --local-only --read-expiry
           python3 -B tools/orchestration_settlement_handoff.py --local-only
       - name: Check PostgreSQL durable contracts with strict Clippy
         env:
