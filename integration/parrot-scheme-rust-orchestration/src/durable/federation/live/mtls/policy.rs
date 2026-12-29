@@ -3,6 +3,7 @@ use parrot_orchestration_durable::postgres::{
     PostgresAtomicDurableStore, PostgresCapabilityAuthority,
 };
 use sqlx::{PgPool, Postgres, Transaction};
+mod callback;
 mod domain;
 mod read_expiry;
 

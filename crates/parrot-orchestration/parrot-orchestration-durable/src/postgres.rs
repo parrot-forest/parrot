@@ -1357,6 +1357,54 @@ impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableSto
         ))
     }
 
+    async fn verify_history_authorized(
+        &self,
+        run_id: &str,
+        expected: &[OrchestrationEvent],
+        policy: &parrot_orchestration_runtime::EventWritePolicy<'_>,
+    ) -> Result<(), DurableError> {
+        self.check_run(run_id)?;
+        let limit = expected
+            .len()
+            .checked_add(1)
+            .ok_or(DurableError::Conflict)?;
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        self.lock_run(&mut tx, run_id).await?;
+        // Use the append lock order. After waiting for a writer, compare
+        // the whole snapshot, including any newly appended terminal event.
+        let rows = sqlx::query(
+            "select sequence, event_id, event from orchestration_events
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+             order by sequence limit $5",
+        )
+        .bind(&self.namespace.application_id)
+        .bind(&self.namespace.runtime_id)
+        .bind(&self.namespace.tenant_id)
+        .bind(run_id)
+        .bind(sql_i64_usize(limit, "history bound")?)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(sql_error)?;
+        if rows.len() != expected.len() {
+            return Err(DurableError::Conflict);
+        }
+        for (index, (row, event)) in rows.iter().zip(expected).enumerate() {
+            if event.run_id != run_id
+                || row.try_get::<i64, _>("sequence").map_err(sql_error)?
+                    != sql_i64_usize(index, "history index")?
+                || row.try_get::<&str, _>("event_id").map_err(sql_error)? != event.event_id
+                || row
+                    .try_get::<serde_json::Value, _>("event")
+                    .map_err(sql_error)?
+                    != serde_json::to_value(event).map_err(json_error)?
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+        self.check_event_policy(&mut tx, policy).await?;
+        tx.commit().await.map_err(sql_error)
+    }
+
     async fn append_batch_if_authorized(
         &self,
         run_id: &str,

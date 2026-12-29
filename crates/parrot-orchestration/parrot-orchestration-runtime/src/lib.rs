@@ -1289,6 +1289,18 @@ pub trait AtomicEventStore: EventStore {
         None
     }
 
+    /// Confirm a complete, bounded history and the live grant at the same
+    /// serialization point. A stale snapshot must not authorize a callback.
+    /// This check neither appends an event nor grants an execution lease.
+    async fn verify_history_authorized(
+        &self,
+        _run_id: &str,
+        _expected: &[OrchestrationEvent],
+        _policy: &EventWritePolicy<'_>,
+    ) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
+    }
+
     /// Serialize this CAS with policy publication, including revocation.
     /// Unsupported stores must not emulate this with a separate lookup.
     async fn append_batch_if_authorized(

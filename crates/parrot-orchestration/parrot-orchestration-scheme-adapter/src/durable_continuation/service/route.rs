@@ -129,7 +129,13 @@ impl SchemeContinuationService {
     async fn refresh_for_callback(&self, prior: &Record, action: &str) -> Result<Record, Error> {
         let id = &self.expected.continuation_id;
         let fenced = || Error::Fenced(id.clone());
-        let latest = self.journal.load(id).await?.ok_or_else(fenced)?;
+        let page = self
+            .journal
+            .events
+            .read_from(&self.stream, None, 2)
+            .await
+            .map_err(|e| super::super::map_error(id, e))?;
+        let latest = self.journal.decode_history(id, &page)?.ok_or_else(fenced)?;
         latest.verify_binding(&self.expected)?;
         if latest != *prior {
             if matches!(latest.state, State::Pending) {
@@ -139,9 +145,17 @@ impl SchemeContinuationService {
             self.check_grants(action).await?;
             return Ok(latest);
         }
-        // Check expiry again after I/O without opening a new async gap.
-        self.check_scopes(&["read", "resolve", action])
-            .map_err(|_| fenced())?;
+        // The last policy reply can already be stale. Transactional stores
+        // serialize the final check with both revocation and cancellation.
+        let operations = ["read", "resolve", action];
+        if let Some(policy) = self.write_policy(&operations, true) {
+            self.journal
+                .events
+                .verify_history_authorized(&self.stream, &page.events, &policy)
+                .await
+                .map_err(|_| fenced())?;
+        }
+        self.check_scopes(&operations).map_err(|_| fenced())?;
         Ok(latest)
     }
 
