@@ -48,6 +48,212 @@ impl AgentNodeExecutor for Billed {
     }
 }
 
+struct BilledStop {
+    calls: Arc<AtomicUsize>,
+    cancel: bool,
+}
+
+#[async_trait]
+impl AgentNodeExecutor for BilledStop {
+    async fn execute(
+        &self,
+        node: &AgentNodeDefinition,
+        ctx: AgentNodeContext,
+    ) -> Result<NodeResult, parrot_agent_runtime::RuntimeError> {
+        let id = ctx.run_id.clone();
+        Billed(self.calls.clone()).execute(node, ctx).await?;
+        Err(if self.cancel {
+            parrot_agent_runtime::RuntimeError::Cancelled(id)
+        } else {
+            parrot_agent_runtime::RuntimeError::Node {
+                node: node.id.clone(),
+                reason: "charged before failure".into(),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn stopped_journal_recovers_meter_and_child_without_rerunning() {
+    for cancel in [false, true] {
+        let ledger = Arc::new(MemoryStore::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build = |store: Arc<dyn ChildRunStore>| {
+            let runner = child_runner(Arc::new(BilledStop {
+                calls: calls.clone(),
+                cancel,
+            }));
+            let activity = AgentActivity::new(runner)
+                .with_journal(ledger.clone())
+                .with_child_run_store(store);
+            WorkflowRuntime::new(
+                workflow_definition(vec![workflow_node("agent", ACTIVITY)], vec![]),
+                workflow_registry(Arc::new(activity)),
+            )
+            .unwrap()
+        };
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let token = CancellationHandle::new();
+        let first = build(Arc::new(TerminalCasFailureStore {
+            inner: (*ledger).clone(),
+        }));
+        let result = first
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "order",
+                OrchestrationValue::text("paid"),
+                &token,
+                BudgetSnapshot {
+                    max_external_calls: 9,
+                    max_bytes: 250,
+                    max_cost_micros: 500,
+                    ..BudgetSnapshot::new(10, 5000)
+                },
+                RunContextOverrides::default(),
+                cp.clone(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeError::Unknown { .. })),
+            "{result:?}"
+        );
+        let saved = cp.load("order").await.unwrap().unwrap();
+        let id = format!(
+            "order/agent/agent/{}",
+            saved.active_nodes[0].context.step_id
+        );
+        let restored = build(ledger.clone());
+        let rt = restored.inline_runtime();
+        assert!(
+            rt.has_ready_receipt(&saved).await.unwrap(),
+            "missing stopped proof"
+        );
+        assert_eq!(ledger.revision(&id).await.unwrap(), 0);
+        let result = rt
+            .resume_ready_checkpoint(saved.clone(), &token, true, cp.clone(), None)
+            .await;
+        let status = if cancel {
+            assert!(
+                matches!(result, Err(RuntimeError::Cancelled(_))),
+                "{result:?}"
+            );
+            ChildRunStatus::Cancelled
+        } else {
+            assert!(
+                matches!(&result, Err(RuntimeError::NodeFailed { message, .. }) if message.contains("charged before failure")),
+                "{result:?}"
+            );
+            ChildRunStatus::Failed
+        };
+        assert_eq!(ledger.get(&id).await.unwrap().unwrap().status, status);
+        let terminal = cp.load("order").await.unwrap().unwrap();
+        let admission = terminal.admission.as_ref().unwrap();
+        assert!(admission.child_reservations.is_empty());
+        assert_eq!(terminal.steps, 2);
+        assert_eq!(admission.budget.consumed_external_calls, 2);
+        assert_eq!(admission.budget.consumed_bytes, 32);
+        assert_eq!(admission.budget.consumed_cost_micros, 123);
+        assert!(rt
+            .resume_ready_checkpoint(saved, &token, true, cp.clone(), None)
+            .await
+            .is_err());
+        assert_eq!(cp.load("order").await.unwrap().unwrap(), terminal);
+        assert_eq!(ledger.revision(&id).await.unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+pub(super) async fn concurrent_stops<S: RunJournal + ChildRunStore + Clone + 'static>(
+    app: &str,
+    ledger: Arc<S>,
+    other: Arc<S>,
+    cancel: bool,
+) {
+    use parrot_orchestration_runtime::ResolutionStop;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runner = child_runner(Arc::new(BilledStop {
+        calls: calls.clone(),
+        cancel,
+    }));
+    let node = workflow_node("agent", ACTIVITY);
+    let ctx = context(app);
+    let op = "parent:one";
+    let id = "parent/agent/agent/one";
+    let first = AgentActivity::new(runner.clone())
+        .with_journal(ledger.clone())
+        .with_child_run_store(Arc::new(TerminalCasFailureStore {
+            inner: (*ledger).clone(),
+        }));
+    assert!(matches!(
+        first.execute(&node, ctx.clone()).await.unwrap(),
+        NodeOutcome::Unknown { .. }
+    ));
+    let bind = |s: Arc<S>| {
+        AgentActivity::new(runner.clone())
+            .with_journal(s.clone())
+            .with_child_run_store(s)
+    };
+    let a = bind(ledger.clone());
+    let b = bind(other.clone());
+    let proof = a.resolution_proof(&node, &ctx, op).await.unwrap();
+    let ResolutionProof::Stopped {
+        ref cause,
+        metering: Some((usage, steps)),
+    } = proof
+    else {
+        panic!("{proof:?}")
+    };
+    assert_eq!(
+        (usage.external_calls, usage.bytes, usage.cost_micros, steps),
+        (2, 32, 123, 1)
+    );
+    for changed in [
+        ResolutionProof::Stopped {
+            cause: ResolutionStop::Failed("substitute".into()),
+            metering: Some((usage, steps)),
+        },
+        ResolutionProof::Stopped {
+            cause: cause.clone(),
+            metering: Some((usage, steps + 1)),
+        },
+        ResolutionProof::Stopped {
+            cause: cause.clone(),
+            metering: None,
+        },
+    ] {
+        assert!(a.confirm_stop(&node, &ctx, op, &changed).await.is_err());
+    }
+    assert!(a
+        .confirm_resolution(&node, &ctx, op, &ctx.input)
+        .await
+        .is_err());
+    assert_eq!(other.revision(id).await.unwrap(), 0);
+    let (x, y) = tokio::join!(
+        a.confirm_stop(&node, &ctx, op, &proof),
+        b.confirm_stop(&node, &ctx, op, &proof)
+    );
+    x.unwrap();
+    y.unwrap();
+    assert_eq!(other.revision(id).await.unwrap(), 1);
+    assert_eq!(b.resolution_proof(&node, &ctx, op).await.unwrap(), proof);
+    assert_eq!(
+        ledger.get(id).await.unwrap().unwrap().status,
+        if cancel {
+            ChildRunStatus::Cancelled
+        } else {
+            ChildRunStatus::Failed
+        }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stopped_journal_concurrent_memory_readers_require_exact_proof() {
+    for cancel in [false, true] {
+        let ledger = Arc::new(MemoryStore::default());
+        concurrent_stops("shop", ledger.clone(), ledger, cancel).await;
+    }
+}
+
 struct InterruptedCommit<S> {
     inner: Arc<S>,
     after_commit: bool,

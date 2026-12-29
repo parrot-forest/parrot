@@ -207,6 +207,17 @@ pub trait NodeExecutor: Send + Sync {
         Ok(())
     }
 
+    /// Finalize an application-owned stop after rechecking its exact receipt.
+    async fn confirm_stop(
+        &self,
+        _node: &NodeSpec,
+        _ctx: &NodeContext,
+        _operation_id: &str,
+        _proof: &ResolutionProof,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     /// Return a deployment-local executor when application code validates
     /// values internally. A shared registry must never be mutated in place.
     fn bind_schemas(
@@ -5912,9 +5923,13 @@ impl InlineRuntime {
                     }
                 }
             }
-            if let ResolutionProof::Stopped { cause, metering } = proof {
+            if let ResolutionProof::Stopped {
+                ref cause,
+                metering,
+            } = proof
+            {
                 if let Some((usage, actual)) = metering {
-                    if cause == ResolutionStop::Cancelled
+                    if *cause == ResolutionStop::Cancelled
                         && actual == 0
                         && usage == ResourceCost::default()
                     {
@@ -5923,7 +5938,12 @@ impl InlineRuntime {
                         admission.settle_receipt(&active.context, &mut steps, usage, actual)?;
                     }
                 }
-                let (error, kind) = match cause {
+                if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
+                    executor
+                        .confirm_stop(&active.node, &active.context, &operation_id, &proof)
+                        .await?;
+                }
+                let (error, kind) = match cause.clone() {
                     ResolutionStop::Failed(message) => (
                         RuntimeError::NodeFailed {
                             node: active.node.id.clone(),

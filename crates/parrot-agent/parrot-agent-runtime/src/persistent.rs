@@ -37,6 +37,20 @@ impl GraphRunner {
         input: &AgentValue,
         metadata: &Metadata,
     ) -> Result<Option<Journal>, RuntimeError> {
+        Ok(self
+            .terminal_journal(id, input, metadata)
+            .await?
+            .filter(|run| run.status == Status::Completed))
+    }
+
+    /// Inspect a completed run or a confirmed executor stop. A control-plane
+    /// interrupt alone cannot establish the last attempted step's usage.
+    pub async fn terminal_journal(
+        &self,
+        id: &str,
+        input: &AgentValue,
+        metadata: &Metadata,
+    ) -> Result<Option<Journal>, RuntimeError> {
         let Some(store) = &self.journal else {
             return Ok(None);
         };
@@ -45,21 +59,62 @@ impl GraphRunner {
             Err(parrot_agent_durable::StoreError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if run.status != Status::Completed {
+        if !matches!(
+            run.status,
+            Status::Completed | Status::Failed | Status::Cancelled
+        ) {
             return Ok(None);
         }
-        let output = &run.checkpoint.state.value;
+        let invalid =
+            || RuntimeError::InvalidInput("agent journal does not match child admission".into());
         if run.graph != *self.graph
             || run.checkpoint.run_id != id
             || run.checkpoint.graph_version != self.graph.version
-            || run.next.is_some()
             || run.checkpoint.version == 0
+            || run.events.iter().any(|event| event.identity().0 != id)
+            || run.events.last().map(|e| e.identity().1) != run.checkpoint.last_event_id.as_deref()
             || !matches!(run.events.first(),Some(AgentEvent::RunStarted{run_id,input:old,metadata:saved,..}) if run_id==id && old==input && saved==metadata)
-            || !matches!(run.events.last(),Some(AgentEvent::RunCompleted{run_id,output:value,event_id}) if run_id==id && output==value && Some(event_id)==run.checkpoint.last_event_id.as_ref())
         {
-            return Err(RuntimeError::InvalidInput(
-                "completed agent journal does not match child admission".into(),
-            ));
+            return Err(invalid());
+        }
+        if run.status != Status::Completed {
+            let ordinal = run
+                .checkpoint
+                .state
+                .version
+                .checked_add(1)
+                .ok_or_else(invalid)?;
+            let step = format!("{id}:step:{ordinal}");
+            match (&run.status, run.events.last()) {
+                (
+                    Status::Failed,
+                    Some(AgentEvent::RunFailed {
+                        event_id, error, ..
+                    }),
+                ) if *event_id == format!("{id}:failed") && !error.trim().is_empty() => {}
+                (Status::Cancelled, Some(AgentEvent::Interrupt { event_id, .. })) => {
+                    if *event_id != format!("{step}:cancelled") {
+                        return Ok(None);
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+            if ordinal > u64::from(self.graph.budgets.max_steps)
+                || !matches!(run.events.iter().rev().nth(1),
+                    Some(AgentEvent::NodeStarted { event_id, step_id, node_id, .. })
+                    if *event_id == format!("{step}:start") && *step_id == step
+                        && Some(node_id) == run.next.as_ref()
+                        && self.graph.nodes.iter().any(|node| node.id == *node_id))
+            {
+                return Err(invalid());
+            }
+            return Ok(Some(run));
+        }
+        let output = &run.checkpoint.state.value;
+        if run.next.is_some()
+            || !matches!(run.events.last(),Some(AgentEvent::RunCompleted{output:value,..}) if output==value)
+        {
+            return Err(invalid());
         }
         self.graph
             .output_schema
@@ -281,6 +336,7 @@ impl GraphRunner {
                 None => error,
             };
             let mut task = executor.execute(node, context);
+            let mut executor_cancelled = false;
             let result = loop {
                 tokio::select! {
                     biased;
@@ -291,7 +347,15 @@ impl GraphRunner {
                     } else {
                         RuntimeError::Node{node:current.clone(),reason:"node timeout".into()}
                     })),
-                    result=&mut task=>break result,
+                    result=&mut task=>{
+                        if let Err(RuntimeError::Cancelled(run_id)) = &result {
+                            if executor.provider_id().is_some() {
+                                break Err(interrupted(RuntimeError::Cancelled(id.clone())));
+                            }
+                            executor_cancelled = run_id == &id;
+                        }
+                        break result
+                    },
                     _=tokio::time::sleep(Duration::from_millis(100))=>{
                         if store.restore(&id).await?.status==Status::Cancelled{return Err(interrupted(RuntimeError::Cancelled(id.clone())))}
                     }
@@ -319,7 +383,16 @@ impl GraphRunner {
                 Ok(result) => result,
                 Err(error @ RuntimeError::ProviderOutcomeUnknown { .. }) => return Err(error),
                 Err(RuntimeError::Cancelled(_)) => {
-                    run.transition(Status::Cancelled, "cancelled during node execution")?;
+                    if executor_cancelled {
+                        run.record(AgentEvent::Interrupt {
+                            event_id: format!("{step}:cancelled"),
+                            run_id: id.clone(),
+                            reason: "executor confirmed cancellation".into(),
+                        })?;
+                        run.status = Status::Cancelled;
+                    } else {
+                        run.transition(Status::Cancelled, "cancelled during node execution")?;
+                    }
                     store.commit(run).await?;
                     return Err(RuntimeError::Cancelled(id));
                 }

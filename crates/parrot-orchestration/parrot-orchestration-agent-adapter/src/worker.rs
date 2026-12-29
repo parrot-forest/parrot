@@ -304,6 +304,18 @@ impl NodeExecutor for RemoteAgentActivity {
         self.deployment.activity.recover_child(node, ctx).await
     }
 
+    async fn confirm_stop(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        op: &str,
+        proof: &ResolutionProof,
+    ) -> Result<(), RuntimeError> {
+        self.proof(node, ctx, op, recovery::ReceiptMode::Stop(proof))
+            .await
+            .and_then(|current| recovery::check_stop(current, proof))
+    }
+
     async fn confirm_resolution(
         &self,
         node: &NodeSpec,

@@ -733,7 +733,15 @@ impl AgentActivity {
         parrot_agent_core::UsageTotals::default()
             .accumulate(saved.limit, totals)
             .map_err(|_| invalid())?;
-        let steps = u32::try_from(run.checkpoint.state.version).map_err(|_| invalid())?;
+        let mut steps = u32::try_from(run.checkpoint.state.version).map_err(|_| invalid())?;
+        if matches!(
+            run.status,
+            parrot_agent_durable::JournalStatus::Failed
+                | parrot_agent_durable::JournalStatus::Cancelled
+        ) {
+            // A confirmed stop consumed its attempt without advancing the state.
+            steps = steps.checked_add(1).ok_or_else(invalid)?;
+        }
         let cost = ResourceCost {
             bytes: totals.bytes,
             cost_micros: totals.cost_micros,
@@ -776,6 +784,17 @@ impl NodeExecutor for AgentActivity {
         ctx: &NodeContext,
     ) -> Result<Option<NodeOutcome>, parrot_orchestration_runtime::RuntimeError> {
         self.recover_child(node, ctx).await
+    }
+    async fn confirm_stop(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        operation: &str,
+        proof: &parrot_orchestration_runtime::ResolutionProof,
+    ) -> Result<(), parrot_orchestration_runtime::RuntimeError> {
+        self.child_proof(node, ctx, operation, recovery::ReceiptMode::Stop(proof))
+            .await
+            .and_then(|current| recovery::check_stop(current, proof))
     }
     async fn confirm_resolution(
         &self,

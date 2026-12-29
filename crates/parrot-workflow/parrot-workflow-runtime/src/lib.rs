@@ -90,6 +90,16 @@ impl NodeExecutor for ActivityNode {
         Ok(receipt)
     }
 
+    async fn confirm_stop(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        id: &str,
+        proof: &ResolutionProof,
+    ) -> Result<(), RuntimeError> {
+        self.executor.confirm_stop(node, ctx, id, proof).await
+    }
+
     async fn confirm_resolution(
         &self,
         node: &NodeSpec,
@@ -1095,6 +1105,16 @@ impl NodeExecutor for CompensationNode {
         ctx: &NodeContext,
     ) -> Result<Option<NodeOutcome>, RuntimeError> {
         self.executor.recover_attempt(node, ctx).await
+    }
+
+    async fn confirm_stop(
+        &self,
+        node: &NodeSpec,
+        ctx: &NodeContext,
+        id: &str,
+        proof: &ResolutionProof,
+    ) -> Result<(), RuntimeError> {
+        self.executor.confirm_stop(node, ctx, id, proof).await
     }
 
     async fn confirm_resolution(

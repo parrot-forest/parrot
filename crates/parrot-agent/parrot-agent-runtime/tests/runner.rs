@@ -428,10 +428,69 @@ async fn journal_persists_cancelled_terminal_state_after_inflight_node() {
     ));
     let snapshot = store.restore("cancelled-journal").await.unwrap();
     assert_eq!(snapshot.status, JournalStatus::Cancelled);
+    assert!(runner
+        .terminal_journal(
+            "cancelled-journal",
+            &AgentValue::Integer(0),
+            &Default::default()
+        )
+        .await
+        .unwrap()
+        .is_none());
     assert!(snapshot.events.iter().any(|event| {
         matches!(event, parrot_agent_core::AgentEvent::Interrupt { reason, .. } if reason.contains("cancelled"))
     }));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stopped_journal_rejects_unbound_terminal_events() {
+    use parrot_agent_core::AgentEvent;
+    use parrot_agent_durable::{Journal, JournalStatus, MemoryStore, RunJournal};
+    for field in 0..7 {
+        let store = Arc::new(MemoryStore::default());
+        let runner = GraphRunner::new(graph())
+            .unwrap()
+            .with_journal(store.clone());
+        let input = AgentValue::Integer(0);
+        let mut run = Journal::create(graph(), "job".into(), input.clone()).unwrap();
+        run.record(AgentEvent::NodeStarted {
+            event_id: "job:step:1:start".into(),
+            step_id: "job:step:1".into(),
+            run_id: "job".into(),
+            node_id: "a".into(),
+        })
+        .unwrap();
+        run.status = JournalStatus::Failed;
+        run.record(AgentEvent::RunFailed {
+            event_id: "job:failed".into(),
+            run_id: "job".into(),
+            error: "stopped".into(),
+        })
+        .unwrap();
+        match field {
+            0 => run.next = Some("b".into()),
+            1 => run.checkpoint.state.version = 1,
+            2 => run.checkpoint.last_event_id = Some("job:start".into()),
+            3 => run.status = JournalStatus::Cancelled,
+            4 => run.events.swap(0, 1),
+            5 => {
+                if let AgentEvent::NodeStarted { run_id, .. } = &mut run.events[1] {
+                    *run_id = "foreign".into()
+                }
+            }
+            _ => (),
+        }
+        store.commit(&mut run).await.unwrap();
+        let result = runner
+            .terminal_journal("job", &input, &Default::default())
+            .await;
+        if field == 6 {
+            assert_eq!(result.unwrap(), Some(run));
+        } else {
+            assert!(result.is_err(), "unexpected acceptance for field {field}");
+        }
+    }
 }
 
 struct Worker;
@@ -1000,6 +1059,50 @@ async fn conditional_edges_select_matching_branch_and_loop_budget_stops_cycle() 
         cycle.run("cycle-run", AgentValue::Integer(0)).await,
         Err(RuntimeError::StepBudgetExceeded)
     ));
+}
+
+#[tokio::test]
+async fn provider_cancel_without_receipt_keeps_pending_request() {
+    use parrot_agent_durable::{JournalStatus, MemoryStore, RunJournal};
+    struct CancelProvider;
+    #[async_trait]
+    impl NodeExecutor for CancelProvider {
+        fn provider_id(&self) -> Option<&str> {
+            Some("billing")
+        }
+        async fn execute(
+            &self,
+            _: &NodeDefinition,
+            ctx: NodeContext,
+        ) -> Result<NodeResult, RuntimeError> {
+            Err(RuntimeError::Cancelled(ctx.run_id))
+        }
+    }
+    let store = Arc::new(MemoryStore::default());
+    let runner = GraphRunner::new(graph())
+        .unwrap()
+        .with_executor("a", Arc::new(CancelProvider))
+        .with_journal(store.clone());
+    let flag = CancellationFlag::new();
+    let input = AgentValue::Integer(1);
+    for _ in 0..2 {
+        assert!(matches!(
+            runner.run_with_cancel("job", input.clone(), &flag).await,
+            Err(RuntimeError::ProviderOutcomeUnknown { request_id, .. }) if request_id == "job:step:1"
+        ));
+        assert!(flag.pending_provider("job").is_some());
+        let saved = store.restore("job").await.unwrap();
+        assert!(matches!(
+            saved.status,
+            JournalStatus::ProviderPending { .. }
+        ));
+        assert_eq!(saved.checkpoint.version, 2);
+        assert!(runner
+            .terminal_journal("job", &input, &Default::default())
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[tokio::test]

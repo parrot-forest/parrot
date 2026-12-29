@@ -34,6 +34,21 @@ async fn drop_during_terminal_cas_recovers_from_an_independent_connection() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn stopped_journal_recovery_is_fenced_across_connections() {
+    for cancel in [false, true] {
+        let app = uuid::Uuid::new_v4().to_string();
+        super::agent_receipt::concurrent_stops(
+            &app,
+            store(&app, "merchant").await,
+            store(&app, "merchant").await,
+            cancel,
+        )
+        .await;
+    }
+}
+
 fn child() -> ChildRunRecord {
     ChildRunRecord {
         child_run_id: "child".into(),

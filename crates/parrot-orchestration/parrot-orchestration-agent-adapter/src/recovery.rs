@@ -10,6 +10,15 @@ pub(super) enum ReceiptMode<'a> {
     Inspect,
     Recover,
     Confirm(&'a OrchestrationValue),
+    Stop(&'a Proof),
+}
+
+pub(super) fn check_stop(current: Proof, expected: &Proof) -> Result<(), RuntimeError> {
+    if matches!(current, Proof::Stopped { .. }) && &current == expected {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
 }
 
 impl AgentActivity {
@@ -61,9 +70,73 @@ impl AgentActivity {
         }
         let journal = self
             .runner
-            .completed_journal(&id, &input, &metadata)
+            .terminal_journal(&id, &input, &metadata)
             .await
             .map_err(|_| invalid())?;
+        let persist = |done: ChildRunRecord| async move {
+            if store
+                .update_if_revision(done.clone(), revision)
+                .await
+                .is_err()
+            {
+                let saved = store
+                    .read_bound(&done.child_run_id, binding)
+                    .await
+                    .map_err(|_| invalid())?;
+                if !saved.is_some_and(|(r, _)| r == done) {
+                    return Err(RuntimeError::Unknown {
+                        node: node.id.clone(),
+                        operation_id: operation.into(),
+                        reason: "agent child terminal CAS unconfirmed".into(),
+                    });
+                }
+            }
+            Ok(())
+        };
+        if let Some(run) = journal
+            .as_ref()
+            .filter(|run| run.status != parrot_agent_durable::JournalStatus::Completed)
+        {
+            use parrot_agent_core::AgentEvent;
+            use parrot_agent_durable::JournalStatus;
+            let (status, reason) = match (&run.status, run.events.last()) {
+                (JournalStatus::Failed, Some(AgentEvent::RunFailed { error, .. })) => {
+                    (ChildRunStatus::Failed, error.clone())
+                }
+                (JournalStatus::Cancelled, Some(AgentEvent::Interrupt { reason, .. })) => {
+                    (ChildRunStatus::Cancelled, reason.clone())
+                }
+                _ => return Err(invalid()),
+            };
+            if matches!(mode, ReceiptMode::Confirm(_))
+                || record.result.is_some()
+                || (record.status != ChildRunStatus::Running && record.status != status)
+                || (record.status == ChildRunStatus::Running && record.error.is_some())
+                || reason.trim().is_empty()
+            {
+                return Err(invalid());
+            }
+            let metering = Self::journal_meter(run, &ctx.budget).map_err(|_| invalid())?;
+            if self.worker_binding.is_some() && metering.is_none() {
+                return Ok(Proof::Pending);
+            }
+            let cause = if status == ChildRunStatus::Cancelled {
+                ResolutionStop::Cancelled
+            } else {
+                ResolutionStop::Failed(reason.clone())
+            };
+            let proof = Proof::Stopped { cause, metering };
+            if matches!(mode, ReceiptMode::Stop(expected) if expected != &proof) {
+                return Err(invalid());
+            }
+            if !matches!(mode, ReceiptMode::Inspect) && record.status == ChildRunStatus::Running {
+                let mut done = record;
+                done.status = status;
+                done.error = Some(reason);
+                persist(done).await?;
+            }
+            return Ok(proof);
+        }
         if matches!(
             record.status,
             ChildRunStatus::Failed | ChildRunStatus::Cancelled
@@ -85,7 +158,7 @@ impl AgentActivity {
                 metering: None,
             });
         }
-        if record.error.is_some() {
+        if record.error.is_some() || matches!(mode, ReceiptMode::Stop(_)) {
             return Err(invalid());
         }
         let (value, usage) = if let Some(run) = journal {
@@ -121,23 +194,7 @@ impl AgentActivity {
             let mut done = record;
             done.status = ChildRunStatus::Completed;
             done.result = Some(value);
-            if store
-                .update_if_revision(done.clone(), revision)
-                .await
-                .is_err()
-            {
-                let saved = store
-                    .read_bound(&id, binding)
-                    .await
-                    .map_err(|_| invalid())?;
-                if !saved.is_some_and(|(r, _)| r == done) {
-                    return Err(RuntimeError::Unknown {
-                        node: node.id.clone(),
-                        operation_id: operation.into(),
-                        reason: "agent child completion CAS unconfirmed".into(),
-                    });
-                }
-            }
+            persist(done).await?;
         }
         Ok(match usage {
             Some((usage, steps)) => Proof::Metered {
