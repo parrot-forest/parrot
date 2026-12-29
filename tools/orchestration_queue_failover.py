@@ -1,4 +1,4 @@
-"""Recover queued nodes and metered effects after synchronous PostgreSQL promotion."""
+"""Recover queued nodes or event consumers after synchronous PostgreSQL promotion."""
 import argparse
 import hashlib
 import json
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import uuid
 
-from orchestration_agent_failover import connect, failover_with_probe, promote_after_stop, replica
+from orchestration_agent_failover import connect, failover_with_probe, interrupt_commit, promote_after_stop, replica
 from orchestration_postgres_failover import build, instance, sql, wait_until
 from orchestration_postgres_handoff import APP, invocation, remote, ssh
 
@@ -21,21 +21,33 @@ SNAPSHOT = """select jsonb_build_object(
     'events', (select jsonb_agg(to_jsonb(e) order by sequence) from orchestration_events e))"""
 
 
+FEED_SNAPSHOT = """select jsonb_build_object(
+    'feed', (select jsonb_agg(to_jsonb(f) order by sequence) from orchestration_feed f),
+    'head', (select last_sequence from orchestration_feed_heads),
+    'cursor', (select sequence from orchestration_feed_acks where consumer='billing'))"""
+
+
 def run_role(args, env, role, payload=""):
     sockets = []
     try:
         cmd, child_env = invocation(args, env, args.exe, role, sockets, args.remote_owner)
+        if args.case == "feed" and role == "owner" and args.fault == "commit":
+            output, _ = interrupt_commit("feed", lambda _: (cmd, child_env), env, Path(env["PGHOST"]))
+            return output
         result = subprocess.run(cmd, env=child_env, input=payload + "\n", timeout=40,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if role == "owner":
             if result.returncode != args.crash:
                 raise RuntimeError(f"owner missed exit {args.crash}: {result.stdout}")
-            return
-        marker = "QUEUE_RECOVERED" if role == "takeover" else "QUEUE_FENCED"
-        if (result.returncode or result.stdout.splitlines().count(f"{marker} {args.crash}") != 1
+            return result.stdout
+        if args.case == "feed":
+            marker = ("FEED_RECOVERED " if role == "takeover" else "FEED_STALE ") + args.fault
+        else:
+            marker = ("QUEUE_RECOVERED " if role == "takeover" else "QUEUE_FENCED ") + str(args.crash)
+        if (result.returncode or result.stdout.splitlines().count(marker) != 1
                 or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1):
             raise RuntimeError(f"{role} failed: {result.stdout}")
-        if role == "takeover":
+        if role == "takeover" and args.case == "queue":
             initial, = [line.removeprefix("QUEUE_INITIAL ") for line in result.stdout.splitlines()
                         if line.startswith("QUEUE_INITIAL ")]
             return initial
@@ -52,22 +64,42 @@ def cycle(args, env, primary, standby):
                "standby did not reach synchronous streaming")
     if sql(env, 55433, "show synchronous_commit") != "remote_apply":
         raise RuntimeError("owner must wait for standby replay")
-    run_role(args, env, "owner")
-    before = sql(env, 55433, SNAPSHOT)
+    output = run_role(args, env, "owner")
+    query = FEED_SNAPSHOT if args.case == "feed" else SNAPSHOT
+    before = sql(env, 55433, query)
     saved = json.loads(before)
-    expected = ["step"] if args.crash == 81 else ["step", "step-b"]
-    if (saved["effects"] != expected or len(saved["attempts"]) != 2
-            or saved["checkpoint"]["run_id"] != "run-1" or before != sql(env, 55434, SNAPSHOT)):
-        raise RuntimeError("incomplete or divergent dispatch snapshot")
+    if args.case == "feed":
+        delivered, = [line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("FEED_DELIVERY ")]
+        if (saved["head"] != 3 or saved["cursor"] != (1 if args.fault == "unacked" else 2)
+                or len(saved["feed"]) != 3 or saved["feed"][1]["event_id"] != delivered):
+            raise RuntimeError("subscription and delivery identity diverged")
+    else:
+        expected = ["step"] if args.crash == 81 else ["step", "step-b"]
+        if (saved["effects"] != expected or len(saved["attempts"]) != 2
+                or saved["checkpoint"]["run_id"] != "run-1"):
+            raise RuntimeError("incomplete dispatch snapshot")
+    wait_until(lambda: before == sql(env, 55434, query), "standby did not replay the owner transaction")
     if args.local_only:
         subprocess.run([*primary, "-m", "immediate", "stop"], env=env, check=True, timeout=30)
         promote_after_stop(env, primary, lambda: subprocess.run(
             [*standby, "promote"], env=env, check=True, timeout=30))
         connect(env, 55434)
     else:
-        failover_with_probe(env, primary, *standby, SNAPSHOT, before)
-    if sql(env, 55434, "select pg_is_in_recovery()") != "f" or sql(env, 55434, SNAPSHOT) != before:
-        raise RuntimeError("standby promotion lost dispatch state")
+        failover_with_probe(env, primary, *standby, query, before)
+    if sql(env, 55434, "select pg_is_in_recovery()") != "f" or sql(env, 55434, query) != before:
+        raise RuntimeError("standby promotion lost committed state")
+    if args.case == "feed":
+        run_role(args, env, "takeover", delivered)
+        final = json.loads(sql(env, 55434, query))
+        if final != {**saved, "cursor": 3}:
+            raise RuntimeError("consumer skipped a delivery or mutated feed history")
+        run_role(args, env, "stale")
+        if final != json.loads(sql(env, 55434, query)):
+            raise RuntimeError("stale acknowledgements changed the cursor")
+        return dict(owner="remote" if args.remote_owner else "local", fault=args.fault,
+                    takeover="local" if args.local_only or args.remote_owner else "remote",
+                    cursor_before=saved["cursor"], cursor_after=final["cursor"], stale_rejected=True,
+                    standby=sql(env, 55434, "show server_version"), event_id=delivered)
     initial = run_role(args, env, "takeover")
     loaded = json.loads(initial)
     for key in ("run_id", "checkpoint_version", "fencing_token"):
@@ -89,6 +121,7 @@ def cycle(args, env, primary, standby):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=["queue", "feed"], default="queue")
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
@@ -97,7 +130,6 @@ def main():
     parser.add_argument("--local-bin", type=Path)
     parser.add_argument("--remote-bin")
     args = parser.parse_args()
-    args.case = "queue"
     metadata = dict(local=os.uname().sysname, arch=os.uname().machine,
                     postgres=subprocess.check_output(["pg_ctl", "--version"], text=True).strip())
     if not args.local_only:
@@ -115,7 +147,9 @@ def main():
     metadata.update(local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest())
     print(json.dumps(metadata), flush=True)
     for index in range(2 if args.local_only else 4):
-        args.crash = 81 + (index if args.local_only else index // 2)
+        fault_index = index if args.local_only else index // 2
+        args.crash = (91 if args.case == "feed" else 81) + fault_index
+        args.fault = ("unacked", "commit")[fault_index]
         args.remote_owner = not args.local_only and index % 2 == 1
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("PG", "PARROT_")) and k != "DATABASE_URL"}

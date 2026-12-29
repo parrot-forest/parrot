@@ -45,6 +45,10 @@ def invocation(args, env, exe, role, sockets, remote_owner):
         settings["PARROT_EXIT_NODE"] = str(args.crash)
         if role == "owner":
             settings["PARROT_DISPATCH_QUEUE_CRASH"] = env[APP]
+    elif args.case == "feed":
+        case = ["--ignored", "--exact", "feed::subscription_handoff", "--nocapture"]
+        tag = f"&application_name=parrot-feed-{role}"
+        settings["PARROT_FEED_FAULT"] = args.fault
     owner_side = role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending")
     if getattr(args, "local_only", False) or owner_side != remote_owner:
         return [str(exe), *case], {**env, **settings, ROLE: role, URL: env[URL] + tag}

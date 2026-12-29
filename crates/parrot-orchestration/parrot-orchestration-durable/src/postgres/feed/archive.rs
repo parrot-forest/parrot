@@ -145,18 +145,7 @@ impl PostgresAtomicDurableStore {
             .execute(&mut *tx)
             .await
             .map_err(sql_error)?;
-        let head: Option<i64> = sqlx::query_scalar(
-            "select last_sequence from orchestration_feed_heads
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4",
-        )
-        .bind(&ns.application_id)
-        .bind(&ns.runtime_id)
-        .bind(&ns.tenant_id)
-        .bind(run)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(sql_error)?;
-        let head = db_u64(head.unwrap_or(0), "head")?;
+        let (head, _) = self.feed_bounds(&mut tx, run, None).await?;
         let snap = self.snapshot(&mut tx, run).await?;
         if snap.through > head || after > head {
             return Err(DurableError::Conflict);
@@ -241,6 +230,7 @@ impl PostgresAtomicDurableStore {
         if decode(&row, ns, run)? != *snapshot {
             return Err(DurableError::Conflict);
         }
+        self.feed_bounds(&mut tx, run, Some(consumer)).await?;
         let count=sqlx::query("insert into orchestration_feed_acks as c(application_id,runtime_id,tenant_id,run_id,consumer,sequence)
             select $1,$2,$3,$4,$5,$6 where $7::bigint=0 or exists(select from orchestration_feed_acks
               where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and consumer=$5)

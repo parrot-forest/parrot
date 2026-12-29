@@ -185,6 +185,44 @@ async fn feed_service_handoff_keeps_cursor_across_pools_and_rejects_stale_snapsh
 }
 
 #[tokio::test]
+async fn fully_archived_cursor_requires_the_matching_head() {
+    let Some((db, owner, _)) = run().await else {
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let mut owner = configure(&db, owner, &dir).await;
+    let total = db.read_feed(RUN, 0, 1024).await.unwrap().len() as u64;
+    assert!(total > 1);
+    assert_eq!(owner.archive_feed_page().await.unwrap().events, total);
+    let FeedPage::CursorExpired(snap) = db.read_feed_page(RUN, 0, 1).await.unwrap() else {
+        panic!("expected a retained prefix");
+    };
+    db.ack_feed_snapshot(RUN, "monitor", 0, &snap)
+        .await
+        .unwrap();
+    assert_eq!(db.feed_cursor(RUN, "monitor").await.unwrap(), total);
+    change(
+        &db,
+        "update orchestration_feed_heads set last_sequence=last_sequence-1 where application_id=$1",
+    )
+    .await;
+    assert!(matches!(
+        db.feed_cursor(RUN, "monitor").await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.ack_feed_snapshot(RUN, "other", 0, &snap).await,
+        Err(DurableError::Conflict)
+    ));
+    change(
+        &db,
+        "update orchestration_feed_heads set last_sequence=last_sequence+1 where application_id=$1",
+    )
+    .await;
+    assert_eq!(db.feed_cursor(RUN, "other").await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn missing_or_corrupt_segment_rolls_back_history_restore() {
     let Some((db, owner, _)) = run().await else {
         return;

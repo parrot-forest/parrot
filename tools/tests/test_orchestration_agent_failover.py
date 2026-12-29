@@ -12,7 +12,8 @@ import orchestration_agent_failover as ha
 class CommitTests(unittest.TestCase):
     @patch.object(ha, "sql", return_value="")
     def test_no_unique_target_waits_for_an_exact_match(self, sql):
-        for phase, app in (("charge", "agent-billing"), ("journal", "agent-owner-journal")):
+        for phase, app in (("charge", "agent-billing"), ("journal", "agent-owner-journal"),
+                           ("feed", "parrot-feed-owner")):
             self.assertFalse(ha.disconnect_commit({}, phase))
             query = sql.call_args.args[2]
             self.assertIn(f"application_name = '{app}'", query)

@@ -3,6 +3,200 @@ use parrot_orchestration_core::EventType::*;
 const RUN: &str = "run-1";
 
 #[tokio::test]
+#[ignore = "requires the isolated PostgreSQL feed promotion controller"]
+async fn subscription_handoff() {
+    use parrot_orchestration_runtime::CancellationHandle;
+    use std::io::Write;
+    use tokio::time::{timeout, Duration};
+    let app = std::env::var("PARROT_TEST_HANDOFF_APP").unwrap();
+    assert!(app.starts_with("parrot-handoff-"));
+    let role = std::env::var("PARROT_TEST_HANDOFF_ROLE").unwrap();
+    let mode = std::env::var("PARROT_FEED_FAULT").unwrap();
+    assert!(matches!(mode.as_str(), "unacked" | "commit"));
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let db = PostgresAtomicDurableStore::new(
+        pool,
+        DurableNamespace::new(app, "runtime", "tenant-a", RUN),
+    );
+    let consumer = "billing";
+    if role == "owner" {
+        db.migrate().await.unwrap();
+        db.commit(request()).await.unwrap();
+        db.append(event(RUN, "later")).await.unwrap();
+    }
+    let page = db.read_feed(RUN, 0, 10).await.unwrap();
+    assert_eq!(page.len(), 3);
+    assert_eq!(
+        page.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert!(page.iter().all(|e| e.payload.is_none()));
+    assert!(!serde_json::to_string(&page).unwrap().contains("SECRET"));
+    assert_eq!(db.feed_cursor(RUN, "other").await.unwrap(), 0);
+    if role == "stale" {
+        assert_eq!(db.feed_cursor(RUN, consumer).await.unwrap(), 3);
+        for e in &page[..2] {
+            assert!(matches!(
+                db.ack_feed(RUN, consumer, e.sequence, &e.event_id).await,
+                Err(DurableError::Conflict)
+            ));
+        }
+        assert_eq!(db.feed_cursor(RUN, consumer).await.unwrap(), 3);
+        println!("FEED_STALE {mode}");
+        return;
+    }
+    let stop = CancellationHandle::new();
+    let start = |db: PostgresAtomicDurableStore| {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let cancel = stop.clone();
+        (
+            rx,
+            tokio::spawn(async move { db.stream_feed(RUN, consumer, tx, &cancel).await }),
+        )
+    };
+    timeout(Duration::from_secs(30), async {
+        if role == "owner" {
+            let (mut rx, _task) = start(db.clone());
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first, page[0]);
+            db.ack_feed(RUN, consumer, 1, &first.event_id)
+                .await
+                .unwrap();
+            let second = rx.recv().await.unwrap();
+            assert_eq!(second, page[1]);
+            assert_eq!(db.feed_cursor(RUN, consumer).await.unwrap(), 1);
+            println!("FEED_DELIVERY {}", second.event_id);
+            std::io::stdout().flush().unwrap();
+            if mode == "unacked" {
+                std::process::exit(91);
+            }
+            println!("FEED_BEFORE_COMMIT");
+            std::io::stdout().flush().unwrap();
+            let mut signal = String::new();
+            std::io::stdin().read_line(&mut signal).unwrap();
+            assert_eq!(signal.trim(), "commit");
+            let result = db.ack_feed(RUN, consumer, 2, &second.event_id).await;
+            assert!(
+                matches!(result, Err(DurableError::Unknown { ref operation_id, .. })
+                if operation_id.contains("feed-ack") && operation_id.contains(&second.event_id)),
+                "{result:?}"
+            );
+            println!("FEED_ACK_LOST");
+            std::io::stdout().flush().unwrap();
+            std::process::exit(92);
+        }
+        assert_eq!(role, "takeover");
+        let mut id = String::new();
+        std::io::stdin().read_line(&mut id).unwrap();
+        assert_eq!(id.trim(), page[1].event_id);
+        let current = if mode == "unacked" { 1 } else { 2 };
+        assert_eq!(db.feed_cursor(RUN, consumer).await.unwrap(), current);
+        if current == 1 {
+            assert!(db
+                .ack_feed(RUN, consumer, 3, &page[2].event_id)
+                .await
+                .is_err());
+        }
+        assert!(db
+            .ack_feed(RUN, consumer, current + 1, &page[0].event_id)
+            .await
+            .is_err());
+        let (mut rx, task) = start(db.clone());
+        for expected in &page[current as usize..] {
+            let event = rx.recv().await.unwrap();
+            assert_eq!(&event, expected);
+            assert!(timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err());
+            for _ in 0..2 {
+                db.ack_feed(RUN, consumer, event.sequence, &event.event_id)
+                    .await
+                    .unwrap();
+            }
+        }
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(db.feed_cursor(RUN, consumer).await.unwrap(), 3);
+        assert_eq!(db.feed_cursor(RUN, "other").await.unwrap(), 0);
+        println!("FEED_RECOVERED {mode}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cursor_rejects_acknowledgement_beyond_the_feed_head() {
+    let Some(db) = store().await else { return };
+    db.commit(request()).await.unwrap();
+    let page = db.read_feed(RUN, 0, 2).await.unwrap();
+    db.ack_feed(RUN, "billing", 1, &page[0].event_id)
+        .await
+        .unwrap();
+    sqlx::query("update orchestration_feed_acks set sequence=3 where application_id=$1")
+        .bind(&db.namespace().application_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.feed_cursor(RUN, "billing").await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(db.feed_cursor(RUN, "other").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cursor_rejects_missing_head_without_hiding_committed_events() {
+    let Some(db) = store().await else { return };
+    assert!(db.read_feed(RUN, 0, 1).await.unwrap().is_empty());
+    db.commit(request()).await.unwrap();
+    let first = db.read_feed(RUN, 0, 1).await.unwrap().remove(0);
+    db.ack_feed(RUN, "billing", 1, &first.event_id)
+        .await
+        .unwrap();
+    sqlx::query("delete from orchestration_feed_heads where application_id=$1")
+        .bind(&db.namespace().application_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.feed_cursor(RUN, "billing").await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.read_feed(RUN, 0, 1).await,
+        Err(DurableError::Conflict)
+    ));
+}
+
+#[tokio::test]
+async fn missing_tail_blocks_reads_and_acknowledgements() {
+    let Some(db) = store().await else { return };
+    db.commit(request()).await.unwrap();
+    let first = db.read_feed(RUN, 0, 1).await.unwrap().remove(0);
+    sqlx::query("delete from orchestration_feed where application_id=$1 and sequence=2")
+        .bind(&db.namespace().application_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.read_feed(RUN, 0, 1).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.ack_feed(RUN, "billing", 1, &first.event_id).await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.feed_cursor(RUN, "billing").await,
+        Err(DurableError::Conflict)
+    ));
+}
+
+#[tokio::test]
 async fn direct_append_publishes_only_the_committed_suffix() {
     let Some(db) = store().await else { return };
     let original = request().events;

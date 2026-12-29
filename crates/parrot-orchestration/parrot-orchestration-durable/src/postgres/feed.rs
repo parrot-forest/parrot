@@ -203,16 +203,47 @@ impl PostgresAtomicDurableStore {
         EventFeed::stream_feed(self, run, consumer, output, stop).await
     }
 
+    // Read the three watermarks in a single statement. A fully archived feed
+    // has no hot rows and its snapshot is the only evidence for the head.
+    async fn feed_bounds(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        run: &str,
+        consumer: Option<&str>,
+    ) -> Result<(u64, u64), DurableError> {
+        let ns = &self.namespace;
+        let (head, live, archived, cursor): (i64, i64, i64, i64) = sqlx::query_as(
+            "select
+                coalesce((select last_sequence from orchestration_feed_heads
+                    where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4),0),
+                coalesce((select sequence from orchestration_feed
+                    where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+                    order by sequence desc limit 1),0),
+                coalesce((select through from orchestration_feed_snapshots
+                    where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4),0),
+                coalesce((select sequence from orchestration_feed_acks
+                    where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and consumer=$5),0)",
+        )
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .bind(&ns.tenant_id)
+        .bind(run)
+        .bind(consumer)
+        .fetch_one(conn)
+        .await
+        .map_err(sql_error)?;
+        if head != live.max(archived) || cursor > head {
+            return Err(DurableError::Conflict);
+        }
+        Ok((db_u64(head, "feed head")?, db_u64(cursor, "feed cursor")?))
+    }
+
     /// Last contiguous sequence acknowledged by a named consumer, initially zero.
     pub async fn feed_cursor(&self, run: &str, consumer: &str) -> Result<u64, DurableError> {
         self.check_run(run)?;
         consumer_id(consumer)?;
-        let ns = &self.namespace;
-        let seq:Option<i64>=sqlx::query_scalar("select sequence from orchestration_feed_acks
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and consumer=$5")
-            .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(run).bind(consumer)
-            .fetch_optional(&self.pool).await.map_err(sql_error)?;
-        db_u64(seq.unwrap_or(0), "feed cursor")
+        let mut conn = self.pool.acquire().await.map_err(sql_error)?;
+        Ok(self.feed_bounds(&mut conn, run, Some(consumer)).await?.1)
     }
 
     /// Advance exactly one event. Retrying the current acknowledgement is idempotent.
@@ -236,6 +267,10 @@ impl PostgresAtomicDurableStore {
         }
         let ns = &self.namespace;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        let (head, _) = self.feed_bounds(&mut tx, run, Some(consumer)).await?;
+        if sequence > head {
+            return Err(DurableError::Conflict);
+        }
         let sql = if sequence == 1 {
             "insert into orchestration_feed_acks as c(application_id,runtime_id,tenant_id,run_id,consumer,sequence)
              values($1,$2,$3,$4,$5,$6) on conflict(application_id,runtime_id,tenant_id,run_id,consumer)

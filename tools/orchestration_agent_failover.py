@@ -106,6 +106,7 @@ def promote_after_stop(env, primary, promote_standby):
 def disconnect_commit(env, phase):
     name, statement = {
         "journal": ("agent-owner-journal", "COMMIT"),
+        "feed": ("parrot-feed-owner", "COMMIT"),
         "charge": ("agent-billing", "INSERT INTO AGENT_TEST_CHARGES(APP) VALUES($1)"),
     }[phase]
     result = sql(env, 55433, f"""with target as materialized (
@@ -125,7 +126,12 @@ def disconnect_commit(env, phase):
 
 def interrupt_commit(phase, command, env, root):
     """Drop the worker connection while its own write awaits standby replay."""
-    cmd, settings = command(f"owner-{phase}")
+    if phase == "feed":
+        ready_line, lost_line, exit_code = "FEED_BEFORE_COMMIT", "FEED_ACK_LOST", 92
+        cmd, settings = command("owner")
+    else:
+        ready_line, lost_line, exit_code = f"AGENT_BEFORE_COMMIT {phase}", f"AGENT_ACK_LOST {phase}", 78
+        cmd, settings = command(f"owner-{phase}")
     log = root / "worker.log"
     with log.open("wb") as stream, subprocess.Popen(
             cmd, env=settings, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
@@ -134,7 +140,7 @@ def interrupt_commit(phase, command, env, root):
             def ready():
                 if worker.poll() is not None:
                     raise RuntimeError(log.read_text())
-                return f"AGENT_BEFORE_COMMIT {phase}" in log.read_text().splitlines()
+                return ready_line in log.read_text().splitlines()
 
             wait_until(ready, "worker missed the requested write")
             started = time.monotonic()
@@ -151,7 +157,7 @@ def interrupt_commit(phase, command, env, root):
                         raise RuntimeError(log.read_text())
                     return disconnect_commit(env, phase)
 
-                wait_until(disconnect, "no uniquely identified Agent commit waiting for replay")
+                wait_until(disconnect, f"no uniquely identified {phase} commit waiting for replay")
             finally:
                 sql(env, 55434, "select pg_wal_replay_resume()")
             try:
@@ -159,7 +165,7 @@ def interrupt_commit(phase, command, env, root):
             except subprocess.TimeoutExpired as error:
                 raise RuntimeError(f"worker did not exit: {log.read_text()}") from error
             result = log.read_text()
-            if status != 78 or result.splitlines().count(f"AGENT_ACK_LOST {phase}") != 1:
+            if status != exit_code or result.splitlines().count(lost_line) != 1:
                 raise RuntimeError(result)
         finally:
             stop(worker)
