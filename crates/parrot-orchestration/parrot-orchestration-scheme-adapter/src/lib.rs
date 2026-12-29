@@ -149,8 +149,18 @@ impl SchemeNode {
     }
 }
 
+// Dropping a VM cannot roll back an already admitted host call. Bind the
+// same reconciliation key before dispatch and on any unconfirmed reply.
+fn scheme_operation_id(context: &NodeContext) -> String {
+    format!("{}:{}", context.run_id, context.step_id)
+}
+
 #[async_trait]
 impl NodeExecutor for SchemeNode {
+    fn interrupted_operation_id(&self, _: &NodeSpec, context: &NodeContext) -> Option<String> {
+        Some(scheme_operation_id(context))
+    }
+
     async fn execute(
         &self,
         _node: &NodeSpec,
@@ -166,6 +176,10 @@ impl NodeExecutor for SchemeNode {
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
+        let operation_id = scheme_operation_id(&context);
         let input = self
             .input_projection
             .input(&context.input)
@@ -195,11 +209,10 @@ impl NodeExecutor for SchemeNode {
             Err(SchemeAdapterError::Cancelled) => Outcome::Cancelled,
             Err(_) => Outcome::Failed,
         });
-        let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let output =
-            match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await
+            match futures::future::select(Box::pin(cancellation.cancelled()), Box::pin(call)).await
             {
-                futures::future::Either::Left((result, _)) => match result {
+                futures::future::Either::Right((result, _)) => match result {
                     Ok(output) => output,
                     Err(SchemeAdapterError::Unknown(reason)) => {
                         return Ok(NodeOutcome::Unknown {
@@ -216,7 +229,7 @@ impl NodeExecutor for SchemeNode {
                     Err(SchemeAdapterError::Cancelled) => return Err(NodeError::Cancelled),
                     Err(error) => return Err(NodeError::NonRetryable(error.to_string())),
                 },
-                futures::future::Either::Right((_, _)) => return Err(NodeError::Cancelled),
+                futures::future::Either::Left((_, _)) => return Err(NodeError::Cancelled),
             };
         let output = self
             .output_projection
@@ -348,6 +361,10 @@ impl RestartableSchemeNode {
 
 #[async_trait]
 impl NodeExecutor for RestartableSchemeNode {
+    fn interrupted_operation_id(&self, _: &NodeSpec, context: &NodeContext) -> Option<String> {
+        Some(scheme_operation_id(context))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -408,6 +425,10 @@ impl ResidentSchemeNode {
 
 #[async_trait]
 impl NodeExecutor for ResidentSchemeNode {
+    fn interrupted_operation_id(&self, _: &NodeSpec, context: &NodeContext) -> Option<String> {
+        Some(scheme_operation_id(context))
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -481,7 +502,7 @@ async fn deliver_resident_inner(
     // A generation fences VM delivery. It must not change the business
     // reconciliation key across attempts or a resident restart.
     let unknown = |reason| NodeOutcome::Unknown {
-        operation_id: format!("{}:{}", context.run_id, context.step_id),
+        operation_id: scheme_operation_id(&context),
         reason,
     };
     if cancellation.is_cancelled() {

@@ -10,6 +10,8 @@ mod control;
 #[cfg(test)]
 mod durable;
 #[cfg(test)]
+mod interrupt;
+#[cfg(test)]
 mod projection;
 #[cfg(test)]
 mod schemas;
@@ -72,6 +74,11 @@ fn context(host: &parrot_scheme::Host) -> parrot_scheme::Context {
 
 #[cfg(test)]
 fn runtime(executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
+    runtime_with_node(node("scheme"), executor)
+}
+
+#[cfg(test)]
+fn runtime_with_node(spec: NodeSpec, executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
     InlineRuntime::new(
         "scheme-consumer",
         "shared-scheme-runtime",
@@ -81,7 +88,7 @@ fn runtime(executor: Arc<dyn NodeExecutor>) -> InlineRuntime {
             input_schema: schema("input"),
             state_schema: schema("state"),
             output_schema: schema("output"),
-            nodes: vec![node("scheme")],
+            nodes: vec![spec],
             transitions: vec![],
             policies: ExecutionPolicies::default(),
         },
