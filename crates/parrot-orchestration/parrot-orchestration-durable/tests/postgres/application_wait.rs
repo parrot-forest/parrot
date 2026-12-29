@@ -430,6 +430,135 @@ async fn application_wait_rechecks_proof_and_rejects_stale_notifications() {
 }
 
 #[tokio::test]
+async fn cancellation_rejects_reconfigured_node_before_writing_anything() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Inventory::default());
+    let cp = begin(&db, node.clone()).await;
+    let mut flow = runtime(&db).flow().clone();
+    flow.nodes[0].config = OrchestrationValue::text("other stock contract");
+    let changed = InlineRuntime::new(
+        &db.namespace().application_id,
+        "runtime",
+        flow,
+        NodeRegistry::default().with_executor("work", node.clone()),
+    )
+    .unwrap();
+    let wrong = PostgresRunSupervisor::new(db.pool().clone(), "tenant-a", changed, policy("wrong"))
+        .unwrap()
+        .with_application_wait("work", "1", ApplicationWaitPolicy::Passive)
+        .unwrap();
+    let result = wrong
+        .submit_application_control(cp.checkpoint_version, &cancel())
+        .await;
+    assert!(matches!(result, Err(DurableError::Conflict)), "{result:?}");
+    assert_eq!(wake_count(&db).await, 0);
+    let commands: i64 = sqlx::query_scalar(
+        "select count(*) from orchestration_run_commands where application_id=$1",
+    )
+    .bind(&db.namespace().application_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(commands, 0);
+    assert_eq!(db.load("run-1").await.unwrap(), Some(cp.clone()));
+    supervisor(&db, node, "right")
+        .with_application_wait("work", "1", ApplicationWaitPolicy::Passive)
+        .unwrap()
+        .submit_application_control(cp.checkpoint_version, &cancel())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_is_private_to_application_and_reads_old_receipts() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Inventory::default());
+    let make = |owner| {
+        supervisor(&db, node.clone(), owner)
+            .with_application_wait("work", "1", ApplicationWaitPolicy::Passive)
+            .unwrap()
+    };
+    let cp = begin_with(&db, make("first")).await;
+    let rev = cp.checkpoint_version;
+    for _ in 0..2 {
+        make("controller")
+            .submit_application_control(rev, &cancel())
+            .await
+            .unwrap();
+    }
+    let app = &db.namespace().application_id;
+    let rows: i64 = sqlx::query_scalar(
+        "select count(*) from orchestration_workflow_receipts where application_id=$1",
+    )
+    .bind(app)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    // Recreate the on-disk representation from a pre-split deployment.
+    let moved = sqlx::query("with old as (
+        delete from orchestration_application_cancellations where application_id=$1 returning *)
+        insert into orchestration_workflow_receipts
+        (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
+        select application_id,runtime_id,tenant_id,run_id,'wait_cancel',step_id,proof,convert_to(command_id,'UTF8'),true from old")
+        .bind(app).execute(db.pool()).await.unwrap().rows_affected();
+    assert_eq!(moved, 1);
+    let reports = make("restored")
+        .recover_page(&CancellationHandle::new())
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        db.load("run-1").await.unwrap().unwrap().status,
+        CheckpointStatus::Cancelled,
+        "{reports:?}"
+    );
+    assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancellation_rejects_stale_attempt_and_conflicting_legacy_proof() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Inventory::default());
+    let make = |owner| {
+        supervisor(&db, node.clone(), owner)
+            .with_application_wait("work", "1", ApplicationWaitPolicy::Passive)
+            .unwrap()
+    };
+    let cp = begin_with(&db, make("first")).await;
+    make("controller")
+        .submit_application_control(cp.checkpoint_version, &cancel())
+        .await
+        .unwrap();
+    let app = &db.namespace().application_id;
+    let stop = CancellationHandle::new();
+    for (damage, repair) in [
+        ("update orchestration_application_cancellations set attempt=attempt+1 where application_id=$1",
+         "update orchestration_application_cancellations set attempt=attempt-1 where application_id=$1"),
+        ("insert into orchestration_workflow_receipts
+          (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
+          select application_id,runtime_id,tenant_id,run_id,'wait_cancel',step_id,'wrong',convert_to(command_id,'UTF8'),true
+          from orchestration_application_cancellations where application_id=$1",
+         "delete from orchestration_workflow_receipts where application_id=$1 and kind='wait_cancel'"),
+    ] {
+        assert_eq!(sqlx::query(damage).bind(app).execute(db.pool()).await.unwrap().rows_affected(), 1);
+        let reports = make("stale").recover_page(&stop).await.unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(!matches!(reports[0].status, RecoveryStatus::Completed(_)), "{reports:?}");
+        assert_eq!(db.load("run-1").await.unwrap().as_ref(), Some(&cp));
+        assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sqlx::query(repair).bind(app).execute(db.pool()).await.unwrap().rows_affected(), 1);
+    }
+    let reports = make("restored").recover_page(&stop).await.unwrap();
+    assert_eq!(
+        db.load("run-1").await.unwrap().unwrap().status,
+        CheckpointStatus::Cancelled,
+        "{reports:?}"
+    );
+    assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn application_wait_cancellation_survives_controller_change() {
     let Some(db) = store().await else { return };
     let node = Arc::new(Inventory::default());

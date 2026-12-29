@@ -20,6 +20,18 @@ impl PostgresAtomicDurableStore {
         expected: u64,
         command: &CommandEnvelope,
     ) -> Result<CommandResult, DurableError> {
+        self.submit_deployed_control(flow_id, flow_version, expected, command, None)
+            .await
+    }
+
+    pub(super) async fn submit_deployed_control(
+        &self,
+        flow_id: &str,
+        flow_version: u64,
+        expected: u64,
+        command: &CommandEnvelope,
+        deployment: Option<&parrot_orchestration_core::FlowDefinition>,
+    ) -> Result<CommandResult, DurableError> {
         let (run, signal) = match &command.command {
             RunCommand::Pause { run_id, .. } => (run_id, "pause"),
             RunCommand::Cancel { run_id, .. } => (run_id, "cancel"),
@@ -112,6 +124,20 @@ impl PostgresAtomicDurableStore {
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
         let (cp, _) = history::header(checkpoint)?;
+        // The supervisor and the stored checkpoint may carry different
+        // contracts despite sharing flow and node version numbers.
+        if deployment.is_some_and(|flow| {
+            flow.id != cp.flow_id
+                || flow.version != cp.flow_version
+                || cp.active_nodes.iter().any(|active| {
+                    flow.node(&active.node.id) != Some(&active.node)
+                        || active.context.node_id != active.node.id
+                        || active.context.flow_version != flow.version
+                        || active.context.run_id != cp.run_id
+                })
+        }) {
+            return Err(DurableError::Conflict);
+        }
         match (signal, &cp.status) {
             (
                 "cancel" | "pause",

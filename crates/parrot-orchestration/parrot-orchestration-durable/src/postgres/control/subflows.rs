@@ -27,6 +27,52 @@ pub(super) fn verify_child_intent(
 }
 
 impl PostgresAtomicDurableStore {
+    async fn cancel_waits(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        cp: &RunCheckpoint,
+        command: &str,
+    ) -> Result<Vec<(String, parrot_workflow_core::SubflowStart)>, DurableError> {
+        use parrot_orchestration_runtime::ActiveNodeOutcome;
+        let mut children = Vec::new();
+        let mut workflow = None;
+        let ns = self.namespace();
+        for active in &cp.active_nodes {
+            let ctx = &active.context;
+            if ns.application_id != ctx.application_id
+                || ns.runtime_id != ctx.runtime_id
+                || ns.tenant_id != ctx.tenant_id
+                || ns.run_id != ctx.run_id
+                || ctx.node_id != active.node.id
+                || ctx.flow_version != cp.flow_version
+                || cp.run_id != ctx.run_id
+            {
+                return Err(DurableError::Conflict);
+            }
+            let wait = match &active.outcome {
+                ActiveNodeOutcome::Unknown { .. } => continue,
+                ActiveNodeOutcome::Waiting { wait } => wait,
+                _ => return Err(DurableError::Conflict),
+            };
+            if self.passive(active) {
+                self.cancel_passive_wait(tx, active, command).await?;
+                continue;
+            }
+            let adapter = match &workflow {
+                Some(adapter) => adapter,
+                None => workflow.insert(PostgresWorkflowStore::new(self.clone())?),
+            };
+            if let Some(start) = adapter
+                .cancel_workflow_wait(tx, active, command, &wait.key)
+                .await?
+            {
+                children.push((wait.key.clone(), start));
+            }
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(children)
+    }
+
     // Descendants always extend the parent run id. Acquire their locks in
     // that direction only. Every admission, including the first, takes it.
     pub(super) async fn cascade_cancel(
@@ -38,9 +84,8 @@ impl PostgresAtomicDurableStore {
         let ns = &self.namespace;
         let mut scoped = self.clone();
         scoped.namespace.run_id.clone_from(&cp.run_id);
-        let store = PostgresWorkflowStore::new(scoped)?;
         let mut queue =
-            std::collections::VecDeque::from(store.cancel_waits(tx, cp, command).await?);
+            std::collections::VecDeque::from(scoped.cancel_waits(tx, cp, command).await?);
         while let Some((id, start)) = queue.pop_front() {
             self.lock_related_run(tx, &id).await?;
             let saved=sqlx::query(
@@ -101,11 +146,7 @@ impl PostgresAtomicDurableStore {
             if let Some(child) = saved.filter(|cp| written == 1 && self.cancellable_waits(cp)) {
                 let mut db = self.clone();
                 db.namespace.run_id = id;
-                queue.extend(
-                    PostgresWorkflowStore::new(db)?
-                        .cancel_waits(tx, &child, &derived)
-                        .await?,
-                );
+                queue.extend(db.cancel_waits(tx, &child, &derived).await?);
             }
         }
         Ok(())

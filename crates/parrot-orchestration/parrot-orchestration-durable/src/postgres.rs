@@ -115,6 +115,13 @@ create table if not exists orchestration_application_wakes (
   passive boolean not null, notified boolean not null,
   primary key(application_id,runtime_id,tenant_id,run_id,step_id,attempt)
 );
+create table if not exists orchestration_application_cancellations (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  step_id text not null, attempt bigint not null check(attempt>0),
+  command_id text not null, proof text not null,
+  primary key(application_id,runtime_id,tenant_id,run_id,step_id),
+  unique(application_id,runtime_id,tenant_id,run_id,proof)
+);
 create table if not exists orchestration_workflow_records (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   run_id text not null, kind text not null, object_id text not null,

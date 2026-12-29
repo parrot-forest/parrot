@@ -247,7 +247,7 @@ impl PostgresRunSupervisor {
         }
         let flow = self.runtime.flow();
         self.backend(id, &CancellationHandle::new())
-            .submit_control(&flow.id, flow.version, expected, command)
+            .submit_deployed_control(&flow.id, flow.version, expected, command, Some(flow))
             .await
     }
 

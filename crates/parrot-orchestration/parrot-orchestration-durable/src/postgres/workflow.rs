@@ -643,105 +643,72 @@ fn cancel_operation(command: &str, id: &str) -> String {
 }
 
 impl PostgresWorkflowStore {
-    /// Only a durable, bound application wait can be cancelled by its parent.
-    pub(super) async fn cancel_waits(
+    pub(super) async fn cancel_workflow_wait(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        cp: &RunCheckpoint,
+        active: &parrot_orchestration_runtime::ActiveNode,
         command: &str,
-    ) -> Result<Vec<(String, SubflowStart)>, DurableError> {
-        use parrot_orchestration_runtime::ActiveNodeOutcome;
+        id: &str,
+    ) -> Result<Option<SubflowStart>, DurableError> {
         use parrot_workflow_core::{HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT};
-        let mut children = Vec::new();
-        if cp.active_nodes.is_empty() {
-            return Err(DurableError::Conflict);
-        }
-        for active in &cp.active_nodes {
-            let ctx = &active.context;
-            self.scope(
-                &ctx.application_id,
-                &ctx.runtime_id,
-                &ctx.tenant_id,
-                &ctx.run_id,
-            )
-            .map_err(DurableError::Store)?;
-            if ctx.node_id != active.node.id
-                || ctx.flow_version != cp.flow_version
-                || cp.run_id != ctx.run_id
-            {
-                return Err(DurableError::Conflict);
+        let ctx = &active.context;
+        match active.node.kind.as_str() {
+            TIMER | WAIT_EVENT => self.store.cancel_passive_wait(tx, active, command).await?,
+            HUMAN_TASK => {
+                self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {
+                    let saved = row.as_ref().ok_or("missing approval")?;
+                    if saved.node.as_ref() != Some(&(ctx.node_id.clone(), ctx.flow_version))
+                        || saved.initial.run_id != ctx.run_id
+                        || saved.initial.tenant_id != ctx.tenant_id
+                        || saved.initial.task_id != id
+                        || saved.initial.input != ctx.input
+                        || saved.output != active.node.output_schema
+                    {
+                        return Err("approval cancellation scope mismatch".into());
+                    }
+                    // Preserve a committed approval, even when its acknowledgement was lost.
+                    match receipt {
+                        None => {
+                            *receipt = Some(WorkflowReceipt::RunCancelledTask {
+                                operation_id: cancel_operation(command, id),
+                                command_id: command.into(),
+                            })
+                        }
+                        Some(WorkflowReceipt::HumanTask { task, .. }) if task.result.is_some() => {}
+                        Some(WorkflowReceipt::RunCancelledTask { command_id, .. })
+                            if command_id == command => {}
+                        _ => return Err("conflicting approval cancellation".into()),
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(DurableError::Store)?;
             }
-            let wait = match &active.outcome {
-                ActiveNodeOutcome::Unknown { .. } => continue,
-                ActiveNodeOutcome::Waiting { wait } => wait,
-                _ => return Err(DurableError::Conflict),
-            };
-            let id = &wait.key;
-            match active.node.kind.as_str() {
-                _ if self.store.passive(active) => {
-                    self.store.cancel_passive_wait(tx, active, command).await?
-                }
-                TIMER | WAIT_EVENT => self.store.cancel_passive_wait(tx, active, command).await?,
-                HUMAN_TASK => {
-                    self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {
-                        let saved = row.as_ref().ok_or("missing approval")?;
-                        if saved.node.as_ref() != Some(&(ctx.node_id.clone(), ctx.flow_version))
-                            || saved.initial.run_id != ctx.run_id
-                            || saved.initial.tenant_id != ctx.tenant_id
-                            || saved.initial.task_id != *id
-                            || saved.initial.input != ctx.input
-                            || saved.output != active.node.output_schema
+            SUBFLOW => {
+                let (start, _) = self
+                    .change_locked::<Child, _>(tx, "subflow", id, |row, receipt, _| {
+                        let child = row.as_ref().ok_or("missing subflow")?;
+                        self.check_child(id, &child.record, receipt.as_ref())?;
+                        let start = child
+                            .start
+                            .as_ref()
+                            .ok_or("child not independently managed")?;
+                        if start.parent != *ctx
+                            || child.record.parent_node_id != ctx.node_id
+                            || child.record.parent_budget_version != ctx.state.version
+                            || id != format!("{}/subflow/{}", ctx.run_id, ctx.node_id)
                         {
-                            return Err("approval cancellation scope mismatch".into());
+                            return Err("subflow cancellation scope mismatch".into());
                         }
-                        // Preserve a committed approval, even when its acknowledgement was lost.
-                        match receipt {
-                            None => {
-                                *receipt = Some(WorkflowReceipt::RunCancelledTask {
-                                    operation_id: cancel_operation(command, id),
-                                    command_id: command.into(),
-                                })
-                            }
-                            Some(WorkflowReceipt::HumanTask { task, .. })
-                                if task.result.is_some() => {}
-                            Some(WorkflowReceipt::RunCancelledTask { command_id, .. })
-                                if command_id == command => {}
-                            _ => return Err("conflicting approval cancellation".into()),
-                        }
-                        Ok(())
+                        Ok(receipt.is_none().then(|| start.clone()))
                     })
                     .await
                     .map_err(DurableError::Store)?;
-                }
-                SUBFLOW => {
-                    let (start, _) = self
-                        .change_locked::<Child, _>(tx, "subflow", id, |row, receipt, _| {
-                            let child = row.as_ref().ok_or("missing subflow")?;
-                            self.check_child(id, &child.record, receipt.as_ref())?;
-                            let start = child
-                                .start
-                                .as_ref()
-                                .ok_or("child not independently managed")?;
-                            if start.parent != *ctx
-                                || child.record.parent_node_id != ctx.node_id
-                                || child.record.parent_budget_version != ctx.state.version
-                                || id != &format!("{}/subflow/{}", ctx.run_id, ctx.node_id)
-                            {
-                                return Err("subflow cancellation scope mismatch".into());
-                            }
-                            Ok(receipt.is_none().then(|| start.clone()))
-                        })
-                        .await
-                        .map_err(DurableError::Store)?;
-                    if let Some(start) = start {
-                        children.push((id.clone(), start));
-                    }
-                }
-                _ => return Err(DurableError::Conflict),
+                return Ok(start);
             }
+            _ => return Err(DurableError::Conflict),
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(children)
+        Ok(None)
     }
 }
 

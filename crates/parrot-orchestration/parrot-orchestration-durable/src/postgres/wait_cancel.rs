@@ -1,4 +1,4 @@
-//! Fenced cancellation of passive workflow waits, under the run advisory lock.
+//! Fenced cancellation of passive waits under the run advisory lock.
 use super::*;
 use crate::EventConsumer;
 use parrot_orchestration_core::{EventKind, OrchestrationValue};
@@ -67,6 +67,30 @@ impl PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             };
             self.stage_wake(tx, active, &wait.key, true).await?;
+            let written = sqlx::query(
+                "insert into orchestration_application_cancellations as saved
+                 (application_id,runtime_id,tenant_id,run_id,step_id,attempt,command_id,proof)
+                 values ($1,$2,$3,$4,$5,$6,$7,$8)
+                 on conflict (application_id,runtime_id,tenant_id,run_id,step_id)
+                 do update set proof=excluded.proof where saved.proof=excluded.proof
+                   and saved.attempt=excluded.attempt and saved.command_id=excluded.command_id",
+            )
+            .bind(&ns.application_id)
+            .bind(&ns.runtime_id)
+            .bind(&ns.tenant_id)
+            .bind(&ctx.run_id)
+            .bind(&ctx.step_id)
+            .bind(i64::from(ctx.attempt))
+            .bind(command)
+            .bind(&op)
+            .execute(&mut **tx)
+            .await
+            .map_err(sql_error)?;
+            return if written.rows_affected() == 1 {
+                Ok(())
+            } else {
+                Err(DurableError::Conflict)
+            };
         }
         let inserted = sqlx::query(
             "insert into orchestration_workflow_receipts
@@ -132,20 +156,45 @@ impl PostgresAtomicDurableStore {
         {
             return Err(DurableError::Conflict);
         }
-        let row:Option<(String,Option<String>,Option<Vec<u8>>)>=sqlx::query_as(
-            "select c.command_id,e.operation_id,e.body from orchestration_run_commands c
+        let row=sqlx::query(
+            "select c.command_id,a.attempt,a.command_id as app_command,a.proof,
+                    e.operation_id,e.body,e.resumable from orchestration_run_commands c
+            left join orchestration_application_cancellations a
+              on c.application_id=a.application_id and c.runtime_id=a.runtime_id
+              and c.tenant_id=a.tenant_id and c.run_id=a.run_id and a.step_id=$5
             left join orchestration_workflow_receipts e on c.application_id=e.application_id and c.runtime_id=e.runtime_id
-              and c.tenant_id=e.tenant_id and c.run_id=e.run_id and e.kind='wait_cancel' and e.object_id=$5 and e.resumable
+              and c.tenant_id=e.tenant_id and c.run_id=e.run_id and e.kind='wait_cancel' and e.object_id=$5
             where c.application_id=$1 and c.runtime_id=$2 and c.tenant_id=$3 and c.run_id=$4
               and c.signal='cancel' and c.receipt is null")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ctx.run_id).bind(&ctx.step_id)
             .fetch_optional(&self.pool).await.map_err(sql_error)?;
-        let Some((command, op, body)) = row else {
+        let Some(row) = row else {
             return Ok(false);
         };
-        if op != Some(identity(active, &command, self.passive(active))?)
-            || body.as_deref() != Some(command.as_bytes())
-        {
+        let command: &str = row.try_get("command_id").map_err(sql_error)?;
+        let passive = self.passive(active);
+        let expected = identity(active, command, passive)?;
+        let proof: Option<&str> = row.try_get("proof").map_err(sql_error)?;
+        let legacy: Option<&str> = row.try_get("operation_id").map_err(sql_error)?;
+        if let Some(proof) = proof {
+            if !passive
+                || proof != expected
+                || row.try_get::<i64, _>("attempt").map_err(sql_error)? != i64::from(ctx.attempt)
+                || row.try_get::<&str, _>("app_command").map_err(sql_error)? != command
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+        // Older deployments stored passive application proofs alongside
+        // Workflow receipts. Neither representation may mask a conflict.
+        if let Some(legacy) = legacy {
+            if legacy != expected
+                || !row.try_get::<bool, _>("resumable").map_err(sql_error)?
+                || row.try_get::<&[u8], _>("body").map_err(sql_error)? != command.as_bytes()
+            {
+                return Err(DurableError::Conflict);
+            }
+        } else if proof.is_none() {
             return Err(DurableError::Conflict);
         }
         Ok(true)
@@ -159,7 +208,9 @@ impl PostgresAtomicDurableStore {
     ) -> Result<(), DurableError> {
         let ns = &self.namespace;
         let steps:Vec<String>=sqlx::query_scalar("select object_id from orchestration_workflow_receipts
-            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='wait_cancel'")
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and kind='wait_cancel'
+            union all select step_id from orchestration_application_cancellations
+            where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&cp.run_id)
             .fetch_all(&mut **tx).await.map_err(sql_error)?;
         let steps = steps.into_iter().collect::<std::collections::BTreeSet<_>>();
