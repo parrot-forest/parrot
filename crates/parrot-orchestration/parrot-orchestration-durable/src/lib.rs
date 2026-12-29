@@ -1142,29 +1142,36 @@ impl FileStore {
             .unwrap_or_default()
             .as_nanos();
         let temp = path.with_extension(format!("json.tmp-{}-{nonce}", std::process::id()));
-        let mut file = tokio::fs::File::create(&temp).await?;
+        let mut file = tokio::fs::File::create_new(&temp).await?;
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         drop(file);
-        if validity.is_some_and(|window| !window.contains(&now_unix_ms())) {
-            tokio::fs::remove_file(&temp).await?;
-            return Ok(false);
-        }
         #[cfg(windows)]
         {
             let dest = path.to_owned();
-            tokio::task::spawn_blocking(move || replace_windows(&temp, &dest))
-                .await
-                .map_err(std::io::Error::other)??;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let result = replace_windows(&temp, &dest, validity, || tx.is_closed());
+                if !matches!(result, Ok(true)) {
+                    // Only this writer's unpublished temporary file is ours.
+                    let _ = std::fs::remove_file(temp);
+                }
+                let _ = tx.send(result);
+            });
+            Ok(rx.await.map_err(std::io::Error::other)??)
         }
         #[cfg(not(windows))]
         {
+            if validity.is_some_and(|window| !window.contains(&now_unix_ms())) {
+                tokio::fs::remove_file(&temp).await?;
+                return Ok(false);
+            }
             tokio::fs::rename(temp, path).await?;
             if let Some(parent) = path.parent() {
                 std::fs::File::open(parent)?.sync_all()?;
             }
+            Ok(true)
         }
-        Ok(true)
     }
 
     async fn remove(&self, path: &Path) -> Result<(), FileStoreError> {
@@ -1199,8 +1206,46 @@ impl FileStore {
     }
 }
 
+// A reader may briefly keep a Windows handle without FILE_SHARE_DELETE.
+// Bound the retry window and check admission again after every wait.
+#[cfg(any(windows, test))]
+fn retry_windows_replace(
+    validity: Option<std::ops::Range<u64>>,
+    now: impl Fn() -> u64,
+    cancelled: impl Fn() -> bool,
+    mut publish: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<bool> {
+    let mut delays = [2, 4, 8, 16, 32, 64].into_iter();
+    loop {
+        if cancelled()
+            || validity
+                .as_ref()
+                .is_some_and(|window| !window.contains(&now()))
+        {
+            return Ok(false);
+        }
+        match publish() {
+            Ok(()) => return Ok(true),
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(ms) = delays.next() else {
+                    return Err(err);
+                };
+                wait(std::time::Duration::from_millis(ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(windows)]
-fn replace_windows(temp: &Path, dest: &Path) -> std::io::Result<()> {
+fn replace_windows(
+    temp: &Path,
+    dest: &Path,
+    validity: Option<std::ops::Range<u64>>,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -1222,18 +1267,26 @@ fn replace_windows(temp: &Path, dest: &Path) -> std::io::Result<()> {
     };
     let from = wide(temp)?;
     let to = wide(dest)?;
-    // SAFETY: both NUL-terminated buffers live through the synchronous call.
-    if unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    retry_windows_replace(
+        validity,
+        now_unix_ms,
+        cancelled,
+        || {
+            // SAFETY: both NUL-terminated buffers live through the synchronous call.
+            if unsafe {
+                MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        },
+        std::thread::sleep,
+    )
 }
 
 fn now_unix_ms() -> u64 {
@@ -2440,6 +2493,86 @@ mod tests {
     #[cfg(feature = "workflow")]
     use parrot_workflow_core::{CompensationRunStatus, SubflowCompletionCommand, SubflowStatus};
     use tempfile::tempdir;
+
+    #[test]
+    fn windows_replace_retries_only_bounded_contention() {
+        for code in [5, 32, 33, 87] {
+            for recover in [false, true] {
+                let mut attempts = 0;
+                let mut waits = Vec::new();
+                let result = retry_windows_replace(
+                    None,
+                    || 0,
+                    || false,
+                    || {
+                        attempts += 1;
+                        if recover && attempts == 2 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::from_raw_os_error(code))
+                        }
+                    },
+                    |d| waits.push(d.as_millis()),
+                );
+                if code == 87 {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                    assert!(waits.is_empty());
+                } else if recover {
+                    assert!(result.unwrap());
+                    assert_eq!(waits, [2]);
+                } else {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                    assert_eq!(waits, [2, 4, 8, 16, 32, 64]);
+                }
+                assert_eq!(attempts, waits.len() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_replace_never_retries_after_expiry_or_cancellation() {
+        for cancel in [false, true] {
+            let waited = std::cell::Cell::new(false);
+            let mut attempts = 0;
+            let published = retry_windows_replace(
+                Some(10..12),
+                || if waited.get() && !cancel { 12 } else { 10 },
+                || waited.get() && cancel,
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                },
+                |_| waited.set(true),
+            )
+            .unwrap();
+            assert!(!published);
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_reader_without_delete_sharing_preserves_previous_checkpoint() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempdir().unwrap();
+        let store = FileStore::new(dir.path());
+        let dest = store.path("checkpoints", "held");
+        store.write(&dest, &1).await.unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&dest)
+            .unwrap();
+        assert!(store.write(&dest, &2).await.is_err());
+        assert_eq!(store.read::<u32>(&dest).await.unwrap(), Some(1));
+        assert_eq!(
+            std::fs::read_dir(dest.parent().unwrap()).unwrap().count(),
+            1
+        );
+        drop(reader);
+        store.write(&dest, &2).await.unwrap();
+        assert_eq!(store.read::<u32>(&dest).await.unwrap(), Some(2));
+    }
 
     #[test]
     fn file_lock_probe_preserves_another_live_owner_until_exit() {
