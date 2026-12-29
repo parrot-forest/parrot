@@ -19,6 +19,74 @@ async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
 
 use super::agent_receipt::context;
 
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn journal_admission_migration_keeps_old_records_and_detects_local_history() {
+    let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let app = uuid::Uuid::new_v4().to_string();
+    // Keep the pre-upgrade table private to this database session.
+    sqlx::query(
+        "create temporary table parrot_agent_children (
+        application_id text not null, runtime_id text not null, tenant_id text not null,
+        child_id text not null, binding bytea, revision bigint not null, record bytea not null,
+        primary key(application_id,runtime_id,tenant_id,child_id))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into parrot_agent_children values ($1,'runtime','merchant','child',$2,7,$3)",
+    )
+    .bind(&app)
+    .bind([9u8; 32].as_slice())
+    .bind(serde_json::to_vec(&child()).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let db = PostgresAgentStore::new(pool.clone(), &app, "runtime", "merchant").unwrap();
+    db.migrate().await.unwrap();
+    db.migrate().await.unwrap();
+    assert_eq!(
+        db.read_bound("child", [9; 32]).await.unwrap(),
+        Some((child(), 7))
+    );
+    assert!(!db.requires_journal("child").await.unwrap());
+    let mut legacy = parrot_agent_durable::Journal::create(
+        agent_graph(),
+        "child".into(),
+        AgentValue::Text("existing".into()),
+    )
+    .unwrap();
+    db.commit(&mut legacy).await.unwrap();
+    assert!(db.requires_journal("child").await.unwrap());
+    let foreign = PostgresAgentStore::new(pool.clone(), &app, "runtime", "other").unwrap();
+    foreign.admit_bound(child(), [9; 32]).await.unwrap();
+    assert!(!foreign.requires_journal("child").await.unwrap());
+    let current = PostgresAgentStore::new(pool, &app, "runtime", "current").unwrap();
+    current.admit_journaled(child(), [9; 32]).await.unwrap();
+    current.migrate().await.unwrap();
+    assert!(current.requires_journal("child").await.unwrap());
+    assert_eq!(db.revision("child").await.unwrap(), 7);
+}
+
+#[cfg(feature = "receipt-http")]
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn omitted_journal_postgres() {
+    let app = uuid::Uuid::new_v4().to_string();
+    super::agent_receipt::provider_pending::omitted_journal(
+        store(&app, "merchant").await,
+        store(&app, "merchant").await,
+        &app,
+    )
+    .await;
+}
+
 #[cfg(feature = "receipt-http")]
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]

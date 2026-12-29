@@ -40,12 +40,20 @@ fn reader<S: RunJournal + ChildRunStore + 'static>(store: Arc<S>) -> AgentActivi
 }
 
 async fn pending<S: RunJournal + ChildRunStore + 'static>(store: Arc<S>, app: &str) -> Arc<Lost> {
+    pending_with_ledger(store.clone(), store, app).await
+}
+
+async fn pending_with_ledger(
+    store: Arc<dyn RunJournal>,
+    ledger: Arc<dyn ChildRunStore>,
+    app: &str,
+) -> Arc<Lost> {
     let provider = Arc::new(Lost(MockProvider::new("paid")));
     provider.0.push_response(Err(ProviderError::Timeout));
     let runner = child_runner(Arc::new(ProviderNodeAdapter::new(provider.clone(), "mock")));
     let activity = AgentActivity::new(runner)
         .with_journal(store.clone())
-        .with_child_run_store(store.clone());
+        .with_child_run_store(ledger.clone());
     assert!(
         matches!(activity.execute(&workflow_node("agent", ACTIVITY),context(app)).await.unwrap(),
         NodeOutcome::Unknown { operation_id, .. } if operation_id == OP)
@@ -60,10 +68,82 @@ async fn pending<S: RunJournal + ChildRunStore + 'static>(store: Arc<S>, app: &s
         Some(("paid", "parent/agent/agent/one:step:1", 12))
     );
     assert_eq!(
-        store.get(CHILD).await.unwrap().unwrap().status,
+        ledger.get(CHILD).await.unwrap().unwrap().status,
         ChildRunStatus::Running
     );
     provider
+}
+
+pub(crate) async fn omitted_journal(
+    first: Arc<dyn ChildRunStore>,
+    peer: Arc<dyn ChildRunStore>,
+    app: &str,
+) {
+    let journal = Arc::new(MemoryStore::default());
+    let driver = pending_with_ledger(journal.clone(), first, app).await;
+    let runner = Arc::new(GraphRunner::new(agent_graph()).unwrap());
+    let missing = AgentActivity::new(runner.clone()).with_child_run_store(peer.clone());
+    for outcome in [
+        report(),
+        AgentActivityReconciliation::Cancelled {
+            reason: "unverified".into(),
+        },
+    ] {
+        let result = missing.reconcile_child(CHILD, outcome).await;
+        assert!(
+            result.is_err(),
+            "missing Journal settled pending child: {result:?}"
+        );
+        assert_eq!(peer.revision(CHILD).await.unwrap(), 0);
+    }
+    let confirmed = AgentActivity::new(runner)
+        .with_journal(journal.clone())
+        .with_child_run_store(peer.clone());
+    let saved = journal.restore(CHILD).await.unwrap();
+    let mut bill = MockProvider::response(
+        &text_request(format!("{CHILD}:step:1"), "order"),
+        "settled",
+        "paid",
+    );
+    bill.usage.output_bytes = 4;
+    confirmed
+        .runner()
+        .resolve_provider_receipt(CHILD, saved.checkpoint.version, bill)
+        .await
+        .unwrap();
+    let ctx = context(app);
+    let node = workflow_node("agent", ACTIVITY);
+    assert!(matches!(
+        confirmed.recover_attempt(&node, &ctx).await.unwrap(),
+        Some(NodeOutcome::Completed { .. })
+    ));
+    assert_eq!(
+        missing.resolution_proof(&node, &ctx, OP).await.unwrap(),
+        ResolutionProof::Pending
+    );
+    assert!(matches!(missing.execute(&node,ctx.clone()).await.unwrap(),
+        NodeOutcome::Unknown { operation_id, .. } if operation_id == OP));
+    assert!(
+        matches!(confirmed.resolution_proof(&node, &ctx, OP).await.unwrap(),
+        ResolutionProof::Metered { usage, .. } if usage.bytes == 16 && usage.external_calls == 1)
+    );
+    assert_eq!(peer.revision(CHILD).await.unwrap(), 1);
+    assert_eq!(driver.0.call_count(), 1);
+}
+
+#[tokio::test]
+async fn omitted_journal_memory() {
+    let store = Arc::new(MemoryStore::default());
+    omitted_journal(store.clone(), store, "shop").await;
+}
+
+#[tokio::test]
+async fn omitted_journal_file() {
+    let root = std::env::temp_dir().join(format!("split-ledger-{}", uuid::Uuid::new_v4()));
+    let first = Arc::new(FileStore::open(&root).unwrap());
+    let peer = Arc::new(FileStore::open_existing(&root).unwrap());
+    omitted_journal(first, peer, "shop").await;
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

@@ -198,6 +198,16 @@ struct TerminalCasFailureStore<S = MemoryStore> {
 
 #[async_trait]
 impl<S: ChildRunStore> ChildRunStore for TerminalCasFailureStore<S> {
+    async fn admit_journaled(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<parrot_agent_durable::ChildRunAdmission, StoreError> {
+        self.inner.admit_journaled(record, binding).await
+    }
+    async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
+        self.inner.requires_journal(id).await
+    }
     async fn admit_bound(
         &self,
         record: ChildRunRecord,

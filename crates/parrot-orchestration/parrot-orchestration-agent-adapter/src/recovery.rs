@@ -79,7 +79,10 @@ impl AgentActivity {
             .terminal_journal(&id, &input, &metadata)
             .await
             .map_err(|_| invalid())?;
-        if journal.is_none() && self.runner.has_journal() {
+        if journal.is_none()
+            && (self.runner.has_journal()
+                || store.requires_journal(&id).await.map_err(|_| invalid())?)
+        {
             return Ok(Proof::Pending);
         }
         self.receipt_proof(ctx, operation, mode, binding, (record, revision), journal)

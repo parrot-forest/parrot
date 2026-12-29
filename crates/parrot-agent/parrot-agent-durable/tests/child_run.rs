@@ -120,8 +120,54 @@ async fn file_child_run_reads_legacy_bare_record_format() {
     let bytes = serde_json::to_vec(&legacy).unwrap();
     std::fs::write(directory.path().join("child-run-6c6567616379.json"), bytes).unwrap();
     let store = FileStore::open_existing(directory.path()).unwrap();
+    assert!(!store.requires_journal("legacy").await.unwrap());
     assert_eq!(store.get("legacy").await.unwrap(), Some(legacy));
     assert_eq!(store.revision("legacy").await.unwrap(), 0);
+}
+
+async fn admission_mode(store: &dyn ChildRunStore) {
+    use parrot_agent_durable::ChildRunAdmission;
+    let id = &record().child_run_id;
+    assert!(store.requires_journal(id).await.is_err());
+    assert!(matches!(
+        store.admit_journaled(record(), [4; 32]).await.unwrap(),
+        ChildRunAdmission::Created(_)
+    ));
+    assert!(store.requires_journal(id).await.unwrap());
+    assert!(matches!(
+        store.admit_bound(record(), [4; 32]).await.unwrap(),
+        ChildRunAdmission::Existing(_)
+    ));
+    assert!(store.admit_bound(record(), [5; 32]).await.is_err());
+    assert!(store.requires_journal(id).await.unwrap());
+    let mut finished = record();
+    finished.status = ChildRunStatus::Completed;
+    finished.result = Some(AgentValue::Text("confirmed".into()));
+    assert_eq!(
+        store.update_if_revision(finished.clone(), 0).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.read_bound(id, [4; 32]).await.unwrap(),
+        Some((finished, 1))
+    );
+    assert!(store.requires_journal(id).await.unwrap());
+}
+
+#[tokio::test]
+async fn journal_admission_is_immutable_in_memory() {
+    admission_mode(&MemoryStore::default()).await;
+}
+
+#[tokio::test]
+async fn journal_admission_survives_reopen_and_cas() {
+    let directory = tempfile::tempdir().unwrap();
+    admission_mode(&FileStore::open(directory.path()).unwrap()).await;
+    let reopened = FileStore::open_existing(directory.path()).unwrap();
+    assert!(reopened
+        .requires_journal(&record().child_run_id)
+        .await
+        .unwrap());
 }
 
 #[tokio::test]

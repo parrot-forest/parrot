@@ -554,6 +554,16 @@ struct InterruptedCommit<S> {
 
 #[async_trait]
 impl<S: ChildRunStore> ChildRunStore for InterruptedCommit<S> {
+    async fn admit_journaled(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<parrot_agent_durable::ChildRunAdmission, StoreError> {
+        self.inner.admit_journaled(record, binding).await
+    }
+    async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
+        self.inner.requires_journal(id).await
+    }
     fn validate_scope(&self, app: &str, runtime: &str, tenant: &str) -> Result<(), StoreError> {
         self.inner.validate_scope(app, runtime, tenant)
     }

@@ -461,6 +461,15 @@ impl AgentActivity {
             .await
             .map_err(|error| AgentActivityError::ReconciliationConflict(error.to_string()))?
             .ok_or_else(|| AgentActivityError::RunNotFound(child_run_id.into()))?;
+        if store
+            .requires_journal(child_run_id)
+            .await
+            .map_err(|error| AgentActivityError::ReconciliationConflict(error.to_string()))?
+        {
+            return Err(AgentActivityError::ReconciliationConflict(
+                "child admission requires a journal receipt".into(),
+            ));
+        }
         if lock_controls(&self.controls)
             .iter()
             .any(|(k, c)| k.matches_record(&existing) && c.active)
@@ -1012,7 +1021,12 @@ impl AgentActivity {
         if let Some(store) = &self.child_runs {
             let binding =
                 self.request_binding(context.flow_version, &input, &overrides.metadata)?;
-            let admission = match store.admit_bound(child_record, binding).await {
+            let admitted = if self.runner.has_journal() {
+                store.admit_journaled(child_record, binding).await
+            } else {
+                store.admit_bound(child_record, binding).await
+            };
+            let admission = match admitted {
                 Ok(admission) => admission,
                 Err(error @ parrot_agent_durable::StoreError::CommitUnknown(_)) => {
                     return Ok(terminal_persistence_unknown(
@@ -1046,7 +1060,10 @@ impl AgentActivity {
                         .await
                     {
                         Ok(Some(outcome)) => return Ok(outcome),
-                        Ok(None) if self.runner.has_journal() => {
+                        Ok(None)
+                            if self.runner.has_journal()
+                                || store.requires_journal(&child_run_id).await.unwrap_or(true) =>
+                        {
                             let reason = "Agent child journal has no confirmed terminal receipt";
                             self.finish_run(
                                 &control_key,

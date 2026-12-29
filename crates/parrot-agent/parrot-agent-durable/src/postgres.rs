@@ -11,6 +11,7 @@ create table if not exists parrot_agent_children (
     revision bigint not null check (revision>=0), record bytea not null,
     primary key(application_id,runtime_id,tenant_id,child_id)
 );
+alter table parrot_agent_children add column if not exists journal_required boolean not null default false;
 create table if not exists parrot_agent_journals (
     application_id text not null, runtime_id text not null, tenant_id text not null,
     run_id text not null, revision bigint not null check (revision>0), journal bytea not null,
@@ -129,6 +130,7 @@ impl PostgresAgentStore {
         &self,
         record: ChildRunRecord,
         binding: Option<[u8; 32]>,
+        journal_required: bool,
     ) -> Result<ChildRunAdmission, StoreError> {
         validate_child(&record)?;
         if record.status != ChildRunStatus::Running {
@@ -138,8 +140,8 @@ impl PostgresAgentStore {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let created = sqlx::query(
             "insert into parrot_agent_children
-          (application_id,runtime_id,tenant_id,child_id,binding,revision,record)
-          values($1,$2,$3,$4,$5,0,$6) on conflict do nothing",
+          (application_id,runtime_id,tenant_id,child_id,binding,revision,record,journal_required)
+          values($1,$2,$3,$4,$5,0,$6,$7) on conflict do nothing",
         )
         .bind(&self.application)
         .bind(&self.runtime)
@@ -147,6 +149,7 @@ impl PostgresAgentStore {
         .bind(id)
         .bind(binding.as_ref().map(|b| b.as_slice()))
         .bind(encode(&record)?)
+        .bind(journal_required)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?
@@ -256,6 +259,32 @@ impl PostgresAgentStore {
 
 #[async_trait]
 impl ChildRunStore for PostgresAgentStore {
+    async fn admit_journaled(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_inner(record, Some(binding), true).await
+    }
+
+    async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
+        valid_id(id)?;
+        sqlx::query_scalar(
+            "select journal_required or exists(
+                select from parrot_agent_journals
+                where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4)
+             from parrot_agent_children
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and child_id=$4",
+        )
+        .bind(&self.application)
+        .bind(&self.runtime)
+        .bind(&self.tenant)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
     async fn read_bound(
         &self,
         id: &str,
@@ -288,7 +317,7 @@ impl ChildRunStore for PostgresAgentStore {
         self.scope(app, runtime, tenant)
     }
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
-        match self.admit_inner(record, None).await? {
+        match self.admit_inner(record, None, false).await? {
             ChildRunAdmission::Created(record) | ChildRunAdmission::Existing(record) => Ok(record),
         }
     }
@@ -296,14 +325,14 @@ impl ChildRunStore for PostgresAgentStore {
         &self,
         record: ChildRunRecord,
     ) -> Result<ChildRunAdmission, StoreError> {
-        self.admit_inner(record, None).await
+        self.admit_inner(record, None, false).await
     }
     async fn admit_bound(
         &self,
         record: ChildRunRecord,
         binding: [u8; 32],
     ) -> Result<ChildRunAdmission, StoreError> {
-        self.admit_inner(record, Some(binding)).await
+        self.admit_inner(record, Some(binding), false).await
     }
     async fn get(&self, id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
         valid_id(id)?;

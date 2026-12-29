@@ -44,6 +44,13 @@ struct ChildRunEnvelope {
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<[u8; 32]>,
+    #[serde(default)]
+    journal_required: bool,
+}
+
+struct ChildBinding {
+    digest: [u8; 32],
+    journal_required: bool,
 }
 
 /// Durable relationship ledger for an orchestration-owned Agent child run.
@@ -51,6 +58,26 @@ struct ChildRunEnvelope {
 /// second child execution for the same parent node step.
 #[async_trait]
 pub trait ChildRunStore: Send + Sync {
+    /// Persist the Journal requirement atomically with the first admission.
+    /// Reopening an existing child must not downgrade its settlement mode.
+    async fn admit_journaled(
+        &self,
+        _record: ChildRunRecord,
+        _binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        Err(StoreError::Failure(
+            "journal-bound admission unsupported".into(),
+        ))
+    }
+
+    /// Read the immutable settlement requirement before using an unjournaled
+    /// report or replay. A backend unable to establish this must fail closed.
+    async fn requires_journal(&self, _id: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Failure(
+            "child settlement mode unavailable".into(),
+        ))
+    }
+
     /// One read-only snapshot. Unbound legacy records cannot prove an admission.
     async fn read_bound(
         &self,
@@ -246,15 +273,15 @@ pub struct MemoryStore {
     runs: Arc<Mutex<BTreeMap<String, Journal>>>,
     child_runs: Arc<Mutex<BTreeMap<String, ChildRunRecord>>>,
     child_revisions: Arc<Mutex<BTreeMap<String, u64>>>,
-    child_bindings: Arc<Mutex<BTreeMap<String, [u8; 32]>>>,
+    child_bindings: Arc<Mutex<BTreeMap<String, ChildBinding>>>,
 }
 
-#[async_trait]
-impl ChildRunStore for MemoryStore {
-    async fn admit_bound(
+impl MemoryStore {
+    fn admit_request(
         &self,
         record: ChildRunRecord,
         binding: [u8; 32],
+        journal_required: bool,
     ) -> Result<ChildRunAdmission, StoreError> {
         let mut runs = self.child_runs.lock().expect("child run mutex poisoned");
         let mut bindings = self
@@ -264,18 +291,62 @@ impl ChildRunStore for MemoryStore {
         let id = &record.child_run_id;
         if let Some(saved) = runs.get(id) {
             ensure_child_identity(saved, &record)?;
-            if bindings.get(id).is_some_and(|old| *old != binding) {
+            if bindings.get(id).is_some_and(|old| old.digest != binding) {
                 return Err(StoreError::Failure("child request binding conflict".into()));
             }
             return Ok(ChildRunAdmission::Existing(saved.clone()));
         }
-        bindings.insert(id.clone(), binding);
+        bindings.insert(
+            id.clone(),
+            ChildBinding {
+                digest: binding,
+                journal_required,
+            },
+        );
         self.child_revisions
             .lock()
             .expect("child revision mutex poisoned")
             .insert(id.clone(), 0);
         runs.insert(id.clone(), record.clone());
         Ok(ChildRunAdmission::Created(record))
+    }
+}
+
+#[async_trait]
+impl ChildRunStore for MemoryStore {
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_request(record, binding, false)
+    }
+
+    async fn admit_journaled(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_request(record, binding, true)
+    }
+
+    async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
+        let runs = self.child_runs.lock().expect("child run mutex poisoned");
+        if !runs.contains_key(id) {
+            return Err(StoreError::NotFound(id.into()));
+        }
+        let bindings = self
+            .child_bindings
+            .lock()
+            .expect("child binding mutex poisoned");
+        Ok(bindings
+            .get(id)
+            .is_some_and(|binding| binding.journal_required)
+            || self
+                .runs
+                .lock()
+                .expect("journal mutex poisoned")
+                .contains_key(id))
     }
 
     async fn read_bound(
@@ -291,7 +362,7 @@ impl ChildRunStore for MemoryStore {
         let Some(saved) = bindings.get(id) else {
             return Ok(None);
         };
-        if saved != &binding {
+        if saved.digest != binding {
             return Err(StoreError::Failure("child request binding conflict".into()));
         }
         let revisions = self
@@ -805,12 +876,12 @@ impl IdempotencyStore for FileStore {
     }
 }
 
-#[async_trait]
-impl ChildRunStore for FileStore {
-    async fn admit_bound(
+impl FileStore {
+    fn admit_request(
         &self,
         record: ChildRunRecord,
         binding: [u8; 32],
+        journal_required: bool,
     ) -> Result<ChildRunAdmission, StoreError> {
         let _lock = self.lock()?;
         let path = self.path("child-run", &record.child_run_id);
@@ -828,9 +899,34 @@ impl ChildRunStore for FileStore {
                 record: record.clone(),
                 revision: 0,
                 binding: Some(binding),
+                journal_required,
             },
         )?;
         Ok(ChildRunAdmission::Created(record))
+    }
+}
+
+#[async_trait]
+impl ChildRunStore for FileStore {
+    async fn admit_bound(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_request(record, binding, false)
+    }
+
+    async fn admit_journaled(
+        &self,
+        record: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<ChildRunAdmission, StoreError> {
+        self.admit_request(record, binding, true)
+    }
+
+    async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
+        let saved = self.read_child_envelope(&self.path("child-run", id))?;
+        Ok(saved.journal_required || self.path("run", id).try_exists().map_err(io_error)?)
     }
 
     async fn read_bound(
@@ -989,6 +1085,7 @@ impl FileStore {
             record,
             revision,
             binding: None,
+            journal_required: false,
         })
     }
 
@@ -998,10 +1095,11 @@ impl FileStore {
         record: &ChildRunRecord,
         revision: u64,
     ) -> Result<(), StoreError> {
-        let binding = if path.exists() {
-            self.read_child_envelope(path)?.binding
+        let (binding, journal_required) = if path.try_exists().map_err(io_error)? {
+            let original = self.read_child_envelope(path)?;
+            (original.binding, original.journal_required)
         } else {
-            None
+            (None, false)
         };
         self.write_json(
             path,
@@ -1009,6 +1107,7 @@ impl FileStore {
                 record: record.clone(),
                 revision,
                 binding,
+                journal_required,
             },
         )
     }
