@@ -1,5 +1,5 @@
 use super::*;
-use parrot_agent_durable::{FileStore, RunJournal};
+use parrot_agent_durable::{FileStore, Journal, JournalStatus, RunJournal};
 use parrot_orchestration_core::NodeOutcome;
 use parrot_orchestration_runtime::ResolutionProof;
 use parrot_orchestration_runtime::{CheckpointStatus, CheckpointStore, MemoryCheckpointStore};
@@ -309,6 +309,232 @@ async fn stopped_journal_concurrent_memory_readers_require_exact_proof() {
     for cancel in [false, true] {
         let ledger = Arc::new(MemoryStore::default());
         concurrent_stops("shop", ledger.clone(), ledger, cancel).await;
+    }
+}
+
+struct InterruptedJournal<S> {
+    inner: Arc<S>,
+    after_commit: bool,
+    pending: Mutex<Option<Journal>>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl<S: RunJournal> RunJournal for InterruptedJournal<S> {
+    fn validate_journal_scope(
+        &self,
+        app: &str,
+        runtime: &str,
+        tenant: &str,
+    ) -> Result<(), StoreError> {
+        self.inner.validate_journal_scope(app, runtime, tenant)
+    }
+
+    async fn restore(&self, id: &str) -> Result<Journal, StoreError> {
+        self.inner.restore(id).await
+    }
+
+    async fn commit(&self, run: &mut Journal) -> Result<(), StoreError> {
+        if !matches!(
+            run.status,
+            JournalStatus::Completed | JournalStatus::Failed | JournalStatus::Cancelled
+        ) {
+            return self.inner.commit(run).await;
+        }
+        if self.after_commit {
+            self.inner.commit(run).await?;
+        } else {
+            *self.pending.lock().unwrap() = Some(run.clone());
+        }
+        self.reached.notify_one();
+        std::future::pending().await
+    }
+}
+
+pub(super) async fn interrupt_journal<S: ChildRunStore + RunJournal + 'static>(
+    app: &str,
+    ledger: Arc<S>,
+    reader: Arc<S>,
+    after_commit: bool,
+    abort: bool,
+    status: ChildRunStatus,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runner = match status {
+        ChildRunStatus::Completed => child_runner(Arc::new(Billed(calls.clone()))),
+        ChildRunStatus::Failed | ChildRunStatus::Cancelled => child_runner(Arc::new(BilledStop {
+            calls: calls.clone(),
+            cancel: status == ChildRunStatus::Cancelled,
+        })),
+        ChildRunStatus::Running => unreachable!(),
+    };
+    let fault = Arc::new(InterruptedJournal {
+        inner: ledger.clone(),
+        after_commit,
+        pending: Default::default(),
+        reached: Default::default(),
+    });
+    let activity = Arc::new(
+        AgentActivity::new(Arc::new((*runner).clone().with_journal(fault.clone())))
+            .with_child_run_store(ledger.clone()),
+    );
+    let ctx = context(app);
+    let node = workflow_node("agent", ACTIVITY);
+    let token = CancellationHandle::new();
+    let task = tokio::spawn({
+        let activity = activity.clone();
+        let ctx = ctx.clone();
+        let node = node.clone();
+        let token = token.clone();
+        async move { activity.execute_with_cancel(&node, ctx, &token).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), fault.reached.notified())
+        .await
+        .unwrap();
+    if abort {
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    } else {
+        token.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&outcome, Ok(NodeOutcome::Unknown { operation_id, .. }) if operation_id == "parent:one"),
+            "journal write was interrupted: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        activity.inspect("parent").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Unknown
+    );
+    let id = "parent/agent/agent/one";
+    let recovery = AgentActivity::new(runner)
+        .with_journal(reader.clone())
+        .with_child_run_store(reader.clone());
+    if !after_commit {
+        assert_eq!(
+            recovery
+                .resolution_proof(&node, &ctx, "parent:one")
+                .await
+                .unwrap(),
+            ResolutionProof::Pending
+        );
+        assert!(matches!(
+            recovery.execute(&node, ctx.clone()).await.unwrap(),
+            NodeOutcome::Unknown { .. }
+        ));
+        // The storage worker can finish after the caller has gone away.
+        let mut pending = fault.pending.lock().unwrap().take().unwrap();
+        ledger.commit(&mut pending).await.unwrap();
+    }
+    assert_eq!(reader.revision(id).await.unwrap(), 0);
+    assert_eq!(
+        reader.get(id).await.unwrap().unwrap().status,
+        ChildRunStatus::Running
+    );
+    for replay in [after_commit, !after_commit, true] {
+        let proof = recovery
+            .resolution_proof(&node, &ctx, "parent:one")
+            .await
+            .unwrap();
+        let meter = match proof {
+            ResolutionProof::Metered { usage, steps, .. } => (usage, steps),
+            ResolutionProof::Stopped {
+                metering: Some(meter),
+                ..
+            } => meter,
+            other => panic!("no meter: {other:?}"),
+        };
+        assert_eq!(
+            (
+                meter.0.external_calls,
+                meter.0.bytes,
+                meter.0.cost_micros,
+                meter.1
+            ),
+            (2, 32, 123, 1)
+        );
+        let outcome = if replay {
+            let attempt = recovery.child_attempt().unwrap();
+            let outcome = attempt.execute(&node, ctx.clone()).await.unwrap();
+            assert_eq!(
+                attempt.failed_child_usage(),
+                Some(meter),
+                "replay lost usage for {status:?}: {outcome:?}"
+            );
+            outcome
+        } else {
+            recovery
+                .recover_attempt(&node, &ctx)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        match status {
+            ChildRunStatus::Completed => assert!(
+                matches!(outcome, NodeOutcome::Completed {output, ..} if output == ctx.input)
+            ),
+            ChildRunStatus::Cancelled => assert!(matches!(outcome, NodeOutcome::Cancelled)),
+            ChildRunStatus::Failed => assert!(
+                matches!(outcome, NodeOutcome::Failed(ref failure) if failure.message.contains("charged before failure"))
+            ),
+            ChildRunStatus::Running => unreachable!(),
+        }
+        assert_eq!(reader.get(id).await.unwrap().unwrap().status, status);
+        assert_eq!(reader.revision(id).await.unwrap(), 1);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+async fn journal_interruptions(abort: bool, after: bool) {
+    for status in [
+        ChildRunStatus::Completed,
+        ChildRunStatus::Failed,
+        ChildRunStatus::Cancelled,
+    ] {
+        let ledger = Arc::new(MemoryStore::default());
+        interrupt_journal("shop", ledger.clone(), ledger, after, abort, status).await;
+    }
+}
+
+#[tokio::test]
+async fn journal_interruption_cancel_before_commit() {
+    journal_interruptions(false, false).await;
+}
+
+#[tokio::test]
+async fn journal_interruption_cancel_after_commit() {
+    journal_interruptions(false, true).await;
+}
+
+#[tokio::test]
+async fn journal_interruption_drop_before_commit() {
+    journal_interruptions(true, false).await;
+}
+
+#[tokio::test]
+async fn journal_interruption_drop_after_commit() {
+    journal_interruptions(true, true).await;
+}
+
+#[tokio::test]
+async fn journal_interruption_independent_files() {
+    for after in [true, false] {
+        for abort in [true, false] {
+            for status in [
+                ChildRunStatus::Completed,
+                ChildRunStatus::Failed,
+                ChildRunStatus::Cancelled,
+            ] {
+                let path = std::env::temp_dir().join(format!("journal-{}", uuid::Uuid::new_v4()));
+                let ledger = Arc::new(FileStore::open(&path).unwrap());
+                let reader = Arc::new(FileStore::open_existing(&path).unwrap());
+                interrupt_journal("shop", ledger, reader, after, abort, status).await;
+                std::fs::remove_dir_all(path).unwrap();
+            }
+        }
     }
 }
 
@@ -637,6 +863,37 @@ async fn old_unbound_child_and_missing_receipts_never_authorize_recovery() {
     ));
     assert_eq!(store.revision(id).await.unwrap(), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn journal_replay_rejects_unbound_child_even_with_matching_output() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal = Arc::new(MemoryStore::default());
+    let ledger = Arc::new(MemoryStore::default());
+    let runner = child_runner(Arc::new(Billed(calls.clone())));
+    let node = workflow_node("agent", ACTIVITY);
+    let ctx = context("shop");
+    let id = "parent/agent/agent/one";
+    let first = AgentActivity::new(runner.clone())
+        .with_journal(journal.clone())
+        .with_child_run_store(journal.clone());
+    assert!(matches!(
+        first.execute(&node, ctx.clone()).await.unwrap(),
+        NodeOutcome::Completed { .. }
+    ));
+    ledger
+        .admit(journal.get(id).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    let replay = AgentActivity::new(runner)
+        .with_journal(journal)
+        .with_child_run_store(ledger.clone());
+    assert!(
+        matches!(replay.execute(&node, ctx).await.unwrap(), NodeOutcome::Unknown { operation_id, .. } if operation_id == "parent:one")
+    );
+    assert_eq!(replay.failed_child_usage(), None);
+    assert_eq!(ledger.revision(id).await.unwrap(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -174,10 +174,7 @@ impl Drop for ActivityGuard {
         if matches!(self.on_drop, DropAction::Finished) {
             return;
         }
-        let pending = self
-            .child_record
-            .as_ref()
-            .and_then(|r| self.cancellation.pending_provider(&r.child_run_id));
+        let pending = self.pending_outcome();
         let unresolved = matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
@@ -186,9 +183,7 @@ impl Drop for ActivityGuard {
                 if unresolved {
                     control.inspection.status = AgentActivityStatus::Unknown;
                     control.inspection.last_error = Some(
-                        pending
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "agent child persistence interrupted".into()),
+                        pending.unwrap_or_else(|| "agent child persistence interrupted".into()),
                     );
                 } else {
                     control.inspection.status = AgentActivityStatus::Cancelled;
@@ -215,6 +210,18 @@ impl Drop for ActivityGuard {
 }
 
 impl ActivityGuard {
+    fn pending_outcome(&self) -> Option<String> {
+        let id = &self.child_record.as_ref()?.child_run_id;
+        self.cancellation
+            .pending_provider(id)
+            .map(|error| error.to_string())
+            .or_else(|| {
+                self.cancellation
+                    .pending_journal_write(id)
+                    .then(|| "agent journal result commit interrupted".into())
+            })
+    }
+
     async fn mark(
         &mut self,
         status: ChildRunStatus,
@@ -694,17 +701,6 @@ impl AgentActivity {
         Ok(Sha256::digest(encoded).into())
     }
 
-    fn restore_meter(
-        &self,
-        run: &parrot_agent_durable::Journal,
-        budget: &parrot_orchestration_core::BudgetSnapshot,
-    ) -> Result<(), NodeError> {
-        if let Some(value) = Self::journal_meter(run, budget)? {
-            let _ = self.receipt.set(value);
-        }
-        Ok(())
-    }
-
     fn delegated_usage(
         b: &parrot_orchestration_core::BudgetSnapshot,
     ) -> parrot_agent_core::UsageBudget {
@@ -1006,139 +1002,106 @@ impl NodeExecutor for AgentActivity {
             };
             match admission {
                 ChildRunAdmission::Created(record) => child_record = record,
-                ChildRunAdmission::Existing(record) => match record.status {
-                    ChildRunStatus::Running => {
-                        match self
-                            .runner
-                            .completed_journal(&child_run_id, &input, &overrides.metadata)
-                            .await
-                        {
-                            Ok(Some(journal)) => {
-                                let value = journal.checkpoint.state.value.clone();
-                                self.restore_meter(&journal, &context.budget)?;
-                                let output = from_agent_value(value.clone())
-                                    .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
-                                let mut done = record;
-                                done.status = ChildRunStatus::Completed;
-                                done.result = Some(value);
-                                let commit = async {
-                                    let revision = store.revision(&child_run_id).await?;
-                                    store.update_if_revision(done, revision).await
-                                }
-                                .await;
-                                if let Err(e) = commit {
-                                    return Ok(terminal_persistence_unknown(
-                                        self,
-                                        &control_key,
-                                        &operation_id,
-                                        AgentActivityError::ChildRunPersistence(e.to_string()),
-                                    ));
-                                }
-                                self.finish_run(&control_key, AgentActivityStatus::Completed, None);
-                                return Ok(NodeOutcome::Completed {
-                                    output,
-                                    state_patch: None,
-                                });
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                return Ok(terminal_persistence_unknown(
-                                    self,
-                                    &control_key,
-                                    &operation_id,
-                                    AgentActivityError::ChildRunPersistence(e.to_string()),
-                                ))
-                            }
+                ChildRunAdmission::Existing(record) => {
+                    match self
+                        .replay_journal(
+                            &context,
+                            &operation_id,
+                            binding,
+                            &child_run_id,
+                            &input,
+                            &overrides.metadata,
+                        )
+                        .await
+                    {
+                        Ok(Some(outcome)) => return Ok(outcome),
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Ok(terminal_persistence_unknown(
+                                self,
+                                &control_key,
+                                &operation_id,
+                                AgentActivityError::ChildRunPersistence(error.to_string()),
+                            ))
                         }
-                        let reason = "Agent child run is already admitted; completion must be reconciled before retry";
-                        self.finish_run(
-                            &control_key,
-                            AgentActivityStatus::Unknown,
-                            Some(reason.into()),
-                        );
-                        return Ok(NodeOutcome::Unknown {
-                            operation_id,
-                            reason: reason.into(),
-                        });
                     }
-                    ChildRunStatus::Completed => {
-                        let Some(output) = record.result.as_ref() else {
-                            let reason = "persisted Agent child run completed without a result";
+                    match record.status {
+                        ChildRunStatus::Running => {
+                            let reason = "Agent child run is already admitted; completion must be reconciled before retry";
                             self.finish_run(
                                 &control_key,
-                                AgentActivityStatus::Failed,
+                                AgentActivityStatus::Unknown,
                                 Some(reason.into()),
                             );
-                            return Err(NodeError::Failed(reason.into()));
-                        };
-                        if let Some(journal) = self
-                            .runner
-                            .completed_journal(&child_run_id, &input, &overrides.metadata)
-                            .await
-                            .map_err(map_agent_error)?
-                        {
-                            if &journal.checkpoint.state.value != output {
-                                return Err(NodeError::NonRetryable(
-                                    "agent journal result differs from child receipt".into(),
-                                ));
-                            }
-                            self.restore_meter(&journal, &context.budget)?;
+                            return Ok(NodeOutcome::Unknown {
+                                operation_id,
+                                reason: reason.into(),
+                            });
                         }
-                        let output = match from_agent_value(output.clone()) {
-                            Ok(output) => output,
-                            Err(error) => {
-                                let message = error.to_string();
-                                let mut failed = record.clone();
-                                failed.status = ChildRunStatus::Failed;
-                                failed.result = None;
-                                failed.error = Some(message.clone());
-                                if let Some(store) = &self.child_runs {
-                                    let revision = store
-                                        .revision(&failed.child_run_id)
-                                        .await
-                                        .map_err(|store_error| {
-                                            NodeError::Failed(store_error.to_string())
-                                        })?;
-                                    store
-                                        .quarantine_completed_if_revision(failed, revision)
-                                        .await
-                                        .map_err(|store_error| {
-                                            NodeError::Failed(store_error.to_string())
-                                        })?;
-                                }
+                        ChildRunStatus::Completed => {
+                            let Some(output) = record.result.as_ref() else {
+                                let reason = "persisted Agent child run completed without a result";
                                 self.finish_run(
                                     &control_key,
                                     AgentActivityStatus::Failed,
-                                    Some(message.clone()),
+                                    Some(reason.into()),
                                 );
-                                return Err(NodeError::Failed(message));
-                            }
-                        };
-                        self.finish_run(&control_key, AgentActivityStatus::Completed, None);
-                        return Ok(NodeOutcome::Completed {
-                            output,
-                            state_patch: None,
-                        });
+                                return Err(NodeError::Failed(reason.into()));
+                            };
+                            let output = match from_agent_value(output.clone()) {
+                                Ok(output) => output,
+                                Err(error) => {
+                                    let message = error.to_string();
+                                    let mut failed = record.clone();
+                                    failed.status = ChildRunStatus::Failed;
+                                    failed.result = None;
+                                    failed.error = Some(message.clone());
+                                    let revision = store
+                                        .revision(&failed.child_run_id)
+                                        .await
+                                        .map_err(|e| NodeError::Failed(e.to_string()))?;
+                                    store
+                                        .quarantine_completed_if_revision(failed, revision)
+                                        .await
+                                        .map_err(|e| NodeError::Failed(e.to_string()))?;
+                                    self.finish_run(
+                                        &control_key,
+                                        AgentActivityStatus::Failed,
+                                        Some(message.clone()),
+                                    );
+                                    return Err(NodeError::Failed(message));
+                                }
+                            };
+                            self.finish_run(&control_key, AgentActivityStatus::Completed, None);
+                            return Ok(NodeOutcome::Completed {
+                                output,
+                                state_patch: None,
+                            });
+                        }
+                        ChildRunStatus::Failed => {
+                            let reason = record
+                                .error
+                                .unwrap_or_else(|| "persisted Agent child run failed".into());
+                            self.finish_run(
+                                &control_key,
+                                AgentActivityStatus::Failed,
+                                Some(reason.clone()),
+                            );
+                            return Err(NodeError::Failed(reason));
+                        }
+                        ChildRunStatus::Cancelled => {
+                            let reason = record.error.unwrap_or_else(|| {
+                                "persisted Agent child run was cancelled".into()
+                            });
+                            self.finish_run(
+                                &control_key,
+                                AgentActivityStatus::Cancelled,
+                                Some(reason),
+                            );
+                            return Err(NodeError::Cancelled);
+                        }
                     }
-                    ChildRunStatus::Failed => {
-                        let reason = record
-                            .error
-                            .unwrap_or_else(|| "persisted Agent child run failed".into());
-                        self.finish_run(
-                            &control_key,
-                            AgentActivityStatus::Failed,
-                            Some(reason.clone()),
-                        );
-                        return Err(NodeError::Failed(reason));
-                    }
-                    ChildRunStatus::Cancelled => {
-                        let reason = record
-                            .error
-                            .unwrap_or_else(|| "persisted Agent child run was cancelled".into());
-                        self.finish_run(&control_key, AgentActivityStatus::Cancelled, Some(reason));
-                        return Err(NodeError::Cancelled);
-                    }
-                },
+                }
             }
         }
         let child_revision = if let Some(store) = &self.child_runs {
@@ -1229,11 +1192,10 @@ impl NodeExecutor for AgentActivity {
             result = &mut run => result,
             _ = cancellation.cancelled() => {
                 agent_cancellation.cancel();
-                if let Some(error) = agent_cancellation.pending_provider(&child_run_id) {
+                if let Some(reason) = guard.pending_outcome() {
                     guard.on_drop = DropAction::Finished;
-                    let reason=error.to_string();
-                    self.finish_run(&control_key,AgentActivityStatus::Unknown,Some(reason.clone()));
-                    return Ok(NodeOutcome::Unknown {operation_id,reason});
+                    self.finish_run(&control_key, AgentActivityStatus::Unknown, Some(reason.clone()));
+                    return Ok(NodeOutcome::Unknown { operation_id, reason });
                 }
                 if let Err(error) = guard
                     .mark(

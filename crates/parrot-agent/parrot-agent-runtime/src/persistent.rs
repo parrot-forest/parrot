@@ -393,7 +393,7 @@ impl GraphRunner {
                     } else {
                         run.transition(Status::Cancelled, "cancelled during node execution")?;
                     }
-                    store.commit(run).await?;
+                    cancel.publish_result(&id, store.commit(run)).await?;
                     return Err(RuntimeError::Cancelled(id));
                 }
                 Err(error) => {
@@ -403,7 +403,7 @@ impl GraphRunner {
                         run_id: id.clone(),
                         error: error.to_string(),
                     })?;
-                    store.commit(run).await?;
+                    cancel.publish_result(&id, store.commit(run)).await?;
                     return Err(error);
                 }
             };
@@ -418,13 +418,14 @@ impl GraphRunner {
                     return Err(interrupted(RuntimeError::Cancelled(id.clone())));
                 }
                 run.transition(Status::Cancelled, "cancelled before node commit")?;
-                store.commit(run).await?;
+                cancel.publish_result(&id, store.commit(run)).await?;
                 return Err(RuntimeError::Cancelled(id));
             }
             if Instant::now() >= deadline {
                 return Err(interrupted(RuntimeError::WallTimeExceeded));
             }
-            self.commit_node(run, store, node, result, &step)
+            cancel
+                .publish_result(&id, self.commit_node(run, store, node, result, &step))
                 .await
                 .map_err(interrupted)?;
             if executor.provider_id().is_some() {

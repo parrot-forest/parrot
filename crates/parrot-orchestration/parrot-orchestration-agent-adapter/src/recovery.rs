@@ -74,18 +74,32 @@ impl AgentActivity {
         else {
             return Ok(Proof::Pending);
         };
-        if record.child_run_id != id
+        let journal = self
+            .runner
+            .terminal_journal(&id, &input, &metadata)
+            .await
+            .map_err(|_| invalid())?;
+        self.receipt_proof(ctx, operation, mode, binding, (record, revision), journal)
+            .await
+    }
+
+    async fn receipt_proof(
+        &self,
+        ctx: &NodeContext,
+        operation: &str,
+        mode: ReceiptMode<'_>,
+        binding: [u8; 32],
+        (record, revision): (ChildRunRecord, u64),
+        journal: Option<parrot_agent_durable::Journal>,
+    ) -> Result<Proof, RuntimeError> {
+        let store = self.child_runs.as_ref().ok_or_else(invalid)?;
+        if record.child_run_id != format!("{}/agent/{}/{}", ctx.run_id, ctx.node_id, ctx.step_id)
             || record.parent_run_id != ctx.run_id
             || record.node_id != ctx.node_id
             || record.step_id != ctx.step_id
         {
             return Err(invalid());
         }
-        let journal = self
-            .runner
-            .terminal_journal(&id, &input, &metadata)
-            .await
-            .map_err(|_| invalid())?;
         let persist = |done: ChildRunRecord| async move {
             if store
                 .update_if_revision(done.clone(), revision)
@@ -98,7 +112,7 @@ impl AgentActivity {
                     .map_err(|_| invalid())?;
                 if !saved.is_some_and(|(r, _)| r == done) {
                     return Err(RuntimeError::Unknown {
-                        node: node.id.clone(),
+                        node: ctx.node_id.clone(),
                         operation_id: operation.into(),
                         reason: "agent child terminal CAS unconfirmed".into(),
                     });
@@ -217,6 +231,78 @@ impl AgentActivity {
             },
             None => Proof::Ready(output),
         })
+    }
+
+    /// A duplicate dispatch must use the same proof and metering as checkpoint
+    /// recovery, even when the relationship still says Running.
+    pub(super) async fn replay_journal(
+        &self,
+        ctx: &NodeContext,
+        operation: &str,
+        binding: [u8; 32],
+        child_id: &str,
+        input: &AgentValue,
+        metadata: &AgentMetadata,
+    ) -> Result<Option<NodeOutcome>, RuntimeError> {
+        let Some(journal) = self
+            .runner
+            .terminal_journal(child_id, input, metadata)
+            .await
+            .map_err(|_| invalid())?
+        else {
+            return Ok(None);
+        };
+        let store = self.child_runs.as_ref().ok_or_else(invalid)?;
+        let snapshot = store
+            .read_bound(&journal.checkpoint.run_id, binding)
+            .await
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        let proof = self
+            .receipt_proof(
+                ctx,
+                operation,
+                ReceiptMode::Recover,
+                binding,
+                snapshot,
+                Some(journal),
+            )
+            .await?;
+        let meter = match &proof {
+            Proof::Metered { usage, steps, .. } => Some((*usage, *steps)),
+            Proof::Stopped { metering, .. } => *metering,
+            _ => None,
+        };
+        if let Some(meter) = meter {
+            if self.receipt.set(meter).is_err() && self.receipt.get() != Some(&meter) {
+                return Err(invalid());
+            }
+        }
+        let (outcome, status, error) = match proof {
+            Proof::Ready(output) | Proof::Metered { output, .. } => (
+                NodeOutcome::Completed {
+                    output,
+                    state_patch: None,
+                },
+                AgentActivityStatus::Completed,
+                None,
+            ),
+            Proof::Stopped { cause, .. } => {
+                let (status, message) = match &cause {
+                    ResolutionStop::Cancelled => (
+                        AgentActivityStatus::Cancelled,
+                        "executor confirmed cancellation".into(),
+                    ),
+                    ResolutionStop::Failed(message) => {
+                        (AgentActivityStatus::Failed, message.clone())
+                    }
+                };
+                (stopped_outcome(cause), status, Some(message))
+            }
+            Proof::Pending | Proof::External => return Err(invalid()),
+        };
+        self.finish_run(&ControlKey::from_context(ctx), status, error);
+        Ok(Some(outcome))
     }
 
     pub(super) async fn recover_child(

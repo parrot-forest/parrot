@@ -90,10 +90,16 @@ struct Signal {
     cancelled: bool,
     paused: bool,
 }
+#[derive(Default)]
+struct PendingOperations {
+    providers: std::collections::BTreeMap<String, String>,
+    journal_writes: HashMap<String, usize>,
+}
+
 #[derive(Clone)]
 pub struct CancellationFlag(
     tokio::sync::watch::Sender<Signal>,
-    Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    Arc<std::sync::Mutex<PendingOperations>>,
 );
 impl Default for CancellationFlag {
     fn default() -> Self {
@@ -110,15 +116,17 @@ impl CancellationFlag {
         self.1
             .lock()
             .unwrap()
+            .providers
             .insert(request.into(), provider.into());
     }
     fn settle(&self, request: &str) {
-        self.1.lock().unwrap().remove(request);
+        self.1.lock().unwrap().providers.remove(request);
     }
     pub fn pending_provider(&self, run: &str) -> Option<RuntimeError> {
         self.1
             .lock()
             .unwrap()
+            .providers
             .iter()
             .find(|(id, _)| {
                 id.rsplit_once(":step:")
@@ -130,6 +138,28 @@ impl CancellationFlag {
                     request_id: request_id.clone(),
                 },
             )
+    }
+    /// An interrupted result write can still commit on the storage side.
+    /// Reconcile this run from the journal before recording a competing stop.
+    pub fn pending_journal_write(&self, run: &str) -> bool {
+        self.1.lock().unwrap().journal_writes.contains_key(run)
+    }
+
+    async fn publish_result<F: std::future::Future>(&self, run: &str, write: F) -> F::Output {
+        {
+            let mut pending = self.1.lock().unwrap();
+            *pending.journal_writes.entry(run.to_owned()).or_default() += 1;
+        }
+        // Deliberately retain the marker when the future is dropped. The
+        // activity guard may run after the write future has been destroyed.
+        let result = write.await;
+        let mut pending = self.1.lock().unwrap();
+        let count = pending.journal_writes.get_mut(run).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            pending.journal_writes.remove(run);
+        }
+        result
     }
     pub fn new() -> Self {
         Self::default()

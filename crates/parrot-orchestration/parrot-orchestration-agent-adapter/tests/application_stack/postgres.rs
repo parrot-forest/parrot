@@ -21,6 +21,31 @@ use super::agent_receipt::context;
 
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn journal_interruption_independent_connections() {
+    for after in [true, false] {
+        for abort in [true, false] {
+            for status in [
+                ChildRunStatus::Completed,
+                ChildRunStatus::Failed,
+                ChildRunStatus::Cancelled,
+            ] {
+                let app = uuid::Uuid::new_v4().to_string();
+                super::agent_receipt::interrupt_journal(
+                    &app,
+                    store(&app, "merchant").await,
+                    store(&app, "merchant").await,
+                    after,
+                    abort,
+                    status,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn drop_during_terminal_cas_recovers_from_an_independent_connection() {
     for after in [false, true] {
         let app = uuid::Uuid::new_v4().to_string();
