@@ -3550,33 +3550,58 @@ pub struct RetentionPolicy {
     pub archive_uri: Option<String>,
 }
 
-#[derive(Clone, Debug)]
 struct QueuedWork {
     item: WorkItem,
     claimed_by: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-struct ClaimedWork {
-    worker_id: String,
-    fencing_token: u64,
-    expires_unix_ms: u64,
+impl QueuedWork {
+    fn available(&self, now: u64) -> bool {
+        self.item
+            .context
+            .deadline_unix_ms
+            .is_none_or(|until| until > now)
+            && (self.claimed_by.is_none() || self.item.lease_expires_unix_ms <= now)
+    }
+
+    fn expiry(&self, now: u64, ttl_ms: u64) -> u64 {
+        now.saturating_add(ttl_ms.max(1))
+            .min(self.item.context.deadline_unix_ms.unwrap_or(u64::MAX))
+    }
 }
 
+#[derive(Default)]
+struct MemoryWorkState {
+    items: Vec<QueuedWork>,
+    last_fence: u64,
+}
+
+impl MemoryWorkState {
+    fn owned(&self, id: &str, token: u64, now: u64) -> Result<usize, WorkerError> {
+        self.items
+            .iter()
+            .position(|entry| {
+                entry.item.work_id == id
+                    && entry.claimed_by.is_some()
+                    && entry.item.fencing_token == token
+                    && entry.item.lease_expires_unix_ms > now
+            })
+            .ok_or(WorkerError::StaleWorker)
+    }
+}
+
+/// In-process work queue. The work entry is also the lease record. Operations
+/// never suspend between validating a fence and changing the corresponding item.
 #[derive(Clone)]
 pub struct MemoryWorkerQueue {
-    queue: Arc<Mutex<Vec<QueuedWork>>>,
-    claims: Arc<Mutex<HashMap<String, ClaimedWork>>>,
-    next_fencing_token: Arc<AtomicU64>,
+    queue: Arc<Mutex<MemoryWorkState>>,
     lease_ttl_ms: u64,
 }
 
 impl Default for MemoryWorkerQueue {
     fn default() -> Self {
         Self {
-            queue: Arc::new(Mutex::new(Vec::new())),
-            claims: Arc::new(Mutex::new(HashMap::new())),
-            next_fencing_token: Arc::new(AtomicU64::new(0)),
+            queue: Arc::default(),
             lease_ttl_ms: 30_000,
         }
     }
@@ -3588,9 +3613,7 @@ impl MemoryWorkerQueue {
         self.lease_ttl_ms = ttl_ms.max(1);
         self
     }
-}
 
-impl MemoryWorkerQueue {
     async fn inspect_bound(
         &self,
         scope: &DurableNamespace,
@@ -3606,11 +3629,12 @@ impl MemoryWorkerQueue {
         {
             return Err(DurableError::Conflict);
         }
-        let claims = self.claims.lock().await;
         let queue = self.queue.lock().await;
         let now = now_unix_ms();
         let position = queue
+            .items
             .iter()
+            .filter(|entry| entry.available(now))
             .map(|entry| &entry.item)
             .filter(|item| {
                 let ctx = &item.context;
@@ -3620,10 +3644,6 @@ impl MemoryWorkerQueue {
                     && ctx.tenant_id == scope.tenant_id
                     && ctx.run_id == item.run_id
                     && tenants.get(&item.run_id) == Some(&scope.tenant_id)
-                    && ctx.deadline_unix_ms.is_none_or(|until| until > now)
-                    && claims
-                        .get(&item.work_id)
-                        .is_none_or(|c| c.expires_unix_ms <= now)
                     && entries.get(&item.run_id).is_some_and(|cp| {
                         cp.checkpoint_version == item.checkpoint_version
                             && matches!(cp.status, CheckpointStatus::InFlight { .. })
@@ -3641,38 +3661,43 @@ impl MemoryWorkerQueue {
         })
     }
 
-    /// Refresh both gauges under the queue's normal claim lock ordering.
+    /// Both gauges use the same queue snapshot and clock sample as polling.
     pub async fn sample_metrics(&self, meter: &metrics::Metrics) {
-        let claims = self.claims.lock().await;
         let queue = self.queue.lock().await;
         let now = now_unix_ms();
-        let active = claims
-            .values()
-            .filter(|c| c.expires_unix_ms > now)
-            .map(|c| &c.worker_id)
+        let active = queue
+            .items
+            .iter()
+            .filter(|entry| entry.item.lease_expires_unix_ms > now)
+            .filter_map(|entry| entry.claimed_by.as_ref())
             .collect::<BTreeSet<_>>();
         let depth = queue
+            .items
             .iter()
-            .filter(|q| {
-                claims
-                    .get(&q.item.work_id)
-                    .is_none_or(|c| c.expires_unix_ms <= now)
-            })
+            .filter(|entry| entry.available(now))
             .count();
         meter.set_queue(depth as u64, active.len() as u64);
     }
 
+    /// Expired work cannot be admitted. A deadline is the last possible
+    /// lease boundary, including after a nack or worker takeover.
     pub async fn enqueue(&self, item: WorkItem) -> Result<(), WorkerError> {
-        let claims = self.claims.lock().await;
-        if claims.contains_key(&item.work_id) {
-            return Err(WorkerError::Rejected("work id already exists".into()));
-        }
-        drop(claims);
         let mut queue = self.queue.lock().await;
-        if queue.iter().any(|entry| entry.item.work_id == item.work_id) {
+        if item
+            .context
+            .deadline_unix_ms
+            .is_some_and(|until| until <= now_unix_ms())
+        {
+            return Err(WorkerError::Rejected("work deadline elapsed".into()));
+        }
+        if queue
+            .items
+            .iter()
+            .any(|entry| entry.item.work_id == item.work_id)
+        {
             return Err(WorkerError::Rejected("work id already exists".into()));
         }
-        queue.push(QueuedWork {
+        queue.items.push(QueuedWork {
             item,
             claimed_by: None,
         });
@@ -3692,104 +3717,68 @@ impl WorkerQueue for MemoryWorkerQueue {
                 "worker id and max_concurrency are required".into(),
             ));
         }
+        let mut queue = self.queue.lock().await;
         let now = now_unix_ms();
-        let mut claims = self.claims.lock().await;
-        let expired = claims
-            .iter()
-            .filter(|(_, claim)| claim.expires_unix_ms <= now)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for work_id in &expired {
-            claims.remove(work_id);
-        }
-        if !expired.is_empty() {
+        let mut lost = 0;
+        let mut active = 0;
+        queue.items.retain_mut(|entry| {
+            if entry.claimed_by.is_some() && entry.item.lease_expires_unix_ms <= now {
+                entry.claimed_by = None;
+                lost += 1;
+            }
+            if entry.claimed_by.as_ref() == Some(&descriptor.worker_id) {
+                active += 1;
+            }
+            entry
+                .item
+                .context
+                .deadline_unix_ms
+                .is_none_or(|until| until > now)
+        });
+        if lost > 0 {
             if let Some(m) = metrics::Metrics::current() {
-                m.lease_lost(expired.len() as u64)
-            }
-            let mut queue = self.queue.lock().await;
-            for queued in queue.iter_mut() {
-                if expired
-                    .iter()
-                    .any(|work_id| work_id == &queued.item.work_id)
-                {
-                    queued.claimed_by = None;
-                }
+                m.lease_lost(lost);
             }
         }
-        let active = claims
-            .values()
-            .filter(|claim| claim.worker_id == descriptor.worker_id)
-            .count();
         let capacity = (descriptor.max_concurrency as usize)
             .saturating_sub(active)
             .min(limit);
-        if capacity == 0 {
-            return Ok(Vec::new());
-        }
-        let mut queue = self.queue.lock().await;
-        let mut result = Vec::new();
-        for queued in queue.iter_mut() {
-            if result.len() >= capacity || queued.claimed_by.is_some() {
-                continue;
-            }
-            let matches_runtime = descriptor.runtime_ids.is_empty()
-                || descriptor
-                    .runtime_ids
-                    .contains(&queued.item.context.runtime_id);
-            let matches_node = descriptor.node_kinds.is_empty()
-                || descriptor.node_kinds.contains(&queued.item.node.kind);
-            if !matches_runtime || !matches_node {
-                continue;
-            }
-            let token = self.next_fencing_token.fetch_add(1, Ordering::Relaxed) + 1;
-            let expires = now.saturating_add(self.lease_ttl_ms);
-            queued.claimed_by = Some(descriptor.worker_id.clone());
-            queued.item.fencing_token = token;
-            queued.item.lease_expires_unix_ms = expires;
-            claims.insert(
-                queued.item.work_id.clone(),
-                ClaimedWork {
-                    worker_id: descriptor.worker_id.clone(),
-                    fencing_token: token,
-                    expires_unix_ms: expires,
-                },
-            );
-            result.push(queued.item.clone());
+        let selected = queue
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.available(now)
+                    && (descriptor.runtime_ids.is_empty()
+                        || descriptor
+                            .runtime_ids
+                            .contains(&entry.item.context.runtime_id))
+                    && (descriptor.node_kinds.is_empty()
+                        || descriptor.node_kinds.contains(&entry.item.node.kind))
+            })
+            .take(capacity)
+            .map(|(idx, _)| idx)
+            .collect::<Vec<_>>();
+        // Refuse an exhausted token range before claiming any part of a batch.
+        let first = queue.last_fence;
+        queue.last_fence = first
+            .checked_add(selected.len() as u64)
+            .ok_or_else(|| WorkerError::Store("worker fencing tokens exhausted".into()))?;
+        let mut result = Vec::with_capacity(selected.len());
+        for (offset, idx) in selected.into_iter().enumerate() {
+            let entry = &mut queue.items[idx];
+            entry.claimed_by = Some(descriptor.worker_id.clone());
+            entry.item.fencing_token = first + offset as u64 + 1;
+            entry.item.lease_expires_unix_ms = entry.expiry(now, self.lease_ttl_ms);
+            result.push(entry.item.clone());
         }
         Ok(result)
     }
 
     async fn ack(&self, work_id: &str, fencing_token: u64) -> Result<(), WorkerError> {
-        let mut claims = self.claims.lock().await;
-        let expired = claims
-            .get(work_id)
-            .map(|claim| claim.expires_unix_ms <= now_unix_ms())
-            .ok_or(WorkerError::StaleWorker)?;
-        let token_matches = claims
-            .get(work_id)
-            .is_some_and(|claim| claim.fencing_token == fencing_token);
-        if !token_matches || expired {
-            if expired {
-                claims.remove(work_id);
-                drop(claims);
-                if let Some(entry) = self
-                    .queue
-                    .lock()
-                    .await
-                    .iter_mut()
-                    .find(|entry| entry.item.work_id == work_id)
-                {
-                    entry.claimed_by = None;
-                }
-            }
-            return Err(WorkerError::StaleWorker);
-        }
-        claims.remove(work_id);
-        drop(claims);
-        self.queue
-            .lock()
-            .await
-            .retain(|entry| entry.item.work_id != work_id);
+        let mut queue = self.queue.lock().await;
+        let idx = queue.owned(work_id, fencing_token, now_unix_ms())?;
+        queue.items.remove(idx);
         Ok(())
     }
 
@@ -3799,41 +3788,9 @@ impl WorkerQueue for MemoryWorkerQueue {
         fencing_token: u64,
         _reason: String,
     ) -> Result<(), WorkerError> {
-        let mut claims = self.claims.lock().await;
-        let expired = claims
-            .get(work_id)
-            .map(|claim| claim.expires_unix_ms <= now_unix_ms())
-            .ok_or(WorkerError::StaleWorker)?;
-        let token_matches = claims
-            .get(work_id)
-            .is_some_and(|claim| claim.fencing_token == fencing_token);
-        if !token_matches || expired {
-            if expired {
-                claims.remove(work_id);
-                drop(claims);
-                if let Some(entry) = self
-                    .queue
-                    .lock()
-                    .await
-                    .iter_mut()
-                    .find(|entry| entry.item.work_id == work_id)
-                {
-                    entry.claimed_by = None;
-                }
-            }
-            return Err(WorkerError::StaleWorker);
-        }
-        claims.remove(work_id);
-        drop(claims);
-        if let Some(entry) = self
-            .queue
-            .lock()
-            .await
-            .iter_mut()
-            .find(|entry| entry.item.work_id == work_id)
-        {
-            entry.claimed_by = None;
-        }
+        let mut queue = self.queue.lock().await;
+        let idx = queue.owned(work_id, fencing_token, now_unix_ms())?;
+        queue.items[idx].claimed_by = None;
         Ok(())
     }
 
@@ -3843,41 +3800,14 @@ impl WorkerQueue for MemoryWorkerQueue {
         fencing_token: u64,
         ttl_ms: u64,
     ) -> Result<WorkItem, WorkerError> {
-        let now = now_unix_ms();
-        let expires = now.saturating_add(ttl_ms.max(1));
-        let mut claims = self.claims.lock().await;
-        let expired = claims
-            .get(work_id)
-            .map(|claim| claim.expires_unix_ms <= now)
-            .ok_or(WorkerError::StaleWorker)?;
-        let token_matches = claims
-            .get(work_id)
-            .is_some_and(|claim| claim.fencing_token == fencing_token);
-        if !token_matches || expired {
-            if expired {
-                claims.remove(work_id);
-                if let Some(entry) = self
-                    .queue
-                    .lock()
-                    .await
-                    .iter_mut()
-                    .find(|entry| entry.item.work_id == work_id)
-                {
-                    entry.claimed_by = None;
-                }
-            }
-            return Err(WorkerError::StaleWorker);
-        }
-        let Some(claim) = claims.get_mut(work_id) else {
-            return Err(WorkerError::StaleWorker);
-        };
-        claim.expires_unix_ms = expires;
         let mut queue = self.queue.lock().await;
-        let entry = queue
-            .iter_mut()
-            .find(|entry| entry.item.work_id == work_id)
-            .ok_or_else(|| WorkerError::Store("claimed work item is missing".into()))?;
-        entry.item.lease_expires_unix_ms = expires;
+        let now = now_unix_ms();
+        let idx = queue.owned(work_id, fencing_token, now)?;
+        let entry = &mut queue.items[idx];
+        entry.item.lease_expires_unix_ms = entry
+            .item
+            .lease_expires_unix_ms
+            .max(entry.expiry(now, ttl_ms));
         Ok(entry.item.clone())
     }
 }
@@ -11895,9 +11825,7 @@ mod tests {
         }
     }
 
-    #[tokio_orchestration::test]
-    async fn worker_queue_enforces_fencing_and_requeues_nacked_work() {
-        let queue = MemoryWorkerQueue::default();
+    fn memory_work_fixture() -> (WorkItem, WorkerDescriptor) {
         let item = WorkItem {
             work_id: "work-1".into(),
             tenant_id: "tenant-a".into(),
@@ -11924,7 +11852,6 @@ mod tests {
             fencing_token: 0,
             lease_expires_unix_ms: 0,
         };
-        queue.enqueue(item).await.unwrap();
         let descriptor = WorkerDescriptor {
             worker_id: "worker-a".into(),
             runtime_ids: BTreeSet::from(["runtime".into()]),
@@ -11933,6 +11860,208 @@ mod tests {
             max_concurrency: 1,
             version: "test".into(),
         };
+        (item, descriptor)
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_dropped_completion_preserves_the_live_claim() {
+        for ack in [true, false] {
+            let (item, worker) = memory_work_fixture();
+            let queue = MemoryWorkerQueue::default();
+            queue.enqueue(item).await.unwrap();
+            let token = queue.poll(&worker, 1).await.unwrap()[0].fencing_token;
+            let guard = queue.queue.lock().await;
+            let mut completion = if ack {
+                queue.ack("work-1", token)
+            } else {
+                queue.nack("work-1", token, "retry".into())
+            };
+            assert!(futures::poll!(&mut completion).is_pending());
+            drop(completion);
+            drop(guard);
+            queue.renew("work-1", token, 5000).await.unwrap();
+            queue.ack("work-1", token).await.unwrap();
+            assert!(queue.poll(&worker, 1).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_dropped_renewal_cannot_extend_a_claim() {
+        let (item, worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default().with_lease_ttl_ms(50);
+        queue.enqueue(item).await.unwrap();
+        let token = queue.poll(&worker, 1).await.unwrap()[0].fencing_token;
+        let guard = queue.queue.lock().await;
+        let mut renewal = queue.renew("work-1", token, 30_000);
+        assert!(futures::poll!(&mut renewal).is_pending());
+        drop(renewal);
+        drop(guard);
+        tokio_orchestration::time::sleep(Duration::from_millis(65)).await;
+        let next = queue.poll(&worker, 1).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(next[0].fencing_token > token);
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_rechecks_expiry_after_lock_wait() {
+        for operation in ["renew", "ack", "nack"] {
+            let (item, worker) = memory_work_fixture();
+            let queue = MemoryWorkerQueue::default().with_lease_ttl_ms(50);
+            queue.enqueue(item).await.unwrap();
+            let token = queue.poll(&worker, 1).await.unwrap()[0].fencing_token;
+            let guard = queue.queue.lock().await;
+            let mut finish = Box::pin(async {
+                match operation {
+                    "renew" => queue.renew("work-1", token, 5000).await.map(|_| ()),
+                    "ack" => queue.ack("work-1", token).await,
+                    _ => queue.nack("work-1", token, "retry".into()).await,
+                }
+            });
+            assert!(futures::poll!(&mut finish).is_pending());
+            tokio_orchestration::time::sleep(Duration::from_millis(65)).await;
+            drop(guard);
+            assert!(
+                matches!(finish.await, Err(WorkerError::StaleWorker)),
+                "{operation}"
+            );
+            let next = queue.poll(&worker, 1).await.unwrap();
+            assert_eq!(next.len(), 1);
+            assert!(next[0].fencing_token > token);
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_deadline_caps_poll_and_renewal() {
+        let (mut item, worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        let deadline = now_unix_ms() + 5000;
+        item.context.deadline_unix_ms = Some(deadline);
+        queue.enqueue(item).await.unwrap();
+        let work = queue.poll(&worker, 1).await.unwrap().pop().unwrap();
+        assert_eq!(work.lease_expires_unix_ms, deadline);
+        let renewed = queue
+            .renew(&work.work_id, work.fencing_token, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(renewed.lease_expires_unix_ms, deadline);
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_skips_expired_work_in_metrics_and_poll() {
+        let (mut item, worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        let mut live = item.clone();
+        live.work_id = "live".into();
+        item.context.deadline_unix_ms = Some(now_unix_ms() + 50);
+        queue.enqueue(item).await.unwrap();
+        queue.enqueue(live).await.unwrap();
+        let guard = queue.queue.lock().await;
+        let mut poll = queue.poll(&worker, 1);
+        assert!(futures::poll!(&mut poll).is_pending());
+        tokio_orchestration::time::sleep(Duration::from_millis(65)).await;
+        drop(guard);
+        let claimed = poll.await.unwrap();
+        assert_eq!(claimed[0].work_id, "live");
+        let meter = metrics::Metrics::default();
+        queue.sample_metrics(&meter).await;
+        assert!(meter.prometheus().contains("orchestration_queue_depth 0\n"));
+        assert!(meter
+            .prometheus()
+            .contains("orchestration_active_workers 1\n"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_rejects_expired_admission() {
+        let (mut item, _) = memory_work_fixture();
+        item.context.deadline_unix_ms = Some(now_unix_ms());
+        assert!(matches!(
+            MemoryWorkerQueue::default().enqueue(item).await,
+            Err(WorkerError::Rejected(_))
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_batch_fence_exhaustion_is_atomic() {
+        let (item, mut worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        worker.max_concurrency = 2;
+        let mut next = item.clone();
+        next.work_id = "work-2".into();
+        queue.enqueue(item).await.unwrap();
+        queue.enqueue(next).await.unwrap();
+        queue.queue.lock().await.last_fence = u64::MAX - 1;
+        assert!(matches!(
+            queue.poll(&worker, 2).await,
+            Err(WorkerError::Store(_))
+        ));
+        let work = queue.poll(&worker, 1).await.unwrap().pop().unwrap();
+        assert_eq!(work.work_id, "work-1");
+        assert_eq!(work.fencing_token, u64::MAX);
+        queue.ack(&work.work_id, work.fencing_token).await.unwrap();
+        assert!(matches!(
+            queue.poll(&worker, 1).await,
+            Err(WorkerError::Store(_))
+        ));
+    }
+
+    #[tokio_orchestration::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_queue_only_one_concurrent_completion_wins() {
+        let (item, worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        queue.enqueue(item).await.unwrap();
+        let token = queue.poll(&worker, 1).await.unwrap()[0].fencing_token;
+        let mut contenders = tokio_orchestration::task::JoinSet::new();
+        for n in 0..32 {
+            let handle = queue.clone();
+            contenders.spawn(async move {
+                if n % 2 == 0 {
+                    handle.ack("work-1", token).await.map(|_| true)
+                } else {
+                    handle
+                        .nack("work-1", token, "retry".into())
+                        .await
+                        .map(|_| false)
+                }
+            });
+        }
+        let mut winners = Vec::new();
+        while let Some(result) = contenders.join_next().await {
+            match result.unwrap() {
+                Ok(ack) => winners.push(ack),
+                Err(WorkerError::StaleWorker) => (),
+                Err(error) => panic!("unexpected completion error: {error}"),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        let remaining = queue.poll(&worker, 1).await.unwrap();
+        assert_eq!(remaining.len(), usize::from(!winners[0]));
+        if let Some(retry) = remaining.first() {
+            assert!(retry.fencing_token > token);
+            queue
+                .ack(&retry.work_id, retry.fencing_token)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_short_renewal_preserves_longer_live_lease() {
+        let (item, worker) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        queue.enqueue(item).await.unwrap();
+        let work = queue.poll(&worker, 1).await.unwrap().pop().unwrap();
+        let renewed = queue
+            .renew(&work.work_id, work.fencing_token, 1)
+            .await
+            .unwrap();
+        assert_eq!(work, renewed);
+    }
+
+    #[tokio_orchestration::test]
+    async fn worker_queue_enforces_fencing_and_requeues_nacked_work() {
+        let (item, descriptor) = memory_work_fixture();
+        let queue = MemoryWorkerQueue::default();
+        queue.enqueue(item).await.unwrap();
         let claimed = queue.poll(&descriptor, 1).await.unwrap();
         assert_eq!(claimed.len(), 1);
         let token = claimed[0].fencing_token;
