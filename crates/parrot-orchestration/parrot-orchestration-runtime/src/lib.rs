@@ -171,7 +171,7 @@ pub trait NodeExecutor: Send + Sync {
             event_type: None,
         })
     }
-    /// Missing failure metering retains the entire reservation.
+    /// Missing failure or cancellation metering retains the entire reservation.
     fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
         None
     }
@@ -7683,7 +7683,10 @@ impl InlineRuntime {
                         {
                             // Preserve the reservation until the operation is reconciled.
                             Ok(())
-                        } else if let (NodeOutcome::Failed(_), Some((used, actual))) = (
+                        } else if let (
+                            NodeOutcome::Failed(_) | NodeOutcome::Cancelled,
+                            Some((used, actual)),
+                        ) = (
                             &value,
                             match meter {
                                 Some((cost, steps)) => steps.map(|s| (cost, s)),
@@ -7697,7 +7700,7 @@ impl InlineRuntime {
                         };
                         if settled.is_ok()
                             && (matches!(value, NodeOutcome::Completed { .. })
-                                || matches!(value, NodeOutcome::Failed(_))
+                                || matches!(value, NodeOutcome::Failed(_) | NodeOutcome::Cancelled)
                                     && child_steps > 0
                                     && !budget
                                         .ledger

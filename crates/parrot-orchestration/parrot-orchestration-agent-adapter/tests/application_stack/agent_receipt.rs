@@ -74,6 +74,64 @@ impl AgentNodeExecutor for BilledStop {
 }
 
 #[tokio::test]
+async fn stopped_journal_direct_settlement_matches_recovered_usage() {
+    for cancel in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::new(MemoryStore::default());
+        let runner = child_runner(Arc::new(BilledStop {
+            calls: calls.clone(),
+            cancel,
+        }));
+        let activity = AgentActivity::new(runner)
+            .with_journal(ledger.clone())
+            .with_child_run_store(ledger);
+        let runtime = WorkflowRuntime::new(
+            workflow_definition(vec![workflow_node("agent", ACTIVITY)], vec![]),
+            workflow_registry(Arc::new(activity)),
+        )
+        .unwrap();
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let result = runtime
+            .run_with_cancel_and_budget_context_and_checkpoint(
+                "order",
+                OrchestrationValue::text("paid"),
+                &CancellationHandle::new(),
+                BudgetSnapshot {
+                    max_external_calls: 9,
+                    max_bytes: 250,
+                    max_cost_micros: 500,
+                    ..BudgetSnapshot::new(10, 5000)
+                },
+                RunContextOverrides::default(),
+                cp.clone(),
+            )
+            .await;
+        if cancel {
+            assert!(
+                matches!(result, Err(RuntimeError::Cancelled(_))),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(RuntimeError::NodeFailed { message, .. }) if message.contains("charged before failure")),
+                "{result:?}"
+            );
+        }
+        let saved = cp.load("order").await.unwrap().unwrap();
+        let admission = saved.admission.unwrap();
+        assert_eq!(
+            admission.budget.consumed_cost_micros, 123,
+            "cancel={cancel}"
+        );
+        assert_eq!(admission.budget.consumed_bytes, 32);
+        assert_eq!(admission.budget.consumed_external_calls, 2);
+        assert!(admission.child_reservations.is_empty());
+        assert_eq!(saved.steps, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn stopped_journal_recovers_meter_and_child_without_rerunning() {
     for cancel in [false, true] {
         let ledger = Arc::new(MemoryStore::default());

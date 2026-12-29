@@ -439,7 +439,11 @@ impl AgentNodeExecutor for VariableUsage {
         let AgentValue::Text(id) = &ctx.state.value else {
             panic!()
         };
-        let n = id.parse::<u64>().unwrap();
+        let n = match id.as_str() {
+            "failed" => 5,
+            "cancelled" => 6,
+            _ => id.parse::<u64>().unwrap(),
+        };
         parrot_agent_runtime::RunUsage::charge(parrot_agent_core::UsageTotals {
             calls: n,
             bytes: 5 * n,
@@ -447,6 +451,15 @@ impl AgentNodeExecutor for VariableUsage {
             ..Default::default()
         })
         .unwrap();
+        if id == "failed" {
+            return Err(parrot_agent_runtime::RuntimeError::Node {
+                node: "agent-node".into(),
+                reason: "billed failure".into(),
+            });
+        }
+        if id == "cancelled" {
+            return Err(parrot_agent_runtime::RuntimeError::Cancelled(ctx.run_id));
+        }
         Ok(NodeResult {
             output: ctx.state.value,
             events: vec![],
@@ -537,6 +550,26 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
                 assert_eq!(admission.budget.consumed_external_calls, 4);
                 assert_eq!(admission.budget.consumed_bytes, 20);
                 assert_eq!(admission.budget.consumed_cost_micros, 44);
+            } else if matches!(id, "failed" | "cancelled") {
+                let n = if id == "failed" {
+                    assert!(
+                        matches!(result, Err(RuntimeError::NodeFailed { .. })),
+                        "{result:?}"
+                    );
+                    5
+                } else {
+                    assert!(
+                        matches!(result, Err(RuntimeError::Cancelled(_))),
+                        "{result:?}"
+                    );
+                    6
+                };
+                let admission = saved.admission.unwrap();
+                assert!(admission.child_reservations.is_empty());
+                assert_eq!(saved.steps, 2);
+                assert_eq!(admission.budget.consumed_external_calls, n as u32);
+                assert_eq!(admission.budget.consumed_bytes, 5 * n);
+                assert_eq!(admission.budget.consumed_cost_micros, 11 * n);
             } else if matches!(id, "missing" | "missing-cancel") {
                 assert!(
                     matches!(result, Err(RuntimeError::Unknown { .. })),
@@ -556,8 +589,8 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
         }
     };
     let serve = async {
-        let d = deployed.descriptor("worker", 5);
-        for _ in 0..5 {
+        let d = deployed.descriptor("worker", 7);
+        for _ in 0..7 {
             let item = loop {
                 if let Some(item) = q.poll(&d, 1).await.unwrap().pop() {
                     break item;
@@ -615,6 +648,8 @@ async fn concurrent_receipts_are_isolated_and_queue_success_alone_is_unknown() {
         parent("4"),
         parent("missing"),
         parent("missing-cancel"),
+        parent("failed"),
+        parent("cancelled"),
         async {
             tokio::time::timeout(Duration::from_secs(5), serve)
                 .await

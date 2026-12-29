@@ -831,6 +831,10 @@ impl NodeExecutor for AgentActivity {
         self.receipt.get().map(|r| r.1)
     }
 
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        self.receipt.get().copied()
+    }
+
     async fn execute(
         &self,
         node: &NodeSpec,
@@ -842,7 +846,7 @@ impl NodeExecutor for AgentActivity {
 
     async fn execute_with_cancel(
         &self,
-        _node: &NodeSpec,
+        node: &NodeSpec,
         context: NodeContext,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
@@ -941,8 +945,8 @@ impl NodeExecutor for AgentActivity {
         let parent_span_id = Some(context.trace.span_id.clone());
         let overrides = RunOverrides {
             trace: Some(AgentTraceContext {
-                trace_id: context.trace.trace_id,
-                span_id: context.trace.span_id,
+                trace_id: context.trace.trace_id.clone(),
+                span_id: context.trace.span_id.clone(),
                 // The Agent graph is a child of the current orchestration
                 // node. GraphRunner will use this span as the child node's
                 // parent, preserving the full application trace hierarchy.
@@ -1375,6 +1379,15 @@ impl NodeExecutor for AgentActivity {
                     AgentActivityStatus::Failed
                 };
                 self.finish_run(&control_key, status, Some(node_error.to_string()));
+                if let Ok(parrot_orchestration_runtime::ResolutionProof::Stopped {
+                    cause,
+                    metering: Some(meter),
+                }) = self.resolution_proof(node, &context, &operation_id).await
+                {
+                    if self.receipt.set(meter).is_ok() {
+                        return Ok(recovery::stopped_outcome(cause));
+                    }
+                }
                 return Err(node_error);
             }
         };

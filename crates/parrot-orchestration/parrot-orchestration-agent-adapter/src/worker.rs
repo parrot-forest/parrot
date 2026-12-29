@@ -2,8 +2,7 @@
 use super::*;
 use parrot_orchestration_durable::postgres::{PostgresQueueDispatcher, PostgresWorkerQueue};
 use parrot_orchestration_runtime::{
-    PolicyScope, ResolutionProof, ResolutionStop, RuntimeError, WorkItem, WorkerDescriptor,
-    WorkerError,
+    PolicyScope, ResolutionProof, RuntimeError, WorkItem, WorkerDescriptor, WorkerError,
 };
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -203,6 +202,10 @@ impl NodeExecutor for RemoteAgentActivity {
         self.receipt.get().map(|r| r.1)
     }
 
+    fn failed_child_usage(&self) -> Option<(ResourceCost, u32)> {
+        self.receipt.get().copied()
+    }
+
     fn usage(
         &self,
         _: &NodeSpec,
@@ -260,20 +263,14 @@ impl NodeExecutor for RemoteAgentActivity {
             }
             NodeOutcome::Cancelled | NodeOutcome::Failed(_) => {
                 match self.resolution_proof(node, &ctx, &op).await {
-                    Ok(ResolutionProof::Stopped {
-                        cause: ResolutionStop::Failed(message),
-                        ..
-                    }) => Ok(NodeOutcome::Failed(
-                        parrot_orchestration_core::NodeFailure {
-                            code: "agent_child_failed".into(),
-                            message,
-                            retryable: false,
-                        },
-                    )),
-                    Ok(ResolutionProof::Stopped {
-                        cause: ResolutionStop::Cancelled,
-                        ..
-                    }) => Ok(NodeOutcome::Cancelled),
+                    Ok(ResolutionProof::Stopped { cause, metering }) => {
+                        if let Some(meter) = metering {
+                            if self.receipt.set(meter).is_err() {
+                                return Ok(pending(op));
+                            }
+                        }
+                        Ok(recovery::stopped_outcome(cause))
+                    }
                     _ => Ok(pending(op)),
                 }
             }

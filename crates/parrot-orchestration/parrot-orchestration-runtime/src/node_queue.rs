@@ -159,8 +159,9 @@ impl<'a> BoundDispatch<'a> {
                 executor.usage(node, ctx, output, self.ticket.reserved),
                 executor.child_steps(),
             ),
-            NodeOutcome::Failed(_)
-                if node.failure_policy()? != Some(EdgeErrorPolicy::MarkUnknown) =>
+            NodeOutcome::Failed(_) | NodeOutcome::Cancelled
+                if matches!(outcome, NodeOutcome::Cancelled)
+                    || node.failure_policy()? != Some(EdgeErrorPolicy::MarkUnknown) =>
             {
                 executor
                     .failed_child_usage()
@@ -210,7 +211,10 @@ impl InlineRuntime {
                 .as_ref()
                 .map_err(|_| RuntimeError::InvalidInput("missing dispatch".into()))?;
             if matches!(receipt.outcome, NodeOutcome::Completed { .. })
-                || (matches!(receipt.outcome, NodeOutcome::Failed(_)) && receipt.steps.is_some())
+                || (matches!(
+                    receipt.outcome,
+                    NodeOutcome::Failed(_) | NodeOutcome::Cancelled
+                ) && receipt.steps.is_some())
             {
                 if saved.child_steps > 0
                     && budget.ledger.child_reservations.remove(&ctx.step_id)

@@ -13,6 +13,19 @@ pub(super) enum ReceiptMode<'a> {
     Stop(&'a Proof),
 }
 
+pub(super) fn stopped_outcome(cause: ResolutionStop) -> NodeOutcome {
+    match cause {
+        ResolutionStop::Failed(message) => {
+            NodeOutcome::Failed(parrot_orchestration_core::NodeFailure {
+                code: "agent_child_failed".into(),
+                message,
+                retryable: false,
+            })
+        }
+        ResolutionStop::Cancelled => NodeOutcome::Cancelled,
+    }
+}
+
 pub(super) fn check_stop(current: Proof, expected: &Proof) -> Result<(), RuntimeError> {
     if matches!(current, Proof::Stopped { .. }) && &current == expected {
         Ok(())
@@ -225,20 +238,7 @@ impl AgentActivity {
                         state_patch: None,
                     })
                 }
-                Proof::Stopped {
-                    cause: ResolutionStop::Failed(message),
-                    ..
-                } => Some(NodeOutcome::Failed(
-                    parrot_orchestration_core::NodeFailure {
-                        code: "agent_child_failed".into(),
-                        message,
-                        retryable: false,
-                    },
-                )),
-                Proof::Stopped {
-                    cause: ResolutionStop::Cancelled,
-                    ..
-                } => Some(NodeOutcome::Cancelled),
+                Proof::Stopped { cause, .. } => Some(stopped_outcome(cause)),
                 Proof::Pending => Some(NodeOutcome::Unknown {
                     operation_id: id,
                     reason: "agent child receipt is pending".into(),
