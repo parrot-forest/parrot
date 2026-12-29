@@ -4,6 +4,8 @@
 mod activity;
 #[path = "postgres/feed.rs"]
 mod feed;
+#[path = "postgres/feed_expiry.rs"]
+mod feed_expiry;
 
 #[path = "postgres/handoff.rs"]
 mod handoff;

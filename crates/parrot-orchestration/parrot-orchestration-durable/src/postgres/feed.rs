@@ -49,6 +49,15 @@ impl PostgresAtomicDurableStore {
         tx: &mut Transaction<'_, Postgres>,
         events: &[EventEnvelope],
     ) -> Result<(), DurableError> {
+        self.publish_feed_before(tx, events, None).await
+    }
+
+    pub(super) async fn publish_feed_before(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        events: &[EventEnvelope],
+        expires_unix_ms: Option<i64>,
+    ) -> Result<(), DurableError> {
         if events.is_empty() {
             return Ok(());
         }
@@ -56,7 +65,9 @@ impl PostgresAtomicDurableStore {
             self.check_run(&event.run_id)?;
         }
         let ns = &self.namespace;
-        let count=sqlx::query("with batch as materialized (
+        // Read the database clock after the INSERT has drained, including any
+        // wait on a feed head. A stale writer must roll back the whole batch.
+        let (count, finished): (i64, i64) = sqlx::query_as("with batch as materialized (
               select body->>'run_id' as run_id, body, ord from jsonb_array_elements($4) with ordinality b(body,ord)
             ), heads as (
               insert into orchestration_feed_heads as h(application_id,runtime_id,tenant_id,run_id,last_sequence)
@@ -67,15 +78,20 @@ impl PostgresAtomicDurableStore {
             ), numbered as (
               select run_id,body,last_sequence+1-row_number() over(partition by run_id order by ord desc) as seq
               from batch join heads using(run_id)
-            ) insert into orchestration_feed(application_id,runtime_id,tenant_id,run_id,sequence,event_id,body)
+            ), written as (
+              insert into orchestration_feed(application_id,runtime_id,tenant_id,run_id,sequence,event_id,body)
               select $1,$2,$3,run_id,seq,(body->>'event_id')::uuid,
                 body || jsonb_build_object('sequence',seq,'occurred_unix_ms',floor(extract(epoch from statement_timestamp())*1000)::bigint)
-              from numbered")
+              from numbered returning 1
+            ) select count(*),floor(extract(epoch from clock_timestamp())*1000)::bigint from written")
             .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id)
             .bind(serde_json::to_value(events).map_err(json_error)?)
-            .execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
-        if count != events.len() as u64 {
+            .fetch_one(&mut **tx).await.map_err(sql_error)?;
+        if count != events.len() as i64 {
             return Err(DurableError::Conflict);
+        }
+        if expires_unix_ms.is_some_and(|expiry| finished >= expiry) {
+            return Err(DurableError::Fenced);
         }
         Ok(())
     }

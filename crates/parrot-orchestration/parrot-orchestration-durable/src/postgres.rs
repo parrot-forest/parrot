@@ -587,17 +587,17 @@ impl PostgresAtomicDurableStore {
         &self,
         row: ClaimRow,
         key: &str,
-    ) -> Result<Transaction<'static, Postgres>, DurableError> {
+    ) -> Result<(Transaction<'static, Postgres>, i64), DurableError> {
         let query = match row {
-            ClaimRow::Lease => "select 1 from orchestration_leases
+            ClaimRow::Lease => "select expires_unix_ms from orchestration_leases
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and lease_key=$4 for update",
-            ClaimRow::Idempotency => "select 1 from orchestration_idempotency
+            ClaimRow::Idempotency => "select coalesce(lease_expires_unix_ms,0) from orchestration_idempotency
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and idem_key=$4 for update",
-            ClaimRow::Timer => "select 1 from orchestration_timers
+            ClaimRow::Timer => "select coalesce(claim_expires_unix_ms,0) from orchestration_timers
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and timer_id=$4 for update",
         };
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        sqlx::query(query)
+        let expiry = sqlx::query_scalar(query)
             .bind(&self.namespace.application_id)
             .bind(&self.namespace.runtime_id)
             .bind(&self.namespace.tenant_id)
@@ -606,7 +606,7 @@ impl PostgresAtomicDurableStore {
             .await
             .map_err(sql_error)?
             .ok_or(DurableError::Fenced)?;
-        Ok(tx)
+        Ok((tx, expiry))
     }
 
     /// Enroll a run in mandatory database-backed fencing. Once enrolled,
@@ -633,7 +633,7 @@ impl PostgresAtomicDurableStore {
         if let Some(run_id) = lease.key.strip_prefix(RUN_LEASE_PREFIX) {
             self.check_run(run_id)?;
         }
-        let mut tx = self.lock_claim(ClaimRow::Lease, &lease.key).await?;
+        let (mut tx, expiry) = self.lock_claim(ClaimRow::Lease, &lease.key).await?;
         let result = sqlx::query(
             "update orchestration_leases set expires_unix_ms = 0, reserved_slots = 0, reserved_classes = '{}'
              where application_id = $1 and runtime_id = $2 and tenant_id = $3
@@ -654,7 +654,8 @@ impl PostgresAtomicDurableStore {
                 let mut event = self.observation(run, EventType::LeaseReleased, &lease.key);
                 event.worker_id = Some(lease.owner.clone());
                 event.fencing_token = Some(lease.fencing_token);
-                self.publish_feed(&mut tx, &[event]).await?;
+                self.publish_feed_before(&mut tx, &[event], Some(expiry))
+                    .await?;
             }
             self.finish_write(tx, "release-fenced", &lease.key, lease.fencing_token)
                 .await
@@ -1714,7 +1715,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
     ) -> Result<(), DurableError> {
         self.check_namespace()?;
         let value = serde_json::to_value(&result).map_err(json_error)?;
-        let mut tx = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
+        let (mut tx, _) = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
         let result = sqlx::query(
             "update orchestration_idempotency set result = $6,
              lease_token = null, lease_expires_unix_ms = null
@@ -1744,7 +1745,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
     ) -> Result<IdempotencyLease, DurableError> {
         self.check_namespace()?;
         let ttl = checked_ttl(ttl_ms)?;
-        let mut tx = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
+        let (mut tx, _) = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
         let row = sqlx::query(
             "update orchestration_idempotency set lease_expires_unix_ms =
                floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6
@@ -1778,7 +1779,7 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
 
     async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
         self.check_namespace()?;
-        let mut tx = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
+        let (mut tx, _) = self.lock_claim(ClaimRow::Idempotency, &lease.key).await?;
         let result = sqlx::query(
             "delete from orchestration_idempotency
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
@@ -1948,7 +1949,9 @@ impl PostgresAtomicDurableStore {
                 "fence",
             )?);
             events.push(e);
-            self.publish_feed(&mut tx, &events).await?;
+            let expiry = row.try_get("expires_unix_ms").map_err(sql_error)?;
+            self.publish_feed_before(&mut tx, &events, Some(expiry))
+                .await?;
         }
         self.finish_write(tx, "acquire", &key, 0).await?;
         if replaced {
@@ -2012,7 +2015,7 @@ impl LeaseStore for PostgresAtomicDurableStore {
             self.check_run(run_id)?;
         }
         let ttl = checked_ttl(ttl_ms)?;
-        let mut tx = self.lock_claim(ClaimRow::Lease, key).await?;
+        let (mut tx, _) = self.lock_claim(ClaimRow::Lease, key).await?;
         let row = sqlx::query(
             "update orchestration_leases set expires_unix_ms =
                floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $7
@@ -2209,7 +2212,13 @@ impl TimerStore for PostgresAtomicDurableStore {
             .iter()
             .map(|c| self.timer_event(c, EventType::TimerClaimed))
             .collect::<Vec<_>>();
-        self.publish_feed(&mut tx, &batch).await?;
+        let earliest = claims
+            .iter()
+            .map(|c| c.expires_unix_ms)
+            .min()
+            .map(|ms| sql_i64_u64(ms, "timer claim expiry"))
+            .transpose()?;
+        self.publish_feed_before(&mut tx, &batch, earliest).await?;
         self.finish_write(tx, "claim-timers", &owner, now_unix_ms)
             .await?;
         Ok(claims)
@@ -2217,7 +2226,7 @@ impl TimerStore for PostgresAtomicDurableStore {
 
     async fn ack(&self, claim: &TimerClaim) -> Result<(), DurableError> {
         self.check_run(&claim.timer.run_id)?;
-        let mut tx = self
+        let (mut tx, expiry) = self
             .lock_claim(ClaimRow::Timer, &claim.timer.timer_id)
             .await?;
         let delay:Option<i64> = sqlx::query_scalar(
@@ -2242,9 +2251,10 @@ impl TimerStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         let delay = delay.ok_or(DurableError::Fenced)?;
-        self.publish_feed(
+        self.publish_feed_before(
             &mut tx,
             &[self.timer_event(claim, EventType::TimerDelivered)],
+            Some(expiry),
         )
         .await?;
         self.finish_write(tx, "ack-timer", &claim.timer.timer_id, claim.fencing_token)
@@ -2258,7 +2268,7 @@ impl TimerStore for PostgresAtomicDurableStore {
     async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
         self.check_run(&claim.timer.run_id)?;
         let retry = i64::try_from(retry_at_unix_ms).map_err(|_| DurableError::Conflict)?;
-        let mut tx = self
+        let (mut tx, expiry) = self
             .lock_claim(ClaimRow::Timer, &claim.timer.timer_id)
             .await?;
         let result = sqlx::query(
@@ -2286,9 +2296,10 @@ impl TimerStore for PostgresAtomicDurableStore {
         if result.rows_affected() == 0 {
             return Err(DurableError::Fenced);
         }
-        self.publish_feed(
+        self.publish_feed_before(
             &mut tx,
             &[self.timer_event(claim, EventType::TimerRescheduled)],
+            Some(expiry),
         )
         .await?;
         self.finish_write(tx, "nack-timer", &claim.timer.timer_id, claim.fencing_token)
