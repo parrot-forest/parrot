@@ -1058,7 +1058,8 @@ impl PostgresWorkerQueue {
             let execution = std::panic::AssertUnwindSafe(execution).catch_unwind();
             tokio::pin!(execution);
             let mut guard = CancelOnDrop(Some(&cancel));
-            let timeout = tokio::time::sleep(Duration::from_millis(duration));
+            let limit = Duration::from_millis(duration);
+            let timeout = tokio::time::sleep(limit.saturating_sub(started.elapsed()));
             tokio::pin!(timeout);
             let drain = async {
                 shutdown.cancelled().await;
@@ -1090,19 +1091,22 @@ impl PostgresWorkerQueue {
                 biased;
                 _=&mut timeout=>interrupted(),
                 error=heartbeat=>return Err(error),
-                response=&mut execution=>{
-                    if response.is_ok() {
+                // An inline executor can cross the deadline in a single poll.
+                // Keep the guard armed when discarding a late response.
+                response=&mut execution=>match response {
+                    _ if started.elapsed() >= limit => interrupted(),
+                    Ok(result) => {
                         guard.0 = None;
-                    }
-                    match response {
-                        Ok(Ok(NodeOutcome::Cancelled)) if op.is_some() && cancel.is_cancelled()=>interrupted(),
-                        Ok(Ok(value))=>value,
-                        Ok(Err(NodeError::Cancelled))=>interrupted(),
-                        Ok(Err(_)) if op.is_some() && cancel.is_cancelled()=>interrupted(),
-                        Ok(Err(e))=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
-                        Err(_) if op.is_some()=>interrupted(),
-                        Err(_)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:"executor panicked".into(),retryable:false}),
-                    }
+                        match result {
+                            Ok(NodeOutcome::Cancelled) if op.is_some() && cancel.is_cancelled()=>interrupted(),
+                            Ok(value)=>value,
+                            Err(NodeError::Cancelled)=>interrupted(),
+                            Err(_) if op.is_some() && cancel.is_cancelled()=>interrupted(),
+                            Err(e)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:e.to_string(),retryable:matches!(e,NodeError::Failed(_))}),
+                        }
+                    },
+                    Err(_) if op.is_some()=>interrupted(),
+                    Err(_)=>NodeOutcome::Failed(NodeFailure{code:"worker".into(),message:"executor panicked".into(),retryable:false}),
                 },
                 _=drain=>interrupted(),
             }
@@ -1116,7 +1120,9 @@ impl PostgresWorkerQueue {
             events: vec![],
             usage: BudgetDelta {
                 steps: 1,
-                wall_time_ms: started.elapsed().as_millis() as u64,
+                // A late wakeup can spend the whole allocation, never more.
+                // The receipt must still commit when the budget is exhausted.
+                wall_time_ms: started.elapsed().as_millis().min(u128::from(remaining)) as u64,
             },
         };
         self.commit_result(worker, &result, true).await?;

@@ -12,6 +12,7 @@ enum PaymentMode {
     Pending,
     Panic,
     Completed,
+    Late,
 }
 
 struct ObservedPayment(mpsc::UnboundedSender<CancellationHandle>, PaymentMode);
@@ -34,10 +35,16 @@ impl NodeExecutor for ObservedPayment {
         match self.1 {
             PaymentMode::Pending => std::future::pending().await,
             PaymentMode::Panic => panic!("injected payment failure"),
-            PaymentMode::Completed => Ok(NodeOutcome::Completed {
-                output: OrchestrationValue::text("paid"),
-                state_patch: None,
-            }),
+            PaymentMode::Completed | PaymentMode::Late => {
+                if matches!(self.1, PaymentMode::Late) {
+                    // Model an inline executor that does not yield before returning.
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Ok(NodeOutcome::Completed {
+                    output: OrchestrationValue::text("paid"),
+                    state_patch: None,
+                })
+            }
         }
     }
 }
@@ -115,6 +122,99 @@ async fn worker_interrupt_dropped_task_notifies_child_and_does_not_reissue() {
         }
     );
     assert!(q.poll(&descriptor("next"), 1).await.unwrap().is_empty());
+}
+
+async fn limited_task(
+    base: &PostgresAtomicDurableStore,
+    id: &str,
+    node_timeout: Option<u64>,
+    remaining: u64,
+) -> WorkItem {
+    let mut task = item(base, "a", id, None).await;
+    let db = tenant_store(base, "a", id);
+    let mut cp = db.load(id).await.unwrap().unwrap();
+    task.node.timeout_ms = node_timeout;
+    task.context.budget.consumed_wall_time_ms = task.context.budget.max_wall_time_ms - remaining;
+    cp.active_nodes[0].node = task.node.clone();
+    cp.active_nodes[0].context = task.context.clone();
+    cp.checkpoint_version += 1;
+    task.checkpoint_version = cp.checkpoint_version;
+    db.compare_and_set(id, 1, cp).await.unwrap();
+    task
+}
+
+async fn late_payment(node_timeout: Option<u64>, remaining: u64) {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 3000).await;
+    let task = limited_task(&base, "lost", node_timeout, remaining).await;
+    let mut routing = route(1);
+    routing.operation_id = Some("pay-lost".into());
+    q.enqueue(&task, &routing).await.unwrap();
+    let (child, execution) =
+        running_payment(&q, &CancellationHandle::new(), PaymentMode::Late).await;
+    let result = execution.await.unwrap().unwrap();
+    assert!(
+        matches!(&result.outcome, NodeOutcome::Unknown { operation_id, .. } if operation_id=="pay-lost"),
+        "late response was accepted: {:?}",
+        result.outcome
+    );
+    assert!(child.is_cancelled());
+    assert_eq!(result.usage.steps, 1);
+    assert!((remaining.min(80)..=remaining).contains(&result.usage.wall_time_ms));
+    assert_eq!(
+        q.inspect("a", "lost").await.unwrap(),
+        WorkDisposition::Finished {
+            result: Box::new(result),
+            acknowledged: true
+        }
+    );
+    assert!(q.poll(&descriptor("next"), 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn worker_late_completion_past_node_timeout_is_unknown() {
+    late_payment(Some(25), 1000).await;
+}
+
+#[tokio::test]
+async fn worker_late_completion_past_remaining_budget_keeps_receipt() {
+    late_payment(None, 25).await;
+}
+
+#[tokio::test]
+async fn worker_late_timer_cancels_read_and_rejects_overreported_usage() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 3000).await;
+    let task = limited_task(&base, "read", None, 25).await;
+    q.enqueue(&task, &route(1)).await.unwrap();
+    let work = q.poll(&descriptor("busy"), 1).await.unwrap().remove(0);
+    let mut over = done(&work);
+    over.usage.wall_time_ms = 26;
+    assert!(matches!(
+        q.finish("busy", &over).await,
+        Err(WorkerError::Rejected(reason)) if reason.contains("budget")
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let result = q
+        .execute_claim(
+            "busy",
+            &work,
+            Arc::new(Probe(tx)),
+            &DefaultExecutionDispatcher,
+            &CancellationHandle::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), "read");
+    assert_eq!(result.outcome, NodeOutcome::Cancelled);
+    assert_eq!(result.usage.wall_time_ms, 25);
+    assert_eq!(
+        q.inspect("a", "read").await.unwrap(),
+        WorkDisposition::Finished {
+            result: Box::new(result),
+            acknowledged: true
+        }
+    );
 }
 
 async fn blocked_renewal(deadline: bool) {
