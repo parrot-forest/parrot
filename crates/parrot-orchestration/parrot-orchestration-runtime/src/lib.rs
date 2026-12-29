@@ -1089,14 +1089,28 @@ impl DurableNamespace {
         }
     }
 
+    /// Preserve unambiguous v1 keys that fit the file store's hex component.
+    /// A v2 key has no slash, so it cannot name any v1 four-field tuple.
     pub fn key(&self) -> String {
-        [
+        use sha2::{Digest, Sha256};
+        let fields = [
             self.application_id.as_str(),
             self.runtime_id.as_str(),
             self.tenant_id.as_str(),
             self.run_id.as_str(),
-        ]
-        .join("/")
+        ];
+        if fields.iter().all(|s| !s.contains('/'))
+            && fields.iter().map(|s| s.len()).sum::<usize>() <= 124
+        {
+            return fields.join("/");
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"parrot.durable.namespace.v2");
+        for field in fields {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        format!("ns2:{:x}", digest.finalize())
     }
 }
 

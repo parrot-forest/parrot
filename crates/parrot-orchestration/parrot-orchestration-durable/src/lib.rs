@@ -63,6 +63,7 @@ impl From<FileStoreError> for DurableError {
 #[derive(Clone)]
 struct FileStore {
     root: Arc<PathBuf>,
+    ambiguous_legacy_root: Option<Arc<PathBuf>>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -153,7 +154,7 @@ impl FileAtomicDurableStore {
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
-            store: FileStore::namespaced(root, &namespace.key()),
+            store: FileStore::scoped(root, namespace),
         }
     }
 
@@ -841,6 +842,7 @@ impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Arc::new(root.into()),
+            ambiguous_legacy_root: None,
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -850,7 +852,47 @@ impl FileStore {
         Self::new(root)
     }
 
+    fn scoped(root: impl Into<PathBuf>, scope: &DurableNamespace) -> Self {
+        let root = root.into();
+        let key = scope.key();
+        let mut store = Self::namespaced(&root, &key);
+        if !key.contains('/') {
+            let legacy = [
+                scope.application_id.as_str(),
+                scope.runtime_id.as_str(),
+                scope.tenant_id.as_str(),
+                scope.run_id.as_str(),
+            ]
+            .join("/");
+            // v1 hex names longer than 255 bytes could never be created on
+            // supported filesystems. Never read or adopt an ambiguous ledger.
+            if legacy.len() <= 127 {
+                store.ambiguous_legacy_root =
+                    Some(Arc::new(root.join("namespaces").join(encode_key(&legacy))));
+            }
+        }
+        store
+    }
+
+    async fn check_legacy(&self) -> Result<(), FileStoreError> {
+        if let Some(path) = &self.ambiguous_legacy_root {
+            match tokio::fs::symlink_metadata(path.as_path()).await {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "ambiguous legacy namespace requires offline reconciliation",
+                    )
+                    .into())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_root(&self) -> Result<(), FileStoreError> {
+        self.check_legacy().await?;
         tokio::fs::create_dir_all(self.root.as_path()).await?;
         Ok(())
     }
@@ -860,6 +902,7 @@ impl FileStore {
         namespace: &str,
         key: &str,
     ) -> Result<FileLockGuard, FileStoreError> {
+        self.check_legacy().await?;
         let lock_dir = self.root.join(".locks");
         tokio::fs::create_dir_all(&lock_dir).await?;
         let name = encode_key(&format!("{namespace}:{key}"));
@@ -917,6 +960,7 @@ impl FileStore {
     }
 
     async fn read<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>, FileStoreError> {
+        self.check_legacy().await?;
         match tokio::fs::read(path).await {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -925,6 +969,7 @@ impl FileStore {
     }
 
     async fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), FileStoreError> {
+        self.check_legacy().await?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -956,6 +1001,7 @@ impl FileStore {
     }
 
     async fn remove(&self, path: &Path) -> Result<(), FileStoreError> {
+        self.check_legacy().await?;
         match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -964,6 +1010,7 @@ impl FileStore {
     }
 
     async fn read_dir_files(&self, kind: &str) -> Result<Vec<PathBuf>, FileStoreError> {
+        self.check_legacy().await?;
         let directory = self.root.join(kind);
         let mut entries = match tokio::fs::read_dir(directory).await {
             Ok(entries) => entries,
@@ -1152,7 +1199,9 @@ impl FileCompensationStateStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
@@ -1318,7 +1367,7 @@ impl FileExternalEventInbox {
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
-            store: FileStore::namespaced(root, &namespace.key()),
+            store: FileStore::scoped(root, namespace),
             claim_ttl_ms: EVENT_CLAIM_TTL_MS,
             bind_checkpoint: false,
             consumer: None,
@@ -1773,7 +1822,7 @@ impl FileHumanTaskStore {
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
-            store: FileStore::namespaced(root, &namespace.key()),
+            store: FileStore::scoped(root, namespace),
         }
     }
 }
@@ -1891,7 +1940,7 @@ impl FileCompensationStack {
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
-            store: FileStore::namespaced(root, &namespace.key()),
+            store: FileStore::scoped(root, namespace),
         }
     }
 
@@ -2044,7 +2093,7 @@ impl FileSubflowStore {
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
-            store: FileStore::namespaced(root, &namespace.key()),
+            store: FileStore::scoped(root, namespace),
         }
     }
 }
@@ -2220,7 +2269,9 @@ impl FileCheckpointStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
@@ -2401,7 +2452,9 @@ impl FileEventStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
@@ -2547,7 +2600,10 @@ impl FileIdempotencyStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+            lease_ttl_ms: IDEMPOTENCY_CLAIM_TTL_MS,
+        }
     }
 }
 
@@ -2764,7 +2820,9 @@ impl FileLeaseStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
@@ -2888,7 +2946,9 @@ impl FileOutboxStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
@@ -3019,7 +3079,9 @@ impl FileTimerStore {
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self::new_in_namespace(root, &namespace.key())
+        Self {
+            store: FileStore::scoped(root, namespace),
+        }
     }
 }
 
