@@ -64,6 +64,7 @@ async fn inspection_tracks_tenant_queue_and_live_run_lease_over_tcp() {
     q.enqueue(&high, &route(5)).await.unwrap();
     q.enqueue(&other, &route(10)).await.unwrap();
     let db = Arc::new(tenant_store(&base, "a", "inspect"));
+    let shared = tenant_store(&base, "a", "");
     let ns = db.namespace().clone();
     let schema = work.node.input_schema.clone();
     let runtime = InlineRuntime::new(
@@ -106,6 +107,38 @@ async fn inspection_tracks_tenant_queue_and_live_run_lease_over_tcp() {
     let mut wrong = ns.clone();
     wrong.tenant_id = "b".into();
     assert!(db.inspect_dispatch(&wrong, 1, 0).await.is_err());
+    assert!(shared.inspect_dispatch(&wrong, 1, 0).await.is_err());
+    let mut wrong = ns.clone();
+    wrong.application_id.push_str("-other");
+    assert!(shared.inspect_dispatch(&wrong, 1, 0).await.is_err());
+    let mut wrong = ns.clone();
+    wrong.runtime_id.push_str("-other");
+    assert!(shared.inspect_dispatch(&wrong, 1, 0).await.is_err());
+    assert!(shared
+        .inspect_dispatch(shared.namespace(), 1, 0)
+        .await
+        .is_err());
+    assert!(shared.inspect_dispatch(&ns, 2, 0).await.is_err());
+    assert!(shared.inspect_dispatch(&ns, 1, 1).await.is_err());
+    let mut urgent = ns.clone();
+    urgent.run_id = "urgent".into();
+    assert!(db.inspect_dispatch(&urgent, 1, 0).await.is_err());
+    assert_eq!(
+        shared
+            .inspect_dispatch(&urgent, 1, 0)
+            .await
+            .unwrap()
+            .queue_position,
+        Some(1)
+    );
+    assert_eq!(
+        shared
+            .inspect_dispatch(&ns, 1, 0)
+            .await
+            .unwrap()
+            .queue_position,
+        Some(2)
+    );
     let view = direct.inspect("a", "inspect").await.unwrap();
     assert_eq!(view.queue_position, Some(2));
     assert_eq!(view.lease, None);
@@ -115,6 +148,10 @@ async fn inspection_tracks_tenant_queue_and_live_run_lease_over_tcp() {
         .await
         .unwrap();
     let view = remote.inspect("a", "inspect").await.unwrap();
+    assert_eq!(
+        shared.inspect_dispatch(&ns, 1, 0).await.unwrap().lease,
+        view.lease
+    );
     assert_eq!(view.lease.as_ref().unwrap().owner, "first");
     assert_eq!(view.lease.unwrap().fencing_token, first.fencing_token);
     db.release_fenced(&first).await.unwrap();

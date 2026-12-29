@@ -9,6 +9,7 @@ import tempfile
 import uuid
 
 from orchestration_agent_failover import connect, failover_with_probe, interrupt_commit, promote_after_stop, replica
+from orchestration_handoff import SCHEME, build as build_external
 from orchestration_postgres_failover import build, instance, sql, wait_until
 from orchestration_postgres_handoff import APP, invocation, remote, ssh
 
@@ -31,6 +32,12 @@ FEED_SNAPSHOT = """select jsonb_build_object(
     'cursor', (select sequence from orchestration_feed_acks where consumer='billing'))"""
 
 
+SCHEME_SNAPSHOT = """select jsonb_build_object(
+    'cursor', (select checkpoint from orchestration_runs where application_id='scheme-subscriber'),
+    'source', (select checkpoint from orchestration_runs where application_id<>'scheme-subscriber'),
+    'log', (select jsonb_agg(to_jsonb(e) order by sequence) from orchestration_events e))"""
+
+
 def run_role(args, env, role, payload=""):
     sockets = []
     try:
@@ -40,6 +47,14 @@ def run_role(args, env, role, payload=""):
             return output
         result = subprocess.run(cmd, env=child_env, input=payload + "\n", timeout=40,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if args.case == "scheme-subscription":
+            if result.returncode or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1:
+                raise RuntimeError(f"{role} failed: {result.stdout}")
+            report, = [json.loads(line.removeprefix("SUBSCRIPTION ")) for line in result.stdout.splitlines()
+                       if line.startswith("SUBSCRIPTION ")]
+            if report["role"] != role or report["calls"] != int(role == "owner"):
+                raise RuntimeError("scheme subscriber repeated workflow execution")
+            return report
         if role == "owner":
             if result.returncode != args.crash:
                 raise RuntimeError(f"owner missed exit {args.crash}: {result.stdout}")
@@ -62,6 +77,35 @@ def run_role(args, env, role, payload=""):
             remote(args, "rmdir", link)
 
 
+def verify_subscription(snapshot, report, version):
+    cursor = snapshot["cursor"]
+    if (cursor["checkpoint_version"] != version or cursor["fencing_token"] != version
+            or not snapshot["source"]["completed"] or len(snapshot["log"]) != report["events"]
+            or report["events"] < 3):
+        raise RuntimeError("inconsistent subscription checkpoint or event history")
+
+
+def recover_subscription(args, env, saved, owner):
+    second = run_role(args, env, "successor", json.dumps(owner["tokens"]))
+    pending = json.loads(sql(env, 55434, SCHEME_SNAPSHOT))
+    verify_subscription(pending, second, 3)
+    final = run_role(args, env, "stale", json.dumps(second["tokens"]))
+    drained = json.loads(sql(env, 55434, SCHEME_SNAPSHOT))
+    verify_subscription(drained, final, 2 * owner["events"])
+    for state in (pending, drained):
+        if state["source"] != saved["source"] or state["log"] != saved["log"]:
+            raise RuntimeError("subscription recovery modified workflow history")
+    if (len(owner["tokens"]) != 1 or len(second["tokens"]) != 2
+            or second["tokens"][0] != owner["tokens"][0]
+            or second["tokens"][1] == second["tokens"][0] or final["tokens"]):
+        raise RuntimeError("subscription replay lost receipt identity")
+    return dict(owner="remote" if args.remote_owner else "local",
+                takeover="local" if args.local_only or args.remote_owner else "remote",
+                events=owner["events"], calls=[owner["calls"], second["calls"], final["calls"]],
+                revisions=[s["cursor"]["checkpoint_version"] for s in (saved, pending, drained)],
+                stale_rejected=True, standby=sql(env, 55434, "show server_version"))
+
+
 def cycle(args, env, primary, standby):
     wait_until(lambda: sql(env, 55433, "select count(*) from pg_stat_replication "
                            "where state='streaming' and sync_state='sync'") == "1",
@@ -69,10 +113,12 @@ def cycle(args, env, primary, standby):
     if sql(env, 55433, "show synchronous_commit") != "remote_apply":
         raise RuntimeError("owner must wait for standby replay")
     output = run_role(args, env, "owner")
-    query = FEED_SNAPSHOT if args.case == "feed" else SNAPSHOT
+    query = {"feed": FEED_SNAPSHOT, "scheme-subscription": SCHEME_SNAPSHOT}.get(args.case, SNAPSHOT)
     before = sql(env, 55433, query)
     saved = json.loads(before)
-    if args.case == "feed":
+    if args.case == "scheme-subscription":
+        verify_subscription(saved, output, 1)
+    elif args.case == "feed":
         delivered, = [line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("FEED_DELIVERY ")]
         if (saved["head"] != 3 or saved["cursor"] != (1 if args.fault == "unacked" else 2)
                 or len(saved["feed"]) != 3 or saved["feed"][1]["event_id"] != delivered):
@@ -99,6 +145,8 @@ def cycle(args, env, primary, standby):
         failover_with_probe(env, primary, *standby, query, before)
     if sql(env, 55434, "select pg_is_in_recovery()") != "f" or sql(env, 55434, query) != before:
         raise RuntimeError("standby promotion lost committed state")
+    if args.case == "scheme-subscription":
+        return recover_subscription(args, env, saved, output)
     if args.case == "feed":
         run_role(args, env, "takeover", delivered)
         final = json.loads(sql(env, 55434, query))
@@ -140,7 +188,7 @@ def cycle(args, env, primary, standby):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["queue", "feed", "classes"], default="queue")
+    parser.add_argument("--case", choices=["queue", "feed", "classes", "scheme-subscription"], default="queue")
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
@@ -162,13 +210,15 @@ def main():
         args.standby_image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.standby_image)
         metadata.update(remote=remote(args, "uname", "-sm"), image=args.image, standby=args.standby_image,
                         remote_binary=remote(args, "sha256sum", args.remote_bin).split()[0])
-    args.exe = args.local_bin or build()
+    args.exe = args.local_bin or (build_external(SCHEME, "--features", "postgres-contracts", "--lib")
+                                  if args.case == "scheme-subscription" else build())
     metadata.update(local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest())
     print(json.dumps(metadata), flush=True)
     for index in range(2 if args.local_only else 4):
         fault_index = index if args.local_only else index // 2
-        args.crash = {"feed": 91, "queue": 81, "classes": 86}[args.case] + fault_index
-        args.fault = ("unacked", "commit")[fault_index]
+        if args.case != "scheme-subscription":
+            args.crash = {"feed": 91, "queue": 81, "classes": 86}[args.case] + fault_index
+            args.fault = ("unacked", "commit")[fault_index]
         args.remote_owner = not args.local_only and index % 2 == 1
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("PG", "PARROT_")) and k != "DATABASE_URL"}

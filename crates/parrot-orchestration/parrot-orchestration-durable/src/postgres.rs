@@ -1112,8 +1112,12 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         fence: u64,
     ) -> Result<parrot_orchestration_runtime::DispatchInspection, DurableError> {
         use parrot_orchestration_runtime::{DispatchInspection, LeaseSnapshot};
+        // An empty store run_id admits multiple runs in this namespace.
         self.check_run(&scope.run_id)?;
-        if scope != &self.namespace {
+        if scope.application_id != self.namespace.application_id
+            || scope.runtime_id != self.namespace.runtime_id
+            || scope.tenant_id != self.namespace.tenant_id
+        {
             return Err(DurableError::Conflict);
         }
         // A single MVCC snapshot and database clock for both hints. Worker

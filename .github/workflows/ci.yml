@@ -1151,6 +1151,7 @@ jobs:
           python3 -B tools/orchestration_queue_failover.py --local-only
           python3 -B tools/orchestration_queue_failover.py --case classes --local-only
           python3 -B tools/orchestration_queue_failover.py --case feed --local-only
+          python3 -B tools/orchestration_queue_failover.py --case scheme-subscription --local-only
           python3 -B tools/orchestration_actor_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only --interrupt-commit

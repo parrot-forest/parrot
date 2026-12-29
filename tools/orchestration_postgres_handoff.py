@@ -52,6 +52,8 @@ def invocation(args, env, exe, role, sockets, remote_owner):
         case = ["--ignored", "--exact", "feed::subscription_handoff", "--nocapture"]
         tag = f"&application_name=parrot-feed-{role}"
         settings["PARROT_FEED_FAULT"] = args.fault
+    elif args.case == "scheme-subscription":
+        case = ["--ignored", "--exact", "control::subscription::handoff::subscription_handoff", "--nocapture"]
     holder = role == "settlement-holder"
     if args.case == "settlement":
         case = args.settlement_test

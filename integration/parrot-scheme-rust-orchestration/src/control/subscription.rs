@@ -10,6 +10,9 @@ use parrot_orchestration_scheme_adapter::{
 };
 use parrot_scheme::{Host, HostOptions, ProtocolProfile};
 
+#[cfg(feature = "postgres-contracts")]
+mod handoff;
+
 const POLL: &str = "events.poll/v1";
 const ACK: &str = "events.ack/v1";
 const READ: &str = "script.poll/v1";
