@@ -23,6 +23,9 @@ pub struct RunAdmission {
     /// Stable Start intent. Older or directly executed snapshots have no proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_digest: Option<[u8; 32]>,
+    /// Key digest to resolution intent, committed in the same CAS as the step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolution_digests: BTreeMap<String, [u8; 32]>,
     pub budget: BudgetSnapshot,
     pub context: RunContextOverrides,
     /// A sibling stopped while other external effects still need reconciliation.
@@ -43,6 +46,18 @@ impl RunAdmission {
         flow: &FlowDefinition,
     ) -> Result<(), RuntimeError> {
         let b = &self.budget;
+        if self.resolution_digests.len() > cp.steps as usize
+            || self.resolution_digests.keys().any(|key| {
+                key.len() != 64
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+        {
+            return Err(RuntimeError::InvalidInput(
+                "invalid resolution history".into(),
+            ));
+        }
         if !self.dispatch_queue.is_empty() {
             let bad = || RuntimeError::InvalidInput("invalid dispatch queue".into());
             if !matches!(cp.status, CheckpointStatus::InFlight { .. })
@@ -245,6 +260,7 @@ pub(super) struct RunBudget {
     pub child_reservations: BTreeMap<String, (ResourceCost, u32)>,
     pub operations: BTreeMap<String, OperationBinding>,
     pub start_digest: Option<[u8; 32]>,
+    pub resolution_digests: BTreeMap<String, [u8; 32]>,
     pub budget: BudgetSnapshot,
     pub deferred_failure: Option<CheckpointStatus>,
     start: Instant,
@@ -337,6 +353,7 @@ impl RunBudget {
             child_reservations: Default::default(),
             operations: BTreeMap::new(),
             start_digest: None,
+            resolution_digests: BTreeMap::new(),
             budget,
             deferred_failure: None,
             start,
@@ -362,6 +379,7 @@ impl RunBudget {
             operations: self.operations.clone(),
             dispatch_revisions: BTreeMap::new(),
             start_digest: self.start_digest,
+            resolution_digests: self.resolution_digests.clone(),
             budget,
             deferred_failure: self.deferred_failure.clone(),
             context: self.context.clone(),

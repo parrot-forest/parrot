@@ -160,6 +160,299 @@ async fn step_command_checks_owner_version_and_payload_before_mutating() {
 }
 
 #[tokio_orchestration::test]
+async fn replay_rejects_other_runs_and_start_keys() {
+    let (rt, store, cp) = setup(false).await;
+    let keys = Arc::new(MemoryIdempotencyStore::default());
+    let durable = DurableRuntime::new(rt, store, keys);
+    assert!(matches!(
+        durable
+            .resolve_step("partial", "shared", step(&cp, 1))
+            .await,
+        Err(RuntimeError::Waiting { .. })
+    ));
+    let original = durable
+        .resolve_step("finish", "shared", step(&cp, 0))
+        .await
+        .unwrap();
+    let other = durable
+        .resolve("finish", "other", "approval", OrchestrationValue::Null)
+        .await;
+    assert!(
+        matches!(other, Err(RuntimeError::InvalidInput(_))),
+        "{other:?}"
+    );
+    assert!(durable
+        .run("finish", "shared", OrchestrationValue::Null)
+        .await
+        .is_err());
+    assert_eq!(
+        durable
+            .run("start", "shared", OrchestrationValue::Null)
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(durable
+        .resolve("start", "shared", "approval", OrchestrationValue::Null)
+        .await
+        .is_err());
+}
+
+fn step(cp: &RunCheckpoint, i: usize) -> StepResolution {
+    StepResolution {
+        step_id: cp.active_nodes[i].context.step_id.clone(),
+        operation_id: "approval".into(),
+        output: OrchestrationValue::text(&cp.active_nodes[i].node.id),
+    }
+}
+
+#[tokio_orchestration::test]
+async fn replay_rejects_changed_intent_at_partial_and_terminal_checkpoints() {
+    let (rt, store, cp) = setup(false).await;
+    let keys = Arc::new(MemoryIdempotencyStore::default());
+    let durable = DurableRuntime::new(rt, store.clone(), keys);
+    let right = step(&cp, 1);
+    assert!(matches!(
+        durable
+            .resolve_step("review", "shared", right.clone())
+            .await,
+        Err(RuntimeError::Waiting { .. })
+    ));
+    for terminal in [false, true] {
+        if terminal {
+            durable
+                .resolve_step("finish", "shared", step(&cp, 0))
+                .await
+                .unwrap();
+        }
+        let saved = store.load("shared").await.unwrap();
+        for changed in [
+            step(&cp, 0),
+            StepResolution {
+                operation_id: "another".into(),
+                ..right.clone()
+            },
+            StepResolution {
+                output: OrchestrationValue::Null,
+                ..right.clone()
+            },
+        ] {
+            let result = durable.resolve_step("review", "shared", changed).await;
+            assert!(
+                matches!(result, Err(RuntimeError::InvalidInput(_))),
+                "{result:?}"
+            );
+        }
+        let downgrade = durable
+            .resolve("review", "shared", "approval", right.output.clone())
+            .await;
+        assert!(
+            matches!(downgrade, Err(RuntimeError::InvalidInput(_))),
+            "{downgrade:?}"
+        );
+        let replay = durable
+            .resolve_step("review", "shared", right.clone())
+            .await;
+        if terminal {
+            assert!(replay.is_ok());
+        } else {
+            assert!(matches!(replay, Err(RuntimeError::Waiting { .. })));
+        }
+        assert_eq!(store.load("shared").await.unwrap(), saved);
+    }
+}
+
+#[tokio_orchestration::test]
+async fn replay_recovers_committed_resolution_after_cache_loss() {
+    let (rt, store, cp) = setup(false).await;
+    for i in [1, 0] {
+        let key = format!("review-{i}");
+        let apply = || {
+            DurableRuntime::new(
+                rt.clone(),
+                store.clone(),
+                Arc::new(MemoryIdempotencyStore::default()),
+            )
+        };
+        let before = apply().resolve_step(&key, "shared", step(&cp, i)).await;
+        let saved = store.load("shared").await.unwrap();
+        let after = apply().resolve_step(&key, "shared", step(&cp, i)).await;
+        if i == 1 {
+            assert!(matches!(before, Err(RuntimeError::Waiting { .. })));
+            assert!(
+                matches!(after, Err(RuntimeError::Waiting { .. })),
+                "{after:?}"
+            );
+        } else {
+            assert_eq!(before.unwrap(), after.unwrap());
+        }
+        assert_eq!(store.load("shared").await.unwrap(), saved);
+    }
+}
+
+#[tokio_orchestration::test]
+async fn unknown_confirmation_is_not_repeated_after_cache_write_failure() {
+    struct Payment(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl NodeExecutor for Payment {
+        async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            Ok(NodeOutcome::Unknown {
+                operation_id: "charge".into(),
+                reason: "lost".into(),
+            })
+        }
+        async fn confirm_resolution(
+            &self,
+            _: &NodeSpec,
+            _: &NodeContext,
+            op: &str,
+            _: &OrchestrationValue,
+        ) -> Result<(), RuntimeError> {
+            assert_eq!(op, "charge");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    struct FailOnce(MemoryIdempotencyStore, std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl IdempotencyStore for FailOnce {
+        async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: String, value: RunResult) -> Result<(), DurableError> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                return Err(DurableError::Store("cache write failed".into()));
+            }
+            self.0.put(key, value).await
+        }
+    }
+    let payment = Arc::new(Payment(0.into()));
+    let rt = InlineRuntime::new(
+        "app",
+        "payment",
+        flow(vec![node("pay")], vec![]),
+        NodeRegistry::default().with_executor("replace", payment.clone()),
+    )
+    .unwrap();
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let durable = DurableRuntime::new(
+        rt,
+        store.clone(),
+        Arc::new(FailOnce(Default::default(), true.into())),
+    );
+    assert!(matches!(
+        durable
+            .run("start", "order", OrchestrationValue::Null)
+            .await,
+        Err(RuntimeError::Unknown { .. })
+    ));
+    let submit = |value| {
+        durable.resolve(
+            "receipt",
+            "order",
+            "charge",
+            OrchestrationValue::Bool(value),
+        )
+    };
+    assert!(
+        matches!(submit(true).await, Err(RuntimeError::NodeFailed { message, .. }) if message.contains("cache write failed"))
+    );
+    let saved = store.load("order").await.unwrap().unwrap();
+    assert!(saved.completed);
+    assert!(matches!(
+        submit(false).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            submit(true).await.unwrap().output,
+            OrchestrationValue::Bool(true)
+        );
+    }
+    assert_eq!(payment.0.load(Ordering::SeqCst), 1);
+    assert_eq!(store.load("order").await.unwrap(), Some(saved));
+}
+
+#[tokio_orchestration::test]
+async fn failed_read_after_partial_commit_releases_lease_for_exact_recovery() {
+    struct LostRead(Arc<MemoryCheckpointStore>, std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl CheckpointStore for LostRead {
+        async fn load(&self, run: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                return Err(DurableError::Store("lost post-commit read".into()));
+            }
+            self.0.load(run).await
+        }
+        async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+            self.0.save(cp).await?;
+            self.1.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (rt, store, cp) = setup(false).await;
+    let keys = Arc::new(MemoryIdempotencyStore::default());
+    let durable = DurableRuntime::new(
+        rt,
+        Arc::new(LostRead(store.clone(), false.into())),
+        keys.clone(),
+    )
+    .with_idempotency_lease_ttl_ms(60_000);
+    let retry = || durable.resolve_step("recover", "shared", step(&cp, 1));
+    assert!(
+        matches!(retry().await, Err(RuntimeError::NodeFailed { message, .. }) if message.contains("lost post-commit read"))
+    );
+    let saved = store.load("shared").await.unwrap().unwrap();
+    assert_eq!(saved.checkpoint_version, cp.checkpoint_version + 1);
+    assert!(keys.get("recover").await.unwrap().is_none());
+    assert!(matches!(
+        durable
+            .resolve_step("recover", "shared", step(&cp, 0))
+            .await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert!(matches!(retry().await, Err(RuntimeError::Waiting { .. })));
+    assert!(keys.get("recover").await.unwrap().is_some());
+    assert_eq!(store.load("shared").await.unwrap(), Some(saved));
+}
+
+#[tokio_orchestration::test]
+async fn legacy_cache_cannot_establish_a_resolution_and_bad_history_is_rejected() {
+    let (rt, store, cp) = setup(false).await;
+    let keys = Arc::new(MemoryIdempotencyStore::default());
+    let durable = DurableRuntime::new(rt.clone(), store.clone(), keys);
+    assert!(matches!(
+        durable.resolve_step("review", "shared", step(&cp, 1)).await,
+        Err(RuntimeError::Waiting { .. })
+    ));
+    let updated = store.load("shared").await.unwrap().unwrap();
+    let mut legacy = serde_json::to_value(&updated).unwrap();
+    legacy["admission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resolution_digests")
+        .unwrap();
+    let mut old: RunCheckpoint = serde_json::from_value(legacy).unwrap();
+    rt.validate_checkpoint(&old).unwrap();
+    store.save(old.clone()).await.unwrap();
+    assert!(matches!(
+        durable.resolve_step("review", "shared", step(&cp, 1)).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert_eq!(store.load("shared").await.unwrap().as_ref(), Some(&old));
+    old.admission
+        .as_mut()
+        .unwrap()
+        .resolution_digests
+        .insert("not-a-digest".into(), [0; 32]);
+    assert!(rt.validate_checkpoint(&old).is_err());
+    old.admission.as_mut().unwrap().resolution_digests = (0..=old.steps)
+        .map(|i| (format!("{i:064x}"), [0; 32]))
+        .collect();
+    assert!(rt.validate_checkpoint(&old).is_err());
+}
+
+#[tokio_orchestration::test]
 async fn ambiguous_external_key_never_resolves_the_first_sibling() {
     let (rt, store, cp) = setup(false).await;
     let result = rt

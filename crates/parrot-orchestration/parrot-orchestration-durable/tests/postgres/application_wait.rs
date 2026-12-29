@@ -71,6 +71,104 @@ async fn wake_count(db: &PostgresAtomicDurableStore) -> i64 {
 }
 
 #[tokio::test]
+async fn resolution_intent_survives_reconnect_and_missing_idempotency_result() {
+    use parrot_orchestration_runtime::{DurableRuntime, StepResolution};
+    let Some(original) = store().await else {
+        return;
+    };
+    let db = Arc::new(original);
+    let mut graph = runtime(&db).flow().clone();
+    let mut second = graph.nodes[0].clone();
+    second.id = "step-b".into();
+    graph.nodes.push(second);
+    let inventory = Arc::new(Inventory::default());
+    let rt = InlineRuntime::new(
+        &db.namespace().application_id,
+        "runtime",
+        graph,
+        NodeRegistry::default().with_executor("work", inventory.clone()),
+    )
+    .unwrap();
+    let result = rt
+        .run_with_cancel_and_budget_context_and_checkpoint(
+            "run-1",
+            OrchestrationValue::Null,
+            &CancellationHandle::new(),
+            true,
+            BudgetSnapshot {
+                max_concurrency: 2,
+                ..BudgetSnapshot::new(10, 30000)
+            },
+            context(),
+            db.clone(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeError::Waiting { .. })),
+        "{result:?}"
+    );
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 2);
+    let target = |i: usize| StepResolution {
+        step_id: cp.active_nodes[i].context.step_id.clone(),
+        operation_id: "stock".into(),
+        output: OrchestrationValue::text("in stock"),
+    };
+    let live = DurableRuntime::new(rt.clone(), db.clone(), db.clone())
+        .with_tenant("tenant-a")
+        .unwrap();
+    inventory.ready.store(true, Ordering::SeqCst);
+    let partial = live.resolve_step("right", "run-1", target(1)).await;
+    assert!(
+        matches!(partial, Err(RuntimeError::Waiting { .. })),
+        "{partial:?}"
+    );
+    let saved = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(saved.state.updated_by.as_deref(), Some("step-b"));
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    let remote = Arc::new(PostgresAtomicDurableStore::new(
+        pool,
+        db.namespace().clone(),
+    ));
+    let next = DurableRuntime::new(rt, remote.clone(), remote.clone())
+        .with_tenant("tenant-a")
+        .unwrap();
+    let removed = sqlx::query("delete from orchestration_idempotency where application_id=$1 and runtime_id=$2 and tenant_id=$3 and idem_key='right' and result is not null")
+        .bind(&db.namespace().application_id).bind("runtime").bind("tenant-a").execute(remote.pool()).await.unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    assert!(matches!(
+        next.resolve_step("right", "run-1", target(0)).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        next.resolve_step("right", "run-1", target(1)).await,
+        Err(RuntimeError::Waiting { .. })
+    ));
+    assert!(db.get("right").await.unwrap().is_some());
+    assert_eq!(db.load("run-1").await.unwrap(), Some(saved));
+    let done = next.resolve_step("left", "run-1", target(0)).await.unwrap();
+    let before = remote.load("run-1").await.unwrap().unwrap();
+    assert!(before.completed);
+    assert_eq!(
+        live.resolve_step("right", "run-1", target(1))
+            .await
+            .unwrap(),
+        done
+    );
+    assert!(matches!(
+        live.resolve_step("right", "run-2", target(1)).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert_eq!(db.load("run-1").await.unwrap(), Some(before));
+    assert_eq!(db.read("run-1").await.unwrap(), done.events);
+    assert_eq!(inventory.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn shared_wait_key_survives_takeover_and_step_resolution() {
     let Some(db) = store().await else { return };
     let mut graph = runtime(&db).flow().clone();

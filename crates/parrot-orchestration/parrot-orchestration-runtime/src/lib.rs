@@ -160,10 +160,70 @@ pub struct StepResolution {
     pub output: OrchestrationValue,
 }
 
+#[derive(Default)]
+struct ResolutionScope<'a> {
+    actor: Option<&'a str>,
+    expected_version: Option<u64>,
+}
+
+#[derive(Clone)]
+struct ResolutionIdentity {
+    key: String,
+    intent: [u8; 32],
+}
+
+impl ResolutionIdentity {
+    fn key_digest(key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(key.as_bytes()))
+    }
+
+    fn new(
+        key: &str,
+        run: &str,
+        operation: &str,
+        step: Option<&str>,
+        value: &OrchestrationValue,
+        scope: &ResolutionScope<'_>,
+    ) -> Result<Self, RuntimeError> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(
+            "parrot.resolution.v1",
+            key,
+            run,
+            scope.actor,
+            scope.expected_version,
+            operation,
+            step,
+            value,
+        ))
+        .map_err(|_| RuntimeError::InvalidInput("invalid resolution identity".into()))?;
+        Ok(Self {
+            key: Self::key_digest(key),
+            intent: Sha256::digest(bytes).into(),
+        })
+    }
+
+    fn committed(&self, cp: &RunCheckpoint) -> Result<bool, RuntimeError> {
+        match cp
+            .admission
+            .as_ref()
+            .and_then(|a| a.resolution_digests.get(&self.key))
+        {
+            Some(intent) if *intent == self.intent => Ok(true),
+            Some(_) => Err(RuntimeError::InvalidInput(
+                "resolution intent changed".into(),
+            )),
+            None => Ok(false),
+        }
+    }
+}
+
 enum ResolutionRequest {
     Output {
         step_id: Option<String>,
         value: OrchestrationValue,
+        identity: Option<ResolutionIdentity>,
     },
     Receipt {
         step_id: String,
@@ -2375,7 +2435,12 @@ where
 
     // A resolution key may hold a progress snapshot. Only the matching
     // checkpoint can establish that this run has a terminal result.
-    async fn replay_cached(&self, key: &str, run: &str) -> Result<Option<RunResult>, RuntimeError> {
+    async fn replay_cached(
+        &self,
+        key: &str,
+        run: &str,
+        resolution: Option<&ResolutionIdentity>,
+    ) -> Result<Option<RunResult>, RuntimeError> {
         let fail = |message: String| RuntimeError::NodeFailed {
             node: run.into(),
             message,
@@ -2388,6 +2453,11 @@ where
         else {
             return Ok(None);
         };
+        if resolution.is_some() && cached.run_id != run {
+            return Err(RuntimeError::InvalidInput(
+                "resolution key belongs to another run".into(),
+            ));
+        }
         let cp = self
             .checkpoints
             .load(&cached.run_id)
@@ -2397,6 +2467,15 @@ where
                 fail("idempotency result has no checkpoint to establish its flow".into())
             })?;
         self.check_checkpoint_identity(&cached.run_id, &cp).await?;
+        if let Some(identity) = resolution {
+            if !identity.committed(&cp)? {
+                return Err(RuntimeError::InvalidInput(
+                    "unverified resolution key".into(),
+                ));
+            }
+        } else {
+            Self::check_start_key(&cp, key)?;
+        }
         if cp.completed {
             return checkpoint_result(cp)
                 .map(Some)
@@ -2407,6 +2486,19 @@ where
         }
         Err(checkpoint_blocked_error(&cp)
             .unwrap_or_else(|| fail("idempotency key has an active non-terminal result".into())))
+    }
+
+    fn check_start_key(cp: &RunCheckpoint, key: &str) -> Result<(), RuntimeError> {
+        if cp.admission.as_ref().is_some_and(|a| {
+            !a.resolution_digests.is_empty()
+                && a.resolution_digests
+                    .contains_key(&ResolutionIdentity::key_digest(key))
+        }) {
+            return Err(RuntimeError::InvalidInput(
+                "key already used for resolution".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn start_idempotency_lease_renewal(&self, lease: &IdempotencyLease) -> Option<LeaseRenewal> {
@@ -2452,7 +2544,7 @@ where
     ) -> Result<RunResult, RuntimeError> {
         let key = idempotency_key.into();
         let run_id = run_id.into();
-        if let Some(result) = self.replay_cached(&key, &run_id).await? {
+        if let Some(result) = self.replay_cached(&key, &run_id, None).await? {
             return Ok(result);
         }
         let Some(lease) =
@@ -2464,12 +2556,13 @@ where
                     message: e.to_string(),
                 })?
         else {
-            return self.replay_cached(&key, &run_id).await?.ok_or_else(|| {
-                RuntimeError::NodeFailed {
+            return self
+                .replay_cached(&key, &run_id, None)
+                .await?
+                .ok_or_else(|| RuntimeError::NodeFailed {
                     node: run_id,
                     message: "idempotency key is already in flight".into(),
-                }
-            });
+                });
         };
         let checkpoint = match self.checkpoints.load(&run_id).await {
             Ok(checkpoint) => checkpoint,
@@ -2482,7 +2575,11 @@ where
             }
         };
         if let Some(cp) = &checkpoint {
-            if let Err(error) = self.check_checkpoint_identity(&run_id, cp).await {
+            if let Err(error) = self
+                .check_checkpoint_identity(&run_id, cp)
+                .await
+                .and_then(|_| Self::check_start_key(cp, &key))
+            {
                 let _ = self.idempotency.release_lease(&lease).await;
                 return Err(error);
             }
@@ -2593,8 +2690,10 @@ where
     }
 
     /// Accepts an externally reconciled result for a waiting or unknown node.
-    /// The caller must provide the operation identifier recorded in the
-    /// checkpoint. This is the only path that advances an unknown operation.
+    /// Supply the recorded operation and a key distinct from any start key.
+    /// Retries must retain the same run, operation and output. A committed
+    /// retry returns the current state of that run. A legacy cache entry
+    /// without a matching checkpoint intent requires manual reconciliation.
     pub async fn resolve(
         &self,
         idempotency_key: impl Into<String>,
@@ -2608,7 +2707,7 @@ where
             operation_id.into(),
             None,
             output,
-            None,
+            ResolutionScope::default(),
         )
         .await
     }
@@ -2627,7 +2726,7 @@ where
             resolution.operation_id,
             Some(resolution.step_id),
             resolution.output,
-            None,
+            ResolutionScope::default(),
         )
         .await
     }
@@ -2639,9 +2738,20 @@ where
         operation_id: String,
         step_id: Option<String>,
         output: OrchestrationValue,
-        expected_version: Option<u64>,
+        scope: ResolutionScope<'_>,
     ) -> Result<RunResult, RuntimeError> {
-        if let Some(result) = self.replay_cached(&idempotency_key, &run_id).await? {
+        let identity = ResolutionIdentity::new(
+            &idempotency_key,
+            &run_id,
+            &operation_id,
+            step_id.as_deref(),
+            &output,
+            &scope,
+        )?;
+        if let Some(result) = self
+            .replay_cached(&idempotency_key, &run_id, Some(&identity))
+            .await?
+        {
             return Ok(result);
         }
         let Some(lease) = self
@@ -2654,124 +2764,112 @@ where
             })?
         else {
             return self
-                .replay_cached(&idempotency_key, &run_id)
+                .replay_cached(&idempotency_key, &run_id, Some(&identity))
                 .await?
                 .ok_or_else(|| RuntimeError::NodeFailed {
                     node: run_id,
                     message: "resolution key is already in flight".into(),
                 });
         };
-        let checkpoint =
-            self.checkpoints
-                .load(&run_id)
-                .await
-                .map_err(|error| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: error.to_string(),
-                });
-        let checkpoint = match checkpoint {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: "no checkpoint exists for resolution".into(),
-                });
-            }
-            Err(error) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.check_checkpoint_identity(&run_id, &checkpoint).await {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(error);
-        }
-        if expected_version.is_some_and(|version| version != checkpoint.checkpoint_version) {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::InvalidInput(
-                "stale resolution checkpoint".into(),
-            ));
-        }
-        if let Err(error) = checkpoint.resolution_index(&operation_id, step_id.as_deref()) {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(error);
-        }
         let renewal_stop = self.start_idempotency_lease_renewal(&lease);
-        let result = match self
-            .runtime
-            .resume_resolution(
-                checkpoint,
-                operation_id,
-                ResolutionRequest::Output {
-                    step_id,
-                    value: output,
-                },
-                &CancellationHandle::new(),
-                false,
-                self.checkpoints.clone(),
-                None,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if matches!(
-                    error,
-                    RuntimeError::Waiting { .. } | RuntimeError::Unknown { .. }
-                ) {
-                    if let Some(stop) = renewal_stop.as_ref() {
-                        stop.cancel();
-                    }
-                    let progress = self
-                        .checkpoints
-                        .load(&run_id)
-                        .await
-                        .map_err(|store_error| RuntimeError::NodeFailed {
-                            node: run_id.clone(),
-                            message: store_error.to_string(),
-                        })?
-                        .ok_or_else(|| RuntimeError::NodeFailed {
-                            node: run_id.clone(),
-                            message: "partial resolution did not leave a checkpoint".into(),
-                        })?;
-                    let progress_result = checkpoint_progress_result(progress);
-                    if let Err(store_error) =
-                        self.idempotency.put_lease(&lease, progress_result).await
-                    {
-                        let _ = self.idempotency.release_lease(&lease).await;
-                        return Err(RuntimeError::NodeFailed {
-                            node: run_id.clone(),
-                            message: store_error.to_string(),
-                        });
-                    }
-                    return Err(error);
-                }
-                if let Some(stop) = renewal_stop.as_ref() {
-                    stop.cancel();
-                }
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
-            }
+        let fail = |error: DurableError| RuntimeError::NodeFailed {
+            node: run_id.clone(),
+            message: error.to_string(),
         };
-        if let Err(error) = self
-            .stop_idempotency_lease_renewal(renewal_stop, &lease)
-            .await
-        {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: result.run_id.clone(),
-                message: error.to_string(),
-            });
+        // Keep every fallible read and admission check inside this scope so
+        // that errors cannot leave an abandoned lease behind.
+        let outcome = async {
+            let load = || async {
+                let cp = self
+                    .checkpoints
+                    .load(&run_id)
+                    .await
+                    .map_err(&fail)?
+                    .ok_or_else(|| RuntimeError::NodeFailed {
+                        node: run_id.clone(),
+                        message: "no checkpoint exists for resolution".into(),
+                    })?;
+                self.check_checkpoint_identity(&run_id, &cp).await?;
+                Ok::<_, RuntimeError>(cp)
+            };
+            let checkpoint = load().await?;
+            // A previous CAS may have committed just before the cache write failed.
+            // Only an exact committed retry can bypass the original revision check.
+            let saved = if identity.committed(&checkpoint)? {
+                checkpoint
+            } else {
+                if scope
+                    .expected_version
+                    .is_some_and(|v| v != checkpoint.checkpoint_version)
+                {
+                    return Err(RuntimeError::InvalidInput(
+                        "stale resolution checkpoint".into(),
+                    ));
+                }
+                checkpoint.resolution_index(&operation_id, step_id.as_deref())?;
+                match self
+                    .runtime
+                    .resume_resolution(
+                        checkpoint,
+                        operation_id,
+                        ResolutionRequest::Output {
+                            step_id,
+                            value: output,
+                            identity: Some(identity.clone()),
+                        },
+                        &CancellationHandle::new(),
+                        false,
+                        self.checkpoints.clone(),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(result) => return Ok((result, None)),
+                    Err(error @ (RuntimeError::Waiting { .. } | RuntimeError::Unknown { .. })) => {
+                        let progress = load().await?;
+                        if !identity.committed(&progress)? {
+                            return Err(error);
+                        }
+                        progress
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            match checkpoint_blocked_error(&saved) {
+                None if saved.completed && saved.output.is_some() => {
+                    Ok((checkpoint_progress_result(saved), None))
+                }
+                Some(blocked @ (RuntimeError::Waiting { .. } | RuntimeError::Unknown { .. })) => {
+                    Ok((checkpoint_progress_result(saved), Some(blocked)))
+                }
+                Some(error) => Err(error),
+                None => Err(RuntimeError::NodeFailed {
+                    node: run_id.clone(),
+                    message: "resolution committed but run still active".into(),
+                }),
+            }
         }
-        if let Err(error) = self.idempotency.put_lease(&lease, result.clone()).await {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: result.run_id.clone(),
-                message: error.to_string(),
-            });
+        .await;
+        let commit = async {
+            let (result, blocked) = outcome?;
+            self.stop_idempotency_lease_renewal(renewal_stop, &lease)
+                .await
+                .map_err(&fail)?;
+            self.idempotency
+                .put_lease(&lease, result.clone())
+                .await
+                .map_err(&fail)?;
+            Ok::<_, RuntimeError>((result, blocked))
         }
-        Ok(result)
+        .await;
+        match commit {
+            Ok((result, None)) => Ok(result),
+            Ok((_, Some(blocked))) => Err(blocked),
+            Err(error) => {
+                let _ = self.idempotency.release_lease(&lease).await;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -4523,7 +4621,10 @@ impl MemoryControlPlane {
                         operation_id,
                         step_id,
                         output,
-                        expected_version,
+                        ResolutionScope {
+                            actor: Some(&envelope.actor_id),
+                            expected_version,
+                        },
                     )
                     .await;
                 let (status, event_sequence) = match outcome {
@@ -5682,6 +5783,7 @@ impl InlineRuntime {
             ResolutionRequest::Output {
                 step_id: None,
                 value: resolved_output,
+                identity: None,
             },
             cancellation,
             parallel,
@@ -5707,6 +5809,7 @@ impl InlineRuntime {
             ResolutionRequest::Output {
                 step_id: Some(resolution.step_id),
                 value: resolution.output,
+                identity: None,
             },
             cancellation,
             parallel,
@@ -5971,6 +6074,9 @@ impl InlineRuntime {
         {
             admission.operations.clone_from(&saved.operations);
             admission
+                .resolution_digests
+                .clone_from(&saved.resolution_digests);
+            admission
                 .child_reservations
                 .clone_from(&saved.child_reservations);
         }
@@ -6095,16 +6201,25 @@ impl InlineRuntime {
                 ResolutionRequest::Receipt {
                     proof: expected, ..
                 } if expected == proof => proof,
-                ResolutionRequest::Output { value, .. } => match proof {
-                    ResolutionProof::External => ResolutionProof::Ready(value),
-                    ResolutionProof::Ready(ref output)
-                    | ResolutionProof::Metered { ref output, .. }
-                        if output == &value =>
-                    {
-                        proof
+                ResolutionRequest::Output {
+                    value, identity, ..
+                } => {
+                    if let Some(identity) = identity {
+                        admission
+                            .resolution_digests
+                            .insert(identity.key, identity.intent);
                     }
-                    _ => return Err(mismatch()),
-                },
+                    match proof {
+                        ResolutionProof::External => ResolutionProof::Ready(value),
+                        ResolutionProof::Ready(ref output)
+                        | ResolutionProof::Metered { ref output, .. }
+                            if output == &value =>
+                        {
+                            proof
+                        }
+                        _ => return Err(mismatch()),
+                    }
+                }
                 _ => return Err(mismatch()),
             };
             if matches!(active.outcome, ActiveNodeOutcome::Unknown { .. }) {
