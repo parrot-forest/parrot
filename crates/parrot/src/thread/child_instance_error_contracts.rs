@@ -208,11 +208,17 @@ async fn check(publish: bool, recursive: bool, unobserved: bool, known: u8, poli
         &scope,
     ));
     if unobserved {
+        // Hold the bridge response until the first poll has returned. Without
+        // the gate, a fast worker can hand the error directly to that poll.
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *counts.gate.lock().unwrap() = Some((entered, released));
         std::future::poll_fn(|cx| {
             assert!(creation.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
         })
         .await;
+        release.send(()).expect("bridge stopped before release");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let finished = counts.finished.lock().unwrap().clone();
@@ -224,6 +230,7 @@ async fn check(publish: bool, recursive: bool, unobserved: bool, known: u8, poli
         })
         .await
         .expect("creation did not finish");
+        entering.try_recv().expect("bridge was never entered");
         drop(creation);
     } else {
         let error = match tokio::time::timeout(Duration::from_secs(5), creation)
