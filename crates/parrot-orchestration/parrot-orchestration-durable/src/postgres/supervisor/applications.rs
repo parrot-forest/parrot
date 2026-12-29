@@ -39,7 +39,6 @@ impl PostgresAtomicDurableStore {
     }
 
     pub(in crate::postgres) fn cancellable_waits(&self, cp: &RunCheckpoint) -> bool {
-        use parrot_workflow_core::{HUMAN_TASK, SUBFLOW, TIMER, WAIT_EVENT};
         if !matches!(
             cp.status,
             CheckpointStatus::Waiting { .. } | CheckpointStatus::Unknown { .. }
@@ -51,11 +50,9 @@ impl PostgresAtomicDurableStore {
         for active in &cp.active_nodes {
             let id = match &active.outcome {
                 ActiveNodeOutcome::Waiting { wait }
-                    if matches!(
-                        active.node.kind.as_str(),
-                        HUMAN_TASK | SUBFLOW | TIMER | WAIT_EVENT
-                    ) || (self.waits.first().is_some_and(|r| r.flow == cp.flow_id)
-                        && self.passive(active)) =>
+                    if workflow::waits::cancellable(&active.node.kind)
+                        || (self.waits.first().is_some_and(|r| r.flow == cp.flow_id)
+                            && self.passive(active)) =>
                 {
                     waiting = true;
                     &wait.key
@@ -210,7 +207,7 @@ impl PostgresRunSupervisor {
         let flow = self.runtime.flow();
         if kind.trim().is_empty()
             || version.trim().is_empty()
-            || kind.starts_with("workflow.")
+            || workflow::waits::reserved(kind)
             || !flow
                 .nodes
                 .iter()
@@ -254,31 +251,27 @@ impl PostgresRunSupervisor {
             .await
     }
 
-    /// Call after persisting the receipt. This only schedules a read of the
-    /// application's own proof. It cannot supply a result or replay a node.
-    pub async fn notify_application_wait(
+    async fn locked_wait_checkpoint(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
+        db: &PostgresAtomicDurableStore,
         id: &str,
         revision: u64,
-        step: &str,
-        attempt: u32,
-        operation: &str,
-    ) -> Result<(), DurableError> {
+    ) -> Result<RunCheckpoint, DurableError> {
         if !self.accepts(id) || id.trim().is_empty() || revision == 0 {
             return Err(DurableError::Conflict);
         }
-        let db = self.backend(id, &CancellationHandle::new());
-        let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        db.lock_run(&mut tx, id).await?;
+        db.lock_run(tx, id).await?;
         let raw:serde_json::Value=sqlx::query_scalar("select checkpoint from orchestration_runs
             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and checkpoint_version=$5
               and (checkpoint->'status' ? 'Waiting' or checkpoint->'status' ? 'Unknown') for update")
             .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
             .bind(id).bind(i64::try_from(revision).map_err(|_|DurableError::Conflict)?)
-            .fetch_optional(&mut *tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
+            .fetch_optional(&mut **tx).await.map_err(sql_error)?.ok_or(DurableError::Conflict)?;
         let (cp, _) = history::header(raw)?;
         let flow = self.runtime.flow();
         if cp.run_id != id
+            || cp.checkpoint_version != revision
             || cp.flow_id != flow.id
             || cp.flow_version != flow.version
             || cp.completed
@@ -289,12 +282,86 @@ impl PostgresRunSupervisor {
         {
             return Err(DurableError::Conflict);
         }
+        Ok(cp)
+    }
+
+    /// Pin all deployed custom waits of a quiescent checkpoint in one
+    /// transaction, before controllers resume delivery. Returns the number
+    /// of matching attempts, including identical bindings on an exact retry.
+    /// Does not notify, resolve, cancel, or advance the checkpoint.
+    pub async fn bind_application_waits(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> Result<usize, DurableError> {
+        let db = self.backend(id, &CancellationHandle::new());
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        let cp = self
+            .locked_wait_checkpoint(&mut tx, &db, id, revision)
+            .await?;
+        let idle: Option<bool> = sqlx::query_scalar(
+            "select fencing_token >= $5 and expires_unix_ms <= floor(extract(epoch from clock_timestamp())*1000)::bigint
+             from orchestration_leases where application_id=$1 and runtime_id=$2 and tenant_id=$3
+               and lease_key=$4 for update")
+            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
+            .bind(format!("{RUN_LEASE_PREFIX}{id}"))
+            .bind(i64::try_from(cp.fencing_token).map_err(|_| DurableError::Conflict)?)
+            .fetch_optional(&mut *tx).await.map_err(sql_error)?;
+        if idle != Some(true) || cp.fencing_token == 0 {
+            return Err(DurableError::Conflict);
+        }
+        let flow = self.runtime.flow();
+        let mut attempts = std::collections::BTreeSet::new();
+        for active in &cp.active_nodes {
+            let Some(op) = operation(active) else {
+                continue;
+            };
+            let ctx = &active.context;
+            if flow.node(&active.node.id) != Some(&active.node)
+                || ctx.node_id != active.node.id
+                || ctx.flow_version != flow.version
+            {
+                return Err(DurableError::Conflict);
+            }
+            if workflow::waits::reserved(&active.node.kind) {
+                continue;
+            }
+            if db.policy(active).is_none() || !attempts.insert((&ctx.step_id, ctx.attempt)) {
+                return Err(DurableError::Conflict);
+            }
+            db.stage_wake(&mut tx, active, op, false).await?;
+        }
+        if attempts.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        db.finish_write(tx, "bind-application-waits", id, revision)
+            .await?;
+        Ok(attempts.len())
+    }
+
+    /// Call after persisting the receipt. This only schedules a read of the
+    /// application's own proof. It cannot supply a result or replay a node.
+    pub async fn notify_application_wait(
+        &self,
+        id: &str,
+        revision: u64,
+        step: &str,
+        attempt: u32,
+        operation: &str,
+    ) -> Result<(), DurableError> {
+        let db = self.backend(id, &CancellationHandle::new());
+        let mut tx = self.pool.begin().await.map_err(sql_error)?;
+        let cp = self
+            .locked_wait_checkpoint(&mut tx, &db, id, revision)
+            .await?;
+        let flow = self.runtime.flow();
         let active = cp
             .active_nodes
             .iter()
             .find(|a| a.context.step_id == step && a.context.attempt == attempt)
             .ok_or(DurableError::Conflict)?;
         if self::operation(active) != Some(operation)
+            || active.context.node_id != active.node.id
             || active.context.flow_version != flow.version
             || flow.node(&active.node.id) != Some(&active.node)
             || !self
@@ -310,73 +377,78 @@ impl PostgresRunSupervisor {
     }
 
     pub(super) async fn recovery_candidates(&self) -> Result<Vec<(String, i64)>, DurableError> {
-        sqlx::query_as::<_,(String,i64)>(
+        let flow = self.runtime.flow();
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "select r.run_id,r.checkpoint_version from orchestration_runs r
-              join orchestration_leases l on r.application_id=l.application_id and r.runtime_id=l.runtime_id
-                and r.tenant_id=l.tenant_id and l.lease_key=$4 || r.run_id
-              where r.application_id=$1 and r.runtime_id=$2 and r.tenant_id=$3
-                and r.run_id collate \"C\">$5 and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
-                and r.checkpoint->>'flow_id'=$6 and r.checkpoint->>'flow_version'=$7
-                and ($9::text is null or r.run_id=$9)
-                and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
-                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
-                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                    join orchestration_operation_receipts o on o.application_id=r.application_id
-                      and o.runtime_id=r.runtime_id and o.tenant_id=r.tenant_id and o.run_id=r.run_id
-                      and o.step_id=a#>>'{context,step_id}' and o.attempt::text=a#>>'{context,attempt}'
-                      and o.operation_id=a#>>'{outcome,Unknown,operation_id}'
-                      and o.result is not null and o.charge is not null))
-                  or (cardinality($14::text[])>0 and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
-                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                       join unnest($14::text[],$15::text[]) route(kind,version)
-                         on route.kind=a#>>'{node,kind}' and route.version=a#>>'{node,version}'
-                       where a->'outcome' ? 'Unknown'
-                         and r.checkpoint->'admission'->'operations'->(a#>>'{context,step_id}') ? 'reservation'))
-                  or ($10::boolean and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
-                    and exists(select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                      where a#>>'{node,kind}'=$11 and a->'outcome' ? 'Unknown'))
-                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown') and exists(
-                    select 1 from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                    join orchestration_workflow_receipts e on
-                    e.application_id=r.application_id and e.runtime_id=r.runtime_id
-                    and e.tenant_id=r.tenant_id and e.run_id=r.run_id
-                    and (e.resumable or e.kind='subflow')
-                    and ((e.kind='approval' and e.object_id=a#>>'{outcome,Waiting,wait,key}')
-                      or (e.kind='compensation' and e.object_id=r.run_id and a#>>'{node,kind}'='workflow.compensate_stack'
-                          and a->'outcome' ? 'Unknown')
-                      or (e.kind='subflow' and e.object_id=coalesce(a#>>'{outcome,Unknown,operation_id}',a#>>'{outcome,Waiting,wait,key}')))))
-                  or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
-                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                      where a->'outcome' ? 'Waiting' and a#>>'{node,kind}' in ($12,$13))
-                    and exists(select from orchestration_run_commands c where c.application_id=r.application_id
-                      and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
-                      and c.receipt is null and c.signal='cancel'))
-                  or (cardinality($16::text[])>0 and (r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown')
-                    and exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
-                      join unnest($16::text[],$17::text[],$18::boolean[]) route(kind,version,passive)
-                        on route.kind=a#>>'{node,kind}' and route.version=a#>>'{node,version}'
-                      join orchestration_application_wakes w
-                        on w.application_id=r.application_id and w.runtime_id=r.runtime_id
-                        and w.notified and w.passive=route.passive
-                        and w.tenant_id=r.tenant_id and w.run_id=r.run_id
-                        and w.step_id=a#>>'{context,step_id}' and w.attempt::text=a#>>'{context,attempt}'
-                        and w.operation_id=coalesce(a#>>'{outcome,Waiting,wait,key}',a#>>'{outcome,Unknown,operation_id}')))
-                  or (r.checkpoint->>'status'='Paused' and exists(
-                    select 1 from orchestration_run_commands c where c.application_id=r.application_id
-                    and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
-                    and c.receipt is null and c.signal in ('resume','cancel'))))
-              order by r.run_id collate \"C\" limit $8")
-            .bind(self.runtime.application_id()).bind(self.runtime.runtime_id()).bind(&self.tenant)
-            .bind(RUN_LEASE_PREFIX).bind(&self.after).bind(&self.runtime.flow().id)
-            .bind(self.runtime.flow().version.to_string()).bind(i64::from(self.policy.page_size))
-            .bind(self.bound_run.as_deref())
-            .bind(self.receipt_lookup.is_some()).bind(parrot_workflow_core::SUBFLOW)
-            .bind(parrot_workflow_core::TIMER).bind(parrot_workflow_core::WAIT_EVENT)
-            .bind(self.operation_routes.iter().map(|r|r.kind.as_str()).collect::<Vec<_>>())
-            .bind(self.operation_routes.iter().map(|r|r.version.as_str()).collect::<Vec<_>>())
-            .bind(self.waits.iter().map(|r|r.kind.as_str()).collect::<Vec<_>>())
-            .bind(self.waits.iter().map(|r|r.version.as_str()).collect::<Vec<_>>())
-            .bind(self.waits.iter().map(|r|r.policy==ApplicationWaitPolicy::Passive).collect::<Vec<_>>())
-            .fetch_all(&self.pool).await.map_err(sql_error)
+             join orchestration_leases l on r.application_id=l.application_id and r.runtime_id=l.runtime_id
+               and r.tenant_id=l.tenant_id and l.lease_key=");
+        query
+            .push_bind(RUN_LEASE_PREFIX)
+            .push(" || r.run_id where r.application_id=")
+            .push_bind(self.runtime.application_id())
+            .push(" and r.runtime_id=")
+            .push_bind(self.runtime.runtime_id())
+            .push(" and r.tenant_id=")
+            .push_bind(&self.tenant)
+            .push(" and r.run_id collate \"C\">")
+            .push_bind(&self.after)
+            .push(
+                " and l.expires_unix_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint
+               and r.checkpoint->>'flow_id'=",
+            )
+            .push_bind(&flow.id)
+            .push(" and r.checkpoint->>'flow_version'=")
+            .push_bind(flow.version.to_string());
+        if let Some(run) = &self.bound_run {
+            query.push(" and r.run_id=").push_bind(run);
+        }
+        query.push(
+            " and (r.checkpoint->>'status'='InProgress' or r.checkpoint->'status' ? 'InFlight'
+             or (r.checkpoint->>'status'='Paused' and exists(
+                 select from orchestration_run_commands c where c.application_id=r.application_id
+                 and c.runtime_id=r.runtime_id and c.tenant_id=r.tenant_id and c.run_id=r.run_id
+                 and c.receipt is null and c.signal in ('resume','cancel')))
+             or ((r.checkpoint->'status' ? 'Waiting' or r.checkpoint->'status' ? 'Unknown') and (
+                 exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a
+                 join orchestration_operation_receipts o on o.application_id=r.application_id
+                   and o.runtime_id=r.runtime_id and o.tenant_id=r.tenant_id and o.run_id=r.run_id
+                   and o.step_id=a#>>'{context,step_id}' and o.attempt::text=a#>>'{context,attempt}'
+                   and o.operation_id=a#>>'{outcome,Unknown,operation_id}'
+                   and o.result is not null and o.charge is not null)",
+        );
+        if !self.operation_routes.is_empty() {
+            query.push(" or exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a join unnest(")
+                .push_bind(self.operation_routes.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>())
+                .push(",")
+                .push_bind(self.operation_routes.iter().map(|r| r.version.as_str()).collect::<Vec<_>>())
+                .push(") route(kind,version) on route.kind=a#>>'{node,kind}' and route.version=a#>>'{node,version}'
+                   where a->'outcome' ? 'Unknown'
+                   and r.checkpoint->'admission'->'operations'->(a#>>'{context,step_id}') ? 'reservation')");
+        }
+        workflow::waits::add_candidates(&mut query, flow, self.receipt_lookup.is_some());
+        if !self.waits.is_empty() {
+            query.push(" or exists(select from jsonb_array_elements(r.checkpoint->'active_nodes') a join unnest(")
+                .push_bind(self.waits.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>())
+                .push(",")
+                .push_bind(self.waits.iter().map(|r| r.version.as_str()).collect::<Vec<_>>())
+                .push(",")
+                .push_bind(self.waits.iter().map(|r| r.policy==ApplicationWaitPolicy::Passive).collect::<Vec<_>>())
+                .push(") route(kind,version,passive)
+                   on route.kind=a#>>'{node,kind}' and route.version=a#>>'{node,version}'
+                 join orchestration_application_wakes w
+                   on w.application_id=r.application_id and w.runtime_id=r.runtime_id
+                   and w.notified and w.passive=route.passive
+                   and w.tenant_id=r.tenant_id and w.run_id=r.run_id
+                   and w.step_id=a#>>'{context,step_id}' and w.attempt::text=a#>>'{context,attempt}'
+                   and w.operation_id=coalesce(a#>>'{outcome,Waiting,wait,key}',a#>>'{outcome,Unknown,operation_id}'))");
+        }
+        query
+            .push("))) order by r.run_id collate \"C\" limit ")
+            .push_bind(i64::from(self.policy.page_size));
+        query
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(sql_error)
     }
 }

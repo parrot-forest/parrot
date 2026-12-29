@@ -70,6 +70,147 @@ async fn wake_count(db: &PostgresAtomicDurableStore) -> i64 {
     .unwrap()
 }
 
+#[tokio::test]
+async fn migration_pins_legacy_wait_and_preserves_existing_notification() {
+    let Some(db) = store().await else { return };
+    let node = Arc::new(Inventory::default());
+    let cp = begin(&db, node.clone()).await;
+    let rev = cp.checkpoint_version;
+    let mut reader = supervisor(&db, node.clone(), "new")
+        .with_application_wait("work", "1", ApplicationWaitPolicy::Receipt)
+        .unwrap();
+    let wrong = supervisor(&db, node.clone(), "wrong")
+        .with_application_wait("work", "1", ApplicationWaitPolicy::Passive)
+        .unwrap();
+    assert!(reader
+        .bind_application_waits("run-1", rev + 1)
+        .await
+        .is_err());
+    assert!(reader.bind_application_waits("other", rev).await.is_err());
+    let set_lease = async |offset: i64| {
+        sqlx::query("update orchestration_leases set expires_unix_ms=floor(extract(epoch from clock_timestamp())*1000)::bigint+$2
+          where application_id=$1")
+            .bind(&db.namespace().application_id).bind(offset).execute(db.pool()).await.unwrap();
+    };
+    set_lease(30000).await;
+    assert!(reader.bind_application_waits("run-1", rev).await.is_err());
+    assert_eq!(wake_count(&db).await, 0);
+    set_lease(-1).await;
+    assert_eq!(
+        reader.bind_application_waits("run-1", rev).await.unwrap(),
+        1
+    );
+    assert!(wrong.bind_application_waits("run-1", rev).await.is_err());
+    assert!(wrong
+        .submit_application_control(rev, &cancel())
+        .await
+        .is_err());
+    let stop = CancellationHandle::new();
+    node.ready.store(true, Ordering::SeqCst);
+    assert!(reader.recover_page(&stop).await.unwrap().is_empty());
+    assert_eq!(db.load("run-1").await.unwrap(), Some(cp.clone()));
+    let ctx = &cp.active_nodes[0].context;
+    reader
+        .notify_application_wait("run-1", rev, &ctx.step_id, ctx.attempt, "stock")
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.bind_application_waits("run-1", rev).await.unwrap(),
+        1
+    );
+    let reports = reader.recover_page(&stop).await.unwrap();
+    assert!(matches!(&reports[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))));
+    assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(wake_count(&db).await, 0);
+    assert!(reader.bind_application_waits("run-1", rev).await.is_err());
+}
+
+#[tokio::test]
+async fn parallel_migration_requires_all_deployed_routes_in_one_transaction() {
+    let Some(db) = store().await else { return };
+    let mut graph = runtime(&db).flow().clone();
+    let mut second = graph.nodes[0].clone();
+    second.kind = "other".into();
+    second.id = "step-b".into();
+    graph.nodes.push(second);
+    struct Waiting;
+    #[async_trait::async_trait]
+    impl NodeExecutor for Waiting {
+        async fn execute(&self, node: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            Ok(NodeOutcome::Waiting(WaitHandle {
+                key: node.id.clone(),
+                reason: "awaiting proof".into(),
+            }))
+        }
+    }
+    let rt = InlineRuntime::new(
+        &db.namespace().application_id,
+        "runtime",
+        graph,
+        NodeRegistry::default()
+            .with_executor("work", Arc::new(Waiting))
+            .with_executor("other", Arc::new(Waiting)),
+    )
+    .unwrap();
+    let owner = PostgresRunSupervisor::new(
+        db.pool().clone(),
+        "tenant-a",
+        rt,
+        SupervisorPolicy {
+            parallel: true,
+            ..policy("batch")
+        },
+    )
+    .unwrap();
+    let stop = CancellationHandle::new();
+    let result = owner
+        .start(
+            "run-1",
+            OrchestrationValue::Null,
+            BudgetSnapshot {
+                max_concurrency: 2,
+                ..BudgetSnapshot::new(10, 30000)
+            },
+            context(),
+            &stop,
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            RecoveryStatus::Runtime(RuntimeError::Waiting { .. })
+        ),
+        "{result:?}"
+    );
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.active_nodes.len(), 2);
+    let rev = cp.checkpoint_version;
+    let partial = owner
+        .with_application_wait(
+            &cp.active_nodes[0].node.kind,
+            "1",
+            ApplicationWaitPolicy::Receipt,
+        )
+        .unwrap();
+    assert!(partial.bind_application_waits("run-1", rev).await.is_err());
+    assert_eq!(wake_count(&db).await, 0);
+    let complete = partial
+        .with_application_wait(
+            &cp.active_nodes[1].node.kind,
+            "1",
+            ApplicationWaitPolicy::Passive,
+        )
+        .unwrap();
+    let (a, b) = tokio::join!(
+        complete.bind_application_waits("run-1", rev),
+        complete.bind_application_waits("run-1", rev)
+    );
+    assert_eq!((a.unwrap(), b.unwrap()), (2, 2));
+    assert_eq!(wake_count(&db).await, 2);
+    assert_eq!(db.load("run-1").await.unwrap(), Some(cp));
+}
+
 async fn begin_with(
     db: &PostgresAtomicDurableStore,
     origin: PostgresRunSupervisor,
@@ -105,6 +246,87 @@ fn cancel() -> CommandEnvelope {
             run_id: "run-1".into(),
             reason: "cancel".into(),
         },
+    }
+}
+
+#[tokio::test]
+async fn same_key_workflow_receipts_do_not_wake_an_independent_application() {
+    for (kind, unknown, mixed) in [
+        ("approval", false, false),
+        ("subflow", false, false),
+        ("subflow", true, false),
+        ("approval", false, true),
+        ("subflow", false, true),
+        ("subflow", true, true),
+    ] {
+        let Some(db) = store().await else { return };
+        let node = Arc::new(Inventory {
+            unknown,
+            ..Default::default()
+        });
+        let owner = if mixed {
+            // Keep Workflow selectors in the query alongside the custom wait.
+            let mut graph = runtime(&db).flow().clone();
+            let mut other = graph.nodes[0].clone();
+            other.id = "other".into();
+            other.kind = if kind == "approval" {
+                parrot_workflow_core::HUMAN_TASK
+            } else {
+                parrot_workflow_core::SUBFLOW
+            }
+            .into();
+            let registry = NodeRegistry::default()
+                .with_executor("work", node.clone())
+                .with_executor(&other.kind, Arc::new(ReplaceNode));
+            graph.nodes.push(other);
+            let rt = InlineRuntime::new(&db.namespace().application_id, "runtime", graph, registry)
+                .unwrap();
+            PostgresRunSupervisor::new(db.pool().clone(), "tenant-a", rt, policy("mixed")).unwrap()
+        } else {
+            supervisor(&db, node.clone(), "inventory")
+        };
+        let mut active = owner
+            .with_application_wait("work", "1", ApplicationWaitPolicy::Receipt)
+            .unwrap();
+        let cp = begin_with(&db, active.clone()).await;
+        node.ready.store(true, Ordering::SeqCst);
+        let ns = db.namespace();
+        sqlx::query(
+            "insert into orchestration_workflow_receipts
+            (application_id,runtime_id,tenant_id,run_id,kind,object_id,operation_id,body,resumable)
+            values($1,$2,$3,$4,$5,'stock','other',bytea 'unused',true)",
+        )
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .bind(&ns.tenant_id)
+        .bind(&ns.run_id)
+        .bind(kind)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let stop = CancellationHandle::new();
+        let reports = active.recover_page(&stop).await.unwrap();
+        assert!(reports.is_empty(), "{kind} {unknown}: {reports:?}");
+        assert_eq!(db.load("run-1").await.unwrap(), Some(cp.clone()));
+        let ctx = &cp
+            .active_nodes
+            .iter()
+            .find(|a| a.node.kind == "work")
+            .unwrap()
+            .context;
+        active
+            .notify_application_wait(
+                "run-1",
+                cp.checkpoint_version,
+                &ctx.step_id,
+                ctx.attempt,
+                "stock",
+            )
+            .await
+            .unwrap();
+        let reports = active.recover_page(&stop).await.unwrap();
+        assert!(matches!(&reports[..],[r] if matches!(r.status,RecoveryStatus::Completed(_))));
+        assert_eq!(node.calls.load(Ordering::SeqCst), 1);
     }
 }
 

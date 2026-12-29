@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub(super) mod external;
+pub(super) mod waits;
 
 #[derive(Clone)]
 pub struct PostgresWorkflowStore {
