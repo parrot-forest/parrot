@@ -104,7 +104,13 @@ struct ActivityGuard {
     child_store: Option<Arc<dyn ChildRunStore>>,
     child_record: Option<ChildRunRecord>,
     child_revision: u64,
-    finished: bool,
+    on_drop: DropAction,
+}
+
+enum DropAction {
+    Cancel,
+    Reconcile,
+    Finished,
 }
 
 // A panic while updating an inspection record must not bring down the
@@ -124,30 +130,33 @@ impl Drop for ActivityGuard {
         // well. The control record remains as an audit record, while the
         // active slot is released by this guard.
         self.cancellation.cancel();
-        if !self.finished {
-            if let Some(pending) = self
-                .child_record
-                .as_ref()
-                .and_then(|r| self.cancellation.pending_provider(&r.child_run_id))
-            {
-                if let Some(control) = lock_controls(&self.controls).get_mut(&self.key) {
-                    control.active = false;
-                    control.inspection.status = AgentActivityStatus::Unknown;
-                    control.inspection.last_error = Some(pending.to_string());
-                }
-                // The durable Running record blocks a second dispatch.
-                return;
-            }
+        if matches!(self.on_drop, DropAction::Finished) {
+            return;
         }
+        let pending = self
+            .child_record
+            .as_ref()
+            .and_then(|r| self.cancellation.pending_provider(&r.child_run_id));
+        let unresolved = matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active {
                 control.active = false;
-                control.inspection.status = AgentActivityStatus::Cancelled;
-                control.inspection.last_error = Some("agent activity future dropped".into());
+                if unresolved {
+                    control.inspection.status = AgentActivityStatus::Unknown;
+                    control.inspection.last_error = Some(
+                        pending
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "agent child persistence interrupted".into()),
+                    );
+                } else {
+                    control.inspection.status = AgentActivityStatus::Cancelled;
+                    control.inspection.last_error = Some("agent activity future dropped".into());
+                }
             }
         }
-        if !self.finished {
+        drop(controls);
+        if !unresolved {
             if let (Some(store), Some(mut record)) =
                 (self.child_store.clone(), self.child_record.clone())
             {
@@ -177,6 +186,9 @@ impl ActivityGuard {
             record.status = status;
             record.result = result;
             record.error = error;
+            // Once the terminal write starts, a dropped future cannot tell
+            // whether this revision was committed. Never race it with Cancelled.
+            self.on_drop = DropAction::Reconcile;
             store
                 .update_if_revision(record, self.child_revision)
                 .await
@@ -187,10 +199,7 @@ impl ActivityGuard {
         } else {
             Ok(())
         };
-        // The caller must surface a failed terminal write as Unknown. Marking
-        // the guard finished after the attempt prevents Drop from issuing a
-        // second, uncoordinated write with the same stale revision.
-        self.finished = true;
+        self.on_drop = DropAction::Finished;
         persisted
     }
 }
@@ -838,7 +847,8 @@ impl NodeExecutor for AgentActivity {
             child_store: self.child_runs.clone(),
             child_record: None,
             child_revision: 0,
-            finished: false,
+            // Only a fresh, confirmed admission grants cancellation ownership.
+            on_drop: DropAction::Reconcile,
         };
         let child_run_id = format!(
             "{}/agent/{}/{}",
@@ -1022,6 +1032,7 @@ impl NodeExecutor for AgentActivity {
         };
         guard.child_record = Some(child_record.clone());
         guard.child_revision = child_revision;
+        guard.on_drop = DropAction::Cancel;
         if cancellation.is_cancelled() {
             agent_cancellation.cancel();
             if let Err(error) = guard
@@ -1100,7 +1111,7 @@ impl NodeExecutor for AgentActivity {
             _ = cancellation.cancelled() => {
                 agent_cancellation.cancel();
                 if let Some(error) = agent_cancellation.pending_provider(&child_run_id) {
-                    guard.finished=true;
+                    guard.on_drop = DropAction::Finished;
                     let reason=error.to_string();
                     self.finish_run(&control_key,AgentActivityStatus::Unknown,Some(reason.clone()));
                     return Ok(NodeOutcome::Unknown {operation_id,reason});
@@ -1132,7 +1143,7 @@ impl NodeExecutor for AgentActivity {
             parrot_agent_durable::StoreError::CommitUnknown(id),
         )) = &result
         {
-            guard.finished = true;
+            guard.on_drop = DropAction::Finished;
             return Ok(terminal_persistence_unknown(
                 self,
                 &control_key,
@@ -1149,7 +1160,7 @@ impl NodeExecutor for AgentActivity {
                 )
             })
         }) {
-            guard.finished = true;
+            guard.on_drop = DropAction::Finished;
             let reason = error.to_string();
             self.finish_run(
                 &control_key,

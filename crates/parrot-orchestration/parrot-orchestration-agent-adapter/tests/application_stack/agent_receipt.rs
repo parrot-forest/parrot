@@ -48,6 +48,132 @@ impl AgentNodeExecutor for Billed {
     }
 }
 
+struct InterruptedCommit<S> {
+    inner: Arc<S>,
+    after_commit: bool,
+    reached: tokio::sync::Notify,
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl<S: ChildRunStore> ChildRunStore for InterruptedCommit<S> {
+    fn validate_scope(&self, app: &str, runtime: &str, tenant: &str) -> Result<(), StoreError> {
+        self.inner.validate_scope(app, runtime, tenant)
+    }
+    async fn admit_bound(
+        &self,
+        row: ChildRunRecord,
+        binding: [u8; 32],
+    ) -> Result<parrot_agent_durable::ChildRunAdmission, StoreError> {
+        self.inner.admit_bound(row, binding).await
+    }
+    async fn admit(&self, row: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
+        self.inner.admit(row).await
+    }
+    async fn update(&self, row: ChildRunRecord) -> Result<(), StoreError> {
+        self.inner.update(row).await
+    }
+    async fn get(&self, id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
+        self.inner.get(id).await
+    }
+    async fn revision(&self, id: &str) -> Result<u64, StoreError> {
+        self.inner.revision(id).await
+    }
+    async fn update_if_revision(
+        &self,
+        row: ChildRunRecord,
+        revision: u64,
+    ) -> Result<u64, StoreError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert_eq!(row.status, ChildRunStatus::Completed);
+            if self.after_commit {
+                self.inner.update_if_revision(row, revision).await?;
+            }
+            self.reached.notify_one();
+            return std::future::pending().await;
+        }
+        self.inner.update_if_revision(row, revision).await
+    }
+}
+
+pub(super) async fn abort_terminal_write<S: ChildRunStore + RunJournal + 'static>(
+    app: &str,
+    ledger: Arc<S>,
+    reader: Arc<S>,
+    after_commit: bool,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runner = child_runner(Arc::new(Billed(calls.clone())));
+    let fault = Arc::new(InterruptedCommit {
+        inner: ledger.clone(),
+        after_commit,
+        reached: Default::default(),
+        writes: AtomicUsize::new(0),
+    });
+    let activity = Arc::new(
+        AgentActivity::new(runner.clone())
+            .with_journal(ledger)
+            .with_child_run_store(fault.clone()),
+    );
+    let ctx = context(app);
+    let node = workflow_node("agent", ACTIVITY);
+    let task = tokio::spawn({
+        let activity = activity.clone();
+        let ctx = ctx.clone();
+        let node = node.clone();
+        async move { activity.execute(&node, ctx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), fault.reached.notified())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::task::yield_now().await;
+    let id = "parent/agent/agent/one";
+    assert_eq!(
+        fault.writes.load(Ordering::SeqCst),
+        1,
+        "drop issued a second CAS"
+    );
+    assert_eq!(
+        activity.inspect("parent").unwrap().status,
+        parrot_orchestration_agent_adapter::AgentActivityStatus::Unknown
+    );
+    assert_eq!(reader.revision(id).await.unwrap(), u64::from(after_commit));
+    let recovery = AgentActivity::new(runner)
+        .with_journal(reader.clone())
+        .with_child_run_store(reader.clone());
+    for _ in 0..2 {
+        assert!(matches!(
+            recovery.resolution_proof(&node, &ctx, "parent:one").await.unwrap(),
+            ResolutionProof::Metered { usage, steps: 1, .. }
+                if usage.external_calls == 2 && usage.bytes == 32 && usage.cost_micros == 123
+        ));
+        assert!(
+            matches!(recovery.recover_attempt(&node, &ctx).await.unwrap(),
+            Some(NodeOutcome::Completed { output, .. }) if output == ctx.input)
+        );
+    }
+    assert_eq!(reader.revision(id).await.unwrap(), 1);
+    assert_eq!(
+        reader.get(id).await.unwrap().unwrap().status,
+        ChildRunStatus::Completed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn drop_during_terminal_cas_keeps_running_child_recoverable() {
+    let ledger = Arc::new(MemoryStore::default());
+    abort_terminal_write("shop", ledger.clone(), ledger, false).await;
+}
+
+#[tokio::test]
+async fn drop_during_terminal_cas_preserves_committed_child() {
+    let ledger = Arc::new(MemoryStore::default());
+    abort_terminal_write("shop", ledger.clone(), ledger, true).await;
+}
+
 fn build(
     calls: &Arc<AtomicUsize>,
     journal: Arc<MemoryStore>,

@@ -19,6 +19,21 @@ async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
 
 use super::agent_receipt::context;
 
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn drop_during_terminal_cas_recovers_from_an_independent_connection() {
+    for after in [false, true] {
+        let app = uuid::Uuid::new_v4().to_string();
+        super::agent_receipt::abort_terminal_write(
+            &app,
+            store(&app, "merchant").await,
+            store(&app, "merchant").await,
+            after,
+        )
+        .await;
+    }
+}
+
 fn child() -> ChildRunRecord {
     ChildRunRecord {
         child_run_id: "child".into(),
