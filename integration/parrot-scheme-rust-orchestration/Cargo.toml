@@ -24,7 +24,9 @@ tokio = { version = "1", features = ["full"] }
 [dev-dependencies]
 parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }
-parrot-orchestration-parrot-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter" }
+parrot-orchestration-parrot-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter", features = ["remote"] }
+parrot-remote = { path = "../../crates/parrot-remote" }
+rcgen = "0.14.10"
 parrot-agent-core = { path = "../../crates/parrot-agent/parrot-agent-core" }
 parrot-agent-runtime = { path = "../../crates/parrot-agent/parrot-agent-runtime" }
 parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }

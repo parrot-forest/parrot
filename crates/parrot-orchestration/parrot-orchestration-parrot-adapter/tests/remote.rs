@@ -24,6 +24,16 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::Notify;
 
+struct Gateway(parrot_remote::RemoteGatewayImpl);
+impl parrot::system::RemoteGateway for Gateway {
+    fn lookup(&self, path: &str) -> Option<BoxedActorRef> {
+        if path.ends_with("/redirect") {
+            return self.0.lookup(&path.replace("/redirect", "/target"));
+        }
+        self.0.lookup(path)
+    }
+}
+
 #[derive(Clone)]
 struct Service {
     calls: Arc<AtomicUsize>,
@@ -282,7 +292,14 @@ fn context() -> NodeContext {
     }
 }
 
-async fn verify_incremental(remote: parrot_remote::RemoteActorRef, polls: Arc<AtomicUsize>) {
+async fn verify_incremental(
+    remote: parrot_remote::RemoteActorRef,
+    polls: Arc<AtomicUsize>,
+    managed: Option<(
+        parrot_orchestration_parrot_adapter::ManagedActorNode,
+        ExecutionProfile,
+    )>,
+) {
     let mut ask = context();
     ask.step_id = "ask-step".into();
     ask.input = OrchestrationValue::List(vec![
@@ -298,9 +315,17 @@ async fn verify_incremental(remote: parrot_remote::RemoteActorRef, polls: Arc<At
         matches!(result,parrot_orchestration_core::NodeOutcome::Completed{output,..} if output == expected)
     );
     let (sink, mut receiver) = ChannelStreamSink::channel(std::num::NonZeroUsize::MIN);
-    let adapter =
-        ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |_| sink.clone());
-    let operation = tokio::spawn(async move { adapter.execute(&node(), context()).await.unwrap() });
+    let mut spec = node();
+    let adapter: Box<dyn NodeExecutor> = match managed {
+        Some((actor, profile)) => {
+            spec.execution = profile;
+            Box::new(actor.with_incremental_stream(move |_| sink.clone()))
+        }
+        None => Box::new(
+            ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |_| sink.clone()),
+        ),
+    };
+    let operation = tokio::spawn(async move { adapter.execute(&spec, context()).await.unwrap() });
     tokio::time::timeout(Duration::from_secs(1), async {
         while polls.load(Ordering::SeqCst) < 2 {
             assert!(
@@ -400,7 +425,7 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
     let remote = source
         .remote_ref(&format!("parrot://{target_id}/target"))
         .expect("remote actor ref");
-    verify_incremental(remote.clone(), polls).await;
+    verify_incremental(remote.clone(), polls, None).await;
     let adapter = ActorNodeAdapter::remote_tell(remote);
     let outcome = adapter
         .execute(&node(), context())
@@ -446,7 +471,27 @@ async fn run_remote_tell_mtls(sequence: usize) {
     let remote = source
         .remote_ref(&format!("parrot://{target_id}/target"))
         .expect("mTLS remote actor ref");
-    verify_incremental(remote.clone(), polls).await;
+    let systems = parrot_orchestration_parrot_adapter::ActorRuntimeRegistry::default();
+    let handle = systems
+        .dedicated(
+            "remote-runtime",
+            "tenant",
+            "remote-test",
+            Default::default(),
+            1,
+        )
+        .unwrap();
+    handle
+        .system()
+        .set_remote_gateway(Arc::new(Gateway(source.gateway())));
+    let managed = handle
+        .bind("tenant", "remote-test", "actor.remote", &remote.path())
+        .unwrap();
+    verify_incremental(remote.clone(), polls, Some((managed, handle.profile()))).await;
+    systems
+        .shutdown("remote-runtime", Duration::from_secs(1))
+        .await
+        .unwrap();
     let outcome = ActorNodeAdapter::remote_tell(remote)
         .execute(&node(), context())
         .await
@@ -536,6 +581,12 @@ async fn remote_tell_requires_and_receives_completion_receipt_across_transports(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_cancellation_delivers_operation_cancel_to_the_handler() {
+    for managed in [false, true] {
+        cancel_after_admission(managed).await;
+    }
+}
+
+async fn cancel_after_admission(managed: bool) {
     assert!(parrot_remote::codec_registry::CodecRegistry::global()
         .get("bin:parrot_orchestration::ActorCancelRequest#v1")
         .is_some());
@@ -562,10 +613,25 @@ async fn remote_cancellation_delivers_operation_cancel_to_the_handler() {
         .connect_mem_pair(&target)
         .await
         .expect("connect cancellation systems");
-    let remote = source
-        .remote_ref("parrot://orchestration-cancel-target/target")
-        .expect("cancellation actor ref");
-    let adapter = ActorNodeAdapter::remote_tell(remote);
+    let systems = parrot_orchestration_parrot_adapter::ActorRuntimeRegistry::default();
+    let local = parrot::thread::ThreadActorSystem::shared(Default::default());
+    local.set_remote_gateway(Arc::new(Gateway(source.gateway())));
+    let handle = systems
+        .register_shared("remote-runtime", local.clone(), 1)
+        .unwrap();
+    let bind = |path| handle.bind("tenant", "remote-test", "actor.remote", path);
+    assert!(matches!(
+        bind("parrot://orchestration-cancel-target/redirect"),
+        Err(parrot_orchestration_parrot_adapter::ActorRuntimeError::Denied)
+    ));
+    let path = "parrot://orchestration-cancel-target/target";
+    let adapter: Box<dyn NodeExecutor> = if managed {
+        Box::new(bind(path).unwrap().with_tell())
+    } else {
+        Box::new(ActorNodeAdapter::remote_tell(
+            source.remote_ref(path).unwrap(),
+        ))
+    };
     let cancellation = CancellationHandle::new();
     let operation = tokio::spawn({
         let cancellation = cancellation.clone();
@@ -578,6 +644,7 @@ async fn remote_cancellation_delivers_operation_cancel_to_the_handler() {
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("remote handler should admit the operation");
+    assert!(!operation.is_finished(), "admission cannot complete a tell");
     cancellation.cancel();
     let result = tokio::time::timeout(Duration::from_secs(2), operation)
         .await
@@ -591,6 +658,11 @@ async fn remote_cancellation_delivers_operation_cancel_to_the_handler() {
     })
     .await
     .expect("remote handler should observe ActorCancelRequest");
+    systems
+        .shutdown("remote-runtime", Duration::from_secs(1))
+        .await
+        .unwrap();
+    local.shutdown_internal().await.unwrap();
     source
         .shutdown()
         .await

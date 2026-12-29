@@ -189,7 +189,9 @@ impl ActorRuntimeHandle {
         state
     }
 
-    /// Resolve a local mailbox or a path supported by this system's remote gateway.
+    /// Resolve a local mailbox or an exact parrot:// path via the remote gateway.
+    /// Remote bindings require the remote feature and a canonical RemoteActorRef.
+    /// Tells await handler acknowledgement unless a host receipt provider overrides it.
     /// The caller owns the allowlist. Script data must not supply these strings.
     pub fn bind(
         self: &Arc<Self>,
@@ -211,16 +213,37 @@ impl ActorRuntimeHandle {
         if self.health().phase != ActorRuntimePhase::Open {
             return Err(ActorRuntimeError::Unavailable);
         }
+        #[cfg(not(feature = "remote"))]
+        if path.starts_with("parrot://") {
+            return Err(ActorRuntimeError::Denied);
+        }
         let actor = self
             .system
             .resolve_actor(path)
             .ok_or(ActorRuntimeError::Missing)?;
+        if actor.path() != path {
+            return Err(ActorRuntimeError::Denied);
+        }
+        let adapter = ActorNodeAdapter::new(actor);
+        #[cfg(feature = "remote")]
+        let adapter = if path.starts_with("parrot://") {
+            let remote = adapter
+                .actor
+                .as_any()
+                .downcast_ref::<parrot_remote::RemoteActorRef>()
+                .filter(|r| r.path() == path)
+                .ok_or(ActorRuntimeError::Denied)?
+                .clone();
+            adapter.with_delivery_receipt(Arc::new(RemoteDeliveryReceiptProvider::new(remote)))
+        } else {
+            adapter
+        };
         Ok(ManagedActorNode {
             handle: self.clone(),
             tenant: tenant.into(),
             application: application.into(),
             kind: kind.into(),
-            adapter: ActorNodeAdapter::new(actor),
+            adapter,
         })
     }
 
@@ -324,6 +347,13 @@ impl ManagedActorNode {
     }
     pub fn with_stream_sink(mut self, sink: Arc<dyn StreamSink>) -> Self {
         self.adapter = self.adapter.with_stream_sink(sink);
+        self
+    }
+    pub fn with_incremental_stream(
+        mut self,
+        factory: impl Fn(&ActorStreamId) -> Arc<dyn StreamSink> + Send + Sync + 'static,
+    ) -> Self {
+        self.adapter = self.adapter.with_incremental_stream(factory);
         self
     }
     pub fn with_delivery_receipt(mut self, provider: Arc<dyn DeliveryReceiptProvider>) -> Self {
