@@ -152,7 +152,10 @@ async fn check_handoff(phase: Handoff) {
         }
         let response = match phase {
             Handoff::BeforeClaimReturns => {
-                assert!(backend.record_dispatch(&request).await.unwrap());
+                assert!(backend
+                    .record_dispatch(&request, &backend.key(&request))
+                    .await
+                    .unwrap());
                 backend.reconcile(&request).await.unwrap()
             }
             _ => backend.execute(request.clone()).await.unwrap(),
@@ -164,7 +167,10 @@ async fn check_handoff(phase: Handoff) {
         );
         assert_eq!(probe.executions.load(Ordering::SeqCst), 0, "stale dispatch");
         assert_eq!(probe.lookups.load(Ordering::SeqCst), 0, "stale lookup");
-        assert!(backend.admitted(&request).await.unwrap());
+        assert!(backend
+            .admitted(&request, &backend.key(&request))
+            .await
+            .unwrap());
         assert!(backend.lookup_terminal(&request).await.unwrap().is_none());
         let owner = if matches!(phase, Handoff::AfterIntent | Handoff::BeforeClaimReturns) {
             store.successor.get().unwrap()
@@ -227,8 +233,14 @@ async fn expired_dispatch_allows_only_existing_ledger_recovery() {
     let store = Arc::new(MemoryIdempotencyStore::default());
     let backend = DurableFsmBackend::new(probe.clone(), store.clone(), "decision");
     assert!(backend.execute(request.clone()).await.unwrap().unknown);
-    assert!(!backend.admitted(&request).await.unwrap());
-    assert!(backend.record_dispatch(&request).await.unwrap());
+    assert!(!backend
+        .admitted(&request, &backend.key(&request))
+        .await
+        .unwrap());
+    assert!(backend
+        .record_dispatch(&request, &backend.key(&request))
+        .await
+        .unwrap());
     assert!(backend.reconcile(&request).await.unwrap().unknown);
     assert_eq!(probe.lookups.load(Ordering::SeqCst), 1);
     let mut lease = store

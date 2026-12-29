@@ -4,7 +4,7 @@ use parrot_orchestration_durable::FileIdempotencyStore;
 use parrot_orchestration_runtime::MemoryIdempotencyStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn request(operation: FsmOperation) -> FsmRequest {
+pub(super) fn request(operation: FsmOperation) -> FsmRequest {
     FsmRequest {
         operation,
         machine_id: "orders".into(),
@@ -21,7 +21,7 @@ fn request(operation: FsmOperation) -> FsmRequest {
     }
 }
 
-fn receipt(id: Option<&str>, unknown: bool) -> FsmResponse {
+pub(super) fn receipt(id: Option<&str>, unknown: bool) -> FsmResponse {
     FsmResponse {
         output: serde_json::json!({"$type":"text","value":"accepted"}),
         operation_id: id.map(str::to_owned),
@@ -68,7 +68,10 @@ async fn check_live_receipt(response: FsmResponse) {
             assert_unconfirmed(&backend.execute(request.clone()).await.unwrap(), &request);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(backend.admitted(&request).await.unwrap());
+        assert!(backend
+            .admitted(&request, &backend.key(&request))
+            .await
+            .unwrap());
         assert!(store.get(&backend.key(&request)).await.unwrap().is_none());
     }
 }
@@ -102,7 +105,10 @@ async fn check_reopen(stored: RunResult) {
     let request = request(FsmOperation::Transition);
     {
         let writer = offline(root.path());
-        assert!(writer.record_dispatch(&request).await.unwrap());
+        assert!(writer
+            .record_dispatch(&request, &writer.key(&request))
+            .await
+            .unwrap());
         writer
             .idempotency
             .put(writer.key(&request), stored.clone())

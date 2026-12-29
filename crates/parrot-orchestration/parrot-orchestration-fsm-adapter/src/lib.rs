@@ -26,6 +26,8 @@ mod effects;
 mod lease_tests;
 #[cfg(test)]
 mod receipt_tests;
+#[cfg(test)]
+mod scope_tests;
 pub use effects::{
     recover_fsm_transition, stage_fsm_transition, FsmEffectIntent, FsmEffectPublisher,
     FsmTransitionReceipt,
@@ -645,6 +647,80 @@ impl DurableFsmBackend {
         )
     }
 
+    fn intent_key(result_key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("fsm-intent:v1:{:x}", Sha256::digest(result_key.as_bytes()))
+    }
+
+    // The original format has six separators. An extra colon makes the
+    // field boundaries ambiguous. Existing intents must remain authoritative:
+    // changing the result key unconditionally can repeat an accepted effect.
+    async fn ledger_key(
+        &self,
+        request: &FsmRequest,
+        initialize: bool,
+    ) -> Result<Option<String>, FsmAdapterError> {
+        use sha2::{Digest, Sha256};
+        let old = self.key(request);
+        if self.effect_keys || old.matches(':').count() == 6 {
+            return Ok(Some(old));
+        }
+        let guard = Self::intent_key(&old);
+        let marker = RunResult {
+            run_id: guard.clone(),
+            output: OrchestrationValue::text("fsm-scope:v2"),
+            state: parrot_orchestration_core::RunState::new(OrchestrationValue::Null),
+            steps: 0,
+            events: Vec::new(),
+        };
+        let storage_error = |error: DurableError| FsmAdapterError::Backend(error.to_string());
+        match self.idempotency.get(&guard).await.map_err(storage_error)? {
+            Some(existing) if existing != marker => return Ok(Some(old)),
+            Some(_) => {}
+            None => {
+                // Reserve the v1 intent slot using the same fencing protocol as
+                // an old worker. Read-only recovery never initializes a route.
+                if !initialize
+                    || self
+                        .idempotency
+                        .get(&old)
+                        .await
+                        .map_err(storage_error)?
+                        .is_some()
+                {
+                    return Ok(Some(old));
+                }
+                let Some(lease) = self
+                    .idempotency
+                    .claim_lease(&guard)
+                    .await
+                    .map_err(storage_error)?
+                else {
+                    return Ok(None);
+                };
+                if !Self::live_claim(&lease, &guard)
+                    || self.idempotency.put_lease(&lease, marker).await.is_err()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let identity = serde_json::to_vec(&(
+            &self.key_prefix,
+            &request.tenant_id,
+            &request.machine_id,
+            &request.definition_version,
+            &request.operation,
+            &request.instance_id,
+            &request.idempotency_key,
+        ))
+        .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
+        Ok(Some(format!(
+            "fsm-result:v2:{:x}",
+            Sha256::digest(identity)
+        )))
+    }
+
     fn encode_response(response: &FsmResponse) -> Result<RunResult, FsmAdapterError> {
         let bytes = serde_json::to_vec(response)
             .map_err(|error| FsmAdapterError::Conversion(error.to_string()))?;
@@ -660,10 +736,13 @@ impl DurableFsmBackend {
     // The result lease alone does not distinguish a crashed worker from an
     // operation that was never dispatched. Keep an immutable admission record
     // for the lifetime of the result, including after lease expiration.
-    fn admission(&self, request: &FsmRequest) -> Result<(String, RunResult), FsmAdapterError> {
+    fn admission(
+        &self,
+        request: &FsmRequest,
+        key: &str,
+    ) -> Result<(String, RunResult), FsmAdapterError> {
         use sha2::{Digest, Sha256};
-        let key = self.key(request);
-        let intent_key = format!("fsm-intent:v1:{:x}", Sha256::digest(key.as_bytes()));
+        let intent_key = Self::intent_key(key);
         let bytes = serde_json::to_vec(&(
             &self.key_prefix,
             &request.tenant_id,
@@ -686,8 +765,8 @@ impl DurableFsmBackend {
         Ok((intent_key, intent))
     }
 
-    async fn admitted(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
-        let (key, expected) = self.admission(request)?;
+    async fn admitted(&self, request: &FsmRequest, key: &str) -> Result<bool, FsmAdapterError> {
+        let (key, expected) = self.admission(request, key)?;
         match self
             .idempotency
             .get(&key)
@@ -705,9 +784,10 @@ impl DurableFsmBackend {
     async fn replay(
         &self,
         request: &FsmRequest,
+        key: &str,
         result: RunResult,
     ) -> Result<FsmResponse, FsmAdapterError> {
-        if !self.admitted(request).await? {
+        if !self.admitted(request, key).await? {
             return Ok(Self::unknown(
                 request,
                 "legacy result without a request digest requires reconciliation",
@@ -719,15 +799,19 @@ impl DurableFsmBackend {
             .unwrap_or_else(|| Self::unknown(request, "invalid stored FSM receipt")))
     }
 
-    async fn record_dispatch(&self, request: &FsmRequest) -> Result<bool, FsmAdapterError> {
-        let (key, intent) = self.admission(request)?;
+    async fn record_dispatch(
+        &self,
+        request: &FsmRequest,
+        result_key: &str,
+    ) -> Result<bool, FsmAdapterError> {
+        let (key, intent) = self.admission(request, result_key)?;
         let Some(lease) = self
             .idempotency
             .claim_lease(&key)
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         else {
-            self.admitted(request).await?;
+            self.admitted(request, result_key).await?;
             return Ok(false);
         };
         if !Self::live_claim(&lease, &key) {
@@ -770,15 +854,18 @@ impl DurableFsmBackend {
                 "durable FSM backend requires a non-empty idempotency key".into(),
             ));
         }
+        let Some(key) = self.ledger_key(request, false).await? else {
+            return Ok(None);
+        };
         let Some(result) = self
             .idempotency
-            .get(&self.key(request))
+            .get(&key)
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         else {
             return Ok(None);
         };
-        let response = self.replay(request, result).await?;
+        let response = self.replay(request, &key, result).await?;
         Ok(response.confirms(request).then_some(response))
     }
 
@@ -795,16 +882,18 @@ impl DurableFsmBackend {
                 "durable FSM backend requires a non-empty idempotency key".into(),
             ));
         }
-        let key = self.key(request);
+        let Some(key) = self.ledger_key(request, false).await? else {
+            return Ok(Self::unknown(request, "FSM ledger migration in progress"));
+        };
         if let Some(result) = self
             .idempotency
             .get(&key)
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         {
-            return self.replay(request, result).await;
+            return self.replay(request, &key, result).await;
         }
-        if !self.admitted(request).await? {
+        if !self.admitted(request, &key).await? {
             return Ok(Self::unknown(
                 request,
                 "no confirmed FSM dispatch to reconcile",
@@ -890,14 +979,17 @@ impl FsmBackend for DurableFsmBackend {
                 "durable FSM backend requires a non-empty idempotency key".into(),
             ));
         }
-        let key = self.key(&request);
+        let initialize = request.deadline_unix_ms.is_none_or(|d| d > now_unix_ms());
+        let Some(key) = self.ledger_key(&request, initialize).await? else {
+            return Ok(Self::unknown(&request, "FSM ledger migration in progress"));
+        };
         if let Some(result) = self
             .idempotency
             .get(&key)
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         {
-            return self.replay(&request, result).await;
+            return self.replay(&request, &key, result).await;
         }
         if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
             return Ok(Self::unknown(&request, "FSM dispatch deadline elapsed"));
@@ -914,7 +1006,7 @@ impl FsmBackend for DurableFsmBackend {
                 .await
                 .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
             {
-                return self.replay(&request, result).await;
+                return self.replay(&request, &key, result).await;
             }
             return Ok(Self::unknown(
                 &request,
@@ -924,7 +1016,7 @@ impl FsmBackend for DurableFsmBackend {
         if !Self::live_claim(&lease, &key) {
             return Ok(Self::unknown(&request, "invalid FSM dispatch claim"));
         }
-        match self.record_dispatch(&request).await {
+        match self.record_dispatch(&request, &key).await {
             Ok(true) => {}
             other => {
                 let _ = self.idempotency.release_lease(&lease).await;
@@ -2804,7 +2896,10 @@ mod tests {
             );
             assert!(backend.execute(request.clone()).await.unwrap().unknown);
             assert!(store.get(&backend.key(&request)).await.unwrap().is_none());
-            assert!(backend.admitted(&request).await.unwrap());
+            assert!(backend
+                .admitted(&request, &backend.key(&request))
+                .await
+                .unwrap());
         }
         let backend = DurableFsmBackend::new(
             Arc::new(FnFsmBackend::new(move |_| {
