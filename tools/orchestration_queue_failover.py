@@ -15,6 +15,10 @@ from orchestration_postgres_handoff import APP, invocation, remote, ssh
 
 SNAPSHOT = """select jsonb_build_object(
     'checkpoint', (select checkpoint from orchestration_runs where run_id='run-1'),
+    'lease', (select jsonb_build_object('slots',reserved_slots,'classes',reserved_classes,
+                                        'fence',fencing_token) from orchestration_leases),
+    'receipts', (select jsonb_agg(to_jsonb(r) order by step_id, attempt)
+                 from orchestration_operation_receipts r),
     'attempts', (select jsonb_agg(to_jsonb(a) order by step_id, attempt)
                  from orchestration_node_attempts a),
     'effects', (select jsonb_agg(node order by node) from dispatch_test_effects),
@@ -47,7 +51,7 @@ def run_role(args, env, role, payload=""):
         if (result.returncode or result.stdout.splitlines().count(marker) != 1
                 or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1):
             raise RuntimeError(f"{role} failed: {result.stdout}")
-        if role == "takeover" and args.case == "queue":
+        if role == "takeover" and args.case in ("queue", "classes"):
             initial, = [line.removeprefix("QUEUE_INITIAL ") for line in result.stdout.splitlines()
                         if line.startswith("QUEUE_INITIAL ")]
             return initial
@@ -75,7 +79,14 @@ def cycle(args, env, primary, standby):
             raise RuntimeError("subscription and delivery identity diverged")
     else:
         expected = ["step"] if args.crash == 81 else ["step", "step-b"]
+        classes = {"cpu": 1, "provider-call": 1} if args.case == "classes" else {"cpu": 1}
+        reserved = saved["checkpoint"]["admission"]["budget"]["consumed_cost_micros"]
+        finished = sum(row["result"] is not None for row in saved["attempts"])
         if (saved["effects"] != expected or len(saved["attempts"]) != 2
+                or saved["lease"]["classes"] != classes or saved["lease"]["slots"] != len(classes)
+                or saved["lease"]["fence"] != saved["checkpoint"]["fencing_token"]
+                or saved["receipts"] or reserved != 8
+                or finished != {81: 0, 82: 2, 86: 1, 87: 2}[args.crash]
                 or saved["checkpoint"]["run_id"] != "run-1"):
             raise RuntimeError("incomplete dispatch snapshot")
     wait_until(lambda: before == sql(env, 55434, query), "standby did not replay the owner transaction")
@@ -107,7 +118,13 @@ def cycle(args, env, primary, standby):
             raise RuntimeError("worker loaded a different checkpoint")
     completed = sql(env, 55434, SNAPSHOT)
     final = json.loads(completed)
-    if final["attempts"] or final["effects"] != ["step", "step-b"] or not final["checkpoint"]["completed"]:
+    settled = final["checkpoint"]["admission"]["budget"]["consumed_cost_micros"]
+    receipts = final["receipts"] or []
+    if (final["attempts"] or final["effects"] != ["step", "step-b"] or not final["checkpoint"]["completed"]
+            or settled != 2 or final["lease"]["slots"] != 0 or final["lease"]["classes"] != {}
+            or final["lease"]["fence"] <= saved["lease"]["fence"]
+            or len(receipts) != int(args.crash in (81, 86))
+            or any(r["operation_id"] != "payment-step" or not r["result"] or not r["charge"] for r in receipts)):
         raise RuntimeError("unsettled queue or repeated effect")
     run_role(args, env, "stale", initial)
     if sql(env, 55434, SNAPSHOT) != completed:
@@ -115,13 +132,15 @@ def cycle(args, env, primary, standby):
     return dict(owner="remote" if args.remote_owner else "local", exit=args.crash,
                 takeover="local" if args.local_only or args.remote_owner else "remote",
                 standby=sql(env, 55434, "show server_version"), stale_rejected=True,
-                reserved=8, settled=2, effects=final["effects"],
+                reserved=reserved, settled=settled, effects=final["effects"],
+                classes=saved["lease"]["classes"], released=final["lease"]["classes"],
+                finished_before=finished, reconciled=len(receipts),
                 checkpoint_digest=hashlib.sha256(completed.encode()).hexdigest())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["queue", "feed"], default="queue")
+    parser.add_argument("--case", choices=["queue", "feed", "classes"], default="queue")
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
@@ -148,7 +167,7 @@ def main():
     print(json.dumps(metadata), flush=True)
     for index in range(2 if args.local_only else 4):
         fault_index = index if args.local_only else index // 2
-        args.crash = (91 if args.case == "feed" else 81) + fault_index
+        args.crash = {"feed": 91, "queue": 81, "classes": 86}[args.case] + fault_index
         args.fault = ("unacked", "commit")[fault_index]
         args.remote_owner = not args.local_only and index % 2 == 1
         env = {k: v for k, v in os.environ.items()

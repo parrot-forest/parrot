@@ -195,10 +195,15 @@ impl DispatchQueue for PostgresAtomicDurableStore {
             .chain_update(&bytes)
             .finalize()
             .to_vec();
+        // Under the same run lock as record_inner, even a partial external
+        // receipt reserves settlement for reconciliation by operation ID.
         let updated = sqlx::query(
             "update orchestration_node_attempts set result=$9,result_digest=$10
             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and step_id=$5
-              and attempt=$6 and binding=$7 and claimed_by=$8 and result is null",
+              and attempt=$6 and binding=$7 and claimed_by=$8 and result is null
+              and not exists(select from orchestration_operation_receipts
+                  where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
+                  and step_id=$5 and attempt=$6)",
         )
         .bind(&ctx.application_id)
         .bind(&ctx.runtime_id)

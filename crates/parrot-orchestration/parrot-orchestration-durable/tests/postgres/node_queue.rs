@@ -2,9 +2,15 @@ use super::*;
 use parrot_orchestration_core::{EventKind, OrchestrationEvent};
 use parrot_orchestration_runtime::{OutboxProjection, OutboxRecord};
 
+enum Fault {
+    None,
+    Crash(i32),
+    EarlyCharge,
+}
+
 struct ReceiptNode {
     pool: sqlx::PgPool,
-    exit: bool,
+    fault: Fault,
     receipts: bool,
     measured: bool,
 }
@@ -43,13 +49,36 @@ impl NodeExecutor for ReceiptNode {
             .execute(&self.pool)
             .await
             .unwrap();
-        if self.exit {
+        if matches!(self.fault, Fault::EarlyCharge) && n.id == "step" {
+            operation_receipts::early_charge(self.pool.clone(), n, &ctx).await;
+        }
+        if matches!(self.fault, Fault::Crash(81)) {
             std::process::exit(81)
         }
-        if std::env::var("PARROT_EXIT_NODE").as_deref() == Ok("83")
-            && n.id == "step-b"
-            && ctx.attempt == 1
-        {
+        if matches!(self.fault, Fault::Crash(86)) && n.id == "step" {
+            // Both classes run concurrently. Interrupt the provider only after
+            // the sibling's result is durable, before the parent can settle.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let done: bool = sqlx::query_scalar(
+                        "select exists(select from orchestration_node_attempts
+                         where application_id=$1 and step_id<>$2 and result is not null)",
+                    )
+                    .bind(&ctx.application_id)
+                    .bind(&ctx.step_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap();
+                    if done {
+                        std::process::exit(86)
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("CPU sibling did not complete while the provider was active");
+        }
+        if matches!(self.fault, Fault::Crash(83)) && n.id == "step-b" && ctx.attempt == 1 {
             return Err(NodeError::Failed("transient".into()));
         }
         ReplaceNode.execute(n, ctx).await
@@ -126,10 +155,85 @@ async fn bounded_process_recovery() {
     process_recovery(true, false).await
 }
 
-pub(super) async fn process_recovery(bounded: bool, pull: bool) {
-    const CHILD: &str = "PARROT_DISPATCH_QUEUE_CRASH";
+fn first_class(exit: i32) -> &'static str {
+    match exit {
+        86 | 87 => "provider-call",
+        _ => "cpu",
+    }
+}
+
+#[tokio::test]
+async fn external_charge_prevents_late_local_settlement() {
+    let Some(db) = store().await else { return };
     let tenant = "tenant-a";
-    if let Ok(app) = std::env::var(CHILD) {
+    initialize(&db, tenant).await;
+    let executor = |fault| {
+        Arc::new(ReceiptNode {
+            pool: db.pool().clone(),
+            fault,
+            receipts: true,
+            measured: true,
+        })
+    };
+    let owner = class_owner(&db, tenant, executor(Fault::EarlyCharge), 1)
+        .await
+        .unwrap();
+    let status = start(owner, tenant, "run-1", 1).await;
+    assert!(
+        matches!(&status, RecoveryStatus::Runtime(RuntimeError::Unknown { operation_id, .. })
+        if operation_id == "payment-step"),
+        "{status:?}"
+    );
+    let before = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(
+        before
+            .admission
+            .as_ref()
+            .unwrap()
+            .budget
+            .consumed_cost_micros,
+        8
+    );
+    let mut owner = (*class_owner(&db, tenant, executor(Fault::None), 1)
+        .await
+        .unwrap())
+    .clone();
+    let stop = CancellationHandle::new();
+    let retry = owner.recover_page(&stop).await.unwrap().pop().unwrap();
+    assert!(matches!(
+        retry.status,
+        RecoveryStatus::Runtime(RuntimeError::Unknown { .. })
+    ));
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), before);
+    operation_receipts::complete_charge(&db).await;
+    let report = owner.recover_page(&stop).await.unwrap().pop().unwrap();
+    assert!(
+        matches!(report.status, RecoveryStatus::Completed(_)),
+        "{:?}",
+        report.status
+    );
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    assert_eq!(cp.admission.unwrap().budget.consumed_cost_micros, 3);
+    let effects: Vec<String> =
+        sqlx::query_scalar("select node from dispatch_test_effects where app=$1 order by node")
+            .bind(&db.namespace().application_id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(effects, ["step", "step-b"]);
+}
+
+#[tokio::test]
+async fn mixed_class_recovery() {
+    for exit in [86, 87] {
+        let Some(db) = store().await else { return };
+        run_crash(db, exit, true, false).await;
+    }
+}
+
+pub(super) async fn process_recovery(bounded: bool, pull: bool) {
+    let tenant = "tenant-a";
+    if let Ok(app) = std::env::var("PARROT_DISPATCH_QUEUE_CRASH") {
         let pool = PgPoolOptions::new()
             .connect(&database_url().unwrap())
             .await
@@ -142,18 +246,27 @@ pub(super) async fn process_recovery(bounded: bool, pull: bool) {
             db.migrate().await.unwrap();
             initialize(&db, tenant).await;
         }
+        let exit = std::env::var("PARROT_EXIT_NODE").unwrap().parse().unwrap();
         let executor = Arc::new(ReceiptNode {
             pool,
-            exit: std::env::var("PARROT_EXIT_NODE").unwrap() == "81",
+            fault: Fault::Crash(exit),
             receipts: false,
             measured: false,
         });
-        let owner = class_owner_projected(&db, tenant, executor, 1, Some(Arc::new(ExitOnCommit)))
-            .await
-            .unwrap();
+        let owner = resource_owner(
+            &db,
+            tenant,
+            executor,
+            1,
+            Some(Arc::new(ExitOnCommit)),
+            first_class(exit),
+        )
+        .await
+        .unwrap();
+        let width = if first_class(exit) == "cpu" { 1 } else { 2 };
         panic!(
             "unexpected result {:?}",
-            start(owner, tenant, "run-1", 1).await
+            start(owner, tenant, "run-1", width).await
         );
     }
     for exit in [81, 82, 83, 84, 85] {
@@ -161,26 +274,30 @@ pub(super) async fn process_recovery(bounded: bool, pull: bool) {
             continue;
         }
         let Some(db) = store().await else { return };
-        let app = &db.namespace().application_id;
-        initialize(&db, tenant).await;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "production::node_queue::node_queue_process_recovery",
-                "--nocapture",
-            ])
-            .env(CHILD, app)
-            .env("PARROT_EXIT_NODE", exit.to_string())
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(exit),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        recover_crash(db, exit, bounded, pull).await;
+        run_crash(db, exit, bounded, pull).await;
     }
+}
+
+async fn run_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool, pull: bool) {
+    let app = &db.namespace().application_id;
+    initialize(&db, "tenant-a").await;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "production::node_queue::node_queue_process_recovery",
+            "--nocapture",
+        ])
+        .env("PARROT_DISPATCH_QUEUE_CRASH", app)
+        .env("PARROT_EXIT_NODE", exit.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    recover_crash(db, exit, bounded, pull).await;
 }
 
 #[tokio::test]
@@ -189,7 +306,7 @@ async fn queue_handoff() {
     let app = std::env::var("PARROT_TEST_HANDOFF_APP").unwrap();
     assert!(app.starts_with("parrot-handoff-"));
     let exit: i32 = std::env::var("PARROT_EXIT_NODE").unwrap().parse().unwrap();
-    assert!(matches!(exit, 81 | 82));
+    assert!(matches!(exit, 81 | 82 | 86 | 87));
     let role = std::env::var("PARROT_TEST_HANDOFF_ROLE").unwrap();
     if role == "owner" {
         assert_eq!(std::env::var("PARROT_DISPATCH_QUEUE_CRASH").unwrap(), app);
@@ -281,6 +398,24 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
     assert!(matches!(cp.status, CheckpointStatus::InFlight { .. }));
     let tickets = &cp.admission.as_ref().unwrap().dispatch_queue;
     assert_eq!(tickets.len(), 2);
+    let class = first_class(exit);
+    if class != "cpu" {
+        let (slots, held): (i64, serde_json::Value) = sqlx::query_as(
+            "select reserved_slots,reserved_classes from orchestration_leases
+             where application_id=$1 and reserved_slots>0",
+        )
+        .bind(app)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(slots, 2);
+        assert_eq!(held, serde_json::json!({"cpu": 1, "provider-call": 1}));
+        assert!(matches!(
+            resource_owner(&db, tenant, Arc::new(ReplaceNode), 2, None, class).await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+    }
     for (i, a) in cp.active_nodes.iter().enumerate() {
         assert_eq!(tickets[&a.context.step_id].position, i as u32);
     }
@@ -291,7 +426,8 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
         (queued, done),
         match exit {
             81 => (1, 0),
-            82 | 84 | 85 => (0, 2),
+            86 => (0, 1),
+            82 | 84 | 85 | 87 => (0, 2),
             _ => (0, 3),
         }
     );
@@ -303,16 +439,18 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
     })
     .await
     .unwrap();
-    let mut unknown = (*class_owner(
+    let mut unknown = (*resource_owner(
         &db,
         tenant,
         Arc::new(ReceiptNode {
             pool: db.pool().clone(),
-            exit: false,
+            fault: Fault::None,
             receipts: false,
             measured: false,
         }),
         1,
+        None,
+        class,
     )
     .await
     .unwrap())
@@ -320,7 +458,7 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
     if bounded {
         unknown = unknown.with_recovery_window(1).unwrap();
     }
-    if exit >= 84 {
+    if matches!(exit, 84 | 85) {
         let sql = if exit == 84 {
             "delete from orchestration_node_attempts where application_id=$1 and step_id='run-1:step:2'"
         } else {
@@ -337,7 +475,7 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
         );
     }
     let mut report = unknown.recover_page(&stop).await.unwrap().pop().unwrap();
-    if exit >= 84 {
+    if matches!(exit, 84 | 85) {
         assert!(
             matches!(
                 &report.status,
@@ -357,7 +495,7 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
         assert_eq!(count, 2);
         return;
     }
-    if exit == 81 {
+    if matches!(exit, 81 | 86) {
         assert!(
             matches!(
                 &report.status,
@@ -368,16 +506,18 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
             report.status
         );
         assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
-        let mut next = (*class_owner(
+        let mut next = (*resource_owner(
             &db,
             tenant,
             Arc::new(ReceiptNode {
                 pool: db.pool().clone(),
-                exit: false,
+                fault: Fault::None,
                 receipts: true,
                 measured: bounded,
             }),
             1,
+            None,
+            class,
         )
         .await
         .unwrap())
@@ -425,7 +565,7 @@ async fn recover_crash(db: PostgresAtomicDurableStore, exit: i32, bounded: bool,
         match exit {
             81 if bounded => 2,
             81 => 5,
-            82 => 2,
+            82 | 86 | 87 => 2,
             _ => 6,
         },
         "exit {exit}"

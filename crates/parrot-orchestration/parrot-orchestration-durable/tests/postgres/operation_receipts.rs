@@ -89,6 +89,32 @@ pub(super) async fn queued_ledger(pool: sqlx::PgPool, ctx: &NodeContext) -> Ledg
     }
 }
 
+pub(super) async fn early_charge(pool: sqlx::PgPool, node: &NodeSpec, ctx: &NodeContext) {
+    let key = Key::new(node, ctx, "payment-step").unwrap();
+    let charge = signed(
+        &key,
+        Fact::Charge(ResourceCost {
+            cost_micros: 2,
+            ..Default::default()
+        }),
+    );
+    let receipts = queued_ledger(pool, ctx).await;
+    receipts.record(&charge).await.unwrap();
+    receipts.record(&charge).await.unwrap();
+}
+
+pub(super) async fn complete_charge(db: &PostgresAtomicDurableStore) {
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let n = cp
+        .active_nodes
+        .iter()
+        .find(|n| n.node.id == "step")
+        .unwrap();
+    let key = Key::new(&n.node, &n.context, "payment-step").unwrap();
+    let result = signed(&key, Fact::Completed(OrchestrationValue::text("paid")));
+    ledger(db, 1).record(&result).await.unwrap();
+}
+
 pub(super) async fn submit_after_crash(db: &PostgresAtomicDurableStore) {
     let cp = db.load("run-1").await.unwrap().unwrap();
     let receipts = ledger(db, 1);

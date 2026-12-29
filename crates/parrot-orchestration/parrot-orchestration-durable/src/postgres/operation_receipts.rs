@@ -202,10 +202,13 @@ impl PostgresOperationReceipts {
             ActiveNodeOutcome::Unknown { operation_id, .. } if operation_id == &k.operation => {}
             ActiveNodeOutcome::InFlight => {
                 let t = a.dispatch_queue.get(&k.step).ok_or(DurableError::Fenced)?;
+                // The run lock serializes this decision with DispatchQueue::finish.
+                // Only a dispatched attempt without a local receipt can reconcile.
                 let sent: bool = sqlx::query_scalar(
                     "select exists(select from orchestration_node_attempts
                     where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4
-                    and step_id=$5 and attempt=$6 and claimed_by is not null and binding=$7)",
+                    and step_id=$5 and attempt=$6 and claimed_by is not null and binding=$7
+                    and result is null and result_digest is null)",
                 )
                 .bind(&k.application)
                 .bind(&k.runtime)

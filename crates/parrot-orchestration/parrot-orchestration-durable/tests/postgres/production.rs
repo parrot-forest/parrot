@@ -90,7 +90,7 @@ fn runtime(
     executor: Arc<dyn NodeExecutor>,
     strict: bool,
 ) -> InlineRuntime {
-    runtime_graph(db, tenant, executor, strict, false)
+    runtime_graph(db, tenant, executor, strict, None)
 }
 
 fn runtime_graph(
@@ -98,7 +98,7 @@ fn runtime_graph(
     tenant: &str,
     executor: Arc<dyn NodeExecutor>,
     strict: bool,
-    parallel: bool,
+    first_class: Option<&str>,
 ) -> InlineRuntime {
     let schema = SchemaDescriptor::any("any").unwrap();
     let effect = SideEffectClass::Pure;
@@ -120,9 +120,9 @@ fn runtime_graph(
         ..Default::default()
     })
     .unwrap();
-    let nodes = if parallel {
-        let first = n.with_resource("cpu", 1).unwrap();
-        let mut second = first.clone();
+    let nodes = if let Some(class) = first_class {
+        let first = n.clone().with_resource(class, 1).unwrap();
+        let mut second = n.with_resource("cpu", 1).unwrap();
         second.id = "step-b".into();
         second.max_attempts = 2;
         second.metadata.insert(
@@ -412,25 +412,40 @@ async fn class_owner_projected(
     limit: u32,
     projection: Option<Arc<dyn parrot_orchestration_runtime::OutboxProjection>>,
 ) -> Result<Arc<PostgresRunSupervisor>, DurableError> {
+    resource_owner(db, tenant, executor, limit, projection, "cpu").await
+}
+
+async fn resource_owner(
+    db: &PostgresAtomicDurableStore,
+    tenant: &str,
+    executor: Arc<dyn NodeExecutor>,
+    limit: u32,
+    projection: Option<Arc<dyn parrot_orchestration_runtime::OutboxProjection>>,
+    first_class: &str,
+) -> Result<Arc<PostgresRunSupervisor>, DurableError> {
     use parrot_orchestration_runtime::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy};
-    let controller = ConcurrencyController::new(ConcurrencyPolicy {
-        global_limit: 3,
-        per_runtime_limit: 3,
-        per_tenant_limit: 2,
-        per_run_limit: 2,
-        queue_capacity: 4,
-        class_limits: std::collections::BTreeMap::from([(
-            "cpu".into(),
+    let mut class_limits = BTreeMap::new();
+    for class in ["cpu", first_class] {
+        class_limits.insert(
+            class.into(),
             ClassPolicy {
                 limit,
                 queue_capacity: 4,
                 queue_timeout_ms: 5000,
                 priority: 0,
             },
-        )]),
+        );
+    }
+    let controller = ConcurrencyController::new(ConcurrencyPolicy {
+        global_limit: 3,
+        per_runtime_limit: 3,
+        per_tenant_limit: 2,
+        per_run_limit: 2,
+        queue_capacity: 4,
+        class_limits,
     })
     .unwrap();
-    let mut rt = runtime_graph(db, tenant, executor, true, true)
+    let mut rt = runtime_graph(db, tenant, executor, true, Some(first_class))
         .with_concurrency(controller)
         .unwrap();
     if let Some(projection) = projection {
@@ -452,7 +467,7 @@ async fn parallel_profile_requires_and_executes_with_resource_controller() {
     let Some(db) = store().await else { return };
     let tenant = "tenant-a";
     authorize(&db, tenant).await;
-    let rt = runtime_graph(&db, tenant, Arc::new(ReplaceNode), true, true);
+    let rt = runtime_graph(&db, tenant, Arc::new(ReplaceNode), true, Some("cpu"));
     let build =
         |rt| PostgresRunSupervisor::production(db.pool().clone(), tenant, rt, "worker", config());
     let rejected = build(rt.clone()).await.err().expect("missing controller");

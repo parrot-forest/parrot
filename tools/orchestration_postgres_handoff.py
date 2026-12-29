@@ -40,7 +40,7 @@ def invocation(args, env, exe, role, sockets, remote_owner):
     tag = f"&application_name=agent-{role}" if role in ("owner-charge", "owner-journal") else ""
     injection = getattr(args, "interrupt", None)
     settings = {"PARROT_TEST_INTERRUPT_COMMIT": injection} if injection else {}
-    if args.case == "queue":
+    if args.case in ("queue", "classes"):
         case = ["--ignored", "--exact", "production::node_queue::queue_handoff", "--nocapture"]
         settings["PARROT_EXIT_NODE"] = str(args.crash)
         if role == "owner":
