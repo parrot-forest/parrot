@@ -18,6 +18,7 @@ mod concurrency;
 mod profile;
 pub use profile::{HealthStatus, InlineDevConfig, InlineDevRuntime};
 mod node_queue;
+pub mod observation;
 pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
 pub use node_queue::{DispatchQueue, DispatchReceipt, DispatchState, DispatchTicket};
 mod deployment;
@@ -365,11 +366,11 @@ impl ExecutionDispatcher for DefaultExecutionDispatcher {
                 // A dropped JoinHandle detaches the task. A dropped JoinSet
                 // aborts its children when the caller times out or disappears.
                 let mut tasks = tokio_orchestration::task::JoinSet::new();
-                tasks.spawn(async move {
+                tasks.spawn(observation::capture(async move {
                     executor
                         .execute_with_cancel(&node, context, &cancellation)
                         .await
-                });
+                }));
                 match tasks.join_next().await {
                     Some(Ok(outcome)) => outcome,
                     _ => match operation {
@@ -5316,6 +5317,41 @@ impl InlineRuntime {
         input: OrchestrationValue,
         cancellation: &CancellationHandle,
         parallel: bool,
+        initial_checkpoint: Option<RunCheckpoint>,
+        checkpoint_store: Option<Arc<dyn CheckpointStore>>,
+        resolution: Option<(String, ResolutionRequest)>,
+        budget_override: Option<BudgetSnapshot>,
+        context_overrides: Option<RunContextOverrides>,
+        failed_usage: Option<&mut Option<(ResourceCost, u32)>>,
+    ) -> Result<(RunResult, ResourceCost), RuntimeError> {
+        observation::observe(
+            "orchestration.run",
+            // Keep the large graph state machine out of nested observer
+            // futures, including on debug builds with default worker stacks.
+            Box::pin(self.run_inner(
+                run_id,
+                input,
+                cancellation,
+                parallel,
+                initial_checkpoint,
+                checkpoint_store,
+                resolution,
+                budget_override,
+                context_overrides,
+                failed_usage,
+            )),
+            observation::Outcome::runtime,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_inner(
+        &self,
+        run_id: String,
+        input: OrchestrationValue,
+        cancellation: &CancellationHandle,
+        parallel: bool,
         mut initial_checkpoint: Option<RunCheckpoint>,
         checkpoint_store: Option<Arc<dyn CheckpointStore>>,
         resolution: Option<(String, ResolutionRequest)>,
@@ -7355,9 +7391,12 @@ impl InlineRuntime {
                             ));
                         }
                     }
-                    let result = self
-                        .dispatch_attempt(node, executor, context, cancellation, deadline)
-                        .await;
+                    let result = observation::observe(
+                        "orchestration.node",
+                        self.dispatch_attempt(node, executor, context, cancellation, deadline),
+                        observation::Outcome::attempt,
+                    )
+                    .await;
                     let meter = match (bound, &result) {
                         (Some(bound), Ok(value)) => Some(
                             bound

@@ -17,11 +17,13 @@ use std::time::Duration;
 
 mod managed;
 mod profile;
+mod trace;
 pub use managed::{
     ActorRuntimeError, ActorRuntimeHandle, ActorRuntimeHealth, ActorRuntimePhase,
     ActorRuntimeRegistry, ManagedActorNode,
 };
 pub use profile::DedicatedActorConfig;
+pub use trace::trace_execution;
 mod stream;
 mod tell;
 pub use stream::journal::{
@@ -787,8 +789,17 @@ impl NodeExecutor for ActorNodeAdapter {
         if cancellation.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        self.execute_inner(node, context, &AtomicBool::new(false), cancellation)
-            .await
+        use parrot_orchestration_runtime::observation::{observe, Outcome};
+        observe(
+            "orchestration.actor",
+            self.execute_inner(node, context, &AtomicBool::new(false), cancellation),
+            |r| match r {
+                Ok(outcome) => Outcome::node(outcome),
+                Err(NodeError::Cancelled) => Outcome::Cancelled,
+                Err(_) => Outcome::Failed,
+            },
+        )
+        .await
     }
 }
 

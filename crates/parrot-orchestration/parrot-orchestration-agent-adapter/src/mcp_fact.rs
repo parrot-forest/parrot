@@ -59,6 +59,22 @@ where
     }
 
     async fn fetch(&self, request: FactRequest) -> Result<FactResponse, DecisionError> {
+        use parrot_orchestration_runtime::observation::{observe, Outcome};
+        observe(
+            "orchestration.mcp.fact",
+            self.fetch_inner(request),
+            |result| match result {
+                Ok(fact) if fact.unknown.is_some() => Outcome::Unknown,
+                Ok(_) => Outcome::Completed,
+                Err(_) => Outcome::Failed,
+            },
+        )
+        .await
+    }
+}
+
+impl<T: McpTransport + 'static> McpFactProvider<T> {
+    async fn fetch_inner(&self, request: FactRequest) -> Result<FactResponse, DecisionError> {
         if request.provider != self.provider_name {
             return Err(DecisionError::InvalidInput(format!(
                 "MCP provider mismatch: expected {}, got {}",

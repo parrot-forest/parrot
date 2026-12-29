@@ -1080,6 +1080,14 @@ impl NodeExecutor for AgentActivity {
             &agent_cancellation,
             overrides,
         ));
+        use parrot_orchestration_runtime::observation::{observe, Outcome};
+        let run = observe("orchestration.agent", run, |result| {
+            if result.is_ok() {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            }
+        });
         tokio::pin!(run);
         let result = tokio::select! {
             result = &mut run => result,

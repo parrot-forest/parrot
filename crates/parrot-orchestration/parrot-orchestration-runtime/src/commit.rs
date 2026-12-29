@@ -124,6 +124,19 @@ impl CheckpointWriter {
         checkpoint: RunCheckpoint,
         expected: u64,
     ) -> Result<(), RuntimeError> {
+        observation::observe(
+            "orchestration.checkpoint",
+            self.persist_inner(checkpoint, expected),
+            observation::Outcome::runtime,
+        )
+        .await
+    }
+
+    async fn persist_inner(
+        &self,
+        checkpoint: RunCheckpoint,
+        expected: u64,
+    ) -> Result<(), RuntimeError> {
         let token = checkpoint.fencing_token;
         let run = checkpoint.run_id.clone();
         let Some(atomic) = self.store.atomic_store() else {

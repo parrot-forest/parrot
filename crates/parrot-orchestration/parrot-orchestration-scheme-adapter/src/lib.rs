@@ -188,6 +188,13 @@ impl NodeExecutor for SchemeNode {
                 .await
                 .map_err(classify_scheme_error)
         };
+        use parrot_orchestration_runtime::observation::{observe, Outcome};
+        let call = observe("orchestration.scheme", call, |result| match result {
+            Ok(_) => Outcome::Completed,
+            Err(SchemeAdapterError::Deadline | SchemeAdapterError::Unknown(_)) => Outcome::Unknown,
+            Err(SchemeAdapterError::Cancelled) => Outcome::Cancelled,
+            Err(_) => Outcome::Failed,
+        });
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let output =
             match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await
@@ -434,6 +441,34 @@ enum ResidentTarget<'a> {
 }
 
 async fn deliver_resident(
+    target: ResidentTarget<'_>,
+    next_generation: &AtomicU64,
+    input_projection: &SchemeProjection,
+    output_projection: &SchemeProjection,
+    context: NodeContext,
+    cancellation: &CancellationHandle,
+) -> Result<NodeOutcome, NodeError> {
+    use parrot_orchestration_runtime::observation::{observe, Outcome};
+    observe(
+        "orchestration.scheme.resident",
+        deliver_resident_inner(
+            target,
+            next_generation,
+            input_projection,
+            output_projection,
+            context,
+            cancellation,
+        ),
+        |result| match result {
+            Ok(outcome) => Outcome::node(outcome),
+            Err(NodeError::Cancelled) => Outcome::Cancelled,
+            Err(_) => Outcome::Failed,
+        },
+    )
+    .await
+}
+
+async fn deliver_resident_inner(
     target: ResidentTarget<'_>,
     next_generation: &AtomicU64,
     input_projection: &SchemeProjection,

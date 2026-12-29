@@ -21,3 +21,7 @@ parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parro
 parrot-remote = { version = "0.1", path = "../../crates/parrot-remote" }
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
+
+[dev-dependencies]
+parrot = { package = "parrot-actor", path = "../../crates/parrot" }
+parrot-app = { path = "../../crates/parrot-app" }
