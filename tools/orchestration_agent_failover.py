@@ -1,6 +1,6 @@
 """Recover Agent work on a synchronous PostgreSQL standby on another host."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -196,12 +196,16 @@ def promote(env, primary, replication, promote_standby):
                 unacknowledged_rows=0)
 
 
-def failover_with_probe(env, primary, replication, promote_standby, snapshot, before):
-    """Prove that a partitioned write was not acknowledged or replayed."""
-    sql(env, 55433, "create table ack_probe (id integer primary key)")
+def disconnect_replica(env, replication):
     stop(replication)
     wait_until(lambda: sql(env, 55433, "select count(*) from pg_stat_replication") == "0",
                "replication link is still active")
+
+
+def failover_with_probe(env, primary, replication, promote_standby, snapshot, before):
+    """Prove that a partitioned write was not acknowledged or replayed."""
+    sql(env, 55433, "create table ack_probe (id integer primary key)")
+    disconnect_replica(env, replication)
     probe = ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", "insert into ack_probe values (1)"]
     with subprocess.Popen(probe, env={**env, "PGAPPNAME": "agent-ack-probe"},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
@@ -228,8 +232,104 @@ def failover_with_probe(env, primary, replication, promote_standby, snapshot, be
     connect(env, 55434)
 
 
+def mcp_snapshot(env):
+    # Compare the entire checkpoint and ordered history, not only the counters.
+    query = f"""select jsonb_build_array(r.checkpoint_version, r.fencing_token,
+        r.checkpoint, (select jsonb_agg(e order by e.sequence) from orchestration_events e
+         where e.application_id=r.application_id))
+        from orchestration_runs r where r.application_id='{env[APP]}'"""
+    before = sql(env, 55433, query)
+    if not before or sql(env, 55434, query) != before:
+        raise RuntimeError("incomplete synchronous MCP reservation")
+    version, fence, checkpoint, events = json.loads(before)
+    if (version, fence) != (3, 1) or not checkpoint or not events or len(events) != 3:
+        raise RuntimeError("invalid MCP reservation")
+    return query, before
+
+
+def check_mcp_history(before, after, retained):
+    if not retained:
+        if before != after:
+            raise RuntimeError("promoted MCP history diverged")
+        return
+    _, _, _, history = json.loads(before)
+    version, fence, checkpoint, events = json.loads(after)
+    if ((version, fence) != (4, 1) or not checkpoint or not events
+            or len(events) != 4 or events[:-1] != history):
+        raise RuntimeError("promoted MCP settlement lost history or appended the wrong event count")
+
+
+def promote_mcp(args, stack, env, primary, pair, command, receipt):
+    replication, promote_standby, link = pair
+    snapshot, before = mcp_snapshot(env)
+    if args.retain_settlement:
+        sql(env, 55434, "select pg_wal_replay_pause()")
+        wait_until(lambda: sql(env, 55434, "select pg_get_wal_replay_pause_state()") == "paused",
+                   "standby replay did not pause")
+    else:
+        disconnect_replica(env, replication)
+    cmd, settings = command
+    with subprocess.Popen(cmd, env=settings, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True) as worker:
+        try:
+            worker.stdin.write(receipt + "\n")
+            worker.stdin.close()
+
+            def blocked():
+                if worker.poll() is not None:
+                    raise RuntimeError("settlement exited before the outage: " + worker.stdout.read())
+                return sql(env, 55433, """select count(*) from pg_stat_activity
+                    where datname=current_database() and application_name='mcp-settlement'
+                    and state='active' and upper(trim(query))='COMMIT'
+                    and wait_event='SyncRep'""") == "1"
+
+            wait_until(blocked, "MCP settlement did not enter SyncRep")
+            if args.retain_settlement:
+                wait_until(lambda: sql(env, 55433, """select count(*) from pg_stat_replication
+                    where flush_lsn >= pg_current_wal_flush_lsn() and replay_lsn < flush_lsn""") == "1",
+                           "standby did not flush the interrupted MCP settlement")
+            if sql(env, 55434, snapshot) != before or not blocked():
+                raise RuntimeError("unconfirmed MCP settlement reached the standby")
+            subprocess.run([*primary, "-m", "immediate", "stop"], check=True, env=env, timeout=30)
+            status = worker.wait(timeout=10)
+            output = worker.stdout.read()
+            marker = "MCP_SETTLEMENT_UNKNOWN " + receipt.split()[1]
+            if (status or output.splitlines().count(marker) != 1
+                    or "1 passed; 0 failed; 0 ignored" not in output):
+                raise RuntimeError("missing Unknown for interrupted MCP settlement: " + output)
+        finally:
+            stop(worker)
+    if args.retain_settlement:
+        sql(env, 55434, "select pg_wal_replay_resume()")
+        wait_until(lambda: sql(env, 55434,
+                   "select pg_last_wal_replay_lsn() >= pg_last_wal_receive_lsn()") == "t",
+                   "standby did not replay the retained settlement")
+    promote_after_stop(env, primary, promote_standby)
+    wait_until(lambda: sql(env, 55434, "select pg_is_in_recovery()") == "f", "promotion failed")
+    after = sql(env, 55434, snapshot)
+    check_mcp_history(before, after, args.retain_settlement)
+    # Keep the original client alive. Reconnect its private endpoint to the
+    # promoted database so a dead socket cannot masquerade as stale rejection.
+    endpoint = Path(env["PGHOST"]) / ".s.PGSQL.55433"
+    if endpoint.is_socket():
+        endpoint.unlink()
+    stack.enter_context(tunnel(args, "-L", str(endpoint), link + "/.s.PGSQL.55434"))
+    if sql(env, 55433, snapshot) != after:
+        raise RuntimeError("original MCP endpoint did not reach the promoted database")
+    connect(env, 55434)
+    return dict(standby_version=sql(env, 55434, "show server_version"),
+                sync_commit="remote_apply", worker_wait="SyncRep", old_primary_stopped=True,
+                interrupted_settlement="Unknown", confirmed_state_preserved=True,
+                retained_settlement=args.retain_settlement,
+                original_endpoint_reconnected=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=["agent", "mcp"], default="agent",
+                        help="mcp interrupts the settlement COMMIT during a replication outage")
+    parser.add_argument("--retain-settlement", action="store_true",
+                        help="flush MCP settlement WAL to the standby but delay replay until primary shutdown")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -241,15 +341,18 @@ def main():
     args = parser.parse_args()
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("need a positive cycle count and an absolute worker path")
-    args.case = "agent"
+    if args.case == "mcp" and args.interrupt:
+        parser.error("--interrupt applies to the Agent worker only")
+    if args.case != "mcp" and args.retain_settlement:
+        parser.error("--retain-settlement requires --case mcp")
     args.uid = remote(args, "id", "-u")
     if not args.uid.isdecimal() or int(args.uid) == 0:
         parser.error("standby must use an unprivileged user")
-    exe = agent_binary()
+    exe = agent_binary(args.case == "mcp")
     digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.standby_image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.standby_image)
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
-    print(json.dumps(dict(local=os.uname().sysname, local_arch=os.uname().machine,
+    print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"), image=args.image,
                           standby_image=args.standby_image, remote_binary=digest,
                           local_binary=hashlib.sha256(exe.read_bytes()).hexdigest())), flush=True)
@@ -259,10 +362,15 @@ def main():
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="parrot-ha-") as tmp:
             env.update(PGHOST=tmp, PGUSER="fixture", PGDATABASE="postgres")
             connect(env, 55433)
-            with instance(env, "primary", 55433) as primary, replica(args, env) as pair:
+            with ExitStack() as stack:
+                primary = stack.enter_context(instance(env, "primary", 55433))
+                pair = stack.enter_context(replica_with_socket(args, env))
                 version = sql(env, 55433, "show server_version")
-                def failover(active):
-                    evidence = promote(active, primary, *pair)
+
+                def failover(active, command=None, receipt=None):
+                    if args.case == "mcp":
+                        return promote_mcp(args, stack, active, primary, pair, command, receipt)
+                    evidence = promote(active, primary, *pair[:2])
                     if args.interrupt:
                         evidence.update(lost_ack=args.interrupt, worker_wait="SyncRep")
                     return evidence

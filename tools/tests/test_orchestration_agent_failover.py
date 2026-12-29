@@ -1,4 +1,5 @@
 """Offline guard tests for the isolated two-host PostgreSQL fixture."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -73,3 +74,31 @@ class PromotionTests(unittest.TestCase):
             ha.promote({ha.APP: "test"}, self.ctl, link, promote)
         link.terminate.assert_not_called()
         promote.assert_not_called()
+
+
+class McpHistoryTests(unittest.TestCase):
+    before = json.dumps([3, 1, {"reserved": True}, ["a", "b", "c"]])
+    after = json.dumps([4, 1, {"settled": True}, ["a", "b", "c", "d"]])
+
+    @patch.object(ha, "sql")
+    def test_inconsistent_or_incomplete_reservation_prevents_outage(self, sql):
+        short = json.dumps([3, 1, {"reserved": True}, ["a", "b"]])
+        for pair in [(self.before, self.after), (short, short), ("", "")]:
+            with self.subTest(pair=pair), self.assertRaises(RuntimeError):
+                sql.side_effect = pair
+                ha.mcp_snapshot({ha.APP: "fixture"})
+
+    def test_partition_restores_only_the_exact_reservation(self):
+        ha.check_mcp_history(self.before, self.before, False)
+        for invalid in [self.after, self.before.replace("true", "false")]:
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                ha.check_mcp_history(self.before, invalid, False)
+
+    def test_flushed_commit_appends_exactly_once_to_preserved_history(self):
+        ha.check_mcp_history(self.before, self.after, True)
+        for version, fence, history in [(3, 1, "abcd"), (4, 2, "abcd"), (4, 1, "abdc"),
+                                        (4, 1, "abc"), (4, 1, "abcde")]:
+            with self.subTest(history=history, version=version, fence=fence):
+                wrong = json.dumps([version, fence, {"settled": True}, list(history)])
+                with self.assertRaises(RuntimeError):
+                    ha.check_mcp_history(self.before, wrong, True)

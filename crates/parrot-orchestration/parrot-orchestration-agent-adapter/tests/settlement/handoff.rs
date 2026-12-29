@@ -64,7 +64,7 @@ async fn owner(ledger: Arc<Ledger>, socket: TcpListener, local: Option<McpAccoun
     assert_eq!(before.totals.calls, 2);
     assert_eq!(before.revision, 3);
     if let Some(account) = local {
-        takeover(account, &id).await;
+        takeover(account, &id, false).await;
     } else {
         println!("MCP_READY {} {}", socket.local_addr().unwrap().port(), id);
         std::io::stdout().flush().unwrap();
@@ -94,7 +94,11 @@ async fn owner(ledger: Arc<Ledger>, socket: TcpListener, local: Option<McpAccoun
     println!("MCP_STALE_REJECTED");
 }
 
-async fn settle(ledger: &Ledger, prior: &McpAccountRecord, exhausted: bool) -> McpAccountRecord {
+async fn settle(
+    ledger: &Ledger,
+    prior: &McpAccountRecord,
+    exhausted: bool,
+) -> Result<McpAccountRecord, DurableError> {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = HttpMcpSettlementAuthority::new(
         &format!("http://{}", socket.local_addr().unwrap()),
@@ -140,7 +144,7 @@ async fn settle(ledger: &Ledger, prior: &McpAccountRecord, exhausted: bool) -> M
         )
         .await;
         if scenario == "confirmed" {
-            let receipt = response.unwrap();
+            let receipt = response?;
             assert_eq!(receipt.totals, prior.totals);
             assert_eq!(
                 receipt,
@@ -149,7 +153,7 @@ async fn settle(ledger: &Ledger, prior: &McpAccountRecord, exhausted: bool) -> M
                     .await
                     .unwrap()
             );
-            return receipt;
+            return Ok(receipt);
         }
         assert!(response.is_err());
         assert_eq!(ledger.inspect().await.unwrap().as_ref(), Some(prior));
@@ -157,7 +161,16 @@ async fn settle(ledger: &Ledger, prior: &McpAccountRecord, exhausted: bool) -> M
     unreachable!()
 }
 
-async fn takeover(mut account: McpAccount, lookup: &str) {
+struct NoNewBill;
+
+#[async_trait::async_trait]
+impl McpSettlementAuthority for NoNewBill {
+    async fn confirmed(&self, _: &McpAccountRecord) -> Result<Option<McpSettlement>, DurableError> {
+        panic!("a committed settlement must replay without consulting the gateway")
+    }
+}
+
+async fn takeover(mut account: McpAccount, lookup: &str, interrupted: bool) {
     let store = connect(&account.scope.application_id).await;
     let ledger = Arc::new(Ledger::new(store.clone(), account.clone()).unwrap());
     account.principal = "other".into();
@@ -168,15 +181,40 @@ async fn takeover(mut account: McpAccount, lookup: &str) {
         .is_err());
     let prior = ledger.inspect().await.unwrap().unwrap();
     assert_eq!(prior.lookup_id().unwrap(), lookup);
-    assert_eq!(prior.status, McpAccountStatus::Reserved);
+    assert_eq!(prior.generation, 1);
     assert_eq!(prior.totals.calls, 2);
     assert!(prior.totals.bytes > 0);
     assert_eq!(prior.totals.cost_micros, 14 + 2 * prior.totals.bytes);
-    assert!(matches!(
-        ledger.open_http(prior.revision, None, None).await,
-        Err(DurableError::Unknown { .. })
-    ));
-    let settled = settle(&ledger, &prior, false).await;
+    let settled = if prior.status == McpAccountStatus::Settled {
+        assert!(!interrupted);
+        assert_eq!(prior.revision, 4);
+        let replay = ledger
+            .reconcile(&prior.operation_id, &NoNewBill)
+            .await
+            .unwrap();
+        assert_eq!(replay, prior);
+        println!("MCP_REPLAYED_RECEIPT");
+        replay
+    } else {
+        assert_eq!(prior.status, McpAccountStatus::Reserved);
+        assert_eq!(prior.revision, 3);
+        assert!(matches!(
+            ledger.open_http(prior.revision, None, None).await,
+            Err(DurableError::Unknown { .. })
+        ));
+        let result = settle(&ledger, &prior, false).await;
+        if interrupted {
+            assert!(matches!(
+                result,
+                Err(DurableError::Unknown { operation_id, .. }) if operation_id == prior.operation_id
+            ));
+            println!("MCP_SETTLEMENT_UNKNOWN {lookup}");
+            return;
+        }
+        println!("MCP_RECONCILED_RESERVATION");
+        result.unwrap()
+    };
+    assert_eq!(settled.receipt_id.as_deref(), Some("bill-1"));
     assert_eq!(settled.status, McpAccountStatus::Settled);
     let new = ledger
         .open_billing_http(settled.revision, "rotated".into(), None)
@@ -192,7 +230,7 @@ async fn takeover(mut account: McpAccount, lookup: &str) {
     assert_eq!(reserved.status, McpAccountStatus::Reserved);
     assert_eq!(reserved.totals, prior.totals);
     assert_ne!(reserved.lookup_id().unwrap(), lookup);
-    let result = settle(&ledger, &reserved, true).await;
+    let result = settle(&ledger, &reserved, true).await.unwrap();
     assert_eq!(result.status, McpAccountStatus::Exhausted);
     assert_eq!((result.generation, result.revision), (5, 6));
     assert!(matches!(
@@ -206,7 +244,10 @@ async fn takeover(mut account: McpAccount, lookup: &str) {
 }
 
 async fn connect(app: &str) -> Arc<PostgresAtomicDurableStore> {
-    let db = sqlx::PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+    // Bound the read-back when the controller stops the primary during COMMIT.
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
         .await
         .unwrap();
     Arc::new(PostgresAtomicDurableStore::new(
@@ -230,7 +271,7 @@ async fn shared_mcp_session() {
             let port = listener.local_addr().unwrap().port();
             (Some(listener), port, String::new())
         }
-        "takeover" => {
+        "takeover" | "lost-settlement" => {
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).unwrap();
             let (port, id) = line.trim().split_once(' ').unwrap();
@@ -258,6 +299,6 @@ async fn shared_mcp_session() {
         let ledger = Arc::new(Ledger::new(store, account.clone()).unwrap());
         owner(ledger, listener, (role == "local").then_some(account)).await;
     } else {
-        takeover(account, &lookup).await;
+        takeover(account, &lookup, role == "lost-settlement").await;
     }
 }

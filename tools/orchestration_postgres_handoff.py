@@ -39,6 +39,8 @@ def remote(args, *cmd):
 def invocation(args, env, exe, role, sockets, remote_owner):
     case = {"agent": AGENT, "mcp": MCP}.get(args.case, CASE)
     tag = f"&application_name=agent-{role}" if role in ("owner-charge", "owner-journal") else ""
+    if args.case == "mcp" and role == "lost-settlement":
+        tag = "&application_name=mcp-settlement"
     injection = getattr(args, "interrupt", None)
     settings = {"PARROT_TEST_INTERRUPT_COMMIT": injection} if injection else {}
     if args.case in ("queue", "classes"):
@@ -139,7 +141,7 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None, inter
                 bills=1, **usage, **database)
 
 
-def mcp_cycle(args, exe, env, root, remote_owner, sockets, run):
+def mcp_cycle(args, exe, env, root, remote_owner, sockets, run, promote=None):
     cmd, settings = invocation(args, env, exe, "owner", sockets, remote_owner)
     log = root / "mcp-owner.log"
     with log.open("wb") as output, subprocess.Popen(
@@ -153,7 +155,17 @@ def mcp_cycle(args, exe, env, root, remote_owner, sockets, run):
                                  log.read_text(), re.MULTILINE)
 
             wait_until(ready, "MCP original connection did not start")
-            takeover = run("takeover", ready().group(1))
+            receipt = ready().group(1)
+            database = {}
+            if promote:
+                command = invocation(args, env, exe, "lost-settlement", sockets, remote_owner)
+                database = promote(env, command, receipt)
+            takeover = run("takeover", receipt)
+            replay = database.get("retained_settlement", False)
+            expected = "MCP_REPLAYED_RECEIPT" if replay else "MCP_RECONCILED_RESERVATION"
+            if re.findall(r"^MCP_(?:REPLAYED_RECEIPT|RECONCILED_RESERVATION)$",
+                          takeover, re.MULTILINE) != [expected]:
+                raise RuntimeError(f"missing or conflicting MCP settlement path: {takeover}")
             matches = re.findall(r"^MCP_RECOVERED 2 (\d+) (\d+)$", takeover, re.MULTILINE)
             if len(matches) != 1:
                 raise RuntimeError(takeover)
@@ -175,7 +187,8 @@ def mcp_cycle(args, exe, env, root, remote_owner, sockets, run):
     if state != "6|5|6":
         raise RuntimeError(f"unexpected MCP ledger state {state}")
     return dict(owner="remote" if remote_owner else "local", state=state, calls=2,
-                charged_bytes=size, cost_micros=cost, stale_rejected=True)
+                charged_bytes=size, cost_micros=cost, stale_rejected=True,
+                recovery="replay" if replay else "reconcile", **database)
 
 
 def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
@@ -196,7 +209,7 @@ def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
 
     try:
         if args.case == "mcp":
-            return mcp_cycle(args, exe, env, root, remote_owner, sockets, run)
+            return mcp_cycle(args, exe, env, root, remote_owner, sockets, run, promote)
         if args.case == "agent":
             return agent_cycle(args, exe, env, root, remote_owner, sockets, promote, interrupt)
         cmd, child_env = invocation(args, env, exe, "owner", sockets, remote_owner)
