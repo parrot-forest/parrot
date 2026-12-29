@@ -9,6 +9,10 @@ use parrot_api::{
 };
 use std::sync::{Condvar, Mutex};
 
+// Each phase fits in one generation, but sharing a single deadline must fail.
+const FAILED_INIT_BUDGET: Duration = Duration::from_secs(1);
+const FAILED_INIT_PHASE: Duration = Duration::from_millis(600);
+
 #[derive(Clone, Copy)]
 enum Kind {
     Shared,
@@ -64,6 +68,7 @@ impl Drop for Release {
 struct Plan {
     case: Case,
     builds: AtomicUsize,
+    init_failures: AtomicUsize,
     inits: [AtomicUsize; 2],
     drops: AtomicUsize,
     handled: [AtomicUsize; 2],
@@ -75,6 +80,7 @@ impl Plan {
         Arc::new(Self {
             case,
             builds: AtomicUsize::new(0),
+            init_failures: AtomicUsize::new(0),
             inits: Default::default(),
             drops: AtomicUsize::new(0),
             handled: Default::default(),
@@ -100,9 +106,8 @@ impl Plan {
                 | Case::BadLate
                 | Case::BadStop
                 | Case::BadShutdown => self.gate.wait(),
-                Case::SharedBudget | Case::FailedInit => {
-                    std::thread::sleep(Duration::from_millis(120))
-                }
+                Case::SharedBudget => std::thread::sleep(Duration::from_millis(120)),
+                Case::FailedInit => std::thread::sleep(FAILED_INIT_PHASE),
                 Case::OldRetirement => {}
             }
         }
@@ -120,7 +125,8 @@ impl Probe {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             if self.generation == 0 && self.plan.case == Case::FailedInit {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(FAILED_INIT_PHASE).await;
+                self.plan.init_failures.fetch_add(1, Ordering::SeqCst);
                 return Err(ActorError::InitializationError("first init failed".into()));
             }
         }
@@ -311,11 +317,11 @@ fn policy(group: bool) -> SupervisorStrategyType {
 }
 async fn system(kind: Kind, group: bool, case: Case) -> System {
     let limits = SystemTimeouts {
-        actor_creation: Duration::from_millis(if case == Case::RecoveryBound {
-            1000
-        } else {
-            200
-        }),
+        actor_creation: match case {
+            Case::FailedInit => FAILED_INIT_BUDGET,
+            Case::RecoveryBound => Duration::from_secs(1),
+            _ => Duration::from_millis(200),
+        },
         message_handling: Duration::ZERO,
         system_shutdown: Duration::from_millis(if case == Case::RecoveryBound {
             150
@@ -411,6 +417,7 @@ async fn check(kind: Kind, group: bool, case: Case) {
     let system = system(kind, group, case).await;
     let plan = Plan::new(case, false);
     let _release = Release(plan.gate.clone());
+    let started = std::time::Instant::now();
     let reference = spawn(&system, kind, &plan, "/reconstruction").await;
     let sibling_plan = Plan::new(case, true);
     let sibling = if group {
@@ -454,25 +461,34 @@ async fn check(kind: Kind, group: bool, case: Case) {
     if expect_live {
         // Dynamic generation references reject while the logical constructor
         // is absent. Retry only admission errors; never replay the failed op.
-        until(|| plan.builds.load(Ordering::SeqCst) == 2).await;
         let response = tokio::time::timeout(WAIT, async {
+            while plan.builds.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             loop {
                 match reference.ask(Request::Read).await {
-                    Ok(value) => break value,
                     Err(_) if plan.drops.load(Ordering::SeqCst) < 2 => {
-                        tokio::task::yield_now().await
+                        tokio::time::sleep(Duration::from_millis(2)).await
                     }
-                    Err(_) => break usize::MAX,
+                    result => break result,
                 }
             }
         })
         .await
         .unwrap();
+        let elapsed = started.elapsed();
         let shutdown = tokio::time::timeout(WAIT, &mut shutdown).await.unwrap();
-        assert_eq!(
-            response, 1,
-            "old retirement or failed init consumed the next generation's creation budget"
+        assert!(
+            matches!(response, Ok(1)),
+            "replacement unavailable after {elapsed:?}: {response:?}, builds={:?}, inits={:?}, drops={:?}",
+            plan.builds,
+            plan.inits,
+            plan.drops
         );
+        if case == Case::FailedInit {
+            assert_eq!(plan.init_failures.load(Ordering::SeqCst), 1);
+            assert!(elapsed > FAILED_INIT_BUDGET);
+        }
         shutdown.unwrap();
         assert_eq!(plan.inits[1].load(Ordering::SeqCst), 1);
     } else {
