@@ -5,6 +5,7 @@ This verifies the public process contract without requiring Java. Actual JVM
 interoperability and the unmodified RTT gate are separate required validation.
 """
 from pathlib import Path
+import errno
 import json
 import os
 import signal
@@ -125,7 +126,14 @@ def run(out):
             if mode == 'raw-classpath':
                 env['PARROT_JVM_CP'] = b'fixture-\xff-classpath'
                 raw_directory = out / os.fsdecode(b'paths-\xff')
-                raw_directory.mkdir()
+                try:
+                    raw_directory.mkdir()
+                except OSError as error:
+                    # APFS rejects non-UTF-8 filenames. Keep testing raw argv.
+                    if sys.platform != 'darwin' or error.errno != errno.EILSEQ:
+                        raise
+                    raw_directory = out / 'paths \u8def\u5f84'
+                    raw_directory.mkdir()
                 raw_root = raw_directory / 'source'
                 shutil.copytree(root, raw_root)
                 env.update(PARROT_SOURCE_ROOT=str(raw_root), TMPDIR=str(raw_directory))
