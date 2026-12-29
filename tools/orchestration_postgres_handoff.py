@@ -40,7 +40,13 @@ def invocation(args, env, exe, role, sockets, remote_owner):
     tag = f"&application_name=agent-{role}" if role in ("owner-charge", "owner-journal") else ""
     injection = getattr(args, "interrupt", None)
     settings = {"PARROT_TEST_INTERRUPT_COMMIT": injection} if injection else {}
-    if (role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending")) != remote_owner:
+    if args.case == "queue":
+        case = ["--ignored", "--exact", "production::node_queue::queue_handoff", "--nocapture"]
+        settings["PARROT_EXIT_NODE"] = str(args.crash)
+        if role == "owner":
+            settings["PARROT_DISPATCH_QUEUE_CRASH"] = env[APP]
+    owner_side = role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending")
+    if getattr(args, "local_only", False) or owner_side != remote_owner:
         return [str(exe), *case], {**env, **settings, ROLE: role, URL: env[URL] + tag}
     sock = remote(args, "mktemp", "-d", "/tmp/parrot-lease.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-lease\.[a-zA-Z0-9]{8}", sock):
@@ -53,7 +59,7 @@ def invocation(args, env, exe, role, sockets, remote_owner):
                   "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
                   "-e", f"{URL}=postgresql://fixture@localhost:55433/postgres?host=%2Fdb{tag}",
                   "-e", f"{APP}={env[APP]}", "-e", f"{ROLE}={role}",
-                  *(["-e", f"PARROT_TEST_INTERRUPT_COMMIT={injection}"] if injection else []),
+                  *(arg for key, value in settings.items() for arg in ("-e", f"{key}={value}")),
                   "--entrypoint", "/worker", args.image, *case, forwarding=link)
     return command, env
 
