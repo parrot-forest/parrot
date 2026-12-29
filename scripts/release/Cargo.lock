@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-abi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "criterion",
  "hex",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-actor"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "actix",
  "anyhow",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-api-derive"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "darling",
  "parrot-api",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-config"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "libc",
  "parrot-api",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-cpp-tls"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "libc",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-node"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "parrot-remote"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "bytes",
