@@ -8,6 +8,7 @@ mod media;
 #[cfg(feature = "native-media")]
 pub use media::{NativeMedia, NativeMediaFormat};
 mod remote_stream;
+mod usage;
 pub use adapters::{GatewayCodec, HttpProvider, JsonGateway, RemoteProvider};
 pub use gateway::{GatewayFrame, GatewayStreamCodec, JsonLinesGateway};
 use parrot_agent_core::{ChatMessage, ContentPart, MessageRole};
@@ -26,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
+use usage::{Account, Ledger, Run};
 
 pub type SharedProvider = Arc<dyn Provider>;
 
@@ -116,30 +118,19 @@ pub enum RouteError {
 pub struct ProviderRouter {
     registry: ProviderRegistry,
     policy: RoutePolicy,
-    totals: Arc<Mutex<parrot_agent_core::UsageTotals>>,
+    ledger: Arc<Mutex<Ledger>>,
+    run: Option<Arc<Run>>,
 }
 impl ProviderRouter {
     pub fn new(registry: ProviderRegistry, policy: RoutePolicy) -> Self {
         Self {
             registry,
             policy,
-            totals: Default::default(),
+            ledger: Default::default(),
+            run: None,
         }
     }
-    pub fn usage(&self) -> parrot_agent_core::UsageTotals {
-        *self.totals.lock().unwrap()
-    }
-    fn reserve(&self, input_bytes: u64) -> Result<(), ProviderError> {
-        let mut totals = self.totals.lock().unwrap();
-        let mut candidate = *totals;
-        candidate
-            .charge(self.policy.budget, 0, 0, input_bytes, 0)
-            .and_then(|_| parrot_agent_provider_api::RunUsage::reserve_call_with_input(input_bytes))
-            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))?;
-        *totals = candidate;
-        Ok(())
-    }
-    fn account(&self, usage: &Usage) -> Result<(), ProviderError> {
+    fn account(&self, key: Option<&Account>, usage: &Usage) -> Result<(), ProviderError> {
         parrot_agent_provider_api::RunUsage::account_response(usage)
             .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))?;
         let delta = parrot_agent_core::UsageTotals {
@@ -152,11 +143,7 @@ impl ProviderRouter {
             cost_micros: usage.estimated_cost_micros,
             calls: 0,
         };
-        self.totals
-            .lock()
-            .unwrap()
-            .accumulate(self.policy.budget, delta)
-            .map_err(|e| ProviderError::BudgetExceeded(e.to_string()))
+        self.charge(key, delta)
     }
     pub async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, RouteError> {
         self.route(request, None).await
@@ -185,11 +172,14 @@ impl ProviderRouter {
 
     async fn route(
         &self,
-        request: ModelRequest,
+        mut request: ModelRequest,
         out: Option<&tokio::sync::mpsc::Sender<ProviderEvent>>,
     ) -> Result<ModelResponse, RouteError> {
         if request.request_id.trim().is_empty() {
             return Err(ProviderError::InvalidRequest("empty request id".into()).into());
+        }
+        if let Some(run) = &self.run {
+            run.bind(&mut request)?;
         }
         let mut ids = std::collections::BTreeSet::new();
         let mut candidates = Vec::new();
@@ -251,8 +241,20 @@ impl ProviderRouter {
                         ProviderError::NotDispatched("timeout before dispatch".into()).into(),
                     );
                 }
+                let key = self
+                    .run
+                    .as_ref()
+                    .map(|run| run.account(provider.id(), &request.model))
+                    .transpose()?;
                 let input_bytes = provider.input_byte_reservation(&request)?;
-                self.reserve(input_bytes)?;
+                self.charge(
+                    key.as_ref(),
+                    parrot_agent_core::UsageTotals {
+                        calls: 1,
+                        bytes: input_bytes,
+                        ..Default::default()
+                    },
+                )?;
                 let mut used = Usage {
                     input_bytes,
                     ..Default::default()
@@ -262,7 +264,7 @@ impl ProviderRouter {
                         tokio::select! {
                             biased;
                             _ = out.closed() => Err(ProviderError::Cancelled),
-                            result = self.stream_attempt(provider.as_ref(), &request, out, used) => result,
+                            result = self.stream_attempt(provider.as_ref(), &request, out, used, key.as_ref()) => result,
                         }
                     } else {
                         let response = provider.complete(request.clone()).await?;
@@ -273,7 +275,7 @@ impl ProviderRouter {
                                 "unexpected response identity".into(),
                             ));
                         }
-                        self.account_increment(&mut used, &response.usage)?;
+                        self.account_increment(key.as_ref(), &mut used, &response.usage)?;
                         Ok(response)
                     }
                 };
@@ -305,6 +307,7 @@ impl ProviderRouter {
         request: &ModelRequest,
         out: &tokio::sync::mpsc::Sender<ProviderEvent>,
         mut used: Usage,
+        key: Option<&Account>,
     ) -> Result<ModelResponse, ProviderError> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let mut delivery = provider.stream_into(request.clone(), tx);
@@ -334,11 +337,11 @@ impl ProviderRouter {
                     if response.request_id == request.request_id
                         && response.provider_id == provider.id() =>
                 {
-                    self.account_increment(&mut used, &response.usage)?;
+                    self.account_increment(key, &mut used, &response.usage)?;
                     terminal = Some(response);
                 }
                 ProviderEvent::Usage(usage) => {
-                    self.account_increment(&mut used, &usage)?;
+                    self.account_increment(key, &mut used, &usage)?;
                     out.send(ProviderEvent::Usage(usage))
                         .await
                         .map_err(|_| ProviderError::Cancelled)?;
@@ -377,7 +380,12 @@ impl ProviderRouter {
         Ok(response)
     }
 
-    fn account_increment(&self, used: &mut Usage, current: &Usage) -> Result<(), ProviderError> {
+    fn account_increment(
+        &self,
+        key: Option<&Account>,
+        used: &mut Usage,
+        current: &Usage,
+    ) -> Result<(), ProviderError> {
         let mut delta = Usage::default();
         macro_rules! charge {
             ($field:ident) => {
@@ -390,7 +398,7 @@ impl ProviderRouter {
         charge!(estimated_cost_micros);
         charge!(input_bytes);
         charge!(output_bytes);
-        self.account(&delta)
+        self.account(key, &delta)
     }
 }
 
