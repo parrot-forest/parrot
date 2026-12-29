@@ -64,6 +64,8 @@ class BuildReceipts(unittest.TestCase):
             raise subprocess.CalledProcessError(23, command)
         if '--print' in command and 'sysroot' in command:
             return subprocess.CompletedProcess(command, 0, stdout='/toolchain\n')
+        if '-vV' in command:
+            return subprocess.CompletedProcess(command, 0, stdout='rustc 1.98.1\ncommit-hash: abc123\n')
         if '--version' in command:
             return subprocess.CompletedProcess(command, 0, stdout='fixture tool 1\n')
         if 'metadata' in command:
@@ -142,6 +144,12 @@ class BuildReceipts(unittest.TestCase):
         self.assertNotEqual(compile_at('/a', 'registry+another', args)[index], first[index])
         self.assertNotEqual(compile_at('/a', 'local/test-lib', args + ['--cfg', 'feature="y"'])[index], first[index])
         self.assertEqual(driver.target_arguments(['-vV'], {}), ['-vV'])
+
+    def test_wasm_inlined_standard_library_paths_use_compiler_revision(self):
+        env = business.wasm_environment(self.root, self.target, self.metadata(True),
+                                        'rustc', self.environment)
+        paths = dict(json.loads(env['PARROT_GUEST_PATHS']))
+        self.assertEqual(paths['/toolchain/lib/rustlib/src/rust'], '/rustc/abc123')
 
     def test_wasm_lock_change_uses_a_new_compiler_cache(self):
         self.build()

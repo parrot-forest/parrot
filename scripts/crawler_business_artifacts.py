@@ -188,8 +188,14 @@ def wasm_environment(root, target, metadata, compiler, environment):
     cargo_home = Path(environment.get('CARGO_HOME') or Path.home() / '.cargo').resolve()
     paths = [(str(root), '/parrot'), (str(cargo_home), '/cargo'), (str(target), '/build')]
     environment = dict(environment)
+    # With rust-src installed, rustc may expand the standard library's virtual
+    # source names into the local sysroot when inlining panic locations.
+    sysroot = run([compiler, '--print', 'sysroot'], root, environment, True).stdout.strip()
+    version = run([compiler, '-vV'], root, environment, True).stdout
+    commit = next((line.removeprefix('commit-hash: ').strip() for line in version.splitlines()
+                   if line.startswith('commit-hash: ')), 'unknown')
+    paths.append((str(Path(sysroot) / 'lib/rustlib/src/rust'), '/rustc/' + commit))
     if sys.platform == 'darwin':
-        sysroot = run([compiler, '--print', 'sysroot'], root, environment, True).stdout.strip()
         fallback = environment.get('DYLD_FALLBACK_LIBRARY_PATH',
                                    os.pathsep.join([str(Path.home() / 'lib'), '/usr/local/lib', '/usr/lib']))
         environment['PARROT_GUEST_DYLIB_PATH'] = os.pathsep.join([str(Path(sysroot) / 'lib'), fallback])
