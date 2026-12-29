@@ -3,12 +3,31 @@ import io
 from pathlib import Path
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 from source_download import verify_members
 
 
 class SourceVersion(unittest.TestCase):
+    def test_workspace_test_targets_are_in_source_offer(self):
+        # Cargo metadata can silently omit missing targets that cargo build
+        # rejects when parsing the workspace in a downloaded source tree.
+        root = Path(__file__).resolve().parents[3]
+        listing = root / "apps/websearch/source-files.txt"
+        files = {Path(line.split(" ", 1)[1]) for line in listing.read_text().splitlines()}
+        for manifest in sorted(files):
+            if manifest.name != "Cargo.toml" or manifest.parts[0] not in {"crates", "apps"}:
+                continue
+            package = tomllib.loads((root / manifest).read_text())
+            for target in package.get("test", []):
+                with self.subTest(manifest=manifest, target=target):
+                    name = target["name"]
+                    paths = ([target["path"]] if "path" in target else
+                             [f"tests/{name}.rs", f"tests/{name}/main.rs"])
+                    self.assertTrue(any(manifest.parent / path in files for path in paths),
+                                    f"missing test source in download: {paths}")
+
     def test_archive_with_same_version_label_and_other_source_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
