@@ -1253,13 +1253,17 @@ impl SchemeContinuationStore for InMemorySchemeContinuationStore {
 }
 
 /// File-backed continuation store for single-host multi-process recovery.
-/// Records use a namespace-hashed directory, create-new lock files, synced
+/// Records use a namespace-hashed directory, stable advisory locks, synced
 /// temporary files and atomic rename. Cross-host deployments must provide the
 /// same CAS contract through the orchestration Durable Service.
 #[derive(Clone)]
 pub struct FileSchemeContinuationStore {
     root: Arc<PathBuf>,
     stale_lock_after: Duration,
+    #[cfg(test)]
+    before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    sync_parent: fn(&Path) -> std::io::Result<()>,
 }
 
 impl FileSchemeContinuationStore {
@@ -1275,6 +1279,10 @@ impl FileSchemeContinuationStore {
                     .join(hash_id(namespace)),
             ),
             stale_lock_after: Duration::from_secs(30),
+            #[cfg(test)]
+            before_publish: None,
+            #[cfg(test)]
+            sync_parent: sync_directory,
         }
     }
 
@@ -1308,7 +1316,11 @@ impl FileSchemeContinuationStore {
         Ok(Some(record))
     }
 
-    fn write(&self, record: &SchemeContinuationRecord) -> Result<(), SchemeContinuationError> {
+    fn write(
+        &self,
+        record: &SchemeContinuationRecord,
+        owner: &FileContinuationLock,
+    ) -> Result<(), SchemeContinuationError> {
         fs::create_dir_all(self.root.as_ref())
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
         let path = self.path_for(&record.continuation_id);
@@ -1324,42 +1336,96 @@ impl FileSchemeContinuationStore {
             ));
         }
         let temporary = self.root.join(format!(
-            ".{}.{}.{}.tmp",
+            ".{}.{}.tmp",
             hash_id(&record.continuation_id),
-            std::process::id(),
-            now_unix_ms()
+            uuid::Uuid::new_v4()
         ));
+        let mut file = File::create_new(&temporary)
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
         let result = (|| {
-            let mut file = File::create(&temporary)
-                .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
             file.write_all(&bytes)
                 .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
             file.sync_all()
                 .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+            drop(file);
+            #[cfg(test)]
+            if let Some(hook) = &self.before_publish {
+                hook();
+            }
+            // Sync can outlast the parent budget. Expiry must still allow
+            // cancellation or recording an uncertain business outcome.
+            if !owner.is_current()
+                || (record.admission.is_some()
+                    && matches!(
+                        record.state,
+                        SchemeContinuationState::Pending
+                            | SchemeContinuationState::Completed { .. }
+                    )
+                    && record
+                        .deadline_unix_ms
+                        .is_none_or(|deadline| now_unix_ms() >= deadline))
+            {
+                return Err(SchemeContinuationError::Fenced(
+                    record.continuation_id.clone(),
+                ));
+            }
             fs::rename(&temporary, &path)
                 .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
-            sync_directory(&self.root)
-                .map_err(|error| SchemeContinuationError::Store(error.to_string()))
+            #[cfg(test)]
+            let sync_directory = self.sync_parent;
+            sync_directory(&self.root).map_err(|error| SchemeContinuationError::OutcomeUnknown {
+                operation_id: record.operation_id.clone(),
+                reason: format!("continuation directory sync after publication: {error}"),
+            })
         })();
         let _ = fs::remove_file(temporary);
         result
+    }
+
+    async fn acquire(&self, id: &str) -> Result<FileContinuationLock, SchemeContinuationError> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.lock(id);
+        };
+        let store = self.clone();
+        let id = id.to_owned();
+        // A dropped waiter can only acquire and release the lock. The
+        // caller remains responsible for the CAS and any publication.
+        runtime
+            .spawn_blocking(move || store.lock(&id))
+            .await
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?
     }
 
     fn lock(&self, id: &str) -> Result<FileContinuationLock, SchemeContinuationError> {
         let path = self.path_for(id).with_extension("lock");
         fs::create_dir_all(self.root.as_ref())
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        // Never rename or remove this inode. Serialize the stale probe,
+        // reclamation, publication and owner cleanup across local processes.
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("guard"))
+            .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
+        let mut locked = false;
         for _ in 0..500 {
+            if !locked {
+                match guard.try_lock() {
+                    Ok(()) => locked = true,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        return Err(SchemeContinuationError::Store(error.to_string()));
+                    }
+                }
+            }
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
-                    let token = format!(
-                        "{}-{}",
-                        std::process::id(),
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                    );
+                    let token = uuid::Uuid::new_v4().to_string();
                     let record = ContinuationLockRecord {
                         owner_pid: std::process::id(),
                         token: token.clone(),
@@ -1367,11 +1433,16 @@ impl FileSchemeContinuationStore {
                     };
                     let bytes = serde_json::to_vec(&record)
                         .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
-                    file.write_all(&bytes)
-                        .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
-                    file.sync_all()
-                        .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
-                    return Ok(FileContinuationLock { path, token });
+                    if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(SchemeContinuationError::Store(error.to_string()));
+                    }
+                    return Ok(FileContinuationLock {
+                        path,
+                        token,
+                        _guard: guard,
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = fs::read(&path)
@@ -1429,17 +1500,25 @@ impl FileSchemeContinuationStore {
 struct FileContinuationLock {
     path: PathBuf,
     token: String,
+    _guard: File,
 }
 
 static CONTINUATION_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
 
-impl Drop for FileContinuationLock {
-    fn drop(&mut self) {
-        let owned = fs::read(&self.path)
+impl FileContinuationLock {
+    fn is_current(&self) -> bool {
+        fs::read(&self.path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ContinuationLockRecord>(&bytes).ok())
-            .is_some_and(|record| record.token == self.token);
-        if owned {
+            .is_some_and(|record| {
+                record.token == self.token && record.owner_pid == std::process::id()
+            })
+    }
+}
+
+impl Drop for FileContinuationLock {
+    fn drop(&mut self) {
+        if self.is_current() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -1497,14 +1576,14 @@ impl SchemeContinuationStore for FileSchemeContinuationStore {
         &self,
         record: SchemeContinuationRecord,
     ) -> Result<(), SchemeContinuationError> {
-        let _lock = self.lock(&record.continuation_id)?;
+        let owner = self.acquire(&record.continuation_id).await?;
         record.validate_create()?;
         if self.read(&record.continuation_id)?.is_some() {
             return Err(SchemeContinuationError::AlreadyExists(
                 record.continuation_id,
             ));
         }
-        self.write(&record)
+        self.write(&record, &owner)
     }
 
     async fn resolve(
@@ -1518,7 +1597,7 @@ impl SchemeContinuationStore for FileSchemeContinuationStore {
                 "continuation resolution must be terminal".into(),
             ));
         }
-        let _lock = self.lock(continuation_id)?;
+        let owner = self.acquire(continuation_id).await?;
         let current = self
             .read(continuation_id)?
             .ok_or_else(|| SchemeContinuationError::NotFound(continuation_id.into()))?;
@@ -1532,7 +1611,7 @@ impl SchemeContinuationStore for FileSchemeContinuationStore {
             });
         }
         let next = current.resolved(state)?;
-        self.write(&next)?;
+        self.write(&next, &owner)?;
         Ok(next)
     }
 }
@@ -2190,7 +2269,9 @@ mod tests {
             Err(SchemeContinuationError::Invalid(_))
         ));
         // Inject a legacy record directly to exercise overflow recovery.
-        reopened.write(&exhausted).unwrap();
+        reopened
+            .write(&exhausted, &reopened.lock("exhausted").unwrap())
+            .unwrap();
         assert!(matches!(
             reopened
                 .resolve("exhausted", u64::MAX, SchemeContinuationState::Cancelled)
@@ -2269,6 +2350,7 @@ mod tests {
         let guard = FileContinuationLock {
             path: path.clone(),
             token: "old-owner".into(),
+            _guard: File::open(&path).unwrap(),
         };
         drop(guard);
         assert!(path.exists());

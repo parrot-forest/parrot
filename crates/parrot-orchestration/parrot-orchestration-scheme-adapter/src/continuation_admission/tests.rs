@@ -145,6 +145,175 @@ async fn memory_file_and_durable_enforce_the_same_contract() {
     check_store(&journal).await;
 }
 
+async fn expire_during_file_sync(create: bool) {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut store = FileSchemeContinuationStore::new(&root);
+    let mut pending = record();
+    let deadline = now_unix_ms() + 750;
+    pending.deadline_unix_ms = Some(deadline);
+    let id = &pending.continuation_id;
+    if !create {
+        store.create(pending.clone()).await.unwrap();
+    }
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = entered.clone();
+    store.before_publish = Some(Arc::new(move || {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        while now_unix_ms() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }));
+    let result = if create {
+        store.create(pending.clone()).await
+    } else {
+        store.resolve(id, 1, completed("2/3")).await.map(|_| ())
+    };
+    assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+    let reopened = FileSchemeContinuationStore::new(&root);
+    let saved = reopened.load(id).await.unwrap();
+    let cancelled = if !create && saved.as_ref() == Some(&pending) {
+        Some(reopened.resolve(id, 1, State::Cancelled).await.unwrap())
+    } else {
+        None
+    };
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(result, Err(Error::Fenced(_))),
+        "late publication create={create}: {result:?}"
+    );
+    assert_eq!(saved, (!create).then_some(pending));
+    assert_eq!(
+        cancelled.map(|r| r.state),
+        (!create).then_some(State::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn file_publication_checks_create_deadline() {
+    expire_during_file_sync(true).await;
+}
+
+#[tokio::test]
+async fn file_publication_checks_completion_deadline_and_allows_cancel() {
+    expire_during_file_sync(false).await;
+}
+
+#[tokio::test]
+async fn file_publication_rejects_replaced_owner() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut store = FileSchemeContinuationStore::new(&root);
+    let pending = record();
+    let id = &pending.continuation_id;
+    store.create(pending.clone()).await.unwrap();
+    let lock = store.path_for(id).with_extension("lock");
+    let replace = lock.clone();
+    store.before_publish = Some(Arc::new(move || {
+        let mut owner: crate::ContinuationLockRecord =
+            serde_json::from_slice(&std::fs::read(&replace).unwrap()).unwrap();
+        owner.token = "next-owner".into();
+        std::fs::write(&replace, serde_json::to_vec(&owner).unwrap()).unwrap();
+    }));
+    let result = store.resolve(id, 1, completed("2/3")).await;
+    let owner: crate::ContinuationLockRecord =
+        serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+    let saved = store.load(id).await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(owner.token, "next-owner");
+    assert!(
+        matches!(result, Err(Error::Fenced(_))),
+        "former owner published: {}",
+        result.is_ok()
+    );
+    assert_eq!(saved, Some(pending));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn file_publication_waiter_yields_and_cannot_commit_after_drop() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = FileSchemeContinuationStore::new(&root);
+    let pending = record();
+    let id = &pending.continuation_id;
+    store.create(pending.clone()).await.unwrap();
+    let owner = store.lock(id).unwrap();
+    let next = store.clone();
+    let task = tokio::spawn(async move { next.resolve("call", 1, completed("2/3")).await });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(owner);
+    let cancelled = store.resolve(id, 1, State::Cancelled).await.unwrap();
+    assert_eq!(store.load(id).await.unwrap(), Some(cancelled));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn file_publication_directory_sync_failure_is_unknown_and_recoverable() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut store = FileSchemeContinuationStore::new(&root);
+    let pending = record();
+    let id = &pending.continuation_id;
+    store.create(pending.clone()).await.unwrap();
+    store.sync_parent = |_| Err(std::io::Error::other("simulated directory sync failure"));
+    assert!(matches!(store.resolve(id, 1, completed("2/3")).await,
+        Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == pending.operation_id));
+    let reopened = FileSchemeContinuationStore::new(&root);
+    let winner = reopened.load(id).await.unwrap().unwrap();
+    assert_eq!(winner.version, 2);
+    assert_eq!(winner.state, completed("2/3"));
+    assert!(matches!(
+        reopened.resolve(id, 1, State::Cancelled).await,
+        Err(Error::Conflict { actual: 2, .. })
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn file_publication_process_exit_releases_guard_and_reclaims_marker() {
+    const ROOT: &str = "PARROT_TEST_CONTINUATION_GUARD_ROOT";
+    const MODE: &str = "PARROT_TEST_CONTINUATION_GUARD_MODE";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let store = FileSchemeContinuationStore::new(root);
+        if std::env::var(MODE).unwrap() == "probe" {
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(store.path_for("call").with_extension("guard"))
+                .unwrap();
+            assert!(matches!(
+                guard.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            std::process::exit(42);
+        }
+        let _owner = store.lock("call").unwrap();
+        std::process::exit(43);
+    }
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store =
+        FileSchemeContinuationStore::new(&root).with_stale_lock_after(std::time::Duration::ZERO);
+    let child = |mode, code| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "continuation_admission::tests::file_publication_process_exit_releases_guard_and_reclaims_marker"])
+            .env(ROOT, &root).env(MODE, mode).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+    };
+    let owner = store.lock("call").unwrap();
+    child("probe", 42);
+    assert!(owner.is_current());
+    drop(owner);
+    child("exit", 43);
+    let marker = store.path_for("call").with_extension("lock");
+    assert!(marker.exists());
+    let replacement = store.lock("call").unwrap();
+    assert!(replacement.is_current());
+    store.write(&record(), &replacement).unwrap();
+    drop(replacement);
+    assert!(!marker.exists());
+    assert_eq!(store.read("call").unwrap().unwrap().state, State::Pending);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn scoped_capability_digest_binds_policy_even_with_unchanged_names() {
     use parrot_orchestration_core::{CapabilityGrant, CapabilityPolicy};
