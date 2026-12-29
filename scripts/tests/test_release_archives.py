@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -23,6 +24,17 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_local_self_dev_dependencies_are_omitted_from_archives(self):
+        # With a version, Cargo looks up the package itself on the registry
+        # before it has been published. A warm index can hide this failure.
+        for name, manifest in archives.MANIFESTS.items():
+            data = tomllib.loads((archives.ROOT / manifest).read_text())
+            for table in [data, *data.get('target', {}).values()]:
+                for alias, dep in table.get('dev-dependencies', {}).items():
+                    if isinstance(dep, dict) and dep.get('package', alias) == name and 'path' in dep:
+                        with self.subTest(package=name, alias=alias):
+                            self.assertNotIn('version', dep)
+
     def test_uncommitted_release_lock_is_not_used_for_packaging(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
