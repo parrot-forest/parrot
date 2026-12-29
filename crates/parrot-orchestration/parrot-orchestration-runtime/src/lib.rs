@@ -11,8 +11,8 @@ extern crate tokio_orchestration as tokio;
 
 mod authority;
 pub use authority::{
-    AuthorityError, CapabilityAuthority, EventWritePolicy, MemoryCapabilityAuthority, PolicyScope,
-    PolicySnapshot,
+    AuthorityError, CapabilityAuthority, EventPolicyDomain, EventWritePolicy,
+    MemoryCapabilityAuthority, PolicyScope, PolicySnapshot,
 };
 mod command_journal;
 mod concurrency;
@@ -1284,6 +1284,11 @@ impl DurableNamespace {
 /// may succeed, but a stale batch with any new event must fail with Conflict.
 #[async_trait]
 pub trait AtomicEventStore: EventStore {
+    /// A protected service may use this store only with a matching authority.
+    fn event_policy_domain(&self) -> Option<EventPolicyDomain<'_>> {
+        None
+    }
+
     /// Serialize this CAS with policy publication, including revocation.
     /// Unsupported stores must not emulate this with a separate lookup.
     async fn append_batch_if_authorized(

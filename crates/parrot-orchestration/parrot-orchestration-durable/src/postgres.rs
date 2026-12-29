@@ -1339,6 +1339,13 @@ impl CheckpointStore for PostgresAtomicDurableStore {
 
 #[async_trait]
 impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableStore {
+    fn event_policy_domain(&self) -> Option<parrot_orchestration_runtime::EventPolicyDomain<'_>> {
+        // Pool clones share the same options object, independent pools do not.
+        Some(parrot_orchestration_runtime::EventPolicyDomain::new(
+            self.pool.options(),
+        ))
+    }
+
     async fn append_batch_if_authorized(
         &self,
         run_id: &str,

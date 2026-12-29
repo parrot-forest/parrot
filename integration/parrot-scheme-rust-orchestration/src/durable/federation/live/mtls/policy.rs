@@ -3,6 +3,7 @@ use parrot_orchestration_durable::postgres::{
     PostgresAtomicDurableStore, PostgresCapabilityAuthority,
 };
 use sqlx::{PgPool, Postgres, Transaction};
+mod domain;
 
 struct Fixture {
     pool: PgPool,
@@ -237,7 +238,7 @@ async fn unsupported_journal_cannot_downgrade_the_transactional_authority() {
     assert!(matches!(result, Err(Error::Fenced(_))));
     assert!(matches!(
         Service::restore(journal, "handoff", f.authority()).await,
-        Err(Error::NotFound(_))
+        Err(Error::Fenced(_))
     ));
 }
 

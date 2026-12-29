@@ -346,6 +346,8 @@ impl SchemeContinuationService {
         id: &str,
         authority: Arc<dyn CapabilityAuthority>,
     ) -> Result<Self, Error> {
+        Self::check_authority(&journal, authority.as_ref())
+            .map_err(|_| Error::Fenced(id.into()))?;
         let route = Route::read(&journal, id)
             .await?
             .ok_or_else(|| Error::NotFound(id.into()))?;

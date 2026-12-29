@@ -81,6 +81,26 @@ impl PolicySnapshot {
     }
 }
 
+/// Opaque, process-local identity borrowed from a shared transactional backend.
+/// Never persist it or compare connection strings as proof of co-location.
+#[derive(Clone, Copy)]
+pub struct EventPolicyDomain<'a>(&'a (dyn std::any::Any + Send + Sync));
+
+impl<'a> EventPolicyDomain<'a> {
+    /// Use the same shared, non-zero-sized backend object on both sides.
+    pub fn new<T: 'static + Send + Sync>(backend: &'a T) -> Self {
+        Self(backend)
+    }
+}
+
+impl PartialEq for EventPolicyDomain<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::mem::size_of_val(self.0) != 0
+            && self.0.type_id() == other.0.type_id()
+            && std::ptr::addr_eq(self.0, other.0)
+    }
+}
+
 #[async_trait]
 pub trait CapabilityAuthority: Send + Sync {
     /// Ok(None) means never provisioned. Lookup failures must return an error.
@@ -89,7 +109,12 @@ pub trait CapabilityAuthority: Send + Sync {
     /// Require the journal to serialize authorized appends with policy changes.
     /// An authority decorator must preserve this requirement.
     fn requires_atomic_event_policy(&self) -> bool {
-        false
+        self.event_policy_domain().is_some()
+    }
+
+    /// Wrappers must forward the underlying authority's identity unchanged.
+    fn event_policy_domain(&self) -> Option<EventPolicyDomain<'_>> {
+        None
     }
 }
 

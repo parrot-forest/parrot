@@ -25,6 +25,7 @@ pub struct SchemeDispatchReceipt {
 
 struct LivePolicy {
     authority: Arc<dyn CapabilityAuthority>,
+    transactional: bool,
     capabilities: CapabilitySet,
     revision: u64,
     scope: PolicyScope,
@@ -42,6 +43,19 @@ pub struct SchemeContinuationService {
 }
 
 impl SchemeContinuationService {
+    fn check_authority(
+        journal: &DurableSchemeContinuationStore,
+        authority: &dyn CapabilityAuthority,
+    ) -> Result<bool, ServiceError> {
+        let domain = journal.events.event_policy_domain();
+        if domain != authority.event_policy_domain()
+            || domain.is_some() != authority.requires_atomic_event_policy()
+        {
+            return Err(ServiceError::Fenced);
+        }
+        Ok(domain.is_some())
+    }
+
     pub fn new(journal: DurableSchemeContinuationStore, expected: Record) -> Result<Self, Error> {
         journal.validate(&expected.continuation_id, &expected)?;
         if expected.admission.is_none()
@@ -69,8 +83,10 @@ impl SchemeContinuationService {
     /// The resource is the procedure name. Operations are read, create,
     /// resolve and cancel under the capability "scheme.continuation".
     /// Trusted host callbacks additionally require dispatch or reconcile.
-    /// A transactional authority requires a compatible atomic journal in
-    /// the same policy domain. Unsupported journals reject protected writes.
+    /// A transactional authority requires an atomic journal with the same
+    /// process-local policy domain. For PostgreSQL, use the journal's
+    /// `capability_authority()` or a clone of its pool. A freshly connected
+    /// pool, even to the same server, has a different identity.
     pub fn with_live_authority(
         mut self,
         authority: Arc<dyn CapabilityAuthority>,
@@ -83,6 +99,8 @@ impl SchemeContinuationService {
             &self.namespace.tenant_id,
         );
         let digest = crate::SchemeContinuationAdmission::digest_capabilities(&capabilities)?;
+        let transactional = Self::check_authority(&self.journal, authority.as_ref())
+            .map_err(|_| Error::Fenced(self.expected.continuation_id.clone()))?;
         if self.live.is_some()
             || revision == 0
             || scope.validate().is_err()
@@ -98,6 +116,7 @@ impl SchemeContinuationService {
         }
         self.live = Some(LivePolicy {
             authority,
+            transactional,
             revision,
             scope,
             capabilities,
@@ -111,27 +130,31 @@ impl SchemeContinuationService {
         check_deadline: bool,
     ) -> Option<EventWritePolicy<'a>> {
         let live = self.live.as_ref()?;
-        live.authority
-            .requires_atomic_event_policy()
-            .then_some(EventWritePolicy {
-                scope: &live.scope,
-                revision: live.revision,
-                capabilities: &live.capabilities,
-                capability: "scheme.continuation",
-                resource: &self.expected.procedure,
-                operations,
-                deadline_unix_ms: if check_deadline {
-                    self.expected.deadline_unix_ms
-                } else {
-                    None
-                },
-            })
+        live.transactional.then_some(EventWritePolicy {
+            scope: &live.scope,
+            revision: live.revision,
+            capabilities: &live.capabilities,
+            capability: "scheme.continuation",
+            resource: &self.expected.procedure,
+            operations,
+            deadline_unix_ms: if check_deadline {
+                self.expected.deadline_unix_ms
+            } else {
+                None
+            },
+        })
     }
 
     async fn authorize(&self, operation: &str) -> Result<(), ServiceError> {
         let Some(live) = &self.live else {
+            if self.journal.events.event_policy_domain().is_some() {
+                return Err(ServiceError::Fenced);
+            }
             return Ok(());
         };
+        if live.transactional != Self::check_authority(&self.journal, live.authority.as_ref())? {
+            return Err(ServiceError::Fenced);
+        }
         let policy =
             tokio::time::timeout(Duration::from_secs(5), live.authority.current(&live.scope))
                 .await

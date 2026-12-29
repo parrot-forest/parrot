@@ -63,12 +63,21 @@ unique application IDs. Run from the repository root.
 cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts live::mtls::policy -- --nocapture
 ```
 
-Use `PostgresCapabilityAuthority` and `PostgresAtomicDurableStore` in the
-same database, schema and policy domain. Never route either one to a stale
-replica. A transactional authority requires the journal to implement
-`AtomicEventStore::append_batch_if_authorized`. A wrapper must preserve the
-authority's `requires_atomic_event_policy` requirement. The raw journal is
-trusted host storage. Expose only the scoped service to clients.
+Build the live reader with `Arc::new(db.capability_authority())` before
+moving the `PostgresAtomicDurableStore` into the journal. For existing code,
+pass a clone of the journal's pool to `PostgresCapabilityAuthority::new`.
+Two independent connection pools are rejected even with the same URL.
+On restart, create a new local pair and call `SchemeContinuationService::restore`.
+Each instance can use its own pair. Keep all sessions on one writable database
+with a fixed trusted search path. Do not switch schemas, shadow policy tables
+or retarget a running pool. An administrative publisher can use a separate
+pool on the same policy history.
+
+The PostgreSQL service requires a live authority even with authenticated TLS.
+The journal implements `AtomicEventStore::append_batch_if_authorized`.
+Wrappers must forward `event_policy_domain()` unchanged on both interfaces
+and preserve `requires_atomic_event_policy()`. The raw journal is trusted
+host storage. Expose only the scoped service to clients.
 
 The service checks permissions before doing work. At commit the database
 rechecks the policy revision, required operations, grant expiry and applicable

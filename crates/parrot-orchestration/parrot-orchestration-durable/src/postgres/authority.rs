@@ -117,8 +117,10 @@ impl PostgresCapabilityAuthority {
 
 #[async_trait]
 impl CapabilityAuthority for PostgresCapabilityAuthority {
-    fn requires_atomic_event_policy(&self) -> bool {
-        true
+    fn event_policy_domain(&self) -> Option<parrot_orchestration_runtime::EventPolicyDomain<'_>> {
+        Some(parrot_orchestration_runtime::EventPolicyDomain::new(
+            self.pool.options(),
+        ))
     }
 
     async fn current(&self, scope: &PolicyScope) -> Result<Option<PolicySnapshot>> {
@@ -130,6 +132,22 @@ impl CapabilityAuthority for PostgresCapabilityAuthority {
 }
 
 impl PostgresAtomicDurableStore {
+    /// Build the live authority paired with this journal. All pooled sessions
+    /// must use one database and a fixed, trusted search path. Administrative
+    /// publication can use a separate pool targeting the same policy history.
+    ///
+    /// ```no_run
+    /// use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
+    /// use parrot_orchestration_runtime::{AtomicEventStore, CapabilityAuthority};
+    /// # fn configure(store: &PostgresAtomicDurableStore) {
+    /// let reader = store.capability_authority();
+    /// assert!(reader.event_policy_domain() == store.event_policy_domain());
+    /// # }
+    /// ```
+    pub fn capability_authority(&self) -> PostgresCapabilityAuthority {
+        PostgresCapabilityAuthority::new(self.pool.clone())
+    }
+
     pub(super) async fn check_event_policy(
         &self,
         tx: &mut Tx<'_>,
