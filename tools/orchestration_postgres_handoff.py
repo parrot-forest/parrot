@@ -44,7 +44,7 @@ def invocation(args, env, exe, role, sockets, remote_owner):
         raise RuntimeError("unexpected remote socket directory")
     sockets.append(sock)
     suffix = "/.s.PGSQL.55433"
-    link = f"{sock}{suffix}:{env['PGHOST']}{suffix}"
+    link = f"{sock}{suffix}:{env['PGHOST']}/.s.PGSQL.{env['PGPORT']}"
     command = ssh(args, "docker", "run", "--rm", "--network", "none", "--read-only",
                   "--user", args.uid, "-i", "--mount", f"type=bind,source={sock},target=/db,readonly",
                   "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
@@ -63,7 +63,7 @@ def agent_binary():
     return Path(exe)
 
 
-def agent_cycle(args, exe, env, root, remote_owner, sockets):
+def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None):
     def command(role):
         return invocation(args, env, exe, role, sockets, remote_owner)
 
@@ -101,16 +101,17 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets):
             if parent.poll() is None:
                 parent.kill()
                 parent.wait()
+    database = promote(env) if promote else {}
     run("recover", "AGENT_RECOVERED 1 2 32 123")
     run("stale", "AGENT_STALE_REJECTED", claim.split(" ", 1)[1] + "\n")
-    if sql(env, 55433, f"select count(*) from agent_test_charges where app='{env[APP]}'") != "1":
+    if sql(env, int(env["PGPORT"]), f"select count(*) from agent_test_charges where app='{env[APP]}'") != "1":
         raise RuntimeError("unexpected Agent billing count after stale delivery")
     return dict(worker="remote" if remote_owner else "local", owner_exit=77,
                 recovery="local" if remote_owner else "remote", stale_rejected=2,
-                bills=1, calls=2, charged_bytes=32, cost_micros=123)
+                bills=1, calls=2, charged_bytes=32, cost_micros=123, **database)
 
 
-def cycle(args, exe, env, root, remote_owner):
+def cycle(args, exe, env, root, remote_owner, promote=None):
     sockets = []
     env = {**env, APP: "parrot-handoff-" + uuid.uuid4().hex}
 
@@ -128,7 +129,7 @@ def cycle(args, exe, env, root, remote_owner):
 
     try:
         if args.case == "agent":
-            return agent_cycle(args, exe, env, root, remote_owner, sockets)
+            return agent_cycle(args, exe, env, root, remote_owner, sockets, promote)
         cmd, child_env = invocation(args, env, exe, "owner", sockets, remote_owner)
         log = root / "owner.log"
         with log.open("wb") as stream, subprocess.Popen(
