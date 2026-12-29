@@ -74,15 +74,15 @@ version = "0.1.0"
 
 [dependencies]
 tokio = {{version = "1", features = ["macros", "rt-multi-thread", "time", "sync"]}}
-parrot-api-derive = "={version}"
+parrot-api-derive = "={derive}"
 """
-LOCAL = """parrot-api = "={version}"
-parrot-actor = "={version}"
-parrot-flume = "={version}"
+LOCAL = """parrot-api = "={api}"
+parrot-actor = "={actor}"
+parrot-flume = "={flume}"
 actix = "0.13"
 futures = "0.3"
 """
-WIRE = """actor-api = {{package="parrot-api", version="={version}", default-features=false}}
+WIRE = """actor-api = {{package="parrot-api", version="={api}", default-features=false}}
 serde = {{version="1", features=["derive"], optional=true}}
 prost = {{version="0.14.4", optional=true}}
 [features]
@@ -122,14 +122,26 @@ def test_command(profile, release):
     return command
 
 
-def candidate_version(registry):
-    """Read the version staged for the candidate parrot packages."""
-    index = registry / "index" / "pa" / "rr" / "parrot-actor"
+def candidate_version(registry, name):
+    if registry is None:
+        return "0.1.0"
+    index = registry / "index" / "pa" / "rr" / name
     entries = [json.loads(line) for line in index.read_bytes().splitlines() if line]
-    versions = [entry["vers"] for entry in entries if not entry.get("yanked")]
+    if any(entry["name"] != name for entry in entries):
+        raise ValueError(f"wrong index identity for {name}")
+    versions = [entry["vers"] for entry in entries if entry.get("yanked", False) is False]
     if len(versions) != 1:
-        raise ValueError(f"expected one candidate parrot-actor version, found {versions}")
+        raise ValueError(f"expected one candidate {name} version, found {versions}")
     return versions[0]
+
+
+def consumer_manifest(registry, wire):
+    versions = dict(derive=candidate_version(registry, "parrot-api-derive"),
+                    api=candidate_version(registry, "parrot-api"))
+    if not wire:
+        versions.update(actor=candidate_version(registry, "parrot-actor"),
+                        flume=candidate_version(registry, "parrot-flume"))
+    return (BASE + (WIRE if wire else LOCAL)).format(**versions)
 
 
 def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks, warm=False):
@@ -139,8 +151,8 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
     tests = folder / "tests"
     tests.mkdir(parents=True)
     manifest = folder / "Cargo.toml"
-    version = candidate_version(registry) if registry else "0.1.0"
-    manifest.write_text(BASE.format(version=version) + (WIRE if wire else LOCAL).format(version=version))
+    expected_manifest = consumer_manifest(registry, wire)
+    manifest.write_text(expected_manifest)
     env = dict(os.environ, CARGO_NET_OFFLINE="true")
     if runtime == "project":
         config = folder / ".cargo"
@@ -193,10 +205,10 @@ def exercise(folder, inputs, wire, registry, profile, *, runtime, release, locks
         names = verify(output, len(required), required)
     else:
         names = verify(output, sum(COUNTS[key] for key in keys), ACTOR_TESTS)
-    manifest_bytes = manifest.read_bytes()
-    if version != "0.1.0":
-        manifest_bytes = manifest_bytes.replace(f"={version}".encode(), b"=0.1.0")
-    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    if manifest.read_bytes() != expected_manifest.encode():
+        raise ValueError("consumer manifest changed during test")
+    # Only candidate pins may vary between phases.
+    manifest_digest = hashlib.sha256(consumer_manifest(None, wire).encode()).hexdigest()
     return dict(manifest=manifest_digest, sources={k:digest(tests/(k+".rs")) for k in keys},
                 lock=digest(lock), tests=names, archives=checksums, command=command,
                 tokio=tokio["version"], runtime=runtime, release=release)

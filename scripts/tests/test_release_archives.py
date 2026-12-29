@@ -15,6 +15,7 @@ import urllib.error
 from unittest.mock import patch
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    import check_legacy_upgrade as legacy
     import check_release_archives as archives
     import publish_crates as release
     import release_native
@@ -24,6 +25,36 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_legacy_consumer_pins_each_staged_version_independently(self):
+        versions = {'parrot-actor': '0.1.3', 'parrot-api': '0.1.4',
+                    'parrot-api-derive': '0.1.5', 'parrot-flume': '0.1.2'}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            index = root / 'index/pa/rr'
+            index.mkdir(parents=True)
+            for name, version in versions.items():
+                (index / name).write_text(json.dumps(dict(name=name, vers=version, yanked=False)))
+            local = tomllib.loads(legacy.consumer_manifest(root, False))['dependencies']
+            for name, version in versions.items():
+                self.assertEqual(local[name], '=' + version)
+            wire = tomllib.loads(legacy.consumer_manifest(root, True))['dependencies']
+            self.assertEqual(wire['actor-api']['version'], '=0.1.4')
+            self.assertNotIn('parrot-flume', wire)
+            baseline = tomllib.loads(legacy.consumer_manifest(None, False))['dependencies']
+            self.assertEqual({baseline[name] for name in versions}, {'=0.1.0'})
+
+    def test_legacy_index_refuses_wrong_or_ambiguous_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            index = root / 'index/pa/rr/parrot-flume'
+            index.parent.mkdir(parents=True)
+            entry = dict(name=index.name, vers='0.1.2', yanked=False)
+            for rows in [[], [dict(entry, yanked=True)], [dict(entry, name='parrot-actor')],
+                         [entry, dict(entry, vers='0.1.3')]]:
+                index.write_text('\n'.join(map(json.dumps, rows)))
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    legacy.candidate_version(root, index.name)
+
     def test_reverse_dev_dependencies_do_not_require_unpublished_packages(self):
         manifests = {name: tomllib.loads((archives.ROOT / path).read_text())
                      for name, path in archives.MANIFESTS.items()}
