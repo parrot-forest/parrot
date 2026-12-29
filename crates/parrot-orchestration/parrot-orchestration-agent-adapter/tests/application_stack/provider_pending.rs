@@ -8,7 +8,7 @@ use parrot_agent_runtime::ProviderNodeAdapter;
 const CHILD: &str = "parent/agent/agent/one";
 const OP: &str = "parent:one";
 
-struct Lost(MockProvider);
+pub(crate) struct Lost(MockProvider);
 
 #[async_trait]
 impl Provider for Lost {
@@ -43,7 +43,7 @@ async fn pending<S: RunJournal + ChildRunStore + 'static>(store: Arc<S>, app: &s
     pending_with_ledger(store.clone(), store, app).await
 }
 
-async fn pending_with_ledger(
+pub(crate) async fn pending_with_ledger(
     store: Arc<dyn RunJournal>,
     ledger: Arc<dyn ChildRunStore>,
     app: &str,
@@ -81,6 +81,15 @@ pub(crate) async fn omitted_journal(
 ) {
     let journal = Arc::new(MemoryStore::default());
     let driver = pending_with_ledger(journal.clone(), first, app).await;
+    check_split_recovery(journal, driver, peer, app).await;
+}
+
+pub(crate) async fn check_split_recovery(
+    journal: Arc<MemoryStore>,
+    driver: Arc<Lost>,
+    peer: Arc<dyn ChildRunStore>,
+    app: &str,
+) {
     let runner = Arc::new(GraphRunner::new(agent_graph()).unwrap());
     let missing = AgentActivity::new(runner.clone()).with_child_run_store(peer.clone());
     for outcome in [
@@ -135,6 +144,39 @@ pub(crate) async fn omitted_journal(
 async fn omitted_journal_memory() {
     let store = Arc::new(MemoryStore::default());
     omitted_journal(store.clone(), store, "shop").await;
+}
+
+async fn legacy_split(prior_default: bool) {
+    let root = std::env::temp_dir().join(format!("legacy-ledger-{}", uuid::Uuid::new_v4()));
+    let journal = Arc::new(MemoryStore::default());
+    let first = Arc::new(FileStore::open(&root).unwrap());
+    let driver = pending_with_ledger(journal.clone(), first, "shop").await;
+    let path = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut old = serde_json::json!({
+        "record": saved["record"], "revision": saved["revision"], "binding": saved["binding"]
+    });
+    if prior_default {
+        old["journal_required"] = false.into();
+    }
+    std::fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let peer = Arc::new(FileStore::open_existing(&root).unwrap());
+    check_split_recovery(journal, driver, peer, "shop").await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_split_file_without_flag() {
+    legacy_split(false).await;
+}
+
+#[tokio::test]
+async fn legacy_split_file_with_old_default() {
+    legacy_split(true).await;
 }
 
 #[tokio::test]

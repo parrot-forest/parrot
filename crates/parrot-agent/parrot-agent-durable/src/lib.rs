@@ -38,6 +38,13 @@ pub enum ChildRunAdmission {
     Existing(ChildRunRecord),
 }
 
+/// The original settlement policy, verified from the pre-upgrade deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildJournalMode {
+    Required,
+    Unjournaled,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChildRunEnvelope {
     record: ChildRunRecord,
@@ -46,6 +53,45 @@ struct ChildRunEnvelope {
     binding: Option<[u8; 32]>,
     #[serde(default)]
     journal_required: bool,
+    // Earlier upgrades wrote false even when the original policy was unknown.
+    #[serde(default)]
+    unjournaled_confirmed: bool,
+}
+
+impl ChildRunEnvelope {
+    fn migrate_mode(
+        &mut self,
+        expected: &ChildRunRecord,
+        binding: Option<[u8; 32]>,
+        revision: u64,
+        mode: ChildJournalMode,
+        local_journal: bool,
+    ) -> Result<bool, StoreError> {
+        if self.revision != revision {
+            return Err(StoreError::VersionConflict {
+                actual: self.revision,
+                expected: revision,
+            });
+        }
+        if &self.record != expected || self.binding != binding {
+            return Err(StoreError::Failure(
+                "child migration snapshot mismatch".into(),
+            ));
+        }
+        let required = mode == ChildJournalMode::Required;
+        if (!required && (self.journal_required || local_journal))
+            || (required && self.unjournaled_confirmed)
+        {
+            return Err(StoreError::Failure("child journal mode conflict".into()));
+        }
+        if self.journal_required || self.unjournaled_confirmed {
+            return Ok(false);
+        }
+        self.revision = next_revision(self.revision)?;
+        self.journal_required = required;
+        self.unjournaled_confirmed = !required;
+        Ok(true)
+    }
 }
 
 struct ChildBinding {
@@ -70,8 +116,8 @@ pub trait ChildRunStore: Send + Sync {
         ))
     }
 
-    /// Read the immutable settlement requirement before using an unjournaled
-    /// report or replay. A backend unable to establish this must fail closed.
+    /// Only a confirmed unjournaled admission permits an ID-only report or
+    /// replay. An ambiguous legacy policy must return true or an error.
     async fn requires_journal(&self, _id: &str) -> Result<bool, StoreError> {
         Err(StoreError::Failure(
             "child settlement mode unavailable".into(),
@@ -877,6 +923,28 @@ impl IdempotencyStore for FileStore {
 }
 
 impl FileStore {
+    /// Administrative migration for one audited legacy child. Stop old
+    /// writers first. Only choose Unjournaled after checking external logs.
+    /// Pass the exact stored binding (None only for an unbound record).
+    /// Returns the revision that supersedes pre-migration writes.
+    pub fn migrate_child_journal_mode(
+        &self,
+        expected: &ChildRunRecord,
+        binding: Option<[u8; 32]>,
+        revision: u64,
+        mode: ChildJournalMode,
+    ) -> Result<u64, StoreError> {
+        let _lock = self.lock()?;
+        let id = &expected.child_run_id;
+        let path = self.path("child-run", id);
+        let mut saved = self.read_child_envelope(&path)?;
+        let local = self.path("run", id).try_exists().map_err(io_error)?;
+        if saved.migrate_mode(expected, binding, revision, mode, local)? {
+            self.write_json(&path, &saved)?;
+        }
+        Ok(saved.revision)
+    }
+
     fn admit_request(
         &self,
         record: ChildRunRecord,
@@ -900,6 +968,7 @@ impl FileStore {
                 revision: 0,
                 binding: Some(binding),
                 journal_required,
+                unjournaled_confirmed: !journal_required,
             },
         )?;
         Ok(ChildRunAdmission::Created(record))
@@ -926,7 +995,9 @@ impl ChildRunStore for FileStore {
 
     async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
         let saved = self.read_child_envelope(&self.path("child-run", id))?;
-        Ok(saved.journal_required || self.path("run", id).try_exists().map_err(io_error)?)
+        Ok(saved.journal_required
+            || !saved.unjournaled_confirmed
+            || self.path("run", id).try_exists().map_err(io_error)?)
     }
 
     async fn read_bound(
@@ -1086,6 +1157,7 @@ impl FileStore {
             revision,
             binding: None,
             journal_required: false,
+            unjournaled_confirmed: false,
         })
     }
 
@@ -1095,21 +1167,22 @@ impl FileStore {
         record: &ChildRunRecord,
         revision: u64,
     ) -> Result<(), StoreError> {
-        let (binding, journal_required) = if path.try_exists().map_err(io_error)? {
-            let original = self.read_child_envelope(path)?;
-            (original.binding, original.journal_required)
-        } else {
-            (None, false)
-        };
-        self.write_json(
-            path,
-            &ChildRunEnvelope {
+        let saved = if path.try_exists().map_err(io_error)? {
+            ChildRunEnvelope {
                 record: record.clone(),
                 revision,
-                binding,
-                journal_required,
-            },
-        )
+                ..self.read_child_envelope(path)?
+            }
+        } else {
+            ChildRunEnvelope {
+                record: record.clone(),
+                revision,
+                binding: None,
+                journal_required: false,
+                unjournaled_confirmed: true,
+            }
+        };
+        self.write_json(path, &saved)
     }
 }
 

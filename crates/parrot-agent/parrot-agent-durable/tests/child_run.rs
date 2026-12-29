@@ -1,5 +1,8 @@
 use parrot_agent_core::AgentValue;
-use parrot_agent_durable::{ChildRunRecord, ChildRunStatus, ChildRunStore, FileStore, MemoryStore};
+use parrot_agent_durable::{
+    ChildJournalMode, ChildRunRecord, ChildRunStatus, ChildRunStore, FileStore, MemoryStore,
+    StoreError,
+};
 
 fn record() -> ChildRunRecord {
     ChildRunRecord {
@@ -120,9 +123,109 @@ async fn file_child_run_reads_legacy_bare_record_format() {
     let bytes = serde_json::to_vec(&legacy).unwrap();
     std::fs::write(directory.path().join("child-run-6c6567616379.json"), bytes).unwrap();
     let store = FileStore::open_existing(directory.path()).unwrap();
-    assert!(!store.requires_journal("legacy").await.unwrap());
-    assert_eq!(store.get("legacy").await.unwrap(), Some(legacy));
+    assert!(store.requires_journal("legacy").await.unwrap());
+    assert_eq!(store.get("legacy").await.unwrap(), Some(legacy.clone()));
     assert_eq!(store.revision("legacy").await.unwrap(), 0);
+    assert_eq!(
+        store
+            .migrate_child_journal_mode(&legacy, None, 0, ChildJournalMode::Unjournaled)
+            .unwrap(),
+        1
+    );
+    assert!(!store.requires_journal("legacy").await.unwrap());
+    assert!(store.read_bound("legacy", [1; 32]).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_mode_file_migration_fences_stale_writers_and_survives_reopen() {
+    use ChildJournalMode::*;
+    for mode in [Required, Unjournaled] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut original = record();
+        original.child_run_id = "legacy".into();
+        let old = serde_json::json!({
+            "record":original, "binding":vec![8u8; 32], "revision":7,
+            "journal_required":false
+        });
+        std::fs::write(
+            directory.path().join("child-run-6c6567616379.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let db = FileStore::open_existing(directory.path()).unwrap();
+        let digest = Some([8; 32]);
+        let mut changed = original.clone();
+        changed.step_id = "different".into();
+        assert!(db
+            .migrate_child_journal_mode(&changed, digest, 7, mode)
+            .is_err());
+        for wrong in [None, Some([9; 32])] {
+            assert!(db
+                .migrate_child_journal_mode(&original, wrong, 7, mode)
+                .is_err());
+        }
+        assert!(db.requires_journal("legacy").await.unwrap());
+        assert_eq!(
+            db.migrate_child_journal_mode(&original, digest, 7, mode)
+                .unwrap(),
+            8
+        );
+        let peer = FileStore::open_existing(directory.path()).unwrap();
+        assert_eq!(
+            peer.migrate_child_journal_mode(&original, digest, 8, mode)
+                .unwrap(),
+            8
+        );
+        let other = if mode == Required {
+            Unjournaled
+        } else {
+            Required
+        };
+        assert!(peer
+            .migrate_child_journal_mode(&original, digest, 8, other)
+            .is_err());
+        assert!(matches!(
+            db.migrate_child_journal_mode(&original, digest, 7, mode),
+            Err(StoreError::VersionConflict {
+                expected: 7,
+                actual: 8
+            })
+        ));
+        assert!(db.update_if_revision(original.clone(), 7).await.is_err());
+        assert_eq!(
+            peer.read_bound("legacy", [8; 32]).await.unwrap(),
+            Some((original.clone(), 8))
+        );
+        assert_eq!(peer.update_if_revision(original, 8).await.unwrap(), 9);
+        assert_eq!(
+            db.requires_journal("legacy").await.unwrap(),
+            mode == Required
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_mode_file_rejects_unjournaled_with_local_history_or_exhausted_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut original = record();
+    original.child_run_id = "legacy".into();
+    let db = FileStore::open_existing(directory.path()).unwrap();
+    for rev in [u64::MAX, 0] {
+        if rev == 0 {
+            std::fs::write(directory.path().join("run-6c6567616379.json"), b"{}").unwrap();
+        }
+        let saved = serde_json::json!({"record":original, "revision":rev});
+        std::fs::write(
+            directory.path().join("child-run-6c6567616379.json"),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        assert!(db
+            .migrate_child_journal_mode(&original, None, rev, ChildJournalMode::Unjournaled)
+            .is_err());
+        assert_eq!(db.revision("legacy").await.unwrap(), rev);
+        assert!(db.requires_journal("legacy").await.unwrap());
+    }
 }
 
 async fn admission_mode(store: &dyn ChildRunStore) {

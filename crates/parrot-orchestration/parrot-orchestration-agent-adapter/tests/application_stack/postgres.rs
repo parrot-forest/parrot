@@ -1,7 +1,7 @@
 use super::*;
 use parrot_agent_durable::{
     postgres::{PgPool, PostgresAgentStore},
-    ChildRunAdmission, JournalStatus, RunJournal,
+    ChildJournalMode, ChildRunAdmission, JournalStatus, RunJournal,
 };
 use parrot_orchestration_core::NodeOutcome;
 
@@ -18,6 +18,53 @@ async fn store(app: &str, tenant: &str) -> Arc<PostgresAgentStore> {
 }
 
 use super::agent_receipt::context;
+
+#[cfg(feature = "receipt-http")]
+async fn legacy_split(prior_default: bool) {
+    use super::agent_receipt::provider_pending::{check_split_recovery, pending_with_ledger};
+    let app = uuid::Uuid::new_v4().to_string();
+    let journal = Arc::new(MemoryStore::default());
+    let driver = pending_with_ledger(journal.clone(), store(&app, "merchant").await, &app).await;
+    let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "create temporary table parrot_agent_children as
+         select application_id,runtime_id,tenant_id,child_id,binding,revision,record
+         from parrot_agent_children where application_id=$1",
+    )
+    .bind(&app)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("alter table pg_temp.parrot_agent_children add primary key(application_id,runtime_id,tenant_id,child_id)")
+        .execute(&pool).await.unwrap();
+    if prior_default {
+        sqlx::query("alter table pg_temp.parrot_agent_children add column journal_required boolean not null default false")
+            .execute(&pool).await.unwrap();
+    }
+    let peer = Arc::new(PostgresAgentStore::new(pool, &app, "runtime", "merchant").unwrap());
+    peer.migrate().await.unwrap();
+    peer.migrate().await.unwrap();
+    check_split_recovery(journal, driver, peer, &app).await;
+}
+
+#[cfg(feature = "receipt-http")]
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn legacy_split_postgres_without_flag() {
+    legacy_split(false).await;
+}
+
+#[cfg(feature = "receipt-http")]
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn legacy_split_postgres_with_old_default() {
+    legacy_split(true).await;
+}
 
 #[tokio::test]
 #[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
@@ -55,7 +102,7 @@ async fn journal_admission_migration_keeps_old_records_and_detects_local_history
         db.read_bound("child", [9; 32]).await.unwrap(),
         Some((child(), 7))
     );
-    assert!(!db.requires_journal("child").await.unwrap());
+    assert!(db.requires_journal("child").await.unwrap());
     let mut legacy = parrot_agent_durable::Journal::create(
         agent_graph(),
         "child".into(),
@@ -64,6 +111,10 @@ async fn journal_admission_migration_keeps_old_records_and_detects_local_history
     .unwrap();
     db.commit(&mut legacy).await.unwrap();
     assert!(db.requires_journal("child").await.unwrap());
+    assert!(db
+        .migrate_child_journal_mode(&child(), Some([9; 32]), 7, ChildJournalMode::Unjournaled)
+        .await
+        .is_err());
     let foreign = PostgresAgentStore::new(pool.clone(), &app, "runtime", "other").unwrap();
     foreign.admit_bound(child(), [9; 32]).await.unwrap();
     assert!(!foreign.requires_journal("child").await.unwrap());
@@ -72,6 +123,87 @@ async fn journal_admission_migration_keeps_old_records_and_detects_local_history
     current.migrate().await.unwrap();
     assert!(current.requires_journal("child").await.unwrap());
     assert_eq!(db.revision("child").await.unwrap(), 7);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn legacy_mode_postgres_migration_fences_concurrent_classification() {
+    use ChildJournalMode::*;
+    let app = uuid::Uuid::new_v4().to_string();
+    let db = store(&app, "merchant").await;
+    let peer = store(&app, "merchant").await;
+    let foreign = store(&app, "other").await;
+    let pool = PgPool::connect(&std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let original = child();
+    let digest = Some([6; 32]);
+    sqlx::query(
+        "insert into parrot_agent_children
+        (application_id,runtime_id,tenant_id,child_id,binding,revision,record)
+        values ($1,'runtime','merchant','child',$2,7,$3)",
+    )
+    .bind(&app)
+    .bind([6u8; 32].as_slice())
+    .bind(serde_json::to_vec(&original).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(db.requires_journal("child").await.unwrap());
+    assert!(foreign
+        .migrate_child_journal_mode(&original, digest, 7, Unjournaled)
+        .await
+        .is_err());
+    assert!(db
+        .migrate_child_journal_mode(&original, None, 7, Unjournaled)
+        .await
+        .is_err());
+    let mut wrong = original.clone();
+    wrong.step_id = "different".into();
+    assert!(db
+        .migrate_child_journal_mode(&wrong, digest, 7, Required)
+        .await
+        .is_err());
+    let (yes, no) = tokio::join!(
+        db.migrate_child_journal_mode(&original, digest, 7, Required),
+        peer.migrate_child_journal_mode(&original, digest, 7, Unjournaled),
+    );
+    let (winner, loser) = match (yes, no) {
+        (
+            Ok(8),
+            Err(StoreError::VersionConflict {
+                expected: 7,
+                actual: 8,
+            }),
+        ) => (Required, Unjournaled),
+        (
+            Err(StoreError::VersionConflict {
+                expected: 7,
+                actual: 8,
+            }),
+            Ok(8),
+        ) => (Unjournaled, Required),
+        outcome => panic!("unexpected concurrent migration outcomes: {outcome:?}"),
+    };
+    assert_eq!(
+        db.requires_journal("child").await.unwrap(),
+        winner == Required
+    );
+    assert_eq!(
+        db.migrate_child_journal_mode(&original, digest, 8, winner)
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(peer
+        .migrate_child_journal_mode(&original, digest, 8, loser)
+        .await
+        .is_err());
+    assert!(db.update_if_revision(original.clone(), 7).await.is_err());
+    assert_eq!(
+        peer.read_bound("child", [6; 32]).await.unwrap(),
+        Some((original, 8))
+    );
 }
 
 #[cfg(feature = "receipt-http")]

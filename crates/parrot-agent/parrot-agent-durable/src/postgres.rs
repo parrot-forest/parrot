@@ -12,6 +12,7 @@ create table if not exists parrot_agent_children (
     primary key(application_id,runtime_id,tenant_id,child_id)
 );
 alter table parrot_agent_children add column if not exists journal_required boolean not null default false;
+alter table parrot_agent_children add column if not exists unjournaled_confirmed boolean not null default false;
 create table if not exists parrot_agent_journals (
     application_id text not null, runtime_id text not null, tenant_id text not null,
     run_id text not null, revision bigint not null check (revision>0), journal bytea not null,
@@ -119,6 +120,79 @@ impl PostgresAgentStore {
         finish(tx, "agent schema").await
     }
 
+    /// Classify one audited legacy record in this store's namespace.
+    /// Stop old writers and check external logs before choosing Unjournaled.
+    /// A successful change fences earlier writers with a new revision.
+    pub async fn migrate_child_journal_mode(
+        &self,
+        expected: &ChildRunRecord,
+        binding: Option<[u8; 32]>,
+        revision: u64,
+        mode: ChildJournalMode,
+    ) -> Result<u64, StoreError> {
+        let id = &expected.child_run_id;
+        valid_id(id)?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let (body, digest, current, required, confirmed): (Vec<u8>, Option<Vec<u8>>, i64, bool, bool) =
+            sqlx::query_as(
+                "select record,binding,revision,journal_required,unjournaled_confirmed
+                 from parrot_agent_children
+                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and child_id=$4 for update",
+            )
+            .bind(&self.application)
+            .bind(&self.runtime)
+            .bind(&self.tenant)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+        let mut saved = ChildRunEnvelope {
+            record: child(&body, id)?,
+            binding: digest
+                .map(|d| d.try_into().map_err(|_| invalid()))
+                .transpose()?,
+            revision: u64::try_from(current).map_err(|_| invalid())?,
+            journal_required: required,
+            unjournaled_confirmed: confirmed,
+        };
+        // Journal commits acquire the child row first. Read again after
+        // acquiring it to include a concurrent writer that just committed.
+        let local: bool = sqlx::query_scalar(
+            "select exists(select from parrot_agent_journals
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4)",
+        )
+        .bind(&self.application)
+        .bind(&self.runtime)
+        .bind(&self.tenant)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if saved.migrate_mode(expected, binding, revision, mode, local)? {
+            let updated = sqlx::query(
+                "update parrot_agent_children set journal_required=$5,unjournaled_confirmed=$6,revision=$7
+                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and child_id=$4 and revision=$8",
+            )
+            .bind(&self.application)
+            .bind(&self.runtime)
+            .bind(&self.tenant)
+            .bind(id)
+            .bind(saved.journal_required)
+            .bind(saved.unjournaled_confirmed)
+            .bind(i64::try_from(saved.revision).map_err(|_| invalid())?)
+            .bind(current)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(invalid());
+            }
+        }
+        finish(tx, id).await?;
+        Ok(saved.revision)
+    }
+
     fn scope(&self, app: &str, runtime: &str, tenant: &str) -> Result<(), StoreError> {
         if self.application != app || self.runtime != runtime || self.tenant != tenant {
             return Err(StoreError::Failure("agent namespace mismatch".into()));
@@ -140,8 +214,8 @@ impl PostgresAgentStore {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let created = sqlx::query(
             "insert into parrot_agent_children
-          (application_id,runtime_id,tenant_id,child_id,binding,revision,record,journal_required)
-          values($1,$2,$3,$4,$5,0,$6,$7) on conflict do nothing",
+          (application_id,runtime_id,tenant_id,child_id,binding,revision,record,journal_required,unjournaled_confirmed)
+          values($1,$2,$3,$4,$5,0,$6,$7,not $7) on conflict do nothing",
         )
         .bind(&self.application)
         .bind(&self.runtime)
@@ -270,7 +344,7 @@ impl ChildRunStore for PostgresAgentStore {
     async fn requires_journal(&self, id: &str) -> Result<bool, StoreError> {
         valid_id(id)?;
         sqlx::query_scalar(
-            "select journal_required or exists(
+            "select journal_required or not unjournaled_confirmed or exists(
                 select from parrot_agent_journals
                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4)
              from parrot_agent_children
