@@ -1,5 +1,5 @@
 use super::{now_unix_ms, SchemeProjection};
-use parrot_orchestration_core::{BudgetSnapshot, CapabilitySet, TraceContext};
+use parrot_orchestration_core::{BudgetSnapshot, CapabilitySet, OrchestrationEvent, TraceContext};
 use parrot_orchestration_runtime::{
     ActiveNodeOutcome, CheckpointStatus, CommandEnvelope, ControlPlaneError, InlineRuntime,
     OrchestrationControlPlane, RunCommand, RunRequest, RunStatus,
@@ -126,6 +126,27 @@ impl SchemeControl {
         format!("scheme-{:x}", hash.finalize())
     }
 
+    pub(super) async fn event_page(
+        &self,
+        tenant: &str,
+        run: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<OrchestrationEvent>> {
+        let events = self
+            .plane
+            .events(tenant, run, cursor, limit)
+            .await
+            .map_err(map_error)?;
+        if events.iter().any(|e| e.run_id != run) {
+            return Err(Error::Denied);
+        }
+        if events.len() > limit {
+            return Err(Error::Integrity);
+        }
+        Ok(events)
+    }
+
     pub(super) async fn invoke(
         &self,
         ctx: Context,
@@ -200,24 +221,10 @@ impl SchemeControl {
                     return Err(Error::Limit);
                 }
                 let events = self
-                    .plane
-                    .events(tenant, &run, cursor, limit as usize)
-                    .await
-                    .map_err(map_error)?;
-                let mut page = Vec::new();
-                for event in events {
-                    if event.run_id != run {
-                        return Err(Error::Denied);
-                    }
-                    page.push(Datum::List(
-                        vec![
-                            Datum::String(event.event_id),
-                            Datum::String(format!("{:?}", event.kind)),
-                        ],
-                        None,
-                    ));
-                }
-                return Ok(Datum::List(page, None));
+                    .event_page(tenant, &run, cursor, limit as usize)
+                    .await?;
+                ctx.remaining()?;
+                return Ok(project_events(events));
             }
             (Inspect | Events, _) => return Err(Error::InvalidValue),
             _ => {}
@@ -292,6 +299,24 @@ impl SchemeControl {
         }
         Ok(status_value(result.status))
     }
+}
+
+pub(super) fn project_events(events: Vec<OrchestrationEvent>) -> Datum {
+    Datum::List(
+        events
+            .into_iter()
+            .map(|event| {
+                Datum::List(
+                    vec![
+                        Datum::String(event.event_id),
+                        Datum::String(format!("{:?}", event.kind)),
+                    ],
+                    None,
+                )
+            })
+            .collect(),
+        None,
+    )
 }
 
 pub(super) fn identifier(value: &Datum) -> Result<&str> {

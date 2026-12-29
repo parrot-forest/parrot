@@ -37,12 +37,14 @@ mod graph;
 #[cfg(feature = "native")]
 pub mod native;
 mod schema;
+mod subscription;
 pub use continuation_admission::{
     commit_continuation, replay_stored_continuation, SchemeContinuationAdmission,
 };
 pub use control::{SchemeControl, SchemeOperation};
 pub use graph::SchemeGraphHost;
 pub use schema::SchemeSchema;
+pub use subscription::{SchemeEventSubscription, SubscriptionOperation};
 mod durable_continuation;
 #[cfg(feature = "durable-service")]
 pub use durable_continuation::service::SchemeContinuationService;

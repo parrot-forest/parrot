@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod registration;
 mod remote;
+mod subscription;
 
 struct AgentStep(Arc<AtomicUsize>);
 

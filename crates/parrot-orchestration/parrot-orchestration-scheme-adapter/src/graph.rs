@@ -281,34 +281,43 @@ impl SchemeGraphHost {
             move |ctx, value| {
                 let host = host.clone();
                 async move {
-                    host.check(&ctx)?;
-                    let [name, version, args @ ..] = list(&value)? else {
-                        return Err(Error::InvalidValue);
-                    };
-                    let key = (identifier(name)?.to_owned(), natural(version)?);
-                    if !host
-                        .deployments
-                        .lock()
-                        .map_err(|_| Error::Denied)?
-                        .contains_key(&key)
-                    {
-                        host.refresh().await?;
-                        host.check(&ctx)?;
-                    }
-                    let control = host
-                        .deployments
-                        .lock()
-                        .map_err(|_| Error::Denied)?
-                        .get(&key)
-                        .ok_or(Error::Denied)?
-                        .control
-                        .clone();
+                    let (control, args) = host.resolve(&ctx, &value).await?;
                     control
                         .invoke(ctx, op, Datum::List(args.to_vec(), None))
                         .await
                 }
             },
         )
+    }
+
+    pub(super) async fn resolve<'a>(
+        &self,
+        ctx: &Context,
+        value: &'a Datum,
+    ) -> Result<(Arc<SchemeControl>, &'a [Datum])> {
+        self.check(ctx)?;
+        let [name, version, args @ ..] = list(value)? else {
+            return Err(Error::InvalidValue);
+        };
+        let key = (identifier(name)?.to_owned(), natural(version)?);
+        if !self
+            .deployments
+            .lock()
+            .map_err(|_| Error::Denied)?
+            .contains_key(&key)
+        {
+            self.refresh().await?;
+            self.check(ctx)?;
+        }
+        let control = self
+            .deployments
+            .lock()
+            .map_err(|_| Error::Denied)?
+            .get(&key)
+            .ok_or(Error::Denied)?
+            .control
+            .clone();
+        Ok((control, args))
     }
 
     fn check(&self, ctx: &Context) -> Result<()> {
