@@ -26,7 +26,7 @@ impl DurableServiceTransport for Intercept {
             (
                 Fault::LoseAck | Fault::Revoke(_),
                 DurableServiceOperation::EventAppendBatchIf { run_id, .. },
-            ) => run_id.starts_with("scheme-route:"),
+            ) => run_id.starts_with("scheme-route:") || run_id.starts_with("scheme-dispatch:"),
             _ => false,
         };
         let reply = self.transport.call(request).await?;
@@ -58,6 +58,89 @@ impl DurableServiceTransport for Intercept {
         }
         Ok(reply)
     }
+}
+
+#[tokio::test]
+async fn dispatch_once_lost_claim_ack_and_revocation_do_not_authorize_a_callback() {
+    for revoke in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut server, endpoint) = spawn(&root).await;
+        let store = client(TcpDurableServiceTransport::new(endpoint.clone()));
+        let (_, record, authority) = dispatch_route(&store).await;
+        let triggered = Arc::new(AtomicBool::new(false));
+        let interrupted = client(Intercept {
+            transport: TcpDurableServiceTransport::new(endpoint),
+            fault: if revoke {
+                Fault::Revoke(authority.clone())
+            } else {
+                Fault::LoseAck
+            },
+            triggered: triggered.clone(),
+        });
+        let service = Service::restore(interrupted, "handoff", authority.clone())
+            .await
+            .unwrap();
+        let submit = |_: Record, _: Duration| async { panic!("unconfirmed claim dispatched") };
+        let result = service.dispatch_once(submit).await;
+        assert!(triggered.load(Ordering::SeqCst));
+        if revoke {
+            assert!(
+                matches!(result, Err(Error::OutcomeUnknown { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Unknown { .. })), "{result:?}");
+        }
+        assert_eq!(store.load("handoff").await.unwrap(), Some(record));
+        server.kill().await.unwrap();
+        let (mut next, endpoint) = spawn(&root).await;
+        let store = client(TcpDurableServiceTransport::new(endpoint));
+        let restored = Service::restore(store, "handoff", authority).await;
+        if revoke {
+            assert!(matches!(restored, Err(Error::Fenced(_))));
+        } else {
+            assert!(matches!(
+                restored.unwrap().dispatch_once(submit).await,
+                Err(Error::OutcomeUnknown { .. })
+            ));
+        }
+        next.kill().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dispatch_once_cannot_overwrite_cancellation_or_retry_in_a_new_generation() {
+    let store = local();
+    let (service, mut record, authority) = dispatch_route(&store).await;
+    let result = service
+        .dispatch_once(|_, _| async {
+            store.resolve("handoff", 1, State::Cancelled).await.unwrap();
+            Ok(complete())
+        })
+        .await;
+    assert!(matches!(result, Err(Error::OutcomeUnknown { .. })));
+    assert_eq!(
+        store.load("handoff").await.unwrap().unwrap().state,
+        State::Cancelled
+    );
+    record.continuation_id = "new-wait".into();
+    record.generation += 1;
+    let mut policy = policy();
+    policy.grants[0].operations.insert("dispatch".into());
+    let next = Service::provision(
+        store.clone(),
+        record.clone(),
+        authority,
+        1,
+        CapabilitySet::scoped(policy).unwrap(),
+    )
+    .await
+    .unwrap();
+    store.create(record.clone()).await.unwrap();
+    assert!(
+        matches!(next.dispatch_once(|_, _| async { panic!("duplicate") }).await,
+        Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == record.operation_id)
+    );
 }
 
 #[tokio::test]

@@ -69,6 +69,83 @@ impl Route {
 }
 
 impl SchemeContinuationService {
+    /// Execute one host-side business callback for a provisioned operation.
+    /// All contenders must use the same durable store and this entry point.
+    /// A claim is never recycled, even after a crash before the callback.
+    /// Reconcile an uncertain claim with the external ledger by operation id.
+    /// The callback must pass that id to the downstream service for deduplication.
+    pub async fn dispatch_once<F, Fut>(&self, submit: F) -> Result<Record, Error>
+    where
+        F: FnOnce(Record, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<State, Error>>,
+    {
+        let id = &self.expected.continuation_id;
+        let fenced = || Error::Fenced(id.clone());
+        let unknown = || Error::OutcomeUnknown {
+            operation_id: self.expected.operation_id.clone(),
+            reason: "continuation dispatch requires ledger reconciliation".into(),
+        };
+        let live = self.live.as_ref().ok_or_else(fenced)?;
+        self.authorize("read").await.map_err(|_| fenced())?;
+        let route = Route::read(&self.journal, id).await?.ok_or_else(fenced)?;
+        if route.pending != self.expected
+            || route.revision != live.revision
+            || route.capabilities != live.capabilities
+        {
+            return Err(fenced());
+        }
+        let check = || async {
+            self.authorize("read").await.map_err(|_| fenced())?;
+            let current = self.journal.load(id).await?.ok_or_else(fenced)?;
+            self.authorize("resolve").await.map_err(|_| fenced())?;
+            self.authorize("dispatch").await.map_err(|_| fenced())?;
+            let remaining = current.authorize_dispatch(&self.expected)?;
+            Ok::<_, Error>((current, remaining))
+        };
+        check().await?;
+        // VM replacement must not reset the original operation's claim.
+        let identity = serde_json::to_string(&(&self.journal.scope, &self.expected.operation_id))
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let stream = format!("scheme-dispatch:v1:{}", crate::hash_id(&identity));
+        let claim = OrchestrationEvent {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            run_id: stream.clone(),
+            step_id: Some(self.expected.step_id.clone()),
+            node_id: Some(self.expected.node_id.clone()),
+            kind: EventKind::CommandClaimed,
+            payload: Some(OrchestrationValue::Text(Route::stream(&self.journal, id)?)),
+        };
+        match self
+            .journal
+            .events
+            .append_batch_if(&stream, 0, vec![claim])
+            .await
+        {
+            Ok(()) => (),
+            Err(DurableError::Conflict) => return Err(unknown()),
+            Err(error) => return Err(super::super::map_error(id, error)),
+        }
+        // Never turn a lost claim acknowledgement into another permit.
+        let (pending, remaining) = check().await.map_err(|_| unknown())?;
+        let state = tokio::time::timeout(remaining, async {
+            submit(pending.clone(), remaining).await
+        })
+        .await
+        .map_err(|_| unknown())?
+        .map_err(|_| unknown())?;
+        if matches!(state, State::Pending | State::Cancelled) {
+            return Err(unknown());
+        }
+        check().await.map_err(|_| unknown())?;
+        let result = crate::commit_continuation(&self.journal, &pending, state)
+            .await
+            .map_err(|_| unknown())?;
+        self.authorize("dispatch").await.map_err(|_| unknown())?;
+        self.authorize("resolve").await.map_err(|_| unknown())?;
+        self.authorize("read").await.map_err(|_| unknown())?;
+        Ok(result)
+    }
+
     /// Persist the immutable route before exposing its continuation RPC.
     /// This does not dispatch work. Retry an uncertain registration with the
     /// exact same record, or restore it using the trusted scope and id.
