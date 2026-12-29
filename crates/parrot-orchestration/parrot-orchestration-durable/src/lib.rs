@@ -82,6 +82,69 @@ pub struct FileAtomicDurableStore {
 }
 
 impl FileAtomicDurableStore {
+    // Direct enqueues do not carry a run ID. Existing records in older
+    // checkpoint aggregates are still discoverable by outbox ID.
+    const DIRECT: &'static str = "service-outbox";
+
+    async fn lock_effects(&self) -> Result<FileLockGuard, DurableError> {
+        self.store
+            .acquire_file_lock("atomic-outbox", "namespace")
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn effect_owner(&self, id: &str) -> Result<Option<(String, OutboxRecord)>, DurableError> {
+        let mut found = None;
+        self.scan_effects(|owner, effect| {
+            if effect.outbox_id == id {
+                found = Some((owner.into(), effect));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(found)
+    }
+
+    // One pass per batch. Legacy ambiguous IDs must not reach a dispatcher.
+    async fn scan_effects(
+        &self,
+        mut visit: impl FnMut(&str, OutboxRecord) -> Result<(), DurableError> + Send,
+    ) -> Result<(), DurableError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for path in self
+            .store
+            .read_dir_files("atomic")
+            .await
+            .map_err(DurableError::from)?
+        {
+            let Some(row) = self
+                .store
+                .read::<FileAtomicRecord>(&path)
+                .await
+                .map_err(DurableError::from)?
+            else {
+                continue;
+            };
+            if row.effects.is_empty() {
+                continue;
+            }
+            let owner = row
+                .checkpoint
+                .as_ref()
+                .map_or(Self::DIRECT, |cp| cp.run_id.as_str());
+            if self.store.path("atomic", owner) != path {
+                return Err(DurableError::Conflict);
+            }
+            for (id, effect) in row.effects {
+                if effect.outbox_id != id || !seen.insert(id) {
+                    return Err(DurableError::Conflict);
+                }
+                visit(owner, effect)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
@@ -361,6 +424,12 @@ impl AtomicDurableStore for FileAtomicDurableStore {
             .await
             .map_err(|error| DurableError::Store(error.to_string()))?;
         let run_id = request.checkpoint.run_id.clone();
+        // Always reserve the outbox namespace before taking the run lock.
+        let _effects = if request.effects.is_empty() {
+            None
+        } else {
+            Some(self.lock_effects().await?)
+        };
         let _file_guard = self
             .store
             .acquire_file_lock("atomic", &run_id)
@@ -412,23 +481,24 @@ impl AtomicDurableStore for FileAtomicDurableStore {
         if record.events.len() as u64 != request.expected_event_sequence && !new_events.is_empty() {
             return Err(DurableError::Conflict);
         }
-        for effect in &request.effects {
-            if let Some(existing) = record.effects.get(&effect.outbox_id) {
-                if existing.tenant_id != effect.tenant_id
-                    || existing.payload != effect.payload
-                    || existing.operation_id != effect.operation_id
-                {
-                    return Err(DurableError::Conflict);
-                }
-            }
-        }
         record.checkpoint = Some(request.checkpoint);
         record.events.extend(new_events);
-        for effect in request.effects {
-            record
+        if !request.effects.is_empty() {
+            let mut added: BTreeMap<_, _> = request
                 .effects
-                .entry(effect.outbox_id.clone())
-                .or_insert(effect);
+                .into_iter()
+                .map(|effect| (effect.outbox_id.clone(), effect))
+                .collect();
+            self.scan_effects(|_, existing| {
+                if let Some(candidate) = added.remove(&existing.outbox_id) {
+                    if !existing.same_effect(&candidate) {
+                        return Err(DurableError::Conflict);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            record.effects.append(&mut added);
         }
         self.store
             .write(&self.store.path("atomic", &run_id), &record)
@@ -658,41 +728,24 @@ impl OutboxStore for FileAtomicDurableStore {
     async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store.ensure_root().await.map_err(DurableError::from)?;
-        let mut run_id = None;
-        for path in self
-            .store
-            .read_dir_files("atomic")
-            .await
-            .map_err(DurableError::from)?
-        {
-            let Some(existing) = self
-                .store
-                .read::<FileAtomicRecord>(&path)
-                .await
-                .map_err(DurableError::from)?
-            else {
-                continue;
+        let _effects = self.lock_effects().await?;
+        if let Some((_, existing)) = self.effect_owner(&record.outbox_id).await? {
+            return if existing.same_effect(&record) {
+                Ok(())
+            } else {
+                Err(DurableError::Conflict)
             };
-            if let Some(effect) = existing.effects.get(&record.outbox_id) {
-                if effect.payload != record.payload || effect.operation_id != record.operation_id {
-                    return Err(DurableError::Conflict);
-                }
-                return Ok(());
-            }
-            if run_id.is_none() && existing.checkpoint.is_some() {
-                run_id = existing.checkpoint.map(|checkpoint| checkpoint.run_id);
-            }
         }
-        let run_id = run_id.unwrap_or_else(|| "service-outbox".into());
+        let run_id = Self::DIRECT;
         let _file_guard = self
             .store
-            .acquire_file_lock("atomic", &run_id)
+            .acquire_file_lock("atomic", run_id)
             .await
             .map_err(DurableError::from)?;
-        let mut current = self.load_record(&run_id).await?;
+        let mut current = self.load_record(run_id).await?;
         current.effects.insert(record.outbox_id.clone(), record);
         self.store
-            .write(&self.store.path("atomic", &run_id), &current)
+            .write(&self.store.path("atomic", run_id), &current)
             .await
             .map_err(DurableError::from)
     }
@@ -706,31 +759,13 @@ impl OutboxStore for FileAtomicDurableStore {
             return Ok(Vec::new());
         }
         let mut pending = Vec::new();
-        for path in self
-            .store
-            .read_dir_files("atomic")
-            .await
-            .map_err(DurableError::from)?
-        {
-            let Some(record) = self
-                .store
-                .read::<FileAtomicRecord>(&path)
-                .await
-                .map_err(DurableError::from)?
-            else {
-                continue;
-            };
-            pending.extend(
-                record
-                    .effects
-                    .into_values()
-                    .filter(|effect| effect.tenant_id == tenant_id && !effect.delivered),
-            );
-            if pending.len() >= limit {
-                break;
+        self.scan_effects(|_, effect| {
+            if pending.len() < limit && effect.tenant_id == tenant_id && !effect.delivered {
+                pending.push(effect);
             }
-        }
-        pending.truncate(limit);
+            Ok(())
+        })
+        .await?;
         Ok(pending)
     }
 
@@ -759,31 +794,29 @@ impl FileAtomicDurableStore {
         F: FnOnce(&mut OutboxRecord) -> Result<(), DurableError>,
     {
         let _guard = self.store.lock.lock().await;
-        for path in self
+        let _effects = self.lock_effects().await?;
+        let (run, original) = self
+            .effect_owner(outbox_id)
+            .await?
+            .ok_or(DurableError::Conflict)?;
+        let _file_guard = self
             .store
-            .read_dir_files("atomic")
+            .acquire_file_lock("atomic", &run)
             .await
-            .map_err(DurableError::from)?
-        {
-            let Some(mut record) = self
-                .store
-                .read::<FileAtomicRecord>(&path)
-                .await
-                .map_err(DurableError::from)?
-            else {
-                continue;
-            };
-            let Some(effect) = record.effects.get_mut(outbox_id) else {
-                continue;
-            };
-            mutator(effect)?;
-            self.store
-                .write(&path, &record)
-                .await
-                .map_err(DurableError::from)?;
-            return Ok(());
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(&run).await?;
+        let effect = record
+            .effects
+            .get_mut(outbox_id)
+            .ok_or(DurableError::Conflict)?;
+        if !effect.same_effect(&original) {
+            return Err(DurableError::Conflict);
         }
-        Err(DurableError::Conflict)
+        mutator(effect)?;
+        self.store
+            .write(&self.store.path("atomic", &run), &record)
+            .await
+            .map_err(DurableError::from)
     }
 }
 
@@ -939,7 +972,11 @@ impl FileStore {
         };
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_file() {
+            // A crash may leave a complete JSON document in an unpublished
+            // .json.tmp-* file. Never infer commitment from parseability.
+            if entry.path().extension().is_some_and(|ext| ext == "json")
+                && entry.file_type().await?.is_file()
+            {
                 paths.push(entry.path());
             }
         }
@@ -2872,7 +2909,7 @@ impl OutboxStore for FileOutboxStore {
             .await
             .map_err(DurableError::from)?
         {
-            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+            if !existing.same_effect(&record) {
                 return Err(DurableError::Conflict);
             }
             return Ok(());
@@ -2889,27 +2926,25 @@ impl OutboxStore for FileOutboxStore {
         limit: usize,
     ) -> Result<Vec<OutboxRecord>, DurableError> {
         self.store.ensure_root().await.map_err(DurableError::from)?;
-        let dir = self.store.root.join("outbox");
-        let mut entries = match tokio::fs::read_dir(dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(DurableError::Store(error.to_string())),
-        };
         let mut records = Vec::new();
-        while let Some(entry) = entries
-            .next_entry()
+        for path in self
+            .store
+            .read_dir_files("outbox")
             .await
-            .map_err(|error| DurableError::Store(error.to_string()))?
+            .map_err(DurableError::from)?
         {
             if records.len() >= limit {
                 break;
             }
             if let Some(record) = self
                 .store
-                .read::<OutboxRecord>(&entry.path())
+                .read::<OutboxRecord>(&path)
                 .await
                 .map_err(DurableError::from)?
             {
+                if self.store.path("outbox", &record.outbox_id) != path {
+                    return Err(DurableError::Conflict);
+                }
                 if record.tenant_id == tenant_id && !record.delivered {
                     records.push(record);
                 }
@@ -3783,6 +3818,163 @@ mod tests {
             .unwrap();
         assert!(second.fencing_token > first.fencing_token);
         assert_eq!(first.fencing_token, 1);
+    }
+
+    #[tokio::test]
+    async fn outbox_deduplication_cannot_cross_tenants() {
+        async fn check(store: impl OutboxStore) {
+            let row = sample_effect();
+            store.enqueue(row.clone()).await.unwrap();
+            store.ack(&row.outbox_id).await.unwrap();
+            store.enqueue(row.clone()).await.unwrap();
+            assert!(store.pending("shop", 1).await.unwrap().is_empty());
+            let other = OutboxRecord {
+                tenant_id: "other".into(),
+                ..row
+            };
+            assert!(matches!(
+                store.enqueue(other).await,
+                Err(DurableError::Conflict)
+            ));
+        }
+        let root = tempdir().unwrap();
+        check(FileAtomicDurableStore::new(root.path())).await;
+        check(FileOutboxStore::new(root.path())).await;
+        check(parrot_orchestration_runtime::MemoryAtomicDurableStore::default()).await;
+        check(parrot_orchestration_runtime::MemoryOutboxStore::default()).await;
+    }
+
+    fn sample_effect() -> OutboxRecord {
+        OutboxRecord {
+            outbox_id: "order".into(),
+            tenant_id: "shop".into(),
+            operation_id: "settle".into(),
+            payload: OrchestrationValue::text("paid"),
+            attempts: 0,
+            delivered: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_never_dispatches_synced_but_unpublished_files() {
+        let root = tempdir().unwrap();
+        let atomic = FileAtomicDurableStore::new(root.path());
+        let plain = FileOutboxStore::new(root.path());
+        atomic.enqueue(sample_effect()).await.unwrap();
+        plain.enqueue(sample_effect()).await.unwrap();
+        for (kind, key, store) in [
+            ("atomic", "service-outbox", &atomic as &dyn OutboxStore),
+            ("outbox", "order", &plain as &dyn OutboxStore),
+        ] {
+            let published = atomic.store.path(kind, key);
+            let staged = published.with_extension("json.tmp-42-99");
+            std::fs::rename(&published, &staged).unwrap();
+            assert!(store.pending("shop", 10).await.unwrap().is_empty());
+            std::fs::write(&staged, b"{").unwrap();
+            assert!(store.pending("shop", 10).await.unwrap().is_empty());
+            store.enqueue(sample_effect()).await.unwrap();
+            assert_eq!(
+                store.pending("shop", 10).await.unwrap(),
+                vec![sample_effect()]
+            );
+            std::fs::write(&published, b"{").unwrap();
+            assert!(store.pending("shop", 10).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_batch_conflict_rolls_back_and_ambiguous_history_fails_closed() {
+        let dir = tempdir().unwrap();
+        let store = FileAtomicDurableStore::new(dir.path());
+        store.enqueue(sample_effect()).await.unwrap();
+        store.ack("order").await.unwrap();
+        let second = OutboxRecord {
+            outbox_id: "next".into(),
+            ..sample_effect()
+        };
+        let mut request = DurableCommitRequest {
+            checkpoint: RunCheckpoint {
+                admission: None,
+                run_id: "new-run".into(),
+                flow_id: "orders".into(),
+                flow_version: 1,
+                state: RunState::new(OrchestrationValue::Null),
+                checkpoint_version: 0,
+                fencing_token: 0,
+                output: None,
+                steps: 0,
+                completed: false,
+                input: None,
+                pending: Default::default(),
+                completed_nodes: Default::default(),
+                terminal: vec![],
+                events: vec![],
+                active_nodes: vec![],
+                status: CheckpointStatus::InProgress,
+            },
+            expected_checkpoint_version: 0,
+            expected_event_sequence: 0,
+            events: vec![],
+            effects: vec![second.clone(), sample_effect()],
+            fencing_token: 1,
+        };
+        request.effects[1].tenant_id = "other".into();
+        assert!(matches!(
+            store.commit(request.clone()).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(store.checkpoint("new-run").await.unwrap().is_none());
+        assert!(store.pending("shop", 10).await.unwrap().is_empty());
+        request.effects[1] = sample_effect();
+        store.commit(request).await.unwrap();
+        assert_eq!(store.pending("shop", 10).await.unwrap(), vec![second]);
+        let mut row = store.load_record("new-run").await.unwrap();
+        row.effects.insert("order".into(), sample_effect());
+        store
+            .store
+            .write(&store.store.path("atomic", "new-run"), &row)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.pending("shop", 1).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            store.ack("order").await,
+            Err(DurableError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn outbox_receipt_waits_for_the_atomic_writer_and_reloads() {
+        let root = tempdir().unwrap();
+        let writer = FileAtomicDurableStore::new(root.path());
+        let reader = FileAtomicDurableStore::new(root.path());
+        writer.enqueue(sample_effect()).await.unwrap();
+        let guard = writer
+            .store
+            .acquire_file_lock("atomic", "service-outbox")
+            .await
+            .unwrap();
+        let pending = reader.ack("order");
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        let mut record = writer.load_record("service-outbox").await.unwrap();
+        record.effects.get_mut("order").unwrap().attempts = 7;
+        writer
+            .store
+            .write(&writer.store.path("atomic", "service-outbox"), &record)
+            .await
+            .unwrap();
+        drop(guard);
+        pending.await.unwrap();
+        let latest = writer.load_record("service-outbox").await.unwrap();
+        assert!(latest.effects["order"].delivered);
+        assert_eq!(latest.effects["order"].attempts, 7);
     }
 
     #[tokio::test]

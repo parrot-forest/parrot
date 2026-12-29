@@ -549,6 +549,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_services_preserve_outbox_attempts_and_concurrent_events() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, address) = spawn_service(&root).await;
+        let (mut second, other) = spawn_service(&root).await;
+        let a = client(&address).await;
+        let b = client(&other).await;
+        let effect = OutboxRecord {
+            outbox_id: "payment".into(),
+            tenant_id: TENANT.into(),
+            operation_id: "charge".into(),
+            payload: OrchestrationValue::text("paid"),
+            attempts: 0,
+            delivered: false,
+        };
+        a.commit(DurableCommitRequest {
+            checkpoint: checkpoint(0, 7),
+            expected_checkpoint_version: 0,
+            expected_event_sequence: 0,
+            events: vec![],
+            effects: vec![effect.clone()],
+            fencing_token: 7,
+        })
+        .await
+        .unwrap();
+        for i in 0..12 {
+            let (one, two) = tokio::join!(
+                OutboxStore::nack(&a, "payment"),
+                OutboxStore::nack(&b, "payment"),
+            );
+            one.unwrap();
+            two.unwrap();
+            let (write, retry) = tokio::join!(
+                a.append(event(&format!("update-{i}"))),
+                OutboxStore::nack(&b, "payment"),
+            );
+            write.unwrap();
+            retry.unwrap();
+        }
+        let pending = a.pending(TENANT, 2).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].attempts, 36);
+        let (confirmed, late) = tokio::join!(
+            OutboxStore::ack(&a, "payment"),
+            OutboxStore::nack(&b, "payment"),
+        );
+        confirmed.unwrap();
+        late.unwrap();
+        stop(&mut first).await;
+        stop(&mut second).await;
+        let (mut restarted, endpoint) = spawn_service(&root).await;
+        let replay = client(&endpoint).await;
+        replay.enqueue(effect).await.unwrap();
+        assert!(replay.pending(TENANT, 1).await.unwrap().is_empty());
+        assert_eq!(
+            replay.read(RUN).await.unwrap(),
+            (0..12)
+                .map(|i| event(&format!("update-{i}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            replay.load(RUN).await.unwrap().unwrap().checkpoint_version,
+            1
+        );
+        stop(&mut restarted).await;
+    }
+
+    #[tokio::test]
     async fn company_service_process_preserves_atomic_replay_and_namespace_contract() {
         let root = tempfile::tempdir().expect("durable service root");
         let (mut server, endpoint) = spawn_service(&root).await;

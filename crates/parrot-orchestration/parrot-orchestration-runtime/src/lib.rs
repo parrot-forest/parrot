@@ -1183,6 +1183,16 @@ pub struct OutboxRecord {
     pub delivered: bool,
 }
 
+impl OutboxRecord {
+    /// Delivery state may advance independently of the original enqueue.
+    pub fn same_effect(&self, other: &Self) -> bool {
+        self.outbox_id == other.outbox_id
+            && self.tenant_id == other.tenant_id
+            && self.operation_id == other.operation_id
+            && self.payload == other.payload
+    }
+}
+
 fn increment_outbox_attempts(record: &mut OutboxRecord) -> Result<(), DurableError> {
     record.attempts = record
         .attempts
@@ -1320,10 +1330,7 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
         }
         for effect in &request.effects {
             if let Some(existing) = state.effects.get(&effect.outbox_id) {
-                if existing.tenant_id != effect.tenant_id
-                    || existing.payload != effect.payload
-                    || existing.operation_id != effect.operation_id
-                {
+                if !existing.same_effect(effect) {
                     return Err(DurableError::Conflict);
                 }
             }
@@ -1520,7 +1527,7 @@ impl OutboxStore for MemoryAtomicDurableStore {
     async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
         if let Some(existing) = state.effects.get(&record.outbox_id) {
-            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+            if !existing.same_effect(&record) {
                 return Err(DurableError::Conflict);
             }
             return Ok(());
@@ -1637,7 +1644,7 @@ impl OutboxStore for MemoryOutboxStore {
     async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
         let mut records = self.records.write().await;
         if let Some(existing) = records.get(&record.outbox_id) {
-            if existing.payload != record.payload || existing.operation_id != record.operation_id {
+            if !existing.same_effect(&record) {
                 return Err(DurableError::Conflict);
             }
             return Ok(());
