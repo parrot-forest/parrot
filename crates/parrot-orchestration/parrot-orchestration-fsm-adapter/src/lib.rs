@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_orchestration as tokio;
 
 mod effects;
+#[cfg(test)]
+mod lease_tests;
 pub use effects::{
     recover_fsm_transition, stage_fsm_transition, FsmEffectIntent, FsmEffectPublisher,
     FsmTransitionReceipt,
@@ -509,6 +511,8 @@ pub struct FsmResponse {
 /// responses are stored behind a fenced lease and replayed after a process
 /// restart. An accepted backend response marked `unknown` keeps its lease so
 /// a retry cannot silently duplicate an external FSM effect before recovery.
+/// Stores must support fenced renewal even without periodic heartbeats. The
+/// target still needs idempotency: ownership can change after the last check.
 pub struct DurableFsmBackend {
     inner: Arc<dyn FsmBackend>,
     idempotency: Arc<dyn IdempotencyStore>,
@@ -532,30 +536,53 @@ impl DurableFsmBackend {
         }
     }
 
-    /// Enables renewal for FSM operations that can run longer than the
-    /// idempotency store's initial claim TTL. Renewal runs at half the TTL and
-    /// the lease is renewed once more immediately before a terminal result is
-    /// committed.
+    /// Enables periodic renewal for long FSM operations. The first renewal
+    /// applies this TTL before the callback. Heartbeats follow the actual
+    /// remaining lifetime, with another check before terminal commit.
     pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.lease_ttl_ms = Some(ttl_ms.max(2));
         self
     }
 
-    // Poll renewal in the caller's future so dropping execution or reconciliation
-    // cannot leave a detached task extending the abandoned worker's lease.
+    fn live_claim(lease: &IdempotencyLease, key: &str) -> bool {
+        lease.key == key && !lease.token.trim().is_empty() && lease.expires_unix_ms > now_unix_ms()
+    }
+
+    async fn confirm_lease(&self, lease: &mut IdempotencyLease) -> Result<(), DurableError> {
+        let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+        if remaining == 0 {
+            return Err(DurableError::Fenced);
+        }
+        let ttl = self.lease_ttl_ms.unwrap_or(remaining);
+        let confirmed = self.idempotency.renew_lease(lease, ttl).await?;
+        if confirmed.token != lease.token || !Self::live_claim(&confirmed, &lease.key) {
+            return Err(DurableError::Fenced);
+        }
+        *lease = confirmed;
+        Ok(())
+    }
+
+    // The result claim can be superseded while recording intent or even
+    // before the store delivers its reply. Recheck before polling the backend.
+    // Keep heartbeats in this future so dropping it also stops renewal.
     async fn with_renewal<T>(
         &self,
-        lease: &IdempotencyLease,
+        lease: &mut IdempotencyLease,
+        dispatch_deadline: Option<u64>,
         call: impl std::future::Future<Output = T>,
     ) -> Result<T, DurableError> {
-        let Some(ttl_ms) = self.lease_ttl_ms else {
+        self.confirm_lease(lease).await?;
+        if dispatch_deadline.is_some_and(|deadline| deadline <= now_unix_ms()) {
+            return Err(DurableError::Fenced);
+        }
+        if self.lease_ttl_ms.is_none() {
             return Ok(call.await);
-        };
+        }
         let renew = async {
-            let interval = Duration::from_millis(ttl_ms / 2);
             loop {
-                tokio::time::sleep(interval).await;
-                if let Err(error) = self.idempotency.renew_lease(lease, ttl_ms).await {
+                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+                tokio::time::sleep(Duration::from_millis((remaining / 2).max(1))).await;
+                if let Err(error) = self.confirm_lease(lease).await {
                     return error;
                 }
             }
@@ -569,20 +596,18 @@ impl DurableFsmBackend {
     async fn persist_terminal(
         &self,
         request: &FsmRequest,
-        lease: &IdempotencyLease,
+        lease: &mut IdempotencyLease,
         response: FsmResponse,
     ) -> Result<FsmResponse, FsmAdapterError> {
         if !response.valid_accounting(request) {
             return Ok(Self::unknown(request, "invalid FSM probability receipt"));
         }
         let result = Self::encode_response(&response)?;
-        if let Some(ttl_ms) = self.lease_ttl_ms {
-            if self.idempotency.renew_lease(lease, ttl_ms).await.is_err() {
-                return Ok(Self::unknown(
-                    request,
-                    "FSM completion lease could not be confirmed",
-                ));
-            }
+        if self.lease_ttl_ms.is_some() && self.confirm_lease(lease).await.is_err() {
+            return Ok(Self::unknown(
+                request,
+                "FSM completion lease could not be confirmed",
+            ));
         }
         match self.idempotency.put_lease(lease, result).await {
             Ok(()) => Ok(response),
@@ -704,7 +729,7 @@ impl DurableFsmBackend {
             self.admitted(request).await?;
             return Ok(false);
         };
-        if lease.token.is_empty() {
+        if !Self::live_claim(&lease, &key) {
             return Err(FsmAdapterError::Configuration(
                 "FSM dispatch requires fenced idempotency leases".into(),
             ));
@@ -786,7 +811,7 @@ impl DurableFsmBackend {
                 "no confirmed FSM dispatch to reconcile",
             ));
         }
-        let Some(lease) = self
+        let Some(mut lease) = self
             .idempotency
             .claim_lease(&key)
             .await
@@ -797,12 +822,16 @@ impl DurableFsmBackend {
                 "the original FSM worker still owns the operation lease",
             ));
         };
+        if !Self::live_claim(&lease, &key) {
+            return Ok(Self::unknown(request, "invalid FSM recovery claim"));
+        }
+        // An expired dispatch deadline must not prevent read-only recovery.
         let result = self
-            .with_renewal(&lease, self.inner.reconcile(request))
+            .with_renewal(&mut lease, None, self.inner.reconcile(request))
             .await;
         match result {
             Ok(Ok(Some(response))) if response.confirms(request) => {
-                self.persist_terminal(request, &lease, response).await
+                self.persist_terminal(request, &mut lease, response).await
             }
             Err(_) => Ok(Self::unknown(request, "FSM reconciliation lost its lease")),
             Ok(other) => {
@@ -865,7 +894,10 @@ impl FsmBackend for DurableFsmBackend {
         {
             return self.replay(&request, result).await;
         }
-        let Some(lease) = self
+        if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
+            return Ok(Self::unknown(&request, "FSM dispatch deadline elapsed"));
+        }
+        let Some(mut lease) = self
             .idempotency
             .claim_lease(&key)
             .await
@@ -884,6 +916,9 @@ impl FsmBackend for DurableFsmBackend {
                 "another worker currently owns the FSM operation lease",
             ));
         };
+        if !Self::live_claim(&lease, &key) {
+            return Ok(Self::unknown(&request, "invalid FSM dispatch claim"));
+        }
         match self.record_dispatch(&request).await {
             Ok(true) => {}
             other => {
@@ -896,7 +931,11 @@ impl FsmBackend for DurableFsmBackend {
             }
         }
         match self
-            .with_renewal(&lease, self.inner.execute(request.clone()))
+            .with_renewal(
+                &mut lease,
+                request.deadline_unix_ms,
+                self.inner.execute(request.clone()),
+            )
             .await
         {
             Err(_) => Ok(Self::unknown(&request, "FSM execution lost its lease")),
@@ -905,7 +944,7 @@ impl FsmBackend for DurableFsmBackend {
                 Err(error)
             }
             Ok(Ok(response)) if response.unknown => Ok(response),
-            Ok(Ok(response)) => self.persist_terminal(&request, &lease, response).await,
+            Ok(Ok(response)) => self.persist_terminal(&request, &mut lease, response).await,
         }
     }
 
