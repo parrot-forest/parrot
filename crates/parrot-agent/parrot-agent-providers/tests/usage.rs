@@ -191,7 +191,8 @@ async fn stream_charges_only_deltas_and_keeps_usage_on_drop() {
         }))],
         2,
     );
-    let meter = RunUsage::new(UsageBudget::default());
+    let tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let meter = RunUsage::new(UsageBudget::default()).with_provider_token_counter(tokens.clone());
     let scoped = root.for_run("t", "app", "r").unwrap();
     meter
         .scope(scoped.stream(text_request("ok", "x")))
@@ -224,4 +225,21 @@ async fn stream_charges_only_deltas_and_keeps_usage_on_drop() {
     );
     assert_eq!(scoped.usage_for("stream", "mock"), Some(root.usage()));
     assert_eq!(meter.totals(), root.usage());
+    assert_eq!(tokens.load(std::sync::atomic::Ordering::Relaxed), 8);
+    let resumed = RunUsage::new(UsageBudget::default())
+        .with_provider_token_counter(tokens.clone())
+        .resume(meter.limit(), meter.totals())
+        .unwrap();
+    assert_eq!(tokens.load(std::sync::atomic::Ordering::Relaxed), 8);
+    resumed
+        .scope(async {
+            RunUsage::account_response(&Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            })
+            .unwrap()
+        })
+        .await;
+    assert_eq!(tokens.load(std::sync::atomic::Ordering::Relaxed), 13);
 }

@@ -146,8 +146,14 @@ pub trait EventFeed: Send + Sync {
                 if cursor >= sent {
                     if let Some(event) = self.read_feed(run, cursor, 1).await?.pop() {
                         sent = event.sequence;
+                        let occurred = event.occurred_unix_ms;
                         if output.send(event).await.is_err() {
                             return Ok(());
+                        }
+                        if let Some(m) = crate::metrics::Metrics::current() {
+                            m.event_published(std::time::Duration::from_millis(
+                                crate::now_unix_ms().saturating_sub(occurred),
+                            ));
                         }
                         continue;
                     }

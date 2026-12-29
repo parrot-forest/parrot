@@ -17,6 +17,7 @@ mod command_journal;
 mod concurrency;
 mod profile;
 pub use profile::{HealthStatus, InlineDevConfig, InlineDevRuntime};
+pub mod metrics;
 mod node_queue;
 pub mod observation;
 pub use concurrency::{ClassPolicy, ConcurrencyController, ConcurrencyPolicy, ConcurrencyUsage};
@@ -2077,11 +2078,16 @@ impl TimerStore for MemoryTimerStore {
         if current.claim_id != claim.claim_id || current.owner != claim.owner {
             return Err(DurableError::Conflict);
         }
-        if current.expires_unix_ms <= now_unix_ms() {
+        if current != claim || current.expires_unix_ms <= now_unix_ms() {
             return Err(DurableError::Fenced);
         }
         state.claims.remove(&claim.timer.timer_id);
         state.timers.remove(&claim.timer.timer_id);
+        if let Some(m) = metrics::Metrics::current() {
+            m.timer_delivered(Duration::from_millis(
+                now_unix_ms().saturating_sub(claim.timer.due_unix_ms),
+            ));
+        }
         Ok(())
     }
 
@@ -2094,7 +2100,7 @@ impl TimerStore for MemoryTimerStore {
         if current.claim_id != claim.claim_id || current.owner != claim.owner {
             return Err(DurableError::Conflict);
         }
-        if current.expires_unix_ms <= now_unix_ms() {
+        if current != claim || current.expires_unix_ms <= now_unix_ms() {
             return Err(DurableError::Fenced);
         }
         let timer = state
@@ -3269,6 +3275,27 @@ impl MemoryWorkerQueue {
 }
 
 impl MemoryWorkerQueue {
+    /// Refresh both gauges under the queue's normal claim lock ordering.
+    pub async fn sample_metrics(&self, meter: &metrics::Metrics) {
+        let claims = self.claims.lock().await;
+        let queue = self.queue.lock().await;
+        let now = now_unix_ms();
+        let active = claims
+            .values()
+            .filter(|c| c.expires_unix_ms > now)
+            .map(|c| &c.worker_id)
+            .collect::<BTreeSet<_>>();
+        let depth = queue
+            .iter()
+            .filter(|q| {
+                claims
+                    .get(&q.item.work_id)
+                    .is_none_or(|c| c.expires_unix_ms <= now)
+            })
+            .count();
+        meter.set_queue(depth as u64, active.len() as u64);
+    }
+
     pub async fn enqueue(&self, item: WorkItem) -> Result<(), WorkerError> {
         let claims = self.claims.lock().await;
         if claims.contains_key(&item.work_id) {
@@ -3310,6 +3337,9 @@ impl WorkerQueue for MemoryWorkerQueue {
             claims.remove(work_id);
         }
         if !expired.is_empty() {
+            if let Some(m) = metrics::Metrics::current() {
+                m.lease_lost(expired.len() as u64)
+            }
             let mut queue = self.queue.lock().await;
             for queued in queue.iter_mut() {
                 if expired
@@ -8721,17 +8751,25 @@ mod tests {
                 ),
             )
             .unwrap();
-            let result = runtime
-                .run_with_checkpoint_store(
+            let m = metrics::Metrics::default();
+            let result = m
+                .scope(runtime.run_with_checkpoint_store(
                     "order",
                     OrchestrationValue::Null,
                     &CancellationHandle::new(),
                     false,
                     store.clone(),
-                )
+                ))
                 .await;
             assert!(result.is_err());
             assert_eq!(store.1.load(Ordering::SeqCst), valid);
+            assert!(m.prometheus().contains(&format!(
+                "orchestration_checkpoint_conflict_total {}\n",
+                u8::from(valid)
+            )));
+            assert!(m
+                .prometheus()
+                .contains("orchestration_runs_failed_total 1\n"));
             if !valid {
                 assert!(matches!(result, Err(RuntimeError::InvalidInput(_))));
                 assert!(store.load("order").await.unwrap().is_none());
@@ -10731,10 +10769,16 @@ mod tests {
         )
         .unwrap();
         let runtime = runtime.with_event_store(event_store.clone());
-        let result = runtime
-            .run("timeout-retry", OrchestrationValue::text("ok"))
+        let m = metrics::Metrics::default();
+        let result = m
+            .scope(runtime.run("timeout-retry", OrchestrationValue::text("ok")))
             .await
             .unwrap();
+        let text = m.prometheus();
+        assert!(text.contains("orchestration_runs_completed_total 1\n"));
+        assert!(text.contains("orchestration_run_duration_ms_count 1\n"));
+        assert!(text.contains("orchestration_node_retries_total 1\n"));
+        assert!(text.contains("orchestration_node_duration_ms_count 2\n"));
         assert_eq!(result.output, OrchestrationValue::text("ok"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let completed = event_store
@@ -10847,10 +10891,18 @@ mod tests {
             NodeRegistry::default().with_executor("replace", Arc::new(UnknownNode)),
         )
         .unwrap();
+        let m = metrics::Metrics::default();
         assert!(matches!(
-            runtime.run("unknown", OrchestrationValue::Null).await,
+            m.scope(runtime.run("unknown", OrchestrationValue::Null)).await,
             Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == "payment-1"
         ));
+        assert!(m
+            .prometheus()
+            .contains("orchestration_runs_unknown_total 1\n"));
+        assert!(m
+            .prometheus()
+            .contains("orchestration_runs_failed_total 0\n"));
+        assert!(!m.prometheus().contains("payment-1"));
     }
 
     #[tokio_orchestration::test]

@@ -703,6 +703,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1241,6 +1242,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "parrot-actor",
  "parrot-api",
  "parrot-app",

@@ -34,6 +34,23 @@ pub struct WorkRouting {
 }
 
 impl PostgresWorkerQueue {
+    /// Sample outstanding unclaimed work and distinct live owners at one
+    /// database timestamp. Finished and expired items do not count as active.
+    pub async fn sample_metrics(
+        &self,
+        meter: &parrot_orchestration_runtime::metrics::Metrics,
+    ) -> Result<()> {
+        let (depth,workers):(i64,i64)=sqlx::query_as(
+            "with sample as (select floor(extract(epoch from statement_timestamp())*1000)::bigint as stamp)
+             select count(*) filter (where owner is null or (operation_id is null and expires<=stamp)),
+                    count(distinct owner) filter (where expires>stamp)
+             from orchestration_work, sample
+             where application_id=$1 and runtime_id=$2 and result is null and deadline>stamp")
+            .bind(&self.app).bind(&self.runtime).fetch_one(&self.pool).await.map_err(store)?;
+        meter.set_queue(depth as u64, workers as u64);
+        Ok(())
+    }
+
     async fn poll_controlled(
         &self,
         d: &WorkerDescriptor,

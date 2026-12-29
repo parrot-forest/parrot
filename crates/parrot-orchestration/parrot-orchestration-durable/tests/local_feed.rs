@@ -102,7 +102,13 @@ async fn child_exit_after_ack_resumes_at_next_event() {
     let stop = parrot_orchestration_runtime::CancellationHandle::new();
     let cancel = stop.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let task = tokio::spawn(async move { next.stream_feed("order", "jobs", tx, &cancel).await });
+    let metrics = parrot_orchestration_runtime::metrics::Metrics::default();
+    let capture = metrics.clone();
+    let task = tokio::spawn(async move {
+        capture
+            .scope(next.stream_feed("order", "jobs", tx, &cancel))
+            .await
+    });
     use tokio::time::{timeout, Duration};
     assert_eq!(
         timeout(Duration::from_secs(3), rx.recv())
@@ -121,6 +127,9 @@ async fn child_exit_after_ack_resumes_at_next_event() {
         .unwrap()
         .unwrap();
     assert_eq!(db.feed_cursor("order", "jobs").await.unwrap(), 1);
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_event_publish_lag_ms_count 1\n"));
     let peer = store(root.path());
     let (a, b) = tokio::join!(
         db.ack_feed("order", "jobs", 2, &events[1].event_id),

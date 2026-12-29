@@ -23,5 +23,8 @@ tokio = { version = "1", features = ["full"] }
 tempfile = "3"
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-app = { path = "../../crates/parrot-app" }

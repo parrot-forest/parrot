@@ -89,10 +89,17 @@ where
     F::Output: Send,
 {
     let inherited = ACTIVE.try_with(Arc::clone).ok();
+    let meter = metrics::Metrics::current();
     async move {
-        match inherited {
-            Some(observer) => scoped(observer, future).await,
-            None => future.await,
+        let task = async move {
+            match inherited {
+                Some(observer) => scoped(observer, future).await,
+                None => future.await,
+            }
+        };
+        match meter {
+            Some(metrics) => metrics.scope(task).await,
+            None => task.await,
         }
     }
 }
@@ -106,10 +113,19 @@ pub async fn observe<F: Future + Send>(
 where
     F::Output: Send,
 {
-    let Ok((observer, guard)) = ACTIVE.try_with(|o| o.child(name)) else {
-        return work.await;
+    let timing = metrics::Timing::start(name);
+    let (output, guard) = match ACTIVE.try_with(|o| o.child(name)) {
+        Ok((observer, guard)) => (scoped(observer, work).await, Some(guard)),
+        Err(_) => (work.await, None),
     };
-    let output = scoped(observer, work).await;
-    guard.finish(classify(&output));
+    if guard.is_some() || timing.is_some() {
+        let outcome = classify(&output);
+        if let Some(timing) = timing {
+            timing.finish(outcome)
+        }
+        if let Some(guard) = guard {
+            guard.finish(outcome)
+        }
+    }
     output
 }

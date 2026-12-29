@@ -3211,7 +3211,7 @@ impl TimerStore for FileTimerStore {
         if current.claim_id != claim.claim_id || current.owner != claim.owner {
             return Err(DurableError::Conflict);
         }
-        if current.fencing_token != claim.fencing_token {
+        if current != *claim {
             return Err(DurableError::Fenced);
         }
         if current.expires_unix_ms <= now_unix_ms() {
@@ -3235,7 +3235,13 @@ impl TimerStore for FileTimerStore {
         self.store
             .remove(&claim_path)
             .await
-            .map_err(DurableError::from)
+            .map_err(DurableError::from)?;
+        if let Some(m) = parrot_orchestration_runtime::metrics::Metrics::current() {
+            m.timer_delivered(std::time::Duration::from_millis(
+                now_unix_ms().saturating_sub(current.timer.due_unix_ms),
+            ));
+        }
+        Ok(())
     }
 
     async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
@@ -3256,7 +3262,7 @@ impl TimerStore for FileTimerStore {
         if current.claim_id != claim.claim_id || current.owner != claim.owner {
             return Err(DurableError::Conflict);
         }
-        if current.fencing_token != claim.fencing_token {
+        if current != *claim {
             return Err(DurableError::Fenced);
         }
         if current.expires_unix_ms <= now_unix_ms() {

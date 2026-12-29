@@ -23,6 +23,7 @@ tokio::task_local! {
 pub struct RunUsage {
     limit: UsageBudget,
     state: std::sync::Arc<std::sync::Mutex<UsageState>>,
+    provider_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[derive(Default)]
@@ -37,7 +38,18 @@ impl RunUsage {
         Self {
             limit,
             state: Default::default(),
+            provider_tokens: None,
         }
+    }
+
+    /// Attach a deployment counter before sharing the meter. Only new
+    /// admitted provider response deltas are added, never resumed totals.
+    pub fn with_provider_token_counter(
+        mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.provider_tokens = Some(counter);
+        self
     }
 
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
@@ -81,6 +93,7 @@ impl RunUsage {
         Ok(Self {
             limit,
             state: self.state.clone(),
+            provider_tokens: self.provider_tokens.clone(),
         })
     }
 
@@ -138,13 +151,24 @@ impl RunUsage {
         let Some(bytes) = usage.input_bytes.checked_add(usage.output_bytes) else {
             return Self::apply(Err(BudgetError::Exceeded("bytes")));
         };
-        Self::charge(UsageTotals {
+        let delta = UsageTotals {
             calls: 0,
             bytes,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cost_micros: usage.estimated_cost_micros,
-        })
+        };
+        RUN_USAGE
+            .try_with(|meter| {
+                meter.record(Ok(delta))?;
+                if let Some(counter) = &meter.provider_tokens {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let n = delta.input_tokens.saturating_add(delta.output_tokens);
+                    let _ = counter.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_add(n)));
+                }
+                Ok(())
+            })
+            .unwrap_or(Ok(()))
     }
 }
 

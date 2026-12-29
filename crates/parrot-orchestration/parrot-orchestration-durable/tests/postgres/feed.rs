@@ -168,7 +168,14 @@ async fn reacquisition_and_release_are_distinct() {
         .execute(db.pool())
         .await
         .unwrap();
-    let new = db.acquire_run_lease(RUN, "second", 10000).await.unwrap();
+    let metrics = parrot_orchestration_runtime::metrics::Metrics::default();
+    let new = metrics
+        .scope(db.acquire_run_lease(RUN, "second", 10000))
+        .await
+        .unwrap();
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_lease_lost_total 1\n"));
     assert!(db.release_fenced(&old).await.is_err());
     db.release_fenced(&new).await.unwrap();
     let events = db.read_feed(RUN, 0, 10).await.unwrap();
@@ -194,8 +201,22 @@ async fn timer_delivery_after_nack_is_observed_once() {
         .unwrap();
     }
     let claims = db.claim_due(2, "a".into(), 10000).await.unwrap();
+    let metrics = parrot_orchestration_runtime::metrics::Metrics::default();
+    let mut forged = claims[0].clone();
+    forged.timer.due_unix_ms += 1;
+    assert!(metrics.scope(TimerStore::ack(&db, &forged)).await.is_err());
+    assert!(metrics
+        .scope(TimerStore::nack(&db, &forged, 3))
+        .await
+        .is_err());
     TimerStore::nack(&db, &claims[0], 2).await.unwrap();
-    TimerStore::ack(&db, &claims[1]).await.unwrap();
+    metrics
+        .scope(TimerStore::ack(&db, &claims[1]))
+        .await
+        .unwrap();
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_timer_delivery_lag_ms_count 1\n"));
     let second = db.claim_due(2, "b".into(), 10000).await.unwrap();
     assert!(TimerStore::ack(&db, &claims[0]).await.is_err());
     TimerStore::ack(&db, &second[0]).await.unwrap();

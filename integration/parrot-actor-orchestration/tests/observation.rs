@@ -14,8 +14,9 @@ use parrot_orchestration_parrot_adapter::{
     trace_execution, ActorNodeAdapter, ActorNodeRequest, ActorNodeResponse,
 };
 use parrot_orchestration_runtime::{
+    metrics::Metrics,
     observation::{observe, Outcome},
-    CancellationHandle, InlineRuntime, NodeRegistry,
+    CancellationHandle, HealthStatus, InlineRuntime, NodeRegistry,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -136,19 +137,26 @@ async fn real_actor_checkpoint_and_task_share_trace_and_retry_without_business_f
     .unwrap();
     let root = exporter.root();
     let folder = tempfile::tempdir().unwrap();
-    let result = trace_execution(
-        root.clone(),
-        runtime.run_with_checkpoint_store(
-            "sensitive-run",
-            Value::text("sensitive-credential"),
-            &CancellationHandle::new(),
-            false,
-            Arc::new(FileAtomicDurableStore::new(folder.path())),
-        ),
-    )
-    .await
-    .unwrap();
+    let metrics = Metrics::default();
+    let result = metrics
+        .scope(Box::pin(trace_execution(
+            root.clone(),
+            runtime.run_with_checkpoint_store(
+                "sensitive-run",
+                Value::text("sensitive-credential"),
+                &CancellationHandle::new(),
+                false,
+                Arc::new(FileAtomicDurableStore::new(folder.path())),
+            ),
+        )))
+        .await
+        .unwrap();
     assert_eq!(result.output, Value::text("sensitive-credential"));
+    assert!(Metrics::current().is_none());
+    let body = metrics.prometheus();
+    assert!(body.contains("orchestration_runs_completed_total 1\n"));
+    assert!(body.contains("orchestration_node_duration_ms_count 1\n"));
+    assert!(!body.contains("sensitive-"));
     assert!(TraceContext::current().is_none());
     let snapshot = exporter.snapshot();
     assert!(snapshot
@@ -182,6 +190,120 @@ async fn real_actor_checkpoint_and_task_share_trace_and_retry_without_business_f
         .iter()
         .all(|s| s["traceId"] == run["traceId"] && s["status"]["code"] == 1));
     system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn monitoring_routes_require_scrape_permission_and_report_draining() {
+    use http_body_util::Full;
+    use hyper::{body::Bytes, server::conn::http1, service::service_fn, Response};
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpStream;
+
+    let metrics = Metrics::default();
+    metrics
+        .scope(observe(
+            "orchestration.run",
+            async { "sensitive-input" },
+            |_| Outcome::Unknown,
+        ))
+        .await;
+    let ready = Arc::new(AtomicBool::new(true));
+    let serving = ready.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handler = service_fn(|request| {
+                let can_scrape = request
+                    .headers()
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer fixture-monitor");
+                let health = HealthStatus {
+                    live: true,
+                    ready: serving.load(Ordering::Acquire),
+                };
+                let (code, mime, data) = metrics.response(request.uri().path(), health, can_scrape);
+                let response = Response::builder()
+                    .status(code)
+                    .header("content-type", mime)
+                    .body(Full::new(Bytes::from(data)))
+                    .unwrap();
+                async { Ok::<_, std::convert::Infallible>(response) }
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), handler)
+                .await
+                .unwrap();
+        }
+    });
+    let get = |path: &'static str, auth: &'static str, status: u16| async move {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            socket
+                .write_all(
+                    format!(
+                        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{auth}\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut raw = String::new();
+            socket.read_to_string(&mut raw).await.unwrap();
+            assert!(raw.starts_with(&format!("HTTP/1.1 {status} ")), "{raw}");
+            let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+            assert!(!body.contains("sensitive-") && !body.contains("fixture-monitor"));
+            if path == "/metrics" && status == 200 {
+                assert!(headers.contains(Metrics::CONTENT_TYPE));
+            } else {
+                assert!(!body.contains("orchestration_"));
+            }
+            body.to_owned()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(get("/readyz", "", 200).await, "ok");
+    assert_eq!(get("/metrics", "", 403).await, "forbidden");
+    get("/metrics", "Authorization: Bearer wrong\r\n", 403).await;
+    get("/metrics?token=fixture-monitor", "", 403).await;
+    get("/other", "", 404).await;
+    ready.store(false, Ordering::Release);
+    get("/readyz", "", 503).await;
+    get("/livez", "", 200).await;
+    let body = get("/metrics", "Authorization: Bearer fixture-monitor\r\n", 200).await;
+    assert!(body.contains("orchestration_runs_unknown_total 1\n"));
+    let names: Vec<_> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .map(|line| line.split_once(' ').unwrap().0)
+        .collect();
+    assert_eq!(names.len(), 15);
+    for name in [
+        "runs_started_total",
+        "runs_completed_total",
+        "runs_failed_total",
+        "runs_unknown_total",
+        "run_duration_ms",
+        "node_duration_ms",
+        "node_retries_total",
+        "queue_depth",
+        "active_workers",
+        "lease_lost_total",
+        "checkpoint_conflict_total",
+        "event_publish_lag_ms",
+        "timer_delivery_lag_ms",
+        "provider_usage_tokens_total",
+        "mcp_outcome_unknown_total",
+    ] {
+        assert!(
+            names.contains(&format!("orchestration_{name}").as_str()),
+            "{name}"
+        );
+    }
+    server.await.unwrap();
 }
 
 #[tokio::test]

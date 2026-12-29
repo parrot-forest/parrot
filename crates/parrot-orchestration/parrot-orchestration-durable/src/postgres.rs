@@ -1800,6 +1800,7 @@ impl PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?
         .ok_or(DurableError::Conflict)?;
+        let replaced = prior.is_some();
         if let Some(run) = run {
             let mut events = Vec::with_capacity(2);
             if let Some((previous, token)) = prior {
@@ -1818,6 +1819,11 @@ impl PostgresAtomicDurableStore {
             self.publish_feed(&mut tx, &events).await?;
         }
         self.finish_write(tx, "acquire", &key, 0).await?;
+        if replaced {
+            if let Some(m) = parrot_orchestration_runtime::metrics::Metrics::current() {
+                m.lease_lost(1)
+            }
+        }
         Ok(Some(Lease {
             key,
             owner,
@@ -2082,11 +2088,13 @@ impl TimerStore for PostgresAtomicDurableStore {
         let mut tx = self
             .lock_claim(ClaimRow::Timer, &claim.timer.timer_id)
             .await?;
-        let result = sqlx::query(
+        let delay:Option<i64> = sqlx::query_scalar(
             "delete from orchestration_timers
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and timer_id = $4
                and run_id = $5 and claim_id = $6 and claim_owner = $7 and fencing_token = $8
-               and claim_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
+               and due_unix_ms=$9 and claim_expires_unix_ms=$10
+               and claim_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint
+             returning greatest(0,floor(extract(epoch from clock_timestamp())*1000)::bigint-due_unix_ms)",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
@@ -2096,19 +2104,23 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&claim.claim_id)
         .bind(&claim.owner)
         .bind(i64::try_from(claim.fencing_token).map_err(|_| DurableError::Fenced)?)
-        .execute(&mut *tx)
+        .bind(i64::try_from(claim.timer.due_unix_ms).map_err(|_| DurableError::Fenced)?)
+        .bind(i64::try_from(claim.expires_unix_ms).map_err(|_| DurableError::Fenced)?)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(sql_error)?;
-        if result.rows_affected() == 0 {
-            return Err(DurableError::Fenced);
-        }
+        let delay = delay.ok_or(DurableError::Fenced)?;
         self.publish_feed(
             &mut tx,
             &[self.timer_event(claim, EventType::TimerDelivered)],
         )
         .await?;
         self.finish_write(tx, "ack-timer", &claim.timer.timer_id, claim.fencing_token)
-            .await
+            .await?;
+        if let Some(m) = parrot_orchestration_runtime::metrics::Metrics::current() {
+            m.timer_delivered(std::time::Duration::from_millis(delay as u64));
+        }
+        Ok(())
     }
 
     async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
@@ -2122,6 +2134,7 @@ impl TimerStore for PostgresAtomicDurableStore {
              claim_id = null, claim_owner = null, claim_expires_unix_ms = null
              where application_id = $1 and runtime_id = $2 and tenant_id = $3 and timer_id = $4
                and run_id = $5 and claim_id = $6 and claim_owner = $7 and fencing_token = $8
+               and due_unix_ms=$10 and claim_expires_unix_ms=$11
                and claim_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
@@ -2133,6 +2146,8 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&claim.owner)
         .bind(i64::try_from(claim.fencing_token).map_err(|_| DurableError::Fenced)?)
         .bind(retry)
+        .bind(i64::try_from(claim.timer.due_unix_ms).map_err(|_| DurableError::Fenced)?)
+        .bind(i64::try_from(claim.expires_unix_ms).map_err(|_| DurableError::Fenced)?)
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;

@@ -232,6 +232,11 @@ fn unknown_response(reason: UnknownReason, retryable: bool, explanation: &str) -
 }
 
 fn unknown_from_mcp_error(error: McpError, provider: &str) -> FactResponse {
+    if matches!(error, McpError::OutcomeUnknown) {
+        if let Some(m) = parrot_orchestration_runtime::metrics::Metrics::current() {
+            m.mcp_outcome_unknown();
+        }
+    }
     let explanation = error.to_string();
     let (reason, retryable) = match &error {
         McpError::OutcomeUnknown => (UnknownReason::Other("mcp_outcome_unknown".into()), true),
@@ -253,6 +258,20 @@ fn unknown_from_mcp_error(error: McpError, provider: &str) -> FactResponse {
         McpError::Protocol(_) => (UnknownReason::Other("mcp_protocol_error".into()), false),
     };
     unknown_response(reason, retryable, &explanation)
+}
+
+#[tokio::test]
+async fn metrics_mcp_distinguishes_unknown_from_request_rejection() {
+    let m = parrot_orchestration_runtime::metrics::Metrics::default();
+    m.scope(async {
+        let _ = unknown_from_mcp_error(McpError::OutcomeUnknown, "secret");
+        let _ = unknown_from_mcp_error(McpError::NotInitialized, "secret");
+    })
+    .await;
+    assert!(m
+        .prometheus()
+        .contains("orchestration_mcp_outcome_unknown_total 1\n"));
+    assert!(!m.prometheus().contains("secret"));
 }
 
 fn agent_value_to_orchestration(value: AgentValue) -> Result<OrchestrationValue, ConversionError> {

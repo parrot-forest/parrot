@@ -171,9 +171,21 @@ async fn worker_fairness_survives_reopen_and_honours_deadline_priority_capacity(
     let mut d = descriptor("reader");
     d.max_concurrency = 2;
     assert_eq!(q.poll(&d, 1).await.unwrap()[0].work_id, "priority");
+    let metrics = parrot_orchestration_runtime::metrics::Metrics::default();
+    q.sample_metrics(&metrics).await.unwrap();
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_queue_depth 5\n"));
     let other = queue(&base, 60000).await;
     let items = other.poll(&d, 20).await.unwrap();
     assert_eq!(items.len(), 1);
+    other.sample_metrics(&metrics).await.unwrap();
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_active_workers 1\n"));
+    assert!(metrics
+        .prometheus()
+        .contains("orchestration_queue_depth 4\n"));
     assert_eq!(items[0].work_id, "fast");
     assert_eq!(
         items[0].lease_expires_unix_ms,

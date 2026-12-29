@@ -1074,6 +1074,10 @@ impl NodeExecutor for AgentActivity {
             });
         }
         let usage = parrot_agent_runtime::RunUsage::new(Self::delegated_usage(&context.budget));
+        let usage = match parrot_orchestration_runtime::metrics::Metrics::current() {
+            Some(m) => usage.with_provider_token_counter(m.provider_token_counter()),
+            None => usage,
+        };
         let run = usage.scope(self.runner.run_with_context(
             child_run_id.clone(),
             input,

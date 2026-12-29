@@ -12,6 +12,51 @@ use std::sync::Arc;
 struct Payment;
 
 #[tokio::test]
+async fn metrics_timer_uses_only_original_claim_and_successful_ack() {
+    use parrot_orchestration_runtime::{
+        metrics::Metrics, MemoryTimerStore, TimerRecord, TimerStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = parrot_orchestration_durable::FileTimerStore::new(dir.path());
+    let memory = MemoryTimerStore::default();
+    for db in [&file as &dyn TimerStore, &memory as &dyn TimerStore] {
+        let meter = Metrics::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        db.schedule(TimerRecord {
+            timer_id: "secret".into(),
+            run_id: "private".into(),
+            due_unix_ms: now - 1,
+        })
+        .await
+        .unwrap();
+        let claim = db
+            .claim_due(now, "owner".into(), 30000)
+            .await
+            .unwrap()
+            .remove(0);
+        for i in 0..4 {
+            let mut invalid = claim.clone();
+            match i {
+                0 => invalid.fencing_token ^= 1,
+                1 => invalid.timer.run_id.push('x'),
+                2 => invalid.timer.due_unix_ms += 1,
+                _ => invalid.expires_unix_ms += 1,
+            }
+            assert!(meter.scope(db.ack(&invalid)).await.is_err());
+            assert!(meter.scope(db.nack(&invalid, now)).await.is_err());
+        }
+        meter.scope(db.ack(&claim)).await.unwrap();
+        assert!(meter.scope(db.ack(&claim)).await.is_err());
+        assert!(meter
+            .prometheus()
+            .contains("orchestration_timer_delivery_lag_ms_count 1\n"));
+    }
+}
+
+#[tokio::test]
 async fn atomic_feed_uses_committed_run_and_redacts_payment() {
     use parrot_orchestration_core::EventType;
     use parrot_orchestration_runtime::{

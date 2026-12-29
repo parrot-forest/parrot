@@ -144,7 +144,7 @@ impl CheckpointWriter {
                 .store
                 .compare_and_set_fenced(&run, expected, token, checkpoint)
                 .await
-                .map_err(error);
+                .map_err(write_error);
         };
         let offset = self.cursor.load(Ordering::Relaxed);
         let end = checkpoint.events.len();
@@ -179,7 +179,7 @@ impl CheckpointWriter {
                 fencing_token: token,
             })
             .await
-            .map_err(error)?;
+            .map_err(write_error)?;
         self.cursor.store(end, Ordering::Relaxed);
         if let (Some(bus), Some(committed)) = (&self.bus, publish) {
             for event in committed {
@@ -188,6 +188,15 @@ impl CheckpointWriter {
         }
         Ok(())
     }
+}
+
+fn write_error(err: DurableError) -> RuntimeError {
+    if matches!(err, DurableError::Conflict) {
+        if let Some(m) = metrics::Metrics::current() {
+            m.checkpoint_conflict();
+        }
+    }
+    error(err)
 }
 
 fn error(err: DurableError) -> RuntimeError {
