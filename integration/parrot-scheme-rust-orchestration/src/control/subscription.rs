@@ -20,12 +20,31 @@ struct FaultStore {
     store: MemoryAtomicDurableStore,
     ambiguous_at: AtomicUsize,
     writes: AtomicUsize,
+    damage: AtomicUsize,
 }
 
 #[async_trait]
 impl CheckpointStore for FaultStore {
     async fn load(&self, key: &str) -> Result<Option<RunCheckpoint>, DurableError> {
-        self.store.load(key).await
+        let Some(mut cp) = self.store.load(key).await? else {
+            return Ok(None);
+        };
+        match self.damage.load(Ordering::SeqCst) {
+            1 => cp.completed = true,
+            2 => cp.steps = 1,
+            3 => cp.state.updated_by = Some("unrelated".into()),
+            4 => cp.input = Some(OrchestrationValue::Bool(false)),
+            5 => {
+                let OrchestrationValue::Bytes(bytes) = &mut cp.state.value else {
+                    panic!()
+                };
+                let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                value["pending"]["unexpected"] = serde_json::Value::Bool(true);
+                *bytes = serde_json::to_vec(&value).unwrap();
+            }
+            _ => {}
+        }
+        Ok(Some(cp))
     }
     async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
         panic!("unconditional cursor write")
@@ -52,6 +71,7 @@ impl AtomicDurableStore for FaultStore {
 struct Feed {
     length: AtomicUsize,
     replaced: AtomicUsize,
+    cap: AtomicUsize,
 }
 
 #[async_trait]
@@ -69,6 +89,8 @@ impl OrchestrationControlPlane for Feed {
         after: u64,
         limit: usize,
     ) -> Result<Vec<OrchestrationEvent>, ControlPlaneError> {
+        let cap = self.cap.load(Ordering::SeqCst);
+        let limit = if cap == 0 { limit } else { limit.min(cap) };
         Ok((after as usize..self.length.load(Ordering::SeqCst))
             .take(limit)
             .map(|i| OrchestrationEvent {
@@ -88,16 +110,7 @@ impl OrchestrationControlPlane for Feed {
 #[tokio::test]
 async fn subscription_ambiguous_commit_truncation_and_pending_digest() {
     let feed = Arc::new(Feed::default());
-    let control = Arc::new(
-        SchemeControl::new(
-            feed.clone(),
-            orders(Arc::default()).inline_runtime(),
-            "operator",
-            BudgetSnapshot::new(10, 5000),
-            CapabilitySet::default(),
-        )
-        .unwrap(),
-    );
+    let control = feed_control(feed.clone());
     let store = Arc::new(FaultStore::default());
     let sub = Arc::new(SchemeEventSubscription::new(store.clone(), "audit", 2).unwrap());
     let mut registry = Registry::new();
@@ -203,7 +216,17 @@ fn subscriber<S: AtomicDurableStore + CheckpointStore + 'static>(
     consumer: &str,
     tenant: &str,
 ) -> (Host, Context) {
-    let sub = Arc::new(SchemeEventSubscription::new(store, consumer, 1).unwrap());
+    subscriber_with_limit(control, store, consumer, tenant, 1)
+}
+
+fn subscriber_with_limit<S: AtomicDurableStore + CheckpointStore + 'static>(
+    control: Arc<SchemeControl>,
+    store: Arc<S>,
+    consumer: &str,
+    tenant: &str,
+    limit: usize,
+) -> (Host, Context) {
+    let sub = Arc::new(SchemeEventSubscription::new(store, consumer, limit).unwrap());
     let mut registry = Registry::new();
     sub.bind_control(
         &mut registry,
@@ -230,7 +253,182 @@ fn unpack(batch: &Datum) -> (Datum, Datum) {
 }
 
 fn ack(batch: &Datum) -> Datum {
-    Datum::List(vec![Datum::String("42".into()), unpack(batch).0], None)
+    let Datum::List(fields, None) = batch else {
+        panic!()
+    };
+    Datum::List(vec![Datum::String("42".into()), fields[0].clone()], None)
+}
+
+fn feed_control(feed: Arc<Feed>) -> Arc<SchemeControl> {
+    Arc::new(
+        SchemeControl::new(
+            feed,
+            orders(Arc::default()).inline_runtime(),
+            "operator",
+            BudgetSnapshot::new(10, 5000),
+            CapabilitySet::default(),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn subscription_inconsistent_cursor_never_replays_or_advances() {
+    let feed = Arc::new(Feed::default());
+    feed.length.store(2, Ordering::SeqCst);
+    let store = Arc::new(FaultStore::default());
+    let (_host, ctx) = subscriber(feed_control(feed), store.clone(), "audit", "shop");
+    let poll = args(r#"("42" 0)"#);
+    let first = ctx.invoke(POLL, poll.clone()).await.unwrap();
+    for damage in 1..=5 {
+        store.damage.store(damage, Ordering::SeqCst);
+        assert!(
+            matches!(ctx.invoke(POLL, poll.clone()).await, Err(Error::Integrity)),
+            "damage {damage}"
+        );
+        assert!(
+            matches!(ctx.invoke(ACK, ack(&first)).await, Err(Error::Integrity)),
+            "damage {damage}"
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+    }
+    store.damage.store(0, Ordering::SeqCst);
+    assert_eq!(ctx.invoke(POLL, poll).await.unwrap(), first);
+    ctx.invoke(ACK, ack(&first)).await.unwrap();
+}
+
+#[tokio::test]
+async fn subscription_single_event_pages_progress_past_anchor() {
+    let feed = Arc::new(Feed::default());
+    feed.length.store(3, Ordering::SeqCst);
+    feed.cap.store(1, Ordering::SeqCst);
+    let (_host, ctx) = subscriber(
+        feed_control(feed),
+        Arc::new(FaultStore::default()),
+        "audit",
+        "shop",
+    );
+    let poll = args(r#"("42" 0)"#);
+    for i in 0..3 {
+        let batch = ctx.invoke(READ, poll.clone()).await.unwrap();
+        assert_eq!(
+            unpack(&batch).1,
+            args(&format!(r#"("event-{i}" "NodeCompleted")"#))
+        );
+        assert_eq!(
+            ctx.invoke(CONFIRM, ack(&batch)).await.unwrap(),
+            Datum::Boolean(true)
+        );
+    }
+    assert_eq!(ctx.invoke(READ, poll).await.unwrap(), Datum::Boolean(false));
+}
+
+#[tokio::test]
+async fn subscription_pending_digest_survives_smaller_backend_pages() {
+    let feed = Arc::new(Feed::default());
+    feed.length.store(4, Ordering::SeqCst);
+    let store = Arc::new(FaultStore::default());
+    let (_host, ctx) = subscriber_with_limit(
+        feed_control(feed.clone()),
+        store.clone(),
+        "audit",
+        "shop",
+        3,
+    );
+    let poll = args(r#"("42" 0)"#);
+    let first = ctx.invoke(POLL, poll.clone()).await.unwrap();
+    feed.cap.store(1, Ordering::SeqCst);
+    assert_eq!(ctx.invoke(POLL, poll.clone()).await.unwrap(), first);
+    feed.replaced.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        ctx.invoke(ACK, ack(&first)).await,
+        Err(Error::Integrity)
+    ));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+    feed.replaced.store(0, Ordering::SeqCst);
+    ctx.invoke(ACK, ack(&first)).await.unwrap();
+    assert_eq!(
+        unpack(&ctx.invoke(POLL, poll).await.unwrap()).1,
+        args(r#"("event-3" "NodeCompleted")"#)
+    );
+}
+
+#[tokio::test]
+async fn subscription_maximum_batch_requires_all_pages_before_ack() {
+    let feed = Arc::new(Feed::default());
+    let store = Arc::new(FaultStore::default());
+    feed.length.store(1, Ordering::SeqCst);
+    let (_host, ctx) = subscriber_with_limit(
+        feed_control(feed.clone()),
+        store.clone(),
+        "audit",
+        "shop",
+        64,
+    );
+    let poll = args(r#"("42" 0)"#);
+    let initial = ctx.invoke(READ, poll.clone()).await.unwrap();
+    ctx.invoke(CONFIRM, ack(&initial)).await.unwrap();
+    feed.length.store(66, Ordering::SeqCst);
+    let full = ctx.invoke(READ, poll.clone()).await.unwrap();
+    let Datum::List(fields, None) = &full else {
+        panic!()
+    };
+    assert!(matches!(&fields[1], Datum::List(batch,None) if batch.len() == 64));
+    feed.cap.store(1, Ordering::SeqCst);
+    assert_eq!(ctx.invoke(READ, poll.clone()).await.unwrap(), full);
+    feed.length.store(64, Ordering::SeqCst);
+    assert!(matches!(
+        ctx.invoke(ACK, ack(&full)).await,
+        Err(Error::Integrity)
+    ));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 3);
+    feed.length.store(66, Ordering::SeqCst);
+    ctx.invoke(CONFIRM, ack(&full)).await.unwrap();
+    assert_eq!(
+        unpack(&ctx.invoke(READ, poll).await.unwrap()).1,
+        args(r#"("event-65" "NodeCompleted")"#)
+    );
+}
+
+#[tokio::test]
+async fn subscription_smaller_reader_can_confirm_prior_batch_without_expanding_poll() {
+    let feed = Arc::new(Feed::default());
+    feed.length.store(3, Ordering::SeqCst);
+    let control = feed_control(feed.clone());
+    let store = Arc::new(FaultStore::default());
+    let poll = args(r#"("42" 0)"#);
+    let first = {
+        let (_host, ctx) =
+            subscriber_with_limit(control.clone(), store.clone(), "audit", "shop", 2);
+        ctx.invoke(READ, poll.clone()).await.unwrap()
+    };
+    let (_host, ctx) = subscriber(control, store.clone(), "audit", "shop");
+    assert!(matches!(
+        ctx.invoke(POLL, poll.clone()).await,
+        Err(Error::Limit)
+    ));
+    feed.replaced.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        ctx.invoke(ACK, ack(&first)).await,
+        Err(Error::Integrity)
+    ));
+    feed.replaced.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        ctx.invoke(ACK, args(r#"("42" "other")"#)).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+    for _ in 0..2 {
+        assert_eq!(
+            ctx.invoke(CONFIRM, ack(&first)).await.unwrap(),
+            Datum::Boolean(true)
+        );
+    }
+    assert_eq!(store.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        unpack(&ctx.invoke(READ, poll).await.unwrap()).1,
+        args(r#"("event-2" "NodeCompleted")"#)
+    );
 }
 
 async fn completed() -> (Arc<SchemeControl>, Vec<Datum>) {

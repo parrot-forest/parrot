@@ -39,6 +39,7 @@ enum Source {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Batch {
     token: String,
     count: usize,
@@ -46,6 +47,7 @@ struct Batch {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Cursor {
     offset: u64,
     // The previous event anchors the boundary on every read, even at EOF.
@@ -151,38 +153,40 @@ impl<S: AtomicDurableStore + CheckpointStore + 'static> SchemeEventSubscription<
         else {
             return Ok((0, Cursor::default()));
         };
-        let OrchestrationValue::Bytes(bytes) = cp.state.value else {
+        let OrchestrationValue::Bytes(bytes) = &cp.state.value else {
             return Err(Error::Integrity);
         };
         let rev = cp.checkpoint_version;
-        let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| Error::Integrity)?;
-        if cp.run_id != key
-            || cp.flow_id != FORMAT
-            || cp.flow_version != 1
-            || rev == 0
-            || cp.fencing_token != rev
-            || cp.state.version != rev
-            || cp.output
-                != Some(OrchestrationValue::Bytes(
-                    digest(&(key, rev, &cursor))?.to_vec(),
-                ))
-            || (cursor.offset > 0) != cursor.anchor.is_some()
-            || (cursor.offset > 0) != cursor.last_ack.is_some()
-            || (rev % 2 == 1) != cursor.pending.is_some()
-            || cursor
-                .pending
-                .as_ref()
-                .is_some_and(|b| !(1..=MAX_BATCH).contains(&b.count))
-        {
+        let cursor: Cursor = serde_json::from_slice(bytes).map_err(|_| Error::Integrity)?;
+        if cp != Self::checkpoint(key, rev, &cursor)? {
             return Err(Error::Integrity);
         }
         Ok((rev, cursor))
     }
 
-    async fn commit(&self, key: &str, expected: u64, cursor: &Cursor) -> Result<bool> {
-        let rev = expected.checked_add(1).ok_or(Error::Limit)?;
+    fn checkpoint(key: &str, rev: u64, cursor: &Cursor) -> Result<RunCheckpoint> {
+        let confirmed = rev / 2;
+        if rev == 0
+            || cursor.offset < confirmed
+            || cursor.offset > confirmed.saturating_mul(MAX_BATCH as u64)
+            || (cursor.offset > 0) != cursor.anchor.is_some()
+            || (cursor.offset > 0) != cursor.last_ack.is_some()
+            || cursor
+                .last_ack
+                .as_ref()
+                .is_some_and(|t| Uuid::parse_str(t).is_err())
+            || (rev % 2 == 1) != cursor.pending.is_some()
+            || cursor.pending.as_ref().is_some_and(|b| {
+                !(1..=MAX_BATCH).contains(&b.count)
+                    || Uuid::parse_str(&b.token).is_err()
+                    || cursor.last_ack.as_ref() == Some(&b.token)
+                    || cursor.offset.checked_add(b.count as u64).is_none()
+            })
+        {
+            return Err(Error::Integrity);
+        }
         let bytes = serde_json::to_vec(cursor).map_err(|_| Error::Integrity)?;
-        let checkpoint = RunCheckpoint {
+        Ok(RunCheckpoint {
             admission: None,
             run_id: key.into(),
             flow_id: FORMAT.into(),
@@ -205,7 +209,12 @@ impl<S: AtomicDurableStore + CheckpointStore + 'static> SchemeEventSubscription<
             events: vec![],
             active_nodes: vec![],
             status: CheckpointStatus::InProgress,
-        };
+        })
+    }
+
+    async fn commit(&self, key: &str, expected: u64, cursor: &Cursor) -> Result<bool> {
+        let rev = expected.checked_add(1).ok_or(Error::Limit)?;
+        let checkpoint = Self::checkpoint(key, rev, cursor)?;
         match self
             .store
             .commit(DurableCommitRequest {
@@ -251,7 +260,14 @@ impl<S: AtomicDurableStore + CheckpointStore + 'static> SchemeEventSubscription<
             ctx.remaining()?;
             let (rev, mut cursor) = self.load(&key).await?;
             ctx.remaining()?;
-            let events = cursor.read(control, ctx.tenant(), run, self.limit).await?;
+            // An acknowledgement verifies an already issued batch without
+            // disclosing events above a replacement reader's smaller limit.
+            let limit = if receipt.is_some() {
+                cursor.pending.as_ref().map_or(0, |batch| batch.count)
+            } else {
+                self.limit
+            };
+            let events = cursor.read(control, ctx, run, limit).await?;
             ctx.remaining()?;
             let result = if let Some(receipt) = receipt {
                 if cursor.last_ack.as_deref() == Some(receipt) {
@@ -320,7 +336,7 @@ impl Cursor {
     async fn read(
         &self,
         control: &SchemeControl,
-        tenant: &str,
+        ctx: &Context,
         run: &str,
         limit: usize,
     ) -> Result<Vec<OrchestrationEvent>> {
@@ -330,10 +346,10 @@ impl Cursor {
         }
         let mut events = control
             .event_page(
-                tenant,
+                ctx.tenant(),
                 run,
                 self.offset.saturating_sub(1),
-                count + usize::from(self.anchor.is_some()),
+                (count + usize::from(self.anchor.is_some())).max(1),
             )
             .await?;
         if let Some(anchor) = self.anchor {
@@ -341,6 +357,27 @@ impl Cursor {
                 return Err(Error::Integrity);
             }
             events.remove(0);
+        }
+        // The backend can return fewer rows than requested. A page containing
+        // only the anchor says nothing about EOF. A replay needs every row.
+        if (self.anchor.is_some() && events.is_empty()) || self.pending.is_some() {
+            while events.len() < count {
+                ctx.remaining()?;
+                let offset = self
+                    .offset
+                    .checked_add(events.len() as u64)
+                    .ok_or(Error::Limit)?;
+                let page = control
+                    .event_page(ctx.tenant(), run, offset, count - events.len())
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                events.extend(page);
+                if self.pending.is_none() {
+                    break;
+                }
+            }
         }
         if let Some(p) = &self.pending {
             if events.len() != p.count || digest(&events)? != p.digest {
