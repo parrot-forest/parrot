@@ -16,6 +16,7 @@ from orchestration_postgres_failover import ROOT, build, instance, sql, wait_unt
 CASE = ["--ignored", "--exact", "handoff::two_host_lease_handoff", "--nocapture"]
 AGENT = ["--ignored", "--exact", "postgres::worker::process_receipt_and_crash_recovery_settle_once",
          "--nocapture"]
+MCP = ["--ignored", "--exact", "handoff::shared_mcp_session", "--nocapture"]
 ROLE = "PARROT_TEST_HANDOFF_ROLE"
 APP = "PARROT_TEST_HANDOFF_APP"
 URL = "PARROT_ORCHESTRATION_DATABASE_URL"
@@ -36,7 +37,7 @@ def remote(args, *cmd):
 
 
 def invocation(args, env, exe, role, sockets, remote_owner):
-    case = AGENT if args.case == "agent" else CASE
+    case = {"agent": AGENT, "mcp": MCP}.get(args.case, CASE)
     tag = f"&application_name=agent-{role}" if role in ("owner-charge", "owner-journal") else ""
     injection = getattr(args, "interrupt", None)
     settings = {"PARROT_TEST_INTERRUPT_COMMIT": injection} if injection else {}
@@ -68,9 +69,10 @@ def invocation(args, env, exe, role, sockets, remote_owner):
     return command, env
 
 
-def agent_binary():
+def agent_binary(mcp=False):
     cmd = ["cargo", "test", "--locked", "-p", "parrot-orchestration-agent-adapter",
-           "--features", "postgres", "--test", "application_stack", "--no-run", "--message-format=json"]
+           "--features", "receipt-http" if mcp else "postgres",
+           "--test", "settlement" if mcp else "application_stack", "--no-run", "--message-format=json"]
     lines = subprocess.check_output(cmd, text=True, cwd=ROOT).splitlines()
     exe, = [a["executable"] for a in map(json.loads, lines)
             if a.get("executable") and a["profile"]["test"]]
@@ -137,6 +139,45 @@ def agent_cycle(args, exe, env, root, remote_owner, sockets, promote=None, inter
                 bills=1, **usage, **database)
 
 
+def mcp_cycle(args, exe, env, root, remote_owner, sockets, run):
+    cmd, settings = invocation(args, env, exe, "owner", sockets, remote_owner)
+    log = root / "mcp-owner.log"
+    with log.open("wb") as output, subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+            env=settings, text=True) as owner:
+        try:
+            def ready():
+                if owner.poll() is not None:
+                    raise RuntimeError(log.read_text())
+                return re.search(r"^MCP_READY ([1-9][0-9]{0,4} [a-f0-9]{64})$",
+                                 log.read_text(), re.MULTILINE)
+
+            wait_until(ready, "MCP original connection did not start")
+            takeover = run("takeover", ready().group(1))
+            matches = re.findall(r"^MCP_RECOVERED 2 (\d+) (\d+)$", takeover, re.MULTILINE)
+            if len(matches) != 1:
+                raise RuntimeError(takeover)
+            size, cost = map(int, matches[0])
+            if not size or cost != 14 + 2 * size:
+                raise RuntimeError("MCP charge mismatch")
+            owner.communicate("resume\n", timeout=30)
+            transcript = log.read_text()
+            if (owner.returncode or transcript.splitlines().count("MCP_STALE_REJECTED") != 1
+                    or "1 passed; 0 failed; 0 ignored" not in transcript):
+                raise RuntimeError(transcript)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait()
+    state = sql(env, int(env["PGPORT"]), f"""select checkpoint_version, fencing_token,
+        (select count(*) from orchestration_events where application_id=r.application_id)
+        from orchestration_runs r where application_id='{env[APP]}'""")
+    if state != "6|5|6":
+        raise RuntimeError(f"unexpected MCP ledger state {state}")
+    return dict(owner="remote" if remote_owner else "local", state=state, calls=2,
+                charged_bytes=size, cost_micros=cost, stale_rejected=True)
+
+
 def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
     sockets = []
     env = {**env, APP: "parrot-handoff-" + uuid.uuid4().hex}
@@ -154,6 +195,8 @@ def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
         return line.split(" ", 1)[1]
 
     try:
+        if args.case == "mcp":
+            return mcp_cycle(args, exe, env, root, remote_owner, sockets, run)
         if args.case == "agent":
             return agent_cycle(args, exe, env, root, remote_owner, sockets, promote, interrupt)
         cmd, child_env = invocation(args, env, exe, "owner", sockets, remote_owner)
@@ -197,7 +240,7 @@ def cycle(args, exe, env, root, remote_owner, promote=None, interrupt=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", choices=["lease", "agent"], default="lease")
+    parser.add_argument("--case", choices=["lease", "agent", "mcp"], default="lease")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin", required=True)
@@ -208,7 +251,7 @@ def main():
     if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
         parser.error("specify a positive cycle count and an absolute remote test executable path")
     args.uid = remote(args, "id", "-u")
-    exe = agent_binary() if args.case == "agent" else build()
+    exe = agent_binary(args.case == "mcp") if args.case in ("agent", "mcp") else build()
     print(json.dumps(dict(case=args.case, local=os.uname().sysname, local_arch=os.uname().machine,
                           remote=remote(args, "uname", "-sm"),
                           local_binary=hashlib.sha256(exe.read_bytes()).hexdigest(),

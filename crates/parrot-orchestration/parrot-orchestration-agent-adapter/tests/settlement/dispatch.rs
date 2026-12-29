@@ -295,7 +295,7 @@ pub(super) async fn prepare(db: &sqlx::PgPool) {
     tx.commit().await.unwrap();
 }
 
-async fn receive(
+pub(super) async fn receive(
     server: &TcpListener,
     method: &str,
 ) -> (TcpStream, Option<String>, serde_json::Value) {
