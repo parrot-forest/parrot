@@ -141,6 +141,8 @@ impl From<FileStoreError> for DurableError {
 #[derive(Clone)]
 struct FileStore {
     root: Arc<PathBuf>,
+    #[cfg(test)]
+    publish_unix_ms: Option<u64>,
     fail_write: Option<Arc<std::sync::atomic::AtomicBool>>,
     ambiguous_legacy_root: Option<Arc<PathBuf>>,
     lock: Arc<Mutex<()>>,
@@ -986,6 +988,8 @@ impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Arc::new(root.into()),
+            #[cfg(test)]
+            publish_unix_ms: None,
             fail_write: None,
             ambiguous_legacy_root: None,
             lock: Arc::new(Mutex::new(())),
@@ -1119,6 +1123,21 @@ impl FileStore {
             .map(|_| ())
     }
 
+    async fn write_before<T: Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+        expires_unix_ms: u64,
+    ) -> Result<(), DurableError> {
+        if !self
+            .write_with_validity(path, value, Some(0..expires_unix_ms))
+            .await?
+        {
+            return Err(DurableError::Fenced);
+        }
+        Ok(())
+    }
+
     async fn write_with_validity<T: Serialize>(
         &self,
         path: &Path,
@@ -1146,32 +1165,38 @@ impl FileStore {
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         drop(file);
-        #[cfg(windows)]
-        {
-            let dest = path.to_owned();
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::task::spawn_blocking(move || {
-                let result = replace_windows(&temp, &dest, validity, || tx.is_closed());
-                if !matches!(result, Ok(true)) {
-                    // Only this writer's unpublished temporary file is ours.
-                    let _ = std::fs::remove_file(temp);
+        #[cfg(not(test))]
+        let now = now_unix_ms;
+        #[cfg(test)]
+        let now = {
+            let at_publish = self.publish_unix_ms;
+            move || at_publish.unwrap_or_else(now_unix_ms)
+        };
+        // Check the lease inside the worker. Waiting for a blocking thread
+        // after checking the deadline can publish an expired owner's write.
+        let dest = path.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let result = replace_windows(&temp, &dest, validity, now, || tx.is_closed());
+            #[cfg(not(windows))]
+            let result = (|| -> std::io::Result<bool> {
+                if tx.is_closed() || validity.is_some_and(|window| !window.contains(&now())) {
+                    return Ok(false);
                 }
-                let _ = tx.send(result);
-            });
-            Ok(rx.await.map_err(std::io::Error::other)??)
-        }
-        #[cfg(not(windows))]
-        {
-            if validity.is_some_and(|window| !window.contains(&now_unix_ms())) {
-                tokio::fs::remove_file(&temp).await?;
-                return Ok(false);
+                std::fs::rename(&temp, &dest)?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::File::open(parent)?.sync_all()?;
+                }
+                Ok(true)
+            })();
+            if !matches!(result, Ok(true)) {
+                // Only this writer's unpublished temporary file is ours.
+                let _ = std::fs::remove_file(temp);
             }
-            tokio::fs::rename(temp, path).await?;
-            if let Some(parent) = path.parent() {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(true)
-        }
+            let _ = tx.send(result);
+        });
+        Ok(rx.await.map_err(std::io::Error::other)??)
     }
 
     async fn remove(&self, path: &Path) -> Result<(), FileStoreError> {
@@ -1244,6 +1269,7 @@ fn replace_windows(
     temp: &Path,
     dest: &Path,
     validity: Option<std::ops::Range<u64>>,
+    now: impl Fn() -> u64,
     cancelled: impl Fn() -> bool,
 ) -> std::io::Result<bool> {
     use std::os::windows::ffi::OsStrExt;
@@ -1269,7 +1295,7 @@ fn replace_windows(
     let to = wide(dest)?;
     retry_windows_replace(
         validity,
-        now_unix_ms,
+        now,
         cancelled,
         || {
             // SAFETY: both NUL-terminated buffers live through the synchronous call.
@@ -1922,9 +1948,8 @@ impl IdempotencyStore for FileIdempotencyStore {
             }
         } else {
             self.store
-                .write(&result_path, &result)
-                .await
-                .map_err(DurableError::from)?;
+                .write_before(&result_path, &result, claim.expires_unix_ms)
+                .await?;
         }
         self.store
             .remove(&claim_path)
@@ -1955,11 +1980,11 @@ impl IdempotencyStore for FileIdempotencyStore {
         if claim.token != lease.token || claim.expires_unix_ms <= now {
             return Err(DurableError::Fenced);
         }
+        let old_expiry = claim.expires_unix_ms;
         claim.expires_unix_ms = now.saturating_add(ttl_ms.max(1));
         self.store
-            .write(&path, &claim)
-            .await
-            .map_err(DurableError::from)?;
+            .write_before(&path, &claim, old_expiry.min(claim.expires_unix_ms))
+            .await?;
         Ok(IdempotencyLease {
             key: lease.key.clone(),
             token: claim.token,
@@ -2410,9 +2435,8 @@ impl TimerStore for FileTimerStore {
             .filter(|timer| timer.timer_id != claim.timer.timer_id)
             .collect::<Vec<_>>();
         self.store
-            .write(&path, &remaining)
-            .await
-            .map_err(DurableError::from)?;
+            .write_before(&path, &remaining, current.expires_unix_ms)
+            .await?;
         self.store
             .remove(&claim_path)
             .await
@@ -2463,9 +2487,8 @@ impl TimerStore for FileTimerStore {
             timer.due_unix_ms = retry_at_unix_ms;
         }
         self.store
-            .write(&path, &timers)
-            .await
-            .map_err(DurableError::from)?;
+            .write_before(&path, &timers, current.expires_unix_ms)
+            .await?;
         self.store
             .remove(&claim_path)
             .await
@@ -3058,6 +3081,9 @@ mod tests {
 
         let timers = FileTimerStore::new(dir.path());
         let timer_now = now_unix_ms();
+        // The due-time cutoffs are logical, but ack/nack use the system clock.
+        // Leave room for slow fsyncs. Expiry is tested separately at publication.
+        let ttl = 60_000;
         timers
             .schedule(TimerRecord {
                 timer_id: "timer-1".into(),
@@ -3067,17 +3093,17 @@ mod tests {
             .await
             .unwrap();
         assert!(FileTimerStore::new(dir.path())
-            .claim_due(timer_now.saturating_sub(1), "owner-a".into(), 1_000)
+            .claim_due(timer_now.saturating_sub(1), "owner-a".into(), ttl)
             .await
             .unwrap()
             .is_empty());
         let claims = FileTimerStore::new(dir.path())
-            .claim_due(timer_now, "owner-a".into(), 1_000)
+            .claim_due(timer_now, "owner-a".into(), ttl)
             .await
             .unwrap();
         assert_eq!(claims.len(), 1);
         assert!(FileTimerStore::new(dir.path())
-            .claim_due(200, "owner-b".into(), 100)
+            .claim_due(timer_now, "owner-b".into(), ttl)
             .await
             .unwrap()
             .is_empty());
@@ -3086,12 +3112,12 @@ mod tests {
             .await
             .unwrap();
         let retry = FileTimerStore::new(dir.path())
-            .claim_due(timer_now.saturating_add(99), "owner-b".into(), 1_000)
+            .claim_due(timer_now.saturating_add(99), "owner-b".into(), ttl)
             .await
             .unwrap();
         assert!(retry.is_empty());
         let retry = FileTimerStore::new(dir.path())
-            .claim_due(timer_now.saturating_add(100), "owner-b".into(), 1_000)
+            .claim_due(timer_now.saturating_add(100), "owner-b".into(), ttl)
             .await
             .unwrap();
         assert_eq!(retry.len(), 1);
@@ -3100,7 +3126,7 @@ mod tests {
             .await
             .unwrap();
         assert!(FileTimerStore::new(dir.path())
-            .claim_due(timer_now.saturating_add(100), "owner-b".into(), 1_000)
+            .claim_due(timer_now.saturating_add(100), "owner-b".into(), ttl)
             .await
             .unwrap()
             .is_empty());
@@ -3180,6 +3206,51 @@ mod tests {
                 .await,
             Err(DurableError::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn timer_expiry_at_publish_preserves_schedule_and_claim() {
+        for acknowledge in [true, false] {
+            let dir = tempdir().unwrap();
+            let mut timers = FileTimerStore::new(dir.path());
+            let now = now_unix_ms();
+            let timer = TimerRecord {
+                timer_id: "redelivery".into(),
+                run_id: "run".into(),
+                due_unix_ms: now,
+            };
+            timers.schedule(timer.clone()).await.unwrap();
+            let claim = timers
+                .claim_due(now, "first".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            timers.store.publish_unix_ms = Some(claim.expires_unix_ms);
+            let result = if acknowledge {
+                timers.ack(&claim).await
+            } else {
+                timers.nack(&claim, claim.expires_unix_ms + 100).await
+            };
+            assert!(
+                matches!(result, Err(DurableError::Fenced)),
+                "ack={acknowledge} {result:?}"
+            );
+            let reopened = FileTimerStore::new(dir.path());
+            assert!(reopened
+                .claim_due(claim.expires_unix_ms - 1, "second".into(), 60_000)
+                .await
+                .unwrap()
+                .is_empty());
+            let recovered = reopened
+                .claim_due(claim.expires_unix_ms, "second".into(), 60_000)
+                .await
+                .unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].timer, timer);
+            assert_ne!(recovered[0].claim_id, claim.claim_id);
+            reopened.ack(&recovered[0]).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3493,6 +3564,39 @@ mod tests {
             atomic.pending("tenant-a", 1).await.unwrap()[0].attempts,
             u32::MAX
         );
+    }
+
+    #[tokio::test]
+    async fn idempotency_expiry_at_publish_preserves_owner_and_rejects_result() {
+        let dir = tempdir().unwrap();
+        let mut store = FileIdempotencyStore::new(dir.path());
+        let lease = store.claim_lease("order").await.unwrap().unwrap();
+        store.store.publish_unix_ms = Some(lease.expires_unix_ms);
+        let result = RunResult {
+            run_id: "order".into(),
+            output: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: Vec::new(),
+        };
+        assert!(matches!(
+            store.put_lease(&lease, result).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            store.renew_lease(&lease, 120_000).await,
+            Err(DurableError::Fenced)
+        ));
+        let reopened = FileIdempotencyStore::new(dir.path());
+        assert!(reopened.get("order").await.unwrap().is_none());
+        let claim = reopened
+            .store
+            .read::<IdempotencyClaim>(&reopened.store.path("claims", "order"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.token, lease.token);
+        assert_eq!(claim.expires_unix_ms, lease.expires_unix_ms);
     }
 
     #[tokio::test]
