@@ -91,6 +91,11 @@ pub fn consumer_id(name: &str) -> Result<(), DurableError> {
 /// recovery records. Only monitors may accept a snapshot in place of events.
 #[async_trait]
 pub trait EventFeed: Send + Sync {
+    /// Trusted scope for serving a remote reader. Unbound stores cannot be
+    /// exposed by the subscription service.
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        None
+    }
     /// Replay every event, including retained prefixes. Fail on unavailable history.
     async fn read_feed(
         &self,

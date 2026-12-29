@@ -21,6 +21,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+mod subscription;
+pub use subscription::{FeedAccess, FeedOperation, FeedReply, FeedService};
+
 /// Major version of the service protocol.  Unknown versions must fail closed.
 pub const DURABLE_SERVICE_PROTOCOL_VERSION: u16 = 1;
 /// Maximum encoded request or response accepted by the reference transport.
@@ -210,6 +213,8 @@ pub enum DurableServiceOperation {
         claim: TimerClaim,
         retry_at_unix_ms: u64,
     },
+    /// Served only by an authenticated, consumer-specific feed handler.
+    Feed(FeedOperation),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,6 +231,7 @@ pub enum DurableServiceValue {
     TimerRecords(Vec<TimerRecord>),
     TimerClaims(Vec<TimerClaim>),
     Bool(bool),
+    Feed(Box<FeedReply>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1088,6 +1094,7 @@ impl<S> StoreBackedDurableService<S> {
                 check_key(&claim.claim_id, "timer claim id")?;
             }
             DurableServiceOperation::TimerDue { .. } => {}
+            DurableServiceOperation::Feed(_) => return Err(DurableError::Conflict),
         }
         Ok(())
     }
@@ -1122,6 +1129,7 @@ where
             self.validate_operation(&request.namespace, &request.operation)?;
             let operation = request.operation;
             match operation {
+                DurableServiceOperation::Feed(_) => Err(DurableError::Conflict),
                 DurableServiceOperation::Commit(request) => {
                     self.store.commit(request).await?;
                     Ok(DurableServiceValue::Unit)

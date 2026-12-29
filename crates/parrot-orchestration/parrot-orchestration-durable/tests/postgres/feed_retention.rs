@@ -121,6 +121,70 @@ async fn expired_monitor_and_lossless_consumer_cross_the_same_boundary() {
 }
 
 #[tokio::test]
+async fn feed_service_handoff_keeps_cursor_across_pools_and_rejects_stale_snapshot() {
+    use parrot_orchestration_durable::service::{
+        serve_tcp, DurableServiceClient, FeedAccess, FeedService, TcpDurableServiceTransport,
+    };
+    use parrot_orchestration_runtime::feed::EventFeed;
+    use std::sync::Arc;
+    let Some((db, owner, _)) = run().await else {
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let mut owner = configure(&db, owner, &dir).await;
+    change(&db,"update orchestration_feed set body=jsonb_set(body,'{occurred_unix_ms}',to_jsonb(floor(extract(epoch from now())*1000)::bigint)) where application_id=$1 and sequence=4").await;
+    let original = db.read_feed(RUN, 0, 1024).await.unwrap();
+    assert!(original.len() > 4);
+    assert_eq!(owner.archive_feed_page().await.unwrap().events, 3);
+    let mut old = None;
+    for round in 0..2 {
+        let pool = sqlx::PgPool::connect_with((*db.pool().connect_options()).clone())
+            .await
+            .unwrap();
+        let replica = PostgresAtomicDurableStore::new(pool.clone(), db.namespace().clone())
+            .with_event_archive(policy(), backend(&dir))
+            .unwrap();
+        let server = FeedService::new(Arc::new(replica), RUN, "ops", FeedAccess::Monitor).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(
+                listener.local_addr().unwrap().to_string(),
+            )),
+            db.namespace().clone(),
+        );
+        let task = tokio::spawn(serve_tcp(listener, Arc::new(server)));
+        if round == 0 {
+            let FeedPage::CursorExpired(snapshot) =
+                client.read_feed_page(RUN, 0, 10).await.unwrap()
+            else {
+                panic!()
+            };
+            client
+                .ack_feed_snapshot(RUN, "ops", 0, &snapshot)
+                .await
+                .unwrap();
+            old = Some(snapshot);
+        } else {
+            assert_eq!(client.feed_cursor(RUN, "ops").await.unwrap(), 3);
+            assert_eq!(client.read_feed(RUN, 0, 1024).await.unwrap(), original);
+            client
+                .ack_feed(RUN, "ops", 4, &original[3].event_id)
+                .await
+                .unwrap();
+            assert!(client
+                .ack_feed_snapshot(RUN, "ops", 0, old.as_ref().unwrap())
+                .await
+                .is_err());
+            assert_eq!(client.feed_cursor(RUN, "ops").await.unwrap(), 4);
+        }
+        task.abort();
+        let _ = task.await;
+        pool.close().await;
+    }
+    assert_eq!(db.feed_cursor(RUN, "ops").await.unwrap(), 4);
+}
+
+#[tokio::test]
 async fn missing_or_corrupt_segment_rolls_back_history_restore() {
     let Some((db, owner, _)) = run().await else {
         return;

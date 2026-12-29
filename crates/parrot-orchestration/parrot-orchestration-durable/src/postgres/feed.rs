@@ -254,6 +254,9 @@ impl PostgresAtomicDurableStore {
 
 #[async_trait]
 impl EventFeed for PostgresAtomicDurableStore {
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        Some(self.namespace())
+    }
     async fn read_feed(
         &self,
         run: &str,

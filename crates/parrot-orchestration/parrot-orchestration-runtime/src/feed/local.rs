@@ -34,6 +34,9 @@ impl MemoryAtomicDurableStore {
 }
 #[async_trait]
 impl EventFeed for MemoryAtomicDurableStore {
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        self.namespace.as_ref()
+    }
     async fn read_feed(
         &self,
         run: &str,

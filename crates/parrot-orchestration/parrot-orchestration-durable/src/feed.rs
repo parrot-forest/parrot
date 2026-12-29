@@ -150,6 +150,9 @@ impl FileAtomicDurableStore {
 
 #[async_trait]
 impl EventFeed for FileAtomicDurableStore {
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        self.namespace.as_ref()
+    }
     async fn read_feed(
         &self,
         run: &str,
@@ -193,6 +196,9 @@ impl EventFeed for FileAtomicDurableStore {
 }
 #[async_trait]
 impl EventFeed for FileDurableServiceStore {
+    fn feed_namespace(&self) -> Option<&DurableNamespace> {
+        self.atomic.feed_namespace()
+    }
     async fn read_feed(
         &self,
         run: &str,
