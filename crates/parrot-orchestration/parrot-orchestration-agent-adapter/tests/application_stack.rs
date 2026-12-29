@@ -684,6 +684,121 @@ async fn cancelling_workflow_cancels_agent_activity() {
 }
 
 #[tokio::test]
+async fn control_lookup_never_uses_a_prefix_or_rewrites_terminal_state() {
+    let activity = AgentActivity::new(child_runner(Arc::new(TransformAgent {
+        seen: Default::default(),
+    })));
+    let node = workflow_node("agent", ACTIVITY);
+    let mut ctx = agent_receipt::context("shop");
+    ctx.run_id = "order:child".into();
+    activity.execute(&node, ctx).await.unwrap();
+    let before = activity.inspect("order:child").unwrap();
+    assert!(activity.inspect("order").is_none());
+    assert!(activity.cancel("order", "wrong parent").is_err());
+    assert!(activity.pause("order:child", "finished").is_err());
+    assert!(activity.resume("order:child").is_err());
+    assert!(activity.cancel("order:child", "finished").is_err());
+    assert_eq!(activity.inspect("order:child").unwrap(), before);
+}
+
+#[tokio::test]
+async fn control_lookup_isolates_tenants_and_delimiters_without_duplicate_admission() {
+    use parrot_orchestration_agent_adapter::AgentActivityStatus as Status;
+    let activity = AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_secs(5),
+    })));
+    let mut left = agent_receipt::context("shop");
+    left.run_id = "parent:branch".into();
+    let mut right = left.clone();
+    right.run_id = "parent".into();
+    right.node_id = "branch:agent".into();
+    let mut tenant = left.clone();
+    tenant.tenant_id.push('2');
+    let left_node = workflow_node(&left.node_id, ACTIVITY);
+    let right_node = workflow_node(&right.node_id, ACTIVITY);
+    let mut first = activity.execute(&left_node, left.clone());
+    let mut second = activity.execute(&right_node, right.clone());
+    let mut third = activity.execute(&left_node, tenant.clone());
+    tokio::select! {
+        biased;
+        r = &mut first => panic!("first exited: {r:?}"),
+        r = &mut second => panic!("second exited: {r:?}"),
+        r = &mut third => panic!("third exited: {r:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    let mut retry = left.clone();
+    retry.attempt += 1;
+    assert!(activity.execute(&left_node, retry).await.is_err());
+    assert!(activity.cancel(&left.run_id, "ambiguous").is_err());
+    activity.cancel_step(&tenant, "stop").unwrap();
+    activity.pause(&right.run_id, "review").unwrap();
+    assert_eq!(
+        activity.inspect_step(&left).unwrap().status,
+        Status::Running
+    );
+    assert_eq!(
+        activity.inspect_step(&right).unwrap().status,
+        Status::Paused
+    );
+    assert_eq!(
+        activity.inspect_step(&tenant).unwrap().status,
+        Status::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn control_lookup_rejects_an_ambiguous_parallel_parent() {
+    let activity = AgentActivity::new(child_runner(Arc::new(SlowAgent {
+        delay: Duration::from_secs(5),
+    })));
+    let node = workflow_node("agent", ACTIVITY);
+    let left = agent_receipt::context("shop");
+    let mut right = left.clone();
+    right.step_id = "two".into();
+    let mut first = activity.execute(&node, left.clone());
+    let mut second = activity.execute(&node, right.clone());
+    tokio::select! {
+        biased;
+        result = &mut first => panic!("left exited: {result:?}"),
+        result = &mut second => panic!("right exited: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    assert!(activity.pause("parent", "ambiguous").is_err());
+    assert!(activity.cancel("parent", "ambiguous").is_err());
+    assert!(activity.inspect("parent").is_none());
+    use parrot_orchestration_agent_adapter::AgentActivityStatus as Status;
+    activity.pause_step(&left, "review").unwrap();
+    assert_eq!(activity.inspect_step(&left).unwrap().status, Status::Paused);
+    assert_eq!(
+        activity.inspect_step(&right).unwrap().status,
+        Status::Running
+    );
+    for field in 0..5 {
+        let mut other = left.clone();
+        match field {
+            0 => other.tenant_id.push('x'),
+            1 => other.application_id.push('x'),
+            2 => other.runtime_id.push('x'),
+            3 => other.flow_version += 1,
+            _ => other.attempt += 1,
+        }
+        assert!(activity.inspect_step(&other).is_none());
+        assert!(activity.cancel_step(&other, "wrong scope").is_err());
+    }
+    activity.resume_step(&left).unwrap();
+    activity.cancel_step(&right, "stop").unwrap();
+    assert_eq!(
+        activity.inspect_step(&left).unwrap().status,
+        Status::Running
+    );
+    assert_eq!(
+        activity.inspect_step(&right).unwrap().status,
+        Status::Cancelled
+    );
+    assert!(activity.resume_step(&right).is_err());
+}
+
+#[tokio::test]
 async fn agent_activity_can_pause_resume_and_observe_child_run() {
     let activity = Arc::new(AgentActivity::new(child_runner(Arc::new(SlowAgent {
         delay: Duration::from_millis(100),

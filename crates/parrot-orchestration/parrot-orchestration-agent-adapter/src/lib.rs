@@ -81,7 +81,47 @@ pub struct AgentActivityInspection {
     pub last_error: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ControlKey {
+    scope: Option<(String, String, String, u64)>,
+    run: String,
+    node: String,
+    step: String,
+}
+
+impl ControlKey {
+    fn from_context(ctx: &NodeContext) -> Self {
+        Self {
+            scope: Some((
+                ctx.tenant_id.clone(),
+                ctx.application_id.clone(),
+                ctx.runtime_id.clone(),
+                ctx.flow_version,
+            )),
+            run: ctx.run_id.clone(),
+            node: ctx.node_id.clone(),
+            step: ctx.step_id.clone(),
+        }
+    }
+
+    fn matches_record(&self, record: &ChildRunRecord) -> bool {
+        self.run == record.parent_run_id
+            && self.node == record.node_id
+            && self.step == record.step_id
+    }
+}
+
+enum ControlAction {
+    Pause(String),
+    Resume,
+    Cancel(String),
+}
+
+type Controls = BTreeMap<ControlKey, AgentActivityControl>;
+
 struct AgentActivityControl {
+    attempt: u32,
+    owner: Arc<()>,
     cancellation: AgentCancellationFlag,
     inspection: AgentActivityInspection,
     active: bool,
@@ -91,15 +131,16 @@ pub struct AgentActivity {
     worker_binding: Option<String>,
     receipt: std::sync::OnceLock<(ResourceCost, u32)>,
     runner: Arc<GraphRunner>,
-    controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
+    controls: Arc<Mutex<Controls>>,
     media_uri_policy: Option<Arc<MediaUriPolicy>>,
     media_store: Option<Arc<dyn MediaStore>>,
     child_runs: Option<Arc<dyn ChildRunStore>>,
 }
 
 struct ActivityGuard {
-    controls: Arc<Mutex<BTreeMap<String, AgentActivityControl>>>,
-    key: String,
+    controls: Arc<Mutex<Controls>>,
+    key: ControlKey,
+    owner: Arc<()>,
     cancellation: AgentCancellationFlag,
     child_store: Option<Arc<dyn ChildRunStore>>,
     child_record: Option<ChildRunRecord>,
@@ -140,7 +181,7 @@ impl Drop for ActivityGuard {
         let unresolved = matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
-            if control.active {
+            if control.active && Arc::ptr_eq(&self.owner, &control.owner) {
                 control.active = false;
                 if unresolved {
                     control.inspection.status = AgentActivityStatus::Unknown;
@@ -206,7 +247,7 @@ impl ActivityGuard {
 
 fn terminal_persistence_unknown(
     activity: &AgentActivity,
-    control_key: &str,
+    control_key: &ControlKey,
     operation_id: &str,
     error: AgentActivityError,
 ) -> NodeOutcome {
@@ -270,64 +311,111 @@ impl AgentActivity {
         &self.runner
     }
 
-    /// Pauses an in-flight child run at the next Agent node boundary.
+    /// Run-only controls require a unique exact parent. Use the step APIs for parallel children.
     pub fn pause(&self, run_id: &str, reason: impl Into<String>) -> Result<(), AgentActivityError> {
-        let key = self
-            .lookup_key(run_id)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = lock_controls(&self.controls);
-        let control = controls
-            .get_mut(&key)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        control.cancellation.pause();
-        control.inspection.status = AgentActivityStatus::Paused;
-        control.inspection.last_error = Some(reason.into());
-        Ok(())
+        self.apply_control(run_id, None, ControlAction::Pause(reason.into()))
     }
 
-    /// Resumes a child run paused by [`Self::pause`].
     pub fn resume(&self, run_id: &str) -> Result<(), AgentActivityError> {
-        let key = self
-            .lookup_key(run_id)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = lock_controls(&self.controls);
-        let control = controls
-            .get_mut(&key)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        control.cancellation.resume();
-        if control.inspection.status == AgentActivityStatus::Paused {
-            control.inspection.status = AgentActivityStatus::Running;
-            control.inspection.last_error = None;
-        }
-        Ok(())
+        self.apply_control(run_id, None, ControlAction::Resume)
     }
 
-    /// Cancels an in-flight child run and lets the orchestration node observe
-    /// the cancellation as a structured `NodeError::Cancelled`.
     pub fn cancel(
         &self,
         run_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), AgentActivityError> {
-        let key = self
-            .lookup_key(run_id)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        let mut controls = lock_controls(&self.controls);
-        let control = controls
-            .get_mut(&key)
-            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
-        control.cancellation.cancel();
-        control.inspection.status = AgentActivityStatus::Cancelled;
-        control.inspection.last_error = Some(reason.into());
-        Ok(())
+        self.apply_control(run_id, None, ControlAction::Cancel(reason.into()))
     }
 
-    /// Returns the last observed lifecycle state for a child run.
+    /// Returns None for a missing or ambiguous parent.
     pub fn inspect(&self, run_id: &str) -> Option<AgentActivityInspection> {
-        let key = self.lookup_key(run_id)?;
+        let controls = lock_controls(&self.controls);
+        let key = Self::unique_key(&controls, run_id).ok()?;
+        Some(controls.get(&key)?.inspection.clone())
+    }
+
+    /// Target the admitted scope and attempt. Authorization belongs to the caller.
+    pub fn pause_step(
+        &self,
+        ctx: &NodeContext,
+        reason: impl Into<String>,
+    ) -> Result<(), AgentActivityError> {
+        self.apply_control(&ctx.run_id, Some(ctx), ControlAction::Pause(reason.into()))
+    }
+
+    pub fn resume_step(&self, ctx: &NodeContext) -> Result<(), AgentActivityError> {
+        self.apply_control(&ctx.run_id, Some(ctx), ControlAction::Resume)
+    }
+
+    pub fn cancel_step(
+        &self,
+        ctx: &NodeContext,
+        reason: impl Into<String>,
+    ) -> Result<(), AgentActivityError> {
+        self.apply_control(&ctx.run_id, Some(ctx), ControlAction::Cancel(reason.into()))
+    }
+
+    pub fn inspect_step(&self, ctx: &NodeContext) -> Option<AgentActivityInspection> {
         lock_controls(&self.controls)
-            .get(&key)
+            .get(&ControlKey::from_context(ctx))
+            .filter(|control| control.attempt == ctx.attempt)
             .map(|control| control.inspection.clone())
+    }
+
+    fn unique_key(controls: &Controls, run_id: &str) -> Result<ControlKey, AgentActivityError> {
+        let mut matches = controls.keys().filter(|key| key.run == run_id);
+        let key = matches
+            .next()
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
+        if matches.next().is_some() {
+            return Err(AgentActivityError::Agent(
+                "ambiguous parent run, supply the child context".into(),
+            ));
+        }
+        Ok(key.clone())
+    }
+
+    fn apply_control(
+        &self,
+        run_id: &str,
+        ctx: Option<&NodeContext>,
+        action: ControlAction,
+    ) -> Result<(), AgentActivityError> {
+        let mut controls = lock_controls(&self.controls);
+        let key = match ctx {
+            Some(ctx) => ControlKey::from_context(ctx),
+            None => Self::unique_key(&controls, run_id)?,
+        };
+        let control = controls
+            .get_mut(&key)
+            .filter(|c| {
+                c.active
+                    && matches!(
+                        c.inspection.status,
+                        AgentActivityStatus::Running | AgentActivityStatus::Paused
+                    )
+                    && ctx.is_none_or(|ctx| c.attempt == ctx.attempt)
+            })
+            .ok_or_else(|| AgentActivityError::RunNotFound(run_id.into()))?;
+        match action {
+            ControlAction::Pause(reason) => {
+                control.cancellation.pause();
+                control.inspection.status = AgentActivityStatus::Paused;
+                control.inspection.last_error = Some(reason);
+            }
+            ControlAction::Resume => {
+                control.cancellation.resume();
+                control.inspection.status = AgentActivityStatus::Running;
+                control.inspection.last_error = None;
+            }
+            ControlAction::Cancel(reason) => {
+                control.cancellation.cancel();
+                control.inspection.status = AgentActivityStatus::Cancelled;
+                control.inspection.last_error = Some(reason);
+            }
+        }
+        Ok(())
     }
 
     /// Reconciles a child that was admitted by this adapter but completed in
@@ -350,13 +438,9 @@ impl AgentActivity {
             .await
             .map_err(|error| AgentActivityError::ReconciliationConflict(error.to_string()))?
             .ok_or_else(|| AgentActivityError::RunNotFound(child_run_id.into()))?;
-        let control_key = format!(
-            "{}:{}:{}",
-            existing.parent_run_id, existing.node_id, existing.step_id
-        );
         if lock_controls(&self.controls)
-            .get(&control_key)
-            .is_some_and(|control| control.active)
+            .iter()
+            .any(|(k, c)| k.matches_record(&existing) && c.active)
         {
             return Err(AgentActivityError::ReconciliationConflict(
                 "local child execution is still active".into(),
@@ -416,62 +500,85 @@ impl AgentActivity {
             ChildRunStatus::Failed => AgentActivityStatus::Failed,
             ChildRunStatus::Cancelled => AgentActivityStatus::Cancelled,
         };
-        let key = format!(
-            "{}:{}:{}",
-            record.parent_run_id, record.node_id, record.step_id
-        );
+        let inspection = AgentActivityInspection {
+            run_id: record.parent_run_id.clone(),
+            status: activity_status,
+            last_error: error,
+        };
         let mut controls = lock_controls(&self.controls);
-        let control = controls.entry(key).or_insert_with(|| AgentActivityControl {
-            cancellation: AgentCancellationFlag::new(),
-            inspection: AgentActivityInspection {
-                run_id: record.parent_run_id.clone(),
-                status: activity_status.clone(),
-                last_error: error.clone(),
-            },
-            active: false,
-        });
-        control.inspection.status = activity_status;
-        control.inspection.last_error = error;
-        control.active = false;
-        control.inspection.clone()
+        // A durable relationship has no attempt or scope fields. Do not guess
+        // between local scopes or overwrite a newly registered execution.
+        let mut matches = controls
+            .iter_mut()
+            .filter(|(k, _)| k.matches_record(record));
+        if let Some((_, control)) = matches.next() {
+            if !control.active && matches.next().is_none() {
+                control.inspection = inspection.clone();
+            }
+        } else {
+            let key = ControlKey {
+                scope: None,
+                run: record.parent_run_id.clone(),
+                node: record.node_id.clone(),
+                step: record.step_id.clone(),
+            };
+            controls.insert(
+                key,
+                AgentActivityControl {
+                    attempt: 0,
+                    owner: Arc::new(()),
+                    cancellation: AgentCancellationFlag::new(),
+                    inspection: inspection.clone(),
+                    active: false,
+                },
+            );
+        }
+        inspection
     }
 
     fn register_run(
         &self,
-        control_key: &str,
-        run_id: &str,
+        control_key: &ControlKey,
+        attempt: u32,
         cancellation: AgentCancellationFlag,
-    ) -> Result<(), NodeError> {
+    ) -> Result<Arc<()>, NodeError> {
+        let run_id = &control_key.run;
         let mut controls = lock_controls(&self.controls);
         if controls
             .get(control_key)
             .is_some_and(|control| control.active)
         {
             return Err(NodeError::NonRetryable(
-                AgentActivityError::RunAlreadyActive(run_id.into()).to_string(),
+                AgentActivityError::RunAlreadyActive(run_id.clone()).to_string(),
             ));
         }
         if controls.len() >= 1024 {
             controls.retain(|_, control| control.active);
         }
+        let owner = Arc::new(());
+        let mut legacy = control_key.clone();
+        legacy.scope = None;
+        controls.remove(&legacy);
         controls.insert(
-            control_key.into(),
+            control_key.clone(),
             AgentActivityControl {
+                attempt,
+                owner: owner.clone(),
                 cancellation,
                 inspection: AgentActivityInspection {
-                    run_id: run_id.into(),
+                    run_id: run_id.clone(),
                     status: AgentActivityStatus::Running,
                     last_error: None,
                 },
                 active: true,
             },
         );
-        Ok(())
+        Ok(owner)
     }
 
     fn finish_run(
         &self,
-        control_key: &str,
+        control_key: &ControlKey,
         status: AgentActivityStatus,
         last_error: Option<String>,
     ) {
@@ -480,18 +587,6 @@ impl AgentActivity {
             control.inspection.last_error = last_error;
             control.active = false;
         }
-    }
-
-    fn control_key(context: &NodeContext) -> String {
-        format!("{}:{}:{}", context.run_id, context.node_id, context.step_id)
-    }
-
-    fn lookup_key(&self, run_id: &str) -> Option<String> {
-        let controls = lock_controls(&self.controls);
-        controls
-            .keys()
-            .find(|key| *key == run_id || key.starts_with(&format!("{run_id}:")))
-            .cloned()
     }
 }
 
@@ -738,7 +833,7 @@ impl NodeExecutor for AgentActivity {
         if cancellation.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        let control_key = Self::control_key(&context);
+        let control_key = ControlKey::from_context(&context);
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         if let Some(store) = &self.child_runs {
             store
@@ -839,8 +934,9 @@ impl NodeExecutor for AgentActivity {
             max_wall_time_ms: remaining_wall_time_ms,
         };
         let agent_cancellation = AgentCancellationFlag::new();
-        self.register_run(&control_key, &context.run_id, agent_cancellation.clone())?;
+        let owner = self.register_run(&control_key, context.attempt, agent_cancellation.clone())?;
         let mut guard = ActivityGuard {
+            owner,
             controls: self.controls.clone(),
             key: control_key.clone(),
             cancellation: agent_cancellation.clone(),
