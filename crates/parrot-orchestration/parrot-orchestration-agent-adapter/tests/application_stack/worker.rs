@@ -223,7 +223,7 @@ async fn process_receipt_and_crash_recovery_settle_once() {
                 max_external_calls: 9,
                 max_bytes: 250,
                 max_cost_micros: 500,
-                ..BudgetSnapshot::new(10, if role.is_some() { 20_000 } else { 5000 })
+                ..BudgetSnapshot::new(10, 5000)
             },
             RunContextOverrides {
                 tenant_id: "merchant".into(),
