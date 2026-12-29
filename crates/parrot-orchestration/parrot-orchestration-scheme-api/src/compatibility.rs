@@ -355,6 +355,7 @@ impl InlineSchemeHost {
 
 fn runtime_error_code(error: &RuntimeError) -> &'static str {
     match error {
+        RuntimeError::Backpressure { .. } => "backpressure",
         RuntimeError::Cancelled(_) => "cancelled",
         RuntimeError::WallTimeExceeded => "wall-time-exceeded",
         RuntimeError::StepBudgetExceeded => "step-budget-exceeded",
@@ -846,6 +847,24 @@ mod tests {
     };
     use parrot_orchestration_runtime::{MemoryNode, NodeRegistry};
     use std::collections::BTreeMap;
+
+    #[test]
+    #[allow(deprecated)]
+    fn backpressure_preserves_call_identity_without_retrying_a_partial_run() {
+        let reply = InlineSchemeHost::encode_reply(
+            "order-7".into(),
+            Err(RuntimeError::Backpressure {
+                node: "charge".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply.call_id, "order-7");
+        assert!(reply.output.is_none() && reply.output_datum.is_none());
+        let error = reply.error.unwrap();
+        assert_eq!(error.code, "backpressure");
+        assert!(!error.retryable);
+    }
+
     struct Echo;
     #[async_trait]
     impl SchemeProcedure for Echo {
