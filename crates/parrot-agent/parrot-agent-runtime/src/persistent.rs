@@ -367,7 +367,8 @@ impl GraphRunner {
             if Instant::now() >= deadline {
                 return Err(interrupted(RuntimeError::WallTimeExceeded));
             }
-            let mut task = executor.execute(node, context);
+            let task = EXECUTION_DEADLINE.scope(node_deadline, executor.execute(node, context));
+            tokio::pin!(task);
             let mut executor_cancelled = false;
             let result = loop {
                 tokio::select! {

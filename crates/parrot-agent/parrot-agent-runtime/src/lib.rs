@@ -15,6 +15,12 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::time::Instant;
 
+tokio::task_local! {
+    // Pass the host's absolute deadline without extending the serialized
+    // node context or trusting caller-supplied metadata.
+    static EXECUTION_DEADLINE: Instant;
+}
+
 mod events;
 mod mailbox;
 mod persistent;
@@ -650,7 +656,7 @@ impl GraphRunner {
                 biased;
                 _=signals.wait_for(|s|s.cancelled)=>return Err(cancel.pending_provider(&run).unwrap_or_else(||RuntimeError::Cancelled(run.clone()))),
                 _=tokio::time::sleep_until(deadline)=>return Err(cancel.pending_provider(&run).unwrap_or(RuntimeError::WallTimeExceeded)),
-                result=futures::future::try_join_all(jobs)=>result.map_err(|e|cancel.pending_provider(&run).unwrap_or(e))?,
+                result=EXECUTION_DEADLINE.scope(deadline, futures::future::try_join_all(jobs))=>result.map_err(|e|cancel.pending_provider(&run).unwrap_or(e))?,
             };
             if cancel.0.borrow().paused {
                 tokio::time::timeout_at(deadline, signals.wait_for(|s| !s.paused || s.cancelled))
@@ -879,6 +885,7 @@ impl NodeExecutor for ProviderNodeAdapter {
         node: &NodeDefinition,
         context: NodeContext,
     ) -> Result<NodeResult, RuntimeError> {
+        let started = Instant::now();
         let request_id = context.step_id.clone();
         let request = ModelRequest {
             request_id: request_id.clone(),
@@ -936,15 +943,23 @@ impl NodeExecutor for ProviderNodeAdapter {
             reason: error.to_string(),
         };
         let provider_id = self.provider.id();
-        let timeout = match (self.timeout, self.provider.default_timeout()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let deadline = [
+            self.timeout,
+            self.provider.default_timeout(),
+            node.timeout(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|limit| started.checked_add(limit))
+        .chain(EXECUTION_DEADLINE.try_with(|at| *at).ok())
+        .min();
+        let expired = || deadline.is_some_and(|at| Instant::now() >= at);
+        let before_dispatch = || RuntimeError::Node {
+            node: node.id.clone(),
+            reason: "provider deadline expired before dispatch".into(),
         };
-        if timeout.is_some_and(|d| d.is_zero()) {
-            return Err(RuntimeError::Node {
-                node: node.id.clone(),
-                reason: "provider deadline expired before dispatch".into(),
-            });
+        if expired() {
+            return Err(before_dispatch());
         }
         let reserved = self
             .provider
@@ -953,13 +968,33 @@ impl NodeExecutor for ProviderNodeAdapter {
                 node: node.id.clone(),
                 reason: err.to_string(),
             })?;
+        if expired() {
+            return Err(before_dispatch());
+        }
         RunUsage::reserve_call_with_input(reserved).map_err(budget_error)?;
-        let response = match timeout {
-            Some(limit) => tokio::time::timeout(limit, self.provider.complete(request))
-                .await
-                .unwrap_or(Err(ProviderError::Timeout)),
-            None => self.provider.complete(request).await,
+        let mut call = self.provider.complete(request);
+        let response = match deadline {
+            Some(at) => {
+                let guarded = std::future::poll_fn(|cx| {
+                    if expired() {
+                        return std::task::Poll::Ready(Err(ProviderError::Timeout));
+                    }
+                    call.as_mut().poll(cx)
+                });
+                tokio::time::timeout_at(at, guarded)
+                    .await
+                    .unwrap_or(Err(ProviderError::Timeout))
+            }
+            None => call.await,
         };
+        // A synchronous driver may have held the executor past every timer.
+        // Preserve the pending journal step for independent reconciliation.
+        if expired() {
+            return Err(RuntimeError::ProviderOutcomeUnknown {
+                provider_id: provider_id.into(),
+                request_id,
+            });
+        }
         let response = match response {
             Ok(response)
                 if response.request_id == request_id && response.provider_id == provider_id =>

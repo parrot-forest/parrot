@@ -18,6 +18,9 @@ use parrot_api::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[path = "runner/provider_deadline.rs"]
+mod provider_deadline;
+
 fn schema(id: &str) -> AgentSchema {
     AgentSchema::from_scheme_datum(id, 1, b"(any)".to_vec(), CanonicalSchema::Any).unwrap()
 }
