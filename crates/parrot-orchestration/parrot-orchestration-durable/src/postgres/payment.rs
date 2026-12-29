@@ -118,6 +118,37 @@ impl PaymentOrder {
         }
     }
 
+    /// Commit a posting and its business mutation in one merchant transaction.
+    /// Use only the supplied connection for the mutation. Never dispatch a
+    /// payment or start another transaction in the callback. An exact replay
+    /// skips the callback. Resolve a missing commit acknowledgement with
+    /// [Self::lookup] on the authoritative primary, never by redispatching.
+    pub async fn apply<F>(
+        &self,
+        db: &PgPool,
+        transaction: &str,
+        mutate: F,
+    ) -> Result<Posting, DurableError>
+    where
+        F: for<'a> FnOnce(
+            &'a mut sqlx::PgConnection,
+        ) -> futures::future::BoxFuture<'a, Result<(), DurableError>>,
+    {
+        let mut tx = db.begin().await.map_err(sql_error)?;
+        let posting = self.post(&mut tx, transaction).await?;
+        if posting == Posting::Inserted {
+            mutate(&mut tx).await?;
+        } else {
+            tx.rollback().await.map_err(sql_error)?;
+            return Ok(posting);
+        }
+        tx.commit().await.map_err(|_| DurableError::Unknown {
+            operation_id: self.intent.operation.clone(),
+            reason: "merchant commit not confirmed".into(),
+        })?;
+        Ok(posting)
+    }
+
     /// Stage a confirmed transaction in the same PostgreSQL transaction as
     /// the host's order mutation. A duplicate must not repeat the mutation.
     /// On error roll back the outer transaction. After an ambiguous commit,

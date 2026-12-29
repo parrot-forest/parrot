@@ -52,6 +52,164 @@ fn refund(order: &PaymentOrder, id: &str, amount: i64) -> PaymentOrder {
 }
 
 #[tokio::test]
+async fn managed_refund_rolls_back_callback_and_skips_replay() {
+    let Some((base, order)) = setup().await else {
+        return;
+    };
+    let db = base.pool();
+    assert_eq!(post(db, &order, "paid").await.unwrap(), Posting::Inserted);
+    let credit = refund(&order, "full", order.intent.amount_minor);
+    let failed = credit
+        .apply(db, "return", |conn| {
+            Box::pin(async move {
+                sqlx::query("create temporary table refund_callback_rollback (amount bigint)")
+                    .execute(conn)
+                    .await
+                    .unwrap();
+                Err(DurableError::Fenced)
+            })
+        })
+        .await;
+    assert!(matches!(failed, Err(DurableError::Fenced)));
+    assert!(credit.lookup(db).await.unwrap().is_none());
+    assert_eq!(
+        credit
+            .apply(db, "return", |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap(),
+        Posting::Inserted
+    );
+    assert_eq!(
+        credit
+            .apply(db, "return", |_| panic!("repeated mutation"))
+            .await
+            .unwrap(),
+        Posting::Replayed
+    );
+    assert!(matches!(
+        credit
+            .apply(db, "different", |_| panic!("conflicting mutation"))
+            .await,
+        Err(DurableError::Conflict)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated PostgreSQL merchant promotion controller"]
+async fn refund_commit_across_promotion() {
+    use std::io::Write;
+    let retained = match std::env::var("PARROT_TEST_REFUND").unwrap().as_str() {
+        "retained" => true,
+        "absent" => false,
+        _ => panic!("invalid refund scenario"),
+    };
+    let (base, order) = setup().await.unwrap();
+    let db = PgPool::connect(&std::env::var("PARROT_TEST_MERCHANT_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::raw_sql(PAYMENT_SCHEMA).execute(&db).await.unwrap();
+    sqlx::query(
+        "create table merchant_refunds (operation text primary key, amount bigint not null)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(post(&db, &order, "paid").await.unwrap(), Posting::Inserted);
+    let mut credit = refund(&order, "partial", 3000);
+    let (writer, r, c) = begin_payment(&base, &credit.intent).await;
+    credit.key = r.key.clone();
+    writer
+        .accept_signed_external_receipt(signed(&c, 2))
+        .await
+        .unwrap();
+    let before = base.load("run-1").await.unwrap().unwrap();
+    assert!(matches!(before.status, CheckpointStatus::Unknown { .. }));
+    println!("PAYMENT_READY");
+    std::io::stdout().flush().unwrap();
+    let mut signal = String::new();
+    std::io::stdin().read_line(&mut signal).unwrap();
+    assert_eq!(signal.trim(), "post");
+    let outcome = credit
+        .apply(&db, "returned", |conn| {
+            Box::pin(async move {
+                sqlx::query("insert into merchant_refunds values ('partial',3000)")
+                    .execute(conn)
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+        })
+        .await;
+    assert!(
+        matches!(outcome, Err(DurableError::Unknown{ref operation_id,..}) if operation_id=="partial"),
+        "{outcome:?}"
+    );
+    drop(db);
+    drop(writer);
+    println!("PAYMENT_UNKNOWN");
+    std::io::stdout().flush().unwrap();
+    signal.clear();
+    std::io::stdin().read_line(&mut signal).unwrap();
+    assert_eq!(signal.trim(), "recover");
+    let reader = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("PARROT_TEST_STANDBY_URL").unwrap())
+        .await
+        .unwrap();
+    let recovery: bool = sqlx::query_scalar("select pg_is_in_recovery()")
+        .fetch_one(&reader)
+        .await
+        .unwrap();
+    assert!(!recovery);
+    sqlx::query("set default_transaction_read_only=on")
+        .execute(&reader)
+        .await
+        .unwrap();
+    assert_eq!(
+        order.lookup(&reader).await.unwrap(),
+        Some(order.intent.receipt("paid").unwrap())
+    );
+    let peer = reopen(r.key.namespace.clone()).await;
+    assert_eq!(
+        peer.missing_external_receipts().await.unwrap(),
+        std::slice::from_ref(&r)
+    );
+    let stop = CancellationHandle::new();
+    let output = credit.lookup(&reader).await.unwrap();
+    if retained {
+        let value = output.expect("confirmed ledger entry missing");
+        assert_eq!(credit.intent.verify(&value), Ok("returned"));
+        let receipt = proof(&r, Outcome::Completed(value.clone()), 1);
+        peer.accept_signed_external_receipt(receipt.clone())
+            .await
+            .unwrap();
+        let reports = owner(&base).recover_page(&stop).await.unwrap();
+        assert!(
+            matches!(&reports[..],[row] if matches!(&row.status,RecoveryStatus::Completed(run) if run.output==value))
+        );
+        peer.accept_signed_external_receipt(receipt).await.unwrap();
+        assert!(owner(&base).recover_page(&stop).await.unwrap().is_empty());
+        assert_eq!(
+            base.load("run-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .admission
+                .unwrap()
+                .budget
+                .consumed_cost_micros,
+            40
+        );
+        println!("PAYMENT_SETTLED");
+    } else {
+        assert!(output.is_none());
+        assert_eq!(peer.missing_external_receipts().await.unwrap(), [r]);
+        assert_eq!(base.load("run-1").await.unwrap().unwrap(), before);
+        println!("PAYMENT_UNRESOLVED");
+    }
+}
+
+#[tokio::test]
 async fn merchant_commit_lost_reply_recovers_signed_child_once() {
     const CHILD: &str = "PARROT_TEST_PAYMENT_COMMIT";
     if let Ok(encoded) = std::env::var(CHILD) {
