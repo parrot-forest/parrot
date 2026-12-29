@@ -36,6 +36,7 @@ use usage::{Account, Ledger, Run};
 
 struct Attempt<'a> {
     key: Option<&'a Account>,
+    deadline: Option<Instant>,
     #[cfg(feature = "postgres")]
     ticket: Option<ProviderAttempt>,
 }
@@ -44,13 +45,25 @@ async fn before<T>(
     deadline: Option<Instant>,
     work: impl std::future::Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    match deadline {
-        Some(at) if at <= Instant::now() => Err(ProviderError::Timeout),
-        Some(at) => timeout_at(at, work)
-            .await
-            .unwrap_or(Err(ProviderError::Timeout)),
-        None => work.await,
+    let Some(at) = deadline else {
+        return work.await;
+    };
+    // Tokio polls the inner future before its timer. A delayed wakeup must
+    // not restart work, and a blocking poll can finish after the deadline.
+    tokio::pin!(work);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= at {
+            return std::task::Poll::Ready(Err(ProviderError::Timeout));
+        }
+        work.as_mut().poll(cx)
+    });
+    let result = timeout_at(at, guarded)
+        .await
+        .map_err(|_| ProviderError::Timeout)?;
+    if Instant::now() >= at {
+        return Err(ProviderError::Timeout);
     }
+    result
 }
 
 pub type SharedProvider = Arc<dyn Provider>;
@@ -322,6 +335,11 @@ impl ProviderRouter {
                     .map(|run| run.account(provider.id(), &request.model))
                     .transpose()?;
                 let input_bytes = provider.input_byte_reservation(&request)?;
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    return Err(
+                        ProviderError::NotDispatched("timeout before reservation".into()).into(),
+                    );
+                }
                 let reservation = parrot_agent_core::UsageTotals {
                     calls: 1,
                     bytes: input_bytes,
@@ -367,6 +385,7 @@ impl ProviderRouter {
                 };
                 let mut attempt = Attempt {
                     key: key.as_ref(),
+                    deadline,
                     #[cfg(feature = "postgres")]
                     ticket,
                 };
@@ -455,7 +474,7 @@ impl ProviderRouter {
 
     async fn emit(
         &self,
-        _attempt: &Attempt<'_>,
+        attempt: &Attempt<'_>,
         out: &tokio::sync::mpsc::Sender<ProviderEvent>,
         event: ProviderEvent,
     ) -> Result<(), ProviderError> {
@@ -463,13 +482,16 @@ impl ProviderRouter {
         // slot is reserved, enqueue synchronously under the attempt row lock.
         let permit = out.reserve().await.map_err(|_| ProviderError::Cancelled)?;
         #[cfg(feature = "postgres")]
-        let _guard = match (&self.durable, &_attempt.ticket) {
+        let _guard = match (&self.durable, &attempt.ticket) {
             (Some(store), Some(ticket)) => Some(store.lock_frame(ticket).await?),
             (Some(_), None) => return Err(ProviderError::Protocol("missing stream ticket".into())),
             (None, _) => None,
         };
         if out.is_closed() {
             return Err(ProviderError::Cancelled);
+        }
+        if attempt.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(ProviderError::Timeout);
         }
         permit.send(event);
         Ok(())
@@ -491,6 +513,9 @@ impl ProviderRouter {
         // Drain already queued frames even when the provider immediately
         // returns an error. A queued delta invalidates a non-dispatch claim.
         loop {
+            if attempt.deadline.is_some_and(|at| Instant::now() >= at) {
+                return Err(ProviderError::Timeout);
+            }
             let event = tokio::select! {
                 done = &mut delivery, if result.is_none() => {
                     result = Some(done);

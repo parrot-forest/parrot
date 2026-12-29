@@ -559,6 +559,77 @@ async fn cumulative_stream_rejects_rollback_and_excess_without_terminal() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn deadline_with_full_channel_keeps_hold_until_verified_bill() {
+    let pool = database().await;
+    let s = scope(&pool).await;
+    let registry = ProviderRegistry::default();
+    registry.register(streaming()).unwrap();
+    let mut cfg = policy(3);
+    cfg.request_timeout = Some(Duration::from_millis(500));
+    let writer = bind(
+        &ProviderRouter::postgres(registry, cfg, pool.clone(), &s, hold())
+            .await
+            .unwrap(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let permit = tx.clone().try_reserve_owned().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer.stream_into(text_request("full", "x"), tx),
+    )
+    .await
+    .unwrap();
+    drop(permit);
+    assert!(rx.recv().await.is_none());
+    assert!(matches!(
+        result, Err(RouteError::Provider(ProviderError::OutcomeUnknown { provider_id, request_id }))
+            if provider_id == "p" && request_id == "full"
+    ));
+    drop(writer);
+    let reader = bind(&open(&database().await, &s, vec![streaming()], 3).await);
+    let pending = reader.provider_attempt("full").await.unwrap().unwrap();
+    assert_eq!(pending.state, ProviderBillingState::Pending);
+    assert_eq!(pending.usage.output_tokens, 3);
+    assert_eq!(pending.usage.estimated_cost_micros, 4);
+    let allocation = || async {
+        sqlx::query_scalar::<_, sqlx::types::Json<UsageTotals>>(
+            "select allocated from parrot_provider_budgets where scope=$1",
+        )
+        .bind(&s)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .0
+    };
+    assert_eq!(allocation().await, hold());
+    assert!(matches!(
+        reader.stream(text_request("full", "x")).await,
+        Err(RouteError::Provider(ProviderError::OutcomeUnknown { .. }))
+    ));
+    let bill = Source(Some(ProviderBill {
+        key: pending.key,
+        receipt: "confirmed-after-timeout".into(),
+        usage: Usage {
+            output_tokens: 5,
+            estimated_cost_micros: 8,
+            ..Default::default()
+        },
+    }));
+    let verified = reader.reconcile_provider_bill("full", &bill).await.unwrap();
+    assert_eq!(verified.charged().unwrap().cost_micros, 8);
+    assert_eq!(allocation().await, verified.charged().unwrap());
+    assert_eq!(
+        reader
+            .reconcile_provider_bill("full", &Source(None))
+            .await
+            .unwrap(),
+        verified
+    );
+    assert_eq!(allocation().await, verified.charged().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn deadline_waiting_on_database_or_rejected_meter_never_dispatches() {
     let pool = database().await;
     let s = scope(&pool).await;
