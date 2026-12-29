@@ -17,6 +17,83 @@ fn receipt(pending: &Record) -> SchemeDispatchReceipt {
     }
 }
 
+async fn invalid_failure(code: &str, message: &str, lookup: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let store = journal(root.path());
+    let (caps, authority) = dispatch_authority().await;
+    let mut pending = bound(&caps);
+    let budget = &mut pending.admission.as_mut().unwrap().budget;
+    budget.max_bytes = 1024;
+    budget.consumed_bytes = 768;
+    let service = Service::provision(store.clone(), pending.clone(), authority.clone(), 1, caps)
+        .await
+        .unwrap();
+    store.create(pending.clone()).await.unwrap();
+    let bad = State::Failed {
+        code: code.into(),
+        message: message.into(),
+        retryable: true,
+    };
+    let result = if lookup {
+        interrupt(&service).await;
+        let mut bill = receipt(&pending);
+        bill.outcome = bad;
+        service
+            .reconcile_dispatch(|_, _, _| async { Ok(Some(bill)) })
+            .await
+    } else {
+        service.dispatch_once(|_, _| async { Ok(bad) }).await
+    };
+    assert!(
+        matches!(result, Err(Error::OutcomeUnknown { ref operation_id, .. })
+            if operation_id == &pending.operation_id),
+        "invalid failure consumed the claim: {:?}",
+        result.as_ref().map(|r| r.version)
+    );
+    drop(service);
+    let reopened = journal(root.path());
+    assert_eq!(
+        reopened.load("handoff").await.unwrap().as_ref(),
+        Some(&pending)
+    );
+    let restored = Service::restore(reopened.clone(), "handoff", authority)
+        .await
+        .unwrap();
+    assert!(matches!(
+        restored
+            .dispatch_once(|_, _| async { panic!("duplicate submission") })
+            .await,
+        Err(Error::OutcomeUnknown { .. })
+    ));
+    let result = restored
+        .reconcile_dispatch(|_, _, _| async { Ok(Some(receipt(&pending))) })
+        .await
+        .unwrap();
+    assert_eq!(result.version, 2);
+    assert_eq!(result.state, complete());
+    recover(&reopened, &pending, false).await;
+}
+
+#[tokio::test]
+async fn invalid_failure_dispatch_empty_code() {
+    invalid_failure(" \t", "declined", false).await;
+}
+
+#[tokio::test]
+async fn invalid_failure_dispatch_over_budget() {
+    invalid_failure("DECLINED", &"x".repeat(260), false).await;
+}
+
+#[tokio::test]
+async fn invalid_failure_lookup_empty_message() {
+    invalid_failure("DECLINED", " \n", true).await;
+}
+
+#[tokio::test]
+async fn invalid_failure_lookup_over_budget() {
+    invalid_failure("DECLINED", &"x".repeat(260), true).await;
+}
+
 #[tokio::test]
 async fn dispatch_unconfirmed_keeps_the_claim_and_can_settle_after_restart() {
     for reported in [

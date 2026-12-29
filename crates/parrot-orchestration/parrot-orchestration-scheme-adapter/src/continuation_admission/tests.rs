@@ -96,6 +96,57 @@ fn expired_callbacks_cannot_publish_new_success_or_reset_the_budget() {
     assert!(pending.validate_create().is_err());
 }
 
+fn failure(code: &str, message: &str) -> State {
+    State::Failed {
+        code: code.into(),
+        message: message.into(),
+        retryable: false,
+    }
+}
+
+#[test]
+fn failure_budget_uses_encoded_bytes_and_keeps_legacy_compatibility() {
+    let mut pending = record();
+    let escaped = failure("E", "quoted \"text\"\n");
+    let size = serde_json::to_vec(&escaped).unwrap().len() as u64;
+    let budget = &mut pending.admission.as_mut().unwrap().budget;
+    budget.max_bytes = 20 + size;
+    budget.consumed_bytes = 20;
+    pending.resolved(escaped.clone()).unwrap();
+    pending.admission.as_mut().unwrap().budget.consumed_bytes += 1;
+    assert!(pending.resolved(escaped.clone()).is_err());
+    pending.resolved(State::Cancelled).unwrap();
+    pending.admission = None;
+    pending.protocol_version = Record::PROTOCOL_VERSION;
+    pending.resolved(escaped).unwrap();
+    pending.resolved(failure("", "")).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_terminal_never_reaches_external_store() {
+    struct ReadOnly(Record);
+    #[async_trait::async_trait]
+    impl SchemeContinuationStore for ReadOnly {
+        async fn load(&self, _: &str) -> Result<Option<Record>, Error> {
+            Ok(Some(self.0.clone()))
+        }
+        async fn create(&self, _: Record) -> Result<(), Error> {
+            panic!("unexpected creation")
+        }
+        async fn resolve(&self, _: &str, _: u64, _: State) -> Result<Record, Error> {
+            panic!("invalid result reached external storage")
+        }
+    }
+    let pending = record();
+    let store = ReadOnly(pending.clone());
+    for state in [failure(" ", "error"), failure("E", " "), completed("(")] {
+        assert!(matches!(
+            commit_continuation(&store, &pending, state).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
 async fn check_store(store: &dyn SchemeContinuationStore) {
     let pending = record();
     let id = &pending.continuation_id;
@@ -103,6 +154,8 @@ async fn check_store(store: &dyn SchemeContinuationStore) {
     assert!(matches!(store.create(fake).await, Err(Error::Invalid(_))));
     store.create(pending.clone()).await.unwrap();
     for state in [
+        failure("", "error"),
+        failure("E", "  "),
         completed("("),
         completed("2/3 1"),
         completed(" 2/3"),

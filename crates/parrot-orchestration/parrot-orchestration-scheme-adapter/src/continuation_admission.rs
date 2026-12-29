@@ -106,6 +106,37 @@ fn valid_digest(value: &str) -> bool {
 impl Record {
     pub const BOUND_PROTOCOL_VERSION: u16 = 2;
 
+    fn result_limits(&self) -> ValueLimits {
+        let mut limits = ValueLimits::default();
+        if let Some(a) = &self.admission {
+            let remaining = a.budget.max_bytes.saturating_sub(a.budget.consumed_bytes);
+            limits.max_encoded_bytes = limits
+                .max_encoded_bytes
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        }
+        limits
+    }
+
+    fn validate_failure(&self, state: &State) -> Result<(), Error> {
+        if let (Some(_), State::Failed { code, message, .. }) = (&self.admission, state) {
+            let limit = self.result_limits().max_encoded_bytes;
+            // Bound the raw fields before serializing escaped diagnostic text.
+            if code.len().saturating_add(message.len()) > limit
+                || code.trim().is_empty()
+                || message.trim().is_empty()
+                || serde_json::to_vec(state)
+                    .map_err(|e| Error::Invalid(e.to_string()))?
+                    .len()
+                    > limit
+            {
+                return Err(Error::Invalid(
+                    "invalid or oversized continuation failure".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Bind the result schema, deployment and parent limits before dispatch.
     pub fn pending_bound(
         request: SchemeContinuationRequest,
@@ -133,13 +164,6 @@ impl Record {
                 if !valid_digest(&self.payload_digest) || self.deadline_unix_ms.is_none() {
                     return Err(Error::Invalid("missing input digest or deadline".into()));
                 }
-                if matches!(self.state, State::Completed { .. })
-                    && self
-                        .deadline_unix_ms
-                        .is_some_and(|d| self.updated_at_unix_ms >= d)
-                {
-                    return Err(Error::Invalid("late continuation result".into()));
-                }
             }
             _ => {
                 return Err(Error::Invalid(
@@ -147,16 +171,17 @@ impl Record {
                 ))
             }
         }
-        if let State::Completed { output } = &self.state {
-            let mut limits = ValueLimits::default();
-            if let Some(a) = &self.admission {
-                let remaining = a.budget.max_bytes - a.budget.consumed_bytes;
-                limits.max_encoded_bytes = limits
-                    .max_encoded_bytes
-                    .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        self.validate_result(&self.state, self.updated_at_unix_ms)
+    }
+
+    fn validate_result(&self, state: &State, updated_at: u64) -> Result<(), Error> {
+        self.validate_failure(state)?;
+        if let State::Completed { output } = state {
+            if self.admission.is_some() && self.deadline_unix_ms.is_some_and(|d| updated_at >= d) {
+                return Err(Error::Invalid("late continuation result".into()));
             }
             output
-                .validate(limits)
+                .validate(self.result_limits())
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             if self.projection() == SchemeProjection::PortableDatum {
                 let datum = self
@@ -263,6 +288,8 @@ pub async fn commit_continuation(
             "expected the original pending record and terminal result".into(),
         ));
     }
+    // A third-party store may persist before returning its record to us.
+    current.validate_result(&state, now_unix_ms())?;
     let resolved = store
         .resolve(&pending.continuation_id, pending.version, state.clone())
         .await?;
