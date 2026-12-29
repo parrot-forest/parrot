@@ -3,6 +3,9 @@ use parrot_agent_core::{AgentValue, UsageTotals};
 use parrot_agent_provider_api::RunUsage;
 use std::{collections::HashMap, sync::Arc};
 
+#[cfg(feature = "postgres")]
+pub(crate) mod postgres;
+
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct Run {
     tenant: String,

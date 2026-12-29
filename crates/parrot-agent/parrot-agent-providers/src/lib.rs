@@ -26,8 +26,32 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
+#[cfg(feature = "postgres")]
+pub use usage::postgres::{
+    ProviderAttempt, ProviderAttemptKey, ProviderBill, ProviderBillingAuthority,
+    ProviderBillingState, PROVIDER_USAGE_SCHEMA,
+};
 use usage::{Account, Ledger, Run};
+
+struct Attempt<'a> {
+    key: Option<&'a Account>,
+    #[cfg(feature = "postgres")]
+    ticket: Option<ProviderAttempt>,
+}
+
+async fn before<T>(
+    deadline: Option<Instant>,
+    work: impl std::future::Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    match deadline {
+        Some(at) if at <= Instant::now() => Err(ProviderError::Timeout),
+        Some(at) => timeout_at(at, work)
+            .await
+            .unwrap_or(Err(ProviderError::Timeout)),
+        None => work.await,
+    }
+}
 
 pub type SharedProvider = Arc<dyn Provider>;
 
@@ -120,6 +144,8 @@ pub struct ProviderRouter {
     policy: RoutePolicy,
     ledger: Arc<Mutex<Ledger>>,
     run: Option<Arc<Run>>,
+    #[cfg(feature = "postgres")]
+    durable: Option<Arc<usage::postgres::Store>>,
 }
 impl ProviderRouter {
     pub fn new(registry: ProviderRegistry, policy: RoutePolicy) -> Self {
@@ -128,6 +154,8 @@ impl ProviderRouter {
             policy,
             ledger: Default::default(),
             run: None,
+            #[cfg(feature = "postgres")]
+            durable: None,
         }
     }
     fn account(&self, key: Option<&Account>, usage: &Usage) -> Result<(), ProviderError> {
@@ -216,6 +244,8 @@ impl ProviderRouter {
             }
         }
         let mut last = None;
+        #[cfg(feature = "postgres")]
+        let mut previous = None;
         for attempt in 0..self.policy.max_attempts.max(1) {
             if attempt != 0 {
                 let delay = sleep(self.policy.backoff.saturating_mul(attempt));
@@ -241,20 +271,59 @@ impl ProviderRouter {
                         ProviderError::NotDispatched("timeout before dispatch".into()).into(),
                     );
                 }
+                let deadline = limit.and_then(|d| Instant::now().checked_add(d));
+                let unknown = || ProviderError::OutcomeUnknown {
+                    provider_id: provider.id().into(),
+                    request_id: request.request_id.clone(),
+                };
                 let key = self
                     .run
                     .as_ref()
                     .map(|run| run.account(provider.id(), &request.model))
                     .transpose()?;
                 let input_bytes = provider.input_byte_reservation(&request)?;
-                self.charge(
-                    key.as_ref(),
-                    parrot_agent_core::UsageTotals {
-                        calls: 1,
-                        bytes: input_bytes,
-                        ..Default::default()
-                    },
-                )?;
+                let reservation = parrot_agent_core::UsageTotals {
+                    calls: 1,
+                    bytes: input_bytes,
+                    ..Default::default()
+                };
+                #[cfg(feature = "postgres")]
+                let ticket = match &self.durable {
+                    Some(store) => Some(
+                        before(
+                            deadline,
+                            store.reserve(
+                                self,
+                                key.as_ref(),
+                                &request,
+                                out.is_some(),
+                                reservation,
+                                previous.take(),
+                            ),
+                        )
+                        .await
+                        .map_err(|e| {
+                            if e == ProviderError::Timeout {
+                                unknown()
+                            } else {
+                                e
+                            }
+                        })?,
+                    ),
+                    None => None,
+                };
+                let mut attempt = Attempt {
+                    key: key.as_ref(),
+                    #[cfg(feature = "postgres")]
+                    ticket,
+                };
+                #[cfg(feature = "postgres")]
+                let in_memory = self.durable.is_none();
+                #[cfg(not(feature = "postgres"))]
+                let in_memory = true;
+                if in_memory {
+                    self.charge(attempt.key, reservation)?;
+                }
                 let mut used = Usage {
                     input_bytes,
                     ..Default::default()
@@ -264,7 +333,7 @@ impl ProviderRouter {
                         tokio::select! {
                             biased;
                             _ = out.closed() => Err(ProviderError::Cancelled),
-                            result = self.stream_attempt(provider.as_ref(), &request, out, used, key.as_ref()) => result,
+                            result = self.stream_attempt(provider.as_ref(), &request, out, used, &mut attempt) => result,
                         }
                     } else {
                         let response = provider.complete(request.clone()).await?;
@@ -275,19 +344,41 @@ impl ProviderRouter {
                                 "unexpected response identity".into(),
                             ));
                         }
-                        self.account_increment(key.as_ref(), &mut used, &response.usage)?;
+                        self.account_increment(&mut attempt, &mut used, &response.usage)
+                            .await?;
                         Ok(response)
                     }
                 };
-                let result = match limit {
-                    Some(duration) => timeout(duration, send)
-                        .await
-                        .unwrap_or(Err(ProviderError::Timeout)),
-                    None => send.await,
-                };
+                let result = before(deadline, send).await;
                 match result {
-                    Ok(response) => return Ok(response),
-                    Err(error) if error.retryable() => last = Some(error),
+                    Ok(response) => {
+                        #[cfg(feature = "postgres")]
+                        if let (Some(store), Some(key)) = (&self.durable, &attempt.ticket) {
+                            before(deadline, store.finish(key, true))
+                                .await
+                                .map_err(|_| unknown())?;
+                        }
+                        if let Some(out) = out {
+                            before(deadline, async {
+                                out.send(ProviderEvent::Completed(response.clone()))
+                                    .await
+                                    .map_err(|_| ProviderError::Cancelled)
+                            })
+                            .await
+                            .map_err(|_| unknown())?;
+                        }
+                        return Ok(response);
+                    }
+                    Err(error) if error.retryable() => {
+                        #[cfg(feature = "postgres")]
+                        if let (Some(store), Some(key)) = (&self.durable, attempt.ticket) {
+                            before(deadline, store.finish(&key, false))
+                                .await
+                                .map_err(|_| unknown())?;
+                            previous = Some(key.key);
+                        }
+                        last = Some(error);
+                    }
                     Err(error) => {
                         return Err(error
                             .for_attempt(provider.id(), &request.request_id, false)
@@ -307,7 +398,7 @@ impl ProviderRouter {
         request: &ModelRequest,
         out: &tokio::sync::mpsc::Sender<ProviderEvent>,
         mut used: Usage,
-        key: Option<&Account>,
+        attempt: &mut Attempt<'_>,
     ) -> Result<ModelResponse, ProviderError> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let mut delivery = provider.stream_into(request.clone(), tx);
@@ -337,11 +428,12 @@ impl ProviderRouter {
                     if response.request_id == request.request_id
                         && response.provider_id == provider.id() =>
                 {
-                    self.account_increment(key, &mut used, &response.usage)?;
+                    self.account_increment(attempt, &mut used, &response.usage)
+                        .await?;
                     terminal = Some(response);
                 }
                 ProviderEvent::Usage(usage) => {
-                    self.account_increment(key, &mut used, &usage)?;
+                    self.account_increment(attempt, &mut used, &usage).await?;
                     out.send(ProviderEvent::Usage(usage))
                         .await
                         .map_err(|_| ProviderError::Cancelled)?;
@@ -372,17 +464,12 @@ impl ProviderRouter {
             None => delivery.await,
         };
         status.map_err(|e| e.for_attempt(provider.id(), &request.request_id, observed))?;
-        let response =
-            terminal.ok_or_else(|| ProviderError::Protocol("missing completion".into()))?;
-        out.send(ProviderEvent::Completed(response.clone()))
-            .await
-            .map_err(|_| ProviderError::Cancelled)?;
-        Ok(response)
+        terminal.ok_or_else(|| ProviderError::Protocol("missing completion".into()))
     }
 
-    fn account_increment(
+    async fn account_increment(
         &self,
-        key: Option<&Account>,
+        attempt: &mut Attempt<'_>,
         used: &mut Usage,
         current: &Usage,
     ) -> Result<(), ProviderError> {
@@ -398,7 +485,11 @@ impl ProviderRouter {
         charge!(estimated_cost_micros);
         charge!(input_bytes);
         charge!(output_bytes);
-        self.account(key, &delta)
+        #[cfg(feature = "postgres")]
+        if let (Some(store), Some(record)) = (&self.durable, &mut attempt.ticket) {
+            store.record(record, current).await?;
+        }
+        self.account(attempt.key, &delta)
     }
 }
 

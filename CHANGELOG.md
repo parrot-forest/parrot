@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+
+- With the `postgres` feature, ProviderRouter supports shared reservations,
+  per-run usage and independent bill reconciliation. Install
+  `PROVIDER_USAGE_SCHEMA` before opting in. Drain prior in-memory writers first.
+  A pending request must be reconciled before retiring the database scope.
 - **Polyglot S-Expression (`+datum`) Wire Negotiation**:
   - Canonical R6RS/R7RS S-expression codecs in Rust (`crates/parrot-remote/src/sexpr.rs`), Python (`interop/python`), Erlang (`interop/erlang`), and JVM (`interop/jvm`).
   - Automatic `+datum` content-type negotiation across the Parrot Wire 1.0 remote gateway and cross-language interop adapters.
