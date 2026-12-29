@@ -1,4 +1,6 @@
 """Exercise a refund COMMIT with a separate Workflow database and synchronous replica."""
+import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -6,9 +8,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from orchestration_agent_failover import connect, promote_after_stop
+from orchestration_agent_failover import connect, promote_after_stop, replica
 from orchestration_postgres_failover import build, instance, sql, wait_until
-from orchestration_postgres_handoff import URL
+from orchestration_postgres_handoff import URL, remote
 from orchestration_scheme_commit import cut_replication
 
 CASE = "workflow::external::signed::payment::ledger::refund_commit_across_promotion"
@@ -20,7 +22,21 @@ COMMIT = """select count(*) from pg_stat_activity where application_name='refund
             and state='active' and upper(trim(query))='COMMIT' and wait_event='SyncRep'"""
 
 
-def interrupt(db, primary, retained, send):
+@contextmanager
+def merchant_standby(args, db):
+    if args.host:
+        with replica(args, db) as pair:
+            yield pair
+    else:
+        with instance(db, "standby", 55434) as standby:
+            wait_until(lambda: sql(db, 55433, """select count(*) from pg_stat_replication
+                       where state='streaming' and sync_state='sync'""") == "1",
+                       "merchant replica not synchronous")
+            yield None, lambda: subprocess.run(
+                [*standby, "promote"], env=db, check=True, timeout=25)
+
+
+def interrupt(db, primary, retained, send, replication):
     if sql(db, 55434, SNAPSHOT) != "1|0|0|0":
         raise RuntimeError("replica lacks original capture")
     if retained:
@@ -28,7 +44,7 @@ def interrupt(db, primary, retained, send):
         wait_until(lambda: sql(db, 55434, "select pg_get_wal_replay_pause_state()") == "paused",
                    "standby replay did not pause")
     else:
-        cut_replication(db, None)
+        cut_replication(db, replication)
     send("post")
     wait_until(lambda: sql(db, 55433, COMMIT) == "1", "merchant did not wait for SyncRep")
     if retained:
@@ -45,13 +61,17 @@ def interrupt(db, primary, retained, send):
 
 
 def exercise(exe, root, db, workflow, primary, standby, retained):
-    replica = dict(db)
-    connect(replica, 55434)
+    replication, promote = standby
+    peer = dict(db)
+    connect(peer, 55434)
+    primary_version = sql(db, 55433, "show server_version")
+    if sql(db, 55434, "select pg_is_in_recovery()") != "t":
+        raise RuntimeError("merchant standby is writable before promotion")
     mode = "retained" if retained else "absent"
     expected = "2|3000|1|3000" if retained else "1|0|0|0"
     terminal = "PAYMENT_SETTLED" if retained else "PAYMENT_UNRESOLVED"
     env = dict(workflow, PARROT_TEST_MERCHANT_URL=db[URL] + "&application_name=refund-merchant",
-               PARROT_TEST_STANDBY_URL=replica[URL], PARROT_TEST_REFUND=mode)
+               PARROT_TEST_STANDBY_URL=peer[URL], PARROT_TEST_REFUND=mode)
     log = root / "payment.log"
     with log.open("wb") as output, subprocess.Popen(
             [exe, "--ignored", "--exact", CASE, "--nocapture"], env=env,
@@ -67,12 +87,13 @@ def exercise(exe, root, db, workflow, primary, standby, retained):
 
         try:
             wait_until(lambda: observed("PAYMENT_READY"), "merchant did not initialize")
-            interrupt(db, primary, retained, send)
+            interrupt(db, primary, retained, send, replication)
             wait_until(lambda: observed("PAYMENT_UNKNOWN"), "missing ambiguous commit outcome")
             if sql(db, 55434, SNAPSHOT) != expected:
                 raise RuntimeError("unexpected replica refund or business row")
-            promote_after_stop(db, primary, lambda: subprocess.run(
-                [*standby, "promote"], env=db, check=True, timeout=25))
+            promote_after_stop(db, primary, promote)
+            if sql(db, 55434, "select pg_is_in_recovery()") != "f" or sql(db, 55434, SNAPSHOT) != expected:
+                raise RuntimeError("promotion did not preserve the expected merchant state")
             send("recover")
             status = child.wait(timeout=35)
         finally:
@@ -86,10 +107,11 @@ def exercise(exe, root, db, workflow, primary, standby, retained):
     if after != expected:
         raise RuntimeError("recovery changed the merchant ledger")
     return dict(mode=mode, before="SyncRep", commit="Unknown", workflow=terminal,
+                primary=primary_version, old_primary_stopped=True, remote=replication is not None,
                 merchant=after, postgres=sql(db, 55434, "show server_version"))
 
 
-def cycle(exe, retained):
+def cycle(exe, retained, args):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="parrot-pay-") as tmp:
         root = Path(tmp)
         db = {k: v for k, v in os.environ.items()
@@ -100,17 +122,35 @@ def cycle(exe, retained):
         workflow = dict(db, PGHOST=str(root / "workflow"))
         connect(workflow, 55435)
         with instance(workflow, "primary", 55435, hold_ack=True), \
-                instance(db, "primary", 55433) as primary, instance(db, "standby", 55434) as standby:
-            wait_until(lambda: sql(db, 55433, """select count(*) from pg_stat_replication
-                       where state='streaming' and sync_state='sync'""") == "1",
-                       "merchant replica not synchronous")
+                instance(db, "primary", 55433) as primary, merchant_standby(args, db) as standby:
             if sql(db, 55433, "show synchronous_commit") != "remote_apply":
                 raise RuntimeError("merchant database requires remote_apply")
             return exercise(exe, root, db, workflow, primary, standby, retained)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", help="optional SSH test host for the standby")
+    parser.add_argument("--port", type=int, default=22)
+    parser.add_argument("--standby-image", default="postgres:17")
+    parser.add_argument("--cycles", type=int, default=1)
+    args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error("need at least one cycle")
+    meta = dict(local=os.uname().sysname, local_arch=os.uname().machine)
+    if args.host:
+        args.uid = remote(args, "id", "-u")
+        if not args.uid.isdecimal() or int(args.uid) == 0:
+            parser.error("standby requires an unprivileged user")
+        args.standby_image = remote(args, "docker", "image", "inspect",
+                                    "--format", "{{.Id}}", args.standby_image)
+        meta.update(remote=remote(args, "uname", "-sm"), standby_image=args.standby_image)
     binary = build()
-    print(json.dumps(dict(binary=hashlib.sha256(binary.read_bytes()).hexdigest())), flush=True)
-    for keep in (True, False):
-        print(json.dumps(cycle(binary, keep)), flush=True)
+    print(json.dumps(dict(binary=hashlib.sha256(binary.read_bytes()).hexdigest(), **meta)), flush=True)
+    for number in range(1, args.cycles + 1):
+        for keep in (True, False):
+            print(json.dumps(dict(cycle=number, **cycle(binary, keep, args))), flush=True)
+
+
+if __name__ == "__main__":
+    main()
