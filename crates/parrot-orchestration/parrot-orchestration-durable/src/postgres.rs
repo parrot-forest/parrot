@@ -1342,9 +1342,7 @@ impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableSto
 impl EventStore for PostgresAtomicDurableStore {
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         let run_id = event.run_id.clone();
-        let sequence = u64::try_from(self.read_events(&run_id).await?.len())
-            .map_err(|_| DurableError::Conflict)?;
-        self.append_batch_if(&run_id, sequence, vec![event]).await
+        self.append_events(&run_id, None, vec![event]).await
     }
 
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
@@ -1433,6 +1431,18 @@ impl EventStore for PostgresAtomicDurableStore {
         expected_sequence: u64,
         events: Vec<OrchestrationEvent>,
     ) -> Result<(), DurableError> {
+        self.append_events(run_id, Some(expected_sequence), events)
+            .await
+    }
+}
+
+impl PostgresAtomicDurableStore {
+    async fn append_events(
+        &self,
+        run_id: &str,
+        expected_sequence: Option<u64>,
+        events: Vec<OrchestrationEvent>,
+    ) -> Result<(), DurableError> {
         self.check_run(run_id)?;
         // Inbox proofs can enter the log only through an authenticated
         // checkpoint in the same transaction.
@@ -1493,6 +1503,8 @@ impl EventStore for PostgresAtomicDurableStore {
                 }
             }
         }
+        // Unconditional append takes its position only after acquiring the run lock.
+        let expected_sequence = expected_sequence.unwrap_or(count);
         if count != expected_sequence && !new_events.is_empty() {
             return Err(DurableError::Conflict);
         }

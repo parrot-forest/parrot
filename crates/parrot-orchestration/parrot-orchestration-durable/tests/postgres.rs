@@ -103,6 +103,69 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
 }
 
 #[tokio::test]
+async fn postgres_concurrent_appends_choose_sequence_under_run_lock() {
+    let Some(db) = store().await else { return };
+    let db = Arc::new(db);
+    let ns = db.namespace();
+    let mut gate = db.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from pg_advisory_xact_lock(hashtextextended($1, 0))",
+    )
+    .bind(format!(
+        "{}:{}:{}:{}",
+        ns.application_id, ns.runtime_id, ns.tenant_id, ns.run_id
+    ))
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let writers = ["a", "b"].map(|id| {
+        let db = db.clone();
+        tokio::spawn(async move { db.append(event("run-1", id)).await })
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks w join pg_locks g
+                 using (locktype, database, classid, objid, objsubid)
+                 where g.pid=$1 and g.locktype='advisory' and g.granted and not w.granted",
+            )
+            .bind(pid)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            if blocked == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both writers must reach the run lock");
+    gate.commit().await.unwrap();
+    for task in writers {
+        task.await.unwrap().unwrap();
+    }
+    let original = db.read("run-1").await.unwrap();
+    assert_eq!(original.len(), 2);
+    for id in ["a", "b"] {
+        assert!(original.contains(&event("run-1", id)));
+        db.append(event("run-1", id)).await.unwrap();
+    }
+    assert!(matches!(
+        db.append_batch_if("run-1", 1, vec![event("run-1", "c")])
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    let mut changed = event("run-1", "a");
+    changed.payload = None;
+    assert!(matches!(
+        db.append(changed).await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(db.read("run-1").await.unwrap(), original);
+}
+
+#[tokio::test]
 async fn postgres_detached_inbox_receipts_cannot_enter_event_history() {
     let Some(db) = store().await else { return };
     let mut receipt = event("run-1", "parrot.workflow.receipt.v1:unverified");

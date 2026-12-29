@@ -177,6 +177,15 @@ def promote(env, primary, replication, promote_standby):
     if (not re.fullmatch(r"[1-9]\d*\|[0-9a-f]{32}\|1\|[0-9a-f]{32}\|[1-9]\d*", before)
             or sql(env, 55434, snapshot) != before):
         raise RuntimeError(f"incomplete synchronous Agent checkpoint: {before}")
+    failover_with_probe(env, primary, replication, promote_standby, snapshot, before)
+    return dict(standby_version=sql(env, 55434, "show server_version"),
+                sync_commit="remote_apply", blocked_write="SyncRep", old_primary_stopped=True,
+                checkpoint_version=int(before.split("|")[0]), confirmed_state_preserved=True,
+                unacknowledged_rows=0)
+
+
+def failover_with_probe(env, primary, replication, promote_standby, snapshot, before):
+    """Prove that a partitioned write was not acknowledged or replayed."""
     sql(env, 55433, "create table ack_probe (id integer primary key)")
     stop(replication)
     wait_until(lambda: sql(env, 55433, "select count(*) from pg_stat_replication") == "0",
@@ -205,10 +214,6 @@ def promote(env, primary, replication, promote_standby):
             or sql(env, 55434, "select count(*) from ack_probe") != "0"):
         raise RuntimeError("promoted standby diverged from the confirmed checkpoint")
     connect(env, 55434)
-    return dict(standby_version=sql(env, 55434, "show server_version"),
-                sync_commit="remote_apply", blocked_write="SyncRep", old_primary_stopped=True,
-                checkpoint_version=int(before.split("|")[0]), confirmed_state_preserved=True,
-                unacknowledged_rows=0)
 
 
 def main():

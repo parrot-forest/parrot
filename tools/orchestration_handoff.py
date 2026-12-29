@@ -32,7 +32,8 @@ DISPATCH = "durable::federation::live::restart::dispatch::dispatch_once_across_s
 LEDGER = "PARROT_SCHEME_DISPATCH_LEDGER"
 FAULT = "PARROT_SCHEME_DISPATCH_FAULT"
 PARTITION_CASES = ("business-before", "business-after", "journal-before", "journal-after")
-DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit", *PARTITION_CASES)
+SETTLEMENT_CASES = ("race", "claim-ack", "terminal-ack", "exit")
+DISPATCH_CASES = (*SETTLEMENT_CASES, *PARTITION_CASES)
 
 
 def build(manifest, *target):
@@ -141,12 +142,12 @@ def scheme(args, env, root, index):
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
 
 
-def scheme_dispatch(args, env, root, index):
+def scheme_dispatch(args, env, root, index, backend=None):
     isolated = args.case == "scheme-partition"
-    cases = PARTITION_CASES if isolated else DISPATCH_CASES
+    cases = SETTLEMENT_CASES if backend else PARTITION_CASES if isolated else DISPATCH_CASES
     fault = cases[index % len(cases)]
     group = index // len(cases)
-    order = 1 + group % 2 if isolated else group % 3
+    order = 1 + group % 2 if isolated or backend else group % 3
     first_remote = order == 2 and not args.local_only
     sites = {"a": first_remote, "b": not first_remote} if not args.local_only else {"a": False, "b": False}
     config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
@@ -159,6 +160,11 @@ def scheme_dispatch(args, env, root, index):
 
     @contextmanager
     def both(phase):
+        if backend:
+            with backend(phase) as pair:
+                yield pair
+            return
+
         def start(name):
             settings = {**env, "PARROT_SCHEME_DURABLE_CHILD": str(root / name)}
             inject = crash and target == name and phase == "race"

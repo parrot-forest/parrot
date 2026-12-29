@@ -14,12 +14,30 @@ const LONG: u64 = 60_000;
 #[ignore = "requires the isolated actor receipt failover controller"]
 async fn actor_receipt_service() {
     let url = std::env::var("PARROT_TEST_ACTOR_PG_URL").unwrap();
+    serve_store(
+        &url,
+        DurableNamespace::new("actor-federation", "remote-runtime", "tenant-a", ""),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated Scheme replica promotion controller"]
+async fn scheme_continuation_service() {
+    let url = std::env::var("PARROT_TEST_SCHEME_PG_URL").unwrap();
+    serve_store(
+        &url,
+        DurableNamespace::new("scheme-consumer", "runtime-a", "tenant-a", ""),
+    )
+    .await;
+}
+
+async fn serve_store(url: &str, ns: DurableNamespace) {
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&url)
+        .connect(url)
         .await
         .unwrap();
-    let ns = DurableNamespace::new("actor-federation", "remote-runtime", "tenant-a", "");
     let store = PostgresAtomicDurableStore::new(pool, ns.clone());
     store.migrate().await.unwrap();
     let service = StoreBackedDurableService::new(Arc::new(store), ns);
