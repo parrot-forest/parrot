@@ -8,6 +8,33 @@
 //! Disable default features for the standalone file stores and service protocol.
 //! The default `workflow` feature retains the workflow files and inbox proof
 //! checks. The integrated PostgreSQL supervisor also enables this feature.
+//!
+//! # Recover a local lease without giving the previous owner write access
+//!
+//! Open the same directory and namespace after a restart. An active lease
+//! excludes a second owner. Release it only when no operation is in flight.
+//! If an external outcome is unknown, reconcile it before retrying.
+//!
+//! ```rust
+//! use parrot_orchestration_durable::FileIdempotencyStore;
+//! use parrot_orchestration_runtime::{DurableError, DurableNamespace, IdempotencyStore};
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let directory = tempfile::tempdir()?;
+//! let scope = DurableNamespace::new("catalog", "worker", "tenant", "run-1");
+//! let first = FileIdempotencyStore::new_scoped(directory.path(), &scope);
+//! let lease = first.claim_lease("refresh").await?.unwrap();
+//! let reopened = FileIdempotencyStore::new_scoped(directory.path(), &scope);
+//! assert!(reopened.claim_lease("refresh").await?.is_none());
+//! first.release_lease(&lease).await?;
+//! let replacement = reopened.claim_lease("refresh").await?.unwrap();
+//! assert!(matches!(first.release_lease(&lease).await, Err(DurableError::Fenced)));
+//! assert!(first.claim_lease("refresh").await?.is_none());
+//! reopened.release_lease(&replacement).await?;
+//! # Ok(())
+//! # }
+//! ```
 
 use async_trait::async_trait;
 use parrot_orchestration_core::OrchestrationEvent;
