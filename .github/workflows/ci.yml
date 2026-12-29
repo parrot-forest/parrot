@@ -863,6 +863,10 @@ jobs:
     name: Orchestration Windows file recovery and application contracts
     runs-on: windows-2025
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_BACKTRACE: '1'
     permissions:
       contents: read
     steps:
@@ -871,14 +875,65 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
-      - name: Exercise runtime and application contracts on Windows
+      - name: Exercise Core, runtime and file recovery on Windows
         run: >-
           cargo test --locked --all-targets --no-fail-fast
           -p parrot-orchestration-core -p parrot-orchestration-runtime
-          -p parrot-orchestration-durable -p parrot-workflow-core
+          -p parrot-orchestration-durable
+      - name: Exercise Workflow and Decision on Windows
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --all-targets --no-fail-fast -p parrot-workflow-core
           -p parrot-workflow-runtime -p parrot-decision-core -p parrot-decision-runtime
       - name: Restart the standalone Durable service and replay signed audit events
+        if: ${{ !cancelled() }}
         run: cargo test --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --all-targets --no-fail-fast
+
+  orchestration-windows-consumers:
+    name: Orchestration Windows consumer (${{ matrix.consumer }})
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - consumer: actor
+            packages: -p parrot-orchestration-parrot-adapter --features remote
+          - consumer: fsm
+            packages: -p parrot-orchestration-fsm-adapter --features actor
+          - consumer: fsm-process
+          - consumer: mcp
+            packages: -p parrot-orchestration-agent-adapter -p parrot-agent-mcp -p parrot-agent-runtime
+          - consumer: scheme-rust
+            packages: -p parrot-orchestration-scheme-api -p parrot-orchestration-scheme-adapter -p parrot-orchestration-scheme-ffi --features parrot-orchestration-scheme-adapter/durable-service
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_BACKTRACE: '1'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.consumer }}
+      - name: Exercise adapter and application contracts
+        if: matrix.packages
+        run: cargo test --locked --all-targets --no-fail-fast ${{ matrix.packages }}
+      - name: Run external consumer and process recovery tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path integration/parrot-${{ matrix.consumer }}-orchestration/Cargo.toml --all-targets --no-fail-fast
+      - name: Exercise Scheme C ABI against the built Windows DLL
+        if: ${{ !cancelled() && matrix.consumer == 'scheme-rust' }}
+        shell: bash
+        env:
+          CC: clang
+        run: sh integration/parrot-scheme-rust-orchestration/native/check.sh
 
   orchestration-workspace-all-targets:
     name: Orchestration workspace all-targets gate

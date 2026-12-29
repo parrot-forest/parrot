@@ -1,6 +1,17 @@
 #include "parrot_orch.h"
 #include <assert.h>
+#ifdef NDEBUG
+#error "This executable requires active assertions"
+#endif
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+typedef HANDLE worker_t;
+#else
 #include <pthread.h>
+typedef pthread_t worker_t;
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -12,7 +23,7 @@ typedef struct {
     uint64_t token, sequence;
     int calls, events, results;
     enum { ECHO, ASYNC, CANCEL, FREE, EXPIRE, REJECT } mode;
-    pthread_t worker;
+    worker_t worker;
 } fixture;
 
 static parrot_orch_host_t *open_host(const char *config) {
@@ -27,7 +38,11 @@ static parrot_orch_run_t *create(parrot_orch_host_t *host) {
     return run;
 }
 
+#ifdef _WIN32
+static unsigned __stdcall resume(void *arg) {
+#else
 static void *resume(void *arg) {
+#endif
     fixture *f = arg;
     if (f->mode == FREE) {
         parrot_orch_run_free(f->run);
@@ -40,7 +55,27 @@ static void *resume(void *arg) {
         assert(parrot_orch_run_complete(f->run, f->token, BYTES("1/3")) == ORCH_OK);
         assert(parrot_orch_run_complete(f->run, f->token, BYTES("1/3")) == ORCH_STATE);
     }
-    return NULL;
+    return 0;
+}
+
+static void start_worker(fixture *f) {
+#ifdef _WIN32
+    f->worker = (HANDLE)_beginthreadex(NULL, 0, resume, f, 0, NULL);
+    assert(f->worker != NULL);
+#else
+    assert(!pthread_create(&f->worker, NULL, resume, f));
+#endif
+}
+
+static void join_worker(worker_t thread) {
+#ifdef _WIN32
+    assert(WaitForSingleObject(thread, 15000) == WAIT_OBJECT_0);
+    DWORD code;
+    assert(GetExitCodeThread(thread, &code) && code == 0);
+    assert(CloseHandle(thread));
+#else
+    assert(!pthread_join(thread, NULL));
+#endif
 }
 
 static int32_t reply(void *arg, int32_t kind, uint64_t id, const uint8_t *p, size_t n) {
@@ -51,7 +86,7 @@ static int32_t reply(void *arg, int32_t kind, uint64_t id, const uint8_t *p, siz
         f->token = id;
         if (f->mode == ECHO) return ORCH_OK;
         if (f->mode == REJECT) return ORCH_FAILED;
-        if (f->mode != EXPIRE) assert(!pthread_create(&f->worker, NULL, resume, f));
+        if (f->mode != EXPIRE) start_worker(f);
         return ORCH_PENDING;
     }
     assert(id > f->sequence);
@@ -92,7 +127,7 @@ int main(void) {
         fixture f = {.run = create(host), .other = idle, .mode = mode};
         int32_t rc = parrot_orch_run_start(f.run, reply, &f);
         assert(f.calls == 1);
-        if (mode == ASYNC || mode == CANCEL || mode == FREE) assert(!pthread_join(f.worker, NULL));
+        if (mode == ASYNC || mode == CANCEL || mode == FREE) join_worker(f.worker);
         if (mode == CANCEL || mode == FREE) {
             assert((rc == ORCH_CANCELLED || rc == ORCH_UNKNOWN) && f.results == 0);
         } else if (mode == REJECT) {
