@@ -93,6 +93,15 @@ def replica(args, env):
         remote(args, "rmdir", link)
 
 
+def promote_after_stop(env, primary, promote_standby):
+    # Only pg_ctl status 3 confirms that the server is not running.
+    stopped = subprocess.run([*primary, "status"], env=env, timeout=10,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    if stopped.returncode != 3:
+        raise RuntimeError("old primary has not stopped")
+    promote_standby()
+
+
 def promote(env, primary, replication, promote_standby):
     app = env[APP]
     snapshot = f"""select r.checkpoint_version, md5(r.checkpoint::text),
@@ -126,12 +135,7 @@ def promote(env, primary, replication, promote_standby):
                 raise RuntimeError("partitioned write was acknowledged")
         finally:
             stop(child)
-    # No promotion until the previous primary has been positively fenced.
-    stopped = subprocess.run([*primary, "status"], env=env, timeout=10,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    if stopped.returncode != 3:
-        raise RuntimeError("old primary has not stopped")
-    promote_standby()
+    promote_after_stop(env, primary, promote_standby)
     wait_until(lambda: sql(env, 55434, "select pg_is_in_recovery()") == "f", "promotion failed")
     if (sql(env, 55434, snapshot) != before
             or sql(env, 55434, "select count(*) from ack_probe") != "0"):
