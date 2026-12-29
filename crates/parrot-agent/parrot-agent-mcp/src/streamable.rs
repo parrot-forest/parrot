@@ -6,8 +6,8 @@ mod stdio;
 pub use stdio::JsonRpcStdioTransport;
 
 use crate::{
-    charge_bytes, read_body, HttpTransport, McpCapabilities, McpError, McpNotification, McpRequest,
-    McpResponse, McpTransport,
+    metering::Owner, read_body_for, HttpTransport, McpCapabilities, McpError, McpNotification,
+    McpRequest, McpResponse, McpSessionMeter, McpTransport,
 };
 use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -42,6 +42,7 @@ pub struct StreamableHttpTransport {
     http: HttpTransport,
     peer: Peer,
     session: RwLock<Option<Binding>>,
+    meter: Option<McpSessionMeter>,
     limit: Duration,
 }
 
@@ -57,6 +58,7 @@ impl StreamableHttpTransport {
             http: HttpTransport::new(endpoint, token)?,
             peer: Peer::default(),
             session: RwLock::new(None),
+            meter: None,
             limit: Duration::from_secs(30),
         })
     }
@@ -64,6 +66,17 @@ impl StreamableHttpTransport {
     pub fn with_handler(mut self, handler: Arc<dyn McpPeerHandler>) -> Self {
         self.peer.handler = Some(handler);
         self
+    }
+
+    /// Bill unsolicited server traffic and unscoped requests to this session.
+    pub fn with_session_meter(mut self, meter: McpSessionMeter) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
+    fn owner(&self) -> Result<Owner, McpError> {
+        Owner::session(&self.meter).charge(0, false)?;
+        Ok(Owner::current(&self.meter))
     }
 
     pub fn with_timeout(mut self, limit: Duration) -> Self {
@@ -107,9 +120,15 @@ impl StreamableHttpTransport {
             .map_err(|_| McpError::Disconnected)
     }
 
-    async fn one_way(&self, binding: &Binding, value: Value) -> Result<(), McpError> {
+    async fn one_way(
+        &self,
+        binding: &Binding,
+        value: Value,
+        owner: &Owner,
+        first: bool,
+    ) -> Result<(), McpError> {
         let body = rpc::encode(&value)?;
-        charge_bytes(body.len())?;
+        owner.charge(body.len(), first)?;
         let response = self.post_reserved(Some(binding), body).await?;
         if response.status() != StatusCode::ACCEPTED {
             return Err(protocol("MCP POST not acknowledged"));
@@ -117,7 +136,13 @@ impl StreamableHttpTransport {
         Ok(())
     }
 
-    async fn read(&self, mut response: Response, binding: &Binding) -> Result<Frame, McpError> {
+    async fn read(
+        &self,
+        mut response: Response,
+        binding: &Binding,
+        call: &Call,
+        owner: &Owner,
+    ) -> Result<Frame, McpError> {
         let mut cursor = None;
         let mut total = 0;
         for attempt in 0..=1 {
@@ -137,15 +162,17 @@ impl StreamableHttpTransport {
                 .unwrap_or("")
                 .trim();
             if attempt == 0 && mime.eq_ignore_ascii_case("application/json") {
-                return rpc::parse(&read_body(response).await?);
+                return rpc::parse(&read_body_for(response, owner).await?);
             }
             if !mime.eq_ignore_ascii_case("text/event-stream") {
                 return Err(protocol("unsupported MCP content type"));
             }
             let mut decoder = sse::Decoder::default();
+            let mut charges = sse::Accounting::new(owner, self.meter.is_some());
             while let Ok(Some(chunk)) = response.chunk().await {
-                charge_bytes(chunk.len())?;
+                charges.received(chunk.len())?;
                 for &byte in &chunk {
+                    charges.advance(byte)?;
                     total += 1;
                     if total > MAX_BODY {
                         return Err(protocol("MCP response stream too large"));
@@ -157,21 +184,41 @@ impl StreamableHttpTransport {
                         cursor = Some(id).filter(|s| !s.is_empty());
                     }
                     if event.data.is_empty() {
+                        charges.assign(owner, false, byte)?;
                         continue;
                     }
                     let frame = rpc::parse(event.data.as_bytes())?;
                     if matches!(frame, Frame::Reply { .. }) {
+                        charges.finish()?;
                         return Ok(frame);
                     }
-                    if let Some(reply) = self.peer.incoming(frame, binding.caps.as_ref()).await? {
-                        self.one_way(binding, reply).await?;
+                    let issued_progress_token =
+                        self.peer.handler.is_some() && call.method != "initialize";
+                    let shared = self.meter.is_some()
+                        && frame.notification_owner(issued_progress_token) != Some(&call.id);
+                    let target = if shared {
+                        Owner::session(&self.meter)
+                    } else {
+                        owner.clone()
+                    };
+                    charges.assign(&target, shared, byte)?;
+                    if let Some(reply) = target
+                        .scope(self.peer.incoming(frame, binding.caps.as_ref()))
+                        .await?
+                    {
+                        self.one_way(binding, reply, &target, false).await?;
                     }
                 }
             }
+            charges.finish()?;
             let Some(id) = cursor.as_ref().filter(|id| attempt == 0 && visible(id)) else {
                 return Err(McpError::Disconnected);
             };
-            charge_bytes(0)?;
+            if matches!(owner, Owner::Run(_)) {
+                crate::reserve_request()?;
+            } else {
+                owner.charge(0, true)?;
+            }
             response = self
                 .builder(Method::GET, Some(binding))
                 .header("Last-Event-ID", id)
@@ -192,7 +239,8 @@ impl StreamableHttpTransport {
             return Err(protocol("invalid protocol version"));
         }
         let mut guard = self.session.write().await;
-        charge_bytes(call.body.len())?;
+        let owner = self.owner()?;
+        owner.charge(call.body.len(), true)?;
         *guard = None;
         self.peer.reset();
         self.peer.started(&call);
@@ -203,7 +251,7 @@ impl StreamableHttpTransport {
             caps: None,
             completions: false,
         };
-        let frame = self.read(response, &binding).await?;
+        let frame = self.read(response, &binding, &call, &owner).await?;
         if let Frame::Reply { result: Ok(v), .. } = &frame {
             binding.completions = v["capabilities"]["completions"].is_object();
         }
@@ -214,6 +262,8 @@ impl StreamableHttpTransport {
         self.one_way(
             &binding,
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            &owner,
+            false,
         )
         .await?;
         *guard = Some(binding);
@@ -251,12 +301,13 @@ impl McpTransport for StreamableHttpTransport {
         let guard = self.session.read().await;
         let binding = guard.as_ref().ok_or(McpError::NotInitialized)?;
         rpc::admit(&request, binding.caps.as_ref(), binding.completions)?;
-        charge_bytes(call.body.len())?;
+        let owner = self.owner()?;
+        owner.charge(call.body.len(), true)?;
         self.peer.started(&call);
         let body = std::mem::take(&mut call.body);
         let frame = timeout(self.limit, async {
             let response = self.post_reserved(Some(binding), body).await?;
-            self.read(response, binding).await
+            self.read(response, binding, &call, &owner).await
         })
         .await
         .unwrap_or(Err(McpError::Disconnected))
@@ -267,9 +318,12 @@ impl McpTransport for StreamableHttpTransport {
     async fn notify(&self, n: McpNotification) -> Result<(), McpError> {
         let guard = self.session.read().await;
         let binding = guard.as_ref().ok_or(McpError::NotInitialized)?;
-        timeout(self.limit, self.one_way(binding, codec::notification(n)?))
-            .await
-            .map_err(|_| McpError::Disconnected)?
+        timeout(
+            self.limit,
+            self.one_way(binding, codec::notification(n)?, &self.owner()?, true),
+        )
+        .await
+        .map_err(|_| McpError::Disconnected)?
     }
 
     async fn reconnect(&self) -> Result<(), McpError> {

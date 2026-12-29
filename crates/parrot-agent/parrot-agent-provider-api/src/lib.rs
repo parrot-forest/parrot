@@ -90,18 +90,22 @@ impl RunUsage {
 
     fn apply(delta: Result<UsageTotals, BudgetError>) -> Result<(), BudgetError> {
         RUN_USAGE
-            .try_with(|meter| {
-                let mut state = meter.state.lock().unwrap();
-                if let Some(error) = &state.failure {
-                    return Err(error.clone());
-                }
-                let result = delta.and_then(|delta| state.totals.accumulate(meter.limit, delta));
-                if let Err(error) = &result {
-                    state.failure = Some(error.clone());
-                }
-                result
-            })
+            .try_with(|meter| meter.record(delta))
             .unwrap_or(Ok(()))
+    }
+
+    /// Charge a specific owner from a multiplexed transport. A failed price
+    /// calculation latches the same failure as exceeding the owner's budget.
+    pub fn record(&self, delta: Result<UsageTotals, BudgetError>) -> Result<(), BudgetError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        let result = delta.and_then(|delta| state.totals.accumulate(self.limit, delta));
+        if let Err(error) = &result {
+            state.failure = Some(error.clone());
+        }
+        result
     }
 
     pub fn reserve_call() -> Result<(), BudgetError> {

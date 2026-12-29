@@ -1,4 +1,75 @@
 use super::{protocol, McpError, MAX_BODY};
+use crate::metering::Owner;
+
+/// A chunk may contain both replies and unsolicited peer calls. Until an
+/// event is complete, retain its byte count, not a second copy of its data.
+pub(super) struct Accounting<'a> {
+    request: &'a Owner,
+    split: bool,
+    unassigned: usize,
+    event: usize,
+    trailing_cr: Option<Owner>,
+}
+
+impl<'a> Accounting<'a> {
+    pub fn new(request: &'a Owner, split: bool) -> Self {
+        Self {
+            request,
+            split,
+            unassigned: 0,
+            event: 0,
+            trailing_cr: None,
+        }
+    }
+
+    pub fn received(&mut self, n: usize) -> Result<(), McpError> {
+        if !self.split {
+            return self.request.charge(n, false);
+        }
+        self.unassigned += n;
+        Ok(())
+    }
+
+    pub fn advance(&mut self, byte: u8) -> Result<(), McpError> {
+        if !self.split {
+            return Ok(());
+        }
+        if let Some(owner) = self.trailing_cr.take() {
+            if byte == b'\n' {
+                self.unassigned -= 1;
+                return owner.charge(1, false);
+            }
+        }
+        self.event += 1;
+        Ok(())
+    }
+
+    pub fn assign(&mut self, owner: &Owner, first: bool, byte: u8) -> Result<(), McpError> {
+        if !self.split {
+            return Ok(());
+        }
+        let n = std::mem::take(&mut self.event);
+        self.unassigned -= n;
+        if byte == b'\r' {
+            self.trailing_cr = Some(owner.clone());
+        }
+        owner.charge(n, first)
+    }
+
+    pub fn finish(&mut self) -> Result<(), McpError> {
+        self.request
+            .charge(std::mem::take(&mut self.unassigned), false)
+    }
+}
+
+impl Drop for Accounting<'_> {
+    fn drop(&mut self) {
+        // Include partial frames on timeout, cancellation or protocol errors.
+        if self.unassigned != 0 {
+            let _ = self.finish();
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Decoder {

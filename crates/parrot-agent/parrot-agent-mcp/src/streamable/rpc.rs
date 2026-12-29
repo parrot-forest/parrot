@@ -80,6 +80,25 @@ pub(super) enum Frame {
     },
 }
 
+impl Frame {
+    /// Server request IDs are independent of the client ID space.
+    pub(super) fn notification_owner(&self, issued_progress_token: bool) -> Option<&str> {
+        let Self::Incoming {
+            id: None,
+            method,
+            params,
+        } = self
+        else {
+            return None;
+        };
+        match method.as_str() {
+            "notifications/progress" if issued_progress_token => params["progressToken"].as_str(),
+            "notifications/cancelled" => params["requestId"].as_str(),
+            _ => None,
+        }
+    }
+}
+
 // Preserve absent vs explicit null. Derive rejects duplicate envelope fields.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)

@@ -127,6 +127,191 @@ fn args() -> AgentValue {
 }
 
 #[tokio::test]
+async fn shared_meter_http_unissued_progress_token_and_truncated_body() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let meter = McpSessionMeter::new(Default::default(), Default::default());
+    let mut session = McpSession::new(transport.with_session_meter(meter.clone()));
+    let startup = RunUsage::new(Default::default());
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        startup.scope(session.initialize("2025-06-18", Default::default()))
+    );
+    init.unwrap();
+    let note="data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"1\",\"progress\":2}}\n\n";
+    let tail = "data: partial";
+    let server = async {
+        let (socket, msg) = receive(&listener, "tools/call").await;
+        assert!(msg["params"].get("_meta").is_none());
+        drop(sse(socket, &format!("{note}{tail}")).await);
+        msg.to_string().len()
+    };
+    let run = RunUsage::new(Default::default());
+    let (out, done) = tokio::join!(server, run.scope(session.call_tool("write", args())));
+    assert_eq!(done, Err(McpError::OutcomeUnknown));
+    assert_eq!(run.totals().bytes, (out + tail.len()) as u64);
+    assert_eq!(meter.totals().bytes, note.len() as u64);
+    assert_eq!(meter.totals().calls, 1);
+}
+
+#[tokio::test]
+async fn shared_meter_http_legacy_partial_frame_enforces_bytes_before_eof() {
+    let (listener, transport) = setup().await;
+    let mut session = McpSession::new(transport);
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        session.initialize("2025-06-18", Default::default())
+    );
+    init.unwrap();
+    let run = parrot_agent_provider_api::RunUsage::new(parrot_agent_core::UsageBudget {
+        max_bytes: 256,
+        ..Default::default()
+    });
+    let server = async {
+        let (socket, _) = receive(&listener, "tools/call").await;
+        let held = sse(socket, &format!("data: {}", "x".repeat(240))).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held);
+    };
+    let ((), response) = tokio::join!(
+        server,
+        timeout(
+            Duration::from_millis(400),
+            run.scope(session.call_tool("write", args()))
+        )
+    );
+    assert_eq!(
+        response.expect("byte budget was not checked until EOF"),
+        Err(McpError::OutcomeUnknown)
+    );
+    assert_eq!(
+        run.failure(),
+        Some(parrot_agent_core::BudgetError::Exceeded("bytes"))
+    );
+}
+
+#[tokio::test]
+async fn shared_meter_http_splits_callback_and_resume_from_operation() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let meter = McpSessionMeter::new(
+        Default::default(),
+        McpSessionRates {
+            per_call_micros: 11,
+            per_byte_micros: 2,
+        },
+    );
+    let mut session = McpSession::new(
+        transport
+            .with_session_meter(meter.clone())
+            .with_handler(Arc::new(Observer::default())),
+    );
+    let startup = RunUsage::new(Default::default());
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        startup.scope(session.initialize("2025-06-18", Default::default()))
+    );
+    init.unwrap();
+    let progress="data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"1\",\"progress\":2}}\n\n";
+    let ping =
+        "id: resume-2\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"ping\"}\r\n\r\n";
+    let tail = "data: incomplete";
+    let result = "data: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[]}}\n\n";
+    let server = async {
+        let (socket, request) = receive(&listener, "tools/call").await;
+        drop(sse(socket, &format!("{progress}{ping}{tail}")).await);
+        let (socket, reply) = receive(&listener, "response").await;
+        assert_eq!(reply["result"], json!({}));
+        ack(socket).await;
+        let (socket, _) = receive(&listener, "GET").await;
+        drop(sse(socket, result).await);
+        (request.to_string().len(), reply.to_string().len())
+    };
+    let run = RunUsage::new(Default::default());
+    let ((out, back), done) = tokio::join!(server, run.scope(session.call_tool("write", args())));
+    done.unwrap();
+    assert_eq!(run.totals().calls, 2);
+    assert_eq!(
+        run.totals().bytes,
+        (out + progress.len() + tail.len() + result.len()) as u64
+    );
+    let shared = (back + ping.len()) as u64;
+    assert_eq!(meter.totals().calls, 1);
+    assert_eq!(meter.totals().bytes, shared);
+    assert_eq!(meter.totals().cost_micros, shared * 2 + 11);
+}
+
+#[tokio::test]
+async fn shared_meter_http_resume_requires_a_second_call_and_never_reposts() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let mut session = McpSession::new(RetryingTransport::new(transport, 3, Duration::ZERO));
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        session.initialize("2025-06-18", Default::default())
+    );
+    init.unwrap();
+    let run = RunUsage::new(parrot_agent_core::UsageBudget {
+        max_calls: 1,
+        ..Default::default()
+    });
+    let server = async {
+        let (socket, _) = receive(&listener, "tools/call").await;
+        drop(sse(socket, "id: resume-2\n\n").await);
+    };
+    let ((), result) = tokio::join!(server, run.scope(session.call_tool("write", args())));
+    assert_eq!(result, Err(McpError::OutcomeUnknown));
+    assert_eq!(
+        run.failure(),
+        Some(parrot_agent_core::BudgetError::Exceeded("calls"))
+    );
+    assert_eq!(run.totals().calls, 1);
+    assert!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn shared_meter_http_overflow_is_sticky_and_reconnect_cannot_reset_budget() {
+    use parrot_agent_core::{BudgetError, UsageBudget};
+    for rates in [
+        McpSessionRates {
+            per_call_micros: 0,
+            per_byte_micros: u64::MAX,
+        },
+        McpSessionRates {
+            per_call_micros: u64::MAX,
+            per_byte_micros: 1,
+        },
+        McpSessionRates {
+            per_call_micros: 1,
+            per_byte_micros: 0,
+        },
+    ] {
+        let meter = McpSessionMeter::new(
+            UsageBudget {
+                max_cost_micros: 0,
+                ..Default::default()
+            },
+            rates,
+        );
+        for _ in 0..2 {
+            let (listener, transport) = setup().await;
+            let mut session = McpSession::new(transport.with_session_meter(meter.clone()));
+            assert!(matches!(
+                session.initialize("2025-06-18", Default::default()).await,
+                Err(McpError::Protocol(_))
+            ));
+            assert!(timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err());
+            assert_eq!(meter.failure(), Some(BudgetError::Exceeded("cost_micros")));
+            assert_eq!(meter.totals(), Default::default());
+        }
+    }
+}
+
+#[tokio::test]
 async fn authorization_progress_callbacks_resume_and_cancel_without_reposting() {
     let (listener, transport) = setup().await;
     let observer = Arc::new(Observer::default());

@@ -4,10 +4,10 @@ use super::{
     McpPeerHandler, MAX_BODY,
 };
 use crate::{
-    charge_bytes, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse, McpTransport,
+    metering::Owner, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse,
+    McpSessionMeter, McpTransport,
 };
 use async_trait::async_trait;
-use parrot_agent_provider_api::RunUsage;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -30,14 +30,14 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 struct InFlight {
     sent: bool,
-    sender: oneshot::Sender<(Frame, usize)>,
-    usage: Option<RunUsage>,
+    sender: oneshot::Sender<Result<Frame, McpError>>,
+    owner: Owner,
 }
 
 struct Callback {
     frame: Frame,
     caps: Option<McpCapabilities>,
-    usage: Option<RunUsage>,
+    owner: Owner,
 }
 #[derive(Default)]
 struct State {
@@ -49,6 +49,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     session: OnceLock<(McpCapabilities, bool)>,
+    meter: Option<McpSessionMeter>,
+    progress: bool,
 }
 
 struct Registration<'a>(&'a Shared, &'a str);
@@ -90,6 +92,7 @@ async fn reader(output: ChildStdout, shared: Arc<Shared>, events: mpsc::Sender<C
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
+        let shared_owner = Owner::session(&shared.meter);
         if (&mut output)
             .take(MAX_BODY as u64 + 1)
             .read_until(b'\n', &mut bytes)
@@ -97,49 +100,53 @@ async fn reader(output: ChildStdout, shared: Arc<Shared>, events: mpsc::Sender<C
             .is_err()
             || bytes.last() != Some(&b'\n')
         {
+            let _ = shared_owner.charge(bytes.len(), false);
             return;
         }
         let Ok(frame) = rpc::parse(&bytes) else {
+            let _ = shared_owner.charge(bytes.len(), false);
             return;
         };
         if let Frame::Reply { id, .. } = &frame {
             // A timed-out caller can leave a late response. Never assign it to another call.
             let Some(call) = shared.state.lock().unwrap().calls.remove(id) else {
+                if shared_owner.charge(bytes.len(), false).is_err() {
+                    return;
+                }
                 continue;
             };
             if !call.sent {
+                let _ = shared_owner.charge(bytes.len(), false);
                 return;
             }
-            let _ = call.sender.send((frame, bytes.len()));
-        } else if let Frame::Incoming { method, params, .. } = &frame {
-            // The server's own request ID is not a client request ID.
-            // Uncorrelated peer traffic belongs to the shared session.
-            let related = match method.as_str() {
-                "notifications/progress" => params["progressToken"].as_str(),
-                "notifications/cancelled" => params["requestId"].as_str(),
-                _ => None,
-            };
-            let usage = related.and_then(|id| {
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .calls
-                    .get(id)
-                    .filter(|call| call.sent)
-                    .and_then(|call| call.usage.clone())
-            });
-            if let Some(meter) = &usage {
-                if meter
-                    .scope(async { charge_bytes(bytes.len()) })
-                    .await
-                    .is_err()
-                {
+            let result = call.owner.charge(bytes.len(), false).map(|_| frame);
+            let _ = call.sender.send(result);
+        } else {
+            let related = frame
+                .notification_owner(shared.progress && shared.session.get().is_some())
+                .and_then(|id| {
+                    shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .calls
+                        .get(id)
+                        .filter(|call| call.sent)
+                        .map(|call| call.owner.clone())
+                });
+            let owner = if let Some(owner) = related {
+                if owner.charge(bytes.len(), false).is_err() {
                     continue;
                 }
-            }
+                owner
+            } else {
+                if shared_owner.charge(bytes.len(), true).is_err() {
+                    return;
+                }
+                shared_owner
+            };
             let caps = shared.session.get().map(|s| s.0.clone());
-            if events.try_send(Callback { frame, caps, usage }).is_err() {
+            if events.try_send(Callback { frame, caps, owner }).is_err() {
                 return;
             }
         }
@@ -151,13 +158,14 @@ async fn callbacks(
     mut events: mpsc::Receiver<Callback>,
     queue: mpsc::Sender<Write>,
 ) {
-    while let Some(Callback { frame, caps, usage }) = events.recv().await {
-        let incoming = async {
-            match usage {
-                Some(meter) => meter.scope(peer.incoming(frame, caps.as_ref())).await,
-                None => peer.incoming(frame, caps.as_ref()).await,
+    while let Some(Callback { frame, caps, owner }) = events.recv().await {
+        if owner.charge(0, false).is_err() {
+            if matches!(owner, Owner::Run(_)) {
+                continue;
             }
-        };
+            return;
+        }
+        let incoming = owner.scope(peer.incoming(frame, caps.as_ref()));
         let Ok(Ok(reply)) = timeout(LIMIT, incoming).await else {
             return;
         };
@@ -165,6 +173,9 @@ async fn callbacks(
             let Ok(bytes) = rpc::encode(&reply) else {
                 return;
             };
+            if owner.charge(bytes.len() + 1, false).is_err() {
+                return;
+            }
             if queue
                 .send(Write {
                     bytes,
@@ -203,6 +214,26 @@ impl JsonRpcStdioTransport {
         args: &[&str],
         handler: Option<Arc<dyn McpPeerHandler>>,
     ) -> Result<Self, McpError> {
+        Self::spawn_configured(program, args, handler, None).await
+    }
+
+    /// Attach the shared budget before the child can send its first message.
+    pub async fn spawn_metered(
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        handler: Option<Arc<dyn McpPeerHandler>>,
+        meter: McpSessionMeter,
+    ) -> Result<Self, McpError> {
+        Self::spawn_configured(program, args, handler, Some(meter)).await
+    }
+
+    async fn spawn_configured(
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        handler: Option<Arc<dyn McpPeerHandler>>,
+        meter: Option<McpSessionMeter>,
+    ) -> Result<Self, McpError> {
+        Owner::session(&meter).charge(0, false)?;
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -222,7 +253,11 @@ impl JsonRpcStdioTransport {
         let (queue, writes) = mpsc::channel(QUEUE);
         let (incoming, events) = mpsc::channel(QUEUE);
         let (stop, stopped) = oneshot::channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            meter,
+            progress: handler.is_some(),
+            ..Default::default()
+        });
         let mut peer = Peer::default();
         peer.handler = handler;
         let peer = Arc::new(peer);
@@ -261,8 +296,9 @@ impl JsonRpcStdioTransport {
         self
     }
 
-    async fn write(&self, bytes: Vec<u8>) -> Result<(), McpError> {
-        charge_bytes(bytes.len() + 1)?;
+    async fn write(&self, bytes: Vec<u8>, first: bool) -> Result<(), McpError> {
+        Owner::session(&self.shared.meter).charge(0, false)?;
+        Owner::current(&self.shared.meter).charge(bytes.len() + 1, first)?;
         let (ack, done) = oneshot::channel();
         self.queue
             .send(Write {
@@ -300,13 +336,15 @@ impl JsonRpcStdioTransport {
             if state.calls.len() >= PENDING {
                 return Err(protocol("too many outstanding MCP requests"));
             }
-            charge_bytes(call.body.len() + 1)?;
+            Owner::session(&self.shared.meter).charge(0, false)?;
+            let owner = Owner::current(&self.shared.meter);
+            owner.charge(call.body.len() + 1, true)?;
             state.calls.insert(
                 call.id.clone(),
                 InFlight {
                     sent: false,
                     sender,
-                    usage: RunUsage::current(),
+                    owner,
                 },
             );
         }
@@ -321,16 +359,17 @@ impl JsonRpcStdioTransport {
             .await
             .map_err(|_| McpError::Disconnected)?;
         self.peer.started(&call);
-        let (frame, size) = response
+        let frame = response
             .await
-            .map_err(|_| call.lost(McpError::Disconnected))?;
-        charge_bytes(size).map_err(|e| call.lost(e))?;
+            .map_err(|_| call.lost(McpError::Disconnected))?
+            .map_err(|e| call.lost(e))?;
         let completions = matches!(&frame,Frame::Reply{result:Ok(v),..} if v["capabilities"]["completions"].is_object());
         let result = call.finish(&request, frame)?;
         if let McpResponse::Initialized { capabilities, .. } = &result {
-            self.write(rpc::encode(
-                &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            )?)
+            self.write(
+                rpc::encode(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?,
+                false,
+            )
             .await?;
             self.shared
                 .session
@@ -363,7 +402,7 @@ impl McpTransport for JsonRpcStdioTransport {
         }
         timeout(
             self.limit,
-            self.write(rpc::encode(&codec::notification(n)?)?),
+            self.write(rpc::encode(&codec::notification(n)?)?, true),
         )
         .await
         .map_err(|_| McpError::Disconnected)?

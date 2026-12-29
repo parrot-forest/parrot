@@ -19,6 +19,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, Duration};
 
+mod metering;
+pub use metering::{McpSessionMeter, McpSessionRates};
 mod streamable;
 pub use streamable::{JsonRpcStdioTransport, McpPeerHandler, StreamableHttpTransport};
 
@@ -32,10 +34,17 @@ fn charge_bytes(size: usize) -> Result<(), McpError> {
     .map_err(|error| McpError::Protocol(error.to_string()))
 }
 
-async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, McpError> {
+async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, McpError> {
+    read_body_for(response, &metering::Owner::current(&None)).await
+}
+
+async fn read_body_for(
+    mut response: reqwest::Response,
+    owner: &metering::Owner,
+) -> Result<Vec<u8>, McpError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| McpError::Disconnected)? {
-        charge_bytes(chunk.len())?;
+        owner.charge(chunk.len(), false)?;
         if chunk.len() > streamable::MAX_BODY - body.len() {
             return Err(McpError::Protocol("MCP response too large".into()));
         }

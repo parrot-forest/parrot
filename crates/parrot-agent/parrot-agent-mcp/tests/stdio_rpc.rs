@@ -33,6 +33,26 @@ elif mode=="meter":
     a,b=receive(),receive()
     respond(b)
     respond(a)
+elif mode=="shared":
+    a,b=receive(),receive()
+    send(method="notifications/progress",params=dict(progressToken=a["id"],progress=1))
+    # Same ID as a client call, but this belongs to the server.
+    sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":"1","method":"ping"}\n')
+    sys.stdout.buffer.flush()
+    assert receive()==dict(jsonrpc="2.0",id="1",result={})
+    respond(b)
+    respond(a)
+elif mode=="late-shared":
+    late=receive()
+    send(method="notifications/progress",params=dict(progressToken=late["id"],progress=1))
+    current=receive()
+    sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":"1","result":{"content":[]}}\n')
+    sys.stdout.buffer.flush()
+    respond(current)
+elif mode=="budget":
+    receive()
+    send(method="ping",id="peer")
+    receive()
 elif mode=="late":
     late=receive()
     send(method="notifications/progress",params=dict(progressToken=late["id"],progress=1))
@@ -199,4 +219,116 @@ async fn metering_stdio_isolated_across_reordered_replies() {
     assert!(small.totals().bytes > 0);
     assert!(normal.totals().bytes > small.totals().bytes);
     t.close().await.unwrap();
+}
+
+fn rates() -> McpSessionRates {
+    McpSessionRates {
+        per_call_micros: 7,
+        per_byte_micros: 3,
+    }
+}
+
+async fn shared_stdio(
+    mode: &str,
+    meter: McpSessionMeter,
+) -> (Arc<JsonRpcStdioTransport>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel(1);
+    let program = if cfg!(windows) { "python" } else { "python3" };
+    let transport = Arc::new(
+        JsonRpcStdioTransport::spawn_metered(
+            program,
+            &["-I", "-u", "-c", SERVER, mode],
+            Some(Arc::new(Observer(tx))),
+            meter,
+        )
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_secs(4)),
+    );
+    let startup = parrot_agent_provider_api::RunUsage::new(Default::default());
+    let mut session = McpSession::new(transport.clone());
+    startup
+        .scope(session.initialize("2025-06-18", Default::default()))
+        .await
+        .unwrap();
+    (transport, rx)
+}
+
+#[tokio::test]
+async fn shared_meter_stdio_collision_reverse_and_callback_response() {
+    use parrot_agent_provider_api::RunUsage;
+    let meter = McpSessionMeter::new(Default::default(), rates());
+    let (t, mut rx) = shared_stdio("shared", meter.clone()).await;
+    assert_eq!(meter.totals(), Default::default());
+    let a = RunUsage::new(Default::default());
+    let b = RunUsage::new(Default::default());
+    let (one, two) = tokio::join!(biased; a.scope(call(t.clone(),1)),b.scope(call(t.clone(),2)));
+    one.unwrap();
+    two.unwrap();
+    wait_for_progress(&mut rx).await;
+    let shared = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"ping\"}\n",
+        "{\"id\":\"1\",\"jsonrpc\":\"2.0\",\"result\":{}}\n"
+    )
+    .len() as u64;
+    assert_eq!(meter.totals().bytes, shared);
+    assert_eq!(meter.totals().calls, 1);
+    assert_eq!(meter.totals().cost_micros, 7 + 3 * shared);
+    assert!(a.totals().bytes > b.totals().bytes);
+    assert_eq!(a.totals().cost_micros + b.totals().cost_micros, 0);
+    t.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_meter_stdio_late_reply_after_drop_is_not_reassigned() {
+    use parrot_agent_provider_api::RunUsage;
+    let meter = McpSessionMeter::new(Default::default(), rates());
+    let (t, mut rx) = shared_stdio("late-shared", meter.clone()).await;
+    let a = RunUsage::new(Default::default());
+    let b = RunUsage::new(Default::default());
+    let late = tokio::spawn({
+        let a = a.clone();
+        let t = t.clone();
+        async move { a.scope(call(t, 1)).await }
+    });
+    wait_for_progress(&mut rx).await;
+    late.abort();
+    assert!(late.await.unwrap_err().is_cancelled());
+    let frozen = a.totals();
+    b.scope(call(t.clone(), 2)).await.unwrap();
+    assert_eq!(a.totals(), frozen);
+    let n = b"{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[]}}\n".len() as u64;
+    assert_eq!(meter.totals().bytes, n);
+    assert_eq!(meter.totals().calls, 0);
+    assert_eq!(meter.totals().cost_micros, n * 3);
+    t.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_meter_stdio_denies_callback_and_preserves_unknown() {
+    let meter = McpSessionMeter::new(
+        parrot_agent_core::UsageBudget {
+            max_calls: 0,
+            ..Default::default()
+        },
+        rates(),
+    );
+    let (t, _rx) = shared_stdio("budget", meter.clone()).await;
+    let run = parrot_agent_provider_api::RunUsage::new(Default::default());
+    assert_eq!(
+        run.scope(call(t.clone(), 1)).await,
+        Err(McpError::OutcomeUnknown)
+    );
+    assert!(run.failure().is_none());
+    assert_eq!(meter.totals(), Default::default());
+    assert_eq!(
+        meter.failure(),
+        Some(parrot_agent_core::BudgetError::Exceeded("calls"))
+    );
+    t.close().await.unwrap();
+    assert!(
+        JsonRpcStdioTransport::spawn_metered("unused", &[], None, meter)
+            .await
+            .is_err()
+    );
 }
