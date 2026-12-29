@@ -300,6 +300,48 @@ async fn file_publication_waiter_yields_and_cannot_commit_after_drop() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn cancelled_queued_waiter_cannot_recreate_retired_directory() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = FileSchemeContinuationStore::new(&root);
+        store.create(record()).await.unwrap();
+        let owner = store.lock("call").unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.await.unwrap();
+        let mut request = Box::pin(store.resolve("call", 1, completed("2/3")));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(request);
+        drop(owner);
+        std::fs::remove_dir_all(&root).unwrap();
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let recreated = root.exists();
+        if recreated {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert!(
+            !recreated,
+            "cancelled waiter recreated the retired directory"
+        );
+    });
+}
+
 #[tokio::test]
 async fn file_publication_directory_sync_failure_is_unknown_and_recoverable() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

@@ -1388,15 +1388,34 @@ impl FileSchemeContinuationStore {
         };
         let store = self.clone();
         let id = id.to_owned();
-        // A dropped waiter can only acquire and release the lock. The
-        // caller remains responsible for the CAS and any publication.
-        runtime
-            .spawn_blocking(move || store.lock(&id))
-            .await
+        // Dropping a blocking JoinHandle does not stop a queued or running
+        // waiter. Closing the receiver also cancels retries in the worker.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn_blocking(move || {
+            let result = store.lock_while(&id, || !tx.is_closed());
+            let _ = tx.send(result);
+        });
+        rx.await
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?
     }
 
     fn lock(&self, id: &str) -> Result<FileContinuationLock, SchemeContinuationError> {
+        self.lock_while(id, || true)
+    }
+
+    fn lock_while(
+        &self,
+        id: &str,
+        waiting: impl Fn() -> bool,
+    ) -> Result<FileContinuationLock, SchemeContinuationError> {
+        let check_waiter = || {
+            if waiting() {
+                Ok(())
+            } else {
+                Err(SchemeContinuationError::Fenced(id.into()))
+            }
+        };
+        check_waiter()?;
         let path = self.path_for(id).with_extension("lock");
         fs::create_dir_all(self.root.as_ref())
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
@@ -1411,6 +1430,7 @@ impl FileSchemeContinuationStore {
             .map_err(|error| SchemeContinuationError::Store(error.to_string()))?;
         let mut locked = false;
         for _ in 0..500 {
+            check_waiter()?;
             if !locked {
                 match guard.try_lock() {
                     Ok(()) => locked = true,
@@ -1423,6 +1443,7 @@ impl FileSchemeContinuationStore {
                     }
                 }
             }
+            check_waiter()?;
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
                     let token = uuid::Uuid::new_v4().to_string();
@@ -1474,6 +1495,7 @@ impl FileSchemeContinuationStore {
                             std::process::id(),
                             CONTINUATION_LOCK_NONCE.fetch_add(1, Ordering::Relaxed)
                         ));
+                        check_waiter()?;
                         match fs::rename(&path, &reclaim) {
                             Ok(()) => {
                                 let _ = fs::remove_file(reclaim);

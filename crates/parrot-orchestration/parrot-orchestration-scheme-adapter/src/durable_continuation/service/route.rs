@@ -3,6 +3,7 @@ use super::*;
 use crate::SchemeContinuationStore;
 use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue};
 use parrot_orchestration_runtime::DurableError;
+use tokio::time::{timeout_at, Instant};
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +70,21 @@ impl Route {
 }
 
 impl SchemeContinuationService {
+    fn dispatch_deadline(&self) -> Result<Option<Instant>, Error> {
+        let now = Instant::now();
+        let remaining = self
+            .expected
+            .deadline_unix_ms
+            .and_then(|end| end.checked_sub(crate::now_unix_ms()))
+            .filter(|ms| *ms > 0);
+        remaining
+            .map(|ms| {
+                now.checked_add(Duration::from_millis(ms))
+                    .ok_or_else(|| Error::Invalid("continuation deadline out of range".into()))
+            })
+            .transpose()
+    }
+
     async fn require_route(&self) -> Result<(), Error> {
         let id = &self.expected.continuation_id;
         let fenced = || Error::Fenced(id.clone());
@@ -192,7 +208,42 @@ impl SchemeContinuationService {
     /// Requires read, resolve and reconcile on the original live grant.
     /// Return None if no unique final receipt is available. The claim is never
     /// released. An ambiguous commit must be read back through the same route.
+    /// An expired operation permits at most five seconds of authorized journal
+    /// reads for an existing terminal result. It cannot invoke the lookup.
     pub async fn reconcile_dispatch<F, Fut>(&self, lookup: F) -> Result<Record, Error>
+    where
+        F: FnOnce(DurableNamespace, Record, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<SchemeDispatchReceipt>, Error>>,
+    {
+        // Past the execution deadline, allow only a bounded read of a winner.
+        let deadline = self.dispatch_deadline()?;
+        let end = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+        self.until_deadline(end, self.reconcile_before(deadline, lookup))
+            .await
+    }
+
+    async fn until_deadline(
+        &self,
+        end: Instant,
+        operation: impl std::future::Future<Output = Result<Record, Error>>,
+    ) -> Result<Record, Error> {
+        // Tokio polls the inner future first. A synchronous store can return
+        // a committed result after expiry without ever yielding to the timer.
+        match timeout_at(end, operation).await {
+            Ok(result) if Instant::now() < end => result,
+            Ok(Err(error @ Error::Unknown { .. })) => Err(error),
+            _ => Err(Error::OutcomeUnknown {
+                operation_id: self.expected.operation_id.clone(),
+                reason: "continuation deadline reached, verify the durable outcome".into(),
+            }),
+        }
+    }
+
+    async fn reconcile_before<F, Fut>(
+        &self,
+        deadline: Option<Instant>,
+        lookup: F,
+    ) -> Result<Record, Error>
     where
         F: FnOnce(DurableNamespace, Record, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<Option<SchemeDispatchReceipt>, Error>>,
@@ -227,20 +278,25 @@ impl SchemeContinuationService {
         if !matches!(pending.state, State::Pending) {
             return Ok(pending);
         }
+        let deadline = deadline.ok_or_else(unknown)?;
         let pending = self.refresh_for_callback(&pending, "reconcile").await?;
         if !matches!(pending.state, State::Pending) {
             return Ok(pending);
         }
-        let remaining = pending.authorize_dispatch(&self.expected)?;
+        let remaining = pending
+            .authorize_dispatch(&self.expected)?
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if remaining.is_zero() {
+            return Err(unknown());
+        }
         let scope = self.journal.scope.clone();
-        let receipt = tokio::time::timeout(remaining, async {
-            lookup(scope.clone(), pending.clone(), remaining).await
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .ok_or_else(unknown)?;
+        let receipt = lookup(scope.clone(), pending.clone(), remaining)
+            .await
+            .map_err(|_| unknown())?
+            .ok_or_else(unknown)?;
+        if Instant::now() >= deadline {
+            return Err(unknown());
+        }
         if receipt.scope != scope || receipt.pending != pending {
             return Err(fenced());
         }
@@ -256,7 +312,30 @@ impl SchemeContinuationService {
     /// The callback must pass that id to the downstream service for deduplication.
     /// Only Completed and Failed settle the wait. Pending, Cancelled and Unknown
     /// return OutcomeUnknown without releasing the claim, regardless of retryability.
+    /// The parent deadline covers admission, the claim, the callback and the
+    /// settlement acknowledgement. Once the claim starts, timeout is uncertain.
     pub async fn dispatch_once<F, Fut>(&self, submit: F) -> Result<Record, Error>
+    where
+        F: FnOnce(Record, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<State, Error>>,
+    {
+        let fenced = || Error::Fenced(self.expected.continuation_id.clone());
+        let end = self.dispatch_deadline()?.ok_or_else(fenced)?;
+        timeout_at(end, async {
+            self.require_route().await?;
+            self.authorized_pending("dispatch").await
+        })
+        .await
+        .map_err(|_| fenced())??;
+        if Instant::now() >= end {
+            return Err(fenced());
+        }
+        // Once the claim write starts, timeout cannot prove non-delivery.
+        self.until_deadline(end, self.claim_and_submit(end, submit))
+            .await
+    }
+
+    async fn claim_and_submit<F, Fut>(&self, end: Instant, submit: F) -> Result<Record, Error>
     where
         F: FnOnce(Record, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<State, Error>>,
@@ -266,9 +345,6 @@ impl SchemeContinuationService {
             operation_id: self.expected.operation_id.clone(),
             reason: "continuation dispatch requires ledger reconciliation".into(),
         };
-        self.require_route().await?;
-        let check = || self.authorized_pending("dispatch");
-        check().await?;
         let claim = self.claim_event(uuid::Uuid::new_v4().to_string())?;
         let stream = claim.run_id.clone();
         match self
@@ -286,20 +362,27 @@ impl SchemeContinuationService {
             Err(error) => return Err(super::super::map_error(id, error)),
         }
         // Never turn a lost claim acknowledgement into another permit.
-        let (pending, _) = check().await.map_err(|_| unknown())?;
+        let (pending, _) = self
+            .authorized_pending("dispatch")
+            .await
+            .map_err(|_| unknown())?;
         let pending = self
             .refresh_for_callback(&pending, "dispatch")
             .await
             .map_err(|_| unknown())?;
         let remaining = pending
             .authorize_dispatch(&self.expected)
+            .map_err(|_| unknown())?
+            .min(end.saturating_duration_since(Instant::now()));
+        if remaining.is_zero() {
+            return Err(unknown());
+        }
+        let state = submit(pending.clone(), remaining)
+            .await
             .map_err(|_| unknown())?;
-        let state = tokio::time::timeout(remaining, async {
-            submit(pending.clone(), remaining).await
-        })
-        .await
-        .map_err(|_| unknown())?
-        .map_err(|_| unknown())?;
+        if Instant::now() >= end {
+            return Err(unknown());
+        }
         self.commit_checked(&pending, state, "dispatch")
             .await
             .map_err(|_| unknown())

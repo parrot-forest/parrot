@@ -1,6 +1,7 @@
 use super::*;
 use parrot_orchestration_scheme_adapter::SchemeDispatchReceipt;
 use std::path::Path;
+mod deadline_tests;
 mod dispatch;
 mod faults;
 mod settlement;
