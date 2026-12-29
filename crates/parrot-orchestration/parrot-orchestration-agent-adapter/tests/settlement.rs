@@ -245,12 +245,17 @@ async fn expired_mcp_invoice_cannot_release_reservation_after_lock_wait() {
         exhausted: false,
     };
     let reconcile = || ledger.reconcile(&prior.operation_id, &authority);
-    let mut gate = db.begin().await.unwrap();
-    sqlx::query("select 1 from orchestration_runs where application_id=$1 for update")
-        .bind(&app)
-        .fetch_one(&mut *gate)
-        .await
-        .unwrap();
+    let gate = if external_lock(&app) {
+        None
+    } else {
+        let mut gate = db.begin().await.unwrap();
+        sqlx::query("select 1 from orchestration_runs where application_id=$1 for update")
+            .bind(&app)
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        Some(gate)
+    };
     let expiry = statement(String::new(), ()).issued_unix_ms + 1500;
     let reply = |challenge, expires| {
         let mut stmt = statement(challenge, bill());
@@ -297,11 +302,30 @@ async fn expired_provider_invoice_cannot_release_reservation_after_lock_wait() {
     provider_lost_reply(true).await;
 }
 
+fn external_lock(scope: &str) -> bool {
+    if std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref() != Ok("settlement-writer") {
+        return false;
+    }
+    use std::io::Write;
+    println!("SETTLEMENT_READY {scope}");
+    std::io::stdout().flush().unwrap();
+    let mut ack = String::new();
+    std::io::stdin().read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "locked");
+    true
+}
+
 async fn release_after_expiry(
     db: &sqlx::PgPool,
-    mut gate: sqlx::Transaction<'_, sqlx::Postgres>,
+    gate: Option<sqlx::Transaction<'_, sqlx::Postgres>>,
     expiry: u64,
 ) {
+    let Some(mut gate) = gate else {
+        use std::io::Write;
+        println!("SETTLEMENT_EXPIRY {expiry}");
+        std::io::stdout().flush().unwrap();
+        return;
+    };
     let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *gate)
         .await
@@ -390,14 +414,23 @@ async fn provider_lost_reply(block: bool) {
         },
     };
     if block {
-        let mut gate = db.begin().await.unwrap();
-        let allocated: serde_json::Value = sqlx::query_scalar(
-            "select allocated from parrot_provider_budgets where scope=$1 for update",
-        )
+        let remote = external_lock(&scope);
+        let mut tx = db.begin().await.unwrap();
+        let allocated: serde_json::Value = sqlx::query_scalar(if remote {
+            "select allocated from parrot_provider_budgets where scope=$1"
+        } else {
+            "select allocated from parrot_provider_budgets where scope=$1 for update"
+        })
         .bind(&scope)
-        .fetch_one(&mut *gate)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
+        let gate = if remote {
+            tx.rollback().await.unwrap();
+            None
+        } else {
+            Some(tx)
+        };
         let expiry = statement(String::new(), ()).issued_unix_ms + 1500;
         let call = exchange(&server, &path, reconcile(), |nonce| {
             let mut stmt = statement(nonce, bill.clone());

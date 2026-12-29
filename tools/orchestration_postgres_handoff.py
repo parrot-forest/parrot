@@ -52,8 +52,14 @@ def invocation(args, env, exe, role, sockets, remote_owner):
         case = ["--ignored", "--exact", "feed::subscription_handoff", "--nocapture"]
         tag = f"&application_name=parrot-feed-{role}"
         settings["PARROT_FEED_FAULT"] = args.fault
-    owner_side = role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending")
+    holder = role == "settlement-holder"
+    if args.case == "settlement":
+        case = args.settlement_test
+        tag = f"&application_name={role}"
+    owner_side = role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending", "settlement-writer")
     if getattr(args, "local_only", False) or owner_side != remote_owner:
+        if holder:
+            return ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1"], {**env, "PGAPPNAME": role}
         return [str(exe), *case], {**env, **settings, ROLE: role, URL: env[URL] + tag}
     sock = remote(args, "mktemp", "-d", "/tmp/parrot-lease.XXXXXXXX")
     if not re.fullmatch(r"/tmp/parrot-lease\.[a-zA-Z0-9]{8}", sock):
@@ -61,6 +67,12 @@ def invocation(args, env, exe, role, sockets, remote_owner):
     sockets.append(sock)
     suffix = "/.s.PGSQL.55433"
     link = f"{sock}{suffix}:{env['PGHOST']}/.s.PGSQL.{env['PGPORT']}"
+    if holder:
+        return ssh(args, "docker", "run", "--rm", "--network", "none", "--read-only",
+                   "--user", args.uid, "-i", "--mount", f"type=bind,source={sock},target=/db,readonly",
+                   "-e", f"PGAPPNAME={role}", "--entrypoint", "psql", args.pg_image,
+                   "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "/db", "-p", "55433",
+                   "-U", "fixture", "-d", "postgres", forwarding=link), env
     command = ssh(args, "docker", "run", "--rm", "--network", "none", "--read-only",
                   "--user", args.uid, "-i", "--mount", f"type=bind,source={sock},target=/db,readonly",
                   "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",

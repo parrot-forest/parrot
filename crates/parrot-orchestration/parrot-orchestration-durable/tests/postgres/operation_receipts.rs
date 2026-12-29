@@ -776,25 +776,42 @@ async fn expired_fact_does_not_fill_a_slot_after_a_blocked_upsert() {
         .record(&signed(&k, Fact::Charge(cost(7))))
         .await
         .unwrap();
-    let mut lock = db.pool().begin().await.unwrap();
-    let pid: i32 = sqlx::query_scalar(
-        "select pg_backend_pid() from orchestration_operation_receipts
+    let gate = if std::env::var("PARROT_TEST_HANDOFF_ROLE").as_deref() == Ok("settlement-writer") {
+        use std::io::Write;
+        println!("SETTLEMENT_READY {}", k.application);
+        std::io::stdout().flush().unwrap();
+        let mut ack = String::new();
+        std::io::stdin().read_line(&mut ack).unwrap();
+        assert_eq!(ack.trim(), "locked");
+        None
+    } else {
+        let mut lock = db.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "select pg_backend_pid() from orchestration_operation_receipts
          where application_id=$1 and step_id=$2 and attempt=$3 for update",
-    )
-    .bind(&k.application)
-    .bind(&k.step)
-    .bind(i64::from(k.attempt))
-    .fetch_one(&mut *lock)
-    .await
-    .unwrap();
+        )
+        .bind(&k.application)
+        .bind(&k.step)
+        .bind(i64::from(k.attempt))
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        Some((lock, pid))
+    };
     let good = signed(&k, Fact::Completed(OrchestrationValue::text("paid")));
     let mut statement = good.statement.clone();
     let expiry = now() + 1000;
     statement.expires_unix_ms = expiry;
     let short = sign(statement, 1);
     let (attempt, ()) = tokio::join!(pay.ledger.record(&short), async {
-        crate::wait_for_blocked_expiry(&db, pid, expiry).await;
-        lock.rollback().await.unwrap();
+        if let Some((lock, pid)) = gate {
+            crate::wait_for_blocked_expiry(&db, pid, expiry).await;
+            lock.rollback().await.unwrap();
+        } else {
+            use std::io::Write;
+            println!("SETTLEMENT_EXPIRY {expiry}");
+            std::io::stdout().flush().unwrap();
+        }
     });
     assert!(attempt.is_err(), "expired result stored after row lock");
     let empty: bool = sqlx::query_scalar(
