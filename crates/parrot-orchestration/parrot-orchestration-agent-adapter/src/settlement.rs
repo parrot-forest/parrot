@@ -109,7 +109,7 @@ impl Authority {
         role: &str,
         id: String,
         signing_bytes: impl FnOnce(&SettlementStatement<T>) -> Result<Vec<u8>, DurableError>,
-    ) -> Result<Option<T>, DurableError> {
+    ) -> Result<Option<(T, std::ops::Range<u64>)>, DurableError> {
         let challenge = Uuid::new_v4();
         let Some(proof) = self
             .client
@@ -135,7 +135,10 @@ impl Authority {
         UnparsedPublicKey::new(&ED25519, self.key)
             .verify(&signing_bytes(&statement)?, &proof.signature)
             .map_err(|_| DurableError::Conflict)?;
-        Ok(Some(statement.final_bill))
+        Ok(Some((
+            statement.final_bill,
+            statement.issued_unix_ms..statement.expires_unix_ms,
+        )))
     }
 }
 
@@ -168,6 +171,13 @@ impl ProviderBillingAuthority for HttpProviderBillingAuthority {
         &self,
         key: &ProviderAttemptKey,
     ) -> Result<Option<ProviderBill>, ProviderError> {
+        Ok(self.lookup_with_validity(key).await?.map(|(bill, _)| bill))
+    }
+
+    async fn lookup_with_validity(
+        &self,
+        key: &ProviderAttemptKey,
+    ) -> Result<Option<(ProviderBill, Option<std::ops::Range<u64>>)>, ProviderError> {
         let conflict = || ProviderError::Protocol("invalid signed provider bill".into());
         let id = Self::lookup_id(key).map_err(|_| conflict())?;
         let bill = if self.0.opaque {
@@ -180,15 +190,18 @@ impl ProviderBillingAuthority for HttpProviderBillingAuthority {
                 .await
                 .and_then(|charge| {
                     charge
-                        .map(|c| {
+                        .map(|(c, window)| {
                             if c.lookup_id != id {
                                 return Err(DurableError::Conflict);
                             }
-                            Ok(ProviderBill {
-                                key: key.clone(),
-                                receipt: c.receipt,
-                                usage: c.usage,
-                            })
+                            Ok((
+                                ProviderBill {
+                                    key: key.clone(),
+                                    receipt: c.receipt,
+                                    usage: c.usage,
+                                },
+                                window,
+                            ))
                         })
                         .transpose()
                 })
@@ -207,12 +220,12 @@ impl ProviderBillingAuthority for HttpProviderBillingAuthority {
             }
             _ => conflict(),
         })?;
-        if bill.as_ref().is_some_and(|b| {
+        if bill.as_ref().is_some_and(|(b, _)| {
             b.key != *key || b.receipt.trim().is_empty() || b.receipt.chars().any(char::is_control)
         }) {
             return Err(conflict());
         }
-        Ok(bill)
+        Ok(bill.map(|(b, window)| (b, Some(window))))
     }
 }
 
@@ -245,6 +258,16 @@ impl McpSettlementAuthority for HttpMcpSettlementAuthority {
         &self,
         record: &McpAccountRecord,
     ) -> Result<Option<McpSettlement>, DurableError> {
+        Ok(self
+            .confirmed_with_validity(record)
+            .await?
+            .map(|(bill, _)| bill))
+    }
+
+    async fn confirmed_with_validity(
+        &self,
+        record: &McpAccountRecord,
+    ) -> Result<Option<(McpSettlement, Option<std::ops::Range<u64>>)>, DurableError> {
         if record.status != McpAccountStatus::Reserved {
             return Err(DurableError::Conflict);
         }
@@ -259,18 +282,21 @@ impl McpSettlementAuthority for HttpMcpSettlementAuthority {
                 .await
                 .and_then(|charge| {
                     charge
-                        .map(|c| {
+                        .map(|(c, window)| {
                             if c.lookup_id != id {
                                 return Err(DurableError::Conflict);
                             }
-                            Ok(McpSettlement {
-                                operation_id: record.operation_id.clone(),
-                                binding: record.binding,
-                                generation: record.generation,
-                                receipt_id: c.receipt_id,
-                                cumulative: c.cumulative,
-                                exhausted: c.exhausted,
-                            })
+                            Ok((
+                                McpSettlement {
+                                    operation_id: record.operation_id.clone(),
+                                    binding: record.binding,
+                                    generation: record.generation,
+                                    receipt_id: c.receipt_id,
+                                    cumulative: c.cumulative,
+                                    exhausted: c.exhausted,
+                                },
+                                window,
+                            ))
                         })
                         .transpose()
                 })
@@ -287,7 +313,7 @@ impl McpSettlementAuthority for HttpMcpSettlementAuthority {
             operation_id: record.operation_id.clone(),
             reason: "unverified MCP billing response".into(),
         })?;
-        if bill.as_ref().is_some_and(|b| {
+        if bill.as_ref().is_some_and(|(b, _)| {
             b.binding != record.binding
                 || b.generation != record.generation
                 || b.operation_id != record.operation_id
@@ -296,6 +322,6 @@ impl McpSettlementAuthority for HttpMcpSettlementAuthority {
         }) {
             return Err(DurableError::Conflict);
         }
-        Ok(bill)
+        Ok(bill.map(|(b, window)| (b, Some(window))))
     }
 }

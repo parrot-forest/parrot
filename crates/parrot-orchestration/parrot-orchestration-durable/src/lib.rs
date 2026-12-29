@@ -297,6 +297,14 @@ impl AtomicDurableStore for FileDurableServiceStore {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
         self.atomic.commit(request).await
     }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
+        self.atomic.commit_with_validity(request, validity).await
+    }
 }
 
 #[async_trait]
@@ -520,6 +528,14 @@ impl TimerStore for FileDurableServiceStore {
 #[async_trait]
 impl AtomicDurableStore for FileAtomicDurableStore {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        self.commit_with_validity(request, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -602,10 +618,14 @@ impl AtomicDurableStore for FileAtomicDurableStore {
             .await?;
             record.effects.append(&mut added);
         }
-        self.store
-            .write(&self.store.path("atomic", &run_id), &record)
-            .await
-            .map_err(|error| DurableError::Store(error.to_string()))
+        let published = self
+            .store
+            .write_with_validity(&self.store.path("atomic", &run_id), &record, validity)
+            .await?;
+        if !published {
+            return Err(DurableError::Fenced);
+        }
+        Ok(())
     }
 }
 
@@ -1094,6 +1114,17 @@ impl FileStore {
     }
 
     async fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), FileStoreError> {
+        self.write_with_validity(path, value, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn write_with_validity<T: Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<bool, FileStoreError> {
         self.check_legacy().await?;
         if self
             .fail_write
@@ -1115,6 +1146,10 @@ impl FileStore {
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         drop(file);
+        if validity.is_some_and(|window| !window.contains(&now_unix_ms())) {
+            tokio::fs::remove_file(&temp).await?;
+            return Ok(false);
+        }
         #[cfg(windows)]
         {
             let dest = path.to_owned();
@@ -1129,7 +1164,7 @@ impl FileStore {
                 std::fs::File::open(parent)?.sync_all()?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn remove(&self, path: &Path) -> Result<(), FileStoreError> {
@@ -3891,6 +3926,103 @@ mod tests {
         assert_eq!(recovered.event.event_id, "crash-window-event");
     }
 
+    fn admission_request() -> DurableCommitRequest {
+        let run = "atomic-run";
+        let checkpoint = RunCheckpoint {
+            admission: None,
+            run_id: run.into(),
+            flow_id: "flow".into(),
+            flow_version: 1,
+            state: RunState::new(OrchestrationValue::Null),
+            checkpoint_version: 0,
+            fencing_token: 0,
+            output: None,
+            steps: 0,
+            completed: false,
+            input: None,
+            pending: Default::default(),
+            completed_nodes: Default::default(),
+            terminal: vec![],
+            events: vec![],
+            active_nodes: vec![],
+            status: CheckpointStatus::InProgress,
+        };
+        let effect = OutboxRecord {
+            outbox_id: "out".into(),
+            tenant_id: "t".into(),
+            operation_id: "op".into(),
+            payload: OrchestrationValue::Null,
+            attempts: 0,
+            delivered: false,
+        };
+        DurableCommitRequest {
+            checkpoint,
+            expected_checkpoint_version: 0,
+            expected_event_sequence: 0,
+            events: vec![OrchestrationEvent {
+                event_id: "event".into(),
+                run_id: run.into(),
+                step_id: None,
+                node_id: None,
+                kind: parrot_orchestration_core::EventKind::RunCreated,
+                payload: None,
+            }],
+            effects: vec![effect],
+            fencing_token: 7,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_commit_keeps_validity_and_namespace() {
+        use crate::service::{
+            serve_tcp, DurableServiceClient, StoreBackedDurableService, TcpDurableServiceTransport,
+        };
+        let root = tempdir().unwrap();
+        let ns = DurableNamespace::new("app", "runtime", "t", "atomic-run");
+        let db = Arc::new(FileDurableServiceStore::new_scoped(root.path(), &ns));
+        let service = Arc::new(StoreBackedDurableService::new(db.clone(), ns.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DurableServiceClient::new(
+            Arc::new(TcpDurableServiceTransport::new(
+                listener.local_addr().unwrap().to_string(),
+            )),
+            ns,
+        );
+        let server = tokio::spawn(serve_tcp(listener, service));
+        let mut foreign = admission_request();
+        foreign.effects[0].tenant_id = "another".into();
+        assert!(matches!(
+            client
+                .commit_with_validity(foreign, Some(0..u64::MAX))
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            client
+                .commit_with_validity(admission_request(), Some(0..1))
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(db.load("atomic-run").await.unwrap().is_none());
+        assert!(db.read("atomic-run").await.unwrap().is_empty());
+        assert!(db.pending("t", 10).await.unwrap().is_empty());
+        client
+            .commit_with_validity(admission_request(), Some(0..u64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.load("atomic-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .checkpoint_version,
+            1
+        );
+        assert_eq!(db.read("atomic-run").await.unwrap().len(), 1);
+        assert_eq!(db.pending("t", 10).await.unwrap().len(), 1);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn atomic_admission_is_all_or_nothing_for_memory_and_file() {
         use parrot_orchestration_runtime::MemoryAtomicDurableStore;
@@ -3898,48 +4030,19 @@ mod tests {
             store: impl AtomicDurableStore + CheckpointStore + EventStore + OutboxStore,
         ) {
             let run = "atomic-run";
-            let checkpoint = RunCheckpoint {
-                admission: None,
-                run_id: run.into(),
-                flow_id: "flow".into(),
-                flow_version: 1,
-                state: RunState::new(OrchestrationValue::Null),
-                checkpoint_version: 0,
-                fencing_token: 0,
-                output: None,
-                steps: 0,
-                completed: false,
-                input: None,
-                pending: Default::default(),
-                completed_nodes: Default::default(),
-                terminal: vec![],
-                events: vec![],
-                active_nodes: vec![],
-                status: CheckpointStatus::InProgress,
-            };
-            let effect = OutboxRecord {
-                outbox_id: "out".into(),
-                tenant_id: "t".into(),
-                operation_id: "op".into(),
-                payload: OrchestrationValue::Null,
-                attempts: 0,
-                delivered: false,
-            };
-            let request = DurableCommitRequest {
-                checkpoint,
-                expected_checkpoint_version: 0,
-                expected_event_sequence: 0,
-                events: vec![OrchestrationEvent {
-                    event_id: "event".into(),
-                    run_id: run.into(),
-                    step_id: None,
-                    node_id: None,
-                    kind: parrot_orchestration_core::EventKind::RunCreated,
-                    payload: None,
-                }],
-                effects: vec![effect.clone()],
-                fencing_token: 7,
-            };
+            let request = admission_request();
+            let effect = request.effects[0].clone();
+            for window in [0..1, u64::MAX - 1..u64::MAX, 1..1] {
+                assert!(matches!(
+                    store
+                        .commit_with_validity(request.clone(), Some(window))
+                        .await,
+                    Err(DurableError::Fenced)
+                ));
+                assert!(store.load(run).await.unwrap().is_none());
+                assert!(store.read(run).await.unwrap().is_empty());
+                assert!(store.pending("t", 10).await.unwrap().is_empty());
+            }
             let mut wrong_revision = request.clone();
             wrong_revision.checkpoint.checkpoint_version = 4;
             let mut wrong_run = request.clone();
@@ -3969,7 +4072,10 @@ mod tests {
 
             let mut valid = request.clone();
             valid.effects.push(effect.clone());
-            store.commit(valid).await.unwrap();
+            store
+                .commit_with_validity(valid, Some(0..u64::MAX))
+                .await
+                .unwrap();
             let mut last = store.load(run).await.unwrap().unwrap();
             assert_eq!((last.checkpoint_version, last.fencing_token), (1, 7));
             let mut takeover = request.clone();

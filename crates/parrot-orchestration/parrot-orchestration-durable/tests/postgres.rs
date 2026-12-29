@@ -235,8 +235,19 @@ async fn postgres_keeps_checkpoint_json_in_sync_and_rejects_unrepresentable_revi
         store.save(checkpoint(run, 1, overflow)).await,
         Err(DurableError::Conflict)
     ));
-    assert!(store.load(run).await.unwrap().is_none());
-    store.commit(request.clone()).await.unwrap();
+    for window in [0..1, u64::MAX - 1..u64::MAX, 1..1] {
+        assert!(matches!(
+            store
+                .commit_with_validity(request.clone(), Some(window))
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(store.load(run).await.unwrap().is_none());
+    }
+    store
+        .commit_with_validity(request.clone(), Some(0..u64::MAX))
+        .await
+        .unwrap();
     let (revision, fence, json): (i64, i64, serde_json::Value) = sqlx::query_as(
         "select checkpoint_version, fencing_token, checkpoint from orchestration_runs
          where application_id = $1 and runtime_id = $2 and tenant_id = $3 and run_id = $4",

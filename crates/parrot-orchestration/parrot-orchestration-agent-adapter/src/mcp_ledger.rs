@@ -92,6 +92,15 @@ pub trait McpSettlementAuthority: Send + Sync {
         &self,
         record: &McpAccountRecord,
     ) -> Result<Option<McpSettlement>, DurableError>;
+
+    /// Expiring authorities must carry the authenticated UTC millisecond window
+    /// to the atomic store. Existing authorities attest permanent ledger entries.
+    async fn confirmed_with_validity(
+        &self,
+        record: &McpAccountRecord,
+    ) -> Result<Option<(McpSettlement, Option<std::ops::Range<u64>>)>, DurableError> {
+        Ok(self.confirmed(record).await?.map(|receipt| (receipt, None)))
+    }
 }
 
 fn invalid() -> DurableError {
@@ -257,6 +266,14 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
     }
 
     async fn commit(&self, record: &McpAccountRecord) -> Result<(), DurableError> {
+        self.commit_with_validity(record, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        record: &McpAccountRecord,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
         let (checkpoint, event) = self.snapshot(record)?;
         let expected = record.revision - 1;
         let request = DurableCommitRequest {
@@ -267,7 +284,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
             effects: vec![],
             fencing_token: record.generation,
         };
-        match self.store.commit(request).await {
+        match self.store.commit_with_validity(request, validity).await {
             Ok(()) => Ok(()),
             Err(error) => match self.inspect().await {
                 Ok(Some(actual)) if &actual == record => Ok(()),
@@ -426,8 +443,8 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
         if record.status != McpAccountStatus::Reserved {
             return Ok(record);
         }
-        let receipt = authority
-            .confirmed(&record)
+        let (receipt, validity) = authority
+            .confirmed_with_validity(&record)
             .await?
             .ok_or_else(|| unknown(operation))?;
         if receipt.operation_id != record.operation_id
@@ -445,7 +462,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
         };
         record.receipt_id = Some(receipt.receipt_id);
         record.revision = record.revision.checked_add(1).ok_or_else(invalid)?;
-        self.commit(&record).await?;
+        self.commit_with_validity(&record, validity).await?;
         Ok(record)
     }
 }

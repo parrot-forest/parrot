@@ -223,6 +223,11 @@ pub enum DurableServiceOperation {
         revision: u64,
         fence: u64,
     },
+    /// An older service must reject this operation, never silently drop the window.
+    CommitWithin {
+        request: DurableCommitRequest,
+        validity: std::ops::Range<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -375,10 +380,19 @@ where
     T: DurableServiceTransport + 'static,
 {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
-        match self
-            .request(DurableServiceOperation::Commit(request))
-            .await?
-        {
+        self.commit_with_validity(request, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
+        let op = match validity {
+            Some(validity) => DurableServiceOperation::CommitWithin { request, validity },
+            None => DurableServiceOperation::Commit(request),
+        };
+        match self.request(op).await? {
             (_, DurableServiceValue::Unit) => Ok(()),
             (id, _) => Err(Self::wrong_value(id, "commit")),
         }
@@ -1014,7 +1028,8 @@ impl<S> StoreBackedDurableService<S> {
             }
         };
         match operation {
-            DurableServiceOperation::Commit(request) => {
+            DurableServiceOperation::Commit(request)
+            | DurableServiceOperation::CommitWithin { request, .. } => {
                 check_run(&request.checkpoint.run_id)?;
                 for event in &request.events {
                     check_run(&event.run_id)?;
@@ -1185,6 +1200,12 @@ where
                 }
                 DurableServiceOperation::Commit(request) => {
                     self.store.commit(request).await?;
+                    Ok(DurableServiceValue::Unit)
+                }
+                DurableServiceOperation::CommitWithin { request, validity } => {
+                    self.store
+                        .commit_with_validity(request, Some(validity))
+                        .await?;
                     Ok(DurableServiceValue::Unit)
                 }
                 DurableServiceOperation::CheckpointLoad { run_id } => Ok(

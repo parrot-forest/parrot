@@ -210,7 +210,125 @@ fn authority_configuration_fails_closed() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn expired_mcp_invoice_cannot_release_reservation_after_lock_wait() {
+    use parrot_orchestration_durable::postgres::PostgresAtomicDurableStore;
+    let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
+    let db = sqlx::PgPool::connect(&url).await.unwrap();
+    let app = uuid::Uuid::new_v4().to_string();
+    let store = Arc::new(PostgresAtomicDurableStore::new(
+        db.clone(),
+        DurableNamespace::new(&app, "rt", "tenant", ""),
+    ));
+    store.migrate().await.unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = format!("http://{}", server.local_addr().unwrap());
+    let account = McpAccount {
+        scope: DurableNamespace::new(&app, "rt", "tenant", "shared"),
+        principal: "customer".into(),
+        route: route.clone(),
+        tariff_version: "v1".into(),
+        budget: UsageBudget::default(),
+        rates: Default::default(),
+    };
+    let ledger = Arc::new(McpSessionLedger::new(store, account).unwrap());
+    drop(ledger.open_http(0, None, None).await.unwrap());
+    let prior = ledger.inspect().await.unwrap().unwrap();
+    let authority = HttpMcpSettlementAuthority::new(&route, "read-only", key(), 4)
+        .unwrap()
+        .with_opaque_receipts();
+    let id = prior.lookup_id().unwrap();
+    let path = format!("mcp-charge/{id}");
+    let bill = || McpCharge {
+        lookup_id: id.clone(),
+        receipt_id: "receipt".into(),
+        cumulative: prior.totals,
+        exhausted: false,
+    };
+    let reconcile = || ledger.reconcile(&prior.operation_id, &authority);
+    let mut gate = db.begin().await.unwrap();
+    sqlx::query("select 1 from orchestration_runs where application_id=$1 for update")
+        .bind(&app)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let expiry = statement(String::new(), ()).issued_unix_ms + 1500;
+    let reply = |challenge, expires| {
+        let mut stmt = statement(challenge, bill());
+        if expires {
+            stmt.expires_unix_ms = expiry;
+        }
+        let signature = signer()
+            .sign(&stmt.signing_bytes().unwrap())
+            .as_ref()
+            .to_vec();
+        (
+            200,
+            serde_json::to_vec(&SignedSettlement {
+                statement: stmt,
+                signature,
+            })
+            .unwrap(),
+        )
+    };
+    let (attempt, ()) = tokio::join!(
+        exchange(&server, &path, reconcile(), |nonce| reply(nonce, true)),
+        release_after_expiry(&db, gate, expiry)
+    );
+    assert!(attempt.is_err(), "expired MCP bill accepted");
+    assert_eq!(ledger.inspect().await.unwrap(), Some(prior.clone()));
+    let done = exchange(&server, &path, reconcile(), |nonce| reply(nonce, false))
+        .await
+        .unwrap();
+    assert_eq!(done.status, McpAccountStatus::Settled);
+    assert_eq!(done.operation_id, prior.operation_id);
+    assert_eq!(done.revision, prior.revision + 1);
+    assert_eq!(reconcile().await.unwrap(), done);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn provider_lost_reply_is_reconciled_without_another_dispatch() {
+    provider_lost_reply(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn expired_provider_invoice_cannot_release_reservation_after_lock_wait() {
+    provider_lost_reply(true).await;
+}
+
+async fn release_after_expiry(
+    db: &sqlx::PgPool,
+    mut gate: sqlx::Transaction<'_, sqlx::Postgres>,
+    expiry: u64,
+) {
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists(select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settlement never reached the locked row");
+    sqlx::query("select pg_sleep(greatest(0.0, $1::double precision / 1000 - extract(epoch from clock_timestamp())) + 0.01)")
+        .bind(expiry as f64).execute(db).await.unwrap();
+    gate.rollback().await.unwrap();
+}
+
+async fn provider_lost_reply(block: bool) {
     let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
     let db = sqlx::PgPool::connect(&url).await.unwrap();
     dispatch::prepare(&db).await;
@@ -234,7 +352,7 @@ async fn provider_lost_reply_is_reconciled_without_another_dispatch() {
             },
         )
     };
-    let router = create(db)
+    let router = create(db.clone())
         .await
         .unwrap()
         .for_run("private-tenant", "app", "run")
@@ -271,6 +389,49 @@ async fn provider_lost_reply_is_reconciled_without_another_dispatch() {
             ..Default::default()
         },
     };
+    if block {
+        let mut gate = db.begin().await.unwrap();
+        let allocated: serde_json::Value = sqlx::query_scalar(
+            "select allocated from parrot_provider_budgets where scope=$1 for update",
+        )
+        .bind(&scope)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        let expiry = statement(String::new(), ()).issued_unix_ms + 1500;
+        let call = exchange(&server, &path, reconcile(), |nonce| {
+            let mut stmt = statement(nonce, bill.clone());
+            stmt.expires_unix_ms = expiry;
+            let signature = signer()
+                .sign(&stmt.signing_bytes().unwrap())
+                .as_ref()
+                .to_vec();
+            (
+                200,
+                serde_json::to_vec(&SignedSettlement {
+                    statement: stmt,
+                    signature,
+                })
+                .unwrap(),
+            )
+        });
+        let (attempt, ()) = tokio::join!(call, release_after_expiry(&db, gate, expiry));
+        assert!(
+            matches!(attempt, Err(ProviderError::OutcomeUnknown { .. })),
+            "expired bill: {attempt:?}"
+        );
+        assert_eq!(
+            fresh.provider_attempt("private-id").await.unwrap(),
+            Some(prior.clone())
+        );
+        let unchanged: serde_json::Value =
+            sqlx::query_scalar("select allocated from parrot_provider_budgets where scope=$1")
+                .bind(&scope)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(unchanged, allocated);
+    }
     for mode in [
         "missing",
         "tenant",

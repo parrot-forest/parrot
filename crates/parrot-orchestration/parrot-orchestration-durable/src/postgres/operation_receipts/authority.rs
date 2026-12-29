@@ -238,23 +238,33 @@ impl PostgresAtomicDurableStore {
     }
 }
 
+pub(in crate::postgres) fn intersect_validity(
+    receipt: Option<Validity>,
+    window: Option<std::ops::Range<u64>>,
+) -> Option<Validity> {
+    let Some(window) = window else { return receipt };
+    let mut valid = Validity {
+        issued: window.start,
+        expires: window.end,
+    };
+    if let Some(other) = receipt {
+        valid.issued = valid.issued.max(other.issued);
+        valid.expires = valid.expires.min(other.expires);
+    }
+    Some(valid)
+}
+
 pub(in crate::postgres) async fn check_expiry(
     tx: &mut Tx<'_>,
     expiry: Option<Validity>,
 ) -> Result<(), DurableError> {
     if let Some(limit) = expiry {
-        let fresh: bool = sqlx::query_scalar(
-            "select floor(extract(epoch from clock_timestamp())*1000)::bigint between $1 and $2",
-        )
-        .bind(i64::try_from(limit.issued).map_err(|_| DurableError::Conflict)?)
-        .bind(
-            i64::try_from(limit.expires.checked_sub(1).ok_or(DurableError::Conflict)?)
-                .map_err(|_| DurableError::Conflict)?,
-        )
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(sql_error)?;
-        if !fresh {
+        let now: i64 =
+            sqlx::query_scalar("select floor(extract(epoch from clock_timestamp())*1000)::bigint")
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(sql_error)?;
+        if !(limit.issued..limit.expires).contains(&db_u64(now, "clock")?) {
             return Err(DurableError::Fenced);
         }
     }

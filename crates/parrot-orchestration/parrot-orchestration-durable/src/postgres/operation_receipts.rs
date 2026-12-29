@@ -11,7 +11,7 @@ pub(super) use lookup::Route;
 pub use lookup::{OperationReceiptLookup, OperationReceiptQuery};
 #[cfg(feature = "receipt-http-core")]
 mod http;
-pub(super) use authority::check_expiry;
+pub(super) use authority::{check_expiry, intersect_validity};
 #[cfg(all(feature = "receipt-http-core", feature = "workflow"))]
 pub use http::HttpExternalReceiptLookup;
 #[cfg(feature = "receipt-http-core")]
@@ -314,6 +314,9 @@ impl PostgresOperationReceipts {
                 .verify_run_lease(&mut tx, &k.run, Some(sql_i64_u64(token, "lease")?))
                 .await?;
         }
+        // INSERT ... ON CONFLICT can wait on a row after evaluating its WHERE.
+        let validity = intersect_validity(None, Some(s.issued_unix_ms..s.expires_unix_ms));
+        check_expiry(&mut tx, validity).await?;
         self.db
             .finish_write(tx, "operation-receipt", &k.operation, u64::from(k.attempt))
             .await

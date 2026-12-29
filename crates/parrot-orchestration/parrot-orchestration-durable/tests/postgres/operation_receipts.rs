@@ -767,6 +767,57 @@ async fn refuse_wrong_tenant_attempt_role_transaction_amount_and_revoked_signer(
 }
 
 #[tokio::test]
+async fn expired_fact_does_not_fill_a_slot_after_a_blocked_upsert() {
+    let Some(db) = store().await else { return };
+    let (pay, k) = pending(&db).await;
+    let cp = db.load("run-1").await.unwrap().unwrap();
+    let n = &cp.active_nodes[0];
+    pay.ledger
+        .record(&signed(&k, Fact::Charge(cost(7))))
+        .await
+        .unwrap();
+    let mut lock = db.pool().begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from orchestration_operation_receipts
+         where application_id=$1 and step_id=$2 and attempt=$3 for update",
+    )
+    .bind(&k.application)
+    .bind(&k.step)
+    .bind(i64::from(k.attempt))
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    let good = signed(&k, Fact::Completed(OrchestrationValue::text("paid")));
+    let mut statement = good.statement.clone();
+    let expiry = now() + 1000;
+    statement.expires_unix_ms = expiry;
+    let short = sign(statement, 1);
+    let (attempt, ()) = tokio::join!(pay.ledger.record(&short), async {
+        crate::wait_for_blocked_expiry(&db, pid, expiry).await;
+        lock.rollback().await.unwrap();
+    });
+    assert!(attempt.is_err(), "expired result stored after row lock");
+    let empty: bool = sqlx::query_scalar(
+        "select result is null and charge is not null from orchestration_operation_receipts
+         where application_id=$1 and step_id=$2 and attempt=$3",
+    )
+    .bind(&k.application)
+    .bind(&k.step)
+    .bind(i64::from(k.attempt))
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(empty);
+    assert_eq!(db.load("run-1").await.unwrap().unwrap(), cp);
+    pay.ledger.record(&good).await.unwrap();
+    assert!(
+        matches!(pay.ledger.proof(&n.node, &n.context, "pay").await.unwrap(),
+        ResolutionProof::Metered { usage, .. } if usage == cost(7))
+    );
+    assert_eq!(pay.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn expired_receipt_must_be_renewed_without_changing_business_fact() {
     let Some(db) = store().await else { return };
     let (pay, k) = pending(&db).await;

@@ -880,6 +880,14 @@ impl PostgresAtomicDurableStore {
 #[async_trait]
 impl AtomicDurableStore for PostgresAtomicDurableStore {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        self.commit_with_validity(request, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
         let run_id = request.checkpoint.run_id.as_str();
         self.check_run(run_id)?;
         if request.events.iter().any(|event| event.run_id != run_id)
@@ -1084,7 +1092,8 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
         self.publish_checkpoint(&mut tx, &request.checkpoint, &new_events)
             .await?;
         self.verify_run_lease(&mut tx, run_id, Some(fence)).await?;
-        operation_receipts::check_expiry(&mut tx, receipt_expiry).await?;
+        let expiry = operation_receipts::intersect_validity(receipt_expiry, validity);
+        operation_receipts::check_expiry(&mut tx, expiry).await?;
         self.finish_write(tx, "commit", run_id, request.checkpoint.checkpoint_version)
             .await?;
         self.apply_control(signal.as_deref());

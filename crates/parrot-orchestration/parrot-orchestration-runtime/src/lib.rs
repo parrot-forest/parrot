@@ -1456,6 +1456,19 @@ impl DurableCommitRequest {
 #[async_trait]
 pub trait AtomicDurableStore: Send + Sync {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError>;
+
+    /// Check a half-open UTC millisecond window under the write lock, immediately
+    /// before publication. Backends without this capability reject timed writes.
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
+        if validity.is_some() {
+            return Err(DurableError::Fenced);
+        }
+        self.commit(request).await
+    }
 }
 
 /// A transaction backend with a readable event log for recovery.
@@ -1481,6 +1494,14 @@ struct MemoryAtomicState {
 #[async_trait]
 impl AtomicDurableStore for MemoryAtomicDurableStore {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        self.commit_with_validity(request, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
         let run_id = request.checkpoint.run_id.clone();
         let current = state.checkpoints.get(&run_id);
@@ -1533,6 +1554,9 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
                     return Err(DurableError::Conflict);
                 }
             }
+        }
+        if validity.is_some_and(|window| !window.contains(&now_unix_ms())) {
+            return Err(DurableError::Fenced);
         }
         if let Some(ns) = &self.namespace {
             state.feeds.entry(run_id.clone()).or_default().publish(

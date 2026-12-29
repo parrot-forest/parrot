@@ -81,6 +81,15 @@ pub struct ProviderBill {
 #[async_trait::async_trait]
 pub trait ProviderBillingAuthority: Send + Sync {
     async fn lookup(&self, key: &ProviderAttemptKey) -> Result<Option<ProviderBill>>;
+
+    /// Expiring authorities must return the authenticated UTC millisecond window.
+    /// Existing authorities attest permanent ledger entries.
+    async fn lookup_with_validity(
+        &self,
+        key: &ProviderAttemptKey,
+    ) -> Result<Option<(ProviderBill, Option<std::ops::Range<u64>>)>> {
+        Ok(self.lookup(key).await?.map(|bill| (bill, None)))
+    }
 }
 
 pub(crate) struct Store {
@@ -284,8 +293,8 @@ impl ProviderRouter {
             ProviderBillingState::NotDispatched => return Err(conflict()),
             _ => {}
         }
-        let bill = authority
-            .lookup(&prior.key)
+        let (bill, validity) = authority
+            .lookup_with_validity(&prior.key)
             .await
             .map_err(|_| prior.key.unknown())?
             .ok_or_else(|| prior.key.unknown())?;
@@ -297,7 +306,7 @@ impl ProviderRouter {
         next.state = ProviderBillingState::Verified {
             receipt: bill.receipt,
         };
-        self.binding()?.0.replace(&prior, &next).await?;
+        self.binding()?.0.replace(&prior, &next, validity).await?;
         Ok(next)
     }
 }
@@ -462,12 +471,17 @@ impl Store {
         } else {
             ProviderBillingState::NotDispatched
         };
-        self.replace(prior, &next)
+        self.replace(prior, &next, None)
             .await
             .map_err(|_| prior.key.unknown())
     }
 
-    async fn replace(&self, prior: &ProviderAttempt, next: &ProviderAttempt) -> Result<()> {
+    async fn replace(
+        &self,
+        prior: &ProviderAttempt,
+        next: &ProviderAttempt,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<()> {
         let key = &prior.key;
         let receipt = match &next.state {
             ProviderBillingState::Verified { receipt } => {
@@ -501,6 +515,17 @@ impl Store {
         .map_err(unavailable)?;
         if updated.rows_affected() != 1 {
             return Err(conflict());
+        }
+        if let Some(window) = validity {
+            let now: i64 = sqlx::query_scalar(
+                "select floor(extract(epoch from clock_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if !u64::try_from(now).is_ok_and(|ms| window.contains(&ms)) {
+                return Err(key.unknown());
+            }
         }
         tx.commit().await.map_err(|_| key.unknown())
     }
