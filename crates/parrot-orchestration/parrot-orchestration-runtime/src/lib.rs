@@ -153,7 +153,7 @@ pub enum ResolutionProof {
 
 /// A verified result for one active step. Copy both identifiers from the
 /// same checkpoint entry, especially when parallel waits share a key.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StepResolution {
     pub step_id: String,
     pub operation_id: String,
@@ -2608,6 +2608,7 @@ where
             operation_id.into(),
             None,
             output,
+            None,
         )
         .await
     }
@@ -2626,6 +2627,7 @@ where
             resolution.operation_id,
             Some(resolution.step_id),
             resolution.output,
+            None,
         )
         .await
     }
@@ -2637,6 +2639,7 @@ where
         operation_id: String,
         step_id: Option<String>,
         output: OrchestrationValue,
+        expected_version: Option<u64>,
     ) -> Result<RunResult, RuntimeError> {
         if let Some(result) = self.replay_cached(&idempotency_key, &run_id).await? {
             return Ok(result);
@@ -2683,6 +2686,12 @@ where
         if let Err(error) = self.check_checkpoint_identity(&run_id, &checkpoint).await {
             let _ = self.idempotency.release_lease(&lease).await;
             return Err(error);
+        }
+        if expected_version.is_some_and(|version| version != checkpoint.checkpoint_version) {
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(RuntimeError::InvalidInput(
+                "stale resolution checkpoint".into(),
+            ));
         }
         if let Err(error) = checkpoint.resolution_index(&operation_id, step_id.as_deref()) {
             let _ = self.idempotency.release_lease(&lease).await;
@@ -3154,6 +3163,13 @@ pub enum RunCommand {
         task_id: String,
         expected_version: u64,
         decision: HumanTaskDecision,
+    },
+    /// Resolve a specific step at the inspected checkpoint revision. The
+    /// command envelope supplies the replay identity.
+    ResolveStep {
+        run_id: RunId,
+        expected_version: u64,
+        resolution: StepResolution,
     },
 }
 
@@ -4429,22 +4445,86 @@ impl MemoryControlPlane {
                     event_sequence: 0,
                 }
             }
-            RunCommand::Resolve {
-                run_id,
-                operation_id,
-                output,
-                idempotency_key,
-            } => {
+            command @ (RunCommand::Resolve { .. } | RunCommand::ResolveStep { .. }) => {
+                let (run_id, operation_id, step_id, output, expected_version, scoped_key) =
+                    match command {
+                        RunCommand::Resolve {
+                            run_id,
+                            operation_id,
+                            output,
+                            idempotency_key,
+                        } => (
+                            run_id,
+                            operation_id,
+                            None,
+                            output,
+                            None,
+                            scoped_idempotency_key(&envelope.tenant_id, &idempotency_key),
+                        ),
+                        RunCommand::ResolveStep {
+                            run_id,
+                            expected_version,
+                            resolution,
+                        } => {
+                            use sha2::{Digest, Sha256};
+                            if expected_version == 0
+                                || resolution.step_id.trim().is_empty()
+                                || resolution.operation_id.trim().is_empty()
+                                || envelope.actor_id.trim().is_empty()
+                            {
+                                return Err(ControlPlaneError::Rejected(
+                                    "invalid step resolution".into(),
+                                ));
+                            }
+                            // Keep this key disjoint from user-selected legacy keys.
+                            let identity = serde_json::to_vec(&(
+                                self.runtime.application_id(),
+                                self.runtime.runtime_id(),
+                                &envelope.tenant_id,
+                                &envelope.actor_id,
+                                &envelope.command_id,
+                                &run_id,
+                                expected_version,
+                                &resolution,
+                            ))
+                            .map_err(|_| {
+                                ControlPlaneError::Rejected("invalid resolution payload".into())
+                            })?;
+                            let key = format!("step-resolution-v1-{:x}", Sha256::digest(identity));
+                            (
+                                run_id,
+                                resolution.operation_id,
+                                Some(resolution.step_id),
+                                resolution.output,
+                                Some(expected_version),
+                                key,
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
                 self.ensure_run_tenant(&envelope.tenant_id, &run_id).await?;
-                let scoped_key = scoped_idempotency_key(&envelope.tenant_id, &idempotency_key);
                 let durable = DurableRuntime::new(
                     self.runtime.as_ref().clone(),
                     Arc::new(CheckpointStoreAdapter(self.checkpoints.clone())),
                     self.idempotency.clone(),
                 )
                 .with_idempotency_lease_ttl_ms(self.idempotency_lease_ttl_ms);
+                let durable = if expected_version.is_some() {
+                    durable
+                        .with_tenant(&envelope.tenant_id)
+                        .map_err(|e| ControlPlaneError::Rejected(e.to_string()))?
+                } else {
+                    durable
+                };
                 let outcome = durable
-                    .resolve(scoped_key, run_id.clone(), operation_id, output)
+                    .resolve_inner(
+                        scoped_key,
+                        run_id.clone(),
+                        operation_id,
+                        step_id,
+                        output,
+                        expected_version,
+                    )
                     .await;
                 let (status, event_sequence) = match outcome {
                     Ok(result) => (RunStatus::Completed, result.events.len() as u64),

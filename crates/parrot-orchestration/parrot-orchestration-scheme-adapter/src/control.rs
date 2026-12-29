@@ -2,7 +2,7 @@ use super::{now_unix_ms, SchemeProjection};
 use parrot_orchestration_core::{BudgetSnapshot, CapabilitySet, OrchestrationEvent, TraceContext};
 use parrot_orchestration_runtime::{
     ActiveNodeOutcome, CheckpointStatus, CommandEnvelope, ControlPlaneError, InlineRuntime,
-    OrchestrationControlPlane, RunCommand, RunRequest, RunStatus,
+    OrchestrationControlPlane, RunCommand, RunRequest, RunStatus, StepResolution,
 };
 use parrot_scheme::{Access, Binding, Context, Contract, Datum, Error, Number, Registry, Result};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,24 @@ pub enum SchemeOperation {
     Resume,
     Cancel,
     Resolve,
+    /// Read the current checkpoint version and independently resolvable steps.
+    InspectSteps,
+    /// Resolve a step using its inspected version, step id and operation id.
+    ResolveStep,
+}
+
+impl SchemeOperation {
+    pub(super) fn access(self) -> Access {
+        match self {
+            Self::Inspect | Self::Events | Self::InspectSteps => Access::Read,
+            Self::Start
+            | Self::Cancel
+            | Self::Pause
+            | Self::Resume
+            | Self::Resolve
+            | Self::ResolveStep => Access::Write,
+        }
+    }
 }
 
 /// Trusted deployment policy shared by separately grantable Scheme services.
@@ -89,10 +107,7 @@ impl SchemeControl {
         op: SchemeOperation,
     ) -> Result<()> {
         let control = Arc::clone(self);
-        let access = match op {
-            SchemeOperation::Inspect | SchemeOperation::Events => Access::Read,
-            _ => Access::Write,
-        };
+        let access = op.access();
         registry.service(
             Binding::new(
                 key,
@@ -169,7 +184,7 @@ impl SchemeControl {
         let deadline = now_unix_ms()
             .saturating_add(u64::try_from(ctx.remaining()?.as_millis()).unwrap_or(u64::MAX));
         match (op, args) {
-            (Inspect, []) => {
+            (Inspect | InspectSteps, []) => {
                 let cp = self
                     .plane
                     .inspect(tenant, &run)
@@ -178,6 +193,40 @@ impl SchemeControl {
                     .checkpoint;
                 if cp.run_id != run || cp.flow_id != self.flow || cp.flow_version != self.version {
                     return Err(Error::Denied);
+                }
+                if op == InspectSteps {
+                    ctx.remaining()?;
+                    let version = i64::try_from(cp.checkpoint_version).map_err(|_| Error::Limit)?;
+                    let steps = cp
+                        .active_nodes
+                        .into_iter()
+                        .filter_map(|active| {
+                            let (kind, key) = match active.outcome {
+                                ActiveNodeOutcome::Waiting { wait } => ("waiting", wait.key),
+                                ActiveNodeOutcome::Unknown { operation_id, .. } => {
+                                    ("unknown", operation_id)
+                                }
+                                ActiveNodeOutcome::InFlight
+                                | ActiveNodeOutcome::RetryScheduled { .. } => return None,
+                            };
+                            Some(Datum::List(
+                                vec![
+                                    Datum::String(active.node.id),
+                                    Datum::String(active.context.step_id),
+                                    Datum::String(kind.into()),
+                                    Datum::String(key),
+                                ],
+                                None,
+                            ))
+                        })
+                        .collect();
+                    return Ok(Datum::List(
+                        vec![
+                            Datum::Number(Number::integer(version)),
+                            Datum::List(steps, None),
+                        ],
+                        None,
+                    ));
                 }
                 let status = match cp.status {
                     CheckpointStatus::InProgress | CheckpointStatus::InFlight { .. } => {
@@ -226,7 +275,7 @@ impl SchemeControl {
                 ctx.remaining()?;
                 return Ok(project_events(events));
             }
-            (Inspect | Events, _) => return Err(Error::InvalidValue),
+            (Inspect | InspectSteps | Events, _) => return Err(Error::InvalidValue),
             _ => {}
         }
         let (command_key, params) = args.split_first().ok_or(Error::InvalidValue)?;
@@ -274,6 +323,18 @@ impl SchemeControl {
                     .output(output)
                     .map_err(|_| Error::InvalidValue)?,
                 idempotency_key: format!("{command_id}:resolve"),
+            },
+            (ResolveStep, [version, step, operation, output]) => RunCommand::ResolveStep {
+                run_id: run.clone(),
+                expected_version: natural(version)?,
+                resolution: StepResolution {
+                    step_id: identifier(step)?.into(),
+                    operation_id: identifier(operation)?.into(),
+                    output: self
+                        .projection
+                        .output(output)
+                        .map_err(|_| Error::InvalidValue)?,
+                },
             },
             _ => return Err(Error::InvalidValue),
         };

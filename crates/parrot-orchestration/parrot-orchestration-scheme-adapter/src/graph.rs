@@ -266,10 +266,7 @@ impl SchemeGraphHost {
         op: SchemeOperation,
     ) -> Result<()> {
         let host = self.clone();
-        let access = match op {
-            SchemeOperation::Inspect | SchemeOperation::Events => Access::Read,
-            _ => Access::Write,
-        };
+        let access = op.access();
         registry.service(
             Binding::new(
                 key,

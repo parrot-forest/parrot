@@ -142,6 +142,25 @@ def scheme(args, env, root, index):
     return dict(roles=roles, result="Cancelled" if cancel else "2/3", version=2)
 
 
+def scheme_step(args, env, root, index):
+    test = "control::step::scheme_step_control_requires_the_inspected_revision_and_grant"
+    config = {**env, "PARROT_SCHEME_DURABLE_CHILD": str(root / "store")}
+    cmd = [args.exe, "--exact", SERVICE, "--nocapture"]
+    roles = {}
+    settings = {}
+    for n, role in enumerate(("start", "resolve", "replay", "verify")):
+        away = not args.local_only and (index + n) % 2 == 1
+        output = []
+        with service(cmd, config, root / f"{role}.log", "SERVICE_READY") as address:
+            roles[role] = run(args, env, address, ENDPOINT,
+                              {**settings, "PARROT_SCHEME_STEP_ROLE": role}, test,
+                              "STEP " + role, away, output=output)
+        if role == "start":
+            snapshot, = [s.removeprefix("SNAPSHOT ") for s in output if s.startswith("SNAPSHOT ")]
+            settings["PARROT_SCHEME_STEP_SNAPSHOT"] = snapshot
+    return dict(roles=roles, receipt="waiting", status="completed", result="1/3")
+
+
 def scheme_dispatch(args, env, root, index, backend=None, interrupt=None):
     isolated = args.case == "scheme-partition"
     cases = PARTITION_CASES if isolated or interrupt else SETTLEMENT_CASES if backend else DISPATCH_CASES
@@ -432,8 +451,8 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
-    parser.add_argument("--local-only", action="store_true", help="run Scheme partition checks on loopback")
+    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--local-only", action="store_true", help="run Scheme partition or step checks on loopback")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin")
@@ -448,13 +467,15 @@ def main():
                        "scheme-dispatch": 3 * len(DISPATCH_CASES)}.get(args.case, 4)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     if args.local_only:
-        if (args.case != "scheme-partition" or args.cycles < 1 or args.host
+        loopback = {"scheme-step": scheme_step, "scheme-partition": scheme_dispatch}
+        if (args.case not in loopback or args.cycles < 1 or args.host
                 or args.image or args.remote_bin or args.service_bin):
-            parser.error("loopback is only supported for Scheme partition tests without SSH options")
+            parser.error("loopback requires Scheme partition or step tests without SSH options")
         args.exe = args.local_bin or build(SCHEME, "--lib")
         for i in range(args.cycles):
             with tempfile.TemporaryDirectory(prefix="parrot-loopback-") as tmp:
-                print(json.dumps(dict(cycle=i+1, loopback=True, **scheme_dispatch(args, env, Path(tmp), i))), flush=True)
+                result = loopback[args.case](args, env, Path(tmp), i)
+                print(json.dumps(dict(cycle=i+1, loopback=True, **result)), flush=True)
         return
     if (args.cycles < 1 or not args.host or not args.image or not args.remote_bin
             or not args.remote_bin.startswith("/") or "," in args.remote_bin):
@@ -463,6 +484,7 @@ def main():
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "scheme-step": (scheme_step, SCHEME),
                        "scheme-dispatch": (scheme_dispatch, SCHEME),
                        "scheme-partition": (scheme_dispatch, SCHEME),
                        "temporal": (temporal, AUDIT),

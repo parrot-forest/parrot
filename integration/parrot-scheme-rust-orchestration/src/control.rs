@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod registration;
 mod remote;
+mod step;
 mod subscription;
 
 struct AgentStep(Arc<AtomicUsize>);
@@ -147,6 +148,8 @@ fn deploy_with_profile(
         ("resume", Resume),
         ("cancel", Cancel),
         ("resolve", Resolve),
+        ("steps", InspectSteps),
+        ("resolve-step", ResolveStep),
     ] {
         let service = format!("orders.{name}/v1");
         let script = format!("script.{name}/v1");
