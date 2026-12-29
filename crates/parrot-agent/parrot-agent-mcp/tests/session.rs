@@ -133,11 +133,64 @@ impl Actor for McpEchoActor {
                     tools: Vec::new(),
                     next_cursor: None,
                 },
+                McpRequest::ToolsCall { name, .. } if name == "wrong-envelope" => {
+                    return Ok(Box::new(()) as BoxedMessage);
+                }
+                McpRequest::TasksCancel { .. } => McpResponse::Task {
+                    task_id: "different".into(),
+                    status: parrot_agent_mcp::TaskStatus::Cancelled,
+                    result: None,
+                },
                 _ => McpResponse::Empty,
             };
             Ok(Box::new(McpActorResponse { response }) as BoxedMessage)
         })
     }
+}
+
+#[tokio::test]
+async fn settlement_actor_lost_envelope_is_unknown_for_writes() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(McpEchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let transport = ActorMcpTransport::new(actor.clone_boxed());
+    let result = transport
+        .request(McpRequest::ToolsCall {
+            name: "wrong-envelope".into(),
+            arguments: AgentValue::Null,
+        })
+        .await;
+    system.shutdown_internal().await.unwrap();
+    assert_eq!(result, Err(McpError::OutcomeUnknown));
+}
+
+#[tokio::test]
+async fn settlement_mismatched_effect_reply_never_confirms_the_wrong_operation() {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(McpEchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let mut session = McpSession::new(ActorMcpTransport::new(actor.clone_boxed()));
+    session
+        .initialize(
+            "2025-06-18",
+            McpCapabilities {
+                tasks: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cancel = session.cancel_task("original").await;
+    let write = session.call_tool("write", AgentValue::Null).await;
+    let read = session.get_task("original").await;
+    system.shutdown_internal().await.unwrap();
+    assert_eq!(cancel, Err(McpError::OutcomeUnknown));
+    assert_eq!(write, Err(McpError::OutcomeUnknown));
+    assert!(matches!(read, Err(McpError::Protocol(_))));
 }
 
 #[tokio::test]

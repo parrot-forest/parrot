@@ -201,10 +201,7 @@ impl Peer {
             id,
             method,
             body,
-            effect: matches!(
-                request,
-                McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
-            ),
+            effect: request.has_effect(),
         })
     }
 

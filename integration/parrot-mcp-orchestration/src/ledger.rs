@@ -277,6 +277,66 @@ async fn ledger_competing_owners_fencing_and_policy_drift() {
     assert_eq!(final_state.status, McpAccountStatus::Settled);
 }
 
+#[tokio::test]
+async fn ledger_fenced_connection_cannot_delete_a_reassigned_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = format!("http://{}/rpc", listener.local_addr().unwrap());
+    let old = open(dir.path(), &route);
+    let client = Arc::new(old.open_http(0, None, None).await.unwrap());
+    let mut session = McpSession::new(client.clone());
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let message: Value =
+            serde_json::from_slice(&read_body(&mut stream).await.unwrap()).unwrap();
+        assert_eq!(message["method"], "initialize");
+        let body = json!({"jsonrpc":"2.0","id":message["id"],"result":{
+            "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+            "serverInfo":{"name":"test","version":"1"}
+        }})
+        .to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: reused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let message: Value =
+            serde_json::from_slice(&read_body(&mut stream).await.unwrap()).unwrap();
+        assert_eq!(message["method"], "notifications/initialized");
+        stream
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let ((), init) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, session.initialize("2025-06-18", Default::default()))
+    })
+    .await
+    .unwrap();
+    init.unwrap();
+    let next = open(dir.path(), &route);
+    let previous = next.inspect().await.unwrap().unwrap();
+    let settled = next
+        .reconcile(&previous.operation_id, &Receipt("confirmed"))
+        .await
+        .unwrap();
+    let current = next.open_http(settled.revision, None, None).await.unwrap();
+    let reserved = next.inspect().await.unwrap().unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = session.close() => result,
+            _ = listener.accept() => panic!("fenced owner sent a network request during close"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(close, Err(McpError::OutcomeUnknown));
+    assert_eq!(client.close().await, Err(McpError::OutcomeUnknown));
+    assert_eq!(next.inspect().await.unwrap().unwrap(), reserved);
+    current.close().await.unwrap();
+}
+
 async fn serve(listener: &TcpListener) -> u64 {
     let mut n = 0;
     for method in ["initialize", "notifications/initialized", "tools/call"] {

@@ -24,7 +24,7 @@ async fn stdio_json_lines_complete_initialize() {
     session.close().await.unwrap();
 }
 
-async fn serve(listener: TcpListener, sse: bool) -> usize {
+async fn receive_http(listener: TcpListener) -> (tokio::net::TcpStream, usize) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut request = vec![];
     let mut chunk = [0; 4096];
@@ -46,6 +46,38 @@ async fn serve(listener: TcpListener, sse: bool) -> usize {
         .unwrap();
     let mut remaining = vec![0; header_end + size - request.len()];
     socket.read_exact(&mut remaining).await.unwrap();
+    (socket, size)
+}
+
+#[tokio::test]
+async fn settlement_legacy_notification_accounts_for_ack_and_error_bodies() {
+    for (status, success) in [("202 Accepted", true), ("503 Unavailable", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let transport = HttpTransport::new(&url, Some("secret".into())).unwrap();
+        let meter = parrot_agent_provider_api::RunUsage::new(Default::default());
+        let server = async {
+            let (mut socket, size) = receive_http(listener).await;
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            size + 4
+        };
+        let notification = McpNotification::Cancelled {
+            request_id: "cancel".into(),
+        };
+        let (size, result) = timeout(Duration::from_secs(3), async {
+            tokio::join!(server, meter.scope(transport.notify(notification)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.is_ok(), success);
+        assert_eq!(meter.totals().bytes, size as u64);
+    }
+}
+
+async fn serve(listener: TcpListener, sse: bool) -> usize {
+    let (mut socket, size) = receive_http(listener).await;
     let body = r#"{"Initialized":{"protocol_version":"2025-06-18","capabilities":{"tools":true,"resources":true,"prompts":true,"sampling":false,"elicitation":false,"tasks":false}}}"#;
     let (ctype, payload) = if sse {
         ("text/event-stream", format!("data: {body}\n\n"))

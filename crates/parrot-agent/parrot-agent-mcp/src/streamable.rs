@@ -6,8 +6,8 @@ mod stdio;
 pub use stdio::JsonRpcStdioTransport;
 
 use crate::{
-    metering::Owner, read_body_for, HttpTransport, McpCapabilities, McpError, McpNotification,
-    McpRequest, McpResponse, McpSessionMeter, McpTransport,
+    discard_body, metering::Owner, read_body_for, HttpTransport, McpCapabilities, McpError,
+    McpNotification, McpRequest, McpResponse, McpSessionMeter, McpTransport,
 };
 use async_trait::async_trait;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -153,7 +153,9 @@ impl StreamableHttpTransport {
         let body = rpc::encode(&value)?;
         owner.charge(body.len(), first)?;
         let response = self.post_reserved(Some(binding), body).await?;
-        if response.status() != StatusCode::ACCEPTED {
+        let status = response.status();
+        discard_body(response, owner).await?;
+        if status != StatusCode::ACCEPTED {
             return Err(protocol("MCP POST not acknowledged"));
         }
         Ok(())
@@ -170,12 +172,19 @@ impl StreamableHttpTransport {
         let mut total = 0;
         for attempt in 0..=1 {
             if response.status() != StatusCode::OK {
+                discard_body(response, owner).await?;
                 return Err(protocol("unexpected MCP HTTP status"));
             }
-            if let Some(id) = session_id(&response)? {
-                if Some(&id) != binding.id.as_ref() {
+            match session_id(&response) {
+                Err(error) => {
+                    discard_body(response, owner).await?;
+                    return Err(error);
+                }
+                Ok(Some(id)) if Some(&id) != binding.id.as_ref() => {
+                    discard_body(response, owner).await?;
                     return Err(protocol("session changed during request"));
                 }
+                _ => {}
             }
             let mime = response
                 .headers()
@@ -188,6 +197,7 @@ impl StreamableHttpTransport {
                 return rpc::parse(&read_body_for(response, owner).await?);
             }
             if !mime.eq_ignore_ascii_case("text/event-stream") {
+                discard_body(response, owner).await?;
                 return Err(protocol("unsupported MCP content type"));
             }
             let mut decoder = sse::Decoder::default();
@@ -268,9 +278,16 @@ impl StreamableHttpTransport {
         self.peer.reset();
         self.peer.started(&call);
         let response = self.post_reserved(None, call.body.clone()).await?;
+        let id = match session_id(&response) {
+            Ok(id) => id,
+            Err(error) => {
+                discard_body(response, &owner).await?;
+                return Err(error);
+            }
+        };
         let mut binding = Binding {
             version: version.into(),
-            id: session_id(&response)?,
+            id,
             caps: None,
             completions: false,
         };
@@ -360,16 +377,20 @@ impl McpTransport for StreamableHttpTransport {
             return Ok(());
         };
         if binding.id.is_some() {
-            let response = timeout(
-                self.limit,
-                self.builder(Method::DELETE, Some(&binding)).send(),
-            )
+            let owner = Owner::current(&self.meter);
+            let status = timeout(self.limit, async {
+                let response = self
+                    .builder(Method::DELETE, Some(&binding))
+                    .send()
+                    .await
+                    .map_err(|_| McpError::Disconnected)?;
+                let status = response.status();
+                discard_body(response, &owner).await?;
+                Ok::<_, McpError>(status)
+            })
             .await
-            .map_err(|_| McpError::Disconnected)?
-            .map_err(|_| McpError::Disconnected)?;
-            if !response.status().is_success()
-                && response.status() != StatusCode::METHOD_NOT_ALLOWED
-            {
+            .map_err(|_| McpError::Disconnected)??;
+            if !status.is_success() && status != StatusCode::METHOD_NOT_ALLOWED {
                 return Err(protocol("MCP session termination failed"));
             }
         }

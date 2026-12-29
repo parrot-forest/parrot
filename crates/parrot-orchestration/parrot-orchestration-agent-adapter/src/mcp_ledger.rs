@@ -372,7 +372,11 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
             record,
             meter.clone(),
             Box::new(http.with_session_meter(meter)),
-            billing,
+            if billing {
+                Connection::BillingHttp
+            } else {
+                Connection::Http
+            },
         ))
     }
 
@@ -394,7 +398,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
             record,
             meter,
             Box::new(transport),
-            false,
+            Connection::Stdio,
         ))
     }
 
@@ -436,6 +440,13 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpSessionLedger<S> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Stdio,
+    Http,
+    BillingHttp,
+}
+
 /// Use with McpSession. Explicit close waits for requests and freezes the
 /// meter. Dropping the transport intentionally leaves a reservation behind.
 pub struct LedgerTransport<S> {
@@ -446,7 +457,7 @@ pub struct LedgerTransport<S> {
     current: Mutex<McpAccountRecord>,
     closed: RwLock<bool>,
     uncertain: AtomicBool,
-    external_billing: bool,
+    connection: Connection,
 }
 
 struct Attempt<'a> {
@@ -468,7 +479,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
         record: McpAccountRecord,
         meter: McpSessionMeter,
         inner: Box<dyn McpTransport>,
-        external_billing: bool,
+        connection: Connection,
     ) -> Self {
         Self {
             ledger,
@@ -478,7 +489,7 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> LedgerTransport<S> {
             current: Mutex::new(record),
             closed: RwLock::new(false),
             uncertain: AtomicBool::new(false),
-            external_billing,
+            connection,
         }
     }
 
@@ -582,10 +593,17 @@ impl<S: RuntimeAtomicStore + CheckpointStore + 'static> McpTransport for LedgerT
             };
         }
         *closed = true;
-        let result = self.inner.close().await;
+        // HTTP close can send DELETE. A stale or uncertain owner must not
+        // touch a remote session. Always reap a locally owned stdio child.
+        let result = if self.connection == Connection::Stdio || self.verify().await.is_ok() {
+            self.inner.close().await
+        } else {
+            Err(McpError::OutcomeUnknown)
+        };
         self.meter.seal();
-        let settled =
-            !self.external_billing && result.is_ok() && !self.uncertain.load(Ordering::Acquire);
+        let settled = self.connection != Connection::BillingHttp
+            && result.is_ok()
+            && !self.uncertain.load(Ordering::Acquire);
         self.flush(settled).await?;
         if settled {
             Ok(())

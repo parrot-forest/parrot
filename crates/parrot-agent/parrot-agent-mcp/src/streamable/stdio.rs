@@ -1,7 +1,7 @@
 use super::{
     codec, protocol,
     rpc::{self, Frame, Peer},
-    McpPeerHandler, MAX_BODY,
+    McpPeerHandler,
 };
 use crate::{
     metering::Owner, McpCapabilities, McpError, McpNotification, McpRequest, McpResponse,
@@ -17,8 +17,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
+    io::{AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
     sync::{mpsc, oneshot, Mutex as AsyncMutex},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -87,20 +87,19 @@ async fn writer(mut input: ChildStdin, mut queue: mpsc::Receiver<Write>, shared:
     }
 }
 
-async fn reader(output: ChildStdout, shared: Arc<Shared>, events: mpsc::Sender<Callback>) {
+async fn reader(
+    output: impl tokio::io::AsyncRead + Unpin,
+    shared: Arc<Shared>,
+    events: mpsc::Sender<Callback>,
+) {
     let mut output = BufReader::new(output);
     let mut bytes = Vec::new();
     loop {
-        bytes.clear();
         let shared_owner = Owner::session(&shared.meter);
-        if (&mut output)
-            .take(MAX_BODY as u64 + 1)
-            .read_until(b'\n', &mut bytes)
+        if crate::read_stdio_frame(&mut output, &mut bytes, &shared_owner)
             .await
             .is_err()
-            || bytes.last() != Some(&b'\n')
         {
-            let _ = shared_owner.charge(bytes.len(), false);
             return;
         }
         let Ok(frame) = rpc::parse(&bytes) else {
@@ -151,6 +150,27 @@ async fn reader(output: ChildStdout, shared: Arc<Shared>, events: mpsc::Sender<C
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn settlement_stdio_partial_frame_is_charged_when_reader_is_dropped() {
+    let meter = McpSessionMeter::new(Default::default(), Default::default());
+    let shared = Arc::new(Shared {
+        meter: Some(meter.clone()),
+        ..Default::default()
+    });
+    let (tx, _rx) = mpsc::channel(1);
+    let (mut peer, output) = tokio::io::duplex(64);
+    let fragment = b"{\"jsonrpc\":\"2.0\",\"id\":";
+    peer.write_all(fragment).await.unwrap();
+    tokio::select! {
+        biased;
+        _ = reader(output, shared, tx) => panic!("unexpected EOF"),
+        _ = std::future::ready(()) => (),
+    }
+    assert_eq!(meter.totals().bytes, fragment.len() as u64);
+    assert_eq!(meter.totals().calls, 0);
 }
 
 async fn callbacks(
@@ -383,10 +403,7 @@ impl JsonRpcStdioTransport {
 #[async_trait]
 impl McpTransport for JsonRpcStdioTransport {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
-        let effect = matches!(
-            request,
-            McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
-        );
+        let effect = request.has_effect();
         timeout(self.limit, self.dispatch(request))
             .await
             .unwrap_or(Err(if effect {

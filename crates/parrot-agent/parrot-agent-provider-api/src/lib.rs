@@ -21,13 +21,13 @@ tokio::task_local! {
 /// A task spawned by an adapter must explicitly propagate the current meter.
 #[derive(Clone)]
 pub struct RunUsage {
-    limit: UsageBudget,
     state: std::sync::Arc<std::sync::Mutex<UsageState>>,
     provider_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[derive(Default)]
 struct UsageState {
+    limit: UsageBudget,
     totals: UsageTotals,
     failure: Option<BudgetError>,
     sealed: bool,
@@ -36,8 +36,10 @@ struct UsageState {
 impl RunUsage {
     pub fn new(limit: UsageBudget) -> Self {
         Self {
-            limit,
-            state: Default::default(),
+            state: std::sync::Arc::new(std::sync::Mutex::new(UsageState {
+                limit,
+                ..Default::default()
+            })),
             provider_tokens: None,
         }
     }
@@ -65,20 +67,21 @@ impl RunUsage {
     }
 
     pub fn limit(&self) -> UsageBudget {
-        self.limit
+        self.state.lock().unwrap().limit
     }
 
     /// Reattach a persisted run to a fresh or identical invocation meter.
     /// A smaller host quota must still cover every previously committed charge.
+    /// The effective quota only tightens, including for pre-existing clones.
     pub fn resume(&self, saved: UsageBudget, totals: UsageTotals) -> Result<Self, BudgetError> {
-        let limit = UsageBudget {
-            max_calls: self.limit.max_calls.min(saved.max_calls),
-            max_input_tokens: self.limit.max_input_tokens.min(saved.max_input_tokens),
-            max_output_tokens: self.limit.max_output_tokens.min(saved.max_output_tokens),
-            max_bytes: self.limit.max_bytes.min(saved.max_bytes),
-            max_cost_micros: self.limit.max_cost_micros.min(saved.max_cost_micros),
-        };
         let mut state = self.state.lock().unwrap();
+        let limit = UsageBudget {
+            max_calls: state.limit.max_calls.min(saved.max_calls),
+            max_input_tokens: state.limit.max_input_tokens.min(saved.max_input_tokens),
+            max_output_tokens: state.limit.max_output_tokens.min(saved.max_output_tokens),
+            max_bytes: state.limit.max_bytes.min(saved.max_bytes),
+            max_cost_micros: state.limit.max_cost_micros.min(saved.max_cost_micros),
+        };
         if state.sealed {
             return Err(BudgetError::Exceeded("closed usage meter"));
         }
@@ -89,12 +92,9 @@ impl RunUsage {
             return Err(BudgetError::Exceeded("conflicting invocation meter"));
         }
         UsageTotals::default().accumulate(limit, totals)?;
+        state.limit = limit;
         state.totals = totals;
-        Ok(Self {
-            limit,
-            state: self.state.clone(),
-            provider_tokens: self.provider_tokens.clone(),
-        })
+        Ok(self.clone())
     }
 
     pub fn failure(&self) -> Option<BudgetError> {
@@ -128,7 +128,8 @@ impl RunUsage {
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
-        let result = delta.and_then(|delta| state.totals.accumulate(self.limit, delta));
+        let limit = state.limit;
+        let result = delta.and_then(|delta| state.totals.accumulate(limit, delta));
         if let Err(error) = &result {
             state.failure = Some(error.clone());
         }

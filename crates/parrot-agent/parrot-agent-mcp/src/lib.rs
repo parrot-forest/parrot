@@ -39,18 +39,44 @@ async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, McpError> {
 }
 
 async fn read_body_for(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     owner: &metering::Owner,
 ) -> Result<Vec<u8>, McpError> {
     let mut body = Vec::new();
+    consume_body(response, owner, Some(&mut body)).await?;
+    Ok(body)
+}
+
+async fn consume_body(
+    mut response: reqwest::Response,
+    owner: &metering::Owner,
+    mut body: Option<&mut Vec<u8>>,
+) -> Result<(), McpError> {
+    let mut remaining = streamable::MAX_BODY;
     while let Some(chunk) = response.chunk().await.map_err(|_| McpError::Disconnected)? {
         owner.charge(chunk.len(), false)?;
-        if chunk.len() > streamable::MAX_BODY - body.len() {
-            return Err(McpError::Protocol("MCP response too large".into()));
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or_else(|| McpError::Protocol("MCP response too large".into()))?;
+        if let Some(out) = &mut body {
+            out.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(())
+}
+
+// Drain unparsed payloads without retaining them. Bound even the legacy HTTP
+// path, which does not have a surrounding exchange timeout.
+async fn discard_body(
+    response: reqwest::Response,
+    owner: &metering::Owner,
+) -> Result<(), McpError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        consume_body(response, owner, None),
+    )
+    .await
+    .map_err(|_| McpError::Disconnected)?
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +144,12 @@ pub enum McpRequest {
     TasksCancel {
         task_id: String,
     },
+}
+
+impl McpRequest {
+    fn has_effect(&self) -> bool {
+        matches!(self, Self::ToolsCall { .. } | Self::TasksCancel { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -296,23 +328,54 @@ impl StdioTransport {
         let result = async {
             self.write_reserved(&bytes).await?;
             let mut line = Vec::new();
-            (&mut output)
-                .take(streamable::MAX_BODY as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| McpError::Disconnected)?;
-            let charge = charge_bytes(line.len());
-            if line.last() != Some(&b'\n') {
-                charge?;
-                return Err(McpError::Disconnected);
-            }
+            let owner = metering::Owner::current(&None);
+            read_stdio_frame(&mut output, &mut line, &owner).await?;
             *guard = Some(output);
-            charge?;
+            owner.charge(line.len(), false)?;
             serde_json::from_slice(&line).map_err(|e| McpError::Protocol(e.to_string()))
         }
         .await;
         result.map_err(|error| after_dispatch(request, error))
     }
+}
+
+// Incomplete frames cannot be correlated by ID. Charge the captured owner
+// even on I/O failure or cancellation outside the originating task scope.
+async fn read_stdio_frame(
+    output: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    bytes: &mut Vec<u8>,
+    fallback: &metering::Owner,
+) -> Result<(), McpError> {
+    struct PartialFrame<'a> {
+        owner: Option<&'a metering::Owner>,
+        bytes: &'a mut Vec<u8>,
+    }
+
+    impl Drop for PartialFrame<'_> {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.filter(|_| !self.bytes.is_empty()) {
+                let _ = owner.charge(self.bytes.len(), false);
+            }
+        }
+    }
+
+    bytes.clear();
+    let mut frame = PartialFrame {
+        owner: Some(fallback),
+        bytes,
+    };
+    let read = output
+        .take(streamable::MAX_BODY as u64 + 1)
+        .read_until(b'\n', frame.bytes)
+        .await;
+    if read.is_err() || frame.bytes.last() != Some(&b'\n') {
+        frame.owner = None;
+        fallback.charge(frame.bytes.len(), false)?;
+        return Err(McpError::Disconnected);
+    }
+    // Complete lines belong to the caller selected by the transport.
+    frame.owner = None;
+    Ok(())
 }
 
 fn encode_legacy(value: &impl Serialize, terminator: usize) -> Result<Vec<u8>, McpError> {
@@ -325,10 +388,7 @@ fn encode_legacy(value: &impl Serialize, terminator: usize) -> Result<Vec<u8>, M
 }
 
 fn after_dispatch(request: &McpRequest, error: McpError) -> McpError {
-    if matches!(
-        request,
-        McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
-    ) {
+    if request.has_effect() {
         McpError::OutcomeUnknown
     } else {
         error
@@ -351,6 +411,50 @@ impl McpTransport for StdioTransport {
             .await
             .map_err(|e| McpError::Protocol(e.to_string()))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn settlement_cancelled_legacy_partial_frame_is_owned_by_caller() {
+    use parrot_agent_provider_api::RunUsage;
+
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let transport = StdioTransport::spawn(
+        python,
+        &[
+            "-I",
+            "-u",
+            "-c",
+            "import sys\nsys.stdout.buffer.write(b'partial')\nsys.stdin.buffer.read()",
+        ],
+    )
+    .await
+    .unwrap();
+    // Prime the pipe so cancellation never depends on child startup timing.
+    {
+        let mut guard = transport.stdout.lock().await;
+        let reader = guard.as_mut().unwrap();
+        let input = tokio::time::timeout(Duration::from_secs(5), reader.fill_buf())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(input, b"partial");
+    }
+    let meter = RunUsage::new(Default::default());
+    let request = McpRequest::ToolsList { cursor: None };
+    let written = serde_json::to_vec(&request).unwrap().len() as u64 + 1;
+    assert!(tokio::time::timeout(
+        Duration::from_millis(100),
+        meter.scope(transport.request(request.clone())),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        transport.request(request).await,
+        Err(McpError::Disconnected)
+    );
+    transport.close().await.unwrap();
+    assert_eq!(meter.totals().bytes, written + 7);
 }
 
 /// Legacy typed Parrot HTTP wire format. Use [`StreamableHttpTransport`] for JSON-RPC.
@@ -394,7 +498,9 @@ impl HttpTransport {
         }
         let response = request.send().await.map_err(|_| McpError::Disconnected)?;
         if !response.status().is_success() {
-            return Err(McpError::Protocol(format!("HTTP {}", response.status())));
+            let status = response.status();
+            discard_body(response, &metering::Owner::current(&None)).await?;
+            return Err(McpError::Protocol(format!("HTTP {status}")));
         }
         Ok(response)
     }
@@ -429,8 +535,8 @@ impl McpTransport for HttpTransport {
             .map_err(|e| after_dispatch(&request, e))
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
-        self.post_reserved(encode_legacy(&notification, 0)?).await?;
-        Ok(())
+        let response = self.post_reserved(encode_legacy(&notification, 0)?).await?;
+        discard_body(response, &metering::Owner::current(&None)).await
     }
     async fn close(&self) -> Result<(), McpError> {
         Ok(())
@@ -522,12 +628,7 @@ impl<T: McpTransport> McpTransport for RetryingTransport<T> {
         let mut attempts = 0;
         loop {
             match self.inner.request(request.clone()).await {
-                Err(McpError::Disconnected)
-                    if matches!(
-                        request,
-                        McpRequest::ToolsCall { .. } | McpRequest::TasksCancel { .. }
-                    ) =>
-                {
+                Err(McpError::Disconnected) if request.has_effect() => {
                     return Err(McpError::OutcomeUnknown);
                 }
                 Err(McpError::Disconnected) if attempts < self.retries => {
@@ -645,9 +746,7 @@ impl<T: McpTransport> McpSession<T> {
         use McpResponse as R;
         reserve_request()?;
         let response = match self.transport.request(request.clone()).await {
-            Err(McpError::Disconnected)
-                if matches!(request, Q::ToolsCall { .. } | Q::TasksCancel { .. }) =>
-            {
+            Err(McpError::Disconnected) if request.has_effect() => {
                 return Err(McpError::OutcomeUnknown)
             }
             other => other?,
@@ -668,7 +767,10 @@ impl<T: McpTransport> McpSession<T> {
             _ => false,
         };
         if !valid {
-            return Err(McpError::Protocol("response does not match request".into()));
+            return Err(after_dispatch(
+                &request,
+                McpError::Protocol("response does not match request".into()),
+            ));
         }
         Ok(response)
     }
@@ -948,15 +1050,28 @@ impl ActorMcpTransport {
 #[async_trait]
 impl McpTransport for ActorMcpTransport {
     async fn request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
+        let effect = request.has_effect();
         let reply = self
             .actor
             .send(Box::new(McpActorRequest { request }))
             .await
-            .map_err(|error| McpError::Protocol(error.to_string()))?;
+            .map_err(|error| {
+                if effect && !matches!(error, ActorError::Stopped | ActorError::ActorNotFound(_)) {
+                    McpError::OutcomeUnknown
+                } else {
+                    McpError::Protocol(error.to_string())
+                }
+            })?;
         reply
             .downcast::<McpActorResponse>()
             .map(|response| response.response)
-            .map_err(|_| McpError::Protocol("MCP actor response type mismatch".into()))
+            .map_err(|_| {
+                if effect {
+                    McpError::OutcomeUnknown
+                } else {
+                    McpError::Protocol("MCP actor response type mismatch".into())
+                }
+            })
     }
     async fn notify(&self, notification: McpNotification) -> Result<(), McpError> {
         self.actor

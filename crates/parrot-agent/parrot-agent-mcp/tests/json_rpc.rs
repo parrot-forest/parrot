@@ -126,6 +126,107 @@ fn args() -> AgentValue {
     AgentValue::Map([("count".into(), AgentValue::Integer(42))].into())
 }
 
+async fn status_body(mut socket: TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn settlement_http_error_body_and_original_write_are_both_charged() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let mut session = McpSession::new(transport);
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        session.initialize("2025-06-18", Default::default())
+    );
+    init.unwrap();
+    let usage = RunUsage::new(Default::default());
+    let server = async {
+        let (socket, msg) = receive(&listener, "tools/call").await;
+        let body = "backend unavailable";
+        status_body(socket, "503 Service Unavailable", body).await;
+        msg.to_string().len() + body.len()
+    };
+    let (expected, reply) = tokio::join!(server, usage.scope(session.call_tool("write", args())));
+    assert_eq!(reply, Err(McpError::OutcomeUnknown));
+    assert_eq!(usage.totals().bytes, expected as u64);
+    assert_eq!(usage.totals().calls, 1);
+}
+
+#[tokio::test]
+async fn settlement_error_overrun_is_sticky_and_stops_the_next_send() {
+    use parrot_agent_provider_api::RunUsage;
+    let (listener, transport) = setup().await;
+    let mut session = McpSession::new(transport);
+    let ((), init) = tokio::join!(
+        handshake(&listener),
+        session.initialize("2025-06-18", Default::default())
+    );
+    init.unwrap();
+    let usage = RunUsage::new(parrot_agent_core::UsageBudget {
+        max_bytes: 256,
+        ..Default::default()
+    });
+    let server = async {
+        let (socket, _) = receive(&listener, "tools/call").await;
+        status_body(socket, "503 Service Unavailable", &"x".repeat(300)).await;
+    };
+    let ((), reply) = tokio::join!(server, usage.scope(session.call_tool("write", args())));
+    assert_eq!(reply, Err(McpError::OutcomeUnknown));
+    assert_eq!(
+        usage.failure(),
+        Some(parrot_agent_core::BudgetError::Exceeded("bytes"))
+    );
+    assert!(usage
+        .scope(session.call_tool("write", args()))
+        .await
+        .is_err());
+    assert!(timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn settlement_http_notification_and_delete_bodies_have_a_session_owner() {
+    let (listener, transport) = setup().await;
+    let meter = McpSessionMeter::new(
+        Default::default(),
+        McpSessionRates {
+            per_call_micros: 7,
+            per_byte_micros: 3,
+        },
+    );
+    let mut session = McpSession::new(transport.with_session_meter(meter.clone()));
+    let server = async {
+        let (socket, init) = receive(&listener, "initialize").await;
+        let caps = json!({"jsonrpc":"2.0","id":init["id"],"result":{
+            "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+            "serverInfo":{"name":"fixture","version":"1"}
+        }});
+        reply(socket, caps.clone()).await;
+        let (socket, note) = receive(&listener, "notifications/initialized").await;
+        status_body(socket, "202 Accepted", "ack").await;
+        let (socket, _) = receive(&listener, "DELETE").await;
+        status_body(socket, "405 Method Not Allowed", "closed").await;
+        init.to_string().len() + caps.to_string().len() + note.to_string().len() + 9
+    };
+    let client = async {
+        session
+            .initialize("2025-06-18", Default::default())
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    };
+    let (expected, ()) = tokio::join!(server, client);
+    let totals = meter.totals();
+    assert_eq!(totals.bytes, expected as u64);
+    assert_eq!(totals.cost_micros, totals.calls * 7 + totals.bytes * 3);
+}
+
 #[tokio::test]
 async fn shared_meter_http_unissued_progress_token_and_truncated_body() {
     use parrot_agent_provider_api::RunUsage;
