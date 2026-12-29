@@ -238,6 +238,9 @@ impl PostgresWorkflowStore {
             }
         }
         if let Some(outcome) = &evidence.result {
+            if let Some(policy) = &evidence.signed {
+                policy.check_result(outcome)?;
+            }
             match outcome {
                 ExternalSubflowResult::Completed(output) => {
                     output.validate(Default::default()).map_err(db)?;

@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod compensation;
+pub mod payment;
 use compensation::{
     CompensationClaim, CompensationLedger, CompensationProgress, CompensationReceipt,
     CompensationScope,

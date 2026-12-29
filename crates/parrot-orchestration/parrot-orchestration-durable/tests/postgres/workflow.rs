@@ -431,7 +431,14 @@ fn child_node(store: Workflow) -> SubflowNode {
 }
 
 fn supervisor(db: &PostgresAtomicDurableStore, subflow: bool) -> PostgresRunSupervisor {
-    let mut node = review();
+    supervisor_with_node(db, subflow, review())
+}
+
+fn supervisor_with_node(
+    db: &PostgresAtomicDurableStore,
+    subflow: bool,
+    mut node: NodeSpec,
+) -> PostgresRunSupervisor {
     let store = Workflow::new(db.clone()).unwrap();
     let registry = if subflow {
         node.id = "order".into();

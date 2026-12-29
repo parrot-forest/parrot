@@ -1,6 +1,7 @@
 //! Run-scoped verification and read-only recovery of external child receipts.
 use super::*;
 use parrot_orchestration_runtime::CancellationHandle;
+use parrot_workflow_core::payment::PaymentIntent;
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,9 +91,65 @@ impl Authority {
     }
 }
 
+// Preserve the original authority representation for ordinary children.
+// A payment has no top-level generation, so legacy readers fail closed.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ResultAuthority {
+    Payment {
+        intent: PaymentIntent,
+        signer: Authority,
+    },
+    Ordinary(Authority),
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_signer_roundtrips_but_cannot_decode_payment_guards() {
+    use parrot_workflow_core::payment::PaymentAction;
+    let old = serde_json::to_vec(&Authority::new([1; 32])).unwrap();
+    let decoded: ResultAuthority = serde_json::from_slice(&old).unwrap();
+    assert!(decoded.intent().is_none());
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), old);
+    let guarded = ResultAuthority::Payment {
+        intent: PaymentIntent {
+            service: "payments".into(),
+            merchant: "shop".into(),
+            operation: "purchase".into(),
+            currency: "EUR".into(),
+            amount_minor: 100,
+            action: PaymentAction::Capture,
+        },
+        signer: Authority::new([1; 32]),
+    };
+    let bytes = serde_json::to_vec(&guarded).unwrap();
+    assert!(serde_json::from_slice::<Authority>(&bytes).is_err());
+    let restored: ResultAuthority = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored.intent(), guarded.intent());
+}
+
+impl ResultAuthority {
+    fn signer(&self) -> &Authority {
+        match self {
+            Self::Payment { signer, .. } | Self::Ordinary(signer) => signer,
+        }
+    }
+    fn signer_mut(&mut self) -> &mut Authority {
+        match self {
+            Self::Payment { signer, .. } | Self::Ordinary(signer) => signer,
+        }
+    }
+    fn intent(&self) -> Option<&PaymentIntent> {
+        match self {
+            Self::Payment { intent, .. } => Some(intent),
+            Self::Ordinary(_) => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Policy {
-    result: Authority,
+    result: ResultAuthority,
     charge: Authority,
 }
 
@@ -100,7 +157,9 @@ pub(super) fn same_binding(a: Option<&Policy>, b: Option<&Policy>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            a.result.public_key == b.result.public_key && a.charge.public_key == b.charge.public_key
+            a.result.intent() == b.result.intent()
+                && a.result.signer().public_key == b.result.signer().public_key
+                && a.charge.public_key == b.charge.public_key
         }
         _ => false,
     }
@@ -114,8 +173,18 @@ fn role_of(part: &ExternalSubflowPart) -> ExternalReceiptRole {
 }
 
 impl Policy {
+    pub(super) fn check_result(&self, result: &ExternalSubflowResult) -> Result<(), String> {
+        if let Some(intent) = self.result.intent() {
+            let ExternalSubflowResult::Completed(output) = result else {
+                return Err("payment requires terminal ledger evidence".into());
+            };
+            intent.verify(output)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn complete(&self, now: u64) -> bool {
-        self.result.fresh(now) && self.charge.fresh(now)
+        self.result.signer().fresh(now) && self.charge.fresh(now)
     }
 
     pub(super) fn verify(
@@ -128,7 +197,7 @@ impl Policy {
     ) -> Result<(), String> {
         let role = role_of(part);
         let authority = match role {
-            ExternalReceiptRole::Result => &mut self.result,
+            ExternalReceiptRole::Result => self.result.signer_mut(),
             ExternalReceiptRole::Charge => &mut self.charge,
         };
         let public = authority.public_key.ok_or("external signer revoked")?;
@@ -181,7 +250,35 @@ impl PostgresWorkflowStore {
             node,
             budget_version,
             Some(Policy {
-                result: Authority::new(keys.result),
+                result: ResultAuthority::Ordinary(Authority::new(keys.result)),
+                charge: Authority::new(keys.charge),
+            }),
+        )
+        .await
+    }
+
+    /// Register a payment or refund before dispatch. The result authority must
+    /// attest the original ledger transaction in a completed payment receipt.
+    /// Inconclusive outcomes remain unresolved, even with a valid cost proof.
+    pub async fn register_payment_subflow(
+        &self,
+        node: &str,
+        budget_version: u64,
+        keys: ExternalReceiptKeys,
+        intent: PaymentIntent,
+    ) -> Result<SubflowRecord, DurableError> {
+        intent.validate().map_err(|_| DurableError::Conflict)?;
+        if keys.result == keys.charge || keys.result == [0; 32] || keys.charge == [0; 32] {
+            return Err(DurableError::Conflict);
+        }
+        self.register_external(
+            node,
+            budget_version,
+            Some(Policy {
+                result: ResultAuthority::Payment {
+                    intent,
+                    signer: Authority::new(keys.result),
+                },
                 charge: Authority::new(keys.charge),
             }),
         )
@@ -213,8 +310,8 @@ impl PostgresWorkflowStore {
                     .ok_or("missing external settlement")?;
                 let policy = evidence.signed.as_mut().ok_or("unsigned settlement")?;
                 let (authority, other) = match role {
-                    ExternalReceiptRole::Result => (&mut policy.result, &policy.charge),
-                    ExternalReceiptRole::Charge => (&mut policy.charge, &policy.result),
+                    ExternalReceiptRole::Result => (policy.result.signer_mut(), &policy.charge),
+                    ExternalReceiptRole::Charge => (&mut policy.charge, policy.result.signer()),
                 };
                 if expected_generation != authority.generation
                     || replacement == authority.public_key
@@ -325,7 +422,7 @@ impl PostgresWorkflowStore {
                         return Err("external query identity mismatch".into());
                     }
                     for (role, auth) in [
-                        (ExternalReceiptRole::Result, &policy.result),
+                        (ExternalReceiptRole::Result, policy.result.signer()),
                         (ExternalReceiptRole::Charge, &policy.charge),
                     ] {
                         if auth.public_key.is_some() && !auth.fresh(now) {

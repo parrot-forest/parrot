@@ -5,7 +5,7 @@ use tokio::{
     net::TcpListener,
 };
 
-async fn respond(server: &TcpListener, query: &Query, reply: Option<Signed>) {
+pub(super) async fn respond(server: &TcpListener, query: &Query, reply: Option<Signed>) {
     let (mut stream, _) = server.accept().await.unwrap();
     let mut input = Vec::new();
     while !input.ends_with(b"\r\n\r\n") {

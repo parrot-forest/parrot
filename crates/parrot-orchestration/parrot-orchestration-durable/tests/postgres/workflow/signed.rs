@@ -8,6 +8,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 #[cfg(feature = "receipt-http")]
 #[path = "signed/http.rs"]
 mod http;
+#[path = "signed/payment.rs"]
+mod payment;
 use std::{
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},

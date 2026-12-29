@@ -35,10 +35,27 @@ async fn start_registered(
     record: SubflowRecord,
 ) -> (Workflow, Key) {
     let owner = supervisor(base, true);
+    start_with_owner(
+        base,
+        store,
+        record,
+        owner,
+        OrchestrationValue::text("order"),
+    )
+    .await
+}
+
+async fn start_with_owner(
+    base: &PostgresAtomicDurableStore,
+    store: Workflow,
+    record: SubflowRecord,
+    owner: PostgresRunSupervisor,
+    input: OrchestrationValue,
+) -> (Workflow, Key) {
     let started = owner
         .start(
             "run-1",
-            OrchestrationValue::text("order"),
+            input,
             BudgetSnapshot {
                 max_bytes: 100,
                 max_cost_micros: 90,

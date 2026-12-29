@@ -1032,6 +1032,7 @@ jobs:
           cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
           cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres production::operation_receipts:: -- --nocapture
           cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::http:: -- --nocapture
+          cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::payment:: -- --nocapture
           cargo test --locked -p parrot-orchestration-agent-adapter --features receipt-http --test settlement -- --include-ignored --nocapture
           cargo clippy --locked -p parrot-orchestration-agent-adapter -p parrot-orchestration-durable --features receipt-http --all-targets -- -D warnings
           cargo test --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
