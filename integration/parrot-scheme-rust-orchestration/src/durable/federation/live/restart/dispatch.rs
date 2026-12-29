@@ -183,7 +183,7 @@ async fn compete(role: &str, endpoint: &str, ledger: &Events, fault: &str) {
     }
 }
 
-async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
+async fn reconcile(store: &Store, ledger: &Events, fault: &str, rejoined: bool) {
     let (caps, live) = dispatch_authority().await;
     let mut expected = bound(&caps);
     expected.deadline_unix_ms = Some(std::env::var(DEADLINE).unwrap().parse().unwrap());
@@ -196,10 +196,9 @@ async fn reconcile(store: &Store, ledger: &Events, fault: &str) {
     let saved = store.load("handoff").await.unwrap().unwrap();
     saved.verify_binding(&expected).unwrap();
     let effects = ledger.read("effect").await.unwrap();
-    if matches!(
-        fault,
-        "exit" | "claim-ack" | "business-before" | "business-after" | "journal-before"
-    ) {
+    if matches!(fault, "claim-ack" | "business-before")
+        || (!rejoined && matches!(fault, "exit" | "business-after" | "journal-before"))
+    {
         assert!(
             matches!(retry, Err(Error::OutcomeUnknown { operation_id, .. })
             if operation_id == expected.operation_id)
@@ -310,7 +309,7 @@ async fn worker_role(role: &str) {
         }
         "a" | "b" => compete(role, &endpoint, &ledger, &fault).await,
         "offline" => offline(&store, &ledger, &fault).await,
-        "recover" => reconcile(&store, &ledger, &fault).await,
+        "recover" | "rejoin" => reconcile(&store, &ledger, &fault, role == "rejoin").await,
         _ => panic!("unexpected dispatcher role"),
     }
     println!("DISPATCH_FINISHED {role}");

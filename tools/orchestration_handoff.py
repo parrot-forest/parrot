@@ -1,7 +1,7 @@
 """Run independent orchestration consumers on two hosts over private SSH sockets."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import time
 
 from orchestration_postgres_failover import ROOT, wait_until
 from orchestration_postgres_handoff import remote, ssh
+from orchestration_scheme_partition import partition
 
 WORKER = Path(__file__).with_name("orchestration_handoff_worker.py")
 SCHEME = "integration/parrot-scheme-rust-orchestration/Cargo.toml"
@@ -30,8 +31,8 @@ ROLE = "PARROT_SCHEME_FEDERATION_ROLE"
 DISPATCH = "durable::federation::live::restart::dispatch::dispatch_once_across_services"
 LEDGER = "PARROT_SCHEME_DISPATCH_LEDGER"
 FAULT = "PARROT_SCHEME_DISPATCH_FAULT"
-DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit",
-                  "business-before", "business-after", "journal-before", "journal-after")
+PARTITION_CASES = ("business-before", "business-after", "journal-before", "journal-after")
+DISPATCH_CASES = ("race", "claim-ack", "terminal-ack", "exit", *PARTITION_CASES)
 
 
 def build(manifest, *target):
@@ -141,13 +142,16 @@ def scheme(args, env, root, index):
 
 
 def scheme_dispatch(args, env, root, index):
-    fault = DISPATCH_CASES[index % len(DISPATCH_CASES)]
-    order = index // len(DISPATCH_CASES) % 3
-    first_remote = order == 2
-    sites = {"a": first_remote, "b": not first_remote}
+    isolated = args.case == "scheme-partition"
+    cases = PARTITION_CASES if isolated else DISPATCH_CASES
+    fault = cases[index % len(cases)]
+    group = index // len(cases)
+    order = 1 + group % 2 if isolated else group % 3
+    first_remote = order == 2 and not args.local_only
+    sites = {"a": first_remote, "b": not first_remote} if not args.local_only else {"a": False, "b": False}
     config = {DEADLINE: str(time.time_ns() // 1_000_000 + 60_000), FAULT: fault}
     target, _, boundary = fault.partition("-")
-    crash = target in ("business", "journal")
+    crash = not isolated and fault in PARTITION_CASES
     status = {"before": 87, "after": 88}[boundary] if crash else None
     if order:
         config["PARROT_SCHEME_DISPATCH_ORDERED"] = "1"
@@ -166,7 +170,8 @@ def scheme_dispatch(args, env, root, index):
             yield {ENDPOINT: journal, LEDGER: business}
 
     def compete(role):
-        result = invoke(args, env, endpoints, {**config, ROLE: role}, DISPATCH, sites[role])
+        route = claimant_route if role == "a" else endpoints
+        result = invoke(args, env, route, {**config, ROLE: role}, DISPATCH, sites[role])
         lines = result.stdout.splitlines()
         if fault == "exit" and result.returncode == 86 and lines.count(f"DISPATCH_EXIT {role}") == 1:
             return True
@@ -177,7 +182,19 @@ def scheme_dispatch(args, env, root, index):
             raise RuntimeError(f"unexpected claim result: {result.stdout}")
         return bool(won)
 
-    with both("race") as endpoints:
+    def verify(route, role, away):
+        result = invoke(args, env, route, {**config, ROLE: role}, DISPATCH, away)
+        check_result(result, f"DISPATCH_FINISHED {role}")
+        marker = "DISPATCH_PENDING 0" if pending else f"DISPATCH_RECOVERED {winner} 1 2/3"
+        if result.stdout.splitlines().count(marker) != 1:
+            raise RuntimeError(f"wrong ledger or replay: {result.stdout}")
+
+    pending = fault in ("claim-ack", "business-before")
+    with both("race") as endpoints, ExitStack() as stack:
+        claimant_route = endpoints.copy()
+        if isolated:
+            key = LEDGER if target == "business" else ENDPOINT
+            link, claimant_route[key] = stack.enter_context(partition(endpoints[key], fault))
         check_result(invoke(args, env, endpoints, {**config, ROLE: "init"}, DISPATCH, first_remote),
                      "DISPATCH_FINISHED init")
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -187,23 +204,26 @@ def scheme_dispatch(args, env, root, index):
         winner = "a" if wins[0] else "b"
         if order and winner != "a":
             raise RuntimeError("late worker unexpectedly won the claim")
-        if crash:
-            probe = invoke(args, env, endpoints, {**config, ROLE: "offline"}, DISPATCH,
-                           not sites[winner])
+        recovery = sites["b" if winner == "a" else "a"]
+        if crash or isolated:
+            probe = invoke(args, env, claimant_route, {**config, ROLE: "offline"}, DISPATCH,
+                           first_remote if isolated else recovery)
             check_result(probe, "DISPATCH_FINISHED offline")
             if probe.stdout.splitlines().count(f"DISPATCH_OFFLINE {fault}") != 1:
                 raise RuntimeError(f"missing offline evidence: {probe.stdout}")
-    with both("restart") as endpoints:
-        result = invoke(args, env, endpoints, {**config, ROLE: "recover"}, DISPATCH, not sites[winner])
-        check_result(result, "DISPATCH_FINISHED recover")
-        pending = fault in ("claim-ack", "business-before")
-        marker = "DISPATCH_PENDING 0" if pending else f"DISPATCH_RECOVERED {winner} 1 2/3"
-        if result.stdout.splitlines().count(marker) != 1:
-            raise RuntimeError(f"wrong ledger or replay: {result.stdout}")
+        if isolated:
+            verify(endpoints, "recover", recovery)
+            link.heal()
+            verify(claimant_route, "rejoin", first_remote)
+    if not isolated:
+        with both("restart") as endpoints:
+            verify(endpoints, "recover", recovery)
+    extra = dict(denied=link.denied, reconnected=link.reconnected, conflicts=link.conflicts,
+                 request_id=link.request_id) if isolated else {}
     return dict(fault=fault, ordered=bool(order), claimant="remote" if sites[winner] else "local",
-                recovery="local" if sites[winner] else "remote", effects=0 if pending else 1,
+                recovery="remote" if recovery else "local", effects=0 if pending else 1,
                 result="Pending" if pending else "2/3", version=1 if pending else 2,
-                service_exit=status, offline_checked=crash)
+                service_exit=status, offline_checked=crash or isolated, **extra)
 
 
 def temporal(args, env, root, index):
@@ -396,25 +416,39 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "scheme-dispatch", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
-    parser.add_argument("--host", required=True)
+    parser.add_argument("--case", choices=["scheme", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "mcp"], default="scheme")
+    parser.add_argument("--local-only", action="store_true", help="run Scheme partition checks on loopback")
+    parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
-    parser.add_argument("--remote-bin", required=True)
+    parser.add_argument("--remote-bin")
     parser.add_argument("--local-bin", type=Path, help="prebuilt test executable for this case")
     parser.add_argument("--service-bin", type=Path, help="prebuilt durable_service for audit, temporal, FSM or MCP")
-    parser.add_argument("--image", required=True)
+    parser.add_argument("--image")
     parser.add_argument("--cycles", type=int)
     args = parser.parse_args()
     if args.cycles is None:
         args.cycles = {"actor-receipt": 2 * len(ACTOR_CASES),
+                       "scheme-partition": (1 if args.local_only else 2) * len(PARTITION_CASES),
                        "scheme-dispatch": 3 * len(DISPATCH_CASES)}.get(args.case, 4)
-    if args.cycles < 1 or not args.remote_bin.startswith("/") or "," in args.remote_bin:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
+    if args.local_only:
+        if (args.case != "scheme-partition" or args.cycles < 1 or args.host
+                or args.image or args.remote_bin or args.service_bin):
+            parser.error("loopback is only supported for Scheme partition tests without SSH options")
+        args.exe = args.local_bin or build(SCHEME, "--lib")
+        for i in range(args.cycles):
+            with tempfile.TemporaryDirectory(prefix="parrot-loopback-") as tmp:
+                print(json.dumps(dict(cycle=i+1, loopback=True, **scheme_dispatch(args, env, Path(tmp), i))), flush=True)
+        return
+    if (args.cycles < 1 or not args.host or not args.image or not args.remote_bin
+            or not args.remote_bin.startswith("/") or "," in args.remote_bin):
         parser.error("need a positive cycle count and absolute remote executable path")
     args.uid = remote(args, "id", "-u")
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
                        "scheme-dispatch": (scheme_dispatch, SCHEME),
+                       "scheme-partition": (scheme_dispatch, SCHEME),
                        "temporal": (temporal, AUDIT),
                        "actor": (actor, ACTOR), "actor-receipt": (actor_receipt, ACTOR),
                        "fsm": (fsm, FSM), "mcp": (mcp, MCP)}[args.case]
@@ -431,7 +465,6 @@ def main():
                           server_binary=hashlib.sha256(getattr(args, "server", args.exe).read_bytes()).hexdigest(),
                           local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest(),
                           remote_binary=args.digest)), flush=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     for i in range(args.cycles):
         with tempfile.TemporaryDirectory(prefix="parrot-handoff-") as tmp:
             print(json.dumps(dict(cycle=i+1, **cycle(args, env, Path(tmp), i))), flush=True)
