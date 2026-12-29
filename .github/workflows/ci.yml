@@ -1075,6 +1075,16 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Verify standalone Durable dependencies and receipt boundaries
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTFLAGS: '-C debuginfo=0'
+        run: |
+          bash tools/orchestration_durable_dependencies.sh
+          cargo test --locked -p parrot-orchestration-durable --no-default-features --all-targets --no-fail-fast
+          cargo clippy --locked -p parrot-orchestration-durable --no-default-features --all-targets -- -D warnings
+          cargo test --locked -p parrot-orchestration-durable --lib file_receipt_
       - name: Build the external Durable Service process
         env:
           CARGO_INCREMENTAL: '0'

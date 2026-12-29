@@ -528,6 +528,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/profile.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service/subscription.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/workflow_files.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/effects.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/effects/tests.rs

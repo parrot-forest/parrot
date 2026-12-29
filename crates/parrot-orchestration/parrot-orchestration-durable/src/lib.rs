@@ -4,17 +4,24 @@
 //! JSON-on-disk adapter suitable for local development, deterministic tests and
 //! single-process deployments. Writes use a temporary file followed by rename,
 //! so a completed record is never observed partially written.
+//!
+//! Disable default features for the standalone file stores and service protocol.
+//! The default `workflow` feature retains the workflow files and inbox proof
+//! checks. The integrated PostgreSQL supervisor also enables this feature.
 
 use async_trait::async_trait;
+use parrot_orchestration_core::OrchestrationEvent;
 use parrot_orchestration_runtime::{
     AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, DurableNamespace,
     EventStore, IdempotencyLease, IdempotencyStore, Lease, LeaseStore, OutboxRecord, OutboxStore,
     RunCheckpoint, RunResult, TimerClaim, TimerRecord, TimerStore,
 };
+#[cfg(feature = "workflow")]
 use parrot_workflow_core::compensation::{
     CompensationClaim, CompensationLedger, CompensationProgress, CompensationReceipt,
     CompensationScope,
 };
+#[cfg(feature = "workflow")]
 use parrot_workflow_core::{
     activity::ActivityKey, CompensationEntry, CompensationRegistration, CompensationRunRecord,
     CompensationRunStatus, CompensationStack, CompensationStateStore, ExternalEvent,
@@ -30,12 +37,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+#[cfg(feature = "workflow")]
 mod activity;
+#[cfg(feature = "workflow")]
+mod workflow_files;
+#[cfg(feature = "postgres")]
+use workflow_files::EventConsumer;
+#[cfg(feature = "workflow")]
+use workflow_files::{event_digest, StoredEventClaim};
+#[cfg(feature = "workflow")]
+pub use workflow_files::{
+    FileCompensationStack, FileCompensationStateStore, FileExternalEventInbox, FileHumanTaskStore,
+    FileSubflowStore,
+};
 mod feed;
 mod profile;
 pub use profile::{SingleProcessRuntime, SingleProcessTestConfig};
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "workflow")]
 pub use activity::FileActivityStore;
 pub mod service;
 
@@ -80,6 +100,21 @@ struct FileAtomicRecord {
     checkpoint: Option<RunCheckpoint>,
     events: Vec<parrot_orchestration_core::OrchestrationEvent>,
     effects: std::collections::BTreeMap<String, OutboxRecord>,
+}
+
+impl FileAtomicRecord {
+    fn set_checkpoint(&mut self, cp: RunCheckpoint) -> Result<(), DurableError> {
+        // A bound inbox consults the standalone checkpoint file, never this
+        // aggregate. Preserve historical proofs but cannot issue new ones.
+        if checkpoint_delta(self.checkpoint.as_ref(), &cp)?
+            .iter()
+            .any(is_workflow_input)
+        {
+            return Err(DurableError::Conflict);
+        }
+        self.checkpoint = Some(cp);
+        Ok(())
+    }
 }
 
 /// A single-file local implementation of the runtime's atomic commit
@@ -494,7 +529,7 @@ impl AtomicDurableStore for FileAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         self.stage(&run_id, &mut record, Some(&request.checkpoint), new_events)?;
-        record.checkpoint = Some(request.checkpoint);
+        record.set_checkpoint(request.checkpoint)?;
         if !request.effects.is_empty() {
             let mut added: BTreeMap<_, _> = request
                 .effects
@@ -568,7 +603,7 @@ impl CheckpointStore for FileAtomicDurableStore {
         {
             return Err(DurableError::Fenced);
         }
-        record.checkpoint = Some(checkpoint);
+        record.set_checkpoint(checkpoint)?;
         self.store
             .write(&self.store.path("atomic", &run_id), &record)
             .await
@@ -643,7 +678,7 @@ impl CheckpointStore for FileAtomicDurableStore {
         {
             return Err(DurableError::Fenced);
         }
-        record.checkpoint = Some(checkpoint.for_cas(run_id, expected_version)?);
+        record.set_checkpoint(checkpoint.for_cas(run_id, expected_version)?)?;
         self.store
             .write(&self.store.path("atomic", run_id), &record)
             .await
@@ -853,7 +888,24 @@ struct LockRecord {
 }
 
 const FILE_LOCK_GRACE_MS: u64 = 5_000;
-const EVENT_CLAIM_TTL_MS: u64 = 60_000;
+const INPUT_PREFIX: &str = "parrot.workflow.receipt.v1:";
+
+fn is_workflow_input(event: &OrchestrationEvent) -> bool {
+    event.kind == parrot_orchestration_core::EventKind::ExternalEventAccepted
+        && event.event_id.starts_with(INPUT_PREFIX)
+}
+
+fn checkpoint_delta<'a>(
+    current: Option<&RunCheckpoint>,
+    next: &'a RunCheckpoint,
+) -> Result<&'a [OrchestrationEvent], DurableError> {
+    let previous = current.map_or(&[][..], |old| old.events.as_slice());
+    match next.events.strip_prefix(previous) {
+        Some(added) => Ok(added),
+        None if previous.iter().any(is_workflow_input) => Err(DurableError::Conflict),
+        None => Ok(&next.events),
+    }
+}
 
 impl FileStore {
     fn new(root: impl Into<PathBuf>) -> Self {
@@ -1201,1018 +1253,6 @@ pub struct FileCheckpointStore {
     store: FileStore,
 }
 
-/// File-backed compensation state. The record is written with the same
-/// temp-file, fsync and per-key stale-lock protocol as checkpoints, so a
-/// compensation failure survives a worker restart without losing the original
-/// failure or manual-intervention state.
-#[derive(Clone)]
-pub struct FileCompensationStateStore {
-    store: FileStore,
-}
-
-impl FileCompensationStateStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            store: FileStore::new(root),
-        }
-    }
-
-    pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
-        Self {
-            store: FileStore::namespaced(root, namespace),
-        }
-    }
-
-    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self {
-            store: FileStore::scoped(root, namespace),
-        }
-    }
-}
-
-#[async_trait]
-impl CompensationStateStore for FileCompensationStateStore {
-    async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String> {
-        self.store
-            .read(&self.store.path("compensation", run_id))
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("compensation", &record.run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("compensation", &record.run_id);
-        if let Some(existing) = self
-            .store
-            .read::<CompensationRunRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            if matches!(
-                existing.status,
-                CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
-            ) && existing.status != record.status
-            {
-                return Err("terminal compensation state cannot regress".into());
-            }
-        }
-        self.store
-            .write(&path, &record)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Clone)]
-pub struct FileExternalEventInbox {
-    store: FileStore,
-    claim_ttl_ms: u64,
-    bind_checkpoint: bool,
-    consumer: Option<EventConsumer>,
-}
-
-const INPUT_PREFIX: &str = "parrot.workflow.receipt.v1:";
-
-#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
-struct EventConsumer {
-    application: String,
-    runtime: String,
-    run: String,
-    version: u64,
-    node: String,
-    step: String,
-    attempt: u32,
-}
-
-impl From<&parrot_orchestration_core::NodeContext> for EventConsumer {
-    fn from(ctx: &parrot_orchestration_core::NodeContext) -> Self {
-        Self {
-            application: ctx.application_id.clone(),
-            runtime: ctx.runtime_id.clone(),
-            run: ctx.run_id.clone(),
-            version: ctx.flow_version,
-            node: ctx.node_id.clone(),
-            step: ctx.step_id.clone(),
-            attempt: ctx.attempt,
-        }
-    }
-}
-
-#[derive(Serialize, serde::Deserialize)]
-struct StoredEventClaim {
-    #[serde(flatten)]
-    claim: ExternalEventClaim,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    consumer: Option<EventConsumer>,
-}
-
-impl StoredEventClaim {
-    fn matches_step(&self, cp: &RunCheckpoint) -> bool {
-        self.consumer.as_ref().is_some_and(|owner| {
-            cp.run_id == owner.run
-                && cp.flow_version == owner.version
-                && cp.active_nodes.iter().any(|n| {
-                    n.node.kind == parrot_workflow_core::WAIT_EVENT
-                        && n.node.id == owner.node
-                        && n.context.tenant_id == self.claim.event.tenant_id
-                        && &EventConsumer::from(&n.context) == owner
-                })
-        })
-    }
-
-    fn committed(&self, cp: &RunCheckpoint) -> bool {
-        use parrot_orchestration_core::EventKind;
-        let Some(owner) = &self.consumer else {
-            return false;
-        };
-        if cp.run_id != owner.run
-            || cp.flow_version != owner.version
-            || cp
-                .admission
-                .as_ref()
-                .is_none_or(|a| a.context.tenant_id != self.claim.event.tenant_id)
-        {
-            return false;
-        }
-        cp.events.windows(2).any(|pair| {
-            let (input, completed) = (&pair[0], &pair[1]);
-            input.kind == EventKind::ExternalEventAccepted
-                && input.event_id == self.claim.claim_id
-                && input.payload.is_none()
-                && input.run_id == owner.run
-                && input.node_id.as_ref() == Some(&owner.node)
-                && input.step_id.as_ref() == Some(&owner.step)
-                && completed.kind == EventKind::NodeCompleted
-                && completed.run_id == owner.run
-                && completed.node_id == input.node_id
-                && completed.step_id == input.step_id
-                && completed.payload.as_ref() == Some(&self.claim.event.payload)
-        })
-    }
-}
-
-#[derive(Serialize, serde::Deserialize, PartialEq)]
-struct ConsumedEvent {
-    event: [u8; 32],
-    receipt: [u8; 32],
-}
-
-fn event_digest(value: &impl Serialize) -> Result<[u8; 32], String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(bytes).into())
-}
-
-impl ConsumedEvent {
-    fn new(claim: &ExternalEventClaim) -> Result<Self, String> {
-        Ok(Self {
-            event: event_digest(&claim.event)?,
-            receipt: event_digest(claim)?,
-        })
-    }
-}
-
-impl FileExternalEventInbox {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            store: FileStore::new(root),
-            claim_ttl_ms: EVENT_CLAIM_TTL_MS,
-            bind_checkpoint: false,
-            consumer: None,
-        }
-    }
-
-    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self {
-            store: FileStore::scoped(root, namespace),
-            claim_ttl_ms: EVENT_CLAIM_TTL_MS,
-            bind_checkpoint: false,
-            consumer: None,
-        }
-    }
-
-    pub fn with_claim_ttl_ms(mut self, claim_ttl_ms: u64) -> Self {
-        self.claim_ttl_ms = claim_ttl_ms.max(1);
-        self
-    }
-
-    /// Bind workflow claims to a FileCheckpointStore in the same directory
-    /// and namespace. Direct claim/take callers keep their manual protocol.
-    pub fn with_checkpoint_binding(mut self) -> Self {
-        self.bind_checkpoint = true;
-        self
-    }
-
-    async fn is_committed(&self, record: &StoredEventClaim) -> Result<bool, String> {
-        let Some(owner) = &record.consumer else {
-            if record.claim.claim_id.starts_with(INPUT_PREFIX) {
-                return Err("missing checkpoint input owner".into());
-            }
-            return Ok(false);
-        };
-        let cp = self
-            .store
-            .read::<RunCheckpoint>(&self.store.path("checkpoints", &owner.run))
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("missing checkpoint for workflow claim")?;
-        let committed = record.committed(&cp);
-        if cp.run_id != owner.run
-            || cp
-                .admission
-                .as_ref()
-                .is_none_or(|a| a.context.tenant_id != record.claim.event.tenant_id)
-            || (!committed
-                && cp
-                    .events
-                    .iter()
-                    .any(|e| e.event_id == record.claim.claim_id))
-        {
-            return Err("workflow input proof is inconsistent".into());
-        }
-        Ok(committed)
-    }
-
-    fn claim_path(&self, claim_id: &str) -> PathBuf {
-        self.store.path("workflow-event-claims", claim_id)
-    }
-
-    fn consumed_path(&self, event: &ExternalEvent) -> Result<PathBuf, String> {
-        let id = event_digest(&(&event.tenant_id, &event.event_id))?;
-        Ok(self
-            .store
-            .root
-            .join("workflow-consumed")
-            .join(format!("{}.json", encode_bytes(&id))))
-    }
-
-    async fn consumed(&self, event: &ExternalEvent) -> Result<Option<ConsumedEvent>, String> {
-        let receipt = self
-            .store
-            .read::<ConsumedEvent>(&self.consumed_path(event)?)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(current) = &receipt {
-            if current.event != event_digest(event)? {
-                return Err("consumed event id already has a different payload".into());
-            }
-        }
-        Ok(receipt)
-    }
-
-    async fn mark_consumed(&self, claim: &ExternalEventClaim) -> Result<(), String> {
-        let marker = ConsumedEvent::new(claim)?;
-        if let Some(existing) = self.consumed(&claim.event).await? {
-            if existing != marker {
-                return Err("event consumed under another claim".into());
-            }
-            return Ok(());
-        }
-        self.store
-            .write(&self.consumed_path(&claim.event)?, &marker)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn recover_expired_claims(
-        &self,
-        tenant_id: &str,
-        events: &mut Vec<ExternalEvent>,
-    ) -> Result<BTreeMap<String, ExternalEvent>, String> {
-        let dir = self.store.root.join("workflow-event-claims");
-        let entries = match tokio::fs::read_dir(&dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new())
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        let now = now_unix_ms();
-        let mut active_claimed_events = BTreeMap::new();
-        let mut expired = Vec::new();
-        let mut entries = entries;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            let path = entry.path();
-            // A process can exit after syncing a temporary file but before rename.
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(record) = self
-                .store
-                .read::<StoredEventClaim>(&path)
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                continue;
-            };
-            if record.claim.event.tenant_id != tenant_id {
-                continue;
-            }
-            if path != self.claim_path(&record.claim.claim_id) {
-                return Err("event claim path mismatch".into());
-            }
-            if self.is_committed(&record).await? {
-                self.mark_consumed(&record.claim).await?;
-            }
-            let claim = record.claim;
-            if let Some(marker) = self.consumed(&claim.event).await? {
-                if marker != ConsumedEvent::new(&claim)? {
-                    return Err("consumed event has a conflicting claim".into());
-                }
-                events.retain(|e| e.event_id != claim.event.event_id);
-                expired.push(path);
-                continue;
-            }
-            if claim.expires_unix_ms > now {
-                active_claimed_events.insert(claim.event.event_id.clone(), claim.event);
-                continue;
-            }
-            if !events
-                .iter()
-                .any(|event| event.event_id == claim.event.event_id)
-            {
-                events.push(claim.event);
-            }
-            expired.push(path);
-        }
-        // Both copies can exist after a crash during claim or nack. Active
-        // reservations own the event. Persist recovered events before unlinking.
-        let count = events.len();
-        events.retain(|event| !active_claimed_events.contains_key(&event.event_id));
-        if count != events.len() || !expired.is_empty() {
-            self.store
-                .write(&self.store.path("workflow-events", tenant_id), events)
-                .await
-                .map_err(|error| error.to_string())?;
-            for path in expired {
-                self.store
-                    .remove(&path)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        Ok(active_claimed_events)
-    }
-}
-
-#[async_trait]
-impl ExternalEventInbox for FileExternalEventInbox {
-    async fn claim_for_step(
-        &self,
-        ctx: &parrot_orchestration_core::NodeContext,
-        kind: &str,
-        key: &str,
-    ) -> Result<Option<ExternalEventClaim>, String> {
-        let mut inbox = self.clone();
-        if self.bind_checkpoint {
-            inbox.consumer = Some(EventConsumer::from(ctx));
-        }
-        inbox.claim(&ctx.tenant_id, kind, key).await
-    }
-
-    fn receipt_id(&self, claim: &ExternalEventClaim) -> Option<String> {
-        claim
-            .claim_id
-            .starts_with(INPUT_PREFIX)
-            .then(|| claim.claim_id.clone())
-    }
-
-    async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let key = event.tenant_id.clone();
-        let _file_guard = self
-            .store
-            .acquire_file_lock("workflow-events", &key)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("workflow-events", &key);
-        let mut events = self
-            .store
-            .read::<Vec<ExternalEvent>>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        let active = self.recover_expired_claims(&key, &mut events).await?;
-        if self.consumed(&event).await?.is_some() {
-            return Ok(());
-        }
-        if let Some(existing) = active.get(&event.event_id).or_else(|| {
-            events
-                .iter()
-                .find(|existing| existing.event_id == event.event_id)
-        }) {
-            if existing != &event {
-                return Err("external event id already has a different payload".into());
-            }
-            return Ok(());
-        }
-        events.push(event);
-        self.store
-            .write(&path, &events)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn take(
-        &self,
-        tenant_id: &str,
-        event_type: &str,
-        correlation_key: &str,
-    ) -> Result<Option<ExternalEvent>, String> {
-        let Some(claim) = self.claim(tenant_id, event_type, correlation_key).await? else {
-            return Ok(None);
-        };
-        self.ack(&claim).await?;
-        Ok(Some(claim.event))
-    }
-
-    async fn claim(
-        &self,
-        tenant_id: &str,
-        event_type: &str,
-        correlation_key: &str,
-    ) -> Result<Option<ExternalEventClaim>, String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("workflow-events", tenant_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("workflow-events", tenant_id);
-        let mut events = self
-            .store
-            .read::<Vec<ExternalEvent>>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        self.recover_expired_claims(tenant_id, &mut events).await?;
-        let position = events.iter().position(|event| {
-            event.tenant_id == tenant_id
-                && event.event_type == event_type
-                && event.correlation_key == correlation_key
-        });
-        let Some(position) = position else {
-            self.store
-                .write(&path, &events)
-                .await
-                .map_err(|error| error.to_string())?;
-            return Ok(None);
-        };
-        let event = events.remove(position);
-        if self.consumed(&event).await?.is_some() {
-            return Err("consumed event is still queued".into());
-        }
-        let prefix = if self.consumer.is_some() {
-            INPUT_PREFIX
-        } else {
-            ""
-        };
-        let claim = ExternalEventClaim {
-            claim_id: format!("{prefix}{}", uuid::Uuid::new_v4()),
-            event,
-            expires_unix_ms: now_unix_ms().saturating_add(self.claim_ttl_ms),
-        };
-        let record = StoredEventClaim {
-            claim: claim.clone(),
-            consumer: self.consumer.clone(),
-        };
-        if let Some(owner) = &record.consumer {
-            let cp = self
-                .store
-                .read::<RunCheckpoint>(&self.store.path("checkpoints", &owner.run))
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("missing workflow checkpoint")?;
-            if !record.matches_step(&cp) {
-                return Err("workflow checkpoint step mismatch".into());
-            }
-        }
-        // Persist the reservation before removing the event from the
-        // available list. A crash between these writes leaves either the
-        // original event or a durable claim that recovery can inspect.
-        self.store
-            .write(&self.claim_path(&claim.claim_id), &record)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.store
-            .write(&path, &events)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(Some(claim))
-    }
-
-    async fn ack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("workflow-events", &claim.event.tenant_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if let Some(marker) = self.consumed(&claim.event).await? {
-            return if marker == ConsumedEvent::new(claim)? {
-                Ok(())
-            } else {
-                Err("event consumed under another claim".into())
-            };
-        }
-        let path = self.claim_path(&claim.claim_id);
-        let Some(record) = self
-            .store
-            .read::<StoredEventClaim>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err("unknown event claim".into());
-        };
-        let committed = self.is_committed(&record).await?;
-        let existing = record.claim;
-        if existing != *claim
-            || (!committed
-                && (record.consumer.is_some() || existing.expires_unix_ms <= now_unix_ms()))
-        {
-            return Err("external event claim expired or mismatched".into());
-        }
-        self.mark_consumed(claim).await?;
-        let queue = self.store.path("workflow-events", &claim.event.tenant_id);
-        if let Some(mut events) = self
-            .store
-            .read::<Vec<ExternalEvent>>(&queue)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            let count = events.len();
-            events.retain(|event| event.event_id != existing.event.event_id);
-            if count != events.len() {
-                self.store
-                    .write(&queue, &events)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        self.store
-            .remove(&path)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("workflow-events", &claim.event.tenant_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if self.consumed(&claim.event).await?.is_some() {
-            return Err("cannot release a consumed event".into());
-        }
-        let claim_path = self.claim_path(&claim.claim_id);
-        let Some(record) = self
-            .store
-            .read::<StoredEventClaim>(&claim_path)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err("unknown event claim".into());
-        };
-        if self.is_committed(&record).await? {
-            return Err("cannot release committed input".into());
-        }
-        let existing = record.claim;
-        if existing != *claim || existing.expires_unix_ms <= now_unix_ms() {
-            return Err("external event claim expired or mismatched".into());
-        }
-        let event_path = self.store.path("workflow-events", &claim.event.tenant_id);
-        let mut events = self
-            .store
-            .read::<Vec<ExternalEvent>>(&event_path)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        if !events
-            .iter()
-            .any(|event| event.event_id == claim.event.event_id)
-        {
-            events.push(existing.event);
-        }
-        self.store
-            .write(&event_path, &events)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.store
-            .remove(&claim_path)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Clone)]
-pub struct FileHumanTaskStore {
-    store: FileStore,
-}
-
-impl FileHumanTaskStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            store: FileStore::new(root),
-        }
-    }
-
-    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self {
-            store: FileStore::scoped(root, namespace),
-        }
-    }
-}
-
-#[async_trait]
-impl HumanTaskStore for FileHumanTaskStore {
-    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("human-tasks", &task.task_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("human-tasks", &task.task_id);
-        if let Some(existing) = self
-            .store
-            .read::<HumanTaskRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            if existing != task {
-                return Err("human task id already exists with different payload".into());
-            }
-            return Ok(existing);
-        }
-        self.store
-            .write(&path, &task)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(task)
-    }
-
-    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
-        self.store
-            .read(&self.store.path("human-tasks", task_id))
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn complete(
-        &self,
-        task_id: &str,
-        tenant_id: &str,
-        actor: &str,
-        expected_version: u64,
-        decision: HumanTaskDecision,
-    ) -> Result<HumanTaskRecord, String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("human-tasks", task_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("human-tasks", task_id);
-        let mut task = self
-            .store
-            .read::<HumanTaskRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "human task not found".to_owned())?;
-        if task.tenant_id != tenant_id {
-            return Err("human task tenant mismatch".into());
-        }
-        if task.version != expected_version {
-            return Err("human task version conflict".into());
-        }
-        if actor != task.assignee && !task.candidate_groups.iter().any(|group| group == actor) {
-            return Err("human task actor is not authorized".into());
-        }
-        if !matches!(
-            task.status,
-            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
-        ) {
-            return Err("human task is already terminal".into());
-        }
-        task.status = match decision {
-            HumanTaskDecision::Approve { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Approved
-            }
-            HumanTaskDecision::Reject { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Rejected
-            }
-            HumanTaskDecision::Cancel => HumanTaskStatus::Cancelled,
-        };
-        task.version = task.version.saturating_add(1);
-        self.store
-            .write(&path, &task)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(task)
-    }
-}
-
-#[derive(Clone)]
-pub struct FileCompensationStack {
-    store: FileStore,
-}
-
-impl FileCompensationStack {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            store: FileStore::new(root),
-        }
-    }
-
-    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self {
-            store: FileStore::scoped(root, namespace),
-        }
-    }
-
-    async fn update_ledger<T>(
-        &self,
-        run_id: &str,
-        edit: impl FnOnce(&mut CompensationLedger) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("compensation-stack", run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("compensation-stack", run_id);
-        let mut ledger = self
-            .store
-            .read::<CompensationLedger>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        let result = edit(&mut ledger)?;
-        self.store
-            .write(&path, &ledger)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(result)
-    }
-}
-
-#[async_trait]
-impl CompensationStack for FileCompensationStack {
-    async fn verify_terminal(
-        &self,
-        scope: &CompensationScope,
-        record: &CompensationRunRecord,
-    ) -> Result<(), String> {
-        self.store
-            .read::<CompensationLedger>(&self.store.path("compensation-stack", &scope.run_id))
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("missing compensation ledger")?
-            .verify_terminal(scope, record)
-    }
-    async fn claim(
-        &self,
-        scope: &CompensationScope,
-        allow_start: bool,
-    ) -> Result<CompensationProgress, String> {
-        self.update_ledger(&scope.run_id, |ledger| ledger.claim(scope, allow_start))
-            .await
-    }
-
-    async fn record(
-        &self,
-        expected: &CompensationClaim,
-        receipt: CompensationReceipt,
-    ) -> Result<(), String> {
-        self.update_ledger(&expected.scope.run_id, |ledger| {
-            ledger.record(expected, receipt)
-        })
-        .await
-    }
-
-    async fn push(&self, run_id: &str, entry: CompensationEntry) -> Result<(), String> {
-        self.update_ledger(run_id, |ledger| {
-            ledger.insert(run_id, CompensationRegistration { step: None, entry })
-        })
-        .await
-    }
-    async fn register(&self, key: ActivityKey, entry: CompensationEntry) -> Result<(), String> {
-        let run = key.run_id.clone();
-        self.update_ledger(&run, |ledger| {
-            ledger.insert(
-                &run,
-                CompensationRegistration {
-                    step: Some(key),
-                    entry,
-                },
-            )
-        })
-        .await
-    }
-    async fn registered(
-        &self,
-        key: &ActivityKey,
-        entry: &CompensationEntry,
-    ) -> Result<bool, String> {
-        let path = self.store.path("compensation-stack", &key.run_id);
-        let entries = self
-            .store
-            .read::<CompensationLedger>(&path)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let mut matches = entries
-            .entries()
-            .iter()
-            .filter(|r| r.step.as_ref() == Some(key));
-        Ok(matches.next().is_some_and(|r| &r.entry == entry) && matches.next().is_none())
-    }
-
-    async fn pop(&self, run_id: &str) -> Result<Option<CompensationEntry>, String> {
-        self.update_ledger(run_id, CompensationLedger::pop).await
-    }
-
-    async fn clear(&self, run_id: &str) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("compensation-stack", run_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let path = self.store.path("compensation-stack", run_id);
-        if matches!(
-            self.store
-                .read::<CompensationLedger>(&path)
-                .await
-                .map_err(|e| e.to_string())?,
-            Some(CompensationLedger::Running { .. })
-        ) {
-            return Err("compensation stack sealed".into());
-        }
-        self.store
-            .remove(&path)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Clone)]
-pub struct FileSubflowStore {
-    store: FileStore,
-}
-
-impl FileSubflowStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            store: FileStore::new(root),
-        }
-    }
-
-    pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
-        Self {
-            store: FileStore::scoped(root, namespace),
-        }
-    }
-}
-
-#[async_trait]
-impl SubflowStore for FileSubflowStore {
-    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
-        if record.status != SubflowStatus::Running
-            || record.result.is_some()
-            || record.error.is_some()
-            || record.usage.is_some()
-            || record.child_steps.is_some()
-        {
-            return Err("invalid initial subflow state".into());
-        }
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("subflows", &record.child_run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("subflows", &record.child_run_id);
-        if let Some(existing) = self
-            .store
-            .read::<SubflowRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            if existing.parent_budget_version != record.parent_budget_version
-                || existing.parent_run_id != record.parent_run_id
-                || existing.parent_node_id != record.parent_node_id
-            {
-                return Err("subflow parent identity conflict".into());
-            }
-            return Ok((existing, false));
-        }
-        self.store
-            .write(&path, &record)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok((record, true))
-    }
-
-    async fn update(&self, record: SubflowRecord) -> Result<(), String> {
-        let _guard = self.store.lock.lock().await;
-        self.store
-            .ensure_root()
-            .await
-            .map_err(|error| error.to_string())?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("subflows", &record.child_run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = self.store.path("subflows", &record.child_run_id);
-        let existing = self
-            .store
-            .read::<SubflowRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if existing.parent_budget_version != record.parent_budget_version
-            || existing.parent_run_id != record.parent_run_id
-            || existing.parent_node_id != record.parent_node_id
-        {
-            return Err("subflow parent identity conflict".into());
-        }
-        if matches!(
-            existing.status,
-            SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
-        ) {
-            if existing == record {
-                return Ok(());
-            }
-            return Err("terminal subflow state cannot change".into());
-        }
-        self.store
-            .write(&path, &record)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String> {
-        self.store
-            .read(&self.store.path("subflows", child_run_id))
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
 impl FileCheckpointStore {
     // The checkpoint lock is already held. Inbox recovery reads the atomically
     // replaced checkpoint without taking that lock, so the reverse order is
@@ -2223,33 +1263,31 @@ impl FileCheckpointStore {
         current: Option<&RunCheckpoint>,
         cp: &RunCheckpoint,
     ) -> Result<(), DurableError> {
-        let previous = current.map_or(&[][..], |old| old.events.as_slice());
-        let is_input = |event: &parrot_orchestration_core::OrchestrationEvent| {
-            event.kind == parrot_orchestration_core::EventKind::ExternalEventAccepted
-                && event.event_id.starts_with(INPUT_PREFIX)
-        };
-        if previous.iter().any(is_input) && !cp.events.starts_with(previous) {
-            return Err(DurableError::Conflict);
-        }
-        let inputs = cp
-            .events
-            .iter()
-            .skip(if cp.events.starts_with(previous) {
-                previous.len()
-            } else {
-                0
-            })
-            .filter(|e| is_input(e))
-            .collect::<Vec<_>>();
-        if inputs.is_empty() {
+        let added = checkpoint_delta(current, cp)?;
+        if !added.iter().any(is_workflow_input) {
             self.store.write(path, cp).await?;
             return Ok(());
         }
+        // A lean host must never acknowledge an input it cannot authenticate.
+        #[cfg(not(feature = "workflow"))]
+        return Err(DurableError::Conflict);
+        #[cfg(feature = "workflow")]
+        self.commit_inputs(path, current, cp, added).await
+    }
+
+    #[cfg(feature = "workflow")]
+    async fn commit_inputs(
+        &self,
+        path: &Path,
+        current: Option<&RunCheckpoint>,
+        cp: &RunCheckpoint,
+        added: &[OrchestrationEvent],
+    ) -> Result<(), DurableError> {
         let old = current.ok_or(DurableError::Conflict)?;
         let admission = cp.admission.as_ref().ok_or(DurableError::Conflict)?;
         let tenant = &admission.context.tenant_id;
         if old.flow_id != cp.flow_id
-            || !cp.events.starts_with(previous)
+            || !cp.events.starts_with(&old.events)
             || old.checkpoint_version.checked_add(1) != Some(cp.checkpoint_version)
         {
             return Err(DurableError::Conflict);
@@ -2259,7 +1297,7 @@ impl FileCheckpointStore {
             .acquire_file_lock("workflow-events", tenant)
             .await?;
         let mut steps = std::collections::BTreeSet::new();
-        for event in inputs {
+        for event in added.iter().filter(|e| is_workflow_input(e)) {
             let id = &event.event_id;
             let record = self
                 .store
@@ -3309,6 +2347,7 @@ mod tests {
     use super::*;
     use parrot_orchestration_core::{OrchestrationEvent, OrchestrationValue, RunState};
     use parrot_orchestration_runtime::{CheckpointStatus, EventStore, OutboxStore, RunCheckpoint};
+    #[cfg(feature = "workflow")]
     use parrot_workflow_core::{CompensationRunStatus, SubflowCompletionCommand, SubflowStatus};
     use tempfile::tempdir;
 
@@ -3439,17 +2478,8 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[tokio::test]
-    async fn checkpoint_stores_advance_loaded_versions_and_reject_invalid_cas() {
-        use parrot_orchestration_runtime::{MemoryAtomicDurableStore, MemoryCheckpointStore};
-        let dir = tempdir().unwrap();
-        let stores: Vec<Box<dyn CheckpointStore>> = vec![
-            Box::<MemoryAtomicDurableStore>::default(),
-            Box::<MemoryCheckpointStore>::default(),
-            Box::new(FileAtomicDurableStore::new(dir.path())),
-            Box::new(FileCheckpointStore::new(dir.path())),
-        ];
-        let checkpoint = RunCheckpoint {
+    fn cas_checkpoint() -> RunCheckpoint {
+        RunCheckpoint {
             admission: None,
             run_id: "cas".into(),
             flow_id: "flow".into(),
@@ -3467,7 +2497,145 @@ mod tests {
             events: Vec::new(),
             active_nodes: Vec::new(),
             status: CheckpointStatus::InProgress,
+        }
+    }
+
+    fn receipt_event() -> OrchestrationEvent {
+        OrchestrationEvent {
+            event_id: format!("{INPUT_PREFIX}unverified"),
+            run_id: "cas".into(),
+            step_id: Some("step".into()),
+            node_id: Some("wait".into()),
+            kind: parrot_orchestration_core::EventKind::ExternalEventAccepted,
+            payload: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn file_receipt_requires_proof_across_all_checkpoint_writes() {
+        let dir = tempdir().unwrap();
+        let plain = FileCheckpointStore::new(dir.path());
+        let atomic = FileAtomicDurableStore::new(dir.path());
+        for store in [&atomic as &dyn CheckpointStore, &plain] {
+            let mut cp = cas_checkpoint();
+            cp.events.push(receipt_event());
+            assert!(matches!(
+                store.save(cp.clone()).await,
+                Err(DurableError::Conflict)
+            ));
+            assert!(store.load("cas").await.unwrap().is_none());
+            store
+                .compare_and_set("cas", 0, cas_checkpoint())
+                .await
+                .unwrap();
+            assert!(matches!(
+                store
+                    .compare_and_set_fenced(
+                        "cas",
+                        1,
+                        7,
+                        RunCheckpoint {
+                            checkpoint_version: 1,
+                            ..cp.clone()
+                        }
+                    )
+                    .await,
+                Err(DurableError::Conflict)
+            ));
+            let saved = store.load("cas").await.unwrap().unwrap();
+            assert_eq!(saved.checkpoint_version, 1);
+            assert!(saved.events.is_empty());
+            cp.events[0].event_id = "other-application".into();
+            cp.checkpoint_version = 1;
+            store.compare_and_set("cas", 1, cp).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn file_receipt_history_survives_feature_changes_without_rewrite() {
+        let dir = tempdir().unwrap();
+        let plain = FileCheckpointStore::new(dir.path());
+        let atomic = FileAtomicDurableStore::new(dir.path());
+        let mut old = cas_checkpoint();
+        old.events.push(receipt_event());
+        // Simulate an existing checkpoint from a previous binary.
+        plain
+            .store
+            .write(&plain.store.path("checkpoints", "cas"), &old)
+            .await
+            .unwrap();
+        atomic
+            .store
+            .write(
+                &atomic.store.path("atomic", "cas"),
+                &FileAtomicRecord {
+                    checkpoint: Some(old.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for store in [&atomic as &dyn CheckpointStore, &plain] {
+            store.compare_and_set("cas", 0, old.clone()).await.unwrap();
+            let mut changed = old.clone();
+            changed.events[0].step_id = None;
+            for invalid in [changed, cas_checkpoint()] {
+                assert!(matches!(
+                    store.save(invalid).await,
+                    Err(DurableError::Conflict)
+                ));
+            }
+            let saved = store.load("cas").await.unwrap().unwrap();
+            assert_eq!(saved.checkpoint_version, 1);
+            assert_eq!(saved.events, old.events);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_receipt_rejection_is_atomic_for_events_and_effects() {
+        let dir = tempdir().unwrap();
+        let store = FileAtomicDurableStore::new(dir.path());
+        let mut request = DurableCommitRequest {
+            checkpoint: cas_checkpoint(),
+            expected_checkpoint_version: 0,
+            expected_event_sequence: 0,
+            events: vec![receipt_event()],
+            effects: vec![sample_effect()],
+            fencing_token: 7,
         };
+        assert!(matches!(
+            store.commit(request.clone()).await,
+            Err(DurableError::Conflict)
+        ));
+        request.checkpoint.events = std::mem::take(&mut request.events);
+        assert!(matches!(
+            store.commit(request).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            store.append(receipt_event()).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            store.append_batch_if("cas", 0, vec![receipt_event()]).await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(store.checkpoint("cas").await.unwrap().is_none());
+        assert!(store.events("cas").await.unwrap().is_empty());
+        assert!(store.pending_effects("cas").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_stores_advance_loaded_versions_and_reject_invalid_cas() {
+        use parrot_orchestration_runtime::{MemoryAtomicDurableStore, MemoryCheckpointStore};
+        let dir = tempdir().unwrap();
+        let stores: Vec<Box<dyn CheckpointStore>> = vec![
+            Box::<MemoryAtomicDurableStore>::default(),
+            Box::<MemoryCheckpointStore>::default(),
+            Box::new(FileAtomicDurableStore::new(dir.path())),
+            Box::new(FileCheckpointStore::new(dir.path())),
+        ];
+        let checkpoint = cas_checkpoint();
         for store in stores {
             for (key, expected, version) in [
                 ("other", 0, 0),
@@ -4218,6 +3386,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn subflow_start_has_one_owner_and_reopens_with_the_same_charge() {
         let dir = tempdir().unwrap();
@@ -4281,6 +3450,7 @@ mod tests {
         assert!(reopened.update(record).await.is_err());
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn workflow_file_stores_preserve_acl_completion_and_compensation_state() {
         let dir = tempdir().unwrap();
@@ -4401,6 +3571,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn external_event_claim_worker() {
         let Some(root) = std::env::var_os("PARROT_TEST_EVENT_CLAIM_DIR") else {
@@ -4420,6 +3591,7 @@ mod tests {
         // Exit without acknowledging or releasing the reservation.
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn external_event_claim_fences_previous_process_after_recovery() {
         let dir = tempdir().unwrap();
@@ -4479,6 +3651,7 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn file_external_event_claim_ack_nack_and_expiry_are_recoverable() {
         let dir = tempdir().unwrap();
@@ -4568,6 +3741,7 @@ mod tests {
         inbox.ack(&recovered).await.unwrap();
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn external_event_consumption_survives_interrupted_cleanup_and_rejects_corruption() {
         let dir = tempdir().unwrap();
@@ -4613,6 +3787,7 @@ mod tests {
         assert!(restarted.ack(&claim).await.is_err());
     }
 
+    #[cfg(feature = "workflow")]
     #[tokio::test]
     async fn active_external_claim_blocks_crash_window_reclaim_until_expiry() {
         let dir = tempdir().unwrap();

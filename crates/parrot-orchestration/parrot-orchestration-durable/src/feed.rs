@@ -77,6 +77,9 @@ impl FileAtomicDurableStore {
         cp: Option<&RunCheckpoint>,
         added: Vec<parrot_orchestration_core::OrchestrationEvent>,
     ) -> Result<(), DurableError> {
+        if added.iter().any(is_workflow_input) {
+            return Err(DurableError::Conflict);
+        }
         // A fixed file namespace can also be a service catalog. Existing
         // control-plane keys inside that directory are private recovery data,
         // never members of the named run's public feed.

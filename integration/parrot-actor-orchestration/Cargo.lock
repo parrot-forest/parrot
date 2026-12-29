@@ -1355,7 +1355,6 @@ dependencies = [
  "libc",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
- "parrot-workflow-core",
  "serde",
  "serde_json",
  "sha2",
@@ -1452,17 +1451,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
-]
-
-[[package]]
-name = "parrot-workflow-core"
-version = "0.1.1"
-dependencies = [
- "async-trait",
- "parrot-orchestration-core",
- "serde",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

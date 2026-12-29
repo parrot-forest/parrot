@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Test each consumer independently so Cargo feature unification cannot
+# conceal an application dependency. Test harnesses may use Workflow.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check_tree() {
+    local consumer=$1 packages edges=normal
+    shift
+    # Only the MCP fixture consumes Durable exclusively from its tests.
+    if [[ $consumer == mcp ]]; then
+        edges=normal,dev
+    fi
+    packages=$(cargo tree --locked --edges "$edges" --prefix none "$@" | awk '{print $1}' | sort -u)
+    printf '%s\n' "$consumer"
+    grep '^parrot' <<<"$packages"
+    grep -qx 'parrot-orchestration-durable' <<<"$packages"
+    if grep -q '^parrot-workflow' <<<"$packages"; then
+        echo "Workflow leaked into $consumer" >&2
+        exit 1
+    fi
+    if [[ $consumer == durable ]]; then
+        if grep '^parrot' <<<"$packages" | grep -Ev '^parrot-orchestration-(core|runtime|durable)$'; then
+            echo "Unexpected Parrot crate in standalone Durable" >&2
+            exit 1
+        fi
+    fi
+}
+
+check_tree durable -p parrot-orchestration-durable --no-default-features
+check_tree scheme -p parrot-orchestration-scheme-adapter --features durable-service
+for consumer in actor fsm-process mcp; do
+    check_tree "$consumer" --manifest-path "integration/parrot-$consumer-orchestration/Cargo.toml"
+done
