@@ -17,10 +17,14 @@ import tempfile
 import threading
 import time
 
-from ray._private.services import psutil
 from run_integration import APP, REPO, Suite, require, until
 sys.path.insert(0, str(REPO / "crates/parrot-app/tests"))
-from run_gateway_ownership import bind_endpoint, probe_retired_listeners, verify_port_probe
+
+
+def verify_port_probe(root):
+    # Resolve the process observer only after validating the command line.
+    import run_gateway_ownership
+    return run_gateway_ownership.verify_port_probe(root)
 
 
 class Host:
@@ -42,6 +46,7 @@ class Host:
         self.thread.join(5)
 
     def observe(self):
+        from run_gateway_ownership import psutil
         next_ports = 0
         while not self.done.is_set():
             ports = time.monotonic() >= next_ports
@@ -77,6 +82,7 @@ class Host:
         return port
 
     def finish(self, signum=signal.SIGTERM, expected=0, ray=True):
+        from run_gateway_ownership import bind_endpoint, probe_retired_listeners, psutil
         if signum:
             self.process.child.send_signal(signum)
         code = self.process.child.wait(timeout=90)

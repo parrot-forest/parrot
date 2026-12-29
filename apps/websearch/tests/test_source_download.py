@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import io
 from pathlib import Path
+import re
 import tarfile
 import tempfile
 import tomllib
@@ -10,6 +11,16 @@ from source_download import verify_members
 
 
 class SourceVersion(unittest.TestCase):
+    def test_orchestration_embedded_files_are_in_source_offer(self):
+        root = Path(__file__).resolve().parents[3]
+        listing = root / "apps/websearch/source-files.txt"
+        files = {root / line.split(" ", 1)[1] for line in listing.read_text().splitlines()}
+        embedded = re.compile(r'include_(?:bytes|str)!\s*\(\s*"([^"]+)"')
+        for source in (root / "crates/parrot-orchestration").glob("*/src/**/*.rs"):
+            for name in embedded.findall(source.read_text()):
+                with self.subTest(source=source, name=name):
+                    self.assertIn((source.parent / name).resolve(), files)
+
     def test_workspace_test_targets_are_in_source_offer(self):
         # Cargo metadata can silently omit missing targets that cargo build
         # rejects when parsing the workspace in a downloaded source tree.

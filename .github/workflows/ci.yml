@@ -1752,6 +1752,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Check Websearch source list against the workspace before building
+        run: python3 apps/websearch/source_bundle.py --check
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -1818,7 +1820,6 @@ jobs:
           python3 apps/test_support/run_ray_job_output.py
       - name: Websearch build, launcher ownership and harness failure contracts
         run: |
-          python3 apps/websearch/source_bundle.py --check
           python3 -m unittest discover -s apps/websearch/tests -p 'test_*.py' -v
           python3 -O -m unittest discover -s apps/websearch/tests -p test_launcher.py -v
           python3 -O apps/websearch/tests/test_runner.py -v

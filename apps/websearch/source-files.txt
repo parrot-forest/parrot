@@ -384,6 +384,7 @@
 644 crates/parrot-app/src/planner.rs
 644 crates/parrot-app/src/test_support.rs
 644 crates/parrot-app/src/wiring.rs
+644 crates/parrot-app/tests/run_gateway_ownership.py
 644 crates/parrot-config/Cargo.toml
 644 crates/parrot-config/src/actor_acl.rs
 644 crates/parrot-config/src/directory.rs
@@ -489,6 +490,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/value.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-durable/sql/receipt_conflicts.sql
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/feed.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/lib.rs
@@ -507,6 +509,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/operation_receipts/authority.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/operation_receipts/http.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/operation_receipts/lookup.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/payment.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/production.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/receipt_http.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/retention.rs
@@ -535,7 +538,10 @@
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/effects.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/effects/tests.rs
+644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/lease_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/lib.rs
+644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/receipt_tests.rs
+644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/scope_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/managed.rs

@@ -19,7 +19,7 @@ class RunnerContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "websearch"
             result = subprocess.run(
-                [sys.executable, str(script), "--binary", str(missing)],
+                [sys.executable, "-S", str(script), "--binary", str(missing)],
                 capture_output=True,
                 text=True,
                 timeout=30,

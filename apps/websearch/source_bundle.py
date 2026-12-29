@@ -29,6 +29,8 @@ PATHS = [
     "apps/crawler-lab/core", "apps/crawler-lab/dylib",
     "tools/federation-lab", "tools/parrot-obs",
     "crates/parrot-remote/tests/raft_callback_fork.rs", "crates/parrot-api-consumer-tests/tests",
+    "crates/parrot-app/tests/run_gateway_ownership.py",
+    "crates/parrot-orchestration/parrot-orchestration-durable/sql/receipt_conflicts.sql",
     "crates/parrot-wasm/wit", "crates/parrot-api-derive-tests/tests/attribute_contracts.md",
     "crates/parrot-node/builtin_app.toml",
 ]
