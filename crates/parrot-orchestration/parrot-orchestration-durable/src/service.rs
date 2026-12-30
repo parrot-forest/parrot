@@ -372,6 +372,47 @@ where
             reason: format!("durable service returned unexpected {expected} response"),
         }
     }
+
+    fn live_lease(lease: &Lease, key: &str, owner: &str) -> bool {
+        !owner.trim().is_empty()
+            && !key.trim().is_empty()
+            && lease.key == key
+            && lease.owner == owner
+            && lease.fencing_token > 0
+            && lease.expires_unix_ms > crate::now_unix_ms()
+    }
+
+    fn live_idempotency(lease: &IdempotencyLease, key: &str) -> bool {
+        !key.trim().is_empty()
+            && lease.key == key
+            && !lease.token.trim().is_empty()
+            && lease.expires_unix_ms > crate::now_unix_ms()
+    }
+
+    fn valid_timer_batch(&self, claims: &[TimerClaim], owner: &str, cutoff: u64) -> bool {
+        let mut timers = std::collections::HashSet::with_capacity(claims.len());
+        let mut receipts = std::collections::HashSet::with_capacity(claims.len());
+        let mut earliest = u64::MAX;
+        for claim in claims {
+            let timer = &claim.timer;
+            if owner.trim().is_empty()
+                || claim.owner != owner
+                || claim.claim_id.trim().is_empty()
+                || claim.fencing_token == 0
+                || timer.run_id.trim().is_empty()
+                || timer.timer_id.trim().is_empty()
+                || (!self.namespace.run_id.is_empty() && timer.run_id != self.namespace.run_id)
+                || timer.due_unix_ms > cutoff
+                || !timers.insert(&timer.timer_id)
+                || !receipts.insert(&claim.claim_id)
+            {
+                return false;
+            }
+            earliest = earliest.min(claim.expires_unix_ms);
+        }
+        // No member of the batch may expire while its siblings are validated.
+        earliest > crate::now_unix_ms()
+    }
 }
 
 #[async_trait]
@@ -692,7 +733,12 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::IdempotencyLease(lease)) => Ok(lease),
+            (_, DurableServiceValue::IdempotencyLease(None)) => Ok(None),
+            (_, DurableServiceValue::IdempotencyLease(Some(lease)))
+                if Self::live_idempotency(&lease, key) =>
+            {
+                Ok(Some(lease))
+            }
             (id, _) => Err(Self::wrong_value(id, "idempotency claim lease")),
         }
     }
@@ -726,7 +772,11 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::IdempotencyLease(Some(lease))) => Ok(lease),
+            (_, DurableServiceValue::IdempotencyLease(Some(next)))
+                if Self::live_idempotency(&next, &lease.key) && next.token == lease.token =>
+            {
+                Ok(next)
+            }
             (_, DurableServiceValue::IdempotencyLease(None)) => Err(DurableError::Fenced),
             (id, _) => Err(Self::wrong_value(id, "idempotency renew lease")),
         }
@@ -789,9 +839,13 @@ where
             .await?
         {
             (_, DurableServiceValue::Lease(lease))
-                if lease.owner == owner
-                    && !lease.key.trim().is_empty()
-                    && lease.fencing_token > 0 =>
+                if !run_id.trim().is_empty()
+                    && (self.namespace.run_id.is_empty() || self.namespace.run_id == run_id)
+                    && Self::live_lease(
+                        &lease,
+                        &format!("{}{run_id}", crate::RUN_LEASE_PREFIX),
+                        owner,
+                    ) =>
             {
                 Ok(lease)
             }
@@ -820,14 +874,19 @@ where
     ) -> Result<Lease, DurableError> {
         match self
             .request(DurableServiceOperation::LeaseAcquire {
-                key,
-                owner,
+                key: key.clone(),
+                owner: owner.clone(),
                 now_unix_ms,
                 ttl_ms,
             })
             .await?
         {
-            (_, DurableServiceValue::Lease(lease)) => Ok(lease),
+            (_, DurableServiceValue::Lease(lease))
+                if !key.starts_with(crate::RUN_LEASE_PREFIX)
+                    && Self::live_lease(&lease, &key, &owner) =>
+            {
+                Ok(lease)
+            }
             (id, _) => Err(Self::wrong_value(id, "lease acquire")),
         }
     }
@@ -850,7 +909,11 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::Lease(lease)) => Ok(lease),
+            (_, DurableServiceValue::Lease(lease))
+                if Self::live_lease(&lease, key, owner) && lease.fencing_token == fencing_token =>
+            {
+                Ok(lease)
+            }
             (id, _) => Err(Self::wrong_value(id, "lease renew")),
         }
     }
@@ -891,12 +954,16 @@ where
         match self
             .request(DurableServiceOperation::TimerClaimDue {
                 now_unix_ms,
-                owner,
+                owner: owner.clone(),
                 ttl_ms,
             })
             .await?
         {
-            (_, DurableServiceValue::TimerClaims(claims)) => Ok(claims),
+            (_, DurableServiceValue::TimerClaims(claims))
+                if self.valid_timer_batch(&claims, &owner, now_unix_ms) =>
+            {
+                Ok(claims)
+            }
             (id, _) => Err(Self::wrong_value(id, "timer claim")),
         }
     }

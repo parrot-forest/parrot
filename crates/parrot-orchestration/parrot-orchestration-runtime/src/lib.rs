@@ -2393,36 +2393,21 @@ pub trait TimerStore: Send + Sync {
     #[deprecated(note = "use claim_due followed by ack or nack")]
     async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError>;
     /// The supplied time selects due timers. The store clock governs leases.
+    /// Never derive a claim from destructive reads: a crash before acknowledgement
+    /// must leave the timer recoverable by another worker.
     async fn claim_due(
         &self,
-        cutoff: u64,
-        owner: String,
-        ttl_ms: u64,
+        _cutoff: u64,
+        _owner: String,
+        _ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
-        // The default is a compatibility fallback for external stores. Native
-        // implementations should override this method so a crash does not
-        // lose a due timer between read and acknowledgement.
-        let expires_unix_ms = TimerClaim::expiration(&owner, ttl_ms, now_unix_ms())?;
-        #[allow(deprecated)]
-        let timers = self.due(cutoff).await?;
-        Ok(timers
-            .into_iter()
-            .map(|timer| TimerClaim {
-                claim_id: format!("{}:{owner}", timer.timer_id),
-                timer,
-                owner: owner.clone(),
-                expires_unix_ms,
-                fencing_token: unique_timer_nonce() as u64,
-            })
-            .collect())
+        Err(DurableError::Store("timer claims are not supported".into()))
     }
     async fn ack(&self, _claim: &TimerClaim) -> Result<(), DurableError> {
-        Ok(())
+        Err(DurableError::Fenced)
     }
-    async fn nack(&self, claim: &TimerClaim, retry_at_unix_ms: u64) -> Result<(), DurableError> {
-        let mut timer = claim.timer.clone();
-        timer.due_unix_ms = retry_at_unix_ms;
-        self.schedule(timer).await
+    async fn nack(&self, _claim: &TimerClaim, _retry_at_unix_ms: u64) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
     }
 }
 
