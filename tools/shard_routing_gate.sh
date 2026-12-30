@@ -41,7 +41,7 @@ reject() {
     fi
 }
 sql -c 'SHOW server_version'
-for migration in deploy/postgres-shards/00{1,2,3,4,5}_*.sql; do
+for migration in deploy/postgres-shards/00{1,2,3,4,5,6}_*.sql; do
     sql -f "$migration"
 done
 old="00000000-0000-4000-8000-000000000001"
@@ -199,3 +199,78 @@ check "$lookup('tenant','app','family','entity','issuer','expired')" "3|Expired"
 check "$claim($current,'entity',60000)" ""
 reject "$finish" 55000
 printf 'PASS restored snapshot, terminal receipts and committed queue watermarks\n'
+
+one="11111111-0000-4000-8000-000000000001"
+two="11111111-0000-4000-8000-000000000002"
+effects="ARRAY[('$one','alpha','A'),('$two','beta','B')]::parrot_shard.effect_input[]"
+stage="SELECT parrot_shard.stage_effects($current,'entity',4,1,2,'state3',$effects"
+read_effect="SELECT id,epoch,outcome,destination,convert_from(body,'UTF8') FROM parrot_shard.claim_effect"
+ack="SELECT parrot_shard.ack_effect"
+reconcile="SELECT parrot_shard.reconcile_effect"
+effect_operation="$lookup('tenant','app','family','entity','issuer','effects')"
+check "$accept($current,'entity','issuer','effects','x',$deadline,2,12)" "4|Pending||t"
+check "$claim($current,'entity',60000)" "4|Claimed|1|2"
+reject "$stage,1,11)" 22023
+reject "$stage,2,10)" 53000
+check "SELECT count(*) FROM parrot_shard.effect_outbox" 0
+check "BEGIN; $stage,2,11); ROLLBACK" 3
+check "$effect_operation" "4|Claimed"
+check "SELECT count(*) FROM parrot_shard.effect_outbox" 0
+check "$stage,2,11)" 3
+check "$effect_operation" "4|AwaitingEffect"
+reject "$stage,2,11)" 55000
+check "$claim($current,'entity',60000)" ""
+check "$read_effect($current,'entity',60000)" "$one|1|Sending|alpha|A"
+check "$read_effect($current,'entity',60000)" ""
+reject "$ack($current,'entity','$two',1,'out-of-order')" 55000
+reject "$ack($current,'entity','$one',2,'wrong-epoch')" 55000
+check "$ack($current,'entity','$one',1,'receipt-1')" "AwaitingEffect"
+reject "$ack($current,'entity','$one',1,'replay')" 55000
+check "$effect_operation" "4|AwaitingEffect"
+printf 'PASS atomic outbox batch, quotas, serial delivery and stale acknowledgements\n'
+check "$read_effect($current,'entity',1)" "$two|1|Sending|beta|B"
+pg_ctl -D "$data" -m immediate -w stop >/dev/null
+start_cluster
+reject "$ack($current,'entity','$two',1,'late')" 55000
+check "$read_effect($current,'entity',60000)" "$two|1|Unknown||"
+check "$read_effect($current,'entity',60000)" "$two|1|Unknown||"
+check "$effect_operation" "4|Unknown"
+check "$claim($current,'entity',60000)" ""
+sql -c 'GRANT EXECUTE ON FUNCTION parrot_shard.ack_effect(parrot_shard.route_proof,bytea,uuid,bigint,bytea) TO app_reader'
+reject "SET ROLE app_reader; $reconcile($current,'entity','$two',1,'receipt-2')" 42501
+reject "SET ROLE app_reader; $ack($current,'entity','$two',1,'receipt-2')" 55000
+reject "$reconcile($current,'entity','$two',1,'')" 22023
+reject "$reconcile($current,'entity','$two',2,'wrong')" 55000
+check "$reconcile($current,'entity','$two',1,'receipt-2')" "Completed"
+reject "$reconcile($current,'entity','$two',1,'replay')" 55000
+check "$read_effect($current,'entity',60000)" ""
+check "$effect_operation" "4|Completed"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "3|4|0"
+check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed' AND receipt IS NOT NULL" 2
+printf 'PASS lost ACK, unknown preservation, reconciliation role and final receipts\n'
+for seq in 5 6; do
+    first="11111111-0000-4000-8000-0000000000${seq}1"
+    second="11111111-0000-4000-8000-0000000000${seq}2"
+    batch="ARRAY[('$first','alpha','A'),('$second','beta','B')]::parrot_shard.effect_input[]"
+    rev=$((seq-2))
+    check "$accept($current,'entity','issuer','expire-$seq','x',$deadline,2,12)" "$seq|Pending||t"
+    check "$claim($current,'entity',60000)" "$seq|Claimed|1|$rev"
+    check "SELECT parrot_shard.stage_effects($current,'entity',$seq,1,$rev,'intent',$batch,2,11)" "$((rev+1))"
+    expected=Expired
+    pending="$first"
+    if [[ "$seq" == 6 ]]; then
+        check "$read_effect($current,'entity',60000)" "$first|1|Sending|alpha|A"
+        check "$ack($current,'entity','$first',1,'ack')" "AwaitingEffect"
+        expected=Partial
+        pending="$second"
+    fi
+    # Only the test database owner can advance this deadline deterministically.
+    sql -c "UPDATE parrot_shard.entity_inbox SET expires_at=clock_timestamp() WHERE seq=$seq"
+    check "$read_effect($current,'entity',60000)" "$pending|0|$expected||"
+    check "$lookup('tenant','app','family','entity','issuer','expire-$seq')" "$seq|$expected"
+    check "$read_effect($current,'entity',60000)" ""
+    check "SELECT through_seq,queued_bytes FROM parrot_shard.entity_state" "$seq|0"
+done
+check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Skipped'" 3
+check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed'" 3
+printf 'PASS expiry before dispatch, partial effects and skipped unsent rows\n'
