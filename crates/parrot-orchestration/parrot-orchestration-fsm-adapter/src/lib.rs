@@ -633,13 +633,45 @@ impl DurableFsmBackend {
         lease.key == key && !lease.token.trim().is_empty() && lease.expires_unix_ms > now_unix_ms()
     }
 
+    // A renewal request may ask for a longer lifetime than it currently
+    // owns. Its reply must arrive before the *old* grant runs out.
+    fn store_deadline(&self, lease: &IdempotencyLease) -> u64 {
+        self.lease_ttl_ms.map_or(lease.expires_unix_ms, |ttl| {
+            lease.expires_unix_ms.min(now_unix_ms().saturating_add(ttl))
+        })
+    }
+
+    async fn write_claim(&self, lease: &IdempotencyLease, value: RunResult) -> bool {
+        matches!(
+            within_deadline(
+                Some(self.store_deadline(lease)),
+                self.idempotency.put_lease(lease, value)
+            )
+            .await,
+            Some(Ok(()))
+        )
+    }
+
+    async fn release_claim(&self, lease: &IdempotencyLease) {
+        let _ = within_deadline(
+            Some(self.store_deadline(lease)),
+            self.idempotency.release_lease(lease),
+        )
+        .await;
+    }
+
     async fn confirm_lease(&self, lease: &mut IdempotencyLease) -> Result<(), DurableError> {
         let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
         if remaining == 0 {
             return Err(DurableError::Fenced);
         }
         let ttl = self.lease_ttl_ms.unwrap_or(remaining);
-        let confirmed = self.idempotency.renew_lease(lease, ttl).await?;
+        let confirmed = within_deadline(
+            Some(self.store_deadline(lease)),
+            self.idempotency.renew_lease(lease, ttl),
+        )
+        .await
+        .ok_or(DurableError::Fenced)??;
         if confirmed.token != lease.token || !Self::live_claim(&confirmed, &lease.key) {
             return Err(DurableError::Fenced);
         }
@@ -660,21 +692,27 @@ impl DurableFsmBackend {
         if dispatch_deadline.is_some_and(|deadline| deadline <= now_unix_ms()) {
             return Err(DurableError::Fenced);
         }
-        if self.lease_ttl_ms.is_none() {
-            return Ok(call.await);
-        }
-        let renew = async {
-            loop {
-                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
-                tokio::time::sleep(Duration::from_millis((remaining / 2).max(1))).await;
-                if let Err(error) = self.confirm_lease(lease).await {
-                    return error;
+        let Some(ttl) = self.lease_ttl_ms else {
+            return within_deadline(Some(lease.expires_unix_ms), call)
+                .await
+                .ok_or(DurableError::Fenced);
+        };
+        tokio::pin!(call);
+        loop {
+            let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+            if remaining == 0 {
+                return Err(DurableError::Fenced);
+            }
+            let delay = (remaining.min(ttl) / 2).max(1);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {
+                    self.confirm_lease(lease).await?;
+                }
+                result = &mut call => {
+                    return (now_unix_ms() < lease.expires_unix_ms).then_some(result).ok_or(DurableError::Fenced);
                 }
             }
-        };
-        tokio::select! {
-            result = call => Ok(result),
-            error = renew => Err(error),
         }
     }
 
@@ -698,12 +736,13 @@ impl DurableFsmBackend {
         if dispatch_deadline.is_some_and(|end| end <= now_unix_ms()) {
             return Ok(Self::unknown(request, "FSM deadline elapsed before commit"));
         }
-        match self.idempotency.put_lease(lease, result).await {
-            Ok(()) => Ok(response),
-            Err(_) => Ok(Self::unknown(
+        if self.write_claim(lease, result).await {
+            Ok(response)
+        } else {
+            Ok(Self::unknown(
                 request,
                 "FSM terminal write could not be confirmed",
-            )),
+            ))
         }
     }
 
@@ -780,9 +819,7 @@ impl DurableFsmBackend {
                 else {
                     return Ok(None);
                 };
-                if !Self::live_claim(&lease, &guard)
-                    || self.idempotency.put_lease(&lease, marker).await.is_err()
-                {
+                if !Self::live_claim(&lease, &guard) || !self.write_claim(&lease, marker).await {
                     return Ok(None);
                 }
             }
@@ -901,7 +938,7 @@ impl DurableFsmBackend {
                 "FSM dispatch requires fenced idempotency leases".into(),
             ));
         }
-        Ok(self.idempotency.put_lease(&lease, intent).await.is_ok())
+        Ok(self.write_claim(&lease, intent).await)
     }
 
     fn decode_response(result: RunResult) -> Option<FsmResponse> {
@@ -1008,7 +1045,7 @@ impl DurableFsmBackend {
             Ok(other) => {
                 // Reconciliation only reads the ledger. An inconclusive lookup
                 // can safely release its own lease for the next pass.
-                let _ = self.idempotency.release_lease(&lease).await;
+                self.release_claim(&lease).await;
                 other?;
                 Ok(Self::unknown(request, "no matching terminal FSM result"))
             }
@@ -1136,10 +1173,21 @@ impl DurableFsmBackend {
         if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
             return Ok(Self::unknown(request, "FSM dispatch deadline elapsed"));
         }
-        match self.record_dispatch(request, &key).await {
-            Ok(true) => {}
-            other => {
-                let _ = self.idempotency.release_lease(&lease).await;
+        match within_deadline(
+            Some(self.store_deadline(&lease)),
+            self.record_dispatch(request, &key),
+        )
+        .await
+        {
+            Some(Ok(true)) => {}
+            None => {
+                return Ok(Self::unknown(
+                    request,
+                    "FSM dispatch intent could not be confirmed",
+                ))
+            }
+            Some(other) => {
+                self.release_claim(&lease).await;
                 other?;
                 return Ok(Self::unknown(
                     request,
@@ -1160,7 +1208,7 @@ impl DurableFsmBackend {
             }
             Err(_) => Ok(Self::unknown(request, "FSM execution lost its lease")),
             Ok(Err(error)) => {
-                let _ = self.idempotency.release_lease(&lease).await;
+                self.release_claim(&lease).await;
                 Err(error)
             }
             Ok(Ok(response)) => {

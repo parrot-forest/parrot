@@ -46,6 +46,9 @@ impl FsmBackend for Probe {
 #[derive(Clone, Copy)]
 enum Handoff {
     HoldConfirmation,
+    HoldNextRenewal,
+    HoldRelease,
+    LostIntentAck,
     LateFinalRenewal,
     LostTerminalAck,
     AfterIntent,
@@ -116,6 +119,9 @@ impl IdempotencyStore for HandoffStore {
         result: RunResult,
     ) -> Result<(), DurableError> {
         self.inner.put_lease(lease, result).await?;
+        if matches!(self.phase, Handoff::LostIntentAck) && lease.key.starts_with("fsm-intent:") {
+            std::future::pending::<()>().await;
+        }
         if matches!(self.phase, Handoff::LostTerminalAck) && !lease.key.starts_with("fsm-intent:") {
             std::future::pending::<()>().await;
         }
@@ -130,8 +136,12 @@ impl IdempotencyStore for HandoffStore {
         lease: &IdempotencyLease,
         ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
-        if self.first_ttl.set(ttl_ms).is_err() && matches!(self.phase, Handoff::LateFinalRenewal) {
-            std::thread::sleep(Duration::from_millis(180));
+        if self.first_ttl.set(ttl_ms).is_err() {
+            match self.phase {
+                Handoff::LateFinalRenewal => std::thread::sleep(Duration::from_millis(180)),
+                Handoff::HoldNextRenewal => std::future::pending::<()>().await,
+                _ => {}
+            }
         }
         if matches!(self.phase, Handoff::HoldConfirmation) {
             std::future::pending::<()>().await;
@@ -148,6 +158,9 @@ impl IdempotencyStore for HandoffStore {
     }
 
     async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+        if matches!(self.phase, Handoff::HoldRelease) {
+            std::future::pending::<()>().await;
+        }
         self.inner.release_lease(lease).await
     }
 }
@@ -223,6 +236,108 @@ async fn dispatch_deadline_discards_synchronous_late_receipt() {
 
 fn stalled_backend() -> Arc<dyn FsmBackend> {
     Arc::new(FnFsmBackend::new(|_: FsmRequest| std::future::pending()))
+}
+
+const SHORT_LEASE: u64 = 160;
+
+fn short_store(phase: Handoff) -> Arc<HandoffStore> {
+    let mut store = HandoffStore::new(phase);
+    store.inner = store.inner.with_lease_ttl_ms(SHORT_LEASE);
+    Arc::new(store)
+}
+
+async fn dispatch_without_deadline(
+    phase: Handoff,
+    heartbeat: bool,
+    stall: bool,
+    expected_calls: usize,
+) {
+    let store = short_store(phase);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let inner = FnFsmBackend::new(move |req: FsmRequest| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if stall {
+                return std::future::pending().await;
+            }
+            let mut receipt = DurableFsmBackend::unknown(&req, "confirmed");
+            receipt.unknown = false;
+            Ok(receipt)
+        }
+    });
+    let mut backend = DurableFsmBackend::new(Arc::new(inner), store, "decision");
+    if heartbeat {
+        backend = backend.with_lease_ttl_ms(SHORT_LEASE);
+    }
+    let req = request();
+    let result = tokio::time::timeout(Duration::from_secs(2), backend.execute(req.clone()))
+        .await
+        .expect("operation exceeded the live lease")
+        .unwrap();
+    assert!(result.unknown);
+    assert_eq!(result.operation_id.as_ref(), Some(&req.idempotency_key));
+    assert!(backend.admitted(&req, &backend.key(&req)).await.unwrap());
+    let committed = matches!(phase, Handoff::LostTerminalAck);
+    assert_eq!(
+        backend.lookup_terminal(&req).await.unwrap().is_some(),
+        committed
+    );
+    let replay = tokio::time::timeout(Duration::from_secs(2), backend.execute(req))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.unknown, !committed);
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_first_confirmation() {
+    dispatch_without_deadline(Handoff::HoldConfirmation, false, false, 0).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_one_shot_dispatch() {
+    dispatch_without_deadline(Handoff::NoTransfer, false, true, 1).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_blocked_heartbeat() {
+    dispatch_without_deadline(Handoff::HoldNextRenewal, true, true, 1).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_last_confirmation() {
+    dispatch_without_deadline(Handoff::HoldNextRenewal, true, false, 1).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_terminal_reply_lost() {
+    dispatch_without_deadline(Handoff::LostTerminalAck, true, false, 1).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_dispatch_intent_reply_lost() {
+    dispatch_without_deadline(Handoff::LostIntentAck, true, false, 0).await;
+}
+
+#[tokio_orchestration::test]
+async fn lease_bound_recovery_release() {
+    let probe = Arc::new(Probe::default());
+    let backend =
+        DurableFsmBackend::new(probe.clone(), short_store(Handoff::HoldRelease), "decision");
+    let req = request();
+    assert!(backend
+        .record_dispatch(&req, &backend.key(&req))
+        .await
+        .unwrap());
+    let result = tokio::time::timeout(Duration::from_secs(2), backend.reconcile(&req))
+        .await
+        .expect("inconclusive recovery blocked in cleanup")
+        .unwrap();
+    assert!(result.unknown);
+    assert_eq!(probe.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.executions.load(Ordering::SeqCst), 0);
 }
 
 async fn terminal_deadline(phase: Handoff, committed: bool) {
