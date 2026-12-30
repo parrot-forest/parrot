@@ -59,6 +59,30 @@ The installation receipt records the target, profile and executable digests.
 No package is uploaded. Downloads from the public registry, native plugin
 unload and release signing require separate checks.
 
+## Packaged PostgreSQL scenarios
+
+For a publishable rehearsal, set `PARROT_ORCHESTRATION_DATABASE_URL` to an
+isolated, disposable PostgreSQL 17 database. The tests create tables and write
+test data. Start with a fresh output directory and run the following command.
+
+```sh
+python3 -B scripts/check_release_archives.py --release-install --postgres-contracts --output-dir /tmp/parrot-release
+```
+
+The database flag adds two exact selections to the six default consumer runs.
+The Scheme fixture resumes an approval with a new pool and VM. The MCP fixture
+checks four Provider settlement paths using a mock provider and real SQL.
+Both use the same offline registry, exported sources and frozen consumer
+locks as the default run. Cargo's `--offline` setting still allows the tests
+to reach the configured database. Keep the `postgres` entries in
+`orchestration.json` together with the `orchestration-locks/*.postgres`
+transcripts. The verifier checks names, counts, feature, lock and transcript
+digests before publication. The evidence inherits the trust of the CI runner.
+
+Local runs without the flag can perform read-only preflight. They lack the
+PostgreSQL evidence required by the publish step. The database URL is needed
+only for the rehearsal.
+
 ## Read-only registry preflight
 
 After the rehearsal, run this command at the same commit. It requires network

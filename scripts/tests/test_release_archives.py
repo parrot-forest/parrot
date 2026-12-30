@@ -76,6 +76,58 @@ class OrchestrationArchiveTests(unittest.TestCase):
                 cargo.return_value.stdout = ''.join(f'test {n} ... ok\n' for n in names)
                 scenarios.run(topic)
 
+    def test_packaged_database_scenarios_use_frozen_staged_consumers(self):
+        root = Path('staged')
+        env = dict(CARGO_NET_OFFLINE='true', PARROT_ORCHESTRATION_DATABASE_URL='isolated')
+        for topic, (case, *names) in scenarios.POSTGRES_SCENARIOS.items():
+            output = ''.join(f'test {name} ... ok\n' for name in names)
+            with patch.object(subprocess, 'run') as cargo, patch('sys.stdout', io.StringIO()):
+                cargo.return_value = subprocess.CompletedProcess([], 0, stdout=output)
+                self.assertEqual(scenarios.run(topic, staged_root=root, env=env), output)
+                args = cargo.call_args.args[0]
+                self.assertEqual(cargo.call_args.kwargs['cwd'], root)
+                self.assertEqual(cargo.call_args.kwargs['env'], env)
+                self.assertIn('--frozen', args)
+                self.assertEqual(args[args.index('--manifest-path') + 1],
+                                 f'integration/parrot-{case}-orchestration/Cargo.toml')
+                self.assertEqual(args[args.index('--features') + 1], 'postgres-contracts')
+                self.assertEqual(args[args.index('--exact') + 1:], names)
+
+    def test_database_rehearsal_requires_explicit_connection_before_packaging(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, 'run') as cargo:
+            destination = Path(tmp) / 'result'
+            with patch.dict(os.environ, PARROT_ORCHESTRATION_DATABASE_URL='  '):
+                with self.assertRaisesRegex(ValueError, 'PARROT_ORCHESTRATION_DATABASE_URL'):
+                    archives.verify(destination, True, postgres=True)
+            self.assertFalse(destination.exists())
+            cargo.assert_not_called()
+
+    def test_database_transcript_requires_all_exact_successes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            locks = Path(tmp)
+            for topic, (case, *names) in scenarios.POSTGRES_SCENARIOS.items():
+                (locks / f'{case}.lock').write_text(case)
+                path = locks / f'{topic}.postgres'
+                with self.assertRaises(ValueError):
+                    orchestration.postgres_record(topic, locks)
+                for results in (names, [], names[1:], names + names[:1], ['other::' + names[0], *names[1:]]):
+                    text = ''.join(f'test {n} ... ok\n' for n in results)
+                    summary = (f'test result: ok. {len(results)} passed; 0 failed; 0 ignored; '
+                               '0 measured; 12 filtered out;\n')
+                    path.write_text(text + summary)
+                    if results != names:
+                        with self.assertRaises(ValueError):
+                            orchestration.postgres_record(topic, locks)
+                        continue
+                    record = orchestration.postgres_record(topic, locks)
+                    self.assertEqual(record['tests'], sorted(names))
+                    self.assertEqual(record['lock'], registry.digest(locks / f'{case}.lock'))
+                    for bad in (text, text + summary * 2, text + 'test unexpected ... ignored\n'
+                                + summary.replace('0 ignored', '1 ignored')):
+                        path.write_text(bad)
+                        with self.assertRaises(ValueError):
+                            orchestration.postgres_record(topic, locks)
+
     def test_all_consumer_manifests_preserve_features_aliases_and_constraints(self):
         versions = archives.release_plan()
         self.assertEqual(len(orchestration.CASES), 6)
@@ -194,11 +246,32 @@ class OrchestrationArchiveTests(unittest.TestCase):
                                      listing=registry.digest(plan), tests=tests,
                                      ignored=0, ignored_tests=[])
 
-            def verify():
+            def verify(**extra):
                 (root / 'orchestration.json').write_text(json.dumps(
-                    dict(commit='current', records=records)))
+                    dict(commit='current', records=records, **extra)))
                 orchestration.verify_report(root, 'current', versions, hashes)
 
+            verify()
+            with self.assertRaisesRegex(ValueError, 'PostgreSQL'):
+                orchestration.verify_report(root, 'current', versions, hashes, require_postgres=True)
+            database = {}
+            for topic, (_, *names) in scenarios.POSTGRES_SCENARIOS.items():
+                path = locks / f'{topic}.postgres'
+                path.write_text(''.join(f'test {name} ... ok\n' for name in names)
+                                + f'test result: ok. {len(names)} passed; 0 failed; 0 ignored; '
+                                '0 measured; 9 filtered out;\n')
+                database[topic] = orchestration.postgres_record(topic, locks)
+            verify(postgres=database)
+            orchestration.verify_report(root, 'current', versions, hashes, require_postgres=True)
+            for value in (None, {}, dict(database, extra={}), {topic: database[topic]}):
+                with self.assertRaisesRegex(ValueError, 'PostgreSQL'):
+                    verify(postgres=value)
+            for field in ('lock', 'consumer', 'tests', 'transcript', 'feature'):
+                with patch.dict(database[topic], {field: 'wrong'}), self.assertRaises(ValueError):
+                    verify(postgres=database)
+            path.write_text(path.read_text() + '\n')
+            with self.assertRaisesRegex(ValueError, 'inconsistent PostgreSQL'):
+                verify(postgres=database)
             verify()
             with self.assertRaises(ValueError):
                 orchestration.verify_report(root, 'old', versions, hashes)
@@ -355,6 +428,10 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn('default: true', rehearsal)
         self.assertIn('scripts/check_release_archives.py', rehearsal)
         self.assertIn('scripts/check_release_archives.py --release-install', rehearsal)
+        self.assertIn('--release-install --postgres-contracts', rehearsal)
+        self.assertIn('image: postgres:17', rehearsal)
+        self.assertIn('PARROT_ORCHESTRATION_DATABASE_URL:', rehearsal)
+        self.assertNotIn('PARROT_ORCHESTRATION_DATABASE_URL', publish)
         self.assertNotIn('CARGO_REGISTRY_TOKEN', rehearsal)
         self.assertNotIn('scripts/publish_crates.py', rehearsal)
         self.assertIn("github.event.inputs.dry_run == 'false'", publish)
@@ -784,8 +861,10 @@ class RegistryTests(unittest.TestCase):
         with patch.object(release, 'registry_version') as lookup:
             with self.assertRaisesRegex(ValueError, 'consumer evidence'):
                 release.preflight(self.root)
+            self.assertFalse(self.consumers.call_args.kwargs['require_postgres'])
             with self.assertRaisesRegex(ValueError, 'consumer evidence'):
                 release.publish(self.root, self.root / 'native')
+            self.assertTrue(self.consumers.call_args.kwargs['require_postgres'])
             lookup.assert_not_called()
         self.run_cargo.assert_not_called()
 

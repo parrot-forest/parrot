@@ -19,6 +19,20 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: parrot
+          POSTGRES_PASSWORD: parrot
+          POSTGRES_DB: orchestration
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U parrot -d orchestration"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,11 +70,12 @@ jobs:
       - name: Test the release plan and rejection paths
         run: python3 -B -m unittest discover -s scripts/tests -p test_release_archives.py -v
 
-      - name: Build archives and test optimized binaries from the offline registry
+      - name: Test packaged consumers with PostgreSQL and install optimized binaries
         env:
+          PARROT_ORCHESTRATION_DATABASE_URL: postgres://parrot:parrot@127.0.0.1:5432/orchestration
           CARGO_PROFILE_DEV_DEBUG: 0
           CARGO_INCREMENTAL: 0
-        run: python3 scripts/check_release_archives.py --release-install --output-dir "$RUNNER_TEMP/parrot-release"
+        run: python3 scripts/check_release_archives.py --release-install --postgres-contracts --output-dir "$RUNNER_TEMP/parrot-release"
 
       - name: Exercise external native consumers in Debug and Release against the release archives
         id: native_contracts

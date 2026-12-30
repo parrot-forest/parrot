@@ -264,12 +264,15 @@ def exercise_install(prefix, env):
     exercise_migration(prefix, clean)
 
 
-def verify(output, offline, optimized=False):
+def verify(output, offline, optimized=False, *, postgres=False):
+    env = dict(os.environ)
+    env.pop('CARGO_REGISTRY_TOKEN', None)
+    database_url = env.pop('PARROT_ORCHESTRATION_DATABASE_URL', '')
+    if postgres:
+        require(database_url.strip(), '--postgres-contracts requires PARROT_ORCHESTRATION_DATABASE_URL')
     versions = release_plan()
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    env = dict(os.environ)
-    env.pop('CARGO_REGISTRY_TOKEN', None)
     if offline:
         env['CARGO_NET_OFFLINE'] = 'true'
     with tempfile.TemporaryDirectory(prefix='parrot-archives-') as temp:
@@ -293,9 +296,11 @@ def verify(output, offline, optimized=False):
         cache = Path(env.get('CARGO_HOME', Path.home() / '.cargo')).resolve() / 'registry'
         stage(registry, target / 'package', versions, hashes, source / 'Cargo.lock', cache)
         clean = offline_environment(root, registry, env, root / 'consumer-target')
-        consumers = exercise_orchestration(ROOT, root, provenance['commit'], versions, hashes, clean, output)
+        consumers = exercise_orchestration(
+            ROOT, root, provenance['commit'], versions, hashes, clean, output,
+            database_url=database_url if postgres else None)
         (output / 'orchestration.json').write_text(json.dumps(consumers, indent=2, sort_keys=True) + '\n')
-        verify_report(output, provenance['commit'], versions, hashes)
+        verify_report(output, provenance['commit'], versions, hashes, require_postgres=postgres)
         vendor = [p.name for name, p in folders.items() if MANIFESTS[name].startswith('vendor/')]
         members = [p.name for p in folders.values() if p.name not in vendor]
         workspace = ['[workspace]', 'resolver = "2"', 'members = ' + json.dumps(members),
@@ -334,10 +339,14 @@ if __name__ == '__main__':
     action.add_argument('--output-dir', type=Path)
     action.add_argument('--refresh-lock', action='store_true')
     parser.add_argument('--offline', action='store_true')
+    parser.add_argument('--postgres-contracts', action='store_true',
+                        help='exercise database scenarios against an isolated PostgreSQL instance')
     parser.add_argument('--release-install', action='store_true',
                         help='install and exercise optimized registry binaries')
     args = parser.parse_args()
     if args.refresh_lock:
+        if args.postgres_contracts:
+            parser.error('--postgres-contracts requires --output-dir')
         env = dict(os.environ)
         env.pop('CARGO_REGISTRY_TOKEN', None)
         if args.offline:
@@ -345,4 +354,4 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as temp:
             prepare_source(Path(temp) / 'source', env, refresh=True)
     else:
-        verify(args.output_dir, args.offline, args.release_install)
+        verify(args.output_dir, args.offline, args.release_install, postgres=args.postgres_contracts)

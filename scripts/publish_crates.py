@@ -65,7 +65,7 @@ def published(name, version, checksum):
 
 
 @contextmanager
-def verified_archives(verified):
+def verified_archives(verified, *, require_postgres=False):
     versions = release_plan()
     hashes = json.loads((verified / 'checksums.json').read_bytes())
     require(set(hashes) == {f'{n}-{v}.crate' for n, v in versions.items()}, 'unexpected archive list')
@@ -80,7 +80,7 @@ def verified_archives(verified):
         expected = json.loads((verified / 'source.json').read_bytes())
         require(prepare_source(source, env) == expected, 'release commit or lockfile changed')
         verify_inventory(verified, versions, hashes, source)
-        verify_report(verified, expected['commit'], versions, hashes)
+        verify_report(verified, expected['commit'], versions, hashes, require_postgres=require_postgres)
         yield versions, hashes, source, env, expected
 
 
@@ -115,7 +115,7 @@ def preflight(verified):
 
 
 def publish(verified, native):
-    with verified_archives(verified) as (versions, hashes, source, env, _):
+    with verified_archives(verified, require_postgres=True) as (versions, hashes, source, env, _):
         verify_release(verified, native, versions, hashes)
         pending = []
         for name, version in versions.items():

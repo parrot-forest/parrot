@@ -169,7 +169,7 @@ SCENARIOS = {
 }
 
 
-# Database scenarios are run by the PostgreSQL job, outside the offline archive check.
+# The PostgreSQL job and the release rehearsal use the same exact test names.
 POSTGRES_SCENARIOS = {
     "scheme-approval-postgres": (
         "scheme-rust",
@@ -200,23 +200,27 @@ def verify_scenarios(consumer, passed):
         raise ValueError(f"{consumer}: missing or ambiguous release scenarios: {invalid}")
 
 
-def run(topic):
+def run(topic, *, staged_root=None, env=None):
     postgres = topic in POSTGRES_SCENARIOS
-    if postgres and not os.environ.get("PARROT_ORCHESTRATION_DATABASE_URL", "").strip():
+    if env is None:
+        env = os.environ
+    if postgres and not env.get("PARROT_ORCHESTRATION_DATABASE_URL", "").strip():
         raise ValueError(f"{topic} requires PARROT_ORCHESTRATION_DATABASE_URL")
     consumer, *names = (POSTGRES_SCENARIOS if postgres else SCENARIOS)[topic]
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[1] if staged_root is None else staged_root
     manifest = f"integration/parrot-{consumer}-orchestration/Cargo.toml"
-    args = ["cargo", "test", "--locked", "--manifest-path", manifest]
+    lock_mode = "--locked" if staged_root is None else "--frozen"
+    args = ["cargo", "test", lock_mode, "--manifest-path", manifest]
     if postgres:
         args.extend(["--features", "postgres-contracts"])
     args.extend(["--all-targets", "--no-fail-fast", "--color", "never", "--", "--exact", *names])
-    result = subprocess.run(args, cwd=root, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(args, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="", flush=True)
     result.check_returncode()
     passed = re.findall(r"^test ([\w:]+) \.\.\. ok$", result.stdout, re.MULTILINE)
     if sorted(passed) != sorted(names):
         raise ValueError(f"{topic}: expected {names}, observed {passed}")
+    return result.stdout
 
 
 def main():

@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tomllib
 
-from orchestration_scenarios import verify_scenarios
+from orchestration_scenarios import POSTGRES_SCENARIOS, run as run_scenario, verify_scenarios
 from release_registry import CRATES_IO, digest, is_local_release_member
 
 
@@ -78,17 +78,18 @@ def verify_lock(lock, package, required, versions, hashes):
     return selected
 
 
-def test_names(output, sentinel):
+def test_names(output, sentinel, *, filtered=False):
     names = re.findall(r"^test ([\w:]+) \.\.\. ok$", output, re.MULTILINE)
     ignored = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", output, re.MULTILINE)
     summaries = re.findall(
-        r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;",
+        r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; (\d+) filtered out;",
         output, re.MULTILINE,
     )
     if (not any(n.split("::")[-1] == sentinel for n in names)
             or len(summaries) != len(re.findall(r"^test result:", output, re.MULTILINE))
-            or sum(int(n) for n, _ in summaries) != len(names)
-            or sum(int(n) for _, n in summaries) != len(ignored)):
+            or (not filtered and any(int(n) for _, _, n in summaries))
+            or sum(int(n) for n, _, _ in summaries) != len(names)
+            or sum(int(n) for _, n, _ in summaries) != len(ignored)):
         raise ValueError(f"missing or incomplete fixture results for {sentinel}")
     return sorted(names), sorted(ignored)
 
@@ -112,7 +113,19 @@ def verify_tests(case, listing, record):
     verify_scenarios(case, tests)
 
 
-def verify_report(output, commit, versions, hashes):
+def postgres_record(topic, locks):
+    case, *expected = POSTGRES_SCENARIOS[topic]
+    transcript = locks / f"{topic}.postgres"
+    if not transcript.is_file():
+        raise ValueError(f"{topic}: missing PostgreSQL test output")
+    tests, ignored = test_names(transcript.read_text(), expected[0].split("::")[-1], filtered=True)
+    if ignored or tests != sorted(expected):
+        raise ValueError(f"{topic}: incomplete PostgreSQL results")
+    return dict(consumer=case, feature="postgres-contracts", tests=tests,
+                lock=digest(locks / f"{case}.lock"), transcript=digest(transcript))
+
+
+def verify_report(output, commit, versions, hashes, *, require_postgres=False):
     report = json.loads((output / "orchestration.json").read_text())
     records = report["records"]
     if report["commit"] != commit or records.keys() != CASES.keys():
@@ -127,9 +140,16 @@ def verify_report(output, commit, versions, hashes):
         if record["lock"] != digest(lock) or record["archives"] != selected:
             raise ValueError(f"{case}: consumer evidence differs from release")
         verify_tests(case, lock.with_suffix(".tests"), record)
+    if require_postgres or "postgres" in report:
+        postgres = report.get("postgres")
+        if not isinstance(postgres, dict) or postgres.keys() != POSTGRES_SCENARIOS.keys():
+            raise ValueError("incomplete PostgreSQL release evidence")
+        for topic in POSTGRES_SCENARIOS:
+            if postgres[topic] != postgres_record(topic, output / "orchestration-locks"):
+                raise ValueError(f"{topic}: inconsistent PostgreSQL release evidence")
 
 
-def exercise(repo, root, commit, versions, hashes, env, output):
+def exercise(repo, root, commit, versions, hashes, env, output, *, database_url=None):
     fixtures = {case: Path(f"integration/parrot-{case}-orchestration") for case in CASES}
     archive = root / "consumers.tar"
     subprocess.run(["git", "archive", "--format=tar", "--output", archive, commit, "--",
@@ -163,4 +183,16 @@ def exercise(repo, root, commit, versions, hashes, env, output):
                              tests=tests, ignored=len(ignored), ignored_tests=ignored)
         verify_tests(case, listing, records[case])
         print(f"Verified packaged {case}: {len(tests)} passed, {len(ignored)} ignored", flush=True)
-    return dict(commit=commit, records=records)
+    report = dict(commit=commit, records=records)
+    if database_url is not None:
+        report["postgres"] = {}
+        pg_env = dict(env, PARROT_ORCHESTRATION_DATABASE_URL=database_url)
+        for topic, (case, *_) in POSTGRES_SCENARIOS.items():
+            transcript = run_scenario(topic, staged_root=root, env=pg_env)
+            if digest(root / fixtures[case] / "Cargo.lock") != records[case]["lock"]:
+                raise ValueError(f"{topic}: staged consumer lock changed")
+            (locks / f"{topic}.postgres").write_text(transcript)
+            record = postgres_record(topic, locks)
+            report["postgres"][topic] = record
+            print(f"Verified packaged {topic}: {len(record['tests'])} passed", flush=True)
+    return report
