@@ -56,8 +56,8 @@ use parrot_workflow_core::compensation::{
 use parrot_workflow_core::{
     activity::ActivityKey, CompensationEntry, CompensationRegistration, CompensationRunRecord,
     CompensationStack, CompensationStateStore, ExternalEvent, ExternalEventClaim,
-    ExternalEventInbox, HumanTaskDecision, HumanTaskRecord, HumanTaskStatus, HumanTaskStore,
-    SubflowRecord, SubflowStatus, SubflowStore,
+    ExternalEventInbox, HumanTaskDecision, HumanTaskRecord, HumanTaskStore, SubflowRecord,
+    SubflowStatus, SubflowStore,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
@@ -2542,7 +2542,9 @@ mod tests {
     use parrot_orchestration_core::{OrchestrationEvent, OrchestrationValue, RunState};
     use parrot_orchestration_runtime::{CheckpointStatus, EventStore, OutboxStore, RunCheckpoint};
     #[cfg(feature = "workflow")]
-    use parrot_workflow_core::{CompensationRunStatus, SubflowCompletionCommand, SubflowStatus};
+    use parrot_workflow_core::{
+        CompensationRunStatus, HumanTaskStatus, SubflowCompletionCommand, SubflowStatus,
+    };
     use tempfile::tempdir;
 
     #[test]

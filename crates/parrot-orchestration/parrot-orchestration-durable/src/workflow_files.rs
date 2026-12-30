@@ -7,6 +7,17 @@ const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 struct WorkflowBinding(Option<DurableNamespace>);
 
 impl WorkflowBinding {
+    fn tenant(&self, tenant: &str) -> Result<(), String> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|scope| scope.tenant_id != tenant || tenant.trim().is_empty())
+        {
+            return Err("workflow tenant mismatch".into());
+        }
+        Ok(())
+    }
+
     fn run(&self, run: &str) -> Result<(), String> {
         if let Some(scope) = &self.0 {
             parrot_orchestration_runtime::feed::check_scope(scope, run)
@@ -138,6 +149,7 @@ impl CompensationStateStore for FileCompensationStateStore {
 #[derive(Clone)]
 pub struct FileExternalEventInbox {
     pub(super) store: FileStore,
+    binding: WorkflowBinding,
     claim_ttl_ms: u64,
     bind_checkpoint: bool,
     consumer: Option<EventConsumer>,
@@ -220,6 +232,7 @@ impl FileExternalEventInbox {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            binding: WorkflowBinding::default(),
             claim_ttl_ms: EVENT_CLAIM_TTL_MS,
             bind_checkpoint: false,
             consumer: None,
@@ -229,6 +242,7 @@ impl FileExternalEventInbox {
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            binding: WorkflowBinding(Some(namespace.clone())),
             claim_ttl_ms: EVENT_CLAIM_TTL_MS,
             bind_checkpoint: false,
             consumer: None,
@@ -411,6 +425,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
         kind: &str,
         key: &str,
     ) -> Result<Option<ExternalEventClaim>, String> {
+        self.binding.context(ctx)?;
         let mut inbox = self.clone();
         if self.bind_checkpoint {
             inbox.consumer = Some(EventConsumer::from(ctx));
@@ -426,6 +441,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
     }
 
     async fn publish(&self, event: ExternalEvent) -> Result<(), String> {
+        self.binding.tenant(&event.tenant_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -484,6 +500,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
         event_type: &str,
         correlation_key: &str,
     ) -> Result<Option<ExternalEventClaim>, String> {
+        self.binding.tenant(tenant_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -558,6 +575,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
     }
 
     async fn ack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        self.binding.tenant(&claim.event.tenant_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -616,6 +634,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
     }
 
     async fn nack(&self, claim: &ExternalEventClaim) -> Result<(), String> {
+        self.binding.tenant(&claim.event.tenant_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -672,25 +691,68 @@ impl ExternalEventInbox for FileExternalEventInbox {
 #[derive(Clone)]
 pub struct FileHumanTaskStore {
     store: FileStore,
+    binding: WorkflowBinding,
 }
 
 impl FileHumanTaskStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            binding: WorkflowBinding::default(),
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            binding: WorkflowBinding(Some(namespace.clone())),
         }
+    }
+
+    fn check_task(&self, id: &str, task: &HumanTaskRecord) -> Result<(), String> {
+        if task.task_id != id {
+            return Err("human task id mismatch".into());
+        }
+        self.binding.tenant(&task.tenant_id)?;
+        self.binding.run(&task.run_id)
     }
 }
 
 #[async_trait]
 impl HumanTaskStore for FileHumanTaskStore {
+    async fn read_task(
+        &self,
+        task: &HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        _output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<Option<HumanTaskRecord>, String> {
+        self.binding.context(ctx)?;
+        if task.tenant_id != ctx.tenant_id || task.run_id != ctx.run_id || task.input != ctx.input {
+            return Err("human task context mismatch".into());
+        }
+        let saved = self.get(&task.task_id).await?;
+        if saved.as_ref().is_some_and(|s| {
+            s.run_id != task.run_id || s.tenant_id != task.tenant_id || s.input != task.input
+        }) {
+            return Err("human task belongs to a different request".into());
+        }
+        Ok(saved)
+    }
+
+    async fn open_task(
+        &self,
+        task: HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<HumanTaskRecord, String> {
+        match self.read_task(&task, ctx, output).await? {
+            Some(saved) => Ok(saved),
+            None => self.create(task).await,
+        }
+    }
+
     async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
+        self.check_task(&task.task_id, &task)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -721,10 +783,15 @@ impl HumanTaskStore for FileHumanTaskStore {
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
-        self.store
+        let saved = self
+            .store
             .read(&self.store.path("human-tasks", task_id))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(task) = &saved {
+            self.check_task(task_id, task)?;
+        }
+        Ok(saved)
     }
 
     async fn complete(
@@ -735,6 +802,7 @@ impl HumanTaskStore for FileHumanTaskStore {
         expected_version: u64,
         decision: HumanTaskDecision,
     ) -> Result<HumanTaskRecord, String> {
+        self.binding.tenant(tenant_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -752,37 +820,16 @@ impl HumanTaskStore for FileHumanTaskStore {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "human task not found".to_owned())?;
-        if task.tenant_id != tenant_id {
-            return Err("human task tenant mismatch".into());
-        }
-        if task.version != expected_version {
-            return Err("human task version conflict".into());
-        }
-        if actor != task.assignee && !task.candidate_groups.iter().any(|group| group == actor) {
-            return Err("human task actor is not authorized".into());
-        }
-        if !matches!(
-            task.status,
-            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
-        ) {
-            return Err("human task is already terminal".into());
-        }
-        task.status = match decision {
-            HumanTaskDecision::Approve { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Approved
-            }
-            HumanTaskDecision::Reject { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Rejected
-            }
-            HumanTaskDecision::Cancel => HumanTaskStatus::Cancelled,
-        };
-        task.version = task.version.saturating_add(1);
-        self.store
-            .write(&path, &task)
+        self.check_task(task_id, &task)?;
+        task.apply_decision(tenant_id, actor, expected_version, decision, now_unix_ms())?;
+        let written = self
+            .store
+            .write_with_validity(&path, &task, task.due_unix_ms.map(|due| 0..due))
             .await
             .map_err(|error| error.to_string())?;
+        if !written {
+            return Err("approval expired".into());
+        }
         Ok(task)
     }
 }
@@ -1076,6 +1123,9 @@ impl SubflowStore for FileSubflowStore {
         Ok(record)
     }
 }
+
+#[cfg(test)]
+mod wait_contract;
 
 #[cfg(test)]
 mod subflow_contract {

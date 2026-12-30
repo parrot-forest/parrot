@@ -269,6 +269,52 @@ pub enum HumanTaskDecision {
     Cancel,
 }
 
+impl HumanTaskRecord {
+    /// Apply a local decision while holding the store's write lock. Durable
+    /// stores must also enforce the deadline when publishing the result.
+    pub fn apply_decision(
+        &mut self,
+        tenant_id: &str,
+        actor: &str,
+        expected_version: u64,
+        decision: HumanTaskDecision,
+        now_unix_ms: u64,
+    ) -> Result<(), String> {
+        if self.tenant_id != tenant_id || tenant_id.trim().is_empty() {
+            return Err("human task tenant mismatch".into());
+        }
+        if self.version != expected_version {
+            return Err("human task version conflict".into());
+        }
+        if actor.trim().is_empty()
+            || (actor != self.assignee && !self.candidate_groups.iter().any(|group| group == actor))
+        {
+            return Err("human task actor is not authorized".into());
+        }
+        if !matches!(
+            self.status,
+            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
+        ) || self.result.is_some()
+        {
+            return Err("human task is already terminal or has a result".into());
+        }
+        if self.due_unix_ms.is_some_and(|due| now_unix_ms >= due) {
+            return Err("approval expired".into());
+        }
+        let version = self
+            .version
+            .checked_add(1)
+            .ok_or("approval version overflow")?;
+        (self.status, self.result) = match decision {
+            HumanTaskDecision::Approve { output } => (HumanTaskStatus::Approved, Some(output)),
+            HumanTaskDecision::Reject { output } => (HumanTaskStatus::Rejected, Some(output)),
+            HumanTaskDecision::Cancel => (HumanTaskStatus::Cancelled, None),
+        };
+        self.version = version;
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub trait HumanTaskStore: Send + Sync {
     /// A task decision alone does not authorize cancelling the enclosing run.
@@ -345,33 +391,11 @@ impl HumanTaskStore for MemoryHumanTaskStore {
         let task = tasks
             .get_mut(task_id)
             .ok_or_else(|| "human task not found".to_owned())?;
-        if task.tenant_id != tenant_id {
-            return Err("human task tenant mismatch".into());
-        }
-        if task.version != expected_version {
-            return Err("human task version conflict".into());
-        }
-        if actor != task.assignee && !task.candidate_groups.iter().any(|group| group == actor) {
-            return Err("human task actor is not authorized".into());
-        }
-        if !matches!(
-            task.status,
-            HumanTaskStatus::Created | HumanTaskStatus::Assigned | HumanTaskStatus::InProgress
-        ) {
-            return Err("human task is already terminal".into());
-        }
-        task.status = match decision {
-            HumanTaskDecision::Approve { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Approved
-            }
-            HumanTaskDecision::Reject { ref output } => {
-                task.result = Some(output.clone());
-                HumanTaskStatus::Rejected
-            }
-            HumanTaskDecision::Cancel => HumanTaskStatus::Cancelled,
-        };
-        task.version = task.version.saturating_add(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "invalid approval clock")?
+            .as_millis() as u64;
+        task.apply_decision(tenant_id, actor, expected_version, decision, now)?;
         Ok(task.clone())
     }
 }

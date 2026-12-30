@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Memory and file approvals reject blank actors, expired decisions and version
+  overflow. File approvals check deadlines again at publication. Scoped file
+  approvals and event inboxes also check tenant and workflow identity.
 - Compensation now checks both the stack and projection namespace before reading,
   saving or dispatching work. Scoped file stores enforce run bindings for legacy
   operations too. Shared custom stores should implement the new context checks.
