@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -46,6 +47,20 @@ SCENARIOS = {
         "tests::signed_audit_survives_restart_and_rejects_key_or_record_replacement",
         "tests::signed_export_handoff_after_lost_cursor_ack",
         "tests::audit_cursor_serializes_two_clients_and_recovers_lost_ack",
+    ),
+    "runtime-join": (
+        "durable-service",
+        "join_payment_then_approval_replays_terminal_once",
+        "join_rejects_unrelated_resolution_without_advancing",
+        "join_older_snapshot_cannot_replace_a_committed_sibling",
+        "join_approval_keeps_unknown_payment_until_receipt",
+    ),
+    "workflow-compensation": (
+        "durable-service",
+        "compensation_reverses_order_and_replays_without_effects",
+        "compensation_manual_replay_preserves_the_failed_node",
+        "compensation_resumes_after_merchant_confirmation",
+        "compensation_missing_receipt_never_reissues_or_crosses_tenants",
     ),
     "workflow": (
         "durable-service",
@@ -145,6 +160,18 @@ SCENARIOS = {
 }
 
 
+# Database scenarios are run by the PostgreSQL job, outside the offline archive check.
+POSTGRES_SCENARIOS = {
+    "provider-settlement": (
+        "mcp",
+        "provider_report_settles_once_and_replays_offline",
+        "provider_rejects_another_tenants_invoice",
+        "provider_timeout_recovers_by_lookup_after_reopen",
+        "provider_missing_bill_keeps_pending_and_prevents_redispatch",
+    ),
+}
+
+
 def requirements(consumer):
     names = {name for case, *tests in SCENARIOS.values() if case == consumer
              for name in tests}
@@ -161,11 +188,16 @@ def verify_scenarios(consumer, passed):
 
 
 def run(topic):
-    consumer, *names = SCENARIOS[topic]
+    postgres = topic in POSTGRES_SCENARIOS
+    if postgres and not os.environ.get("PARROT_ORCHESTRATION_DATABASE_URL", "").strip():
+        raise ValueError(f"{topic} requires PARROT_ORCHESTRATION_DATABASE_URL")
+    consumer, *names = (POSTGRES_SCENARIOS if postgres else SCENARIOS)[topic]
     root = Path(__file__).resolve().parents[1]
     manifest = f"integration/parrot-{consumer}-orchestration/Cargo.toml"
-    args = ["cargo", "test", "--locked", "--manifest-path", manifest,
-            "--all-targets", "--no-fail-fast", "--color", "never", "--", "--exact", *names]
+    args = ["cargo", "test", "--locked", "--manifest-path", manifest]
+    if postgres:
+        args.extend(["--features", "postgres-contracts"])
+    args.extend(["--all-targets", "--no-fail-fast", "--color", "never", "--", "--exact", *names])
     result = subprocess.run(args, cwd=root, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="", flush=True)
     result.check_returncode()
@@ -176,13 +208,15 @@ def run(topic):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("topic", nargs="?", choices=sorted(SCENARIOS))
+    topics = SCENARIOS | POSTGRES_SCENARIOS
+    parser.add_argument("topic", nargs="?", choices=sorted(topics))
     args = parser.parse_args()
     if args.topic:
         run(args.topic)
         return
-    for name, (consumer, *tests) in SCENARIOS.items():
-        print(f"{name}  integration/parrot-{consumer}-orchestration")
+    for name, (consumer, *tests) in topics.items():
+        suffix = "  [PostgreSQL]" if name in POSTGRES_SCENARIOS else ""
+        print(f"{name}  integration/parrot-{consumer}-orchestration{suffix}")
         for phase, test in zip(("success", "boundary", "recovery", "interruption"), tests):
             print(f"  {phase}  {test}")
 

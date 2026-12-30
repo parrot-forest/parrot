@@ -115,6 +115,7 @@ async fn failed_outcome_obeys_failure_policy_and_survives_restart() {
         ));
         let store = Arc::new(MemoryCompensationStateStore::default());
         let stack = stack().await;
+        let mut first_report = None;
         for _ in 0..2 {
             let runner = CompensationRunner::new(stack.clone(), executor.clone())
                 .with_state_store(store.clone());
@@ -131,7 +132,17 @@ async fn failed_outcome_obeys_failure_policy_and_survives_restart() {
                     assert_eq!(result.unwrap().failures.len(), 2)
                 }
                 CompensationFailurePolicy::ManualIntervention => {
-                    assert!(result.unwrap().manual_intervention_required)
+                    let report = result.unwrap();
+                    assert!(report.manual_intervention_required);
+                    assert_eq!(report.attempted, 1);
+                    assert_eq!(report.failures.len(), 1);
+                    assert_eq!(report.failures[0].compensation_node_id, "refund");
+                    assert_eq!(report.failures[0].reason, "denied: refund denied");
+                    if let Some(first) = &first_report {
+                        assert_eq!(first, &report);
+                    } else {
+                        first_report = Some(report);
+                    }
                 }
             }
             assert_eq!(

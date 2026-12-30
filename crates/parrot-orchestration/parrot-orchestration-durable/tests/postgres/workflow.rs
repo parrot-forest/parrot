@@ -348,6 +348,52 @@ async fn compensation_dispatch_is_unique_and_pending_receipts_are_fenced() {
 }
 
 #[tokio::test]
+async fn manual_compensation_reopens_with_original_failure_and_rejects_changed_projection() {
+    let Some(base) = store().await else { return };
+    let ns = base.namespace().clone();
+    let mut s = scope(&ns);
+    s.policy = CompensationFailurePolicy::ManualIntervention;
+    let a = Workflow::new(base).unwrap();
+    a.push(&ns.run_id, entry(1)).await.unwrap();
+    let CompensationAction::Dispatch(claim) = a.claim(&s, true).await.unwrap().action else {
+        panic!("expected first dispatch")
+    };
+    let reason = "review required".to_owned();
+    a.record(&claim, CompensationReceipt::Failed(reason.clone()))
+        .await
+        .unwrap();
+    let mut record = parrot_workflow_core::CompensationRunRecord {
+        run_id: ns.run_id.clone(),
+        status: parrot_workflow_core::CompensationRunStatus::ManualIntervention,
+        original_error: Some("order failed".into()),
+        attempted: 1,
+        failures: vec![reason.clone()],
+        updated_unix_ms: 1,
+    };
+    a.save(record.clone()).await.unwrap();
+    drop(a);
+    let b = reopen(ns).await;
+    assert_eq!(
+        CompensationStateStore::get(&b, &s.run_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&record)
+    );
+    let failures = b.terminal_failures(&s, &record).await.unwrap();
+    assert_eq!(
+        failures,
+        [CompensationFailure {
+            compensation_node_id: "refund".into(),
+            reason
+        }]
+    );
+    record.failures[0].push_str(" changed");
+    assert!(b.terminal_failures(&s, &record).await.is_err());
+    assert!(b.save(record).await.is_err());
+}
+
+#[tokio::test]
 async fn missing_approval_receipt_must_not_reopen_the_task() {
     let Some(base) = store().await else { return };
     let ns = base.namespace();

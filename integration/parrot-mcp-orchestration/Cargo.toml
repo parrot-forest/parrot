@@ -8,8 +8,15 @@ publish = false
 # This is an external consumer/conformance fixture, not a workspace member.
 [workspace]
 
+[features]
+postgres-contracts = ["dep:parrot-agent-provider-api", "dep:parrot-agent-providers", "dep:sqlx", "dep:uuid"]
+
 [dependencies]
 async-trait = "0.1"
+parrot-agent-provider-api = { path = "../../crates/parrot-agent/parrot-agent-provider-api", optional = true }
+parrot-agent-providers = { path = "../../crates/parrot-agent/parrot-agent-providers", features = ["postgres"], optional = true }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 parrot-agent-core = { path = "../../crates/parrot-agent/parrot-agent-core" }
 parrot-agent-mcp = { path = "../../crates/parrot-agent/parrot-agent-mcp" }
 parrot-decision-core = { path = "../../crates/parrot-decision/parrot-decision-core" }

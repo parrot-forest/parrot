@@ -80,6 +80,19 @@ impl Default for CompensationLedger {
 }
 
 impl CompensationLedger {
+    /// Read the verified receipt details from the same ledger snapshot.
+    pub fn terminal_failures(
+        &self,
+        scope: &CompensationScope,
+        record: &super::CompensationRunRecord,
+    ) -> Result<Vec<CompensationFailure>, String> {
+        self.verify_terminal(scope, record)?;
+        Ok(match self {
+            Self::Running { failures, .. } => failures.clone(),
+            Self::Open(_) => record.legacy_failures(),
+        })
+    }
+
     pub fn verify_terminal(
         &self,
         scope: &CompensationScope,

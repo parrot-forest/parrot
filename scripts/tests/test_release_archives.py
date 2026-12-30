@@ -59,6 +59,23 @@ class OrchestrationArchiveTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scenarios.run(topic)
 
+    def test_database_scenarios_require_a_live_job_and_exact_results(self):
+        self.assertTrue(scenarios.SCENARIOS.keys().isdisjoint(scenarios.POSTGRES_SCENARIOS))
+        for topic, (consumer, *names) in scenarios.POSTGRES_SCENARIOS.items():
+            self.assertTrue(scenarios.requirements(consumer).isdisjoint(names))
+            with patch.dict(os.environ, clear=True), patch.object(subprocess, 'run') as cargo:
+                with self.assertRaisesRegex(ValueError, 'PARROT_ORCHESTRATION_DATABASE_URL'):
+                    scenarios.run(topic)
+                cargo.assert_not_called()
+            with patch.dict(os.environ, PARROT_ORCHESTRATION_DATABASE_URL="test"), \
+                    patch.object(subprocess, 'run') as cargo, patch('sys.stdout', io.StringIO()):
+                cargo.return_value = subprocess.CompletedProcess([], 0, stdout='')
+                with self.assertRaises(ValueError):
+                    scenarios.run(topic)
+                self.assertIn('postgres-contracts', cargo.call_args.args[0])
+                cargo.return_value.stdout = ''.join(f'test {n} ... ok\n' for n in names)
+                scenarios.run(topic)
+
     def test_all_consumer_manifests_preserve_features_aliases_and_constraints(self):
         versions = archives.release_plan()
         self.assertEqual(len(orchestration.CASES), 6)

@@ -611,6 +611,17 @@ pub trait CompensationStack: Send + Sync {
     ) -> Result<(), String> {
         Err("compensation stack cannot verify terminal record".into())
     }
+
+    /// Validate the terminal projection and recover failure identities without
+    /// claiming more work. Legacy stacks only have the projected reasons.
+    async fn terminal_failures(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<Vec<compensation::CompensationFailure>, String> {
+        self.verify_terminal(scope, record).await?;
+        Ok(record.legacy_failures())
+    }
     /// Atomically seal the stack and authorize one new dispatch or return
     /// the existing claim for read-only reconciliation.
     async fn claim(
@@ -666,6 +677,18 @@ pub struct CompensationRunRecord {
     pub updated_unix_ms: u64,
 }
 
+impl CompensationRunRecord {
+    fn legacy_failures(&self) -> Vec<compensation::CompensationFailure> {
+        self.failures
+            .iter()
+            .map(|reason| compensation::CompensationFailure {
+                compensation_node_id: "persisted".into(),
+                reason: reason.clone(),
+            })
+            .collect()
+    }
+}
+
 #[async_trait]
 pub trait CompensationStateStore: Send + Sync {
     async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String>;
@@ -711,12 +734,20 @@ impl CompensationStack for MemoryCompensationStack {
         scope: &CompensationScope,
         record: &CompensationRunRecord,
     ) -> Result<(), String> {
+        self.terminal_failures(scope, record).await.map(drop)
+    }
+
+    async fn terminal_failures(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<Vec<compensation::CompensationFailure>, String> {
         self.entries
             .read()
             .await
             .get(&scope.run_id)
             .ok_or("missing compensation ledger")?
-            .verify_terminal(scope, record)
+            .terminal_failures(scope, record)
     }
     async fn claim(
         &self,

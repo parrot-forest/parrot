@@ -257,20 +257,14 @@ impl CompensationRunner {
                 old.status,
                 CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
             ) {
-                self.stack
-                    .verify_terminal(&scope, old)
+                let failures = self
+                    .stack
+                    .terminal_failures(&scope, old)
                     .await
                     .map_err(store_error)?;
                 return Ok(CompensationReport {
                     attempted: old.attempted as usize,
-                    failures: old
-                        .failures
-                        .iter()
-                        .map(|reason| CompensationFailure {
-                            compensation_node_id: "persisted".into(),
-                            reason: reason.clone(),
-                        })
-                        .collect(),
+                    failures,
                     manual_intervention_required: old.status
                         == CompensationRunStatus::ManualIntervention,
                 });

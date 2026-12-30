@@ -29,6 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Workflow manual compensation reports retain the failed node and reason on
+  replay from sealed memory, file and PostgreSQL ledgers. The stored format
+  is unchanged. Custom stacks may implement `terminal_failures` to recover
+  node identities. Legacy reason-only records retain the `persisted` label.
 - Memory and file idempotency stores now reject key-only writes and releases
   against token-owned claims with `Fenced`. Replaying a different result returns
   `Conflict`. Drain older file writers before upgrading. Existing unmarked

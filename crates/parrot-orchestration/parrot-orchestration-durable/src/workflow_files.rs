@@ -782,12 +782,19 @@ impl CompensationStack for FileCompensationStack {
         scope: &CompensationScope,
         record: &CompensationRunRecord,
     ) -> Result<(), String> {
+        self.terminal_failures(scope, record).await.map(drop)
+    }
+    async fn terminal_failures(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<Vec<parrot_workflow_core::compensation::CompensationFailure>, String> {
         self.store
             .read::<CompensationLedger>(&self.store.path("compensation-stack", &scope.run_id))
             .await
             .map_err(|e| e.to_string())?
             .ok_or("missing compensation ledger")?
-            .verify_terminal(scope, record)
+            .terminal_failures(scope, record)
     }
     async fn claim(
         &self,

@@ -910,12 +910,19 @@ impl CompensationStack for PostgresWorkflowStore {
         scope: &CompensationScope,
         record: &CompensationRunRecord,
     ) -> Result<(), String> {
+        self.terminal_failures(scope, record).await.map(drop)
+    }
+    async fn terminal_failures(
+        &self,
+        scope: &CompensationScope,
+        record: &CompensationRunRecord,
+    ) -> Result<Vec<CompensationFailure>, String> {
         self.check_scope(scope)?;
         self.compensation(&scope.run_id, |data| {
             if data.state.as_ref() != Some(record) {
                 return Err("compensation projection mismatch".into());
             }
-            data.ledger.verify_terminal(scope, record)
+            data.ledger.terminal_failures(scope, record)
         })
         .await
     }

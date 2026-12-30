@@ -1157,6 +1157,7 @@ jobs:
           cargo test --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
           cargo test --locked -p parrot-agent-providers --features remote,postgres --test remote_stream postgres:: -- --ignored --nocapture
           cargo test --locked -p parrot-agent-providers --features postgres --test postgres_usage -- --ignored --nocapture
+          python3 -B scripts/orchestration_scenarios.py provider-settlement
           cargo clippy --locked -p parrot-agent-providers --features remote,postgres --all-targets -- -D warnings
           cargo clippy --locked -p parrot-decision-runtime --features postgres --all-targets -- -D warnings
       - name: Verify synchronous replication and standby promotion
