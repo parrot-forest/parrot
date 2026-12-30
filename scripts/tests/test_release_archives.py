@@ -70,13 +70,48 @@ class OrchestrationArchiveTests(unittest.TestCase):
 
     def test_success_requires_a_real_complete_test_run(self):
         passed = 'test nested::restart ... ok\n'
-        summary = 'test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured\n'
+        summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
         self.assertEqual(orchestration.test_names(passed + summary, 'restart'),
-                         (['nested::restart'], 2))
+                         (['nested::restart'], []))
         for output in ('', summary, passed, passed.replace('restart', 'other') + summary,
-                       passed + summary.replace('1 passed', '2 passed')):
-            with self.assertRaises(ValueError):
+                       passed + summary.replace('1 passed', '2 passed'),
+                       passed + summary.replace('0 filtered', '1 filtered'),
+                       passed + summary.replace('0 ignored', '1 ignored'),
+                       passed + summary + 'test result: FAILED. 0 passed; 1 failed;\n'):
+            with self.subTest(output=output), self.assertRaises(ValueError):
                 orchestration.test_names(output, 'restart')
+
+    def test_named_ignored_entry_and_multiple_targets(self):
+        output = (
+            'test worker ... ignored, requires independent service\n'
+            'test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n'
+            'test nested::restart ... ok\n'
+            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
+        )
+        self.assertEqual(orchestration.test_names(output, 'restart'),
+                         (['nested::restart'], ['worker']))
+
+    def test_listing_preserves_multiplicity_and_allows_only_known_controller(self):
+        sentinel = orchestration.CASES['scheme-rust']
+        controller = 'durable::federation::live::mtls::promotion::worker'
+        with tempfile.TemporaryDirectory() as temp:
+            listing = Path(temp) / 'scheme-rust.tests'
+            text = (f'{sentinel}: test\nsame: test\n\n2 tests, 0 benchmarks\n'
+                    f'same: test\n{controller}: test\n\n2 tests, 0 benchmarks\n')
+            listing.write_text(text)
+            record = dict(listing=registry.digest(listing), tests=[sentinel, 'same', 'same'],
+                          ignored=1, ignored_tests=[controller])
+            orchestration.verify_tests('scheme-rust', listing, record)
+            with patch.dict(record, tests=[sentinel, 'same']), self.assertRaises(ValueError):
+                orchestration.verify_tests('scheme-rust', listing, record)
+            with patch.dict(record, ignored=True), self.assertRaises(ValueError):
+                orchestration.verify_tests('scheme-rust', listing, record)
+            listing.write_text(text.replace('2 tests', '3 tests'))
+            with patch.dict(record, listing=registry.digest(listing)), self.assertRaises(ValueError):
+                orchestration.verify_tests('scheme-rust', listing, record)
+            listing.unlink()
+            with self.assertRaises(ValueError):
+                orchestration.verify_tests('scheme-rust', listing, record)
 
     def test_receipt_binds_each_lock_commit_and_test(self):
         versions = archives.release_plan()
@@ -100,8 +135,11 @@ class OrchestrationArchiveTests(unittest.TestCase):
                     rows.append(f'[[package]]\nname="{name}"\nversion="{version}"\n'
                                 f'source="{registry.CRATES_IO}"\nchecksum="{selected[name]}"\n')
                 lock.write_text(''.join(rows))
+                plan = locks / f'{case}.tests'
+                plan.write_text(f'{test}: test\nsecond: test\n\n2 tests, 0 benchmarks\n')
                 records[case] = dict(archives=selected, lock=registry.digest(lock),
-                                     tests=[test], ignored=0)
+                                     listing=registry.digest(plan), tests=sorted([test, 'second']),
+                                     ignored=0, ignored_tests=[])
 
             def verify():
                 (root / 'orchestration.json').write_text(json.dumps(
@@ -114,6 +152,15 @@ class OrchestrationArchiveTests(unittest.TestCase):
             with patch.dict(records['scheme-rust'], tests=[]), self.assertRaises(ValueError):
                 verify()
             with patch.dict(records['mcp'], archives={}), self.assertRaises(ValueError):
+                verify()
+            sentinel = orchestration.CASES['mcp']
+            for change in (dict(tests=[sentinel]), dict(tests=[sentinel, sentinel]),
+                           dict(ignored=1), dict(tests=[sentinel], ignored_tests=['second'], ignored=1),
+                           dict(listing='old')):
+                with self.subTest(change=change), patch.dict(records['mcp'], change), self.assertRaises(ValueError):
+                    verify()
+            with patch.dict(records['scheme-rust'], tests=[orchestration.CASES['scheme-rust']],
+                            ignored_tests=['second'], ignored=1), self.assertRaises(ValueError):
                 verify()
             lock.write_text(lock.read_text() + '\n')
             with self.assertRaises(ValueError):

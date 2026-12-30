@@ -21,6 +21,11 @@ CASES = {
     "durable-service": "order_survives_lost_ack_and_process_restart",
 }
 
+# These entry points run only under their independent controllers.
+CONTROLLER_TESTS = {
+    "scheme-rust": {"durable::federation::live::mtls::promotion::worker"},
+}
+
 
 def registry_manifest(text, versions):
     data = tomllib.loads(text)
@@ -74,12 +79,35 @@ def verify_lock(lock, package, required, versions, hashes):
 
 def test_names(output, sentinel):
     names = re.findall(r"^test ([\w:]+) \.\.\. ok$", output, re.MULTILINE)
-    summaries = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;",
-                           output, re.MULTILINE)
+    ignored = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", output, re.MULTILINE)
+    summaries = re.findall(
+        r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;",
+        output, re.MULTILINE,
+    )
     if (not any(n.split("::")[-1] == sentinel for n in names)
-            or sum(int(n) for n, _ in summaries) != len(names)):
+            or len(summaries) != len(re.findall(r"^test result:", output, re.MULTILINE))
+            or sum(int(n) for n, _ in summaries) != len(names)
+            or sum(int(n) for _, n in summaries) != len(ignored)):
         raise ValueError(f"missing or incomplete fixture results for {sentinel}")
-    return sorted(names), sum(int(n) for _, n in summaries)
+    return sorted(names), sorted(ignored)
+
+
+def verify_tests(case, listing, record):
+    tests = record.get("tests")
+    ignored = record.get("ignored_tests")
+    if (not isinstance(tests, list) or not isinstance(ignored, list)
+            or not all(isinstance(name, str) for name in tests + ignored)
+            or type(record.get("ignored")) is not int or record["ignored"] != len(ignored)
+            or not listing.is_file() or record.get("listing") != digest(listing)):
+        raise ValueError(f"{case}: missing or inconsistent test evidence")
+    output = listing.read_text()
+    names = re.findall(r"^([\w:]+): test$", output, re.MULTILINE)
+    totals = re.findall(r"^(\d+) tests?, 0 benchmarks?$", output, re.MULTILINE)
+    # Keep multiplicity: different Cargo targets can have the same test name.
+    if (sum(map(int, totals)) != len(names) or sorted(names) != sorted(tests + ignored)
+            or not set(ignored).issubset(CONTROLLER_TESTS.get(case, set()))
+            or not any(t.split("::")[-1] == CASES[case] for t in tests)):
+        raise ValueError(f"{case}: test results differ from the Cargo listing or controller policy")
 
 
 def verify_report(output, commit, versions, hashes):
@@ -87,16 +115,16 @@ def verify_report(output, commit, versions, hashes):
     records = report["records"]
     if report["commit"] != commit or records.keys() != CASES.keys():
         raise ValueError("orchestration evidence is stale or incomplete")
-    for case, sentinel in CASES.items():
+    for case in CASES:
         record = records[case]
         fixture = f"parrot-{case}-orchestration"
         manifest = Path(__file__).resolve().parents[1] / "integration" / fixture / "Cargo.toml"
         _, required = registry_manifest(manifest.read_text(), versions)
         lock = output / "orchestration-locks" / f"{case}.lock"
         selected = verify_lock(lock.read_text(), fixture + "-integration", required, versions, hashes)
-        if (record["lock"] != digest(lock) or record["archives"] != selected
-                or not any(t.split("::")[-1] == sentinel for t in record["tests"])):
+        if record["lock"] != digest(lock) or record["archives"] != selected:
             raise ValueError(f"{case}: consumer evidence differs from release")
+        verify_tests(case, lock.with_suffix(".tests"), record)
 
 
 def exercise(repo, root, commit, versions, hashes, env, output):
@@ -120,14 +148,17 @@ def exercise(repo, root, commit, versions, hashes, env, output):
                        env=env, check=True)
         selected = verify_lock(lock.read_text(), tomllib.loads(text)["package"]["name"],
                                required, versions, hashes)
-        result = subprocess.run(
-            ["cargo", "test", "--frozen", "--all-targets", "--no-fail-fast", "--color", "never"],
-            cwd=directory, env=env, stdout=subprocess.PIPE, text=True,
-        )
+        command = ["cargo", "test", "--frozen", "--all-targets", "--no-fail-fast", "--color", "never"]
+        listing = locks / f"{case}.tests"
+        with listing.open("wb") as stream:
+            subprocess.run([*command, "--", "--list"], cwd=directory, env=env, stdout=stream, check=True)
+        result = subprocess.run(command, cwd=directory, env=env, stdout=subprocess.PIPE, text=True)
         print(result.stdout, flush=True)
         result.check_returncode()
         tests, ignored = test_names(result.stdout, CASES[case])
         shutil.copyfile(lock, locks / f"{case}.lock")
-        records[case] = dict(lock=digest(lock), archives=selected, tests=tests, ignored=ignored)
-        print(f"Verified packaged {case}: {len(tests)} passed, {ignored} ignored", flush=True)
+        records[case] = dict(lock=digest(lock), archives=selected, listing=digest(listing),
+                             tests=tests, ignored=len(ignored), ignored_tests=ignored)
+        verify_tests(case, listing, records[case])
+        print(f"Verified packaged {case}: {len(tests)} passed, {len(ignored)} ignored", flush=True)
     return dict(commit=commit, records=records)
