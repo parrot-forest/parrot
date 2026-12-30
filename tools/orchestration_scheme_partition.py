@@ -30,23 +30,41 @@ def selected(operation, target):
             and len(batch.get("events", [])) == 1)
 
 
-class Link:
+class LoopbackLink:
+    """One request per connection to a private test service."""
+
+    def __init__(self, upstream):
+        host, port = upstream.rsplit(":", 1)
+        if host != "127.0.0.1":
+            raise ValueError("expected an isolated service")
+        self.upstream = (host, int(port))
+        self.error = None
+
+    def exchange(self, frame, rid):
+        with socket.create_connection(self.upstream, timeout=5) as upstream:
+            upstream.sendall(frame)
+            with upstream.makefile("rb") as stream:
+                frame, reply = read_frame(stream)
+        if reply["version"] != 1 or reply["request_id"] != rid:
+            raise ValueError("unmatched durable reply")
+        return frame, reply
+
+
+class Link(LoopbackLink):
     """Only the claimant traverses this link. The peer keeps its original route."""
 
     def __init__(self, upstream, fault):
-        host, port = upstream.rsplit(":", 1)
+        super().__init__(upstream)
         self.target, _, self.boundary = fault.partition("-")
-        if (host != "127.0.0.1" or self.target not in ("journal", "business")
+        if (self.target not in ("journal", "business")
                 or self.boundary not in ("before", "after")):
             raise ValueError("expected an isolated service and a known boundary")
-        self.upstream = (host, int(port))
         self.isolated = False
         self.request_id = None
         self.terminal = None
         self.denied = 0
         self.reconnected = 0
         self.conflicts = 0
-        self.error = None
 
     def relay(self, client):
         client.settimeout(5)
@@ -78,15 +96,6 @@ class Link:
             self.reconnected += 1
         client.sendall(frame)
 
-    def exchange(self, frame, rid):
-        with socket.create_connection(self.upstream, timeout=5) as upstream:
-            upstream.sendall(frame)
-            with upstream.makefile("rb") as stream:
-                frame, reply = read_frame(stream)
-        if reply["version"] != 1 or reply["request_id"] != rid:
-            raise ValueError("unmatched durable reply")
-        return frame, reply
-
     def heal(self):
         if self.error or not self.isolated or not self.denied:
             raise RuntimeError("missing evidence of a sustained partition") from self.error
@@ -110,9 +119,12 @@ class Link:
             raise RuntimeError("expected a rejected stale terminal CAS")
 
 
-@contextmanager
 def partition(upstream, fault):
-    link = Link(upstream, fault)
+    return relay_link(Link(upstream, fault))
+
+
+@contextmanager
+def relay_link(link):
 
     class Forward(socketserver.BaseRequestHandler):
         def handle(self):

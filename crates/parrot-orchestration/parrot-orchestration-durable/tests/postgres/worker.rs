@@ -2,6 +2,8 @@ use super::*;
 #[cfg(feature = "workflow")]
 #[path = "worker_activity.rs"]
 mod activity_claim;
+#[path = "worker_inspection.rs"]
+mod inspection;
 #[path = "worker_shutdown.rs"]
 mod shutdown;
 use parrot_orchestration_core::{
@@ -276,15 +278,9 @@ fn tenant_store(
     )
 }
 
-async fn item(
-    base: &PostgresAtomicDurableStore,
-    tenant: &str,
-    id: &str,
-    deadline: Option<u64>,
-) -> WorkItem {
-    let store = tenant_store(base, tenant, id);
+fn work_node() -> NodeSpec {
     let schema = SchemaDescriptor::native("text", 1, SchemaKind::Text).unwrap();
-    let node = NodeSpec {
+    NodeSpec {
         id: "node".into(),
         kind: "work".into(),
         version: "1".into(),
@@ -296,7 +292,17 @@ async fn item(
         max_attempts: 1,
         required_capabilities: Default::default(),
         metadata: Default::default(),
-    };
+    }
+}
+
+async fn item(
+    base: &PostgresAtomicDurableStore,
+    tenant: &str,
+    id: &str,
+    deadline: Option<u64>,
+) -> WorkItem {
+    let store = tenant_store(base, tenant, id);
+    let node = work_node();
     let ctx = NodeContext {
         application_id: store.namespace().application_id.clone(),
         runtime_id: "runtime".into(),

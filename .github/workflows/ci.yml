@@ -1147,6 +1147,7 @@ jobs:
           python3 tools/orchestration_postgres_failover.py --cycles 3
           python3 tools/orchestration_postgres_failover.py --lost-ack --cycles 3
           python3 -B tools/orchestration_postgres_handoff.py --case lease --local-only --cycles 3
+          python3 -B tools/orchestration_inspection.py --local-only
           python3 -B tools/orchestration_payment_failover.py
           python3 -B tools/orchestration_payment_failover.py --case provider
           python3 -B tools/orchestration_queue_failover.py --local-only
