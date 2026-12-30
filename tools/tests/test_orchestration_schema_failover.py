@@ -107,12 +107,19 @@ class SchemaRecoveryTests(unittest.TestCase):
         args = SimpleNamespace(remote_bin=None, exe="participant")
         for case, code in (("posted", 87), ("unposted", 86)):
             with patch.object(controller.subprocess, "run") as launch:
-                launch.return_value = subprocess.CompletedProcess([], code, "")
+                launch.return_value = subprocess.CompletedProcess([], code, f"INVOICE_DISPATCH direct {code}")
                 controller.participant(args, {}, case, "dispatch")
+                with self.assertRaisesRegex(RuntimeError, "dispatch mode"):
+                    controller.participant(args, {}, case, "dispatch", mode="resident")
                 for wrong in (0, 101, 173 - code):
                     launch.return_value = subprocess.CompletedProcess([], wrong, "")
                     with self.subTest(case=case, code=wrong), self.assertRaises(RuntimeError):
                         controller.participant(args, {}, case, "dispatch")
+
+    def test_recovery_cannot_report_a_different_actor_or_multiple_modes(self):
+        for extra in ([], ["INVOICE_RECOVERY restartable"], ["INVOICE_RECOVERY direct"]*2):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "recovery mode"):
+                self.recover("posted", [self.backend,self.vm,*extra])
 
     def test_missing_remote_socket_never_launches_local_fallback(self):
         with patch.object(controller.subprocess, "run") as launch:

@@ -56,7 +56,7 @@ struct Approval {
 }
 
 impl Approval {
-    fn new(pool: PgPool, application: &str, registry: SchemaRegistry) -> Self {
+    async fn new(pool: PgPool, application: &str, registry: SchemaRegistry) -> Self {
         let registry = Arc::new(registry);
         let cp = Arc::new(PostgresAtomicDurableStore::new(
             pool,
@@ -81,7 +81,7 @@ impl Approval {
             calls: AtomicUsize::new(0),
         });
         let executor: Arc<dyn NodeExecutor> = if ledger::enabled() {
-            ledger::executor(&host)
+            ledger::executor(&host, cp.clone()).await
         } else {
             increment.clone()
         };
@@ -139,7 +139,7 @@ impl Approval {
 }
 
 pub(super) async fn prepare(db: &PostgresAtomicDurableStore, registry: SchemaRegistry) {
-    let a = Approval::new(db.pool().clone(), &db.namespace().application_id, registry);
+    let a = Approval::new(db.pool().clone(), &db.namespace().application_id, registry).await;
     let result = a
         .engine
         .run_with_cancel_and_budget_context_and_checkpoint(
@@ -195,7 +195,7 @@ pub(super) async fn resume(
         and not has_table_privilege('orchestration_workflow_receipts','INSERT,UPDATE,DELETE,TRUNCATE')")
         .fetch_one(&pool).await.unwrap();
     assert!(permitted);
-    let a = Approval::new(pool, &release.application, registry);
+    let a = Approval::new(pool, &release.application, registry).await;
     if ledger::enabled() {
         store.require_current(trust, release).await.unwrap();
         ledger::reconcile(a).await;

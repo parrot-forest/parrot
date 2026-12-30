@@ -24,6 +24,8 @@ STATE = """select jsonb_build_array(a.application_id, a.runtime_id, a.tenant_id,
     using(application_id,runtime_id,tenant_id,scope)"""
 CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3)}
 FAULTS = {"posted": 87, "unposted": 86}
+MODES = ("direct", "resident", "restartable")
+INVOICE_MODE = "PARROT_INVOICE_MODE"
 INVOICE_URL = "PARROT_INVOICE_DATABASE_URL"
 POSTINGS = """select jsonb_build_array(count(*),max(amount),
     max(encode(sha256(convert_to(identity::text,'UTF8')),'hex'))) from postings"""
@@ -74,7 +76,7 @@ def invoice_url(db, role):
     return db[URL].replace("fixture@", role + "@").replace("/postgres?", "/invoices?")
 
 
-def inject_failure(args, db, case, bootstrap, original):
+def inject_failure(args, db, case, bootstrap, original, mode):
     sql(db, 55433, "create database invoices")
     ledger = dict(db, PGDATABASE="invoices")
     sql(ledger, 55433, """create role invoice_writer login;
@@ -83,7 +85,7 @@ def inject_failure(args, db, case, bootstrap, original):
         grant insert on postings to invoice_writer;
         grant select on postings to invoice_reader""")
     participant(args, {**db, INVOICE_URL: invoice_url(db, "invoice_writer")},
-                case, "dispatch", bootstrap)
+                case, "dispatch", bootstrap, mode=mode)
     current = json.loads(sql(db, 55433, APPROVAL))
     if (current["in_flight"] is not True or current["waiting"] or current["completed"]
             or current["version"] <= original["version"] or current["receipt"] != original["receipt"]):
@@ -109,7 +111,7 @@ def database(args, db):
             yield promote, None
 
 
-def recovery_command(args, link, case, test):
+def recovery_command(args, link, case, test, mode):
     check = ("import hashlib,os,sys; from pathlib import Path\n"
              "if hashlib.sha256(Path('/worker').read_bytes()).hexdigest()!=sys.argv[1]: "
              "raise RuntimeError('unexpected schema worker digest')\n"
@@ -122,26 +124,33 @@ def recovery_command(args, link, case, test):
                "-e", f"{APPROVAL_URL}=postgresql://workflow_resumer@localhost:55434/postgres?host=%2Fdb",
                "-e", f"{INVOICE_URL}=postgresql://invoice_reader@localhost:55434/invoices?host=%2Fdb",
                "-e", "PARROT_SCHEMA_PHASE=recover", "-e", f"PARROT_SCHEMA_CASE={case}",
+               "-e", f"{INVOICE_MODE}={mode}",
                "--entrypoint", "python3", args.image, "-B", "-c", check, args.worker_sha256, *test)
 
 
-def participant(args, db, case, phase, bootstrap=None, link=None):
+def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct"):
     test = ["--ignored", "--exact", TEST, "--nocapture"]
     if bool(link) != bool(phase == "recover" and args.remote_bin):
         raise RuntimeError("unexpected recovery socket location")
     if link:
-        command = recovery_command(args, link, case, test)
+        command = recovery_command(args, link, case, test, mode)
     else:
         command = [args.exe, *test]
     result = subprocess.run(
         command,
-        env={**db, "PARROT_SCHEMA_CASE": case, "PARROT_SCHEMA_PHASE": phase},
+        env={**db, "PARROT_SCHEMA_CASE": case, "PARROT_SCHEMA_PHASE": phase, INVOICE_MODE: mode},
         text=True, input=json.dumps(bootstrap), stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=45)
+    signals = [s for s in result.stdout.splitlines() if s.startswith("INVOICE_")]
     if phase == "dispatch":
         if result.returncode != FAULTS[case]:
             raise RuntimeError(f"unexpected dispatch exit {result.returncode}: {result.stdout}")
+        if signals != [f"INVOICE_DISPATCH {mode} {result.returncode}"]:
+            raise RuntimeError("unexpected invoice dispatch mode")
         return
+    expected = [f"INVOICE_RECOVERY {mode}"] if phase == "recover" and case in FAULTS else []
+    if signals != expected:
+        raise RuntimeError("unexpected invoice recovery mode")
     marker = f"SCHEMA_PHASE {phase} {case}"
     check_result(result, marker)
     lines = result.stdout.splitlines()
@@ -161,7 +170,7 @@ def participant(args, db, case, phase, bootstrap=None, link=None):
     return worker_os, approval
 
 
-def cycle(args, case):
+def cycle(args, case, mode="direct"):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PG", "PARROT_")) and k != "DATABASE_URL"}
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="schema-ha-") as tmp:
@@ -170,7 +179,7 @@ def cycle(args, case):
         with instance(db, "primary", 55433) as primary, database(args, db) as (promote, link):
             if sql(db, 55433, "show synchronous_commit") != "remote_apply":
                 raise RuntimeError("synchronous replay is required")
-            bootstrap, waiting = participant(args, db, case, "deploy")
+            bootstrap, waiting = participant(args, db, case, "deploy", mode=mode)
             sql(db, 55433, "create role schema_reader login")
             sql(db, 55433, "grant select on orchestration_schema_authorities, "
                            "orchestration_schema_deployments to schema_reader")
@@ -195,7 +204,7 @@ def cycle(args, case):
             verify_pending(original, app, waiting)
             posted = None
             if case in FAULTS:
-                original, posted = inject_failure(args, db, case, bootstrap, original)
+                original, posted = inject_failure(args, db, case, bootstrap, original, mode)
                 pending = sql(db, 55433, APPROVAL)
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("standby missing approval")
@@ -216,7 +225,7 @@ def cycle(args, case):
             reader = {**db, URL: db[URL].replace("fixture@", "schema_reader@"),
                       INVOICE_URL: invoice_url(db, "invoice_reader"),
                       APPROVAL_URL: db[URL].replace("fixture@", "workflow_resumer@")}
-            worker, markers = participant(args, reader, case, "recover", bootstrap, link)
+            worker, markers = participant(args, reader, case, "recover", bootstrap, link, mode)
             final = json.loads(sql(db, 55434, APPROVAL))
             verify_approval(original, final, case, markers)
             if posted is not None and json.loads(sql(dict(db, PGDATABASE="invoices"), 55434, POSTINGS)) != posted:
@@ -229,7 +238,7 @@ def cycle(args, case):
                         approval_completed=final["completed"], receipt=final["receipt"],
                         approval_results=markers, approval_role="workflow_resumer" if markers else None,
                         vm_results=[] if case == "revoked" else [6],
-                        invoice=posted, dispatch_exit=FAULTS.get(case),
+                        invoice=posted, dispatch_exit=FAULTS.get(case), invoice_mode=mode if posted else None,
                         outcome={"revoked": "fenced", "unposted": "unknown"}.get(case, "restored"),
                         epoch=epoch[0], digest=bytes(digest).hex(), old_primary_stopped=True)
 
@@ -260,8 +269,11 @@ def main():
     print(json.dumps(dict(binary=hashlib.sha256(args.exe.read_bytes()).hexdigest(),
                           recovery_binary=args.worker_sha256, recovery_image=args.image,
                           standby="local" if args.local_only else args.standby_image)), flush=True)
-    for case in (*CASES, *FAULTS):
+    for case in CASES:
         print(json.dumps(cycle(args, case)), flush=True)
+    for mode in MODES:
+        for case in FAULTS:
+            print(json.dumps(cycle(args, case, mode)), flush=True)
 
 
 if __name__ == "__main__":

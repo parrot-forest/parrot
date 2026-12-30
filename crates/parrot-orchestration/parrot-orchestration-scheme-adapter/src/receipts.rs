@@ -19,8 +19,18 @@ pub trait SchemeReceiptSource: Send + Sync {
 /// A Scheme executor that requires an application receipt for interrupted work.
 /// The original attempt's resource reservation stays charged on recovery.
 pub struct ReceiptBoundSchemeNode {
-    node: Box<dyn NodeExecutor>,
+    node: Arc<dyn NodeExecutor>,
     source: Arc<dyn SchemeReceiptSource>,
+    lookup_timeout: Duration,
+}
+
+impl ReceiptBoundSchemeNode {
+    /// Limit each lookup independently of the original delivery deadline.
+    /// The default is five seconds. A zero interval denies lookup immediately.
+    pub fn with_lookup_timeout(mut self, timeout: Duration) -> Self {
+        self.lookup_timeout = timeout;
+        self
+    }
 }
 
 macro_rules! receipt_binding {
@@ -31,9 +41,18 @@ macro_rules! receipt_binding {
                 self,
                 source: Arc<dyn SchemeReceiptSource>,
             ) -> ReceiptBoundSchemeNode {
+                Arc::new(self).with_shared_receipts(source)
+            }
+
+            /// Keep a typed handle for lifecycle management outside the executor.
+            pub fn with_shared_receipts(
+                self: Arc<Self>,
+                source: Arc<dyn SchemeReceiptSource>,
+            ) -> ReceiptBoundSchemeNode {
                 ReceiptBoundSchemeNode {
-                    node: Box::new(self),
+                    node: self,
                     source,
+                    lookup_timeout: Duration::from_secs(5),
                 }
             }
         }
@@ -74,7 +93,25 @@ impl NodeExecutor for ReceiptBoundSchemeNode {
                 "Scheme receipt identity mismatch".into(),
             ));
         }
-        Ok(match self.source.lookup(node, ctx, operation).await? {
+        let timed_out = || RuntimeError::Unknown {
+            node: node.id.clone(),
+            operation_id: operation.into(),
+            reason: "Scheme receipt lookup timed out".into(),
+        };
+        if self.lookup_timeout.is_zero() {
+            return Err(timed_out());
+        }
+        let end = tokio::time::Instant::now()
+            .checked_add(self.lookup_timeout)
+            .ok_or_else(|| RuntimeError::InvalidInput("invalid receipt lookup timeout".into()))?;
+        let result = tokio::time::timeout_at(end, self.source.lookup(node, ctx, operation))
+            .await
+            .map_err(|_| timed_out())?;
+        // A source which never yielded may have returned after its deadline.
+        if tokio::time::Instant::now() >= end {
+            return Err(timed_out());
+        }
+        Ok(match result? {
             Some(value) => ResolutionProof::Ready(value),
             None => ResolutionProof::Pending,
         })

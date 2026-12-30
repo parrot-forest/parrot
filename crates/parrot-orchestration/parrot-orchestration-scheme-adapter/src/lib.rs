@@ -1854,6 +1854,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receipt_lookup_timeout_keeps_identity_and_drops_the_read() {
+        struct Stalled(Arc<AtomicU64>);
+        struct ReadGuard(Arc<AtomicU64>);
+        impl Drop for ReadGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl SchemeReceiptSource for Stalled {
+            async fn lookup(
+                &self,
+                _: &NodeSpec,
+                _: &NodeContext,
+                _: &str,
+            ) -> Result<Option<OrchestrationValue>, parrot_orchestration_runtime::RuntimeError>
+            {
+                let _guard = ReadGuard(self.0.clone());
+                std::future::pending().await
+            }
+        }
+        let host = parrot_scheme::Registry::new().build();
+        let scope = host
+            .scope(&[], Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut node = SchemeNode::new(scope, "unused.ss", "(import (rnrs)) 1")
+            .with_receipts(Arc::new(Stalled(dropped.clone())));
+        for (limit, count) in [(Duration::ZERO, 0), (Duration::from_millis(10), 1)] {
+            node = node.with_lookup_timeout(limit);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                node.recover_attempt(&node_spec(), &node_context()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, Err(parrot_orchestration_runtime::RuntimeError::Unknown { operation_id,.. }) if operation_id=="run:step")
+            );
+            assert_eq!(dropped.load(Ordering::SeqCst), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_lookup_rejects_late_success_without_polling_again() {
+        struct Late;
+        #[async_trait]
+        impl SchemeReceiptSource for Late {
+            async fn lookup(
+                &self,
+                _: &NodeSpec,
+                _: &NodeContext,
+                _: &str,
+            ) -> Result<Option<OrchestrationValue>, parrot_orchestration_runtime::RuntimeError>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(Some(OrchestrationValue::Integer(8)))
+            }
+        }
+        let host = parrot_scheme::Registry::new().build();
+        let scope = host
+            .scope(&[], Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let node = SchemeNode::new(scope, "unused.ss", "(import (rnrs)) 1")
+            .with_receipts(Arc::new(Late))
+            .with_lookup_timeout(Duration::from_millis(2));
+        assert!(
+            matches!(node.confirm_resolution(&node_spec(), &node_context(), "run:step",
+            &OrchestrationValue::Integer(8)).await,
+            Err(parrot_orchestration_runtime::RuntimeError::Unknown { operation_id,.. }) if operation_id=="run:step")
+        );
+    }
+
+    #[tokio::test]
     async fn receipt_recovery_checks_identity_and_reconfirms_the_output() {
         use parrot_orchestration_runtime::{ResolutionProof, RuntimeError};
         struct Source(AtomicU64);
