@@ -183,7 +183,9 @@ impl NodeExecutor for SharedWait {
     }
 }
 
-async fn setup(right_ready: bool) -> (InlineRuntime, Arc<MemoryCheckpointStore>, RunCheckpoint) {
+pub(super) async fn setup(
+    right_ready: bool,
+) -> (InlineRuntime, Arc<MemoryCheckpointStore>, RunCheckpoint) {
     let rt = InlineRuntime::new(
         "test-app",
         "durable",
@@ -351,7 +353,7 @@ async fn replay_rejects_other_runs_and_start_keys() {
         .is_err());
 }
 
-fn step(cp: &RunCheckpoint, i: usize) -> StepResolution {
+pub(super) fn step(cp: &RunCheckpoint, i: usize) -> StepResolution {
     StepResolution {
         step_id: cp.active_nodes[i].context.step_id.clone(),
         operation_id: "approval".into(),

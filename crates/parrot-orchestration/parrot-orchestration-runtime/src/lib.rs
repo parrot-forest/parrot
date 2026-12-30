@@ -2535,53 +2535,97 @@ pub struct DurableRuntime<S, I: ?Sized> {
 
 // Dropping a Tokio JoinHandle detaches its task. Tie renewal to the caller
 // instead, so cancellation cannot keep a claim alive indefinitely.
-struct LeaseRenewal(tokio_orchestration::task::JoinHandle<()>);
+struct LeaseRenewal {
+    task: tokio_orchestration::task::JoinHandle<()>,
+    state: Arc<LeaseState>,
+}
 
-impl LeaseRenewal {
+// Serialize explicit confirmations with heartbeats. A store may shorten a
+// grant on any response, so each request must use the last confirmed expiry.
+struct LeaseState {
+    current: Mutex<IdempotencyLease>,
+    ttl_ms: u64,
+    changed: tokio_orchestration::sync::Notify,
+}
+
+impl LeaseState {
     async fn confirm<I: IdempotencyStore + ?Sized>(
+        &self,
         store: &I,
-        lease: &IdempotencyLease,
-        ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
-        let next = store.renew_lease(lease, ttl_ms).await?;
-        if next.key != lease.key
-            || next.token != lease.token
-            || next.expires_unix_ms <= now_unix_ms()
-        {
+        let mut lease = self.current.lock().await;
+        let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+        if remaining == 0 {
             return Err(DurableError::Fenced);
         }
-        Ok(next)
+        let result = tokio_orchestration::time::timeout(
+            Duration::from_millis(remaining.min(self.ttl_ms)),
+            store.renew_lease(&lease, self.ttl_ms),
+        )
+        .await;
+        let now = now_unix_ms();
+        match result {
+            Ok(Ok(next))
+                if next.key == lease.key
+                    && next.token == lease.token
+                    && next.expires_unix_ms > now
+                    && lease.expires_unix_ms > now =>
+            {
+                *lease = next.clone();
+                Ok(next)
+            }
+            other => {
+                lease.expires_unix_ms = 0;
+                Err(match other {
+                    Ok(Err(error)) => error,
+                    _ => DurableError::Fenced,
+                })
+            }
+        }
     }
 
+    async fn admit<I: IdempotencyStore + ?Sized>(&self, store: &I) -> Result<(), DurableError> {
+        self.confirm(store).await?;
+        self.changed.notify_one();
+        Ok(())
+    }
+}
+
+impl LeaseRenewal {
     fn start<I: IdempotencyStore + ?Sized + 'static>(
         store: Arc<I>,
-        mut lease: IdempotencyLease,
+        lease: IdempotencyLease,
         ttl_ms: u64,
     ) -> Self {
-        Self(tokio_orchestration::spawn(async move {
+        let state = Arc::new(LeaseState {
+            current: Mutex::new(lease),
+            ttl_ms,
+            changed: Default::default(),
+        });
+        let worker = state.clone();
+        let task = tokio_orchestration::spawn(async move {
             loop {
                 // Stores can grant a shorter lifetime than the requested TTL.
-                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+                let remaining = worker
+                    .current
+                    .lock()
+                    .await
+                    .expires_unix_ms
+                    .saturating_sub(now_unix_ms());
                 if remaining == 0 {
                     break;
                 }
                 let delay = (remaining.min(ttl_ms) / 2).max(1);
-                tokio_orchestration::time::sleep(Duration::from_millis(delay)).await;
-                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
-                if remaining == 0 {
+                tokio_orchestration::select! {
+                    _ = worker.changed.notified() => continue,
+                    _ = tokio_orchestration::time::sleep(Duration::from_millis(delay)) => {}
+                }
+                if worker.confirm(store.as_ref()).await.is_err() {
                     break;
                 }
-                let Ok(Ok(next)) = tokio_orchestration::time::timeout(
-                    Duration::from_millis(remaining),
-                    Self::confirm(store.as_ref(), &lease, ttl_ms),
-                )
-                .await
-                else {
-                    break;
-                };
-                lease = next;
             }
-        }))
+        });
+        Self { task, state }
     }
 
     // An unsolicited heartbeat exit (including a panic) ends ownership.
@@ -2597,7 +2641,7 @@ impl LeaseRenewal {
         };
         tokio_orchestration::select! {
             biased;
-            _ = &mut guard.0 => {
+            _ = &mut guard.task => {
                 cancellation.cancel();
                 Err(RuntimeError::Unknown {
                     node: run_id.to_owned(),
@@ -2609,8 +2653,90 @@ impl LeaseRenewal {
         }
     }
 
+    async fn release<I: IdempotencyStore + ?Sized>(
+        guard: Option<Self>,
+        store: &I,
+        lease: &IdempotencyLease,
+    ) {
+        if let Some(guard) = guard {
+            guard.cancel();
+            let current = guard.state.current.lock().await;
+            let remaining = current.expires_unix_ms.saturating_sub(now_unix_ms());
+            if remaining > 0 {
+                let _ = tokio_orchestration::time::timeout(
+                    Duration::from_millis(remaining.min(guard.state.ttl_ms)),
+                    store.release_lease(&current),
+                )
+                .await;
+            }
+        } else {
+            let _ = store.release_lease(lease).await;
+        }
+    }
+
+    // The checkpoint has already committed. On an ambiguous write, leave
+    // ownership to expire and let an exact retry reconcile the receipt.
+    async fn publish<I: IdempotencyStore + ?Sized>(
+        mut guard: Option<Self>,
+        store: &I,
+        lease: &IdempotencyLease,
+        result: RunResult,
+    ) -> Result<(), RuntimeError> {
+        let run = result.run_id.clone();
+        let unknown = |reason: String| RuntimeError::Unknown {
+            node: run.clone(),
+            operation_id: format!("{run}:in-flight"),
+            reason,
+        };
+        let write = if let Some(active) = guard.as_mut() {
+            // Let an outstanding heartbeat finish before switching to the
+            // last confirmation. Only our own shutdown counts as success.
+            let current = active.state.current.lock().await;
+            active.cancel();
+            if !matches!((&mut active.task).await, Err(error) if error.is_cancelled()) {
+                return Err(unknown("lease lost before receipt commit".into()));
+            }
+            drop(current);
+            let current = active
+                .state
+                .confirm(store)
+                .await
+                .map_err(|error| unknown(error.to_string()))?;
+            let remaining = current.expires_unix_ms.saturating_sub(now_unix_ms());
+            if remaining == 0 {
+                return Err(unknown("lease expired before receipt commit".into()));
+            }
+            tokio_orchestration::time::timeout(
+                Duration::from_millis(remaining.min(active.state.ttl_ms)),
+                store.put_lease(&current, result),
+            )
+            .await
+            .map_err(|_| unknown("receipt commit timed out".into()))?
+        } else {
+            store.put_lease(lease, result).await
+        };
+        match write {
+            Ok(()) => Ok(()),
+            Err(DurableError::Unknown {
+                operation_id,
+                reason,
+            }) => Err(RuntimeError::Unknown {
+                node: run,
+                operation_id,
+                reason,
+            }),
+            Err(error) => {
+                Self::release(guard, store, lease).await;
+                Err(RuntimeError::NodeFailed {
+                    node: run,
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+
     fn cancel(&self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -2757,28 +2883,6 @@ where
         ))
     }
 
-    async fn confirm_idempotency_lease(
-        &self,
-        lease: &IdempotencyLease,
-    ) -> Result<(), DurableError> {
-        if let Some(ttl) = self.idempotency_lease_ttl_ms {
-            LeaseRenewal::confirm(self.idempotency.as_ref(), lease, ttl).await?;
-        }
-        Ok(())
-    }
-
-    async fn stop_idempotency_lease_renewal(
-        &self,
-        stop: Option<LeaseRenewal>,
-        lease: &IdempotencyLease,
-    ) -> Result<(), DurableError> {
-        let Some(stop) = stop else {
-            return Ok(());
-        };
-        stop.cancel();
-        self.confirm_idempotency_lease(lease).await
-    }
-
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
         self.runtime = self.runtime.clone().with_event_store(event_store.clone());
         self
@@ -2813,36 +2917,21 @@ where
                 });
         };
         let mut renewal_stop = self.start_idempotency_lease_renewal(&lease);
-        let checkpoint = match self.checkpoints.load(&run_id).await {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: error.to_string(),
-                });
-            }
-        };
-        if let Some(cp) = &checkpoint {
-            if let Err(error) = self
-                .check_checkpoint_identity(&run_id, cp)
-                .await
-                .and_then(|_| Self::check_start_key(cp, &key))
-            {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
-            }
-        }
-        if let Err(error) = self.confirm_idempotency_lease(&lease).await {
-            drop(renewal_stop);
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: run_id,
-                message: error.to_string(),
-            });
-        }
+        let state = renewal_stop.as_ref().map(|guard| guard.state.clone());
         let cancellation = CancellationHandle::new();
         let execution = async {
+            let fail = |error: DurableError| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: error.to_string(),
+            };
+            let checkpoint = self.checkpoints.load(&run_id).await.map_err(fail)?;
+            if let Some(cp) = &checkpoint {
+                self.check_checkpoint_identity(&run_id, cp).await?;
+                Self::check_start_key(cp, &key)?;
+            }
+            if let Some(state) = state {
+                state.admit(self.idempotency.as_ref()).await.map_err(fail)?;
+            }
             match checkpoint {
                 Some(checkpoint) if checkpoint.completed => checkpoint_result(checkpoint)
                     .ok_or_else(|| RuntimeError::NodeFailed {
@@ -2910,30 +2999,17 @@ where
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(stop) = renewal_stop.as_ref() {
-                    stop.cancel();
-                }
-                let _ = self.idempotency.release_lease(&lease).await;
+                LeaseRenewal::release(renewal_stop, self.idempotency.as_ref(), &lease).await;
                 return Err(error);
             }
         };
-        if let Err(error) = self
-            .stop_idempotency_lease_renewal(renewal_stop, &lease)
-            .await
-        {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: run_id,
-                message: error.to_string(),
-            });
-        }
-        if let Err(error) = self.idempotency.put_lease(&lease, result.clone()).await {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(RuntimeError::NodeFailed {
-                node: run_id,
-                message: error.to_string(),
-            });
-        }
+        LeaseRenewal::publish(
+            renewal_stop,
+            self.idempotency.as_ref(),
+            &lease,
+            result.clone(),
+        )
+        .await?;
         Ok(result)
     }
 
@@ -3032,6 +3108,7 @@ where
                 });
         };
         let mut renewal_stop = self.start_idempotency_lease_renewal(&lease);
+        let state = renewal_stop.as_ref().map(|guard| guard.state.clone());
         let cancellation = CancellationHandle::new();
         let fail = |error: DurableError| RuntimeError::NodeFailed {
             node: run_id.clone(),
@@ -3068,9 +3145,12 @@ where
                     ));
                 }
                 checkpoint.resolution_index(&operation_id, step_id.as_deref())?;
-                self.confirm_idempotency_lease(&lease)
-                    .await
-                    .map_err(&fail)?;
+                if let Some(state) = state {
+                    state
+                        .admit(self.idempotency.as_ref())
+                        .await
+                        .map_err(&fail)?;
+                }
                 match self
                     .runtime
                     .resume_resolution(
@@ -3115,23 +3195,19 @@ where
         };
         let outcome =
             LeaseRenewal::protect(renewal_stop.as_mut(), &cancellation, &run_id, outcome).await?;
-        let commit = async {
-            let (result, blocked) = outcome?;
-            self.stop_idempotency_lease_renewal(renewal_stop, &lease)
-                .await
-                .map_err(&fail)?;
-            self.idempotency
-                .put_lease(&lease, result.clone())
-                .await
-                .map_err(&fail)?;
-            Ok::<_, RuntimeError>((result, blocked))
-        }
-        .await;
-        match commit {
-            Ok((result, None)) => Ok(result),
-            Ok((_, Some(blocked))) => Err(blocked),
+        match outcome {
+            Ok((result, blocked)) => {
+                LeaseRenewal::publish(
+                    renewal_stop,
+                    self.idempotency.as_ref(),
+                    &lease,
+                    result.clone(),
+                )
+                .await?;
+                blocked.map_or(Ok(result), Err)
+            }
             Err(error) => {
-                let _ = self.idempotency.release_lease(&lease).await;
+                LeaseRenewal::release(renewal_stop, self.idempotency.as_ref(), &lease).await;
                 Err(error)
             }
         }
@@ -4424,76 +4500,71 @@ impl MemoryControlPlane {
             lease.clone(),
             self.idempotency_lease_ttl_ms,
         );
-        if let Err(error) = self
-            .checkpoints
-            .bind_run_tenant(&run_id, &request.tenant_id)
-            .await
-        {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(match error {
-                DurableError::Conflict => {
-                    ControlPlaneError::Rejected("run id is already owned by another tenant".into())
-                }
-                other => ControlPlaneError::Durable(other.to_string()),
-            });
-        }
-        // Distinct command and idempotency keys can still target the same
-        // run. Serialize the active-handle check and snapshot read with Resume.
-        let admission = match self.remember_binding(&request.tenant_id, &run_id).await {
-            Ok(binding) => binding,
-            Err(error) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(error);
+        let state = renewal_stop.state.clone();
+        let cancellation = CancellationHandle::new();
+        let admit = async {
+            self.checkpoints
+                .bind_run_tenant(&run_id, &request.tenant_id)
+                .await
+                .map_err(|error| match error {
+                    DurableError::Conflict => ControlPlaneError::Rejected(
+                        "run id is already owned by another tenant".into(),
+                    ),
+                    other => ControlPlaneError::Durable(other.to_string()),
+                })?;
+            // Serialize snapshot inspection and active-handle registration with Resume.
+            let binding = self.remember_binding(&request.tenant_id, &run_id).await?;
+            let _admission = binding.lock().await;
+            if self.cancellations.lock().await.contains_key(&run_id) {
+                return Err(ControlPlaneError::IdempotencyConflict(key.clone()));
             }
-        };
-        let _admission = admission.lock().await;
-        if self.cancellations.lock().await.contains_key(&run_id) {
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(ControlPlaneError::IdempotencyConflict(key));
-        }
-        match self.checkpoints.load(&run_id).await {
-            Ok(None) => {}
-            Ok(Some(cp)) => {
-                // A previous owner may have died after committing the final
-                // checkpoint but before publishing the fenced receipt.
-                let Ok(reply) = completion(&cp) else {
-                    let _ = self.idempotency.release_lease(&lease).await;
-                    return Err(ControlPlaneError::IdempotencyConflict(key));
-                };
+            if let Some(cp) = self
+                .checkpoints
+                .load(&run_id)
+                .await
+                .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+            {
+                let reply = completion(&cp)?;
                 let result = RunResult {
-                    run_id,
+                    run_id: run_id.clone(),
                     output: cp.output.expect("completion checked output"),
                     state: cp.state,
                     steps: cp.steps,
                     events: cp.events,
                 };
-                self.idempotency
-                    .put_lease(&lease, result)
-                    .await
-                    .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
+                return Ok(Some((reply, result)));
+            }
+            state
+                .admit(self.idempotency.as_ref())
+                .await
+                .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
+            self.cancellations
+                .lock()
+                .await
+                .insert(run_id.clone(), cancellation.clone());
+            Ok(None)
+        };
+        match LeaseRenewal::protect(Some(&mut renewal_stop), &cancellation, &run_id, admit)
+            .await
+            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+        {
+            Ok(Some((reply, result))) => {
+                LeaseRenewal::publish(
+                    Some(renewal_stop),
+                    self.idempotency.as_ref(),
+                    &lease,
+                    result,
+                )
+                .await
+                .map_err(|error| ControlPlaneError::Durable(error.to_string()))?;
                 return Ok(reply);
             }
             Err(error) => {
-                let _ = self.idempotency.release_lease(&lease).await;
-                return Err(ControlPlaneError::Durable(error.to_string()));
+                LeaseRenewal::release(Some(renewal_stop), self.idempotency.as_ref(), &lease).await;
+                return Err(error);
             }
+            Ok(None) => {}
         }
-        if let Err(error) = LeaseRenewal::confirm(
-            self.idempotency.as_ref(),
-            &lease,
-            self.idempotency_lease_ttl_ms,
-        )
-        .await
-        {
-            drop(renewal_stop);
-            let _ = self.idempotency.release_lease(&lease).await;
-            return Err(ControlPlaneError::Durable(error.to_string()));
-        }
-        let cancellation = CancellationHandle::new();
-        self.cancellations
-            .lock()
-            .await
-            .insert(run_id.clone(), cancellation.clone());
         let mut runtime = self.runtime.as_ref().clone();
         runtime.start_digest = Some(identity);
         let checkpoints = self.checkpoints.clone();
@@ -4510,7 +4581,6 @@ impl MemoryControlPlane {
             initial_state: None,
             metadata: request.metadata,
         };
-        let lease_for_task = lease.clone();
         tokio_orchestration::spawn(async move {
             let work = runtime.run_with_cancel_and_budget_context_and_checkpoint(
                 run_id_for_task.clone(),
@@ -4528,13 +4598,18 @@ impl MemoryControlPlane {
                 work,
             )
             .await;
-            renewal_stop.cancel();
             match result {
                 Ok(Ok(result)) => {
-                    let _ = idempotency.put_lease(&lease_for_task, result).await;
+                    let _ = LeaseRenewal::publish(
+                        Some(renewal_stop),
+                        idempotency.as_ref(),
+                        &lease,
+                        result,
+                    )
+                    .await;
                 }
                 Ok(Err(_)) => {
-                    let _ = idempotency.release_lease(&lease_for_task).await;
+                    LeaseRenewal::release(Some(renewal_stop), idempotency.as_ref(), &lease).await;
                 }
                 Err(_) => {}
             }
@@ -8821,6 +8896,7 @@ mod tests {
     mod commit_tests;
     mod concurrency_tests;
     mod deployment_tests;
+    mod lease_tests;
     mod resolution_tests;
     mod retry_tests;
     mod wave_tests;
@@ -10791,8 +10867,11 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_renewal_loss_wins_over_simultaneously_ready_work() {
-        let mut guard = LeaseRenewal(tokio_orchestration::spawn(async {}));
-        while !guard.0.is_finished() {
+        let mut expired = IdempotencyLease::legacy("expired");
+        expired.expires_unix_ms = 0;
+        let mut guard =
+            LeaseRenewal::start(Arc::new(MemoryIdempotencyStore::default()), expired, 100);
+        while !guard.task.is_finished() {
             tokio_orchestration::task::yield_now().await;
         }
         let cancel = CancellationHandle::new();
