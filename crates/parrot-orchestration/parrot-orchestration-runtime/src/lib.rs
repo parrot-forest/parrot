@@ -1092,6 +1092,39 @@ pub struct IdempotencyLease {
 }
 
 impl IdempotencyLease {
+    // A synchronous checkpoint read may outlast the grant without yielding.
+    async fn admit<I: IdempotencyStore + ?Sized>(
+        &self,
+        renewal: Option<&LeaseState>,
+        store: &I,
+    ) -> Result<(), DurableError> {
+        match renewal {
+            Some(state) => state.admit(store).await,
+            None if self.expires_unix_ms > now_unix_ms() => Ok(()),
+            None => Err(DurableError::Fenced),
+        }
+    }
+
+    // A fixed grant never gains time while a store or executor is pending.
+    // Check wall time too: a stalled poll can finish after the timer was polled.
+    async fn within_grant<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        let remaining = self.expires_unix_ms.saturating_sub(now_unix_ms());
+        if remaining == 0 {
+            return None;
+        }
+        tokio_orchestration::pin!(work);
+        tokio_orchestration::select! {
+            biased;
+            _ = tokio_orchestration::time::sleep(Duration::from_millis(remaining)) => None,
+            result = std::future::poll_fn(|cx| {
+                if now_unix_ms() >= self.expires_unix_ms {
+                    return std::task::Poll::Ready(None);
+                }
+                work.as_mut().poll(cx).map(|value| (now_unix_ms() < self.expires_unix_ms).then_some(value))
+            }) => result,
+        }
+    }
+
     async fn acquire<I: IdempotencyStore + ?Sized>(
         store: &I,
         key: &str,
@@ -2630,25 +2663,27 @@ impl LeaseRenewal {
     // Drop the execution future without publishing a terminal cancellation.
     async fn protect<T>(
         guard: Option<&mut Self>,
+        lease: &IdempotencyLease,
         cancellation: &CancellationHandle,
         run_id: &str,
         work: impl std::future::Future<Output = T>,
     ) -> Result<T, RuntimeError> {
-        let Some(guard) = guard else {
-            return Ok(work.await);
+        let result = match guard {
+            Some(guard) => tokio_orchestration::select! {
+                biased;
+                _ = &mut guard.task => None,
+                output = work => Some(output),
+            },
+            None => lease.within_grant(work).await,
         };
-        tokio_orchestration::select! {
-            biased;
-            _ = &mut guard.task => {
-                cancellation.cancel();
-                Err(RuntimeError::Unknown {
-                    node: run_id.to_owned(),
-                    operation_id: format!("{run_id}:in-flight"),
-                    reason: "idempotency lease lost during execution".into(),
-                })
+        result.ok_or_else(|| {
+            cancellation.cancel();
+            RuntimeError::Unknown {
+                node: run_id.to_owned(),
+                operation_id: format!("{run_id}:in-flight"),
+                reason: "idempotency lease lost during execution".into(),
             }
-            output = work => Ok(output),
-        }
+        })
     }
 
     async fn release<I: IdempotencyStore + ?Sized>(
@@ -2668,7 +2703,7 @@ impl LeaseRenewal {
                 .await;
             }
         } else {
-            let _ = store.release_lease(lease).await;
+            let _ = lease.within_grant(store.release_lease(lease)).await;
         }
     }
 
@@ -2711,7 +2746,10 @@ impl LeaseRenewal {
             .await
             .map_err(|_| unknown("receipt commit timed out".into()))?
         } else {
-            store.put_lease(lease, result).await
+            lease
+                .within_grant(store.put_lease(lease, result))
+                .await
+                .ok_or_else(|| unknown("lease expired before receipt confirmation".into()))?
         };
         match write {
             Ok(()) => Ok(()),
@@ -2781,6 +2819,8 @@ where
         Ok(())
     }
 
+    /// Without renewal, the original grant bounds execution and publication.
+    /// Expiry during execution returns Unknown and leaves the checkpoint for recovery.
     /// Enables automatic renewal for long-running idempotent work. Renewal is
     /// attempted at half the remaining lease lifetime, capped at half the
     /// configured TTL. Ownership is checked again before committing a result.
@@ -2925,9 +2965,10 @@ where
                 self.check_checkpoint_identity(&run_id, cp).await?;
                 Self::check_start_key(cp, &key)?;
             }
-            if let Some(state) = state {
-                state.admit(self.idempotency.as_ref()).await.map_err(fail)?;
-            }
+            lease
+                .admit(state.as_deref(), self.idempotency.as_ref())
+                .await
+                .map_err(fail)?;
             match checkpoint {
                 Some(checkpoint) if checkpoint.completed => checkpoint_result(checkpoint)
                     .ok_or_else(|| RuntimeError::NodeFailed {
@@ -2990,8 +3031,14 @@ where
                     .map(|(result, _)| result),
             }
         };
-        let result =
-            LeaseRenewal::protect(renewal_stop.as_mut(), &cancellation, &run_id, execution).await?;
+        let result = LeaseRenewal::protect(
+            renewal_stop.as_mut(),
+            &lease,
+            &cancellation,
+            &run_id,
+            execution,
+        )
+        .await?;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -3139,12 +3186,10 @@ where
                     ));
                 }
                 checkpoint.resolution_index(&operation_id, step_id.as_deref())?;
-                if let Some(state) = state {
-                    state
-                        .admit(self.idempotency.as_ref())
-                        .await
-                        .map_err(&fail)?;
-                }
+                lease
+                    .admit(state.as_deref(), self.idempotency.as_ref())
+                    .await
+                    .map_err(&fail)?;
                 match self
                     .runtime
                     .resume_resolution(
@@ -3187,8 +3232,14 @@ where
                 }),
             }
         };
-        let outcome =
-            LeaseRenewal::protect(renewal_stop.as_mut(), &cancellation, &run_id, outcome).await?;
+        let outcome = LeaseRenewal::protect(
+            renewal_stop.as_mut(),
+            &lease,
+            &cancellation,
+            &run_id,
+            outcome,
+        )
+        .await?;
         match outcome {
             Ok((result, blocked)) => {
                 LeaseRenewal::publish(
@@ -4536,9 +4587,15 @@ impl MemoryControlPlane {
                 .insert(run_id.clone(), cancellation.clone());
             Ok(None)
         };
-        match LeaseRenewal::protect(Some(&mut renewal_stop), &cancellation, &run_id, admit)
-            .await
-            .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
+        match LeaseRenewal::protect(
+            Some(&mut renewal_stop),
+            &lease,
+            &cancellation,
+            &run_id,
+            admit,
+        )
+        .await
+        .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
         {
             Ok(Some((reply, result))) => {
                 LeaseRenewal::publish(
@@ -4585,6 +4642,7 @@ impl MemoryControlPlane {
             );
             let result = LeaseRenewal::protect(
                 Some(&mut renewal_stop),
+                &lease,
                 &cancellation,
                 &run_id_for_task,
                 work,
@@ -10867,13 +10925,16 @@ mod tests {
     async fn durable_renewal_loss_wins_over_simultaneously_ready_work() {
         let mut expired = IdempotencyLease::legacy("expired");
         expired.expires_unix_ms = 0;
-        let mut guard =
-            LeaseRenewal::start(Arc::new(MemoryIdempotencyStore::default()), expired, 100);
+        let mut guard = LeaseRenewal::start(
+            Arc::new(MemoryIdempotencyStore::default()),
+            expired.clone(),
+            100,
+        );
         while !guard.task.is_finished() {
             tokio_orchestration::task::yield_now().await;
         }
         let cancel = CancellationHandle::new();
-        let result = LeaseRenewal::protect(Some(&mut guard), &cancel, "run", async {
+        let result = LeaseRenewal::protect(Some(&mut guard), &expired, &cancel, "run", async {
             panic!("must not poll new work after losing ownership");
         })
         .await;
@@ -10883,15 +10944,20 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_renewal_loss_interrupts_active_node() {
-        renewal_loss_during_execution(false).await;
+        lease_loss_during_execution(true, false).await;
     }
 
     #[tokio_orchestration::test]
     async fn durable_renewal_loss_bounds_blocked_store() {
-        renewal_loss_during_execution(true).await;
+        lease_loss_during_execution(true, true).await;
     }
 
-    async fn renewal_loss_during_execution(block_renewal: bool) {
+    #[tokio_orchestration::test]
+    async fn fixed_lease_bounds_in_flight_work_and_recovers_without_redispatch() {
+        lease_loss_during_execution(false, false).await;
+    }
+
+    async fn lease_loss_during_execution(renew: bool, block_renewal: bool) {
         #[derive(Default)]
         struct Pending {
             calls: std::sync::atomic::AtomicUsize,
@@ -10937,8 +11003,12 @@ mod tests {
             .unwrap(),
             cp.clone(),
             store.clone(),
-        )
-        .with_idempotency_lease_ttl_ms(250);
+        );
+        let durable = if renew {
+            durable.with_idempotency_lease_ttl_ms(250)
+        } else {
+            durable
+        };
         let mut run = Box::pin(durable.run("busy", "run", OrchestrationValue::Null));
         assert!(futures::poll!(&mut run).is_pending());
         let before = cp.load("run").await.unwrap().unwrap();
@@ -10947,7 +11017,7 @@ mod tests {
         let mut successor = None;
         if block_renewal {
             blocked = Some(store.claims.write().await);
-        } else {
+        } else if renew {
             store
                 .claims
                 .write()

@@ -169,6 +169,126 @@ fn runtime() -> InlineRuntime {
 }
 
 #[tokio_orchestration::test]
+async fn fixed_lease_expired_start_cannot_write_after_takeover() {
+    let cp = Arc::new(MemoryCheckpointStore::default());
+    let keys = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(TTL));
+    let durable = DurableRuntime::new(runtime(), cp.clone(), keys.clone());
+    let blocked = cp.entries.write().await;
+    let mut start = Box::pin(durable.run("key", "run", OrchestrationValue::Null));
+    assert!(futures::poll!(&mut start).is_pending());
+    tokio_orchestration::time::sleep(Duration::from_millis(TTL + 20)).await;
+    let next = keys.claim_lease("key").await.unwrap().unwrap();
+    drop(blocked);
+    let result = timeout(LIMIT, start).await;
+    assert!(
+        cp.load("run").await.unwrap().is_none(),
+        "stale start wrote a checkpoint"
+    );
+    assert!(
+        matches!(result, Ok(Err(RuntimeError::Unknown { .. }))),
+        "{result:?}"
+    );
+    assert_eq!(keys.claims.read().await["key"], next);
+}
+
+#[tokio_orchestration::test]
+async fn fixed_lease_late_synchronous_load_cannot_enter_execution() {
+    #[derive(Default)]
+    struct SlowCheckpoint(AtomicUsize);
+    #[async_trait]
+    impl CheckpointStore for SlowCheckpoint {
+        async fn load(&self, _: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            std::thread::sleep(Duration::from_millis(TTL + 20));
+            Ok(None)
+        }
+        async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn compare_and_set(
+            &self,
+            _: &str,
+            _: u64,
+            cp: RunCheckpoint,
+        ) -> Result<(), DurableError> {
+            self.save(cp).await
+        }
+    }
+    let cp = Arc::new(SlowCheckpoint::default());
+    let keys = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(TTL));
+    let durable = DurableRuntime::new(runtime(), cp.clone(), keys);
+    let result = durable.run("key", "run", OrchestrationValue::Null).await;
+    assert!(matches!(result, Err(RuntimeError::Unknown { .. })));
+    assert_eq!(cp.0.load(Ordering::SeqCst), 0, "late load admitted a write");
+}
+
+#[tokio_orchestration::test]
+async fn fixed_lease_expired_resolution_cannot_advance_after_takeover() {
+    use super::resolution_tests::{setup, step};
+    let (rt, store, cp) = setup(false).await;
+    let keys = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(TTL));
+    let durable = DurableRuntime::new(rt, store.clone(), keys.clone());
+    let blocked = store.entries.write().await;
+    let mut resolve = Box::pin(durable.resolve_step("review", "shared", step(&cp, 1)));
+    assert!(futures::poll!(&mut resolve).is_pending());
+    tokio_orchestration::time::sleep(Duration::from_millis(TTL + 20)).await;
+    let next = keys.claim_lease("review").await.unwrap().unwrap();
+    drop(blocked);
+    let result = timeout(LIMIT, resolve).await;
+    assert!(
+        store.load("shared").await.unwrap() == Some(cp),
+        "stale resolution changed checkpoint"
+    );
+    assert!(
+        matches!(result, Ok(Err(RuntimeError::Unknown { .. }))),
+        "{result:?}"
+    );
+    assert_eq!(keys.claims.read().await["review"], next);
+}
+
+#[tokio_orchestration::test]
+async fn fixed_lease_bounds_lost_receipt_and_replays_checkpoint() {
+    let cp = Arc::new(MemoryCheckpointStore::default());
+    let keys = FaultStore::new(Fault::LostReceipt);
+    let durable = DurableRuntime::new(runtime(), cp.clone(), keys.clone());
+    let invoke = || durable.run("key", "run", OrchestrationValue::text("paid"));
+    let result = timeout(LIMIT, invoke()).await;
+    assert!(
+        matches!(result, Ok(Err(RuntimeError::Unknown { .. }))),
+        "{result:?}"
+    );
+    let saved = cp.load("run").await.unwrap().unwrap();
+    assert!(saved.completed);
+    assert!(keys.get("key").await.unwrap().is_some());
+    assert_eq!(
+        invoke().await.unwrap().output,
+        OrchestrationValue::text("paid")
+    );
+    assert_eq!(cp.load("run").await.unwrap(), Some(saved));
+    assert_eq!(keys.renewals.load(Ordering::SeqCst), 0);
+}
+
+#[tokio_orchestration::test]
+async fn fixed_lease_bounds_cleanup_without_masking_original_error() {
+    let keys = FaultStore::new(Fault::StuckRelease);
+    let durable = DurableRuntime::new(
+        runtime(),
+        Arc::new(MemoryCheckpointStore::default()),
+        keys.clone(),
+    );
+    let result = timeout(
+        LIMIT,
+        durable.resolve("missing", "run", "op", OrchestrationValue::Null),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(Err(RuntimeError::NodeFailed { message, .. })) if message.contains("no checkpoint"))
+    );
+    assert_eq!(keys.renewals.load(Ordering::SeqCst), 0);
+    assert!(keys.claim_lease("missing").await.unwrap().is_some());
+}
+
+#[tokio_orchestration::test]
 async fn durable_renewal_loss_interrupts_checkpoint_load() {
     let cp = Arc::new(MemoryCheckpointStore::default());
     let keys = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(TTL));
