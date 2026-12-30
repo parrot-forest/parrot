@@ -269,17 +269,26 @@ impl ActorTellJournal {
         ))
     }
 
-    async fn commit(&self, record: &Record) -> Result<(), DurableError> {
+    async fn commit(&self, record: &Record, deadline: Option<u64>) -> Result<(), DurableError> {
         let version = record.version();
+        // Only admission grants new work. A withdrawal or business receipt
+        // must remain recordable after the original deadline.
+        let validity = match record.phase {
+            Phase::Offered | Phase::Claimed(_) => Some(0..deadline.ok_or(DurableError::Conflict)?),
+            Phase::Withdrawn | Phase::Settled(..) => None,
+        };
         self.store
-            .commit(DurableCommitRequest {
-                checkpoint: record.checkpoint()?,
-                expected_checkpoint_version: version - 1,
-                expected_event_sequence: version - 1,
-                events: vec![record.event()?],
-                effects: vec![],
-                fencing_token: version,
-            })
+            .commit_with_validity(
+                DurableCommitRequest {
+                    checkpoint: record.checkpoint()?,
+                    expected_checkpoint_version: version - 1,
+                    expected_event_sequence: version - 1,
+                    events: vec![record.event()?],
+                    effects: vec![],
+                    fencing_token: version,
+                },
+                validity,
+            )
             .await
     }
 
@@ -359,7 +368,7 @@ impl ActorTellJournal {
             binding,
             phase: Phase::Offered,
         };
-        match self.commit(&row).await {
+        match self.commit(&row, request.deadline_unix_ms).await {
             Ok(()) => Ok(Admission::Dispatch(row.binding)),
             Err(DurableError::Conflict | DurableError::Fenced) => {
                 let current = self.load(&key).await?.ok_or(DurableError::Conflict)?;
@@ -417,7 +426,7 @@ impl ActorTellJournal {
             binding: row.binding.clone(),
             phase: Phase::Claimed(nonce),
         };
-        match self.commit(&claimed).await {
+        match self.commit(&claimed, Some(deadline)).await {
             Ok(()) => {
                 let claim = ActorTellClaim {
                     journal: self.clone(),
@@ -464,7 +473,7 @@ impl ActorTellJournal {
             binding,
             phase: Phase::Withdrawn,
         };
-        match self.commit(&withdrawn).await {
+        match self.commit(&withdrawn, None).await {
             Ok(()) => Ok(true),
             Err(DurableError::Conflict | DurableError::Fenced) => {
                 Ok(self.load(&withdrawn.binding.key).await? == Some(withdrawn))
@@ -494,7 +503,7 @@ impl ActorTellJournal {
         if current.binding != *binding || current.phase != Phase::Claimed(nonce) {
             return Err(DurableError::Conflict);
         }
-        if let Err(error) = self.commit(&expected).await {
+        if let Err(error) = self.commit(&expected, None).await {
             if self.load(&binding.key).await?.as_ref() != Some(&expected) {
                 return Err(error);
             }

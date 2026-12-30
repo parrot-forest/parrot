@@ -40,13 +40,29 @@ impl DeliveryReceiptProvider for Transport {
 struct FaultStore {
     inner: MemoryAtomicDurableStore,
     lose_version: AtomicUsize,
+    lock_time: Mutex<Option<u64>>,
+    windows: Mutex<Vec<Option<std::ops::Range<u64>>>>,
 }
 
 #[async_trait]
 impl AtomicDurableStore for FaultStore {
     async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+        self.commit_with_validity(request, None).await
+    }
+
+    async fn commit_with_validity(
+        &self,
+        request: DurableCommitRequest,
+        validity: Option<std::ops::Range<u64>>,
+    ) -> Result<(), DurableError> {
+        self.windows.lock().unwrap().push(validity.clone());
+        if let (Some(time), Some(window)) = (*self.lock_time.lock().unwrap(), &validity) {
+            if !window.contains(&time) {
+                return Err(DurableError::Fenced);
+            }
+        }
         let version = request.checkpoint.checkpoint_version;
-        self.inner.commit(request).await?;
+        self.inner.commit_with_validity(request, validity).await?;
         if self.lose_version.load(Ordering::SeqCst) == version as usize {
             return Err(DurableError::Unknown {
                 operation_id: "commit".into(),
@@ -271,6 +287,90 @@ async fn cancellation_withdraws_only_unclaimed_tells_and_preserves_late_decision
         assert_eq!(proof().await.unwrap(), expected);
     }
     system.shutdown_internal().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_deadline_fences_offer_under_storage_lock() {
+    deadline_case("offer").await;
+}
+
+#[tokio::test]
+async fn parent_deadline_fences_claim_but_allows_withdrawal() {
+    deadline_case("claim").await;
+}
+
+#[tokio::test]
+async fn parent_deadline_does_not_discard_a_business_receipt() {
+    deadline_case("settle").await;
+}
+
+async fn deadline_case(phase: &str) {
+    let system = ThreadActorSystem::shared(Default::default());
+    let actor = system
+        .spawn_root_typed_thread(EchoActor, EmptyConfig)
+        .await
+        .unwrap();
+    let store = Arc::new(FaultStore::default());
+    let target = journal(store.clone(), &actor.path());
+    let transport = Arc::new(Transport::default());
+    let adapter = ActorNodeAdapter::new(actor.clone_boxed())
+        .with_delivery_receipt(transport.clone())
+        .with_durable_tell(target.clone())
+        .unwrap();
+    let (mut node, mut ctx) = stream_fixture();
+    node.timeout_ms = Some(30_000);
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000;
+    ctx.deadline_unix_ms = Some(deadline);
+    let key = target.ledger_key(&node, &ctx).unwrap();
+    let clock = |time| *store.lock_time.lock().unwrap() = Some(time);
+    clock(if phase == "offer" {
+        deadline
+    } else {
+        deadline - 1
+    });
+    dispatch(&adapter, &node, &ctx).await;
+    let deliveries = transport.deliveries.lock().unwrap().clone();
+    system.shutdown_internal().await.unwrap();
+    let mut windows = vec![Some(0..deadline)];
+    if phase == "offer" {
+        assert!(deliveries.is_empty(), "expired offer reached transport");
+        assert!(store.load(&key).await.unwrap().is_none());
+        assert!(store.read(&key).await.unwrap().is_empty());
+    } else {
+        let [request] = deliveries.as_slice() else {
+            panic!("expected one delivery")
+        };
+        assert_eq!(request.deadline_unix_ms, Some(deadline));
+        windows.push(Some(0..deadline));
+        windows.push(None);
+        if phase == "claim" {
+            clock(deadline);
+            assert!(
+                target.claim(request).await.unwrap().is_none(),
+                "expired claim admitted"
+            );
+            assert_eq!(store.read(&key).await.unwrap().len(), 1);
+            assert!(target.withdraw_unclaimed(&node, &ctx).await.unwrap());
+            assert_eq!(store.read(&key).await.unwrap().len(), 2);
+        } else {
+            let claim = target.claim(request).await.unwrap().unwrap();
+            clock(deadline + 1);
+            let receipt = claim
+                .receipt("invoice-1", ActorTellOutcome::Completed)
+                .unwrap();
+            claim.settle(&receipt).await.unwrap();
+            assert!(matches!(
+                target.recover_attempt(&node, &ctx).await.unwrap(),
+                Some(NodeOutcome::Completed { .. })
+            ));
+            assert_eq!(store.read(&key).await.unwrap().len(), 3);
+        }
+    }
+    assert_eq!(*store.windows.lock().unwrap(), windows);
 }
 
 #[tokio::test]

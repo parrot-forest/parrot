@@ -562,6 +562,50 @@ async fn wait_for_expiry(store: &PostgresAtomicDurableStore, expiry: u64) {
 }
 
 #[tokio::test]
+async fn postgres_timed_commit_expiring_while_blocked_publishes_nothing() {
+    let Some(db) = store().await else { return };
+    let ns = db.namespace();
+    let mut gate = db.pool().begin().await.unwrap();
+    let (pid, expiry): (i32, i64) = sqlx::query_as(
+        "select pg_backend_pid(), floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 1000
+         from pg_advisory_xact_lock(hashtextextended($1, 0))",
+    )
+    .bind(format!(
+        "{}:{}:{}:{}",
+        ns.application_id, ns.runtime_id, ns.tenant_id, ns.run_id
+    ))
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
+    let expiry = u64::try_from(expiry).unwrap();
+    let request = DurableCommitRequest {
+        checkpoint: checkpoint("run-1", 0, 0),
+        expected_checkpoint_version: 0,
+        ..leased_commit(1)
+    };
+    let peer = db.clone();
+    let delayed = request.clone();
+    let writer =
+        tokio::spawn(async move { peer.commit_with_validity(delayed, Some(0..expiry)).await });
+    wait_for_blocked_expiry(&db, pid, expiry).await;
+    gate.commit().await.unwrap();
+    assert!(matches!(writer.await.unwrap(), Err(DurableError::Fenced)));
+    assert!(db.load("run-1").await.unwrap().is_none());
+    assert!(db.read("run-1").await.unwrap().is_empty());
+    assert!(db.pending("tenant-a", 10).await.unwrap().is_empty());
+    db.commit(request).await.unwrap();
+    assert_eq!(
+        db.load("run-1").await.unwrap(),
+        Some(checkpoint("run-1", 1, 1))
+    );
+    assert_eq!(db.read("run-1").await.unwrap(), leased_commit(1).events);
+    assert_eq!(
+        db.pending("tenant-a", 10).await.unwrap(),
+        leased_commit(1).effects
+    );
+}
+
+#[tokio::test]
 async fn postgres_waiting_writer_sees_first_enrollment_even_with_repeatable_read_default() {
     let Some(store) = store().await else { return };
     let ns = store.namespace();
