@@ -474,11 +474,33 @@ async fn unknown_confirmation_is_not_repeated_after_cache_write_failure() {
         async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
             self.0.get(key).await
         }
-        async fn put(&self, key: String, value: RunResult) -> Result<(), DurableError> {
+        async fn put(&self, _: String, _: RunResult) -> Result<(), DurableError> {
+            panic!("unfenced publication")
+        }
+        async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+            self.0.claim_lease(key).await
+        }
+        async fn renew_lease(
+            &self,
+            lease: &IdempotencyLease,
+            ttl: u64,
+        ) -> Result<IdempotencyLease, DurableError> {
+            self.0.renew_lease(lease, ttl).await
+        }
+        async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+            self.0.release_lease(lease).await
+        }
+        async fn put_lease(
+            &self,
+            lease: &IdempotencyLease,
+            value: RunResult,
+        ) -> Result<(), DurableError> {
             if self.1.swap(false, Ordering::SeqCst) {
+                // The injected failure is known to precede the write.
+                self.0.release_lease(lease).await?;
                 return Err(DurableError::Store("cache write failed".into()));
             }
-            self.0.put(key, value).await
+            self.0.put_lease(lease, value).await
         }
     }
     let payment = Arc::new(Payment(0.into()));

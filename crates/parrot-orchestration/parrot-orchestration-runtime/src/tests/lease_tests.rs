@@ -7,6 +7,9 @@ const LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum Fault {
+    ForeignClaim,
+    BlankClaim,
+    ExpiredClaim,
     Admission,
     Finish,
     LostReceipt,
@@ -41,7 +44,16 @@ impl IdempotencyStore for FaultStore {
         panic!("unfenced write");
     }
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
-        self.inner.claim_lease(key).await
+        let mut claim = self.inner.claim_lease(key).await?;
+        if let Some(lease) = &mut claim {
+            match self.fault {
+                Fault::ForeignClaim => lease.key.push_str("-foreign"),
+                Fault::BlankClaim => lease.token = " ".into(),
+                Fault::ExpiredClaim => lease.expires_unix_ms = 0,
+                _ => {}
+            }
+        }
+        Ok(claim)
     }
     async fn renew_lease(
         &self,
@@ -80,6 +92,69 @@ impl IdempotencyStore for FaultStore {
             return std::future::pending().await;
         }
         self.inner.release_lease(lease).await
+    }
+}
+
+#[derive(Default)]
+struct KeyOnly(AtomicUsize);
+
+#[async_trait]
+impl IdempotencyStore for KeyOnly {
+    async fn get(&self, _: &str) -> Result<Option<RunResult>, DurableError> {
+        Ok(None)
+    }
+    async fn put(&self, _: String, _: RunResult) -> Result<(), DurableError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio_orchestration::test]
+async fn lease_boundary_cannot_infer_ownership_from_missing_result() {
+    let keys = KeyOnly::default();
+    let (a, b) = tokio_orchestration::join!(keys.claim_lease("key"), keys.claim_lease("key"));
+    assert!(a.is_err() && b.is_err(), "unfenced owners: {a:?} {b:?}");
+    assert!(keys.claim("key").await.is_err());
+    assert!(keys.release("key").await.is_err());
+}
+
+#[tokio_orchestration::test]
+async fn lease_boundary_rejects_key_only_publication_and_release() {
+    let keys = KeyOnly::default();
+    let lease = IdempotencyLease {
+        key: "key".into(),
+        token: "owner".into(),
+        expires_unix_ms: u64::MAX,
+    };
+    let result = runtime()
+        .run("run", OrchestrationValue::Null)
+        .await
+        .unwrap();
+    assert!(
+        keys.put_lease(&lease, result).await.is_err(),
+        "unfenced put succeeded"
+    );
+    assert_eq!(keys.0.load(Ordering::SeqCst), 0);
+    assert!(keys.release_lease(&lease).await.is_err());
+    assert!(keys
+        .renew_lease(&IdempotencyLease::legacy("key"), 100)
+        .await
+        .is_err());
+}
+
+#[tokio_orchestration::test]
+async fn lease_boundary_rejects_invalid_initial_claim_before_checkpoint() {
+    for fault in [Fault::ForeignClaim, Fault::BlankClaim, Fault::ExpiredClaim] {
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let keys = FaultStore::new(fault);
+        let durable = DurableRuntime::new(runtime(), cp.clone(), keys.clone());
+        let result = durable.run("key", "run", OrchestrationValue::Null).await;
+        assert!(result.is_err());
+        assert!(
+            cp.load("run").await.unwrap().is_none(),
+            "invalid claim reached checkpoint"
+        );
+        assert_eq!(keys.renewals.load(Ordering::SeqCst), 0);
     }
 }
 

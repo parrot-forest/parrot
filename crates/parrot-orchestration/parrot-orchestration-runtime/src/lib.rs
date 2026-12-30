@@ -1049,54 +1049,37 @@ pub trait IdempotencyStore: Send + Sync {
     /// Use `put_lease` for operations that can outlive their original claim.
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError>;
 
-    /// Acquires a fenced lease for a side effect. Implementations with a
-    /// durable token must override this method. The default keeps old stores
-    /// source-compatible while exposing the same shape to new runtimes.
-    async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
-        if self.claim(key).await? {
-            Ok(Some(IdempotencyLease::legacy(key)))
-        } else {
-            Ok(None)
-        }
+    /// Lease operations require atomic ownership checks. A missing result
+    /// alone cannot distinguish a free key from another worker's claim.
+    async fn claim_lease(&self, _key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
+        Err(DurableError::Fenced)
     }
 
-    /// Commits a result only while the caller still owns the lease. Legacy
-    /// stores fall back to their original put contract.
     async fn put_lease(
         &self,
-        lease: &IdempotencyLease,
-        result: RunResult,
+        _lease: &IdempotencyLease,
+        _result: RunResult,
     ) -> Result<(), DurableError> {
-        self.put(lease.key.clone(), result).await
+        Err(DurableError::Fenced)
     }
 
-    /// Extends an active fencing lease without changing its token. Durable
-    /// implementations must reject an expired or superseded owner.
     async fn renew_lease(
         &self,
-        lease: &IdempotencyLease,
-        ttl_ms: u64,
+        _lease: &IdempotencyLease,
+        _ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
-        if lease.token.is_empty() {
-            return Ok(lease.clone());
-        }
-        let _ = ttl_ms;
-        Err(DurableError::Store(
-            "idempotency lease renewal is not supported".into(),
-        ))
+        Err(DurableError::Fenced)
     }
 
-    /// Releases a lease only when its fencing token is still current. Legacy
-    /// stores fall back to key-based release for compatibility.
-    async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
-        self.release(&lease.key).await
+    async fn release_lease(&self, _lease: &IdempotencyLease) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
     }
 
-    async fn claim(&self, key: &str) -> Result<bool, DurableError> {
-        Ok(self.get(key).await?.is_none())
+    async fn claim(&self, _key: &str) -> Result<bool, DurableError> {
+        Err(DurableError::Fenced)
     }
     async fn release(&self, _key: &str) -> Result<(), DurableError> {
-        Ok(())
+        Err(DurableError::Fenced)
     }
 }
 
@@ -1109,6 +1092,21 @@ pub struct IdempotencyLease {
 }
 
 impl IdempotencyLease {
+    async fn acquire<I: IdempotencyStore + ?Sized>(
+        store: &I,
+        key: &str,
+    ) -> Result<Option<Self>, DurableError> {
+        let lease = store.claim_lease(key).await?;
+        if lease.as_ref().is_some_and(|l| {
+            l.key != key || l.token.trim().is_empty() || l.expires_unix_ms <= now_unix_ms()
+        }) {
+            // Never release a malformed grant: it may name another owner's key.
+            return Err(DurableError::Fenced);
+        }
+        Ok(lease)
+    }
+
+    #[cfg(test)]
     fn legacy(key: &str) -> Self {
         Self {
             key: key.to_owned(),
@@ -2899,14 +2897,12 @@ where
         if let Some(result) = self.replay_cached(&key, &run_id, None).await? {
             return Ok(result);
         }
-        let Some(lease) =
-            self.idempotency
-                .claim_lease(&key)
-                .await
-                .map_err(|e| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: e.to_string(),
-                })?
+        let Some(lease) = IdempotencyLease::acquire(self.idempotency.as_ref(), &key)
+            .await
+            .map_err(|e| RuntimeError::NodeFailed {
+                node: run_id.clone(),
+                message: e.to_string(),
+            })?
         else {
             return self
                 .replay_cached(&key, &run_id, None)
@@ -3090,9 +3086,7 @@ where
         {
             return Ok(result);
         }
-        let Some(lease) = self
-            .idempotency
-            .claim_lease(&idempotency_key)
+        let Some(lease) = IdempotencyLease::acquire(self.idempotency.as_ref(), &idempotency_key)
             .await
             .map_err(|error| RuntimeError::NodeFailed {
                 node: run_id.clone(),
@@ -4485,9 +4479,7 @@ impl MemoryControlPlane {
             }
             return completion(&checkpoint);
         }
-        let Some(lease) = self
-            .idempotency
-            .claim_lease(&key)
+        let Some(lease) = IdempotencyLease::acquire(self.idempotency.as_ref(), &key)
             .await
             .map_err(|error| ControlPlaneError::Durable(error.to_string()))?
         else {
