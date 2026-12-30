@@ -98,6 +98,13 @@ create table if not exists orchestration_schema_authorities (
   epoch bigint not null check(epoch>0), public_key bytea check(octet_length(public_key)=32),
   primary key(application_id,runtime_id,tenant_id,scope)
 );
+create table if not exists orchestration_schema_grants (
+  application_id text not null, runtime_id text not null, tenant_id text not null, scope text not null,
+  epoch bigint not null check(epoch>0), minimum_revision bigint not null check(minimum_revision>0),
+  valid_from_ms bigint not null check(valid_from_ms>0), valid_until_ms bigint not null check(valid_until_ms>valid_from_ms),
+  signature bytea not null check(octet_length(signature)=64),
+  primary key(application_id,runtime_id,tenant_id,scope)
+);
 create table if not exists orchestration_schema_deployments (
   application_id text not null, runtime_id text not null, tenant_id text not null, scope text not null,
   epoch bigint not null check(epoch>0), revision bigint not null check(revision>0),

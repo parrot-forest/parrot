@@ -19,9 +19,12 @@ from orchestration_scheme_failover import standby
 TEST = "schemas::deployment::signed::promotion::participant"
 STATE = """select jsonb_build_array(a.application_id, a.runtime_id, a.tenant_id, a.scope,
     a.epoch, a.public_key is not null, d.epoch, d.revision, encode(d.digest,'hex'),
-    encode(sha256(d.snapshot),'hex'), encode(sha256(d.signature),'hex'))
+    encode(sha256(d.snapshot),'hex'), encode(sha256(d.signature),'hex'),
+    encode(sha256(convert_to(to_jsonb(g)::text,'UTF8')),'hex'))
     from orchestration_schema_authorities a full join orchestration_schema_deployments d
-    using(application_id,runtime_id,tenant_id,scope)"""
+    using(application_id,runtime_id,tenant_id,scope)
+    join orchestration_schema_grants g on g.application_id=a.application_id
+    and g.runtime_id=a.runtime_id and g.tenant_id=a.tenant_id and g.scope=a.scope and g.epoch=a.epoch"""
 CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3)}
 FAULTS = {"posted": 87, "unposted": 86}
 MODES = ("direct", "resident", "restartable")
@@ -207,6 +210,10 @@ def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct")
     backend = f"SCHEMA_BACKEND {worker_os} promoted unix reader"
     if [line for line in lines if line.startswith("SCHEMA_BACKEND ")] != [backend]:
         raise RuntimeError("unexpected recovery backend")
+    epoch, active, _ = CASES["active" if case in FAULTS else case]
+    if [s for s in lines if s.startswith("SCHEMA_AUTHORITY ")] != [
+            f"SCHEMA_AUTHORITY {epoch} {str(active).lower()}"]:
+        raise RuntimeError("missing or stale signed schema authority")
     expected = [] if case == "revoked" or phase == "offline" else ["SCHEMA_VM validated 5 6"]
     if [line for line in lines if line.startswith("SCHEMA_VM ")] != expected:
         raise RuntimeError("unexpected Scheme execution after promotion")
@@ -224,7 +231,7 @@ def cycle(args, case, mode="direct", independent=False):
                 raise RuntimeError("synchronous replay is required")
             bootstrap, waiting = participant(args, db, case, "deploy", mode=mode)
             sql(db, 55433, "create role schema_reader login")
-            sql(db, 55433, "grant select on orchestration_schema_authorities, "
+            sql(db, 55433, "grant select on orchestration_schema_authorities, orchestration_schema_grants, "
                            "orchestration_schema_deployments to schema_reader")
             sql(db, 55433, "create role workflow_resumer login")
             sql(db, 55433, """grant select on orchestration_workflow_records,
@@ -238,9 +245,10 @@ def cycle(args, case, mode="direct", independent=False):
             sql(db, 55433, "grant insert,update on orchestration_runs to workflow_resumer")
             sql(db, 55433, "grant update(expires_unix_ms) on orchestration_leases to workflow_resumer")
             sql(db, 55433, "grant delete on orchestration_application_wakes to workflow_resumer")
-            app, previous, current, digest = bootstrap
-            if (previous != current) != (case == "rotated"):
-                raise RuntimeError("unexpected issuer transition")
+            app, root, current, digest = bootstrap
+            epoch = CASES["active" if case in FAULTS else case]
+            if current != epoch[0] or len(bytes(root)) != 32 or not any(root):
+                raise RuntimeError("unexpected trust root or epoch")
             before = sql(db, 55433, STATE)
             pending = sql(db, 55433, APPROVAL)
             original = json.loads(pending)
@@ -252,10 +260,9 @@ def cycle(args, case, mode="direct", independent=False):
                 pending = sql(db, 55433, APPROVAL)
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("standby missing approval")
-            epoch = CASES["active" if case in FAULTS else case]
             expected = [app, "consumer", "tenant-a", "billing/tenant-a", *epoch,
                         21, bytes(digest).hex(), bytes(digest).hex()]
-            if json.loads(before)[:-1] != expected or sql(db, 55434, STATE) != before:
+            if json.loads(before)[:-2] != expected or sql(db, 55434, STATE) != before:
                 raise RuntimeError("signed registry was not fully replicated")
             if sql(db, 55434, "select pg_is_in_recovery()") != "t":
                 raise RuntimeError("standby already writable")
@@ -292,7 +299,8 @@ def cycle(args, case, mode="direct", independent=False):
                         invoice=posted, dispatch_exit=FAULTS.get(case), invoice_mode=mode if posted else None,
                         storage=reader[STORAGE], ledger_outage=outage,
                         outcome={"revoked": "fenced", "unposted": "unknown"}.get(case, "restored"),
-                        epoch=epoch[0], digest=bytes(digest).hex(), old_primary_stopped=True)
+                        epoch=epoch[0], grant_digest=json.loads(before)[-1],
+                        digest=bytes(digest).hex(), old_primary_stopped=True)
 
 
 def main():

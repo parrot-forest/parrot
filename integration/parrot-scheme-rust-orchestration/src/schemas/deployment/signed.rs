@@ -1,12 +1,16 @@
 use super::*;
 use parrot_orchestration_durable::postgres::{
-    schema_deployment::{PostgresSchemaDeployments, SchemaRelease, SchemaTrust},
+    schema_deployment::{
+        PostgresSchemaDeployments, SchemaAuthorityGrant, SchemaRelease, SchemaTrust,
+        SchemaTrustRoot,
+    },
     PostgresAtomicDurableStore,
 };
 use parrot_orchestration_runtime::{DurableError, DurableNamespace};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sqlx::PgPool;
 
+mod grants;
 mod promotion;
 
 async fn pool() -> PgPool {
@@ -33,7 +37,7 @@ fn issuer(epoch: u64) -> (Ed25519KeyPair, SchemaTrust) {
     )
 }
 
-async fn setup() -> (PostgresAtomicDurableStore, Ed25519KeyPair, SchemaTrust) {
+async fn database() -> PostgresAtomicDurableStore {
     let pool = pool().await;
     let app: String = sqlx::query_scalar("select gen_random_uuid()::text")
         .fetch_one(&pool)
@@ -44,6 +48,11 @@ async fn setup() -> (PostgresAtomicDurableStore, Ed25519KeyPair, SchemaTrust) {
         DurableNamespace::new(app, "consumer", "tenant-a", ""),
     );
     db.migrate().await.unwrap();
+    db
+}
+
+async fn setup() -> (PostgresAtomicDurableStore, Ed25519KeyPair, SchemaTrust) {
+    let db = database().await;
     let (key, trust) = issuer(1);
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
     assert_eq!(store.authority().await.unwrap(), None);

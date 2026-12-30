@@ -3,7 +3,7 @@ use super::*;
 
 mod approval;
 
-type Bootstrap = (String, [u8; 32], [u8; 32], [u8; 32]);
+type Bootstrap = (String, [u8; 32], u64, [u8; 32]);
 
 async fn run_price_node(registry: SchemaRegistry, application: &str) {
     let price = registry.get("price", 1).unwrap().descriptor.clone();
@@ -43,42 +43,55 @@ async fn run_price_node(registry: SchemaRegistry, application: &str) {
 }
 
 async fn deploy(case: &str) -> Bootstrap {
-    let (db, key, original) = setup().await;
+    let db = database().await;
+    let (admin, root) = grants::root();
+    let (key, original) = issuer(1);
     let snapshot = publish().await;
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
-    let first = install(&store, original, &key, &snapshot, REVISION)
+    grants::publish(&store, &admin, root, 1, Some(original.public_key)).await;
+    let first = store.release(1, REVISION, snapshot.digest());
+    store
+        .install_authorized(
+            root,
+            &first,
+            &sign(&key, &first),
+            snapshot.as_bytes(),
+            SchemeSchema::compile_descriptor,
+        )
         .await
         .unwrap();
     let (_, registry) = store
-        .restore(original, SchemeSchema::compile_descriptor)
+        .restore_authorized(root, SchemeSchema::compile_descriptor)
         .await
         .unwrap();
     approval::prepare(&db, registry).await;
-    let mut current = original;
+    let mut epoch = 1;
     if matches!(case, "revoked" | "rotated") {
-        store.revise_authority(1, None).await.unwrap();
+        grants::publish(&store, &admin, root, 2, None).await;
+        epoch = 2;
         if case == "rotated" {
             let (new_key, trust) = issuer(3);
+            grants::publish(&store, &admin, root, 3, Some(trust.public_key)).await;
+            assert_ne!(trust.public_key, original.public_key);
+            let next = store.release(3, REVISION, snapshot.digest());
             store
-                .revise_authority(2, Some(trust.public_key))
+                .install_authorized(
+                    root,
+                    &next,
+                    &sign(&new_key, &next),
+                    snapshot.as_bytes(),
+                    SchemeSchema::compile_descriptor,
+                )
                 .await
                 .unwrap();
-            install(&store, trust, &new_key, &snapshot, REVISION)
-                .await
-                .unwrap();
-            current = trust;
+            epoch = 3;
         }
     }
     db.pool().close().await;
-    (
-        first.application,
-        original.public_key,
-        current.public_key,
-        snapshot.digest(),
-    )
+    (first.application, root.public_key, epoch, snapshot.digest())
 }
 
-async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
+async fn recover(case: &str, (app, public_key, epoch, digest): Bootstrap) {
     let db = PostgresAtomicDurableStore::new(
         pool().await,
         DurableNamespace::new(app, "consumer", "tenant-a", ""),
@@ -87,6 +100,7 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
         "select current_user = 'schema_reader' and inet_server_addr() is null
          and not pg_is_in_recovery() and current_setting('port') = '55434'
          and not has_table_privilege('orchestration_schema_authorities', 'INSERT,UPDATE,DELETE,TRUNCATE')
+         and not has_table_privilege('orchestration_schema_grants', 'INSERT,UPDATE,DELETE,TRUNCATE')
          and not has_table_privilege('orchestration_schema_deployments', 'INSERT,UPDATE,DELETE,TRUNCATE')",
     )
     .fetch_one(db.pool())
@@ -98,52 +112,50 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
         std::env::consts::OS
     );
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
-    let old = SchemaTrust {
-        public_key: old_key,
-        epoch: 1,
+    let root = SchemaTrustRoot {
+        public_key,
+        minimum_epoch: epoch,
         minimum_revision: REVISION,
     };
-    if matches!(case, "revoked" | "rotated") {
+    let grant = store.verified_grant(root).await.unwrap();
+    assert_eq!(grant.epoch, epoch);
+    println!("SCHEMA_AUTHORITY {epoch} {}", grant.issuer.is_some());
+    if case == "revoked" {
         assert!(matches!(
-            store.restore(old, |_| panic!("old grant admitted")).await,
+            store
+                .restore_authorized(root, |_| panic!("revoked grant admitted"))
+                .await,
             Err(DurableError::Fenced)
         ));
-    }
-    if case == "revoked" {
         assert_eq!(store.authority().await.unwrap(), Some((2, None)));
         return;
     }
-    let trust = SchemaTrust {
-        public_key: new_key,
-        epoch: if case == "rotated" { 3 } else { 1 },
-        minimum_revision: REVISION,
-    };
-    let higher = SchemaTrust {
+    let higher = SchemaTrustRoot {
         minimum_revision: REVISION + 1,
-        ..trust
+        ..root
     };
     assert!(matches!(
         store
-            .restore(higher, |_| panic!("old revision admitted"))
+            .restore_authorized(higher, |_| panic!("old revision admitted"))
             .await,
         Err(DurableError::Fenced)
     ));
     let (current, registry) = store
-        .restore(trust, SchemeSchema::compile_descriptor)
+        .restore_authorized(root, SchemeSchema::compile_descriptor)
         .await
         .unwrap();
-    assert_eq!(current, store.release(trust.epoch, REVISION, digest));
+    assert_eq!(current, store.release(epoch, REVISION, digest));
     assert_eq!(registry.deployment_pin().unwrap(), Some(digest));
     let rebuilt = registry.deployment_snapshot(SCOPE, REVISION).unwrap();
     assert_eq!(rebuilt.digest(), digest);
-    store.require_current(trust, &current).await.unwrap();
-    approval::resume(&store, trust, &current, registry.clone()).await;
+    store.require_authorized(root, &current).await.unwrap();
+    approval::resume(&store, root, &current, registry.clone()).await;
     if std::env::var("PARROT_SCHEMA_PHASE").as_deref() == Ok("offline") {
-        store.require_current(trust, &current).await.unwrap();
+        store.require_authorized(root, &current).await.unwrap();
         return;
     }
     run_price_node(registry.clone(), &current.application).await;
-    store.require_current(trust, &current).await.unwrap();
+    store.require_authorized(root, &current).await.unwrap();
     exercise(registry, rebuilt.as_bytes()).await;
 }
 

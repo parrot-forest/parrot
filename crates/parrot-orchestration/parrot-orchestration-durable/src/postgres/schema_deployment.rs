@@ -6,6 +6,8 @@ use parrot_orchestration_core::{SchemaDescriptor, SchemaError, SchemaRegistry, S
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+mod grant;
+pub use grant::{SchemaAuthorityGrant, SchemaTrustRoot};
 
 /// An offline issuer signs exactly the bytes produced by `signing_bytes`.
 /// The snapshot digest includes the registry scope and schema revision.
@@ -137,10 +139,23 @@ impl<'a> PostgresSchemaDeployments<'a> {
         key: Option<[u8; 32]>,
     ) -> Result<u64, DurableError> {
         let next = expected.checked_add(1).ok_or(DurableError::Conflict)?;
+        let mut tx = self.begin().await?;
+        self.change_authority(&mut tx, next, key).await?;
+        self.db
+            .finish_write(tx, "schema-authority", self.scope, next)
+            .await?;
+        Ok(next)
+    }
+
+    async fn change_authority(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        next: u64,
+        key: Option<[u8; 32]>,
+    ) -> Result<(), DurableError> {
         let epoch = positive(next)?;
         let n = self.db.namespace();
-        let mut tx = self.begin().await?;
-        let sql = if expected == 0 {
+        let sql = if next == 1 {
             "insert into orchestration_schema_authorities
              (application_id,runtime_id,tenant_id,scope,epoch,public_key)
              values ($1,$2,$3,$4,$5,$6) on conflict do nothing"
@@ -155,16 +170,13 @@ impl<'a> PostgresSchemaDeployments<'a> {
             .bind(self.scope)
             .bind(epoch)
             .bind(key.as_ref().map(|k| k.as_slice()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(sql_error)?;
         if change.rows_affected() != 1 {
             return Err(DurableError::Conflict);
         }
-        self.db
-            .finish_write(tx, "schema-authority", self.scope, next)
-            .await?;
-        Ok(next)
+        Ok(())
     }
 
     /// Read back the last administrative decision after a lost commit reply.
@@ -208,6 +220,37 @@ impl<'a> PostgresSchemaDeployments<'a> {
             return Err(DurableError::Fenced);
         }
         release.rebuild(trust, signature, snapshot, compile)?;
+        self.write_release(trust, release, signature, snapshot, None)
+            .await
+    }
+
+    /// Validate the signed delegation before compiling, then recheck it
+    /// under the administrative writer lock before committing the snapshot.
+    pub async fn install_authorized(
+        &self,
+        root: SchemaTrustRoot,
+        release: &SchemaRelease,
+        signature: &[u8],
+        snapshot: &[u8],
+        compile: impl FnMut(&SchemaDescriptor) -> Result<Arc<dyn SchemaValidator>, SchemaError>,
+    ) -> Result<(), DurableError> {
+        if *release != self.release(release.epoch, release.revision, release.digest) {
+            return Err(DurableError::Conflict);
+        }
+        let trust = self.publisher_trust(root).await?;
+        release.rebuild(trust, signature, snapshot, compile)?;
+        self.write_release(trust, release, signature, snapshot, Some(root))
+            .await
+    }
+
+    async fn write_release(
+        &self,
+        trust: SchemaTrust,
+        release: &SchemaRelease,
+        signature: &[u8],
+        snapshot: &[u8],
+        root: Option<SchemaTrustRoot>,
+    ) -> Result<(), DurableError> {
         let n = self.db.namespace();
         let mut tx = self.begin().await?;
         let allowed: bool = sqlx::query_scalar(
@@ -251,6 +294,15 @@ impl<'a> PostgresSchemaDeployments<'a> {
         .map_err(sql_error)?;
         if write.rows_affected() != 1 {
             return Err(DurableError::Conflict);
+        }
+        if let Some(root) = root {
+            let grant = self.grant_in(root, &mut tx).await?;
+            if grant.epoch != trust.epoch
+                || grant.issuer != Some(trust.public_key)
+                || grant.minimum_revision > release.revision
+            {
+                return Err(DurableError::Fenced);
+            }
         }
         let identity = serde_json::to_string(&(self.scope, release.epoch, release.digest))
             .map_err(json_error)?;

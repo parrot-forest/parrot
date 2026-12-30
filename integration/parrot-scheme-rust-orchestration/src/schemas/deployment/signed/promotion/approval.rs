@@ -182,7 +182,7 @@ pub(super) async fn prepare(db: &PostgresAtomicDurableStore, registry: SchemaReg
 
 pub(super) async fn resume(
     store: &PostgresSchemaDeployments<'_>,
-    trust: SchemaTrust,
+    trust: SchemaTrustRoot,
     release: &SchemaRelease,
     registry: SchemaRegistry,
 ) {
@@ -197,7 +197,7 @@ pub(super) async fn resume(
     assert!(permitted);
     let a = Approval::new(pool, &release.application, registry).await;
     if ledger::enabled() {
-        store.require_current(trust, release).await.unwrap();
+        store.require_authorized(trust, release).await.unwrap();
         ledger::reconcile(a).await;
         return;
     }
@@ -221,7 +221,7 @@ pub(super) async fn resume(
     assert!(resolve(OrchestrationValue::Integer(8)).await.is_err());
     assert_eq!(a.cp.load(RUN).await.unwrap().as_ref(), Some(&saved));
     assert_eq!(a.increment.calls.load(Ordering::SeqCst), 0);
-    store.require_current(trust, release).await.unwrap();
+    store.require_authorized(trust, release).await.unwrap();
     let result = resolve(value.clone()).await.unwrap();
     assert_eq!(result.output, OrchestrationValue::Integer(8));
     let finished = a.cp.load(RUN).await.unwrap().unwrap();

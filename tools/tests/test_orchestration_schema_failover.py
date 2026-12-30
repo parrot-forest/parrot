@@ -25,7 +25,11 @@ class SchemaRecoveryTests(unittest.TestCase):
                     checkpoint="after")
     summary = "test result: ok. 1 passed; 0 failed; 0 ignored"
 
-    def recover(self, case, markers, code=0):
+    def recover(self, case, markers, code=0, authority=None):
+        if authority is None:
+            authority = [{"active": "SCHEMA_AUTHORITY 1 true", "revoked": "SCHEMA_AUTHORITY 2 false",
+                          "rotated": "SCHEMA_AUTHORITY 3 true"}.get(case, "SCHEMA_AUTHORITY 1 true")]
+        markers = [*markers, *authority]
         out = "\n".join([*markers, f"SCHEMA_PHASE recover {case}", self.summary])
         result = subprocess.CompletedProcess([], code, out)
         args = SimpleNamespace(remote_bin="/worker")
@@ -41,6 +45,13 @@ class SchemaRecoveryTests(unittest.TestCase):
             for extra in ([], [self.vm, self.vm], ["SCHEMA_VM validated 5 7"]):
                 with self.subTest(case=case, extra=extra), self.assertRaises(RuntimeError):
                     self.recover(case, [self.backend, *extra])
+
+    def test_authority_must_be_reported_once_and_match_the_epoch(self):
+        for signals in ([], ["SCHEMA_AUTHORITY 2 true"], ["SCHEMA_AUTHORITY 1 true"]*2):
+            with self.subTest(signals=signals), self.assertRaisesRegex(RuntimeError, "signed schema authority"):
+                self.recover("active", [self.backend, self.vm], authority=signals)
+        with self.assertRaisesRegex(RuntimeError, "signed schema authority"):
+            self.recover("revoked", [self.backend], authority=["SCHEMA_AUTHORITY 2 true"])
 
     def test_revocation_must_prevent_execution(self):
         self.assertEqual(self.recover("revoked", [self.backend]), ("linux", []))

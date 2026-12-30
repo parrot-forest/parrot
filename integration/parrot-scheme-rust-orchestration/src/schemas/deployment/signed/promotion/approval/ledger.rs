@@ -265,13 +265,13 @@ pub(in super::super) async fn dispatch((app, key, _, digest): Bootstrap) {
         DurableNamespace::new(&app, "consumer", "tenant-a", ""),
     );
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
-    let trust = SchemaTrust {
+    let trust = SchemaTrustRoot {
         public_key: key,
-        epoch: 1,
+        minimum_epoch: 1,
         minimum_revision: REVISION,
     };
     let (release, registry) = store
-        .restore(trust, SchemeSchema::compile_descriptor)
+        .restore_authorized(trust, SchemeSchema::compile_descriptor)
         .await
         .unwrap();
     assert_eq!(release, store.release(1, REVISION, digest));
@@ -280,7 +280,7 @@ pub(in super::super) async fn dispatch((app, key, _, digest): Bootstrap) {
     let (op, value) = a.engine.ready_resolution(&waiting).await.unwrap().unwrap();
     assert_eq!(op, TASK);
     assert_eq!(value, OrchestrationValue::Integer(7));
-    store.require_current(trust, &release).await.unwrap();
+    store.require_authorized(trust, &release).await.unwrap();
     let result = a
         .engine
         .resume_from_checkpoint_with_resolution(
