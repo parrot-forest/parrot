@@ -50,6 +50,84 @@ fn route(priority: i32) -> WorkRouting {
 }
 
 #[tokio::test]
+async fn inspection_tenant_client_tracks_two_runs_and_disconnects() {
+    let Some(base) = store().await else { return };
+    let q = queue(&base, 30000).await;
+    let shared = Arc::new(tenant_store(&base, "a", ""));
+    let first = tenant_store(&base, "a", "first");
+    let second = tenant_store(&base, "a", "second");
+    for (id, priority) in [("first", 1), ("second", 2)] {
+        q.enqueue(&item(&base, "a", id, None).await, &route(priority))
+            .await
+            .unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = |listener| {
+        let service = StoreBackedDurableService::new(shared.clone(), shared.namespace().clone());
+        tokio::spawn(serve_tcp(listener, Arc::new(service)))
+    };
+    let server = serve(listener);
+    let transport = Arc::new(TcpDurableServiceTransport::new(addr.to_string()));
+    let client = DurableServiceClient::new(transport.clone(), shared.namespace().clone())
+        .with_dispatch_inspection();
+    let fixed =
+        DurableServiceClient::new(transport, first.namespace().clone()).with_dispatch_inspection();
+    let inspect = || client.inspect_dispatch(first.namespace(), 1, 0);
+    assert_eq!(inspect().await.unwrap().queue_position, Some(2));
+    assert_eq!(
+        client
+            .inspect_dispatch(second.namespace(), 1, 0)
+            .await
+            .unwrap()
+            .queue_position,
+        Some(1)
+    );
+    assert!(fixed
+        .inspect_dispatch(second.namespace(), 1, 0)
+        .await
+        .is_err());
+    assert!(client
+        .inspect_dispatch(shared.namespace(), 1, 0)
+        .await
+        .is_err());
+    assert!(client
+        .inspect_dispatch(first.namespace(), 2, 0)
+        .await
+        .is_err());
+    assert!(client
+        .inspect_dispatch(first.namespace(), 1, 1)
+        .await
+        .is_err());
+    server.abort();
+    let _ = server.await;
+    for scope in [
+        DurableNamespace::new("wrong", "runtime", "a", "first"),
+        DurableNamespace::new(&shared.namespace().application_id, "wrong", "a", "first"),
+        DurableNamespace::new(&shared.namespace().application_id, "runtime", "b", "first"),
+        DurableNamespace::new(&shared.namespace().application_id, "runtime", "a", " "),
+    ] {
+        assert!(matches!(
+            client.inspect_dispatch(&scope, 1, 0).await,
+            Err(DurableError::Conflict)
+        ));
+    }
+    assert!(matches!(inspect().await, Err(DurableError::Unknown { .. })));
+    let claimed = q.poll(&descriptor("worker"), 1).await.unwrap();
+    assert_eq!(claimed[0].work_id, "second");
+    let lease = first
+        .acquire_run_lease("first", "replacement", 30000)
+        .await
+        .unwrap();
+    let server = serve(tokio::net::TcpListener::bind(addr).await.unwrap());
+    let fresh = inspect().await.unwrap();
+    assert_eq!(fresh.queue_position, Some(1));
+    assert_eq!(fresh.lease.unwrap().fencing_token, lease.fencing_token);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn inspection_tracks_tenant_queue_and_live_run_lease_over_tcp() {
     use parrot_orchestration_core::FlowDefinition;
     use parrot_orchestration_runtime::{

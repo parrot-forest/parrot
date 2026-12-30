@@ -413,9 +413,7 @@ where
         if !self.inspect_dispatch {
             return Ok(DispatchInspection::default());
         }
-        if scope != &self.namespace {
-            return Err(DurableError::Conflict);
-        }
+        self.namespace.check_run_scope(scope)?;
         match self
             .request(DurableServiceOperation::InspectDispatch {
                 run_id: scope.run_id.clone(),

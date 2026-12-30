@@ -698,6 +698,23 @@ impl CheckpointStatus {
 }
 
 impl RunCheckpoint {
+    // Legacy checkpoints have no deployment digest. The persisted active
+    // contexts still identify the application and runtime that own them.
+    fn matches_run_scope(&self, app: &str, runtime: &str, tenant: &str, run: &str) -> bool {
+        self.run_id == run
+            && self
+                .admission
+                .as_ref()
+                .is_none_or(|a| a.context.tenant_id.is_empty() || a.context.tenant_id == tenant)
+            && self.active_nodes.iter().all(|active| {
+                let ctx = &active.context;
+                ctx.application_id == app
+                    && ctx.runtime_id == runtime
+                    && ctx.tenant_id == tenant
+                    && ctx.run_id == run
+            })
+    }
+
     // Older checkpoints stored only the leading wait or unknown in status.
     // Never infer an outcome for any of its parallel siblings.
     fn inherited_outcome(&self, active: &ActiveNode) -> Option<ActiveNodeOutcome> {
@@ -1266,6 +1283,18 @@ impl DurableNamespace {
         }
     }
 
+    /// Check a concrete run against a tenant-wide or fixed-run binding.
+    /// Only the binding may omit its run ID.
+    pub fn check_run_scope(&self, scope: &Self) -> Result<(), DurableError> {
+        if self.application_id != scope.application_id
+            || self.runtime_id != scope.runtime_id
+            || self.tenant_id != scope.tenant_id
+        {
+            return Err(DurableError::Conflict);
+        }
+        feed::check_scope(self, &scope.run_id)
+    }
+
     /// Preserve unambiguous v1 keys that fit the file store's hex component.
     /// A v2 key has no slash, so it cannot name any v1 four-field tuple.
     pub fn key(&self) -> String {
@@ -1646,8 +1675,8 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         let Some(queue) = &self.worker_queue else {
             return Ok(DispatchInspection::default());
         };
-        if self.namespace.as_ref().is_some_and(|ns| ns != scope) {
-            return Err(DurableError::Conflict);
+        if let Some(ns) = &self.namespace {
+            ns.check_run_scope(scope)?;
         }
         let state = self.state.read().await;
         queue
@@ -3635,10 +3664,18 @@ impl MemoryWorkerQueue {
         entries: &HashMap<String, RunCheckpoint>,
         tenants: &HashMap<String, String>,
     ) -> Result<DispatchInspection, DurableError> {
+        feed::check_scope(scope, &scope.run_id)?;
         if tenants.get(&scope.run_id) != Some(&scope.tenant_id)
-            || !entries
-                .get(&scope.run_id)
-                .is_some_and(|cp| cp.checkpoint_version == revision && cp.fencing_token == fence)
+            || !entries.get(&scope.run_id).is_some_and(|cp| {
+                cp.checkpoint_version == revision
+                    && cp.fencing_token == fence
+                    && cp.matches_run_scope(
+                        &scope.application_id,
+                        &scope.runtime_id,
+                        &scope.tenant_id,
+                        &scope.run_id,
+                    )
+            })
         {
             return Err(DurableError::Conflict);
         }
@@ -3659,11 +3696,13 @@ impl MemoryWorkerQueue {
                     && tenants.get(&item.run_id) == Some(&scope.tenant_id)
                     && entries.get(&item.run_id).is_some_and(|cp| {
                         cp.checkpoint_version == item.checkpoint_version
-                            && matches!(cp.status, CheckpointStatus::InFlight { .. })
+                            && !cp.completed
+                            && cp.flow_version == ctx.flow_version
+                            && matches!(&cp.status, CheckpointStatus::InFlight { node_ids } if node_ids.contains(&item.node.id))
                             && cp.active_nodes.iter().any(|n| {
-                                n.context.step_id == ctx.step_id
-                                    && n.context.attempt == ctx.attempt
-                                    && n.node.id == item.node.id
+                                matches!(n.outcome, ActiveNodeOutcome::InFlight)
+                                    && n.node == item.node
+                                    && n.context == *ctx
                             })
                     })
             })
@@ -3923,11 +3962,12 @@ impl MemoryControlPlane {
             .await
             .map_err(|e| ControlPlaneError::Durable(e.to_string()))?
             .ok_or_else(|| ControlPlaneError::RunNotFound(run_id.into()))?;
-        if cp.run_id != run_id
-            || cp.admission.as_ref().is_some_and(|a| {
-                !a.context.tenant_id.is_empty() && a.context.tenant_id != tenant_id
-            })
-        {
+        if !cp.matches_run_scope(
+            self.runtime.application_id(),
+            self.runtime.runtime_id(),
+            tenant_id,
+            run_id,
+        ) {
             return Err(ControlPlaneError::RunNotFound(run_id.into()));
         }
         self.runtime
@@ -11737,13 +11777,7 @@ mod tests {
         );
     }
 
-    #[tokio_orchestration::test]
-    async fn inspection_tracks_only_current_memory_work() {
-        let queue = MemoryWorkerQueue::default();
-        let stores: Vec<Arc<dyn CheckpointStore>> = vec![
-            Arc::new(MemoryCheckpointStore::default().with_worker_queue(queue.clone())),
-            Arc::new(MemoryAtomicDurableStore::default().with_worker_queue(queue.clone())),
-        ];
+    fn inspection_fixture() -> (RunCheckpoint, WorkItem) {
         let node = node("work");
         let context = NodeContext {
             application_id: "app".into(),
@@ -11787,10 +11821,127 @@ mod tests {
                 node_ids: vec![node.id.clone()],
             },
         };
+        let item = WorkItem {
+            work_id: "work".into(),
+            tenant_id: "a".into(),
+            run_id: "order".into(),
+            checkpoint_version: cp.checkpoint_version,
+            node,
+            context,
+            fencing_token: 0,
+            lease_expires_unix_ms: 0,
+        };
+        (cp, item)
+    }
+
+    #[tokio_orchestration::test]
+    async fn inspection_accepts_concrete_run_in_tenant_store() {
+        let (cp, item) = inspection_fixture();
+        let mut scope = DurableNamespace::new("app", "runtime", "a", "");
+        let queue = MemoryWorkerQueue::default();
+        let store = MemoryAtomicDurableStore::new_scoped(&scope).with_worker_queue(queue.clone());
+        store.bind_run_tenant("order", "a").await.unwrap();
+        store.save(cp).await.unwrap();
+        queue.enqueue(item).await.unwrap();
+        assert!(store.inspect_dispatch(&scope, 2, 1).await.is_err());
+        scope.run_id = "order".into();
+        assert_eq!(
+            store
+                .inspect_dispatch(&scope, 2, 1)
+                .await
+                .unwrap()
+                .queue_position,
+            Some(1)
+        );
+        scope.application_id = "other".into();
+        assert!(store.inspect_dispatch(&scope, 2, 1).await.is_err());
+    }
+
+    #[tokio_orchestration::test]
+    async fn inspection_checks_legacy_active_scope_even_without_queue() {
+        let (cp, item) = inspection_fixture();
+        for bound in [false, true] {
+            let mut store = MemoryCheckpointStore::default();
+            if bound {
+                store = store.with_worker_queue(MemoryWorkerQueue::default());
+            }
+            store.bind_run_tenant("order", "a").await.unwrap();
+            store.save(cp.clone()).await.unwrap();
+            let store = Arc::new(store);
+            for (app, runtime) in [("other", "runtime"), ("app", "other")] {
+                let wrong = InlineRuntime::new(
+                    app,
+                    runtime,
+                    flow(vec![item.node.clone()], vec![]),
+                    NodeRegistry::default(),
+                )
+                .unwrap();
+                let view = MemoryControlPlane::new(wrong).with_checkpoint_store(store.clone());
+                assert!(view.inspect("a", "order").await.is_err());
+                if bound {
+                    let scope = DurableNamespace::new(app, runtime, "a", "order");
+                    assert!(store.inspect_dispatch(&scope, 2, 1).await.is_err());
+                }
+            }
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn inspection_excludes_mismatched_and_settled_work() {
+        let (mut cp, item) = inspection_fixture();
+        let scope = DurableNamespace::new("app", "runtime", "a", "order");
+        let queue = MemoryWorkerQueue::default();
+        let store = MemoryCheckpointStore::default().with_worker_queue(queue.clone());
+        store.bind_run_tenant("order", "a").await.unwrap();
+        store.save(cp.clone()).await.unwrap();
+        let mut changed = item.clone();
+        changed.work_id = "different-input".into();
+        changed.context.input = OrchestrationValue::text("other");
+        queue.enqueue(changed).await.unwrap();
+        assert_eq!(
+            store
+                .inspect_dispatch(&scope, 2, 1)
+                .await
+                .unwrap()
+                .queue_position,
+            None
+        );
+        queue.enqueue(item).await.unwrap();
+        assert_eq!(
+            store
+                .inspect_dispatch(&scope, 2, 1)
+                .await
+                .unwrap()
+                .queue_position,
+            Some(1)
+        );
+        cp.active_nodes[0].outcome = ActiveNodeOutcome::Unknown {
+            operation_id: "op".into(),
+            reason: "receipt missing".into(),
+        };
+        store.save(cp).await.unwrap();
+        assert_eq!(
+            store
+                .inspect_dispatch(&scope, 2, 1)
+                .await
+                .unwrap()
+                .queue_position,
+            None
+        );
+    }
+
+    #[tokio_orchestration::test]
+    async fn inspection_tracks_only_current_memory_work() {
+        let queue = MemoryWorkerQueue::default();
+        let stores: Vec<Arc<dyn CheckpointStore>> = vec![
+            Arc::new(MemoryCheckpointStore::default().with_worker_queue(queue.clone())),
+            Arc::new(MemoryAtomicDurableStore::default().with_worker_queue(queue.clone())),
+        ];
+        let (cp, item) = inspection_fixture();
         let runtime = InlineRuntime::new(
             "app",
             "runtime",
-            flow(vec![node.clone()], vec![]),
+            flow(vec![item.node.clone()], vec![]),
             NodeRegistry::default(),
         )
         .unwrap();
@@ -11808,13 +11959,8 @@ mod tests {
             queue
                 .enqueue(WorkItem {
                     work_id: format!("work-{rev}"),
-                    tenant_id: "a".into(),
-                    run_id: "order".into(),
                     checkpoint_version: rev,
-                    node: node.clone(),
-                    context: context.clone(),
-                    fencing_token: 0,
-                    lease_expires_unix_ms: 0,
+                    ..item.clone()
                 })
                 .await
                 .unwrap();
