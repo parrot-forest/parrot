@@ -551,6 +551,70 @@ async fn unknown_confirmation_is_not_repeated_after_cache_write_failure() {
 }
 
 #[tokio_orchestration::test]
+async fn checkpoint_boundary_never_infers_cas_from_load_and_save() {
+    #[derive(Default)]
+    struct Plain(AtomicUsize);
+    #[async_trait]
+    impl CheckpointStore for Plain {
+        async fn load(&self, _: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            Ok(None)
+        }
+        async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
+            tokio_orchestration::task::yield_now().await;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let plain = Plain::default();
+    let (_, _, mut cp) = setup(false).await;
+    cp.checkpoint_version = 1;
+    let (a, b) = tokio_orchestration::join!(
+        plain.compare_and_set("shared", 0, cp.clone()),
+        plain.compare_and_set_cas("shared", 0, cp.clone()),
+    );
+    assert!(
+        a.is_err() && b.is_err(),
+        "unsupported CAS writes: {a:?} {b:?}"
+    );
+    assert_eq!(plain.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio_orchestration::test]
+async fn checkpoint_boundary_plain_cas_cannot_claim_fencing() {
+    #[derive(Default)]
+    struct VersionOnly(AtomicUsize);
+    #[async_trait]
+    impl CheckpointStore for VersionOnly {
+        async fn load(&self, _: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            Ok(None)
+        }
+        async fn save(&self, _: RunCheckpoint) -> Result<(), DurableError> {
+            panic!("unexpected save")
+        }
+        async fn compare_and_set(
+            &self,
+            _: &str,
+            _: u64,
+            _: RunCheckpoint,
+        ) -> Result<(), DurableError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let store = VersionOnly::default();
+    let (_, _, mut cp) = setup(false).await;
+    cp.checkpoint_version = 1;
+    for token in [0, 7] {
+        cp.fencing_token = token;
+        let result = store
+            .compare_and_set_fenced("shared", 0, token, cp.clone())
+            .await;
+        assert!(matches!(result, Err(DurableError::Fenced)), "{result:?}");
+    }
+    assert_eq!(store.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio_orchestration::test]
 async fn failed_read_after_partial_commit_releases_lease_for_exact_recovery() {
     struct LostRead(Arc<MemoryCheckpointStore>, std::sync::atomic::AtomicBool);
     #[async_trait]
@@ -562,7 +626,18 @@ async fn failed_read_after_partial_commit_releases_lease_for_exact_recovery() {
             self.0.load(run).await
         }
         async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
-            self.0.save(cp).await?;
+            self.0.save(cp).await
+        }
+        async fn compare_and_set_fenced(
+            &self,
+            run: &str,
+            expected: u64,
+            token: u64,
+            cp: RunCheckpoint,
+        ) -> Result<(), DurableError> {
+            self.0
+                .compare_and_set_fenced(run, expected, token, cp)
+                .await?;
             self.1.store(true, Ordering::SeqCst);
             Ok(())
         }

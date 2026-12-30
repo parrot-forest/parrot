@@ -205,9 +205,10 @@ async fn fixed_lease_late_synchronous_load_cannot_enter_execution() {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn compare_and_set(
+        async fn compare_and_set_fenced(
             &self,
             _: &str,
+            _: u64,
             _: u64,
             cp: RunCheckpoint,
         ) -> Result<(), DurableError> {

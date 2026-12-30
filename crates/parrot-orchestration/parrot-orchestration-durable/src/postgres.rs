@@ -1280,6 +1280,22 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         Ok(())
     }
 
+    async fn compare_and_set_fenced(
+        &self,
+        run_id: &str,
+        expected_version: u64,
+        fencing_token: u64,
+        checkpoint: RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        if checkpoint.fencing_token != fencing_token {
+            return Err(DurableError::Fenced);
+        }
+        // The CAS transaction checks the stored fence under the run lock
+        // and validates the lease again before committing.
+        self.compare_and_set(run_id, expected_version, checkpoint)
+            .await
+    }
+
     async fn compare_and_set(
         &self,
         run_id: &str,

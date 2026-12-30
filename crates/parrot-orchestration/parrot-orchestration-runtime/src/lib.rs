@@ -828,46 +828,29 @@ pub trait CheckpointStore: Send + Sync {
     async fn run_tenant(&self, _run_id: &str) -> Result<Option<String>, DurableError> {
         Ok(None)
     }
+    /// Compare the version and commit the next revision in one atomic operation.
+    /// Separate load and save calls cannot arbitrate competing writers.
     async fn compare_and_set(
         &self,
-        run_id: &str,
-        expected_version: u64,
-        checkpoint: RunCheckpoint,
+        _run_id: &str,
+        _expected_version: u64,
+        _checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
-        let current = self.load(run_id).await?;
-        if current
-            .as_ref()
-            .map(|value| value.checkpoint_version)
-            .unwrap_or(0)
-            != expected_version
-        {
-            return Err(DurableError::Conflict);
-        }
-        self.save(checkpoint.for_cas(run_id, expected_version)?)
-            .await
+        Err(DurableError::Store(
+            "atomic checkpoint CAS is not implemented".into(),
+        ))
     }
 
+    /// Check both the persisted fence and version under the write lock.
+    /// Even token zero must not overwrite a newer nonzero fence.
     async fn compare_and_set_fenced(
         &self,
-        run_id: &str,
-        expected_version: u64,
-        fencing_token: u64,
-        checkpoint: RunCheckpoint,
+        _run_id: &str,
+        _expected_version: u64,
+        _fencing_token: u64,
+        _checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
-        if checkpoint.fencing_token != fencing_token {
-            return Err(DurableError::Fenced);
-        }
-        let current = self.load(run_id).await?;
-        if current
-            .as_ref()
-            .map(|value| value.fencing_token)
-            .unwrap_or(0)
-            > fencing_token
-        {
-            return Err(DurableError::Fenced);
-        }
-        self.compare_and_set(run_id, expected_version, checkpoint)
-            .await
+        Err(DurableError::Fenced)
     }
 }
 
@@ -9568,6 +9551,15 @@ mod tests {
                 self.0.load(run).await
             }
             async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+                self.0.save(cp).await
+            }
+            async fn compare_and_set_fenced(
+                &self,
+                run: &str,
+                expected: u64,
+                token: u64,
+                cp: RunCheckpoint,
+            ) -> Result<(), DurableError> {
                 if cp
                     .admission
                     .as_ref()
@@ -9579,7 +9571,9 @@ mod tests {
                     self.1.store(true, Ordering::SeqCst);
                     return Err(DurableError::Conflict);
                 }
-                self.0.save(cp).await
+                self.0
+                    .compare_and_set_fenced(run, expected, token, cp)
+                    .await
             }
         }
         let store = Arc::new(Conflict::default());

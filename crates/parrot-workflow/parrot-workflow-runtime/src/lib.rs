@@ -2112,10 +2112,11 @@ mod tests {
             ))
         }
 
-        async fn compare_and_set(
+        async fn compare_and_set_fenced(
             &self,
             _run_id: &str,
             _expected_version: u64,
+            _token: u64,
             _checkpoint: RunCheckpoint,
         ) -> Result<(), DurableError> {
             Err(DurableError::Store(
@@ -2309,10 +2310,21 @@ mod tests {
                 self.0.load(id).await
             }
             async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+                self.0.save(cp).await
+            }
+            async fn compare_and_set_fenced(
+                &self,
+                run: &str,
+                expected: u64,
+                token: u64,
+                cp: RunCheckpoint,
+            ) -> Result<(), DurableError> {
                 if cp.completed_nodes.contains("payment") {
                     return Err(DurableError::Store("payment result write failed".into()));
                 }
-                self.0.save(cp).await
+                self.0
+                    .compare_and_set_fenced(run, expected, token, cp)
+                    .await
             }
         }
 
@@ -4032,10 +4044,21 @@ mod tests {
                 self.0.load(id).await
             }
             async fn save(&self, cp: RunCheckpoint) -> Result<(), DurableError> {
+                self.0.save(cp).await
+            }
+            async fn compare_and_set_fenced(
+                &self,
+                run: &str,
+                expected: u64,
+                token: u64,
+                cp: RunCheckpoint,
+            ) -> Result<(), DurableError> {
                 if cp.completed_nodes.contains("child") {
                     return Err(DurableError::Store("parent interrupted".into()));
                 }
-                self.0.save(cp).await
+                self.0
+                    .compare_and_set_fenced(run, expected, token, cp)
+                    .await
             }
         }
         let mut pay = node("pay", "pay", OrchestrationValue::Null);

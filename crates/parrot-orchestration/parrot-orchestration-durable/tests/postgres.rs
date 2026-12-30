@@ -105,6 +105,39 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
 }
 
 #[tokio::test]
+async fn postgres_checkpoint_boundary_fenced_first_write_has_one_winner() {
+    let Some(db) = store().await else { return };
+    let run = "run-1";
+    let (a, b) = tokio::join!(
+        db.compare_and_set_fenced(run, 0, 7, checkpoint(run, 1, 7)),
+        db.compare_and_set_fenced(run, 0, 8, checkpoint(run, 1, 8)),
+    );
+    let winner = match (a, b) {
+        (Ok(()), Err(DurableError::Conflict)) => 7,
+        (Err(DurableError::Conflict), Ok(())) => 8,
+        results => panic!("expected exactly one commit: {results:?}"),
+    };
+    assert!(matches!(
+        db.compare_and_set_fenced(run, 1, 0, checkpoint(run, 2, 0))
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        db.compare_and_set_fenced(run, 1, 9, checkpoint(run, 2, 10))
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    assert_eq!(
+        db.load(run).await.unwrap(),
+        Some(checkpoint(run, 1, winner))
+    );
+    db.compare_and_set_fenced(run, 1, 9, checkpoint(run, 2, 9))
+        .await
+        .unwrap();
+    assert_eq!(db.load(run).await.unwrap(), Some(checkpoint(run, 2, 9)));
+}
+
+#[tokio::test]
 async fn postgres_concurrent_appends_choose_sequence_under_run_lock() {
     let Some(db) = store().await else { return };
     let db = Arc::new(db);
