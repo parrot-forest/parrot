@@ -71,6 +71,24 @@ async fn exit(child: &mut tokio::process::Child, sink: Sink) -> i32 {
 }
 
 async fn usage(sink: Sink) {
+    // Measure pipe handling separately from the first load of the native
+    // and Wasm host executable on a busy runner.
+    static LOADED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    LOADED
+        .get_or_init(|| async {
+            let case = Case::new("");
+            let (mut cmd, _) = cli(&case, Sink::Writable);
+            let status =
+                tokio::time::timeout(Duration::from_secs(30), cmd.arg("invalid-command").status())
+                    .await
+                    .expect("CLI startup timed out with a writable diagnostic file")
+                    .unwrap();
+            assert_eq!(status.code(), Some(1));
+            assert!(case
+                .text("stderr.log")
+                .starts_with("[app] usage: parrot-app "));
+        })
+        .await;
     let case = Case::new("");
     let (mut cmd, _reader) = cli(&case, sink);
     let mut child = cmd.arg("invalid-command").spawn().unwrap();

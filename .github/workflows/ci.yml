@@ -1920,7 +1920,7 @@ jobs:
           python3 -O tools/parrot-obs/tests/run_owned_gateways.py
           python3 tools/parrot-obs/tests/run_owner_retirement.py
       - name: Full workspace with real gateway artifacts and native/Wasm hosts
-        run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
+        run: python3 -B scripts/ci_cargo_test.py --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
       - name: Raft fork harness filter semantics
         run: python3 -B scripts/check_raft_fork_filters.py
       - name: Rust/JVM scalar boundaries and release RTT gate
@@ -1991,7 +1991,7 @@ jobs:
           make build-crawler-components build-ts build-crawler-business
           git diff --exit-code HEAD -- apps/crawler-lab/wasm/crawler-hub.wasm
       - name: Tests (debug)
-        run: cargo test --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
+        run: python3 -B scripts/ci_cargo_test.py --locked --workspace --features parrot-app/wasm,parrot-app/dylib,parrot-node/wasm,parrot-node/dylib,parrot-remote/mem --no-fail-fast
       - name: C++ mutual TLS and actor authorization
         run: make test-cpp-mtls
 

@@ -1,5 +1,6 @@
 //! Runnable orchestration showcase covering media values, parallel branches,
 //! deterministic joins, event persistence and a shared RuntimeRegistry.
+//! Run with `cargo run -p parrot-orchestration-runtime --example orchestration_showcase`.
 
 extern crate tokio_orchestration as tokio;
 

@@ -105,9 +105,18 @@ struct Setup {
     target: BoxedActorRef,
     release: Arc<tokio::sync::Notify>,
     completed: Arc<AtomicUsize>,
+    #[cfg(target_os = "macos")]
+    _loader_slot: tokio::sync::SemaphorePermit<'static>,
 }
 impl Setup {
     async fn new() -> Self {
+        // Concurrent dyld loads can delay an unrelated dlclose beyond the
+        // stop deadline. Hold the slot through retirement, including on panic.
+        #[cfg(target_os = "macos")]
+        let loader_slot = {
+            static LOADERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            LOADERS.acquire().await.unwrap()
+        };
         let engine = ThreadActorSystem::shared(Default::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let parents = Arc::new(Mutex::new(Vec::new()));
@@ -146,6 +155,8 @@ impl Setup {
             target: Box::new(target),
             release,
             completed,
+            #[cfg(target_os = "macos")]
+            _loader_slot: loader_slot,
         }
     }
     fn grant(&self, operation: NativeMessageOperation) -> NativeMessageGrant {

@@ -590,13 +590,7 @@ async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
             Arc::default(),
             budget.clone(),
         )
-        .with_startup_timeout(Duration::from_secs(
-            if matches!(interrupt, Interrupt::Timeout) {
-                1
-            } else {
-                45
-            },
-        ));
+        .with_startup_timeout(Duration::from_secs(45));
         let component = ComponentSpec {
             name: "fixture".into(),
             engine: EngineKind::Ray,
@@ -661,7 +655,20 @@ async fn gateway_factory_startup_timeout_and_cancel_retain_cleanup() {
                 .to_string()
                 .contains("shut down"));
         } else {
-            assert!(task.await.unwrap().is_err());
+            // Start with a real listening descendant even on a busy host.
+            // Advance only the registration clock, then reap in real time.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(45)).await;
+            tokio::time::resume();
+            let error = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("registration deadline did not trigger cleanup")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("registration deadline"),
+                "{error}"
+            );
         }
         factory.procs.kill_all().await.unwrap();
         fixture.assert_retired();
