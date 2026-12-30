@@ -2538,6 +2538,43 @@ pub struct DurableRuntime<S, I: ?Sized> {
 struct LeaseRenewal(tokio_orchestration::task::JoinHandle<()>);
 
 impl LeaseRenewal {
+    async fn confirm<I: IdempotencyStore + ?Sized>(
+        store: &I,
+        lease: &IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Result<IdempotencyLease, DurableError> {
+        let next = store.renew_lease(lease, ttl_ms).await?;
+        if next.key != lease.key
+            || next.token != lease.token
+            || next.expires_unix_ms <= now_unix_ms()
+        {
+            return Err(DurableError::Fenced);
+        }
+        Ok(next)
+    }
+
+    fn start<I: IdempotencyStore + ?Sized + 'static>(
+        store: Arc<I>,
+        mut lease: IdempotencyLease,
+        ttl_ms: u64,
+    ) -> Self {
+        Self(tokio_orchestration::spawn(async move {
+            loop {
+                // Stores can grant a shorter lifetime than the requested TTL.
+                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+                if remaining == 0 {
+                    break;
+                }
+                let delay = (remaining.min(ttl_ms) / 2).max(1);
+                tokio_orchestration::time::sleep(Duration::from_millis(delay)).await;
+                let Ok(next) = Self::confirm(store.as_ref(), &lease, ttl_ms).await else {
+                    break;
+                };
+                lease = next;
+            }
+        }))
+    }
+
     fn cancel(&self) {
         self.0.abort();
     }
@@ -2587,8 +2624,8 @@ where
     }
 
     /// Enables automatic renewal for long-running idempotent work. Renewal is
-    /// attempted at half the configured TTL and the lease is fenced once more
-    /// immediately before a result is committed.
+    /// attempted at half the remaining lease lifetime, capped at half the
+    /// configured TTL. Ownership is checked again before committing a result.
     pub fn with_idempotency_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.idempotency_lease_ttl_ms = Some(ttl_ms.max(2));
         self
@@ -2679,18 +2716,21 @@ where
     }
 
     fn start_idempotency_lease_renewal(&self, lease: &IdempotencyLease) -> Option<LeaseRenewal> {
-        let ttl_ms = self.idempotency_lease_ttl_ms?;
-        let store = self.idempotency.clone();
-        let lease = lease.clone();
-        Some(LeaseRenewal(tokio_orchestration::spawn(async move {
-            let interval = Duration::from_millis((ttl_ms / 2).max(1));
-            loop {
-                tokio_orchestration::time::sleep(interval).await;
-                if store.renew_lease(&lease, ttl_ms).await.is_err() {
-                    break;
-                }
-            }
-        })))
+        Some(LeaseRenewal::start(
+            self.idempotency.clone(),
+            lease.clone(),
+            self.idempotency_lease_ttl_ms?,
+        ))
+    }
+
+    async fn confirm_idempotency_lease(
+        &self,
+        lease: &IdempotencyLease,
+    ) -> Result<(), DurableError> {
+        if let Some(ttl) = self.idempotency_lease_ttl_ms {
+            LeaseRenewal::confirm(self.idempotency.as_ref(), lease, ttl).await?;
+        }
+        Ok(())
     }
 
     async fn stop_idempotency_lease_renewal(
@@ -2702,10 +2742,7 @@ where
             return Ok(());
         };
         stop.cancel();
-        self.idempotency
-            .renew_lease(lease, self.idempotency_lease_ttl_ms.unwrap_or(1))
-            .await
-            .map(|_| ())
+        self.confirm_idempotency_lease(lease).await
     }
 
     pub fn with_event_store(mut self, event_store: Arc<dyn EventStore>) -> Self {
@@ -2741,6 +2778,7 @@ where
                     message: "idempotency key is already in flight".into(),
                 });
         };
+        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let checkpoint = match self.checkpoints.load(&run_id).await {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
@@ -2761,7 +2799,14 @@ where
                 return Err(error);
             }
         }
-        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
+        if let Err(error) = self.confirm_idempotency_lease(&lease).await {
+            drop(renewal_stop);
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(RuntimeError::NodeFailed {
+                node: run_id,
+                message: error.to_string(),
+            });
+        }
         let result = match checkpoint {
             Some(checkpoint) if checkpoint.completed => {
                 checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
@@ -2984,6 +3029,9 @@ where
                     ));
                 }
                 checkpoint.resolution_index(&operation_id, step_id.as_deref())?;
+                self.confirm_idempotency_lease(&lease)
+                    .await
+                    .map_err(&fail)?;
                 match self
                     .runtime
                     .resume_resolution(
@@ -4331,6 +4379,11 @@ impl MemoryControlPlane {
                 "idempotency key is already in flight".into(),
             ));
         };
+        let renewal_stop = LeaseRenewal::start(
+            self.idempotency.clone(),
+            lease.clone(),
+            self.idempotency_lease_ttl_ms,
+        );
         if let Err(error) = self
             .checkpoints
             .bind_run_tenant(&run_id, &request.tenant_id)
@@ -4385,6 +4438,17 @@ impl MemoryControlPlane {
                 return Err(ControlPlaneError::Durable(error.to_string()));
             }
         }
+        if let Err(error) = LeaseRenewal::confirm(
+            self.idempotency.as_ref(),
+            &lease,
+            self.idempotency_lease_ttl_ms,
+        )
+        .await
+        {
+            drop(renewal_stop);
+            let _ = self.idempotency.release_lease(&lease).await;
+            return Err(ControlPlaneError::Durable(error.to_string()));
+        }
         let cancellation = CancellationHandle::new();
         self.cancellations
             .lock()
@@ -4395,7 +4459,6 @@ impl MemoryControlPlane {
         let checkpoints = self.checkpoints.clone();
         let idempotency = self.idempotency.clone();
         let cancellations = self.cancellations.clone();
-        let idempotency_lease_ttl_ms = self.idempotency_lease_ttl_ms;
         let run_id_for_task = run_id.clone();
         let request_id_for_task = request.request_id.clone();
         let context = RunContextOverrides {
@@ -4407,24 +4470,7 @@ impl MemoryControlPlane {
             initial_state: None,
             metadata: request.metadata,
         };
-        let renewal_stop = CancellationHandle::new();
-        let renewal_stop_for_worker = renewal_stop.clone();
-        let renewal_store = idempotency.clone();
-        let renewal_lease = lease.clone();
         let lease_for_task = lease.clone();
-        tokio_orchestration::spawn(async move {
-            let interval = Duration::from_millis((idempotency_lease_ttl_ms / 2).max(1));
-            loop {
-                tokio_orchestration::select! {
-                    _ = renewal_stop_for_worker.cancelled() => break,
-                    _ = tokio_orchestration::time::sleep(interval) => {
-                        if renewal_store.renew_lease(&renewal_lease, idempotency_lease_ttl_ms).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
         tokio_orchestration::spawn(async move {
             let result = runtime
                 .run_with_cancel_and_budget_context_and_checkpoint(
@@ -10608,6 +10654,90 @@ mod tests {
             original.run("key", "completed", OrchestrationValue::Null).await,
             Err(RuntimeError::NodeFailed { message, .. }) if message.contains("no checkpoint")
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_respects_short_initial_claim() {
+        let store = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(300));
+        let durable = DurableRuntime::new(
+            InlineRuntime::new(
+                "app",
+                "shared",
+                flow(vec![node("echo")], vec![]),
+                NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+            )
+            .unwrap(),
+            Arc::new(MemoryCheckpointStore::default()),
+            store.clone(),
+        )
+        .with_idempotency_lease_ttl_ms(5_000);
+        let initial = store.claim_lease("short").await.unwrap().unwrap();
+        let _guard = durable.start_idempotency_lease_renewal(&initial);
+        tokio_orchestration::time::sleep(Duration::from_millis(420)).await;
+        assert!(store.claim_lease("short").await.unwrap().is_none());
+        let current = store.claims.read().await["short"].clone();
+        assert_eq!(current.token, initial.token);
+        assert!(current.expires_unix_ms > initial.expires_unix_ms);
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_covers_slow_checkpoint_read() {
+        let store = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(300));
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let durable = DurableRuntime::new(
+            InlineRuntime::new(
+                "app",
+                "shared",
+                flow(vec![node("echo")], vec![]),
+                NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+            )
+            .unwrap(),
+            cp.clone(),
+            store.clone(),
+        )
+        .with_idempotency_lease_ttl_ms(300);
+        let guard = cp.entries.write().await;
+        let mut run = Box::pin(durable.run("busy", "run", OrchestrationValue::text("ok")));
+        assert!(futures::poll!(&mut run).is_pending());
+        let token = store.claims.read().await["busy"].token.clone();
+        tokio_orchestration::time::sleep(Duration::from_millis(480)).await;
+        assert!(store.claim_lease("busy").await.unwrap().is_none());
+        assert_eq!(store.claims.read().await["busy"].token, token);
+        drop(guard);
+        assert_eq!(run.await.unwrap().output, OrchestrationValue::text("ok"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_rechecks_ownership_after_checkpoint_read() {
+        let store = Arc::new(MemoryIdempotencyStore::default());
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let durable = DurableRuntime::new(
+            InlineRuntime::new(
+                "app",
+                "shared",
+                flow(vec![node("echo")], vec![]),
+                NodeRegistry::default().with_executor("replace", Arc::new(ReplaceNode)),
+            )
+            .unwrap(),
+            cp.clone(),
+            store.clone(),
+        )
+        .with_idempotency_lease_ttl_ms(60_000);
+        let guard = cp.entries.write().await;
+        let mut run = Box::pin(durable.run("handoff", "run", OrchestrationValue::text("ok")));
+        assert!(futures::poll!(&mut run).is_pending());
+        store
+            .claims
+            .write()
+            .await
+            .get_mut("handoff")
+            .unwrap()
+            .expires_unix_ms = 0;
+        let next = store.claim_lease("handoff").await.unwrap().unwrap();
+        drop(guard);
+        assert!(matches!(run.await, Err(RuntimeError::NodeFailed { .. })));
+        assert!(cp.load("run").await.unwrap().is_none());
+        assert_eq!(store.claims.read().await["handoff"], next);
     }
 
     #[tokio_orchestration::test]
