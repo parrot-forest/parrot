@@ -793,6 +793,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_restart_keeps_token_ownership_across_legacy_calls() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, endpoint) = spawn_service(&root).await;
+        let key = "operation-mixed";
+        let store = client(&endpoint).await;
+        let held = store.claim_lease(key).await.unwrap().unwrap();
+        assert!(store.claim("legacy-restart").await.unwrap());
+        stop(&mut first).await;
+
+        let (mut second, endpoint) = spawn_service(&root).await;
+        let peer = client(&endpoint).await;
+        let value = RunResult {
+            run_id: RUN.into(),
+            output: OrchestrationValue::text("completed"),
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: vec![],
+        };
+        assert!(matches!(peer.release(key).await, Err(DurableError::Fenced)));
+        assert!(matches!(
+            peer.put(key.into(), value.clone()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(peer.get(key).await.unwrap().is_none());
+        assert!(!peer.claim(key).await.unwrap());
+        peer.put_lease(&held, value.clone()).await.unwrap();
+        peer.put("legacy-restart".into(), value.clone())
+            .await
+            .unwrap();
+        stop(&mut second).await;
+
+        let (mut third, endpoint) = spawn_service(&root).await;
+        let recovered = client(&endpoint).await;
+        for id in [key, "legacy-restart"] {
+            recovered.put(id.into(), value.clone()).await.unwrap();
+            let mut other = value.clone();
+            other.steps += 1;
+            assert!(matches!(
+                recovered.put(id.into(), other).await,
+                Err(DurableError::Conflict)
+            ));
+            assert_eq!(recovered.get(id).await.unwrap(), Some(value.clone()));
+        }
+        stop(&mut third).await;
+    }
+
+    #[tokio::test]
     async fn company_service_reconnects_after_restart_and_fences_idempotency_and_timers() {
         let root = tempfile::tempdir().expect("durable service root");
         let (mut server, endpoint) = spawn_service(&root).await;

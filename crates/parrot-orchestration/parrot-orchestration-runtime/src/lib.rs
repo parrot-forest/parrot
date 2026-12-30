@@ -1044,6 +1044,9 @@ impl CheckpointStore for MemoryCheckpointStore {
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<RunResult>, DurableError>;
+    /// Legacy key-only commit. Built-in stores reject a token-owned claim
+    /// with `Fenced` and a different committed result with `Conflict`.
+    /// Use `put_lease` for operations that can outlive their original claim.
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError>;
 
     /// Acquires a fenced lease for a side effect. Implementations with a
@@ -1120,7 +1123,6 @@ pub struct MemoryIdempotencyStore {
     entries: Arc<RwLock<HashMap<String, RunResult>>>,
     claims: Arc<RwLock<BTreeMap<String, IdempotencyLease>>>,
     lease_ttl_ms: u64,
-    next_token: Arc<AtomicU64>,
 }
 
 impl Default for MemoryIdempotencyStore {
@@ -1129,12 +1131,43 @@ impl Default for MemoryIdempotencyStore {
             entries: Arc::new(RwLock::new(HashMap::new())),
             claims: Arc::new(RwLock::new(BTreeMap::new())),
             lease_ttl_ms: 60_000,
-            next_token: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl MemoryIdempotencyStore {
+    async fn claim_idempotency(
+        &self,
+        key: &str,
+        legacy: bool,
+    ) -> Result<Option<IdempotencyLease>, DurableError> {
+        // Match put_lease's lock order. A claim queued behind a commit must
+        // observe its result before allocating another fencing token.
+        let mut claims = self.claims.write().await;
+        if self.entries.read().await.contains_key(key) {
+            return Ok(None);
+        }
+        let now = now_unix_ms();
+        claims.retain(|_, lease| lease.expires_unix_ms > now);
+        if claims.contains_key(key) {
+            return Ok(None);
+        }
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+        let prefix = if legacy { "legacy:" } else { "" };
+        let lease = IdempotencyLease {
+            key: key.to_owned(),
+            token: format!(
+                "{prefix}memory-{}-{}-{}",
+                std::process::id(),
+                now,
+                NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+            ),
+            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
+        };
+        claims.insert(key.to_owned(), lease.clone());
+        Ok(Some(lease))
+    }
+
     pub fn with_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.lease_ttl_ms = ttl_ms.max(2);
         self
@@ -1149,39 +1182,25 @@ impl IdempotencyStore for MemoryIdempotencyStore {
 
     async fn put(&self, key: String, result: RunResult) -> Result<(), DurableError> {
         let mut claims = self.claims.write().await;
-        self.entries
-            .write()
-            .await
-            .entry(key.clone())
-            .or_insert(result);
+        let mut entries = self.entries.write().await;
+        if let Some(claim) = claims.get(&key) {
+            if !claim.token.starts_with("legacy:") || claim.expires_unix_ms <= now_unix_ms() {
+                return Err(DurableError::Fenced);
+            }
+        }
+        if let Some(previous) = entries.get(&key) {
+            if previous != &result {
+                return Err(DurableError::Conflict);
+            }
+        } else {
+            entries.insert(key.clone(), result);
+        }
         claims.remove(&key);
         Ok(())
     }
 
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
-        // Match put_lease's lock order. A claim queued behind a commit must
-        // observe its result before allocating another fencing token.
-        let mut claims = self.claims.write().await;
-        if self.entries.read().await.contains_key(key) {
-            return Ok(None);
-        }
-        let now = now_unix_ms();
-        claims.retain(|_, lease| lease.expires_unix_ms > now);
-        if claims.contains_key(key) {
-            return Ok(None);
-        }
-        let lease = IdempotencyLease {
-            key: key.to_owned(),
-            token: format!(
-                "memory-{}-{}-{}",
-                std::process::id(),
-                now,
-                self.next_token.fetch_add(1, Ordering::Relaxed)
-            ),
-            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
-        };
-        claims.insert(key.to_owned(), lease.clone());
-        Ok(Some(lease))
+        self.claim_idempotency(key, false).await
     }
 
     async fn put_lease(
@@ -1190,11 +1209,12 @@ impl IdempotencyStore for MemoryIdempotencyStore {
         result: RunResult,
     ) -> Result<(), DurableError> {
         let mut claims = self.claims.write().await;
+        // Waiting for the result map can exhaust the remaining lease.
+        let mut entries = self.entries.write().await;
         let current = claims.get(&lease.key).ok_or(DurableError::Fenced)?;
         if current.token != lease.token || current.expires_unix_ms <= now_unix_ms() {
             return Err(DurableError::Fenced);
         }
-        let mut entries = self.entries.write().await;
         if let Some(existing) = entries.get(&lease.key) {
             if existing != &result {
                 return Err(DurableError::Conflict);
@@ -1233,11 +1253,18 @@ impl IdempotencyStore for MemoryIdempotencyStore {
     }
 
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
-        Ok(self.claim_lease(key).await?.is_some())
+        Ok(self.claim_idempotency(key, true).await?.is_some())
     }
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
-        self.claims.write().await.remove(key);
+        let mut claims = self.claims.write().await;
+        if claims
+            .get(key)
+            .is_some_and(|claim| !claim.token.starts_with("legacy:"))
+        {
+            return Err(DurableError::Fenced);
+        }
+        claims.remove(key);
         Ok(())
     }
 }
@@ -13355,6 +13382,29 @@ mod tests {
         ));
         let recovered = timers.claim_due(0, "new-owner".into(), 100).await.unwrap();
         assert_eq!(recovered.len(), 1);
+    }
+
+    #[tokio_orchestration::test]
+    async fn idempotency_commit_rechecks_expiry_after_waiting_for_entries() {
+        let store = MemoryIdempotencyStore::default().with_lease_ttl_ms(100);
+        let lease = store.claim_lease("queued").await.unwrap().unwrap();
+        let guard = store.entries.read().await;
+        let result = RunResult {
+            run_id: "queued".into(),
+            output: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: vec![],
+        };
+        let mut pending = Box::pin(store.put_lease(&lease, result));
+        assert!(futures::poll!(&mut pending).is_pending());
+        while now_unix_ms() < lease.expires_unix_ms {
+            tokio_orchestration::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(guard);
+        assert!(matches!(pending.await, Err(DurableError::Fenced)));
+        assert!(store.get("queued").await.unwrap().is_none());
+        assert!(store.claim_lease("queued").await.unwrap().is_some());
     }
 
     #[tokio_orchestration::test]

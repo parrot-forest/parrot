@@ -28,6 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - OTLP/HTTP request-chain tracing (`run --trace-otlp`), routed wire capture/replay (`parrot-app replay`), and availability-annotated measured metrics (`docs/MEASURED_METRICS.md`).
 
 ### Changed
+
+- Memory and file idempotency stores now reject key-only writes and releases
+  against token-owned claims with `Fenced`. Replaying a different result returns
+  `Conflict`. Drain older file writers before upgrading. Existing unmarked
+  claims remain token-owned. Let abandoned claims expire and reclaim them before
+  continuing. For work that can be reassigned, retain the token from
+  `claim_lease` and use `put_lease` or `release_lease`.
 - Migrated repository and Maven coordinates under the [`parrot-forest`](https://github.com/parrot-forest) GitHub organization.
 - Updated `ask` / `tell` admission semantics, bounded child supervision (`OneForOne` / `OneForAll` / `Resume`), and system-level operation timeout budgets (see [docs/SEMANTIC_CHANGES.md](docs/SEMANTIC_CHANGES.md)).
 

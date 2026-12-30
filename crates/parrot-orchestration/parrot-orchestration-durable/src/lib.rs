@@ -1810,6 +1810,59 @@ struct IdempotencyClaim {
 const IDEMPOTENCY_CLAIM_TTL_MS: u64 = 60_000;
 
 impl FileIdempotencyStore {
+    async fn claim_idempotency(
+        &self,
+        key: &str,
+        legacy: bool,
+    ) -> Result<Option<IdempotencyLease>, DurableError> {
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _file_guard = self
+            .store
+            .acquire_file_lock("idempotency", key)
+            .await
+            .map_err(DurableError::from)?;
+        if self
+            .store
+            .read::<RunResult>(&self.store.path("idempotency", key))
+            .await
+            .map_err(DurableError::from)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let path = self.store.path("claims", key);
+        if let Some(existing) = self
+            .store
+            .read::<IdempotencyClaim>(&path)
+            .await
+            .map_err(DurableError::from)?
+        {
+            if existing.expires_unix_ms > now_unix_ms() {
+                return Ok(None);
+            }
+            self.store.remove(&path).await.map_err(DurableError::from)?;
+        }
+        let now = now_unix_ms();
+        let prefix = if legacy { "legacy:" } else { "" };
+        let token = format!("{prefix}{}-{now}-{}", std::process::id(), unique_nonce());
+        let claim = IdempotencyClaim {
+            owner_pid: std::process::id(),
+            token: token.clone(),
+            created_unix_ms: now,
+            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
+        };
+        self.store
+            .write(&path, &claim)
+            .await
+            .map_err(DurableError::from)?;
+        Ok(Some(IdempotencyLease {
+            key: key.to_owned(),
+            token,
+            expires_unix_ms: claim.expires_unix_ms,
+        }))
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
@@ -1856,62 +1909,33 @@ impl IdempotencyStore for FileIdempotencyStore {
             .acquire_file_lock("idempotency", &key)
             .await
             .map_err(DurableError::from)?;
-        self.store
-            .write(&self.store.path("idempotency", &key), &result)
-            .await
-            .map_err(DurableError::from)?;
-        self.store
-            .remove(&self.store.path("claims", &key))
-            .await
-            .map_err(DurableError::from)
+        let claim_path = self.store.path("claims", &key);
+        let claim = self.store.read::<IdempotencyClaim>(&claim_path).await?;
+        if let Some(held) = &claim {
+            if !held.token.starts_with("legacy:") || held.expires_unix_ms <= now_unix_ms() {
+                return Err(DurableError::Fenced);
+            }
+        }
+        let path = self.store.path("idempotency", &key);
+        if let Some(previous) = self.store.read::<RunResult>(&path).await? {
+            if previous != result {
+                return Err(DurableError::Conflict);
+            }
+        } else if let Some(held) = &claim {
+            self.store
+                .write_before(&path, &result, held.expires_unix_ms)
+                .await?;
+        } else {
+            self.store.write(&path, &result).await?;
+        }
+        if claim.is_some() {
+            self.store.remove(&claim_path).await?;
+        }
+        Ok(())
     }
 
     async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
-        let _guard = self.store.lock.lock().await;
-        self.store.ensure_root().await.map_err(DurableError::from)?;
-        let _file_guard = self
-            .store
-            .acquire_file_lock("idempotency", key)
-            .await
-            .map_err(DurableError::from)?;
-        if self
-            .store
-            .read::<RunResult>(&self.store.path("idempotency", key))
-            .await
-            .map_err(DurableError::from)?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let path = self.store.path("claims", key);
-        if let Some(existing) = self
-            .store
-            .read::<IdempotencyClaim>(&path)
-            .await
-            .map_err(DurableError::from)?
-        {
-            if existing.expires_unix_ms > now_unix_ms() {
-                return Ok(None);
-            }
-            self.store.remove(&path).await.map_err(DurableError::from)?;
-        }
-        let now = now_unix_ms();
-        let token = format!("{}-{now}-{}", std::process::id(), unique_nonce());
-        let claim = IdempotencyClaim {
-            owner_pid: std::process::id(),
-            token: token.clone(),
-            created_unix_ms: now,
-            expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
-        };
-        self.store
-            .write(&path, &claim)
-            .await
-            .map_err(DurableError::from)?;
-        Ok(Some(IdempotencyLease {
-            key: key.to_owned(),
-            token,
-            expires_unix_ms: claim.expires_unix_ms,
-        }))
+        self.claim_idempotency(key, false).await
     }
 
     async fn put_lease(
@@ -2015,7 +2039,7 @@ impl IdempotencyStore for FileIdempotencyStore {
     }
 
     async fn claim(&self, key: &str) -> Result<bool, DurableError> {
-        Ok(self.claim_lease(key).await?.is_some())
+        Ok(self.claim_idempotency(key, true).await?.is_some())
     }
 
     async fn release(&self, key: &str) -> Result<(), DurableError> {
@@ -2025,10 +2049,14 @@ impl IdempotencyStore for FileIdempotencyStore {
             .acquire_file_lock("idempotency", key)
             .await
             .map_err(DurableError::from)?;
-        self.store
-            .remove(&self.store.path("claims", key))
-            .await
-            .map_err(DurableError::from)
+        let path = self.store.path("claims", key);
+        if let Some(held) = self.store.read::<IdempotencyClaim>(&path).await? {
+            if !held.token.starts_with("legacy:") {
+                return Err(DurableError::Fenced);
+            }
+            self.store.remove(&path).await?;
+        }
+        Ok(())
     }
 }
 
@@ -3130,6 +3158,59 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn idempotency_memory_protects_leases_from_legacy_writes() {
+        let store = parrot_orchestration_runtime::MemoryIdempotencyStore::default();
+        mixed_idempotency_contract(&store, &store).await;
+    }
+
+    #[tokio::test]
+    async fn idempotency_files_protect_leases_from_legacy_writes() {
+        let dir = tempdir().unwrap();
+        let first = FileIdempotencyStore::new(dir.path());
+        let second = FileIdempotencyStore::new(dir.path());
+        mixed_idempotency_contract(&first, &second).await;
+    }
+
+    async fn mixed_idempotency_contract(owner: &dyn IdempotencyStore, peer: &dyn IdempotencyStore) {
+        let result = RunResult {
+            run_id: "current".into(),
+            output: OrchestrationValue::text("done"),
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: vec![],
+        };
+        let lease = owner.claim_lease("key").await.unwrap().unwrap();
+        let release = peer.release("key").await;
+        let put = peer.put("key".into(), result.clone()).await;
+        assert!(
+            matches!(release, Err(DurableError::Fenced)),
+            "{release:?}, {put:?}"
+        );
+        assert!(matches!(put, Err(DurableError::Fenced)));
+        assert!(peer.get("key").await.unwrap().is_none());
+        assert!(!peer.claim("key").await.unwrap());
+        owner.put_lease(&lease, result.clone()).await.unwrap();
+        for key in ["key", "legacy", "direct"] {
+            if key == "legacy" {
+                assert!(owner.claim(key).await.unwrap());
+                assert!(peer.claim_lease(key).await.unwrap().is_none());
+                peer.release(key).await.unwrap();
+                assert!(owner.claim(key).await.unwrap());
+            }
+            peer.put(key.into(), result.clone()).await.unwrap();
+            owner.put(key.into(), result.clone()).await.unwrap();
+            let mut changed = result.clone();
+            changed.steps += 1;
+            assert!(matches!(
+                peer.put(key.into(), changed).await,
+                Err(DurableError::Conflict)
+            ));
+            assert_eq!(owner.get(key).await.unwrap(), Some(result.clone()));
+            assert!(!peer.claim(key).await.unwrap());
+        }
     }
 
     #[tokio::test]
