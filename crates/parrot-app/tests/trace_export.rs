@@ -80,8 +80,14 @@ fn official_proto_fixture_preserves_ids_times_types_and_escaped_text() {
     let s = snapshot();
     let bytes = export_otlp_json(&s, "sample-service", MAX_OTLP_JSON_BYTES).unwrap();
     let actual: Value = serde_json::from_slice(&bytes).unwrap();
-    let reference: Value =
+    let mut reference: Value =
         serde_json::from_str(include_str!("fixtures/otlp/recording-v1.json")).unwrap();
+    // The captured scope identifies the exporter build, not the OTLP schema.
+    let version = reference
+        .pointer_mut("/resourceSpans/0/scopeSpans/0/scope/version")
+        .expect("fixture must include the instrumentation scope version");
+    assert!(version.is_string());
+    *version = Value::from(env!("CARGO_PKG_VERSION"));
     assert_eq!(actual, reference);
     assert_eq!(
         spans(&actual)[0]["startTimeUnixNano"],
