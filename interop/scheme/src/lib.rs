@@ -6,6 +6,8 @@ mod capability;
 mod chain;
 mod codec;
 mod component;
+mod controls;
+pub use controls::ActorControls;
 mod config_dsl;
 mod datum_bridge;
 mod eval_service;
