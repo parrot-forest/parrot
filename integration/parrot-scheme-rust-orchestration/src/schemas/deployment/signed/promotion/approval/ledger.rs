@@ -144,22 +144,42 @@ impl SchemeReceiptSource for Reader {
         operation: &str,
     ) -> Result<Option<OrchestrationValue>, RuntimeError> {
         let key = OperationReceiptKey::new(node, ctx, operation).unwrap();
-        let pool = PgPool::connect(&std::env::var(URL).unwrap()).await.unwrap();
-        assert!(sqlx::query_scalar::<_, bool>(
+        let unavailable = || RuntimeError::Unknown {
+            node: node.id.clone(),
+            operation_id: operation.to_owned(),
+            reason: "invoice ledger unavailable".into(),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(2))
+            .connect(&std::env::var(URL).unwrap())
+            .await
+            .map_err(|_| unavailable())?;
+        let port = if std::env::var("PARROT_INVOICE_STORAGE").as_deref() == Ok("independent") {
+            "55435"
+        } else {
+            "55434"
+        };
+        let permitted = sqlx::query_scalar::<_, bool>(
             "select current_user='invoice_reader'
             and current_database()='invoices' and not pg_is_in_recovery()
-            and current_setting('port')='55434' and inet_server_addr() is null
-            and not has_table_privilege('postings','INSERT,UPDATE,DELETE,TRUNCATE')"
+            and current_setting('port')=$1 and inet_server_addr() is null
+            and not has_table_privilege('postings','INSERT,UPDATE,DELETE,TRUNCATE')",
         )
+        .bind(port)
         .fetch_one(&pool)
         .await
-        .unwrap());
+        .map_err(|_| unavailable())?;
+        if !permitted {
+            return Err(RuntimeError::InvalidInput(
+                "unexpected ledger connection".into(),
+            ));
+        }
         let result: Option<i64> =
             sqlx::query_scalar("select amount from postings where identity=$1")
                 .bind(serde_json::to_value(key).unwrap())
                 .fetch_optional(&pool)
                 .await
-                .unwrap();
+                .map_err(|_| unavailable())?;
         pool.close().await;
         Ok(result.map(OrchestrationValue::Integer))
     }
@@ -229,7 +249,10 @@ pub(super) async fn executor(
         }
         _ => panic!("unexpected invoice mode"),
     };
-    if std::env::var("PARROT_SCHEMA_PHASE").unwrap() == "recover" {
+    if matches!(
+        std::env::var("PARROT_SCHEMA_PHASE").as_deref(),
+        Ok("recover" | "offline")
+    ) {
         println!("INVOICE_RECOVERY {kind}");
     }
     node
@@ -281,6 +304,21 @@ pub(super) async fn reconcile(a: Approval) {
     };
     let ctx = &active.context;
     let operation = &saved.admission.as_ref().unwrap().operations[&ctx.step_id].operation_id;
+    let cancel = CancellationHandle::new();
+    let recover = || {
+        a.engine
+            .resume_from_checkpoint(saved.clone(), &cancel, false, a.cp.clone())
+    };
+    if std::env::var("PARROT_SCHEMA_PHASE").as_deref() == Ok("offline") {
+        let result = recover().await;
+        assert!(
+            matches!(result,Err(RuntimeError::Unknown{operation_id, reason, ..})
+            if &operation_id == operation && reason == "invoice ledger unavailable")
+        );
+        assert_eq!(a.cp.load(RUN).await.unwrap().unwrap(), saved);
+        println!("SCHEMA_LEDGER unavailable {}", saved.checkpoint_version);
+        return;
+    }
     let mut changed = ctx.clone();
     changed.input = OrchestrationValue::Integer(9);
     assert_eq!(
@@ -290,11 +328,6 @@ pub(super) async fn reconcile(a: Approval) {
             .unwrap(),
         None
     );
-    let cancel = CancellationHandle::new();
-    let recover = || {
-        a.engine
-            .resume_from_checkpoint(saved.clone(), &cancel, false, a.cp.clone())
-    };
     let result = recover().await;
     let after = a.cp.load(RUN).await.unwrap().unwrap();
     if std::env::var("PARROT_SCHEMA_CASE").unwrap() == "posted" {

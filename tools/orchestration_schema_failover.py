@@ -1,6 +1,6 @@
 """Check signed schema recovery after promotion of a synchronous standby."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 
-from orchestration_agent_failover import connect, promote_after_stop, replica_with_socket
+from orchestration_agent_failover import connect, promote_after_stop, replica_with_socket, tunnel
 from orchestration_handoff import SCHEME, build, check_result
 from orchestration_postgres_failover import instance, sql
 from orchestration_postgres_handoff import URL, remote, ssh
@@ -27,6 +27,9 @@ FAULTS = {"posted": 87, "unposted": 86}
 MODES = ("direct", "resident", "restartable")
 INVOICE_MODE = "PARROT_INVOICE_MODE"
 INVOICE_URL = "PARROT_INVOICE_DATABASE_URL"
+STORAGE = "PARROT_INVOICE_STORAGE"
+LEDGER_PORT = 55435
+CLUSTER = "select system_identifier from pg_control_system()"
 POSTINGS = """select jsonb_build_array(count(*),max(amount),
     max(encode(sha256(convert_to(identity::text,'UTF8')),'hex'))) from postings"""
 APPROVAL_URL = "PARROT_APPROVAL_DATABASE_URL"
@@ -76,29 +79,66 @@ def invoice_url(db, role):
     return db[URL].replace("fixture@", role + "@").replace("/postgres?", "/invoices?")
 
 
-def inject_failure(args, db, case, bootstrap, original, mode):
-    sql(db, 55433, "create database invoices")
-    ledger = dict(db, PGDATABASE="invoices")
-    sql(ledger, 55433, """create role invoice_writer login;
+def inject_failure(args, db, case, bootstrap, original, mode, ledger):
+    port = int(ledger["PGPORT"])
+    sql(ledger, port, "create database invoices")
+    sql(dict(ledger, PGDATABASE="invoices"), port, """create role invoice_writer login;
         create role invoice_reader login;
         create table postings(identity jsonb primary key, amount bigint not null);
         grant insert on postings to invoice_writer;
         grant select on postings to invoice_reader""")
-    participant(args, {**db, INVOICE_URL: invoice_url(db, "invoice_writer")},
+    participant(args, {**db, INVOICE_URL: invoice_url(ledger, "invoice_writer")},
                 case, "dispatch", bootstrap, mode=mode)
     current = json.loads(sql(db, 55433, APPROVAL))
     if (current["in_flight"] is not True or current["waiting"] or current["completed"]
             or current["version"] <= original["version"] or current["receipt"] != original["receipt"]):
         raise RuntimeError("missing unresolved dispatch")
-    posted = json.loads(sql(ledger, 55433, POSTINGS))
+    posted = postings(ledger)
     if case == "posted":
         if posted[:2] != [1, 8] or not posted[2]:
             raise RuntimeError("expected one committed invoice")
     elif posted != [0, None, None]:
         raise RuntimeError("uncommitted invoice survived exit")
-    if json.loads(sql(ledger, 55434, POSTINGS)) != posted:
+    if ledger is db and postings(dict(db, PGPORT="55434")) != posted:
         raise RuntimeError("invoice ledger not replicated")
     return current, posted
+
+
+def postings(ledger):
+    return json.loads(sql(dict(ledger, PGDATABASE="invoices"), int(ledger["PGPORT"]), POSTINGS))
+
+
+def independent_ledger(stack, args, db, link):
+    root = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp", prefix="invoice-"))
+    ledger = dict(db, PGHOST=root)
+    connect(ledger, LEDGER_PORT)
+    ctl = stack.enter_context(instance(ledger, "primary", LEDGER_PORT, hold_ack=True))
+    identity = sql(ledger, LEDGER_PORT, CLUSTER)
+    if not identity.isdecimal() or identity == sql(db, 55433, CLUSTER):
+        raise RuntimeError("expected different PostgreSQL clusters")
+    if link:
+        suffix = f"/.s.PGSQL.{LEDGER_PORT}"
+        stack.callback(remote, args, "rm", "-f", link + suffix)
+        stack.enter_context(tunnel(args, "-R", link + suffix, root + suffix))
+    return ledger, ctl, identity
+
+
+def ledger_outage(args, reader, ledger, ctl, identity, case, bootstrap, link, mode, pending, posted):
+    subprocess.run([*ctl, "-m", "immediate", "stop"], env=ledger, timeout=30, check=True)
+    state = subprocess.run([*ctl, "status"], env=ledger, timeout=10, stdout=subprocess.DEVNULL)
+    if state.returncode != 3:
+        raise RuntimeError("cannot confirm invoice server stopped")
+    _, markers = participant(args, reader, case, "offline", bootstrap, link, mode)
+    version = json.loads(pending)["version"]
+    if markers != [f"SCHEMA_LEDGER unavailable {version}"] or sql(reader, 55434, APPROVAL) != pending:
+        raise RuntimeError("offline recovery lost the original checkpoint")
+    root = ledger["PGHOST"]
+    opts = f"-c listen_addresses='' -k {root} -p {LEDGER_PORT} -c synchronous_commit=local"
+    subprocess.run([*ctl, "-o", opts, "-l", root + "/primary.log", "start"],
+                   env=ledger, timeout=30, check=True)
+    if sql(ledger, LEDGER_PORT, CLUSTER) != identity or postings(ledger) != posted:
+        raise RuntimeError("ledger restart changed cluster or transaction")
+    return markers[0]
 
 
 @contextmanager
@@ -111,7 +151,8 @@ def database(args, db):
             yield promote, None
 
 
-def recovery_command(args, link, case, test, mode):
+def recovery_command(args, link, case, test, mode, phase, storage):
+    port = LEDGER_PORT if storage == "independent" else 55434
     check = ("import hashlib,os,sys; from pathlib import Path\n"
              "if hashlib.sha256(Path('/worker').read_bytes()).hexdigest()!=sys.argv[1]: "
              "raise RuntimeError('unexpected schema worker digest')\n"
@@ -122,18 +163,20 @@ def recovery_command(args, link, case, test, mode):
                "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
                "-e", f"{URL}=postgresql://schema_reader@localhost:55434/postgres?host=%2Fdb",
                "-e", f"{APPROVAL_URL}=postgresql://workflow_resumer@localhost:55434/postgres?host=%2Fdb",
-               "-e", f"{INVOICE_URL}=postgresql://invoice_reader@localhost:55434/invoices?host=%2Fdb",
-               "-e", "PARROT_SCHEMA_PHASE=recover", "-e", f"PARROT_SCHEMA_CASE={case}",
+               "-e", f"{INVOICE_URL}=postgresql://invoice_reader@localhost:{port}/invoices?host=%2Fdb",
+               "-e", f"{STORAGE}={storage}",
+               "-e", f"PARROT_SCHEMA_PHASE={phase}", "-e", f"PARROT_SCHEMA_CASE={case}",
                "-e", f"{INVOICE_MODE}={mode}",
                "--entrypoint", "python3", args.image, "-B", "-c", check, args.worker_sha256, *test)
 
 
 def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct"):
     test = ["--ignored", "--exact", TEST, "--nocapture"]
-    if bool(link) != bool(phase == "recover" and args.remote_bin):
+    reading = phase in ("recover", "offline")
+    if bool(link) != bool(reading and args.remote_bin):
         raise RuntimeError("unexpected recovery socket location")
     if link:
-        command = recovery_command(args, link, case, test, mode)
+        command = recovery_command(args, link, case, test, mode, phase, db.get(STORAGE, "shared"))
     else:
         command = [args.exe, *test]
     result = subprocess.run(
@@ -148,7 +191,7 @@ def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct")
         if signals != [f"INVOICE_DISPATCH {mode} {result.returncode}"]:
             raise RuntimeError("unexpected invoice dispatch mode")
         return
-    expected = [f"INVOICE_RECOVERY {mode}"] if phase == "recover" and case in FAULTS else []
+    expected = [f"INVOICE_RECOVERY {mode}"] if reading and case in FAULTS else []
     if signals != expected:
         raise RuntimeError("unexpected invoice recovery mode")
     marker = f"SCHEMA_PHASE {phase} {case}"
@@ -164,19 +207,19 @@ def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct")
     backend = f"SCHEMA_BACKEND {worker_os} promoted unix reader"
     if [line for line in lines if line.startswith("SCHEMA_BACKEND ")] != [backend]:
         raise RuntimeError("unexpected recovery backend")
-    expected = [] if case == "revoked" else ["SCHEMA_VM validated 5 6"]
+    expected = [] if case == "revoked" or phase == "offline" else ["SCHEMA_VM validated 5 6"]
     if [line for line in lines if line.startswith("SCHEMA_VM ")] != expected:
         raise RuntimeError("unexpected Scheme execution after promotion")
     return worker_os, approval
 
 
-def cycle(args, case, mode="direct"):
+def cycle(args, case, mode="direct", independent=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PG", "PARROT_")) and k != "DATABASE_URL"}
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="schema-ha-") as tmp:
         db = dict(env, PGHOST=tmp, PGUSER="fixture", PGDATABASE="postgres")
         connect(db, 55433)
-        with instance(db, "primary", 55433) as primary, database(args, db) as (promote, link):
+        with instance(db, "primary", 55433) as primary, database(args, db) as (promote, link), ExitStack() as stack:
             if sql(db, 55433, "show synchronous_commit") != "remote_apply":
                 raise RuntimeError("synchronous replay is required")
             bootstrap, waiting = participant(args, db, case, "deploy", mode=mode)
@@ -203,8 +246,9 @@ def cycle(args, case, mode="direct"):
             original = json.loads(pending)
             verify_pending(original, app, waiting)
             posted = None
+            ledger, ctl, identity = independent_ledger(stack, args, db, link) if independent else (db, None, None)
             if case in FAULTS:
-                original, posted = inject_failure(args, db, case, bootstrap, original, mode)
+                original, posted = inject_failure(args, db, case, bootstrap, original, mode, ledger)
                 pending = sql(db, 55433, APPROVAL)
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("standby missing approval")
@@ -216,6 +260,8 @@ def cycle(args, case, mode="direct"):
             if sql(db, 55434, "select pg_is_in_recovery()") != "t":
                 raise RuntimeError("standby already writable")
             subprocess.run([*primary, "-m", "immediate", "stop"], env=db, timeout=30, check=True)
+            if independent and postings(ledger) != posted:
+                raise RuntimeError("ledger changed during orchestration outage")
             promote_after_stop(db, primary, promote)
             connect(db, 55434)
             if sql(db, 55434, "select pg_is_in_recovery()") != "f" or sql(db, 55434, STATE) != before:
@@ -223,12 +269,17 @@ def cycle(args, case, mode="direct"):
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("promotion changed approval")
             reader = {**db, URL: db[URL].replace("fixture@", "schema_reader@"),
-                      INVOICE_URL: invoice_url(db, "invoice_reader"),
+                      INVOICE_URL: invoice_url(ledger, "invoice_reader"),
+                      STORAGE: "independent" if independent else "shared",
                       APPROVAL_URL: db[URL].replace("fixture@", "workflow_resumer@")}
+            outage = None
+            if independent:
+                outage = ledger_outage(args, reader, ledger, ctl, identity, case, bootstrap,
+                                        link, mode, pending, posted)
             worker, markers = participant(args, reader, case, "recover", bootstrap, link, mode)
             final = json.loads(sql(db, 55434, APPROVAL))
             verify_approval(original, final, case, markers)
-            if posted is not None and json.loads(sql(dict(db, PGDATABASE="invoices"), 55434, POSTINGS)) != posted:
+            if posted is not None and postings(ledger) != posted:
                 raise RuntimeError("recovery modified business ledger")
             if sql(db, 55434, STATE) != before:
                 raise RuntimeError("read-only recovery modified the registry")
@@ -239,6 +290,7 @@ def cycle(args, case, mode="direct"):
                         approval_results=markers, approval_role="workflow_resumer" if markers else None,
                         vm_results=[] if case == "revoked" else [6],
                         invoice=posted, dispatch_exit=FAULTS.get(case), invoice_mode=mode if posted else None,
+                        storage=reader[STORAGE], ledger_outage=outage,
                         outcome={"revoked": "fenced", "unposted": "unknown"}.get(case, "restored"),
                         epoch=epoch[0], digest=bytes(digest).hex(), old_primary_stopped=True)
 
@@ -252,6 +304,8 @@ def main():
     parser.add_argument("--standby-image", default="postgres:17")
     parser.add_argument("--remote-bin", help="run the recovery process beside the promoted standby")
     parser.add_argument("--worker-sha256")
+    parser.add_argument("--independent-ledger", action="store_true",
+                        help="run the six fault cases with an independently stopped and restarted ledger")
     parser.add_argument("--image")
     args = parser.parse_args()
     if any(v is not None for v in (args.remote_bin, args.image, args.worker_sha256)):
@@ -269,11 +323,12 @@ def main():
     print(json.dumps(dict(binary=hashlib.sha256(args.exe.read_bytes()).hexdigest(),
                           recovery_binary=args.worker_sha256, recovery_image=args.image,
                           standby="local" if args.local_only else args.standby_image)), flush=True)
-    for case in CASES:
-        print(json.dumps(cycle(args, case)), flush=True)
+    if not args.independent_ledger:
+        for case in CASES:
+            print(json.dumps(cycle(args, case)), flush=True)
     for mode in MODES:
         for case in FAULTS:
-            print(json.dumps(cycle(args, case, mode)), flush=True)
+            print(json.dumps(cycle(args, case, mode, args.independent_ledger)), flush=True)
 
 
 if __name__ == "__main__":

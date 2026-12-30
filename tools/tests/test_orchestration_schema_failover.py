@@ -1,4 +1,6 @@
 """Evidence and placement checks for signed schema recovery."""
+from contextlib import ExitStack
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -120,6 +122,47 @@ class SchemaRecoveryTests(unittest.TestCase):
         for extra in ([], ["INVOICE_RECOVERY restartable"], ["INVOICE_RECOVERY direct"]*2):
             with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "recovery mode"):
                 self.recover("posted", [self.backend,self.vm,*extra])
+
+    def test_independent_cluster_requires_a_different_system_id(self):
+        for identity in ("42", "", "invalid"):
+            with self.subTest(identity=identity), ExitStack() as stack, \
+                 patch.object(controller, "instance"), \
+                 patch.object(controller, "sql", side_effect=[identity, "42"]):
+                with self.assertRaisesRegex(RuntimeError, "different PostgreSQL clusters"):
+                    controller.independent_ledger(stack, None, {}, None)
+
+    def test_offline_worker_cannot_report_regular_recovery(self):
+        args = SimpleNamespace(remote_bin=None, exe="participant")
+        for marker in ("SCHEMA_PHASE recover posted", "SCHEMA_VM validated 5 6"):
+            out = "\n".join([self.backend, "INVOICE_RECOVERY resident",
+                             "SCHEMA_PHASE offline posted", marker, self.summary])
+            with patch.object(controller.platform, "system", return_value="Linux"), \
+                 patch.object(controller.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out)):
+                with self.subTest(marker=marker), self.assertRaises(RuntimeError):
+                    controller.participant(args, {}, "posted", "offline", mode="resident")
+
+    def test_ledger_outage_needs_stop_evidence_and_unchanged_data(self):
+        pending = json.dumps({"version": 5, "checkpoint": "before"})
+        row = [1, 8, "original"]
+        expected = "SCHEMA_LEDGER unavailable 5"
+        for status, markers, current, cluster, restored, error in (
+                (0, [expected], pending, "42", row, "server stopped"),
+                (1, [expected], pending, "42", row, "server stopped"),
+                (3, ["SCHEMA_LEDGER unknown 5"], pending, "42", row, "original checkpoint"),
+                (3, [expected], "different", "42", row, "original checkpoint"),
+                (3, [expected], pending, "41", row, "changed cluster"),
+                (3, [expected], pending, "42", [1, 8, "other"], "changed cluster")):
+            with self.subTest(error=error, status=status, cluster=cluster), \
+                 patch.object(controller.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], status)), \
+                 patch.object(controller, "participant", return_value=("linux", markers)) as worker, \
+                 patch.object(controller, "sql", side_effect=[current, cluster]), \
+                 patch.object(controller, "postings", return_value=restored):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    controller.ledger_outage(None, {}, {"PGHOST": "/db"}, ["pg_ctl"], "42",
+                                             "posted", [], None, "resident", pending, row)
+                if status != 3:
+                    worker.assert_not_called()
 
     def test_missing_remote_socket_never_launches_local_fallback(self):
         with patch.object(controller.subprocess, "run") as launch:

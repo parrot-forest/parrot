@@ -138,6 +138,10 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
     assert_eq!(rebuilt.digest(), digest);
     store.require_current(trust, &current).await.unwrap();
     approval::resume(&store, trust, &current, registry.clone()).await;
+    if std::env::var("PARROT_SCHEMA_PHASE").as_deref() == Ok("offline") {
+        store.require_current(trust, &current).await.unwrap();
+        return;
+    }
     run_price_node(registry.clone(), &current.application).await;
     store.require_current(trust, &current).await.unwrap();
     exercise(registry, rebuilt.as_bytes()).await;
@@ -161,7 +165,9 @@ async fn participant() {
             "SCHEMA_BOOTSTRAP {}",
             serde_json::to_string(&deploy(&case).await).unwrap()
         ),
-        "recover" => recover(&case, serde_json::from_reader(std::io::stdin()).unwrap()).await,
+        "recover" | "offline" => {
+            recover(&case, serde_json::from_reader(std::io::stdin()).unwrap()).await
+        }
         _ => panic!("unexpected promotion phase"),
     }
     println!("SCHEMA_PHASE {phase} {case}");
