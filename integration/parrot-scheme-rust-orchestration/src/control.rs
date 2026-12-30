@@ -747,6 +747,46 @@ fn catalog_scope(
 }
 
 #[tokio::test]
+async fn schema_pin_rejects_reopening_catalog_under_different_revision() {
+    use parrot_orchestration_core::SchemaRegistry;
+    use parrot_orchestration_scheme_adapter::{SchemeGraphHost, SchemeSchema};
+    let root = tempfile::tempdir().unwrap();
+    let open = |revision| {
+        let store = catalog_store(root.path());
+        let snapshot = SchemaRegistry::default()
+            .deployment_snapshot("shop", revision)
+            .unwrap();
+        let registry = SchemeSchema::restore_registry(
+            snapshot.as_bytes(),
+            snapshot.digest(),
+            "shop",
+            revision,
+        )
+        .unwrap();
+        let template = orders(Arc::new(AtomicUsize::new(0)))
+            .inline_runtime()
+            .clone()
+            .with_schema_registry(Arc::new(registry))
+            .unwrap();
+        SchemeGraphHost::new(
+            "shop",
+            "operator",
+            template,
+            BudgetSnapshot::new(10, 5000),
+            CapabilitySet::default(),
+            1,
+        )
+        .unwrap()
+        .with_durable_catalog("orders-1", store.clone(), store.clone(), store)
+    };
+    let graph = Arc::new(open(1).await.unwrap());
+    let (_host, ctx) = catalog_scope(graph, "shop");
+    ctx.invoke("graph.deploy/v1", args(CHECKOUT)).await.unwrap();
+    assert!(matches!(open(2).await, Err(Error::Integrity)));
+    open(1).await.unwrap();
+}
+
+#[tokio::test]
 async fn durable_catalog_concurrent_replicas_bind_once_and_reject_policy_drift() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));

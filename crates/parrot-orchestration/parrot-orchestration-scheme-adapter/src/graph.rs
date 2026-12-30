@@ -242,6 +242,23 @@ impl SchemeGraphHost {
             hash.update(serde_json::to_vec(&self.procedures).map_err(|_| Error::InvalidValue)?);
             hash.finalize().into()
         };
+        // Bind the same verified schema artifact as the run checkpoints.
+        // A host without a snapshot keeps the legacy catalog digest.
+        let policy = match self
+            .template
+            .schema_registry()
+            .deployment_pin()
+            .map_err(|_| Error::InvalidValue)?
+        {
+            Some(pin) => {
+                let mut hash = Sha256::new();
+                hash.update(b"scheme-graph-schemas-v1");
+                hash.update(policy);
+                hash.update(pin);
+                hash.finalize().into()
+            }
+            None => policy,
+        };
         self.catalog = Some(Catalog {
             stream,
             policy,

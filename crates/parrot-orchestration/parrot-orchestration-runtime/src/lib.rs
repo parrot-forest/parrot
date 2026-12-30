@@ -5175,7 +5175,9 @@ impl InlineRuntime {
         schemas: Arc<SchemaRegistry>,
     ) -> Result<Self, RuntimeError> {
         self.schemas = schemas;
-        self.admit_schemas()?;
+        // The host can still attach its concurrency controller after this builder.
+        self.validate_schema_bindings(false)?;
+        self.deployment_digest = self.resource_digest(&self.flow, self.concurrency.as_ref())?;
         if let Some(catalog) = &mut self.registry.catalog {
             Arc::make_mut(catalog).bind_schemas(self.schemas.clone())?;
         }
@@ -5239,6 +5241,10 @@ impl InlineRuntime {
     }
 
     fn admit_schemas(&self) -> Result<(), RuntimeError> {
+        self.validate_schema_bindings(true)
+    }
+
+    fn validate_schema_bindings(&self, require_controller: bool) -> Result<(), RuntimeError> {
         let flow = &self.flow;
         for edge in &flow.transitions {
             match edge.condition.predicate() {
@@ -5273,7 +5279,7 @@ impl InlineRuntime {
             self.admit_config(node)?;
             if let Some(controller) = &self.concurrency {
                 controller.validate(node)?;
-            } else if node.resource_request()?.is_some() {
+            } else if node.resource_request()?.is_some() && require_controller {
                 return Err(RuntimeError::InvalidInput(
                     "declared resources require a concurrency controller".into(),
                 ));

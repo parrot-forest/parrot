@@ -163,6 +163,7 @@ impl SchemaRegistry {
         for key in retired.into_iter().rev() {
             registry.retire(&key)?;
         }
+        registry.origin = DeploymentOrigin::Restored(expected_digest);
         Ok(registry)
     }
 }
@@ -242,6 +243,48 @@ mod tests {
         mutate(|m| m.records[1].descriptor = m.records[0].descriptor.clone());
         assert!(restore(b"{}").is_err());
         assert!(restore(&vec![0; MAX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn deployment_pin_tracks_only_successful_schema_changes() {
+        let snapshot = fixture();
+        let mut restored = restore(snapshot.as_bytes()).unwrap();
+        let key = restored.get("z", 1).unwrap().identity.clone();
+        let pin = Some(snapshot.digest());
+        assert_eq!(restored.deployment_pin().unwrap(), pin);
+        restored.freeze(&key).unwrap();
+        assert!(restored.retire(&key).is_err());
+        assert!(restored
+            .register(
+                SchemaDescriptor::any("z").unwrap(),
+                CompatibilityMode::Exact,
+                vec![]
+            )
+            .is_err());
+        assert_eq!(restored.deployment_pin().unwrap(), pin);
+
+        let mut clone = restored.clone();
+        let new_key = clone
+            .register(
+                SchemaDescriptor::any("new").unwrap(),
+                CompatibilityMode::Exact,
+                vec![],
+            )
+            .unwrap();
+        clone.freeze(&new_key).unwrap();
+        assert!(clone.deployment_pin().is_err());
+        let replacement = clone.deployment_snapshot("orders", 1).unwrap();
+        let rebound = restore(replacement.as_bytes()).unwrap();
+        assert_eq!(
+            rebound.deployment_pin().unwrap(),
+            Some(replacement.digest())
+        );
+        assert_ne!(replacement.digest(), snapshot.digest());
+        assert_eq!(restored.deployment_pin().unwrap(), pin);
+        let parent = restored.get("a", 1).unwrap().identity.clone();
+        restored.retire(&parent).unwrap();
+        assert!(restored.deployment_pin().is_err());
+        assert_eq!(SchemaRegistry::default().deployment_pin().unwrap(), None);
     }
 
     #[test]

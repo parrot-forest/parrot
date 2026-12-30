@@ -116,6 +116,53 @@ async fn consume(bytes: &[u8], digest: [u8; 32]) {
 }
 
 #[tokio::test]
+async fn schema_pin_rejects_old_cached_receipts_and_checkpoint_replay() {
+    let original = publish().await;
+    let restore = |snapshot: &SchemaSnapshot, rev| {
+        SchemeSchema::restore_registry(snapshot.as_bytes(), snapshot.digest(), SCOPE, rev).unwrap()
+    };
+    let current = restore(&original, REVISION);
+    let next = current.deployment_snapshot(SCOPE, REVISION + 1).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let base = runtime(Arc::new(MemoryNode::new(move |ctx| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(ctx.input)
+    })));
+    let store = Arc::new(MemoryCheckpointStore::default());
+    let ledger = Arc::new(MemoryIdempotencyStore::default());
+    let bind = |registry: SchemaRegistry| {
+        base.clone()
+            .with_schema_registry(Arc::new(registry))
+            .unwrap()
+    };
+    let durable = |engine| DurableRuntime::new(engine, store.clone(), ledger.clone());
+    let start = || OrchestrationValue::text("order");
+    let result = durable(bind(current))
+        .run("key", "run", start())
+        .await
+        .unwrap();
+    assert_eq!(result.output, start());
+    let cp = store.load("run").await.unwrap().unwrap();
+    let same = bind(restore(&original, REVISION));
+    same.validate_checkpoint(&cp).unwrap();
+    durable(same).run("key", "run", start()).await.unwrap();
+    let changed = bind(restore(&next, REVISION + 1));
+    for engine in [
+        changed.clone(),
+        changed.deploy_flow(changed.flow().clone()).unwrap(),
+        base,
+    ] {
+        assert!(matches!(
+            durable(engine.clone()).run("key", "run", start()).await,
+            Err(RuntimeError::InvalidInput(_))
+        ));
+        assert!(engine.validate_checkpoint(&cp).is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn scheme_schema_deployment() {
     // The external controller supplies only bytes and the deployment pin.
     // Ordinary cargo test also exercises the full round trip.

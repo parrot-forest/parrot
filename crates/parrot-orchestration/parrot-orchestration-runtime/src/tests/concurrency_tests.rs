@@ -2,6 +2,71 @@ use super::*;
 use tokio_orchestration::sync::Notify;
 
 #[tokio::test]
+async fn schema_and_concurrency_pins_compose_independently_of_builder_order() {
+    let gate = Arc::new(Gate::default());
+    let base = build(&[("call", "provider", 1)], &gate);
+    let schema = |revision| {
+        let snapshot = SchemaRegistry::default()
+            .deployment_snapshot("orders", revision)
+            .unwrap();
+        Arc::new(
+            SchemaRegistry::restore_snapshot(
+                snapshot.as_bytes(),
+                snapshot.digest(),
+                "orders",
+                revision,
+                |_| unreachable!(),
+            )
+            .unwrap(),
+        )
+    };
+    let bind = |p, revision| {
+        base.clone()
+            .with_concurrency(ConcurrencyController::new(p).unwrap())
+            .unwrap()
+            .with_schema_registry(schema(revision))
+            .unwrap()
+    };
+    let partial = base.clone().with_schema_registry(schema(1)).unwrap();
+    assert!(matches!(
+        partial.run("unbound", OrchestrationValue::Null).await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    assert!(partial.deploy_flow(partial.flow().clone()).is_err());
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+    let runtime = partial
+        .with_concurrency(ConcurrencyController::new(policy()).unwrap())
+        .unwrap();
+    let store = Arc::new(MemoryCheckpointStore::default());
+    runtime
+        .run_with_checkpoint_store(
+            "bound",
+            OrchestrationValue::Null,
+            &CancellationHandle::new(),
+            true,
+            store.clone(),
+        )
+        .await
+        .unwrap();
+    let cp = store.load("bound").await.unwrap().unwrap();
+    bind(policy(), 1).validate_checkpoint(&cp).unwrap();
+    assert!(bind(policy(), 2).validate_checkpoint(&cp).is_err());
+    let mut other = policy();
+    other.class_limits.get_mut("provider").unwrap().limit = 2;
+    assert!(bind(other, 1).validate_checkpoint(&cp).is_err());
+    let mut changed = schema(1);
+    Arc::make_mut(&mut changed)
+        .register(
+            SchemaDescriptor::any("new").unwrap(),
+            Default::default(),
+            vec![],
+        )
+        .unwrap();
+    assert!(base.with_schema_registry(changed).is_err());
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn changed_limits_cannot_resume_or_weaken_a_checkpoint() {
     let gate = Arc::new(Gate::default());
     let setup = |p| {

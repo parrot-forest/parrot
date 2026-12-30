@@ -184,8 +184,8 @@ impl InlineRuntime {
         let catalog =
             self.registry
                 .deployment_digest(&self.application_id, &self.runtime_id, flow)?;
-        match controller {
-            None => Ok(catalog),
+        let resources = match controller {
+            None => catalog,
             Some(c) => digest(&(
                 "parrot.resources.v1",
                 &self.application_id,
@@ -193,6 +193,22 @@ impl InlineRuntime {
                 flow,
                 catalog,
                 c.policy(),
+            ))
+            .map(Some)?,
+        };
+        match self
+            .schemas
+            .deployment_pin()
+            .map_err(|e| reject(e.to_string()))?
+        {
+            None => Ok(resources),
+            Some(pin) => digest(&(
+                "parrot.schema-deployment.v1",
+                &self.application_id,
+                &self.runtime_id,
+                flow,
+                resources,
+                pin,
             ))
             .map(Some),
         }

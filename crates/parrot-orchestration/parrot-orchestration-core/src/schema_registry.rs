@@ -66,6 +66,23 @@ impl RegisteredSchema {
 #[derive(Clone, Default)]
 pub struct SchemaRegistry {
     entries: BTreeMap<String, BTreeMap<u64, RegisteredSchema>>,
+    origin: DeploymentOrigin,
+}
+
+#[derive(Clone, Copy, Default)]
+enum DeploymentOrigin {
+    #[default]
+    Local,
+    Restored([u8; 32]),
+    Modified,
+}
+
+impl DeploymentOrigin {
+    fn invalidate(&mut self) {
+        if matches!(self, Self::Restored(_)) {
+            *self = Self::Modified;
+        }
+    }
 }
 
 fn rejected(message: &str) -> SchemaError {
@@ -73,6 +90,19 @@ fn rejected(message: &str) -> SchemaError {
 }
 
 impl SchemaRegistry {
+    /// The independently verified snapshot digest, including its scope and revision.
+    /// Local registries retain the original unpinned contract. A modified snapshot
+    /// must be published and restored again before binding a deployment.
+    pub fn deployment_pin(&self) -> Result<Option<[u8; 32]>, SchemaError> {
+        match self.origin {
+            DeploymentOrigin::Local => Ok(None),
+            DeploymentOrigin::Restored(digest) => Ok(Some(digest)),
+            DeploymentOrigin::Modified => {
+                Err(rejected("modified schema deployment requires a new pin"))
+            }
+        }
+    }
+
     pub fn register(
         &mut self,
         schema: SchemaDescriptor,
@@ -140,6 +170,7 @@ impl SchemaRegistry {
                 retired: false,
             },
         );
+        self.origin.invalidate();
         Ok(identity)
     }
 
@@ -187,6 +218,7 @@ impl SchemaRegistry {
             return Err(rejected("schema is referenced by another live version"));
         }
         self.entry_mut(key)?.retired = true;
+        self.origin.invalidate();
         Ok(())
     }
 
