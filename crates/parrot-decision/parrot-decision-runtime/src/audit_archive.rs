@@ -37,8 +37,10 @@ use parrot_orchestration_runtime::{EventCursor, EventPage, EventStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod subscription;
 #[cfg(test)]
 mod tests;
+pub use subscription::DurableArchiveSubscription;
 
 #[cfg(feature = "postgres")]
 mod postgres;

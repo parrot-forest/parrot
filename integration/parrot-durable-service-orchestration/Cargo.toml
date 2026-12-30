@@ -7,7 +7,11 @@ publish = false
 
 [workspace]
 
+[features]
+postgres-archive = ["dep:sqlx", "parrot-decision-runtime/postgres"]
+
 [dependencies]
+sqlx = { version = "0.8.6", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
 parrot-orchestration-core = { path = "../../crates/parrot-orchestration/parrot-orchestration-core" }
 parrot-orchestration-durable = { path = "../../crates/parrot-orchestration/parrot-orchestration-durable" }
 parrot-orchestration-runtime = { path = "../../crates/parrot-orchestration/parrot-orchestration-runtime" }

@@ -22,3 +22,21 @@ cargo clippy --locked --manifest-path integration/parrot-durable-service-orchest
 
 The loopback TCP transport and file backend are conformance references. A production company service
 must implement the same request/response and transaction semantics over an authenticated RPC transport.
+
+## Decision archive recovery
+
+Set `PARROT_ORCHESTRATION_DATABASE_URL` to an isolated PostgreSQL database with
+schema migration rights. The optional test installs `ARCHIVE_SCHEMA` and keeps
+the archive rows. The source events and the atomic subscription log live in
+a separate Durable Service process under a temporary directory.
+
+```sh
+cargo test --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --features postgres-archive --test contract tests::archive:: -- --ignored --nocapture
+```
+
+The fixture drops the subscription reply after a successful timed commit.
+It restarts the service twice, adds another decision, checks concurrent
+acknowledgement and reads both receipts by their original snapshots.
+Use `worker.reconcile` for an uncertain archive write. Use
+`subscription.confirmed` for an uncertain cursor commit and compare the
+entire returned receipt with the staged one. Neither read advances the cursor.

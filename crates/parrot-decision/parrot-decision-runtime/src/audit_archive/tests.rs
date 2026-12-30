@@ -210,6 +210,160 @@ async fn archive_rejects_storage_substitution_and_changed_source_before_cas() {
 }
 
 #[tokio::test]
+async fn subscription_commit_is_fenced_when_storage_clock_reaches_retention_end() {
+    use parrot_orchestration_runtime::{
+        AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, RunCheckpoint,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct AtDeadline {
+        inner: MemoryAtomicDurableStore,
+        checked: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CheckpointStore for AtDeadline {
+        async fn load(&self, run: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            self.inner.load(run).await
+        }
+        async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+            self.inner.save(checkpoint).await
+        }
+    }
+    #[async_trait]
+    impl EventStore for AtDeadline {
+        async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
+            self.inner.append(event).await
+        }
+        async fn read(&self, run: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            self.inner.read(run).await
+        }
+    }
+    #[async_trait]
+    impl AtomicDurableStore for AtDeadline {
+        async fn commit(&self, _: DurableCommitRequest) -> Result<(), DurableError> {
+            panic!("unbounded archival acknowledgement")
+        }
+
+        async fn commit_with_validity(
+            &self,
+            request: DurableCommitRequest,
+            validity: Option<std::ops::Range<u64>>,
+        ) -> Result<(), DurableError> {
+            let window = validity.unwrap();
+            assert_eq!(window, 0..UNTIL);
+            self.checked.store(true, Ordering::SeqCst);
+            if !window.contains(&UNTIL) {
+                return Err(DurableError::Fenced);
+            }
+            self.inner.commit(request).await
+        }
+    }
+    let worker = archiver(&source("tenant").await, &Arc::new(Store::default()));
+    let db = Arc::new(AtDeadline::default());
+    let subscription = worker.subscription(db.clone());
+    let start = subscription.snapshot(RUN).await.unwrap();
+    let receipt = worker.archive_page(RUN, &start, 2).await.unwrap().unwrap();
+    assert!(subscription.acknowledge(&receipt).await.is_err());
+    assert!(db.checked.load(Ordering::SeqCst));
+    assert_eq!(subscription.snapshot(RUN).await.unwrap(), start);
+    assert_eq!(subscription.confirmed(RUN, &start).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn archive_subscription_isolates_source_tenant_consumer_and_run() {
+    let source = source("tenant").await;
+    let store = Arc::new(Store::default());
+    let worker = archiver(&source, &store);
+    let db = Arc::new(MemoryAtomicDurableStore::default());
+    let subscription = worker.subscription(db.clone());
+    let start = subscription.snapshot(RUN).await.unwrap();
+    let receipt = worker.archive_page(RUN, &start, 2).await.unwrap().unwrap();
+    subscription.acknowledge(&receipt).await.unwrap();
+    assert!(subscription.confirmed("other", &start).await.is_err());
+    for field in 0..3 {
+        let mut other = archiver(&source, &store);
+        match field {
+            0 => other.scope.source.push('x'),
+            1 => other.scope.tenant.push('x'),
+            _ => other.scope.consumer.push('x'),
+        }
+        let target = other.subscription(db.clone());
+        assert!(target.confirmed(RUN, &start).await.is_err());
+        assert!(target.acknowledge(&receipt).await.is_err());
+        assert!(target.snapshot(RUN).await.unwrap().position.is_none());
+    }
+    assert_eq!(
+        subscription.confirmed(RUN, &start).await.unwrap(),
+        Some(receipt)
+    );
+}
+
+#[tokio::test]
+async fn receipt_log_rejects_missing_checkpoint_and_wrong_offset() {
+    use parrot_orchestration_runtime::CheckpointStore;
+    let worker = archiver(&source("tenant").await, &Arc::new(Store::default()));
+    let db = Arc::new(MemoryAtomicDurableStore::default());
+    let subscription = worker.subscription(db.clone());
+    let start = subscription.snapshot(RUN).await.unwrap();
+    let receipt = worker.archive_page(RUN, &start, 2).await.unwrap().unwrap();
+    subscription.acknowledge(&receipt).await.unwrap();
+    let key = start.version.as_ref().unwrap().strip_suffix(":0").unwrap();
+    let log = db.read(key).await.unwrap();
+    assert_eq!(log.len(), 1);
+    let orphan = Arc::new(MemoryAtomicDurableStore::default());
+    orphan.append_batch(log).await.unwrap();
+    let absent = worker.subscription(orphan);
+    let mut row = db.load(key).await.unwrap().unwrap();
+    let mut changed = receipt;
+    changed.end.offset += 1;
+    row.state.value = OrchestrationValue::text(serde_json::to_string(&changed).unwrap());
+    db.save(row).await.unwrap();
+    assert!(
+        subscription.snapshot(RUN).await.is_err(),
+        "wrong offset accepted"
+    );
+    assert!(
+        absent.snapshot(RUN).await.is_err(),
+        "orphan receipt ignored"
+    );
+    assert!(absent.confirmed(RUN, &start).await.is_err());
+}
+
+#[tokio::test]
+async fn receipt_log_rejects_damaged_history_even_after_a_newer_ack() {
+    use parrot_orchestration_runtime::CheckpointStore;
+    let worker = archiver(&source("tenant").await, &Arc::new(Store::default()));
+    let db = Arc::new(MemoryAtomicDurableStore::default());
+    let subscription = worker.subscription(db.clone());
+    let start = subscription.snapshot(RUN).await.unwrap();
+    let first = worker.archive_page(RUN, &start, 1).await.unwrap().unwrap();
+    subscription.acknowledge(&first).await.unwrap();
+    let next = subscription.snapshot(RUN).await.unwrap();
+    let second = worker.archive_page(RUN, &next, 1).await.unwrap().unwrap();
+    subscription.acknowledge(&second).await.unwrap();
+    let key = start.version.as_ref().unwrap().strip_suffix(":0").unwrap();
+    let mut log = db.read(key).await.unwrap();
+    let mut changed = first;
+    changed.version.push('x');
+    log[0].payload = Some(OrchestrationValue::text(
+        serde_json::to_string(&changed).unwrap(),
+    ));
+    let damaged = Arc::new(MemoryAtomicDurableStore::default());
+    damaged
+        .save(db.load(key).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    damaged.append_batch(log).await.unwrap();
+    let restored = worker.subscription(damaged);
+    assert_eq!(restored.confirmed(RUN, &next).await.unwrap(), Some(second));
+    assert!(
+        restored.confirmed(RUN, &start).await.is_err(),
+        "damaged history accepted"
+    );
+}
+
+#[tokio::test]
 async fn historical_read_uses_receipt_but_ack_requires_current_retention() {
     let store = Arc::new(Store::default());
     let mut archive = archiver(&source("tenant").await, &store);

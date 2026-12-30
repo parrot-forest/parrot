@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "postgres-archive")]
+    mod archive;
     use parrot_orchestration_core::{EventKind, OrchestrationEvent, OrchestrationValue, RunState};
     use parrot_orchestration_durable::service::{
         DurableServiceClient, DurableServiceRequest, DurableServiceResponse,
@@ -726,6 +728,7 @@ mod tests {
                     assert!(matches!(
                         request.operation,
                         DurableServiceOperation::CheckpointLoad { .. }
+                            | DurableServiceOperation::EventReadFrom { .. }
                     ));
                     let response = transport.call(request).await.unwrap();
                     let bytes = serde_json::to_vec(&response).unwrap();
@@ -739,6 +742,7 @@ mod tests {
                 assert!(matches!(
                     request.operation,
                     DurableServiceOperation::Commit(_)
+                        | DurableServiceOperation::CommitWithin { .. }
                 ));
                 let ack: DurableServiceResponse = transport.call(request).await.unwrap();
                 assert_eq!(ack.request_id, id);
