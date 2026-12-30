@@ -1,7 +1,7 @@
 use parrot_agent_core::AgentValue;
 use parrot_agent_durable::{
-    ChildJournalMode, ChildRunRecord, ChildRunStatus, ChildRunStore, FileStore, MemoryStore,
-    StoreError,
+    ChildJournalMode, ChildRunAdmission, ChildRunRecord, ChildRunStatus, ChildRunStore, FileStore,
+    MemoryStore, StoreError,
 };
 
 fn record() -> ChildRunRecord {
@@ -14,6 +14,75 @@ fn record() -> ChildRunRecord {
         error: None,
         result: None,
     }
+}
+
+// A legacy store can insert idempotently but cannot say who inserted a row.
+#[derive(Default)]
+struct LegacyStore {
+    inner: MemoryStore,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ChildRunStore for LegacyStore {
+    async fn admit(&self, row: ChildRunRecord) -> Result<ChildRunRecord, StoreError> {
+        self.inner.admit(row).await
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<ChildRunRecord>, StoreError> {
+        let snapshot = self.inner.get(id).await?;
+        tokio::task::yield_now().await;
+        Ok(snapshot)
+    }
+
+    async fn update(&self, row: ChildRunRecord) -> Result<(), StoreError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.update(row).await
+    }
+}
+
+#[tokio::test]
+async fn legacy_defaults_cannot_grant_duplicate_execution() {
+    let store = LegacyStore::default();
+    let (a, b) = tokio::join!(
+        store.admit_with_status(record()),
+        store.admit_with_status(record())
+    );
+    let owners = [a, b]
+        .into_iter()
+        .filter(|r| matches!(r, Ok(ChildRunAdmission::Created(_))))
+        .count();
+    assert_eq!(owners, 0, "legacy admission granted execution");
+    assert!(store.get(&record().child_run_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_defaults_cannot_drop_request_binding() {
+    let store = LegacyStore::default();
+    let (a, b) = tokio::join!(
+        store.admit_bound(record(), [1; 32]),
+        store.admit_bound(record(), [2; 32])
+    );
+    assert!(
+        a.is_err() && b.is_err(),
+        "unbound store accepted bound admission: {a:?} {b:?}"
+    );
+    assert!(store.get(&record().child_run_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_defaults_cannot_report_an_unconditional_write_as_cas() {
+    let store = LegacyStore::default();
+    let row = store.admit(record()).await.unwrap();
+    let (a, b) = tokio::join!(
+        store.update_if_revision(row.clone(), 0),
+        store.update_if_revision(row.clone(), 0)
+    );
+    assert!(a.is_err() && b.is_err(), "false CAS successes: {a:?} {b:?}");
+    assert!(store.revision(&row.child_run_id).await.is_err());
+    assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.inner.revision(&row.child_run_id).await.unwrap(), 0);
 }
 
 #[tokio::test]

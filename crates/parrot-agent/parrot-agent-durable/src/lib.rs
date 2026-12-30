@@ -143,29 +143,29 @@ pub trait ChildRunStore: Send + Sync {
         Ok(())
     }
 
-    /// Bind the first admission to a digest of the admitted request. Scoped
-    /// multi-writer stores override this under the same lock as insertion.
+    /// Bind the first admission to the request digest under the insertion
+    /// lock. An unbound admission cannot detect a different request on retry.
     async fn admit_bound(
         &self,
-        record: ChildRunRecord,
+        _record: ChildRunRecord,
         _binding: [u8; 32],
     ) -> Result<ChildRunAdmission, StoreError> {
-        self.admit_with_status(record).await
+        Err(StoreError::Failure(
+            "bound child admission unsupported".into(),
+        ))
     }
     async fn admit(&self, record: ChildRunRecord) -> Result<ChildRunRecord, StoreError>;
 
     /// Atomically reports whether this caller created the relationship record
-    /// or found an existing child. Durable implementations should override
-    /// this method under their admission lock. The default preserves source
-    /// compatibility for legacy stores while they migrate.
+    /// or found an existing child. Reading before an idempotent insert would
+    /// allow concurrent callers to both report Created.
     async fn admit_with_status(
         &self,
-        record: ChildRunRecord,
+        _record: ChildRunRecord,
     ) -> Result<ChildRunAdmission, StoreError> {
-        if let Some(existing) = self.get(&record.child_run_id).await? {
-            return Ok(ChildRunAdmission::Existing(existing));
-        }
-        Ok(ChildRunAdmission::Created(self.admit(record).await?))
+        Err(StoreError::Failure(
+            "atomic child admission unsupported".into(),
+        ))
     }
 
     async fn update(&self, record: ChildRunRecord) -> Result<(), StoreError>;
@@ -176,28 +176,20 @@ pub trait ChildRunStore: Send + Sync {
     /// JSON records and source-level `ChildRunRecord` literals remain
     /// compatible.
     async fn revision(&self, _child_run_id: &str) -> Result<u64, StoreError> {
-        Ok(0)
+        Err(StoreError::Failure("child revision unavailable".into()))
     }
 
     /// Updates a child record only if the caller still owns the revision it
     /// observed at admission. Durable implementations must override this
-    /// method with one lock/CAS boundary. The default keeps external legacy
-    /// stores source-compatible while they migrate to the stronger contract.
+    /// method with one lock/CAS boundary covering the comparison and write.
     async fn update_if_revision(
         &self,
-        record: ChildRunRecord,
-        expected_revision: u64,
+        _record: ChildRunRecord,
+        _expected_revision: u64,
     ) -> Result<u64, StoreError> {
-        let actual = self.revision(&record.child_run_id).await?;
-        if actual != expected_revision {
-            return Err(StoreError::VersionConflict {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        let next = next_revision(actual)?;
-        self.update(record).await?;
-        Ok(next)
+        Err(StoreError::Failure(
+            "atomic child update unsupported".into(),
+        ))
     }
 
     /// Quarantines a terminal Completed record whose persisted payload fails
