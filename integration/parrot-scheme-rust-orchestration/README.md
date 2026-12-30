@@ -21,6 +21,23 @@ The tests cover canonical Datum roundtrip, Rust runtime execution through a
 `scheme-contracts` job runs this manifest directly on Ubuntu and macOS in both
 debug and release matrix entries.
 
+## Workflow approval recovery
+
+Run the first command from the repository root. The second also requires
+`PARROT_ORCHESTRATION_DATABASE_URL` pointing to an isolated test database
+where the test account can apply the orchestration schema.
+
+```sh
+python3 -B scripts/orchestration_scenarios.py scheme-approval
+python3 -B scripts/orchestration_scenarios.py scheme-approval-postgres
+```
+
+The VM returns the schema and two candidate orders as portable data. The
+workflow rejects a string price without consuming the approval version.
+After an integer price is approved, a different integer cannot replace the
+stored decision. The file case starts a second process and the database
+case reopens the pool. Each rebuilds the deployment from the VM.
+
 ## Authenticated Durable Service
 
 ```sh

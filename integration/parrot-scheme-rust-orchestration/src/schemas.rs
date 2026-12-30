@@ -420,67 +420,7 @@ async fn decision_table_cache_and_replay_share_frozen_order_schema() {
     assert_eq!(bound.run("order", good.clone()).await.unwrap().output, good);
 }
 
-#[tokio::test]
-async fn approved_records_use_deployment_schema_snapshot() {
-    use parrot_workflow_core::{
-        HumanTaskRecord, HumanTaskStatus, HumanTaskStore, MemoryHumanTaskStore,
-    };
-    use parrot_workflow_runtime::HumanTaskNode;
-    let compiled = Arc::new(
-        SchemeSchema::compile("order", 1, "(record (prices (list integer)) (paid bool))").unwrap(),
-    );
-    let mut schemas = SchemaRegistry::default();
-    let key = schemas
-        .register_validator(compiled.clone(), CompatibilityMode::Exact, vec![])
-        .unwrap();
-    schemas.freeze(&key).unwrap();
-    for (price, accepted) in [
-        (OrchestrationValue::Integer(7), true),
-        (OrchestrationValue::text("7"), false),
-    ] {
-        let task = Arc::new(MemoryHumanTaskStore::default());
-        task.create(HumanTaskRecord {
-            task_id: "approve".into(),
-            run_id: "order".into(),
-            tenant_id: String::new(),
-            assignee: "reviewer".into(),
-            candidate_groups: vec![],
-            title: "approve".into(),
-            input: OrchestrationValue::Null,
-            status: HumanTaskStatus::Approved,
-            due_unix_ms: None,
-            version: 1,
-            result: Some(order(price.clone())),
-        })
-        .await
-        .unwrap();
-        let mut flow = runtime(Arc::new(MemoryNode::new(|ctx| Ok(ctx.input))))
-            .flow()
-            .clone();
-        flow.nodes[0].output_schema = compiled.descriptor().clone();
-        let runner = InlineRuntime::new(
-            "billing",
-            "runtime",
-            flow,
-            NodeRegistry::default().with_executor(
-                "scheme.node",
-                Arc::new(HumanTaskNode {
-                    task_id: "approve".into(),
-                    store: Some(task),
-                }),
-            ),
-        )
-        .unwrap()
-        .with_schema_registry(Arc::new(schemas.clone()))
-        .unwrap();
-        let result = runner.run("order", OrchestrationValue::Null).await;
-        if accepted {
-            assert_eq!(result.unwrap().output, order(price));
-        } else {
-            assert!(matches!(result, Err(RuntimeError::NodeFailed { .. })));
-        }
-    }
-}
+mod approval;
 
 #[tokio::test]
 async fn vm_authored_schema_checks_records_before_execution_and_replay() {

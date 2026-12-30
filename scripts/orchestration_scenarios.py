@@ -66,6 +66,7 @@ SCENARIOS = {
         "durable-service",
         "order_survives_lost_ack_and_process_restart",
         "file_task_rejects_bypass_and_only_one_controller_can_commit",
+        "old_task_files_remain_direct_only_after_reopen",
         "journal_replays_original_event_and_resolution_after_process_exit",
         "checkpointed_payment_survives_exit_before_ack_and_claim_expiry",
     ),
@@ -107,6 +108,11 @@ SCENARIOS = {
         "schemas::portable_schema_vm_multimedia_contract_round_trip",
         "schemas::invalid_scheme_source_and_record_spoofing_are_rejected",
         "schemas::migration_uses_only_its_own_workflow_and_target_scheme_schema",
+    ),
+    "scheme-approval": (
+        "scheme-rust",
+        "schemas::approval::approved_records_use_deployment_schema_snapshot",
+        "schemas::approval::file_approval_restarts_with_a_new_vm",
     ),
     "scheme-runtime": (
         "scheme-rust",
@@ -162,6 +168,10 @@ SCENARIOS = {
 
 # Database scenarios are run by the PostgreSQL job, outside the offline archive check.
 POSTGRES_SCENARIOS = {
+    "scheme-approval-postgres": (
+        "scheme-rust",
+        "schemas::approval::postgres_approval_restarts_with_a_new_pool_and_vm",
+    ),
     "provider-settlement": (
         "mcp",
         "provider_report_settles_once_and_replays_offline",
