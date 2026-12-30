@@ -41,7 +41,7 @@ reject() {
     fi
 }
 sql -c 'SHOW server_version'
-for migration in deploy/postgres-shards/00{1,2,3,4}_*.sql; do
+for migration in deploy/postgres-shards/00{1,2,3,4,5}_*.sql; do
     sql -f "$migration"
 done
 old="00000000-0000-4000-8000-000000000001"
@@ -146,6 +146,12 @@ reject "$admit" 55000
 successor="ROW($scope,5,2,$target)::parrot_shard.route_proof"
 check "$accept($successor,'entity','issuer','alpha','v1:input',$deadline,2,12)" "1|Pending||f"
 printf 'PASS durable receipt after crash and new-owner reconciliation\n'
+claim="SELECT operation_seq,outcome,epoch,input_revision FROM parrot_shard.claim_operation"
+complete="SELECT parrot_shard.complete_operation"
+check "$claim($successor,'entity',60000)" "1|Claimed|1|0"
+check "$claim($successor,'entity',60000)" ""
+reject "$complete($successor,'entity',2,1,0,'state','result')" 55000
+reject "$complete($successor,'entity',1,1,1,'state','result')" 55000
 check "$dst_guard" ""
 reject "$src_guard" 55000
 check "SELECT parrot_shard.freeze_route($scope,5)" 6
@@ -158,3 +164,38 @@ reject "$src_guard" 55000
 check "SELECT parrot_shard.require_route($scope,8,3,$source)" ""
 check "$observe" "8|3|src|bucket-a|active|21"
 printf 'PASS crash recovery, durable watermark and reverse migration\n'
+current="ROW($scope,8,3,$source)::parrot_shard.route_proof"
+reject "$complete($successor,'entity',1,1,0,'state','result')" 55000
+reject "$complete($current,'entity',1,1,0,'state','result')" 55000
+check "$claim($current,'entity',60000)" "1|Claimed|2|0"
+reject "$complete($current,'entity',1,1,0,'state','result')" 55000
+finish="$complete($current,'entity',1,2,0,'state','result')"
+check "BEGIN; $finish; ROLLBACK" 1
+check "$lookup($identity)" "1|Claimed"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "0|0|12"
+check "$finish" 1
+reject "$finish" 55000
+check "$lookup($identity)" "1|Completed"
+check "$accept($current,'entity','issuer','alpha','v1:input',$deadline,2,12)" '1|Completed|\x726573756c74|f'
+printf 'PASS serial execution, old claimant rejection, atomic rollback and terminal replay\n'
+check "$claim($current,'entity',1)" "2|Claimed|1|1"
+sql -c 'SELECT pg_sleep(0.02)' >/dev/null
+reject "$complete($current,'entity',2,1,1,'bad','late')" 55000
+check "$claim($current,'entity',60000)" "2|Claimed|2|1"
+reject "$complete($current,'entity',2,1,1,'bad','late')" 55000
+check "$complete($current,'entity',2,2,1,'state2','ok')" 2
+check "$claim($current,'entity',60000)" ""
+check "$accept($current,'entity','issuer','expired','x',clock_timestamp()+interval '100 ms',2,12)" "3|Pending||t"
+sql -c 'SELECT pg_sleep(0.12)' >/dev/null
+check "$claim($current,'entity',60000)" "3|Expired|0|2"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "2|3|0"
+check "$claim($current,'entity',60000)" ""
+printf 'PASS expired claim recovery, late write rejection, expiry and capacity release\n'
+pg_ctl -D "$data" -m immediate -w stop >/dev/null
+start_cluster
+check "SELECT revision,through_seq,queued_bytes,convert_from(snapshot,'UTF8') FROM parrot_shard.entity_state" "2|3|0|state2"
+check "$lookup($identity)" "1|Completed"
+check "$lookup('tenant','app','family','entity','issuer','expired')" "3|Expired"
+check "$claim($current,'entity',60000)" ""
+reject "$finish" 55000
+printf 'PASS restored snapshot, terminal receipts and committed queue watermarks\n'
