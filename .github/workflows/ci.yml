@@ -1028,7 +1028,7 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: '0'
           CARGO_PROFILE_TEST_STRIP: symbols
           RUSTFLAGS: '-C debuginfo=0 -C strip=symbols'
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: python3 scripts/ci_cargo_test.py --locked --workspace --all-targets --no-fail-fast
       - name: Check the workspace with strict Clippy
         env:
           CARGO_INCREMENTAL: '0'
