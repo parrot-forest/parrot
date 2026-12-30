@@ -5,6 +5,7 @@ use parrot_workflow_core::{ExternalEvent, ExternalEventInbox, TIMER, WAIT_EVENT}
 use parrot_workflow_runtime::{TimerNode, WaitEventNode};
 
 const RUN: &str = "run-1";
+const STEP_TIMER: &str = "test.step-timer";
 
 struct Payment;
 #[async_trait::async_trait]
@@ -37,8 +38,8 @@ fn projected(
         .iter()
         .map(|kind| {
             let mut node = review();
-            node.kind = (*kind).into();
-            node.id = match *kind {
+            node.kind = if *kind == STEP_TIMER { TIMER } else { *kind }.into();
+            node.id = match node.kind.as_str() {
                 TIMER => "clock",
                 WAIT_EVENT => "input",
                 _ => "payment",
@@ -49,6 +50,12 @@ fn projected(
                 ("event_type".into(), OrchestrationValue::text("paid")),
                 ("correlation_key".into(), OrchestrationValue::text("order")),
             ]));
+            if *kind == STEP_TIMER {
+                let OrchestrationValue::Map(config) = &mut node.config else {
+                    unreachable!()
+                };
+                config.insert("timer_scope".into(), OrchestrationValue::text("step"));
+            }
             node
         })
         .collect();
@@ -154,7 +161,16 @@ async fn finish(db: &PostgresAtomicDurableStore, cp: &RunCheckpoint, kinds: &[&s
 
 #[tokio::test]
 async fn timer_cancellation_fences_scheduler_and_late_delivery() {
-    let Some((db, cp)) = setup(&[TIMER]).await else {
+    check_timer_cancel(TIMER).await;
+}
+
+#[tokio::test]
+async fn step_timer_cancellation_fences_scheduler_and_late_delivery() {
+    check_timer_cancel(STEP_TIMER).await;
+}
+
+async fn check_timer_cancel(kind: &str) {
+    let Some((db, cp)) = setup(&[kind]).await else {
         return;
     };
     let claim = db
@@ -163,11 +179,13 @@ async fn timer_cancellation_fences_scheduler_and_late_delivery() {
         .unwrap()
         .pop()
         .unwrap();
+    assert_eq!(claim.timer.timer_id, key(&cp));
+    assert_eq!(key(&cp).starts_with("timer-v1-"), kind == STEP_TIMER);
     assert_eq!(submit(&db, &cp).await, RunStatus::Accepted);
     assert!(TimerStore::ack(&db, &claim).await.is_err());
     assert!(TimerStore::nack(&db, &claim, 0).await.is_err());
     assert!(db.schedule(claim.timer).await.is_err());
-    let _ = owner(&db, &[TIMER])
+    let _ = owner(&db, &[kind])
         .resolve(
             RUN,
             cp.checkpoint_version,
@@ -177,7 +195,7 @@ async fn timer_cancellation_fences_scheduler_and_late_delivery() {
         )
         .await;
     assert_eq!(db.load(RUN).await.unwrap().unwrap(), cp);
-    finish(&db, &cp, &[TIMER]).await;
+    finish(&db, &cp, &[kind]).await;
 }
 
 fn payment() -> ExternalEvent {

@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Declared workflow timers now use separate delivery keys on each loop
+  visit, even while a previous claim is awaiting acknowledgement. Explicit
+  timer nodes keep their legacy keys unless configured with `timer_scope = "step"`.
 - Workflow validation now resolves declared resources before checking graph
   edges. Generated HumanTask nodes use step-scoped task ids. Complete them
   using the returned wait key. Handwritten nodes retain fixed ids unless

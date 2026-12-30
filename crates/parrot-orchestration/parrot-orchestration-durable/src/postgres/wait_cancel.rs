@@ -27,7 +27,9 @@ fn identity(active: &ActiveNode, command: &str, passive: bool) -> Result<String,
         return Err(DurableError::Conflict);
         #[cfg(feature = "workflow")]
         match node.kind.as_str() {
-            TIMER if wait.key == format!("{}:timer:{}", ctx.run_id, node.id) => {}
+            TIMER
+                if parrot_workflow_core::timer_operation_id(node, ctx)
+                    .is_ok_and(|id| wait.key == id) => {}
             WAIT_EVENT => {
                 let prefix = format!("{}:", node.id);
                 let route = wait
@@ -182,10 +184,13 @@ impl PostgresAtomicDurableStore {
                 };
             }
             if active.node.kind == TIMER {
+                let ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
+                    return Err(DurableError::Conflict);
+                };
                 let count=sqlx::query("delete from orchestration_timers where application_id=$1 and runtime_id=$2 and tenant_id=$3
                 and run_id=$4 and timer_id=$5")
                 .bind(&ns.application_id).bind(&ns.runtime_id).bind(&ns.tenant_id).bind(&ctx.run_id)
-                .bind(format!("{}:timer:{}",ctx.run_id,ctx.node_id)).execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
+                .bind(&wait.key).execute(&mut **tx).await.map_err(sql_error)?.rows_affected();
                 if count != 1 {
                     return Err(DurableError::Conflict);
                 }

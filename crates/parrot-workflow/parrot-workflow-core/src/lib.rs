@@ -1038,6 +1038,45 @@ pub struct TimerSpec {
     pub duration_ms: u64,
 }
 
+/// Stable operation id for scheduling, interrupted attempts and cancellation.
+/// Existing hand-authored timer nodes keep their original public key.
+pub fn timer_operation_id(
+    node: &NodeSpec,
+    ctx: &parrot_orchestration_core::NodeContext,
+) -> Result<String, String> {
+    use std::fmt::Write;
+    let scope = match &node.config {
+        OrchestrationValue::Map(config) => config.get("timer_scope"),
+        _ => None,
+    };
+    match scope {
+        None => return Ok(format!("{}:timer:{}", ctx.run_id, node.id)),
+        Some(OrchestrationValue::Text(mode)) if mode == "step" => {}
+        _ => return Err("invalid workflow timer scope".into()),
+    }
+    if ctx.node_id != node.id || ctx.step_id.trim().is_empty() || ctx.run_id.trim().is_empty() {
+        return Err("invalid workflow timer context".into());
+    }
+    let identity = OrchestrationValue::List(vec![
+        OrchestrationValue::text("parrot.workflow.timer.v1"),
+        OrchestrationValue::text(&ctx.application_id),
+        OrchestrationValue::text(&ctx.runtime_id),
+        OrchestrationValue::text(&ctx.tenant_id),
+        OrchestrationValue::text(ctx.flow_version.to_string()),
+        OrchestrationValue::text(&ctx.run_id),
+        OrchestrationValue::text(&node.id),
+        OrchestrationValue::text(&ctx.step_id),
+    ]);
+    let digest = identity
+        .validated_digest(Default::default())
+        .map_err(|e| e.to_string())?;
+    let mut id = String::from("timer-v1-");
+    for byte in digest {
+        write!(id, "{byte:02x}").expect("writing to a string");
+    }
+    Ok(id)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WaitEventSpec {
     pub id: String,
@@ -1487,14 +1526,17 @@ impl WorkflowDefinition {
             push(
                 timer.id.clone(),
                 TIMER,
-                OrchestrationValue::Map(BTreeMap::from([(
-                    "duration_ms".into(),
-                    OrchestrationValue::Integer(i64::try_from(timer.duration_ms).map_err(
-                        |_| WorkflowError::InvalidTimerDuration {
-                            id: timer.id.clone(),
-                        },
-                    )?),
-                )])),
+                OrchestrationValue::Map(BTreeMap::from([
+                    ("timer_scope".into(), OrchestrationValue::text("step")),
+                    (
+                        "duration_ms".into(),
+                        OrchestrationValue::Integer(i64::try_from(timer.duration_ms).map_err(
+                            |_| WorkflowError::InvalidTimerDuration {
+                                id: timer.id.clone(),
+                            },
+                        )?),
+                    ),
+                ])),
                 1,
             );
         }

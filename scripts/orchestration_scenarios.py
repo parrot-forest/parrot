@@ -69,6 +69,7 @@ SCENARIOS = {
         "old_task_files_remain_direct_only_after_reopen",
         "declared_approval_is_independent_for_concurrent_orders",
         "declared_approval_reentry_needs_a_fresh_receipt",
+        "declared_timer_reentry_before_ack_keeps_both_deliveries_separate",
         "journal_replays_original_event_and_resolution_after_process_exit",
         "checkpointed_payment_survives_exit_before_ack_and_claim_expiry",
     ),

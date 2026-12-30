@@ -320,10 +320,6 @@ pub struct TimerNode {
 }
 
 impl TimerNode {
-    fn timer_id(node: &NodeSpec, context: &NodeContext) -> String {
-        format!("{}:timer:{}", context.run_id, node.id)
-    }
-
     pub fn with_timer_store(mut self, timer_store: Arc<dyn TimerStore>) -> Self {
         self.timer_store = Some(timer_store);
         self
@@ -335,7 +331,7 @@ impl NodeExecutor for TimerNode {
     fn interrupted_operation_id(&self, node: &NodeSpec, context: &NodeContext) -> Option<String> {
         self.timer_store
             .as_ref()
-            .map(|_| Self::timer_id(node, context))
+            .and_then(|_| parrot_workflow_core::timer_operation_id(node, context).ok())
     }
 
     async fn execute(
@@ -351,7 +347,8 @@ impl NodeExecutor for TimerNode {
             _ => 0,
         };
         if let Some(timer_store) = &self.timer_store {
-            let timer_id = Self::timer_id(node, &context);
+            let timer_id = parrot_workflow_core::timer_operation_id(node, &context)
+                .map_err(NodeError::NonRetryable)?;
             if let Err(error) = timer_store
                 .schedule(TimerRecord {
                     timer_id: timer_id.clone(),
@@ -2731,6 +2728,11 @@ mod tests {
 
     #[tokio_orchestration::test]
     async fn durable_timer_lost_schedule_receipt_keeps_one_resolvable_operation() {
+        check_lost_timer_schedule(false).await;
+        check_lost_timer_schedule(true).await;
+    }
+
+    async fn check_lost_timer_schedule(scoped: bool) {
         #[derive(Default)]
         struct LostAck {
             inner: MemoryTimerStore,
@@ -2755,6 +2757,12 @@ mod tests {
         let timer = Arc::new(LostAck::default());
         let mut flow = wait_event_definition().flow;
         let mut spec = node("reminder", TIMER, OrchestrationValue::Null);
+        if scoped {
+            spec.config = OrchestrationValue::Map(BTreeMap::from([(
+                "timer_scope".into(),
+                OrchestrationValue::text("step"),
+            )]));
+        }
         spec.max_attempts = 3;
         flow.nodes = vec![spec];
         let runtime = InlineRuntime::new(
@@ -2776,15 +2784,32 @@ mod tests {
             )
             .await;
         assert_eq!(*timer.calls.lock().await, 1, "{result:?}");
-        let key = "order:timer:reminder";
+        let cp = checkpoints.load("order").await.unwrap().unwrap();
+        let active = &cp.active_nodes[0];
+        let key = parrot_workflow_core::timer_operation_id(&active.node, &active.context).unwrap();
+        if scoped {
+            assert!(key.starts_with("timer-v1-"));
+            let mut ctx = active.context.clone();
+            ctx.attempt += 1;
+            assert_eq!(
+                key,
+                parrot_workflow_core::timer_operation_id(&active.node, &ctx).unwrap()
+            );
+            ctx.tenant_id.push('x');
+            assert_ne!(
+                key,
+                parrot_workflow_core::timer_operation_id(&active.node, &ctx).unwrap()
+            );
+        } else {
+            assert_eq!(key, "order:timer:reminder");
+        }
         assert!(
             matches!(result, Err(RuntimeError::Unknown { operation_id, .. })
             if operation_id == key)
         );
-        let cp = checkpoints.load("order").await.unwrap().unwrap();
         assert!(
             matches!(&cp.status, CheckpointStatus::Unknown { operation_id, .. }
-            if operation_id == key)
+            if operation_id == &key)
         );
         let claims = timer
             .inner

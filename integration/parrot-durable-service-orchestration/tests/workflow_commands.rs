@@ -358,6 +358,7 @@ fn assert_payment_route(events: &[parrot_orchestration_core::OrchestrationEvent]
 
 const DECLARED: &str = "declared";
 const REVIEW_LOOP: &str = "review-loop";
+const TIMER_LOOP: &str = "timer-loop";
 
 fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
     let schema = SchemaDescriptor {
@@ -418,7 +419,8 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
         }
     }
     let mut human_tasks = Vec::new();
-    if matches!(kind, DECLARED | REVIEW_LOOP) {
+    let mut timers = Vec::new();
+    if matches!(kind, DECLARED | REVIEW_LOOP | TIMER_LOOP) {
         if kind == DECLARED {
             flow.nodes.clear();
         } else {
@@ -453,11 +455,18 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
                 });
             }
         }
-        human_tasks.push(parrot_workflow_core::HumanTaskSpec {
-            id: "review".into(),
-            assignee: "alice".into(),
-            title: "Review order".into(),
-        });
+        if kind == TIMER_LOOP {
+            timers.push(parrot_workflow_core::TimerSpec {
+                id: "review".into(),
+                duration_ms: 0,
+            });
+        } else {
+            human_tasks.push(parrot_workflow_core::HumanTaskSpec {
+                id: "review".into(),
+                assignee: "alice".into(),
+                title: "Review order".into(),
+            });
+        }
     }
     WorkflowRuntime::new(
         WorkflowDefinition {
@@ -465,7 +474,7 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
             version: 1,
             flow,
             activities: vec![],
-            timers: vec![],
+            timers,
             wait_events: vec![],
             human_tasks,
             subflows: vec![],
@@ -532,6 +541,61 @@ fn resolve(run: &str, op: &str, value: &str) -> CommandEnvelope {
             output: Value::text(value),
         },
     )
+}
+
+#[tokio::test]
+async fn declared_timer_reentry_before_ack_keeps_both_deliveries_separate() {
+    use parrot_orchestration_runtime::TimerStore;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let first = wait(root, TIMER_LOOP, "order").await;
+    let reopen = || FileTimerStore::new(root);
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let claims = reopen().claim_due(now(), "a".into(), 30_000).await.unwrap();
+    let [a] = claims.as_slice() else {
+        panic!("missing first timer")
+    };
+    assert_eq!(a.timer.timer_id, first);
+    // The next step runs before this delivery can be acknowledged.
+    let plane = || control(root, TIMER_LOOP);
+    assert_eq!(
+        plane()
+            .submit(resolve("order", &first, "again"))
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Waiting
+    );
+    let next = reopen().claim_due(now(), "b".into(), 30_000).await.unwrap();
+    let [b] = next.as_slice() else {
+        panic!("missing second timer")
+    };
+    assert_ne!(a.timer.timer_id, b.timer.timer_id);
+    assert!(plane()
+        .submit(resolve("order", &first, "stale"))
+        .await
+        .is_err());
+    reopen().ack(a).await.unwrap();
+    assert!(reopen().nack(a, now()).await.is_err());
+    assert_eq!(
+        plane()
+            .submit(resolve("order", &b.timer.timer_id, "done"))
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    reopen().ack(b).await.unwrap();
+    assert!(reopen()
+        .claim_due(now(), "c".into(), 30_000)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
