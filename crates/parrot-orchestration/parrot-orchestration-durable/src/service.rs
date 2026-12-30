@@ -389,6 +389,42 @@ where
             && lease.expires_unix_ms > crate::now_unix_ms()
     }
 
+    fn valid_history(&self, run: &str, events: &[OrchestrationEvent]) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(events.len());
+        !run.trim().is_empty()
+            && (self.namespace.run_id.is_empty() || self.namespace.run_id == run)
+            && events.iter().all(|event| {
+                event.run_id == run
+                    && !event.event_id.trim().is_empty()
+                    && seen.insert(&event.event_id)
+            })
+    }
+
+    fn valid_page(
+        &self,
+        run: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+        page: &EventPage,
+    ) -> bool {
+        if cursor.is_some_and(|c| c.run_id != run)
+            || page.events.len() > limit
+            || !self.valid_history(run, &page.events)
+        {
+            return false;
+        }
+        let Some(end) = cursor
+            .map_or(0, |c| c.offset)
+            .checked_add(page.events.len())
+        else {
+            return false;
+        };
+        // Only a zero-sized probe may return a non-advancing continuation.
+        page.next.as_ref().is_none_or(|next| {
+            next.run_id == run && next.offset == end && (limit == 0 || !page.events.is_empty())
+        })
+    }
+
     fn valid_timer_batch(&self, claims: &[TimerClaim], owner: &str, cutoff: u64) -> bool {
         let mut timers = std::collections::HashSet::with_capacity(claims.len());
         let mut receipts = std::collections::HashSet::with_capacity(claims.len());
@@ -586,7 +622,9 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::Events(events)) => Ok(events),
+            (_, DurableServiceValue::Events(events)) if self.valid_history(run_id, &events) => {
+                Ok(events)
+            }
             (id, _) => Err(Self::wrong_value(id, "event read")),
         }
     }
@@ -634,7 +672,11 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::EventPage(page)) => Ok(page),
+            (_, DurableServiceValue::EventPage(page))
+                if self.valid_page(run_id, cursor, limit, &page) =>
+            {
+                Ok(page)
+            }
             (id, _) => Err(Self::wrong_value(id, "event page")),
         }
     }

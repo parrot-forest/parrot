@@ -797,6 +797,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_cursor_survives_restart_and_rejects_conflicting_append() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, endpoint) = spawn_service(&root).await;
+        let store = client(&endpoint).await;
+        let events = vec![event("first"), event("second"), event("third")];
+        store.append_batch_if(RUN, 0, events.clone()).await.unwrap();
+        let page = store.read_from(RUN, None, 1).await.unwrap();
+        assert_eq!(page.events, events[..1]);
+        let position = page.next.unwrap();
+        assert_eq!(position.offset, 1);
+        stop(&mut first).await;
+        let (mut second, endpoint) = spawn_service(&root).await;
+        let resumed = client(&endpoint).await;
+        let mut invalid = event("bad");
+        invalid.node_id = Some("other".into());
+        assert!(matches!(
+            resumed
+                .append_batch_if(RUN, 3, vec![event("bad"), invalid])
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        let probe = resumed.read_from(RUN, Some(&position), 0).await.unwrap();
+        assert_eq!(probe.next.as_ref(), Some(&position));
+        let last = resumed.read_from(RUN, Some(&position), 2).await.unwrap();
+        assert_eq!(last.events, events[1..]);
+        assert!(last.next.is_none());
+        assert_eq!(resumed.read(RUN).await.unwrap(), events);
+        stop(&mut second).await;
+    }
+
+    #[tokio::test]
     async fn work_lease_restart_preserves_generation_and_rejects_stale_owner() {
         use parrot_orchestration_runtime::LeaseStore;
         let root = tempfile::tempdir().unwrap();

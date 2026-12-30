@@ -138,6 +138,32 @@ async fn postgres_checkpoint_boundary_fenced_first_write_has_one_winner() {
 }
 
 #[tokio::test]
+async fn postgres_event_conflicting_batch_leaves_cursor_unchanged() {
+    let Some(db) = store().await else { return };
+    let run = "run-1";
+    let a = event(run, "a");
+    let b = event(run, "b");
+    db.append_batch_if(run, 0, vec![a.clone(), b.clone()])
+        .await
+        .unwrap();
+    let cursor = db.read_from(run, None, 1).await.unwrap().next.unwrap();
+    assert_eq!(cursor.offset, 1);
+    let c = event(run, "c");
+    let mut changed = c.clone();
+    changed.node_id = Some("other".into());
+    assert!(matches!(
+        db.append_batch_if(run, 2, vec![event(run, "prior"), c.clone(), changed])
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(db.read(run).await.unwrap(), [a, b.clone()]);
+    db.append_batch_if(run, 2, vec![c.clone()]).await.unwrap();
+    let last = db.read_from(run, Some(&cursor), 2).await.unwrap();
+    assert_eq!(last.events, [b, c]);
+    assert!(last.next.is_none());
+}
+
+#[tokio::test]
 async fn postgres_concurrent_appends_choose_sequence_under_run_lock() {
     let Some(db) = store().await else { return };
     let db = Arc::new(db);

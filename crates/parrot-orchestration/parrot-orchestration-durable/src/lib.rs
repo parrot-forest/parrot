@@ -1384,7 +1384,15 @@ fn validate_event_batch(
     current: &[parrot_orchestration_core::OrchestrationEvent],
     batch: &[parrot_orchestration_core::OrchestrationEvent],
 ) -> Result<(), DurableError> {
+    let mut seen = std::collections::HashMap::new();
     for event in batch {
+        if batch.len() > 1
+            && seen
+                .insert(&event.event_id, event)
+                .is_some_and(|previous| previous != event)
+        {
+            return Err(DurableError::Conflict);
+        }
         if event.run_id != run_id {
             return Err(DurableError::Conflict);
         }
@@ -1757,21 +1765,7 @@ impl EventStore for FileEventStore {
             .await
             .map_err(DurableError::from)?
             .unwrap_or_default();
-        for event in &batch {
-            if event.run_id != run_id {
-                return Err(DurableError::Store(
-                    "event run id does not match batch".into(),
-                ));
-            }
-            if let Some(existing) = events
-                .iter()
-                .find(|existing| existing.event_id == event.event_id)
-            {
-                if existing != event {
-                    return Err(DurableError::Conflict);
-                }
-            }
-        }
+        validate_event_batch(run_id, &events, &batch)?;
         let replay = batch.iter().all(|event| {
             events
                 .iter()

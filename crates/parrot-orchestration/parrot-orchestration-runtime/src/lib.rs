@@ -1447,17 +1447,17 @@ pub trait EventStore: Send + Sync {
         Ok(())
     }
 
+    /// Compare and append at a single serialization point. A read followed by
+    /// independent appends permits concurrent writers to claim the same sequence.
     async fn append_batch_if(
         &self,
-        run_id: &str,
-        expected_sequence: u64,
-        events: Vec<OrchestrationEvent>,
+        _run_id: &str,
+        _expected_sequence: u64,
+        _events: Vec<OrchestrationEvent>,
     ) -> Result<(), DurableError> {
-        let current = self.read(run_id).await?;
-        if current.len() as u64 != expected_sequence {
-            return Err(DurableError::Conflict);
-        }
-        self.append_batch(events).await
+        Err(DurableError::Store(
+            "atomic event append is not supported".into(),
+        ))
     }
 
     async fn read_from(
@@ -2142,7 +2142,15 @@ fn validate_event_batch(
     current: &[OrchestrationEvent],
     batch: &[OrchestrationEvent],
 ) -> Result<(), DurableError> {
+    let mut seen = HashMap::new();
     for event in batch {
+        if batch.len() > 1
+            && seen
+                .insert(&event.event_id, event)
+                .is_some_and(|previous| previous != event)
+        {
+            return Err(DurableError::Conflict);
+        }
         if event.run_id != run_id {
             return Err(DurableError::Store(
                 "event run id does not match batch".into(),

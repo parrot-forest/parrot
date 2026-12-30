@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use parrot_orchestration_core::{EventKind, OrchestrationEvent};
 use parrot_orchestration_durable::service::{
     DurableServiceClient, DurableServiceRequest, DurableServiceResponse, DurableServiceTransport,
     DurableServiceValue,
@@ -7,6 +8,7 @@ use parrot_orchestration_runtime::{
     DurableError, DurableNamespace, IdempotencyLease, IdempotencyStore, Lease, LeaseStore,
     TimerClaim, TimerRecord, TimerStore,
 };
+use parrot_orchestration_runtime::{EventCursor, EventPage, EventStore};
 use std::sync::{Arc, Mutex};
 
 struct Reply {
@@ -47,6 +49,148 @@ fn unknown<T: std::fmt::Debug>(wire: &Reply, result: Result<T, DurableError>) {
         panic!("expected unknown for {:?}, got {result:?}", wire.value)
     };
     assert_eq!(Some(operation_id), *wire.id.lock().unwrap());
+}
+
+fn event(id: &str) -> OrchestrationEvent {
+    OrchestrationEvent {
+        event_id: id.into(),
+        run_id: "run".into(),
+        step_id: None,
+        node_id: None,
+        kind: EventKind::NodeCompleted,
+        payload: None,
+    }
+}
+
+fn cursor(offset: usize) -> EventCursor {
+    EventCursor {
+        run_id: "run".into(),
+        offset,
+    }
+}
+
+#[tokio::test]
+async fn event_page_rejects_skips_rewinds_and_stalled_cursors() {
+    for (offset, limit, events, next) in [
+        (1, 1, vec![event("b")], Some(cursor(3))),
+        (1, 1, vec![event("b")], Some(cursor(0))),
+        (1, 1, vec![], Some(cursor(1))),
+        (1, 0, vec![], Some(cursor(2))),
+        (1, 1, vec![event("b"), event("c")], None),
+        (
+            1,
+            1,
+            vec![event("b")],
+            Some(EventCursor {
+                run_id: "other".into(),
+                offset: 2,
+            }),
+        ),
+        (usize::MAX, 1, vec![event("b")], None),
+    ] {
+        let (c, wire) = client(DurableServiceValue::EventPage(EventPage { events, next }));
+        unknown(
+            &wire,
+            c.read_from("run", Some(&cursor(offset)), limit).await,
+        );
+    }
+}
+
+#[tokio::test]
+async fn event_page_zero_limit_and_short_final_pages_remain_readable() {
+    for (limit, events, next) in [
+        (0, vec![], Some(cursor(4))),
+        (3, vec![event("e")], None),
+        (1, vec![], None),
+    ] {
+        let page = EventPage { events, next };
+        let (c, _) = client(DurableServiceValue::EventPage(page.clone()));
+        assert_eq!(
+            c.read_from("run", Some(&cursor(4)), limit).await.unwrap(),
+            page
+        );
+    }
+}
+
+#[tokio::test]
+async fn event_page_and_history_reject_cross_run_and_duplicate_records() {
+    for events in [
+        vec![OrchestrationEvent {
+            run_id: "other".into(),
+            ..event("a")
+        }],
+        vec![event("a"), event("a")],
+        vec![event(" ")],
+    ] {
+        let (c, wire) = client(DurableServiceValue::Events(events.clone()));
+        unknown(&wire, c.read("run").await);
+        let (c, wire) = client(DurableServiceValue::EventPage(EventPage {
+            events,
+            next: None,
+        }));
+        unknown(&wire, c.read_from("run", None, 2).await);
+    }
+}
+
+#[tokio::test]
+async fn event_conditional_append_cannot_infer_atomicity_from_reads() {
+    #[derive(Default)]
+    struct Plain(Mutex<Vec<OrchestrationEvent>>);
+    #[async_trait]
+    impl EventStore for Plain {
+        async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
+            tokio::task::yield_now().await;
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+        async fn read(&self, _: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    let store = Plain::default();
+    let (a, b) = tokio::join!(
+        store.append_batch_if("run", 0, vec![event("a")]),
+        store.append_batch_if("run", 0, vec![event("b")])
+    );
+    assert!(
+        a.is_err() && b.is_err(),
+        "unsupported CAS returned {a:?} and {b:?}"
+    );
+    assert!(store.read("run").await.unwrap().is_empty());
+}
+
+async fn check_event_conflict(store: &dyn EventStore) {
+    let a = event("a");
+    let mut b = a.clone();
+    b.node_id = Some("other".into());
+    let result = store
+        .append_batch_if("run", 0, vec![event("prior"), a.clone(), b])
+        .await;
+    assert!(matches!(result, Err(DurableError::Conflict)), "{result:?}");
+    assert!(store.read("run").await.unwrap().is_empty());
+    store
+        .append_batch_if("run", 0, vec![a.clone()])
+        .await
+        .unwrap();
+    store
+        .append_batch_if("run", 0, vec![a.clone()])
+        .await
+        .unwrap();
+    assert_eq!(store.read("run").await.unwrap(), [a]);
+}
+
+#[tokio::test]
+async fn event_memory_conflict_rolls_back_entire_batch() {
+    check_event_conflict(&parrot_orchestration_runtime::MemoryEventStore::default()).await;
+}
+
+#[tokio::test]
+async fn event_file_conflict_rolls_back_entire_batch() {
+    let root = tempfile::tempdir().unwrap();
+    check_event_conflict(&parrot_orchestration_durable::FileEventStore::new(
+        root.path(),
+    ))
+    .await;
 }
 
 fn grant(key: &str) -> Lease {
