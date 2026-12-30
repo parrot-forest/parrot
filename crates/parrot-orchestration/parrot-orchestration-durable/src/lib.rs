@@ -1810,6 +1810,16 @@ struct IdempotencyClaim {
 const IDEMPOTENCY_CLAIM_TTL_MS: u64 = 60_000;
 
 impl FileIdempotencyStore {
+    // A crash after publishing the immutable result can leave the claim file.
+    // Only repair it under the same per-key lock used to publish the result.
+    async fn completed_locked(&self, key: &str) -> Result<Option<RunResult>, DurableError> {
+        let result = self.get(key).await?;
+        if result.is_some() {
+            self.store.remove(&self.store.path("claims", key)).await?;
+        }
+        Ok(result)
+    }
+
     async fn claim_idempotency(
         &self,
         key: &str,
@@ -1822,13 +1832,7 @@ impl FileIdempotencyStore {
             .acquire_file_lock("idempotency", key)
             .await
             .map_err(DurableError::from)?;
-        if self
-            .store
-            .read::<RunResult>(&self.store.path("idempotency", key))
-            .await
-            .map_err(DurableError::from)?
-            .is_some()
-        {
+        if self.completed_locked(key).await?.is_some() {
             return Ok(None);
         }
         let path = self.store.path("claims", key);
@@ -1853,9 +1857,8 @@ impl FileIdempotencyStore {
             expires_unix_ms: now.saturating_add(self.lease_ttl_ms),
         };
         self.store
-            .write(&path, &claim)
-            .await
-            .map_err(DurableError::from)?;
+            .write_before(&path, &claim, claim.expires_unix_ms)
+            .await?;
         Ok(Some(IdempotencyLease {
             key: key.to_owned(),
             token,
@@ -1909,6 +1912,13 @@ impl IdempotencyStore for FileIdempotencyStore {
             .acquire_file_lock("idempotency", &key)
             .await
             .map_err(DurableError::from)?;
+        if let Some(previous) = self.completed_locked(&key).await? {
+            return if previous == result {
+                Ok(())
+            } else {
+                Err(DurableError::Conflict)
+            };
+        }
         let claim_path = self.store.path("claims", &key);
         let claim = self.store.read::<IdempotencyClaim>(&claim_path).await?;
         if let Some(held) = &claim {
@@ -1917,11 +1927,7 @@ impl IdempotencyStore for FileIdempotencyStore {
             }
         }
         let path = self.store.path("idempotency", &key);
-        if let Some(previous) = self.store.read::<RunResult>(&path).await? {
-            if previous != result {
-                return Err(DurableError::Conflict);
-            }
-        } else if let Some(held) = &claim {
+        if let Some(held) = &claim {
             self.store
                 .write_before(&path, &result, held.expires_unix_ms)
                 .await?;
@@ -1950,6 +1956,9 @@ impl IdempotencyStore for FileIdempotencyStore {
             .acquire_file_lock("idempotency", &lease.key)
             .await
             .map_err(DurableError::from)?;
+        if self.completed_locked(&lease.key).await?.is_some() {
+            return Err(DurableError::Fenced);
+        }
         let claim_path = self.store.path("claims", &lease.key);
         let claim = self
             .store
@@ -1961,20 +1970,9 @@ impl IdempotencyStore for FileIdempotencyStore {
             return Err(DurableError::Fenced);
         }
         let result_path = self.store.path("idempotency", &lease.key);
-        if let Some(existing) = self
-            .store
-            .read::<RunResult>(&result_path)
-            .await
-            .map_err(DurableError::from)?
-        {
-            if existing != result {
-                return Err(DurableError::Conflict);
-            }
-        } else {
-            self.store
-                .write_before(&result_path, &result, claim.expires_unix_ms)
-                .await?;
-        }
+        self.store
+            .write_before(&result_path, &result, claim.expires_unix_ms)
+            .await?;
         self.store
             .remove(&claim_path)
             .await
@@ -1993,6 +1991,9 @@ impl IdempotencyStore for FileIdempotencyStore {
             .acquire_file_lock("idempotency", &lease.key)
             .await
             .map_err(DurableError::from)?;
+        if self.completed_locked(&lease.key).await?.is_some() {
+            return Err(DurableError::Fenced);
+        }
         let path = self.store.path("claims", &lease.key);
         let mut claim = self
             .store
@@ -3800,6 +3801,154 @@ mod tests {
             atomic.pending("tenant-a", 1).await.unwrap()[0].attempts,
             u32::MAX
         );
+    }
+
+    #[tokio::test]
+    async fn idempotency_claim_must_still_be_live_at_file_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = FileIdempotencyStore::new(dir.path());
+        store.store.publish_unix_ms = Some(u64::MAX);
+        assert!(matches!(
+            store.claim_lease("order").await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(!store.store.path("claims", "order").exists());
+        let reopened = FileIdempotencyStore::new(dir.path());
+        assert!(reopened.claim_lease("order").await.unwrap().is_some());
+    }
+
+    async fn interrupted_claim_cleanup(root: &Path) -> (IdempotencyLease, RunResult) {
+        let store = FileIdempotencyStore::new(root);
+        let lease = store.claim_lease("order").await.unwrap().unwrap();
+        let result = RunResult {
+            run_id: "paid".into(),
+            output: OrchestrationValue::text("receipt"),
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: Vec::new(),
+        };
+        // Crash boundary: result rename and sync succeeded, claim unlink did not.
+        store
+            .store
+            .write(&store.store.path("idempotency", "order"), &result)
+            .await
+            .unwrap();
+        (lease, result)
+    }
+
+    #[tokio::test]
+    async fn idempotency_terminal_result_fences_interrupted_claim_renewal() {
+        let dir = tempdir().unwrap();
+        let (lease, result) = interrupted_claim_cleanup(dir.path()).await;
+        let store = FileIdempotencyStore::new(dir.path());
+        assert!(matches!(
+            store.renew_lease(&lease, 120_000).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(!store.store.path("claims", "order").exists());
+        assert_eq!(store.get("order").await.unwrap(), Some(result));
+    }
+
+    #[tokio::test]
+    async fn idempotency_terminal_result_fences_interrupted_lease_commit() {
+        let dir = tempdir().unwrap();
+        let (lease, result) = interrupted_claim_cleanup(dir.path()).await;
+        let store = FileIdempotencyStore::new(dir.path());
+        assert!(matches!(
+            store.put_lease(&lease, result.clone()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(!store.store.path("claims", "order").exists());
+        assert_eq!(store.get("order").await.unwrap(), Some(result));
+    }
+
+    #[tokio::test]
+    async fn idempotency_terminal_result_repairs_interrupted_claim_cleanup() {
+        for action in ["acquire", "replay", "conflict"] {
+            let dir = tempdir().unwrap();
+            let (_, result) = interrupted_claim_cleanup(dir.path()).await;
+            let store = FileIdempotencyStore::new(dir.path());
+            match action {
+                "acquire" => assert!(store.claim_lease("order").await.unwrap().is_none()),
+                "replay" => store.put("order".into(), result.clone()).await.unwrap(),
+                _ => {
+                    let mut other = result.clone();
+                    other.run_id = "different".into();
+                    assert!(matches!(
+                        store.put("order".into(), other).await,
+                        Err(DurableError::Conflict)
+                    ));
+                }
+            }
+            assert!(!store.store.path("claims", "order").exists());
+            assert_eq!(store.get("order").await.unwrap(), Some(result));
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotency_terminal_result_survives_child_exit_before_cleanup() {
+        const ROOT: &str = "PARROT_IDEMPOTENCY_TERMINAL_CRASH_ROOT";
+        if let Some(path) = std::env::var_os(ROOT) {
+            let store = FileIdempotencyStore::new(path);
+            let lease = store.claim_lease("order").await.unwrap().unwrap();
+            let _lock = store
+                .store
+                .acquire_file_lock("idempotency", "order")
+                .await
+                .unwrap();
+            let result = RunResult {
+                run_id: "confirmed".into(),
+                output: OrchestrationValue::text("paid"),
+                state: RunState::new(OrchestrationValue::Null),
+                steps: 1,
+                events: Vec::new(),
+            };
+            store
+                .store
+                .write_before(
+                    &store.store.path("idempotency", "order"),
+                    &result,
+                    lease.expires_unix_ms,
+                )
+                .await
+                .unwrap();
+            std::process::exit(77);
+        }
+        let dir = tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::idempotency_terminal_result_survives_child_exit_before_cleanup",
+            ])
+            .env(ROOT, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(77), "{child:?}");
+        let store = FileIdempotencyStore::new(dir.path());
+        let path = store.store.path("claims", "order");
+        assert!(path.exists());
+        assert!(store.claim_lease("order").await.unwrap().is_none());
+        assert!(!path.exists());
+        let reopened = FileIdempotencyStore::new(dir.path());
+        assert_eq!(
+            reopened.get("order").await.unwrap().unwrap().run_id,
+            "confirmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotency_terminal_result_decode_error_preserves_claim() {
+        let dir = tempdir().unwrap();
+        let (lease, _) = interrupted_claim_cleanup(dir.path()).await;
+        let store = FileIdempotencyStore::new(dir.path());
+        let claim = store.store.path("claims", "order");
+        let bytes = tokio::fs::read(&claim).await.unwrap();
+        tokio::fs::write(store.store.path("idempotency", "order"), b"{")
+            .await
+            .unwrap();
+        assert!(store.claim_lease("order").await.is_err());
+        assert!(store.renew_lease(&lease, 120_000).await.is_err());
+        assert_eq!(tokio::fs::read(claim).await.unwrap(), bytes);
     }
 
     #[tokio::test]
