@@ -159,14 +159,15 @@ impl SchemeContinuationService {
         if live.transactional != Self::check_authority(&self.journal, live.authority.as_ref())? {
             return Err(ServiceError::Fenced);
         }
-        let policy =
-            tokio::time::timeout(Duration::from_secs(5), live.authority.current(&live.scope))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .filter(|p| p.revision == live.revision)
-                .ok_or(ServiceError::Fenced)?;
+        // A blocking authority can finish a single poll after the timer expired.
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        let policy = tokio::time::timeout_at(end, live.authority.current(&live.scope))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|p| tokio::time::Instant::now() < end && p.revision == live.revision)
+            .ok_or(ServiceError::Fenced)?;
         policy
             .check(&live.scope, &live.capabilities)
             .map_err(|_| ServiceError::Fenced)?;

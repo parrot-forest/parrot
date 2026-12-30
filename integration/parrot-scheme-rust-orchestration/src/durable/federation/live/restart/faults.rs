@@ -50,6 +50,102 @@ impl DurableServiceTransport for WatchRead {
     }
 }
 
+struct LateGrant {
+    state: Arc<ClaimedRead>,
+    source: Arc<MemoryCapabilityAuthority>,
+    delayed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CapabilityAuthority for LateGrant {
+    async fn current(&self, scope: &PolicyScope) -> Result<Option<PolicySnapshot>, AuthorityError> {
+        let snapshot = self.source.current(scope).await?;
+        if self.state.seen.load(Ordering::SeqCst) && !self.delayed.swap(true, Ordering::SeqCst) {
+            // A blocking authority can finish in one poll after its five-second limit.
+            std::thread::sleep(Duration::from_millis(5100));
+        }
+        Ok(snapshot)
+    }
+}
+
+async fn late_grant(lookup: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, endpoint) = spawn(&root).await;
+    let direct = client(TcpDurableServiceTransport::new(&endpoint));
+    let (original, pending, source) = dispatch_route(&direct).await;
+    if lookup {
+        let lost = original
+            .dispatch_once(|_, _| async { Err(Error::Store("lost".into())) })
+            .await;
+        assert!(matches!(lost, Err(Error::OutcomeUnknown { .. })));
+    }
+    let state = Arc::new(ClaimedRead::default());
+    let authority = Arc::new(LateGrant {
+        state: state.clone(),
+        source: source.clone(),
+        delayed: AtomicBool::new(false),
+    });
+    let service = Service::restore(
+        client(WatchRead {
+            transport: TcpDurableServiceTransport::new(endpoint),
+            revoke: None,
+            state,
+        }),
+        "handoff",
+        authority.clone(),
+    )
+    .await
+    .unwrap();
+    let mut calls = 0;
+    let result = if lookup {
+        service
+            .reconcile_dispatch(|_, _, _| {
+                calls += 1;
+                async { Ok(None) }
+            })
+            .await
+    } else {
+        service
+            .dispatch_once(|_, _| {
+                calls += 1;
+                async { Ok(complete()) }
+            })
+            .await
+    };
+    assert!(authority.delayed.load(Ordering::SeqCst));
+    assert_eq!(calls, 0, "late policy response permitted a callback");
+    if lookup {
+        assert!(matches!(result, Err(Error::Fenced(_))));
+    } else {
+        assert!(
+            matches!(result, Err(Error::OutcomeUnknown { operation_id, .. }) if operation_id == pending.operation_id)
+        );
+    }
+    assert_eq!(direct.load("handoff").await.unwrap(), Some(pending.clone()));
+    server.kill().await.unwrap();
+    let (mut replacement, endpoint) = spawn(&root).await;
+    let fresh = client(TcpDurableServiceTransport::new(endpoint));
+    let restored = Service::restore(fresh.clone(), "handoff", source)
+        .await
+        .unwrap();
+    let duplicate = restored
+        .dispatch_once(|_, _| async { panic!("claim recycled") })
+        .await;
+    assert!(matches!(duplicate, Err(Error::OutcomeUnknown { .. })));
+    assert_eq!(fresh.load("handoff").await.unwrap(), Some(pending));
+    replacement.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_grant_does_not_authorize_submission() {
+    late_grant(false).await;
+}
+
+#[tokio::test]
+async fn late_grant_does_not_authorize_lookup() {
+    late_grant(true).await;
+}
+
 struct ResolveDuringCheck {
     state: Arc<ClaimedRead>,
     client: Store,
