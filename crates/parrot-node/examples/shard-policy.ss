@@ -1,0 +1,11 @@
+;; Evaluate at startup with ShardHostPolicy::from_scheme.
+(let ((capacity 1024) (workers 128))
+  (list (cons 'max-members 32)
+        (cons 'vnodes-per-member 256)
+        (cons 'workers-per-supervisor workers)
+        (cons 'max-supervisors (div capacity workers))
+        (cons 'authority-parallelism 8)
+        (cons 'observation-interval-ms 500)
+        (cons 'probe-dial-timeout-ms 500)
+        (cons 'probe-parallelism 4)
+        (cons 'probe-failure-threshold 3)))

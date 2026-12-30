@@ -122,13 +122,7 @@ impl ConfigLoader {
     /// Load L1 `.ss` computable configuration DSL in an isolated `restricted_pure` (L1) sandbox.
     /// Zero filesystem/IO/network/host access; output must be pure data.
     pub fn load_l1_scheme(source: &str) -> Result<LoadedConfig> {
-        let tpl = l1_config_template()?;
-        let mut vm = Vm::from_template(&tpl, Limits::default())?;
-        let eval = vm.eval(source)?;
-        if eval.objects.len() != 1 {
-            return Err(Error::InvalidValue);
-        }
-        let datum = vm.export_value(&eval.objects[0])?;
+        let datum = Self::load_l1_datum(source)?;
         let value = datum_to_canonical(&datum)?;
         let content_sha256 = value.content_sha256();
         Ok(LoadedConfig {
@@ -136,6 +130,18 @@ impl ConfigLoader {
             content_sha256,
             level: ConfigLevel::L1Scheme,
         })
+    }
+
+    /// Evaluate one pure configuration value, preserving alist order and
+    /// duplicate keys for consumers that enforce a typed schema.
+    pub fn load_l1_datum(source: &str) -> Result<Datum> {
+        let tpl = l1_config_template()?;
+        let mut vm = Vm::from_template(&tpl, Limits::default())?;
+        let eval = vm.eval(source)?;
+        if eval.objects.len() != 1 {
+            return Err(Error::InvalidValue);
+        }
+        Ok(vm.export_value(&eval.objects[0])?)
     }
 
     /// Load a minimal JSON document into the exact same `CanonicalValue` representation

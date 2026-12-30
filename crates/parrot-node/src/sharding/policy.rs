@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{error, segment, ActorResult, Duration, ShardConfig};
 
+#[cfg(feature = "scheme")]
+mod scheme;
+
 /// Per-family installation settings. The policy is immutable for the lifetime
 /// of a router. All members must use the same virtual node count. Changing it
 /// requires a coordinated drain and reinstallation of the entire family.

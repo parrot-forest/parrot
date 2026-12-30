@@ -739,6 +739,11 @@ jobs:
             echo "::error::The default Scheme ABI pulls in a host or runtime"
             exit 1
           fi
+      - name: Exercise native Scheme shard policies and installation
+        if: matrix.profile == 'debug' && matrix.features == 'default'
+        run: |
+          cargo test --locked -p parrot-node --features scheme --test shard_router shard_policy
+          cargo test --locked -p parrot-node --features scheme --doc sharding::policy
       - name: Rebuild a pinned Scheme schema registry in an independent process
         if: matrix.profile == 'debug' && matrix.features == 'default'
         run: python3 -B tools/orchestration_handoff.py --case scheme-schema --local-only

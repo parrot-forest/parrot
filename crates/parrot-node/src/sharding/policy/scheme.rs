@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::{error, ActorResult, ShardConfig, ShardHostPolicy};
+use parrot_scheme::{parse_portable_sexpr, ConfigLoader, Datum};
+use serde::{de::value::MapDeserializer, Deserialize};
+
+impl ShardHostPolicy {
+    /// Load a static Scheme alist without evaluating code.
+    ///
+    /// ```
+    /// use parrot_node::sharding::{ShardConfig, ShardHostPolicy};
+    /// let config = ShardConfig::new("orders", vec![], "directory", vec![]);
+    /// let policy = ShardHostPolicy::from_sexp("((max-members . 8))", &config).unwrap();
+    /// assert_eq!(policy.max_members, 8);
+    /// ```
+    pub fn from_sexp(source: &str, config: &ShardConfig) -> ActorResult<Self> {
+        let datum = parse_portable_sexpr(source)
+            .map_err(|e| error(format!("invalid shard policy datum: {e}")))?;
+        Self::from_scheme_datum(&datum, config)
+    }
+
+    /// Evaluate a pure Scheme configuration at startup with the shared L1
+    /// template. Use `from_sexp` for declarative data.
+    ///
+    /// ```
+    /// use parrot_node::sharding::{ShardConfig, ShardHostPolicy};
+    /// let config = ShardConfig::new("orders", vec![], "directory", vec![]);
+    /// let source = "(list (cons 'max-members (* 2 4)))";
+    /// assert_eq!(ShardHostPolicy::from_scheme(source, &config).unwrap().max_members, 8);
+    /// ```
+    pub fn from_scheme(source: &str, config: &ShardConfig) -> ActorResult<Self> {
+        let datum = ConfigLoader::load_l1_datum(source)
+            .map_err(|e| error(format!("invalid shard policy expression: {e}")))?;
+        Self::from_scheme_datum(&datum, config)
+    }
+
+    /// Decode a native alist from a host VM. Accept dotted pairs and
+    /// two-element lists. Scheme uses hyphens, serde field names use underscores.
+    pub fn from_scheme_datum(datum: &Datum, config: &ShardConfig) -> ActorResult<Self> {
+        let Datum::List(entries, None) = datum else {
+            return Err(error("shard policy must be a proper association list"));
+        };
+        let mut fields = Vec::new();
+        for entry in entries {
+            let Datum::List(items, tail) = entry else {
+                return Err(error("expected a shard policy pair"));
+            };
+            let (key, value) = match (items.as_slice(), tail.as_deref()) {
+                ([key], Some(value)) | ([key, value], None) => (key, value),
+                _ => return Err(error("expected one value per shard policy field")),
+            };
+            let (Datum::Symbol(name) | Datum::String(name)) = key else {
+                return Err(error("expected a shard policy field name"));
+            };
+            if name.contains('-') && name.contains('_') {
+                return Err(error("mixed separators in shard policy field name"));
+            }
+            let number = match value {
+                Datum::Number(n) => n.as_integer().ok().and_then(|i| u64::try_from(i).ok()),
+                _ => None,
+            }
+            .ok_or_else(|| error(format!("expected a nonnegative integer for {name}")))?;
+            fields.push((name.replace('-', "_"), number));
+        }
+        let map = MapDeserializer::<_, serde::de::value::Error>::new(fields.into_iter());
+        let policy =
+            Self::deserialize(map).map_err(|e| error(format!("invalid shard policy: {e}")))?;
+        policy.validate(config)?;
+        Ok(policy)
+    }
+}

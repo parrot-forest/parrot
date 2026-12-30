@@ -497,6 +497,86 @@ async fn run_node_scenario(name: &str, scenario: impl std::future::Future<Output
 }
 
 #[test]
+#[cfg(feature = "scheme")]
+fn shard_policy_scheme_matches_native_toml_json_and_datum() {
+    let config = ShardConfig::new("policy", vec![], "test", vec![]);
+    let policy = ShardHostPolicy {
+        max_members: 32,
+        vnodes_per_member: 256,
+        workers_per_supervisor: 128,
+        max_supervisors: 8,
+        authority_parallelism: 8,
+        observation_interval_ms: 500,
+        probe_dial_timeout_ms: 500,
+        probe_parallelism: 4,
+        probe_failure_threshold: 3,
+    };
+    let source = include_str!("../../examples/shard-policy.sexp");
+    let computed = include_str!("../../examples/shard-policy.ss");
+    let datum = parrot_scheme::parse_portable_sexpr(source).unwrap();
+    assert_eq!(
+        ShardHostPolicy::from_scheme_datum(&datum, &config).unwrap(),
+        policy
+    );
+    assert_eq!(ShardHostPolicy::from_sexp(source, &config).unwrap(), policy);
+    assert_eq!(
+        ShardHostPolicy::from_scheme(computed, &config).unwrap(),
+        policy
+    );
+    assert_eq!(
+        toml::from_str::<ShardHostPolicy>(&toml::to_string(&policy).unwrap()).unwrap(),
+        policy
+    );
+    assert_eq!(
+        serde_json::from_value::<ShardHostPolicy>(serde_json::to_value(policy).unwrap()).unwrap(),
+        policy
+    );
+    assert_eq!(
+        ShardHostPolicy::from_sexp("()", &config).unwrap(),
+        ShardHostPolicy::default()
+    );
+    assert_eq!(
+        ShardHostPolicy::from_sexp("((max_members 8))", &config)
+            .unwrap()
+            .max_members,
+        8
+    );
+}
+
+#[test]
+#[cfg(feature = "scheme")]
+fn shard_policy_scheme_rejects_ambiguous_or_invalid_data() {
+    let config = ShardConfig::new("policy", vec![], "test", vec![]);
+    for bad in [
+        "((max-members 1) (max-members 2))",
+        "((max-members . 1) (max_members 2))",
+        "((max-member 1))",
+        "((max-members 1 2))",
+        "((max-members . -2))",
+        "((max-members . 1.5))",
+        "((max-members . 2.0))",
+        "((max-members . #t))",
+        "((max-members . 65))",
+        "((probe-failure-threshold . 256))",
+        "((workers-per-supervisor 2) (max-supervisors 3))",
+        "((probe_dial-timeout-ms 1))",
+        "((max-members . 1)) ()",
+        "(list (cons 'max-members 8))",
+        "#(1 2 3)",
+    ] {
+        assert!(ShardHostPolicy::from_sexp(bad, &config).is_err(), "{bad}");
+    }
+    for bad in [
+        "(values '() '())",
+        "'((max-members . 2) (max-members . 3))",
+        "'((max-members . 0))",
+        "(list (cons 'max-members (not-a-function)))",
+    ] {
+        assert!(ShardHostPolicy::from_scheme(bad, &config).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn shard_policy_checks_limits_and_defaults() {
     let mut config = ShardConfig::new("policy", vec![], "test", vec![]);
     let defaults: ShardHostPolicy = toml::from_str("").unwrap();
@@ -559,6 +639,17 @@ async fn shard_policy_preserves_admission_across_membership_updates() {
                 .await
                 .is_err());
             policy.max_supervisors = 3;
+            #[cfg(feature = "scheme")]
+            let policy = {
+                let scheme = ShardHostPolicy::from_scheme(
+                    "'((max-members 1) (vnodes-per-member 32) (workers-per-supervisor 2)
+                       (max-supervisors 3) (authority-parallelism 1))",
+                    &config,
+                )
+                .unwrap();
+                assert_eq!(scheme, policy);
+                scheme
+            };
             let router = node
                 .install_shards_with_policy(config, factory(&events), policy)
                 .await
