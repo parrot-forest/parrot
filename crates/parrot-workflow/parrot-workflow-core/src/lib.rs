@@ -411,6 +411,67 @@ pub struct SubflowRecord {
     pub result: Option<OrchestrationValue>,
 }
 
+impl SubflowRecord {
+    /// Check both the lookup key and the fields required by the recorded state.
+    /// Older completions can carry usage without a child step count.
+    pub fn validate_for(&self, child_run_id: &str) -> Result<(), String> {
+        use SubflowStatus::*;
+        if child_run_id != self.child_run_id
+            || child_run_id.trim().is_empty()
+            || self.parent_run_id.trim().is_empty()
+            || self.parent_node_id.trim().is_empty()
+        {
+            return Err("invalid subflow identity".into());
+        }
+        let valid = match self.status {
+            Running => {
+                self.result.is_none()
+                    && self.error.is_none()
+                    && self.usage.is_none()
+                    && self.child_steps.is_none()
+            }
+            Completed => {
+                self.result.is_some()
+                    && self.error.is_none()
+                    && (self.child_steps.is_none() || self.usage.is_some())
+            }
+            Failed | Cancelled => {
+                self.result.is_none()
+                    && self.error.as_ref().is_some_and(|s| !s.trim().is_empty())
+                    && self.usage.is_some() == self.child_steps.is_some()
+                    && (self.child_steps != Some(0)
+                        || (self.status == Cancelled
+                            && self.usage
+                                == Some(parrot_orchestration_core::ResourceCost::default())))
+            }
+        };
+        if !valid {
+            return Err("invalid subflow state or metering".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_start(&self) -> Result<(), String> {
+        self.validate_for(&self.child_run_id)?;
+        if self.status != SubflowStatus::Running {
+            return Err("invalid initial subflow state".into());
+        }
+        Ok(())
+    }
+
+    /// A child remains bound to its original parent budget revision.
+    pub fn check_binding(&self, other: &Self) -> Result<(), String> {
+        if self.child_run_id != other.child_run_id
+            || self.parent_run_id != other.parent_run_id
+            || self.parent_node_id != other.parent_node_id
+            || self.parent_budget_version != other.parent_budget_version
+        {
+            return Err("subflow parent identity conflict".into());
+        }
+        Ok(())
+    }
+}
+
 /// A completion command is the durable hand-off from a child run to its
 /// parent relationship record. It is deliberately idempotent by child run id.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -497,6 +558,7 @@ pub trait SubflowStore: Send + Sync {
             .get(&child_run_id)
             .await?
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
+        record.validate_for(&child_run_id)?;
         if record.status != SubflowStatus::Running {
             if record.status == status && record.result == result && record.error == error {
                 return Ok(());
@@ -506,6 +568,7 @@ pub trait SubflowStore: Send + Sync {
         record.status = status;
         record.result = result;
         record.error = error;
+        record.validate_for(&child_run_id)?;
         self.update(record).await
     }
 }
@@ -518,22 +581,10 @@ pub struct MemorySubflowStore {
 #[async_trait]
 impl SubflowStore for MemorySubflowStore {
     async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
-        if record.status != SubflowStatus::Running
-            || record.result.is_some()
-            || record.error.is_some()
-            || record.usage.is_some()
-            || record.child_steps.is_some()
-        {
-            return Err("invalid initial subflow state".into());
-        }
+        record.validate_start()?;
         let mut records = self.records.write().await;
         if let Some(existing) = records.get(&record.child_run_id) {
-            if existing.parent_budget_version != record.parent_budget_version
-                || existing.parent_run_id != record.parent_run_id
-                || existing.parent_node_id != record.parent_node_id
-            {
-                return Err("subflow parent identity conflict".into());
-            }
+            existing.check_binding(&record)?;
             return Ok((existing.clone(), false));
         }
         records.insert(record.child_run_id.clone(), record.clone());
@@ -541,16 +592,12 @@ impl SubflowStore for MemorySubflowStore {
     }
 
     async fn update(&self, record: SubflowRecord) -> Result<(), String> {
+        record.validate_for(&record.child_run_id)?;
         let mut records = self.records.write().await;
         let existing = records
             .get_mut(&record.child_run_id)
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if existing.parent_budget_version != record.parent_budget_version
-            || existing.parent_run_id != record.parent_run_id
-            || existing.parent_node_id != record.parent_node_id
-        {
-            return Err("subflow parent identity conflict".into());
-        }
+        existing.check_binding(&record)?;
         if matches!(
             existing.status,
             SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled

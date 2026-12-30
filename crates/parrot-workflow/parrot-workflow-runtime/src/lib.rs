@@ -706,10 +706,12 @@ impl NodeExecutor for SubflowNode {
         else {
             return Ok(ResolutionProof::Pending);
         };
+        record
+            .validate_for(operation)
+            .map_err(RuntimeError::InvalidInput)?;
         if record.parent_run_id != ctx.run_id
             || record.parent_node_id != ctx.node_id
             || record.parent_budget_version != ctx.state.version
-            || record.child_run_id != operation
         {
             return Err(RuntimeError::InvalidInput("wrong child receipt".into()));
         }
@@ -956,9 +958,11 @@ impl SubflowNode {
         context: &NodeContext,
         child_run_id: String,
     ) -> Result<NodeOutcome, NodeError> {
+        relationship
+            .validate_for(&child_run_id)
+            .map_err(NodeError::NonRetryable)?;
         if relationship.parent_run_id != context.run_id
             || relationship.parent_node_id != context.node_id
-            || relationship.child_run_id != child_run_id
             || relationship.parent_budget_version != context.state.version
         {
             return Err(NodeError::NonRetryable(
@@ -4294,6 +4298,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.output, OrchestrationValue::text("declared-input"));
+    }
+
+    #[tokio_orchestration::test]
+    async fn subflow_rejects_partial_metering_from_external_store_before_replay() {
+        struct PartialReceipt;
+        #[async_trait]
+        impl SubflowStore for PartialReceipt {
+            async fn get(&self, id: &str) -> Result<Option<SubflowRecord>, String> {
+                Ok(Some(SubflowRecord {
+                    parent_run_id: "run".into(),
+                    parent_node_id: "wait".into(),
+                    parent_budget_version: 0,
+                    child_run_id: id.into(),
+                    status: SubflowStatus::Completed,
+                    result: Some(OrchestrationValue::text("done")),
+                    error: None,
+                    usage: None,
+                    child_steps: Some(1),
+                }))
+            }
+            async fn claim_start(&self, _: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
+                panic!("malformed receipt must not restart the child")
+            }
+            async fn update(&self, _: SubflowRecord) -> Result<(), String> {
+                panic!("malformed receipt must not be overwritten")
+            }
+        }
+        let runtime = WorkflowRuntime::new(
+            wait_event_definition(),
+            workflow_registry(Arc::new(Identity)),
+        )
+        .unwrap();
+        let executor =
+            SubflowNode::new(Arc::new(runtime)).with_relationship_store(Arc::new(PartialReceipt));
+        let spec = node("wait", SUBFLOW, OrchestrationValue::Null);
+        let context = wait_context();
+        assert!(matches!(executor.execute(&spec, context.clone()).await,
+            Err(NodeError::NonRetryable(message)) if message.contains("metering")));
+        assert!(
+            matches!(executor.resolution_proof(&spec, &context, "run/subflow/wait").await,
+            Err(RuntimeError::InvalidInput(message)) if message.contains("metering"))
+        );
     }
 
     #[tokio_orchestration::test]

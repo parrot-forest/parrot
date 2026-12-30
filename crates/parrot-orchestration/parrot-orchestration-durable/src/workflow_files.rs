@@ -883,33 +883,57 @@ impl CompensationStack for FileCompensationStack {
 #[derive(Clone)]
 pub struct FileSubflowStore {
     store: FileStore,
+    scope: Option<DurableNamespace>,
 }
 
 impl FileSubflowStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            scope: None,
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            scope: Some(namespace.clone()),
         }
+    }
+
+    fn check_record(&self, id: &str, record: &SubflowRecord) -> Result<(), String> {
+        record.validate_for(id)?;
+        if let Some(scope) = &self.scope {
+            scope
+                .check_run_scope(&DurableNamespace {
+                    run_id: record.parent_run_id.clone(),
+                    ..scope.clone()
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
 #[async_trait]
 impl SubflowStore for FileSubflowStore {
-    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
-        if record.status != SubflowStatus::Running
-            || record.result.is_some()
-            || record.error.is_some()
-            || record.usage.is_some()
-            || record.child_steps.is_some()
-        {
-            return Err("invalid initial subflow state".into());
+    fn validate_parent(&self, ctx: &parrot_orchestration_core::NodeContext) -> Result<(), String> {
+        if let Some(scope) = &self.scope {
+            scope
+                .check_run_scope(&DurableNamespace::new(
+                    &ctx.application_id,
+                    &ctx.runtime_id,
+                    &ctx.tenant_id,
+                    &ctx.run_id,
+                ))
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {
+        record.validate_start()?;
+        self.check_record(&record.child_run_id, &record)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -927,12 +951,8 @@ impl SubflowStore for FileSubflowStore {
             .await
             .map_err(|error| error.to_string())?
         {
-            if existing.parent_budget_version != record.parent_budget_version
-                || existing.parent_run_id != record.parent_run_id
-                || existing.parent_node_id != record.parent_node_id
-            {
-                return Err("subflow parent identity conflict".into());
-            }
+            self.check_record(&record.child_run_id, &existing)?;
+            existing.check_binding(&record)?;
             return Ok((existing, false));
         }
         self.store
@@ -943,6 +963,7 @@ impl SubflowStore for FileSubflowStore {
     }
 
     async fn update(&self, record: SubflowRecord) -> Result<(), String> {
+        self.check_record(&record.child_run_id, &record)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -960,12 +981,8 @@ impl SubflowStore for FileSubflowStore {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "subflow child run not admitted".to_owned())?;
-        if existing.parent_budget_version != record.parent_budget_version
-            || existing.parent_run_id != record.parent_run_id
-            || existing.parent_node_id != record.parent_node_id
-        {
-            return Err("subflow parent identity conflict".into());
-        }
+        self.check_record(&record.child_run_id, &existing)?;
+        existing.check_binding(&record)?;
         if matches!(
             existing.status,
             SubflowStatus::Completed | SubflowStatus::Failed | SubflowStatus::Cancelled
@@ -982,9 +999,163 @@ impl SubflowStore for FileSubflowStore {
     }
 
     async fn get(&self, child_run_id: &str) -> Result<Option<SubflowRecord>, String> {
-        self.store
+        let record = self
+            .store
             .read(&self.store.path("subflows", child_run_id))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(saved) = &record {
+            self.check_record(child_run_id, saved)?;
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod subflow_contract {
+    use super::*;
+    use parrot_orchestration_core::{NodeContext, OrchestrationValue, ResourceCost, RunState};
+    use parrot_workflow_core::{MemorySubflowStore, SubflowStatus};
+
+    fn running() -> SubflowRecord {
+        SubflowRecord {
+            parent_run_id: "parent".into(),
+            parent_node_id: "node".into(),
+            parent_budget_version: 1,
+            child_run_id: "child".into(),
+            status: SubflowStatus::Running,
+            result: None,
+            error: None,
+            usage: None,
+            child_steps: None,
+        }
+    }
+
+    async fn check_receipts(store: &dyn SubflowStore) {
+        use SubflowStatus::*;
+        let initial = running();
+        store.claim_start(initial.clone()).await.unwrap();
+        for (status, result, error, usage, child_steps) in [
+            (Completed, None, None, None, None),
+            (
+                Completed,
+                Some(OrchestrationValue::Null),
+                Some("error"),
+                None,
+                None,
+            ),
+            (
+                Completed,
+                Some(OrchestrationValue::Null),
+                None,
+                None,
+                Some(2),
+            ),
+            (Running, None, None, Some(ResourceCost::default()), None),
+            (Failed, None, Some(" "), None, None),
+            (
+                Failed,
+                None,
+                Some("failed"),
+                Some(ResourceCost::default()),
+                Some(0),
+            ),
+            (Cancelled, None, Some("stopped"), None, Some(1)),
+            (
+                Cancelled,
+                None,
+                Some("stopped"),
+                Some(ResourceCost {
+                    bytes: 1,
+                    ..Default::default()
+                }),
+                Some(0),
+            ),
+        ] {
+            let invalid = SubflowRecord {
+                status,
+                result,
+                error: error.map(str::to_owned),
+                usage,
+                child_steps,
+                ..initial.clone()
+            };
+            assert!(store.update(invalid.clone()).await.is_err(), "{invalid:?}");
+            assert_eq!(store.get("child").await.unwrap().as_ref(), Some(&initial));
+        }
+        let legacy = SubflowRecord {
+            status: Completed,
+            result: Some(OrchestrationValue::Null),
+            usage: Some(ResourceCost::default()),
+            ..initial.clone()
+        };
+        store.update(legacy.clone()).await.unwrap();
+        assert_eq!(store.claim_start(initial).await.unwrap(), (legacy, false));
+    }
+
+    #[tokio::test]
+    async fn memory_rejects_inconsistent_terminal_fields() {
+        check_receipts(&MemorySubflowStore::default()).await;
+    }
+
+    #[tokio::test]
+    async fn files_reject_inconsistent_terminal_fields() {
+        let root = tempfile::tempdir().unwrap();
+        check_receipts(&FileSubflowStore::new(root.path())).await;
+    }
+
+    #[tokio::test]
+    async fn scoped_file_parent_must_match_on_every_axis() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = DurableNamespace::new("app", "rt", "tenant", "parent");
+        let store = FileSubflowStore::new_scoped(root.path(), &scope);
+        let ctx = NodeContext {
+            application_id: "app".into(),
+            runtime_id: "rt".into(),
+            tenant_id: "tenant".into(),
+            run_id: "parent".into(),
+            node_id: "node".into(),
+            step_id: "step".into(),
+            input: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            flow_version: 1,
+            attempt: 1,
+            trace: Default::default(),
+            capabilities: Default::default(),
+            metadata: Default::default(),
+            budget: Default::default(),
+            deadline_unix_ms: None,
+        };
+        store.validate_parent(&ctx).unwrap();
+        for axis in 0..4 {
+            let mut other = ctx.clone();
+            [
+                &mut other.application_id,
+                &mut other.runtime_id,
+                &mut other.tenant_id,
+                &mut other.run_id,
+            ][axis]
+                .push('2');
+            assert!(store.validate_parent(&other).is_err(), "axis {axis}");
+        }
+        let mut other = running();
+        other.parent_run_id = "other".into();
+        assert!(store.claim_start(other).await.is_err());
+        assert!(store.claim_start(running()).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn reopened_record_must_belong_to_the_requested_child() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileSubflowStore::new(root.path());
+        store.claim_start(running()).await.unwrap();
+        let path = store.store.path("subflows", "child");
+        let mut wrong = running();
+        wrong.child_run_id = "other".into();
+        store.store.write(&path, &wrong).await.unwrap();
+        let reopened = FileSubflowStore::new(root.path());
+        assert!(reopened.get("child").await.is_err());
+        assert!(reopened.claim_start(running()).await.is_err());
+        assert!(reopened.update(running()).await.is_err());
     }
 }

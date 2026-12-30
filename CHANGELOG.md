@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Subflow stores and replay now reject mismatched child identities, incomplete
+  terminal records and inconsistent metering. Scoped file stores check the
+  parent namespace. Older completed records without step counts remain readable.
 - Memory, file and PostgreSQL compensation stores reject changes to the
   original cause, earlier attempts, impossible failure histories and conflicting
   terminal writes. Replaying a terminal projection preserves its first timestamp.

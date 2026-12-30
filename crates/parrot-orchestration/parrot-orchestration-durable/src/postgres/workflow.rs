@@ -585,39 +585,15 @@ impl PostgresWorkflowStore {
         child: &SubflowRecord,
         receipt: Option<&WorkflowReceipt>,
     ) -> Result<(), String> {
-        if child.parent_run_id != self.store.namespace().run_id
-            || id != child.child_run_id
-            || child.parent_node_id.trim().is_empty()
-        {
+        child.validate_for(id)?;
+        if child.parent_run_id != self.store.namespace().run_id {
             return Err("invalid subflow scope".into());
         }
         let valid = match child.status {
-            SubflowStatus::Running => {
-                child.error.is_none()
-                    && child.result.is_none()
-                    && child.usage.is_none()
-                    && child.child_steps.is_none()
-                    && receipt.is_none()
-            }
-            SubflowStatus::Completed => {
-                child.result.is_some()
-                    && child.error.is_none()
-                    && (child.child_steps.is_none() || child.usage.is_some())
-            }
-            SubflowStatus::Failed | SubflowStatus::Cancelled => {
-                child.error.as_ref().is_some_and(|s| !s.trim().is_empty())
-                    && child.result.is_none()
-                    && child.usage.is_some() == child.child_steps.is_some()
-                    && (child.child_steps != Some(0)
-                        || (child.status == SubflowStatus::Cancelled
-                            && child.usage
-                                == Some(parrot_orchestration_core::ResourceCost::default())))
-            }
+            SubflowStatus::Running => receipt.is_none(),
+            _ => matches!(receipt, Some(WorkflowReceipt::Subflow(stored)) if stored == child),
         };
-        if !valid
-            || (child.status != SubflowStatus::Running
-                && !matches!(receipt,Some(WorkflowReceipt::Subflow(stored)) if stored==child))
-        {
+        if !valid {
             return Err("invalid subflow record or completion receipt".into());
         }
         Ok(())
@@ -713,13 +689,7 @@ impl PostgresWorkflowStore {
 }
 
 fn same_parent(a: &SubflowRecord, b: &SubflowRecord) -> Result<(), String> {
-    if a.parent_node_id != b.parent_node_id
-        || a.parent_run_id != b.parent_run_id
-        || a.parent_budget_version != b.parent_budget_version
-    {
-        return Err("subflow parent identity conflict".into());
-    }
-    Ok(())
+    a.check_binding(b)
 }
 
 #[async_trait]
