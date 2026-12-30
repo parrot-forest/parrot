@@ -736,6 +736,63 @@ async fn postgres_key_only_idempotency_cannot_override_a_token_claim() {
 }
 
 #[tokio::test]
+async fn unrelated_claim_preserves_expired_fence_across_backends() {
+    use parrot_orchestration_durable::FileIdempotencyStore;
+    use parrot_orchestration_runtime::MemoryIdempotencyStore;
+
+    async fn exercise(store: &dyn IdempotencyStore) {
+        let key = "expired-order";
+        let original = store.claim_lease(key).await.unwrap().unwrap();
+        let old = store.renew_lease(&original, 200).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let other = store
+            .claim_lease("independent-order")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.put(key.into(), run_result()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            store.release(key).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            store.release_lease(&old).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(store.get(key).await.unwrap().is_none());
+        let (a, b) = tokio::join!(store.claim_lease(key), store.claim_lease(key));
+        let current = match (a.unwrap(), b.unwrap()) {
+            (Some(lease), None) | (None, Some(lease)) => lease,
+            other => panic!("expected one new owner, got {other:?}"),
+        };
+        assert_ne!(current.token, old.token);
+        assert!(matches!(
+            store.put_lease(&old, run_result()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            store.renew_lease(&old, 60_000).await,
+            Err(DurableError::Fenced)
+        ));
+        store.put_lease(&current, run_result()).await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), Some(run_result()));
+        assert!(store.claim_lease(key).await.unwrap().is_none());
+        store.release_lease(&other).await.unwrap();
+    }
+
+    exercise(&MemoryIdempotencyStore::default()).await;
+    let root = tempfile::tempdir().unwrap();
+    exercise(&FileIdempotencyStore::new(root.path())).await;
+    if let Some(db) = store().await {
+        exercise(&db).await;
+        println!("PostgreSQL expired claim and takeover verified");
+    }
+}
+
+#[tokio::test]
 async fn postgres_blocked_idempotency_operations_recheck_expiry() {
     let Some(store) = store().await else { return };
     for key in ["put", "renew", "release"] {

@@ -1118,11 +1118,15 @@ impl IdempotencyLease {
     }
 }
 
+/// In-process results and claims. An expired claim stays fenced until the
+/// same key is reclaimed. Size the store for distinct unfinished keys as
+/// well as completed results, or use a durable backend for long-lived runs.
 #[derive(Clone)]
 pub struct MemoryIdempotencyStore {
     entries: Arc<RwLock<HashMap<String, RunResult>>>,
     claims: Arc<RwLock<BTreeMap<String, IdempotencyLease>>>,
     lease_ttl_ms: u64,
+    max_keys: Option<usize>,
 }
 
 impl Default for MemoryIdempotencyStore {
@@ -1131,11 +1135,35 @@ impl Default for MemoryIdempotencyStore {
             entries: Arc::new(RwLock::new(HashMap::new())),
             claims: Arc::new(RwLock::new(BTreeMap::new())),
             lease_ttl_ms: 60_000,
+            max_keys: None,
         }
     }
 }
 
 impl MemoryIdempotencyStore {
+    /// Limit the total distinct keys shared by this store and its clones.
+    /// Live claims, expired claims and committed results each use one slot.
+    /// At capacity, new keys return a store error. Existing keys can still
+    /// be recovered and committed. Zero disables new admissions.
+    pub fn bounded(max_keys: usize) -> Self {
+        Self {
+            max_keys: Some(max_keys),
+            ..Self::default()
+        }
+    }
+
+    fn admit_new_key(&self, results: usize, claims: usize) -> Result<(), DurableError> {
+        if self
+            .max_keys
+            .is_some_and(|limit| results.saturating_add(claims) >= limit)
+        {
+            return Err(DurableError::Store(
+                "in-memory idempotency key limit reached".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn claim_idempotency(
         &self,
         key: &str,
@@ -1144,13 +1172,17 @@ impl MemoryIdempotencyStore {
         // Match put_lease's lock order. A claim queued behind a commit must
         // observe its result before allocating another fencing token.
         let mut claims = self.claims.write().await;
-        if self.entries.read().await.contains_key(key) {
+        let entries = self.entries.read().await;
+        if entries.contains_key(key) {
             return Ok(None);
         }
         let now = now_unix_ms();
-        claims.retain(|_, lease| lease.expires_unix_ms > now);
-        if claims.contains_key(key) {
-            return Ok(None);
+        // Absence permits direct legacy writes. Never erase another key's
+        // expired fence as a side effect of claiming this one.
+        match claims.get(key) {
+            Some(lease) if lease.expires_unix_ms > now => return Ok(None),
+            Some(_) => {}
+            None => self.admit_new_key(entries.len(), claims.len())?,
         }
         static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
         let prefix = if legacy { "legacy:" } else { "" };
@@ -1193,6 +1225,9 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                 return Err(DurableError::Conflict);
             }
         } else {
+            if !claims.contains_key(&key) {
+                self.admit_new_key(entries.len(), claims.len())?;
+            }
             entries.insert(key.clone(), result);
         }
         claims.remove(&key);
@@ -13471,6 +13506,152 @@ mod tests {
             store.renew_lease(&stale, 120_000).await,
             Err(DurableError::Fenced)
         ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_bounded_preserves_existing_keys_at_capacity() {
+        let store = MemoryIdempotencyStore::bounded(2);
+        let current = store.claim_lease("a").await.unwrap().unwrap();
+        assert!(store.claim("b").await.unwrap());
+        let peer = store.clone();
+        let result = RunResult {
+            run_id: "confirmed".into(),
+            output: OrchestrationValue::Null,
+            state: RunState::new(OrchestrationValue::Null),
+            steps: 1,
+            events: vec![],
+        };
+        assert!(matches!(
+            peer.put("c".into(), result.clone()).await,
+            Err(DurableError::Store(_))
+        ));
+        peer.put("b".into(), result.clone()).await.unwrap();
+        assert!(matches!(peer.claim("c").await, Err(DurableError::Store(_))));
+        store
+            .claims
+            .write()
+            .await
+            .get_mut("a")
+            .unwrap()
+            .expires_unix_ms = 0;
+        assert!(matches!(
+            peer.claim_lease("c").await,
+            Err(DurableError::Store(_))
+        ));
+        let owner = peer.claim_lease("a").await.unwrap().unwrap();
+        assert_ne!(owner.token, current.token);
+        assert!(matches!(
+            store.put_lease(&current, result.clone()).await,
+            Err(DurableError::Fenced)
+        ));
+        peer.put_lease(&owner, result.clone()).await.unwrap();
+        store.put("a".into(), result.clone()).await.unwrap();
+        assert_eq!(store.get("b").await.unwrap(), Some(result));
+        assert!(peer.claim_lease("a").await.unwrap().is_none());
+        assert!(matches!(
+            store.claim("c").await,
+            Err(DurableError::Store(_))
+        ));
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_bounded_admission_is_atomic_and_release_frees_slot() {
+        assert!(matches!(
+            MemoryIdempotencyStore::bounded(0).claim("a").await,
+            Err(DurableError::Store(_))
+        ));
+        let store = MemoryIdempotencyStore::bounded(1);
+        let peer = store.clone();
+        let guard = store.claims.write().await;
+        let mut a = Box::pin(store.claim_lease("a"));
+        let mut b = Box::pin(peer.claim_lease("b"));
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(guard);
+        let owner = a.await.unwrap().unwrap();
+        assert!(matches!(b.await, Err(DurableError::Store(_))));
+        store.release_lease(&owner).await.unwrap();
+        assert!(peer.claim("b").await.unwrap());
+        peer.release("b").await.unwrap();
+        assert!(store.claim("c").await.unwrap());
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_unrelated_claim_cannot_enable_a_late_put() {
+        for legacy in [false, true] {
+            let store = MemoryIdempotencyStore::default();
+            if legacy {
+                assert!(store.claim("order").await.unwrap());
+            } else {
+                store.claim_lease("order").await.unwrap().unwrap();
+            }
+            store
+                .claims
+                .write()
+                .await
+                .get_mut("order")
+                .unwrap()
+                .expires_unix_ms = 0;
+            let result = RunResult {
+                run_id: "order".into(),
+                output: OrchestrationValue::Null,
+                state: RunState::new(OrchestrationValue::Null),
+                steps: 1,
+                events: vec![],
+            };
+            assert!(matches!(
+                store.put("order".into(), result.clone()).await,
+                Err(DurableError::Fenced)
+            ));
+            let peer = store.clone();
+            let unrelated = peer.claim_lease("other").await.unwrap().unwrap();
+            assert!(matches!(
+                store.put("order".into(), result.clone()).await,
+                Err(DurableError::Fenced)
+            ));
+            assert!(store.get("order").await.unwrap().is_none());
+            let replacement = peer.claim_lease("order").await.unwrap().unwrap();
+            peer.put_lease(&replacement, result.clone()).await.unwrap();
+            assert_eq!(store.get("order").await.unwrap(), Some(result));
+            peer.release_lease(&unrelated).await.unwrap();
+            assert!(store.claims.read().await.is_empty());
+        }
+    }
+
+    #[tokio_orchestration::test]
+    async fn memory_idempotency_unrelated_claim_preserves_expired_owner_fence() {
+        let store = MemoryIdempotencyStore::default();
+        let expired = store.claim_lease("order").await.unwrap().unwrap();
+        store
+            .claims
+            .write()
+            .await
+            .get_mut("order")
+            .unwrap()
+            .expires_unix_ms = 0;
+        assert!(store.claim("other").await.unwrap());
+        assert!(matches!(
+            store.release("order").await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            store.release_lease(&expired).await,
+            Err(DurableError::Fenced)
+        ));
+        let (a, b) = futures::join!(store.claim_lease("order"), store.claim_lease("order"));
+        let winners = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1);
+        assert_ne!(winners[0].token, expired.token);
+        assert!(matches!(
+            store.renew_lease(&expired, 60_000).await,
+            Err(DurableError::Fenced)
+        ));
+        store.release_lease(&winners[0]).await.unwrap();
+        store.release("other").await.unwrap();
+        assert!(store.claims.read().await.is_empty());
     }
 
     #[tokio_orchestration::test]
