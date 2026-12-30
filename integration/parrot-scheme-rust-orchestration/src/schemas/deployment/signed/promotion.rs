@@ -1,6 +1,8 @@
 //! Independent processes controlled by tools/orchestration_schema_failover.py.
 use super::*;
 
+mod approval;
+
 type Bootstrap = (String, [u8; 32], [u8; 32], [u8; 32]);
 
 async fn run_price_node(registry: SchemaRegistry, application: &str) {
@@ -47,6 +49,11 @@ async fn deploy(case: &str) -> Bootstrap {
     let first = install(&store, original, &key, &snapshot, REVISION)
         .await
         .unwrap();
+    let (_, registry) = store
+        .restore(original, SchemeSchema::compile_descriptor)
+        .await
+        .unwrap();
+    approval::prepare(&db, registry).await;
     let mut current = original;
     if case != "active" {
         store.revise_authority(1, None).await.unwrap();
@@ -130,6 +137,7 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
     let rebuilt = registry.deployment_snapshot(SCOPE, REVISION).unwrap();
     assert_eq!(rebuilt.digest(), digest);
     store.require_current(trust, &current).await.unwrap();
+    approval::resume(&store, trust, &current, registry.clone()).await;
     run_price_node(registry.clone(), &current.application).await;
     store.require_current(trust, &current).await.unwrap();
     exercise(registry, rebuilt.as_bytes()).await;

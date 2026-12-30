@@ -13,6 +13,14 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.p
 class SchemaRecoveryTests(unittest.TestCase):
     backend = "SCHEMA_BACKEND linux promoted unix reader"
     vm = "SCHEMA_VM validated 5 6"
+    waiting = "SCHEMA_APPROVAL waiting 3"
+    completed = "SCHEMA_APPROVAL completed 3 7 7 8 1"
+    pending = dict(application="app", runtime="consumer", tenant="tenant-a",
+                   run="pending-invoice", task="approve-price", kind="approval",
+                   resumable=True, waiting=True, terminal=False, completed=False,
+                   version=3, receipt="receipt", checkpoint="before")
+    finished = dict(pending, waiting=False, terminal=True, completed=True, version=7,
+                    checkpoint="after")
     summary = "test result: ok. 1 passed; 0 failed; 0 ignored"
 
     def recover(self, case, markers, code=0):
@@ -25,15 +33,49 @@ class SchemaRecoveryTests(unittest.TestCase):
 
     def test_remote_success_requires_correct_vm_response(self):
         for case in ("active", "rotated"):
-            self.assertEqual(self.recover(case, [self.backend, self.vm]), "linux")
+            worker, markers = self.recover(case, [self.backend, self.vm, self.completed])
+            self.assertEqual(worker, "linux")
+            controller.verify_approval(self.pending, self.finished, case, markers)
             for extra in ([], [self.vm, self.vm], ["SCHEMA_VM validated 5 7"]):
                 with self.subTest(case=case, extra=extra), self.assertRaises(RuntimeError):
                     self.recover(case, [self.backend, *extra])
 
     def test_revocation_must_prevent_execution(self):
-        self.assertEqual(self.recover("revoked", [self.backend]), "linux")
+        self.assertEqual(self.recover("revoked", [self.backend]), ("linux", []))
+        controller.verify_approval(self.pending, self.pending, "revoked", [])
         with self.assertRaises(RuntimeError):
             self.recover("revoked", [self.backend, self.vm])
+
+    def test_waiting_approval_is_bound_to_the_run_and_receipt(self):
+        controller.verify_pending(self.pending, "app", [self.waiting])
+        for change in (dict(tenant="other"), dict(run="other"), dict(task="other"),
+                       dict(receipt=None), dict(version=4), dict(resumable=False),
+                       dict(terminal=True), dict(waiting=False), dict(completed=None)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controller.verify_pending(dict(self.pending, **change), "app", [self.waiting])
+
+    def test_recovery_checks_versions_output_and_call_count(self):
+        for markers in ([], [self.completed] * 2, ["SCHEMA_APPROVAL completed 2 7 7 8 1"],
+                        ["SCHEMA_APPROVAL completed 3 8 7 8 1"], ["SCHEMA_APPROVAL completed 3 7 7 9 1"],
+                        ["SCHEMA_APPROVAL completed 3 7 7 8 2"]):
+            with self.subTest(markers=markers), self.assertRaises(RuntimeError):
+                _, reported = self.recover("active", [self.backend, self.vm, *markers])
+                controller.verify_approval(self.pending, self.finished, "active", reported)
+
+    def test_recovery_requires_terminal_progress_and_unchanged_receipt(self):
+        for change in (dict(receipt="other"), dict(run="other"), dict(waiting=True),
+                       dict(terminal=False), dict(completed=False), dict(checkpoint="before"),
+                       dict(version=3)):
+            after = dict(self.finished, **change)
+            markers = [f"SCHEMA_APPROVAL completed 3 {after['version']} 7 8 1"]
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controller.verify_approval(self.pending, after, "rotated", markers)
+
+    def test_revocation_prevents_writes_and_approval_output(self):
+        for state, markers in ((self.pending, [self.completed]), (self.finished, []),
+                               (dict(self.pending, receipt="other"), [])):
+            with self.subTest(state=state, markers=markers), self.assertRaises(RuntimeError):
+                controller.verify_approval(self.pending, state, "revoked", markers)
 
     def test_rejects_conflicting_backend_or_phase_and_process_failure(self):
         for markers in ([], [self.backend, self.backend],

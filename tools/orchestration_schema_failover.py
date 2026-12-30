@@ -23,6 +23,41 @@ STATE = """select jsonb_build_array(a.application_id, a.runtime_id, a.tenant_id,
     from orchestration_schema_authorities a full join orchestration_schema_deployments d
     using(application_id,runtime_id,tenant_id,scope)"""
 CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3)}
+APPROVAL_URL = "PARROT_APPROVAL_DATABASE_URL"
+APPROVAL = """select jsonb_build_object(
+    'application',r.application_id,'runtime',r.runtime_id,'tenant',r.tenant_id,'run',r.run_id,
+    'version',r.checkpoint_version,'completed',r.checkpoint->'completed',
+    'waiting',r.checkpoint->'status' ? 'Waiting',
+    'terminal',r.checkpoint->>'status' = 'Completed',
+    'checkpoint',encode(sha256(convert_to(r.checkpoint::text,'UTF8')),'hex'),
+    'receipt',encode(sha256(convert_to(to_jsonb(w)::text,'UTF8')),'hex'),
+    'task',w.object_id,'kind',w.kind,'resumable',w.resumable)
+    from orchestration_runs r full join orchestration_workflow_receipts w
+    using(application_id,runtime_id,tenant_id,run_id)"""
+
+
+def verify_pending(before, app, markers):
+    if ([before[k] for k in ("application", "runtime", "tenant", "run", "task", "kind")] !=
+            [app, "consumer", "tenant-a", "pending-invoice", "approve-price", "approval"]
+            or before["waiting"] is not True or before["completed"] is not False
+            or before["terminal"] is not False or before["resumable"] is not True
+            or before["version"] < 1 or not before["receipt"] or not before["checkpoint"]
+            or markers != [f"SCHEMA_APPROVAL waiting {before['version']}"]):
+        raise RuntimeError("missing approved waiting run")
+
+
+def verify_approval(before, after, case, markers):
+    if case == "revoked":
+        if before != after or markers:
+            raise RuntimeError("revoked recovery changed the pending run")
+        return
+    expected = f"SCHEMA_APPROVAL completed {before['version']} {after['version']} 7 8 1"
+    if (markers != [expected] or after["completed"] is not True or after["waiting"] is not False
+          or after["terminal"] is not True or after["version"] <= before["version"]
+          or not after["checkpoint"] or after["checkpoint"] == before["checkpoint"]
+          or any(after[k] != v for k, v in before.items()
+                 if k not in ("version", "completed", "waiting", "terminal", "checkpoint"))):
+        raise RuntimeError("missing terminal checkpoint or changed approval")
 
 
 @contextmanager
@@ -45,6 +80,7 @@ def recovery_command(args, link, case, test):
                "--mount", f"type=bind,source={link},target=/db,readonly",
                "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
                "-e", f"{URL}=postgresql://schema_reader@localhost:55434/postgres?host=%2Fdb",
+               "-e", f"{APPROVAL_URL}=postgresql://workflow_resumer@localhost:55434/postgres?host=%2Fdb",
                "-e", "PARROT_SCHEMA_PHASE=recover", "-e", f"PARROT_SCHEMA_CASE={case}",
                "--entrypoint", "python3", args.image, "-B", "-c", check, args.worker_sha256, *test)
 
@@ -67,9 +103,10 @@ def participant(args, db, case, phase, bootstrap=None, link=None):
     lines = result.stdout.splitlines()
     if [line for line in lines if line.startswith("SCHEMA_PHASE ")] != [marker]:
         raise RuntimeError("unexpected schema phase")
+    approval = [line for line in lines if line.startswith("SCHEMA_APPROVAL ")]
     if phase == "deploy":
         line, = (s for s in result.stdout.splitlines() if s.startswith("SCHEMA_BOOTSTRAP "))
-        return json.loads(line.split(" ", 1)[1])
+        return json.loads(line.split(" ", 1)[1]), approval
     worker_os = "linux" if link else {"Darwin": "macos", "Linux": "linux"}[platform.system()]
     backend = f"SCHEMA_BACKEND {worker_os} promoted unix reader"
     if [line for line in lines if line.startswith("SCHEMA_BACKEND ")] != [backend]:
@@ -77,7 +114,7 @@ def participant(args, db, case, phase, bootstrap=None, link=None):
     expected = [] if case == "revoked" else ["SCHEMA_VM validated 5 6"]
     if [line for line in lines if line.startswith("SCHEMA_VM ")] != expected:
         raise RuntimeError("unexpected Scheme execution after promotion")
-    return worker_os
+    return worker_os, approval
 
 
 def cycle(args, case):
@@ -89,14 +126,31 @@ def cycle(args, case):
         with instance(db, "primary", 55433) as primary, database(args, db) as (promote, link):
             if sql(db, 55433, "show synchronous_commit") != "remote_apply":
                 raise RuntimeError("synchronous replay is required")
-            bootstrap = participant(args, db, case, "deploy")
+            bootstrap, waiting = participant(args, db, case, "deploy")
             sql(db, 55433, "create role schema_reader login")
             sql(db, 55433, "grant select on orchestration_schema_authorities, "
                            "orchestration_schema_deployments to schema_reader")
+            sql(db, 55433, "create role workflow_resumer login")
+            sql(db, 55433, """grant select on orchestration_workflow_records,
+                orchestration_workflow_receipts, orchestration_run_commands, orchestration_production,
+                orchestration_event_retention, orchestration_operation_receipts,
+                orchestration_runs, orchestration_application_wakes, orchestration_leases
+                to workflow_resumer""")
+            sql(db, 55433, "grant select,insert on orchestration_events, orchestration_feed, "
+                           "orchestration_feed_heads to workflow_resumer")
+            sql(db, 55433, "grant update(last_sequence) on orchestration_feed_heads to workflow_resumer")
+            sql(db, 55433, "grant insert,update on orchestration_runs to workflow_resumer")
+            sql(db, 55433, "grant update(expires_unix_ms) on orchestration_leases to workflow_resumer")
+            sql(db, 55433, "grant delete on orchestration_application_wakes to workflow_resumer")
             app, previous, current, digest = bootstrap
             if (previous != current) != (case == "rotated"):
                 raise RuntimeError("unexpected issuer transition")
             before = sql(db, 55433, STATE)
+            pending = sql(db, 55433, APPROVAL)
+            original = json.loads(pending)
+            verify_pending(original, app, waiting)
+            if sql(db, 55434, APPROVAL) != pending:
+                raise RuntimeError("standby missing approval")
             expected = [app, "consumer", "tenant-a", "billing/tenant-a", *CASES[case],
                         21, bytes(digest).hex(), bytes(digest).hex()]
             if json.loads(before)[:-1] != expected or sql(db, 55434, STATE) != before:
@@ -108,12 +162,20 @@ def cycle(args, case):
             connect(db, 55434)
             if sql(db, 55434, "select pg_is_in_recovery()") != "f" or sql(db, 55434, STATE) != before:
                 raise RuntimeError("promotion changed the registry")
-            reader = {**db, URL: db[URL].replace("fixture@", "schema_reader@")}
-            worker = participant(args, reader, case, "recover", bootstrap, link)
+            if sql(db, 55434, APPROVAL) != pending:
+                raise RuntimeError("promotion changed approval")
+            reader = {**db, URL: db[URL].replace("fixture@", "schema_reader@"),
+                      APPROVAL_URL: db[URL].replace("fixture@", "workflow_resumer@")}
+            worker, markers = participant(args, reader, case, "recover", bootstrap, link)
+            final = json.loads(sql(db, 55434, APPROVAL))
+            verify_approval(original, final, case, markers)
             if sql(db, 55434, STATE) != before:
                 raise RuntimeError("read-only recovery modified the registry")
             return dict(case=case, postgres=sql(db, 55434, "show server_version"),
                         worker_os=worker, remote_worker=bool(link), role="schema_reader",
+                        checkpoint_before=original["version"], checkpoint_after=final["version"],
+                        approval_completed=final["completed"], receipt=final["receipt"],
+                        approval_results=markers, approval_role="workflow_resumer" if markers else None,
                         vm_results=[] if case == "revoked" else [6],
                         outcome="fenced" if case == "revoked" else "restored",
                         epoch=CASES[case][0], digest=bytes(digest).hex(), old_primary_stopped=True)
