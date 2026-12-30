@@ -1083,13 +1083,26 @@ jobs:
           read -r mode type oid path < <(git ls-tree HEAD -- docs)
           [[ "$mode" == 160000 && "$type" == commit && "$oid" =~ ^[0-9a-f]{40}$ ]]
           printf 'revision=%s\n' "$oid" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - name: Check out the pinned documentation
+        id: docs_checkout
+        uses: actions/checkout@v4
         with:
           repository: zshuo336/parrot_docs
           ref: ${{ steps.docs.outputs.revision }}
           token: ${{ secrets.PARROT_DOCS_READ_TOKEN || github.token }}
           path: docs
           persist-credentials: false
+      - name: Explain a failed documentation checkout
+        if: failure() && steps.docs_checkout.outcome == 'failure'
+        env:
+          HAS_DOCS_TOKEN: ${{ secrets.PARROT_DOCS_READ_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_DOCS_TOKEN" != true ]]; then
+            echo "::error title=Pinned documentation unavailable::PARROT_DOCS_READ_TOKEN is unavailable to this job. The default workflow token cannot read another private repository."
+          else
+            echo "::error title=Pinned documentation unavailable::Check read access to the documentation repository and availability of the pinned commit."
+          fi
+          exit 1
       - name: Validate pinned progress and evidence without logging private content
         env:
           EXPECTED_DOCS: ${{ steps.docs.outputs.revision }}
@@ -1659,7 +1672,7 @@ jobs:
       - name: Feature-disabled artifact rejection
         run: cargo test --locked -p parrot-app --features host --test wasm_assembly --test wasm_policy --test dylib_assembly
       - name: Node ownership, artifact limits, and real mTLS TCP/QUIC Wasm/native Admin
-        run: cargo test --locked -p parrot-node --features wasm,dylib --test wasm_actor_tests --test admin_v2_executor --test admin_ownership --test artifact_channel --test wasm_admin --test wasm_policy --test native_admin --test native_ownership --test native_runtime --test native_configuration
+        run: python3 -B scripts/ci_cargo_test.py --locked -p parrot-node --features wasm,dylib --test wasm_actor_tests --test admin_v2_executor --test admin_ownership --test artifact_channel --test wasm_admin --test wasm_policy --test native_admin --test native_ownership --test native_runtime --test native_configuration --no-fail-fast
       - name: Application capture, cross-node replay and OTLP export
         run: cargo test --locked -p parrot-app --features host --test app_trace_cli --test remote_trace_export --test replay_cli --test replay_contracts --test replay_runtime --test replay_unwind_contracts
       - name: Authenticated replay of a Python TCP capture
