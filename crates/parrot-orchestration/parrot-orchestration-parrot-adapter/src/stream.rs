@@ -153,7 +153,7 @@ impl ActorStreamServer {
     {
         let (id, sequence, request) = match command {
             ActorStreamCommand::Open { nonce, request } => {
-                let limit = CallDeadline::stream_open(&request, self.max_lifetime);
+                let limit = CallDeadline::for_request(&request, self.max_lifetime);
                 (
                     ActorStreamId::new(&request, nonce),
                     0,

@@ -23,6 +23,8 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::Notify;
+#[path = "remote/attempt.rs"]
+mod attempt;
 
 struct Gateway(parrot_remote::RemoteGatewayImpl);
 impl parrot::system::RemoteGateway for Gateway {
@@ -36,6 +38,7 @@ impl parrot::system::RemoteGateway for Gateway {
 
 #[derive(Clone)]
 struct Service {
+    attempts: Option<attempt::Endpoint>,
     calls: Arc<AtomicUsize>,
     polls: Arc<AtomicUsize>,
     streams: ActorStreamServer,
@@ -50,6 +53,7 @@ impl std::fmt::Debug for Service {
 impl Service {
     fn new(calls: Arc<AtomicUsize>, polls: Arc<AtomicUsize>) -> Self {
         Self {
+            attempts: None,
             calls,
             polls,
             streams: ActorStreamServer::new(std::num::NonZeroUsize::MIN, Duration::from_secs(2)),
@@ -106,6 +110,9 @@ impl LocalLookup for Service {
 impl ActorRef for Service {
     fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(endpoint) = &self.attempts {
+                return endpoint.respond(message).await;
+            }
             if message.is::<ActorStreamCommand>() {
                 let command = *message.downcast::<ActorStreamCommand>().unwrap();
                 let polls = self.polls.clone();

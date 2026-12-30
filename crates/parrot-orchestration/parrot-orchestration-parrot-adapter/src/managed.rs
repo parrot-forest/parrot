@@ -234,7 +234,7 @@ impl ActorRuntimeHandle {
                 .filter(|r| r.path() == path)
                 .ok_or(ActorRuntimeError::Denied)?
                 .clone();
-            adapter.with_delivery_receipt(Arc::new(RemoteDeliveryReceiptProvider::new(remote)))
+            adapter.with_remote_receipt(remote)
         } else {
             adapter
         };
@@ -333,6 +333,10 @@ pub struct ManagedActorNode {
 }
 
 impl ManagedActorNode {
+    pub fn with_confirmed_cancellation(mut self, policy: ActorAttemptPolicy) -> Self {
+        self.adapter = self.adapter.with_confirmed_cancellation(policy);
+        self
+    }
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.adapter = self.adapter.with_timeout(timeout);
         self

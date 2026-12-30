@@ -6,14 +6,14 @@ use parrot_orchestration_parrot_adapter::{
 };
 use std::num::NonZeroUsize;
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
 }
 
-fn open(deadline: u64) -> ActorStreamCommand {
+pub(super) fn open(deadline: u64) -> ActorStreamCommand {
     let (_, ctx) = stream_fixture();
     ActorStreamCommand::Open {
         nonce: [1; 16],

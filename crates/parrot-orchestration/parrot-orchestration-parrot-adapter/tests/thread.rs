@@ -26,6 +26,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[path = "thread/attempt.rs"]
+mod attempt;
 #[path = "thread/budget.rs"]
 mod budget;
 #[path = "thread/managed.rs"]

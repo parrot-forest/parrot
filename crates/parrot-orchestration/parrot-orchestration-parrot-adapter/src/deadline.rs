@@ -59,7 +59,7 @@ impl CallDeadline {
         }
     }
 
-    pub(super) fn stream_open(request: &ActorNodeRequest, lifetime: Duration) -> Self {
+    pub(super) fn for_request(request: &ActorNodeRequest, lifetime: Duration) -> Self {
         let started = Instant::now();
         let now = now_unix_ms();
         let wire = request

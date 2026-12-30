@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod attempt;
+pub use attempt::{
+    ActorAttemptCommand, ActorAttemptId, ActorAttemptPolicy, ActorAttemptReply, ActorAttemptResult,
+    ActorAttemptServer, ActorAttemptStatus, ActorAttemptTicket,
+};
 mod deadline;
 mod managed;
 use deadline::CallDeadline;
@@ -515,11 +520,29 @@ fn is_ambiguous_actor_error(error: &ActorError) -> bool {
     }
 }
 
+#[derive(Clone)]
+enum ReceiptSource {
+    Explicit(Arc<dyn DeliveryReceiptProvider>),
+    #[cfg(feature = "remote")]
+    Remote(Arc<RemoteDeliveryReceiptProvider>),
+}
+
+impl ReceiptSource {
+    fn provider(&self) -> &dyn DeliveryReceiptProvider {
+        match self {
+            Self::Explicit(provider) => provider.as_ref(),
+            #[cfg(feature = "remote")]
+            Self::Remote(provider) => provider.as_ref(),
+        }
+    }
+}
+
 pub struct ActorNodeAdapter {
+    attempt_policy: Option<ActorAttemptPolicy>,
     actor: BoxedActorRef,
     timeout: Option<Duration>,
     mode: ActorCallMode,
-    receipt_provider: Option<Arc<dyn DeliveryReceiptProvider>>,
+    receipt_provider: Option<ReceiptSource>,
     stream_sink: Option<Arc<dyn StreamSink>>,
     incremental: Option<Arc<stream::SinkFactory>>,
     durable: Option<stream::journal::Subscription>,
@@ -529,6 +552,7 @@ pub struct ActorNodeAdapter {
 impl Clone for ActorNodeAdapter {
     fn clone(&self) -> Self {
         Self {
+            attempt_policy: self.attempt_policy.clone(),
             actor: self.actor.clone_boxed(),
             timeout: self.timeout,
             mode: self.mode,
@@ -544,6 +568,7 @@ impl Clone for ActorNodeAdapter {
 impl ActorNodeAdapter {
     pub fn new(actor: BoxedActorRef) -> Self {
         Self {
+            attempt_policy: None,
             actor,
             timeout: None,
             mode: ActorCallMode::Ask,
@@ -603,7 +628,15 @@ impl ActorNodeAdapter {
     }
 
     pub fn with_delivery_receipt(mut self, provider: Arc<dyn DeliveryReceiptProvider>) -> Self {
-        self.receipt_provider = Some(provider);
+        self.receipt_provider = Some(ReceiptSource::Explicit(provider));
+        self
+    }
+
+    #[cfg(feature = "remote")]
+    fn with_remote_receipt(mut self, remote: parrot_remote::RemoteActorRef) -> Self {
+        self.receipt_provider = Some(ReceiptSource::Remote(Arc::new(
+            RemoteDeliveryReceiptProvider::new(remote),
+        )));
         self
     }
 
@@ -625,7 +658,7 @@ impl ActorNodeAdapter {
     pub fn remote_tell(remote: parrot_remote::RemoteActorRef) -> Self {
         Self::new(Box::new(remote.clone()))
             .with_tell()
-            .with_delivery_receipt(Arc::new(RemoteDeliveryReceiptProvider::new(remote)))
+            .with_remote_receipt(remote)
     }
 }
 
@@ -867,6 +900,15 @@ impl ActorNodeAdapter {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let limit = CallDeadline::new(self, node, &context);
+        if self.attempt_policy.is_some()
+            && (self.mode == ActorCallMode::Stream
+                || self.tell_journal.is_some()
+                || matches!(self.receipt_provider, Some(ReceiptSource::Explicit(_))))
+        {
+            return Err(NodeError::NonRetryable(
+                "attempt v2 requires standalone ask or tell".into(),
+            ));
+        }
         let deadline_unix_ms = limit.unix_ms;
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let idempotency_key = format!(
@@ -950,6 +992,9 @@ impl ActorNodeAdapter {
             budget: context.budget,
             input: context.input,
         };
+        if let Some(policy) = &self.attempt_policy {
+            return Box::pin(self.run_attempt(policy, request, limit, cancellation)).await;
+        }
         if let (Some(factory), Some(nonce)) = (&self.incremental, nonce) {
             return self
                 .run_stream(request, factory.as_ref(), cancellation, nonce, limit)
@@ -1061,6 +1106,7 @@ impl ActorNodeAdapter {
         if self.mode == ActorCallMode::Tell {
             if let Some(provider) = &self.receipt_provider {
                 let receipt = match provider
+                    .provider()
                     .deliver_with_receipt(self.actor.as_ref(), request, timeout)
                     .await
                 {
