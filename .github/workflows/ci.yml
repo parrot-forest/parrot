@@ -1151,26 +1151,26 @@ jobs:
           CARGO_BUILD_JOBS: '2'
           RUSTFLAGS: '-C debuginfo=0'
         run: |
-          cargo test --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --test postgres --test runtime_atomic -- --nocapture
-          cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts live::mtls::policy -- --nocapture
-          cargo test --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts control::subscription::archive:: -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --test postgres --test runtime_atomic -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts live::mtls::policy -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts control::subscription::archive:: -- --nocapture
           python3 -B scripts/orchestration_scenarios.py scheme-approval-postgres
           cargo clippy --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts --all-targets -- -D warnings
           cargo clippy --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --all-targets -- -D warnings
-          cargo test --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --lib postgres::receipt_http::tests
-          cargo test --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --test postgres production::operation_receipts:: -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --lib postgres::receipt_http::tests
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --test postgres production::operation_receipts:: -- --nocapture
           cargo clippy --locked -p parrot-orchestration-durable --no-default-features --features receipt-http-core --all-targets -- -D warnings
-          cargo test --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
-          cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres production::operation_receipts:: -- --nocapture
-          cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::http:: -- --nocapture
-          cargo test --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::payment:: -- --nocapture
-          cargo test --locked -p parrot-orchestration-agent-adapter --features receipt-http --test settlement -- --include-ignored --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features postgres --test postgres -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features receipt-http --test postgres production::operation_receipts:: -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::http:: -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features receipt-http --test postgres workflow::external::signed::payment:: -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-agent-adapter --features receipt-http --test settlement -- --include-ignored --nocapture
           cargo clippy --locked -p parrot-orchestration-agent-adapter -p parrot-orchestration-durable --features receipt-http --all-targets -- -D warnings
-          cargo test --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
-          cargo test --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
-          cargo test --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
-          cargo test --locked -p parrot-agent-providers --features remote,postgres --test remote_stream postgres:: -- --ignored --nocapture
-          cargo test --locked -p parrot-agent-providers --features postgres --test postgres_usage -- --ignored --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-agent-providers --features remote,postgres --test remote_stream postgres:: -- --ignored --nocapture
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-agent-providers --features postgres --test postgres_usage -- --ignored --nocapture
           python3 -B scripts/orchestration_scenarios.py provider-settlement
           cargo clippy --locked -p parrot-agent-providers --features remote,postgres --all-targets -- -D warnings
           cargo clippy --locked -p parrot-decision-runtime --features postgres --all-targets -- -D warnings

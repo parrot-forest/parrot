@@ -533,6 +533,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service/mtls.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/service/subscription.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/workflow_files.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/workflow_files/wait_contract.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/tests/activity.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/tests/compensation_recovery.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/Cargo.toml
@@ -839,6 +840,7 @@
 644 crates/parrot-workflow/parrot-workflow-core/Cargo.toml
 644 crates/parrot-workflow/parrot-workflow-core/src/activity.rs
 644 crates/parrot-workflow/parrot-workflow-core/src/compensation.rs
+644 crates/parrot-workflow/parrot-workflow-core/src/human_task.rs
 644 crates/parrot-workflow/parrot-workflow-core/src/lib.rs
 644 crates/parrot-workflow/parrot-workflow-core/src/payment.rs
 644 crates/parrot-workflow/parrot-workflow-runtime/Cargo.toml
