@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "deadline.rs"]
 mod deadline;
 
+#[path = "child_ack.rs"]
+mod child_ack;
+
 #[cfg(feature = "receipt-http")]
 #[path = "provider_pending.rs"]
 pub(super) mod provider_pending;

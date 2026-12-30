@@ -107,16 +107,17 @@ impl AgentActivity {
             return Err(invalid());
         }
         let persist = |done: ChildRunRecord| async move {
-            if store
-                .update_if_revision(done.clone(), revision)
-                .await
-                .is_err()
+            if super::confirm_child_write(
+                revision,
+                store.update_if_revision(done.clone(), revision).await,
+            )
+            .is_err()
             {
                 let saved = store
                     .read_bound(&done.child_run_id, binding)
                     .await
                     .map_err(|_| invalid())?;
-                if !saved.is_some_and(|(r, _)| r == done) {
+                if !saved.is_some_and(|(r, current)| current > revision && r == done) {
                     return Err(RuntimeError::Unknown {
                         node: ctx.node_id.clone(),
                         operation_id: operation.into(),

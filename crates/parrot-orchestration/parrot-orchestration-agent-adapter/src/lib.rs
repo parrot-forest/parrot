@@ -156,6 +156,18 @@ enum DropAction {
     Finished,
 }
 
+fn confirm_child_write(
+    expected: u64,
+    result: Result<u64, parrot_agent_durable::StoreError>,
+) -> Result<(), parrot_agent_durable::StoreError> {
+    if result? <= expected {
+        return Err(parrot_agent_durable::StoreError::Failure(
+            "child write returned a non-advancing revision".into(),
+        ));
+    }
+    Ok(())
+}
+
 // A panic while updating an inspection record must not bring down the
 // orchestration runtime. The map remains internally consistent for the
 // operations guarded by this mutex, so recovering the guard lets callers
@@ -180,15 +192,19 @@ impl Drop for ActivityGuard {
         let expired = Instant::now() >= self.deadline;
         let unresolved =
             expired || matches!(self.on_drop, DropAction::Reconcile) || pending.is_some();
+        let persist_cancel =
+            !unresolved && self.child_store.is_some() && self.child_record.is_some();
         let mut controls = lock_controls(&self.controls);
         if let Some(control) = controls.get_mut(&self.key) {
             if control.active && Arc::ptr_eq(&self.owner, &control.owner) {
                 control.active = false;
-                if unresolved {
+                if unresolved || persist_cancel {
                     control.inspection.status = AgentActivityStatus::Unknown;
                     control.inspection.last_error = Some(pending.unwrap_or_else(|| {
                         if expired {
                             "AgentActivity deadline expired".into()
+                        } else if persist_cancel {
+                            "agent child cancellation unconfirmed".into()
                         } else {
                             "agent child persistence interrupted".into()
                         }
@@ -200,20 +216,49 @@ impl Drop for ActivityGuard {
             }
         }
         drop(controls);
-        if !unresolved {
-            if let (Some(store), Some(mut record)) =
-                (self.child_store.clone(), self.child_record.clone())
-            {
-                record.status = ChildRunStatus::Cancelled;
-                record.error = Some("agent activity future dropped".into());
-                let expected_revision = self.child_revision;
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = store.update_if_revision(record, expected_revision).await;
-                    });
+        if !persist_cancel {
+            return;
+        }
+        let (Some(store), Some(mut record), Ok(handle)) = (
+            self.child_store.take(),
+            self.child_record.take(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        record.status = ChildRunStatus::Cancelled;
+        record.error = Some("agent activity future dropped".into());
+        let revision = self.child_revision;
+        let deadline = self.deadline;
+        let controls = self.controls.clone();
+        let key = self.key.clone();
+        let owner = self.owner.clone();
+        handle.spawn(async move {
+            let ack = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return,
+                ack = store.update_if_revision(record, revision) => ack,
+            };
+            // Re-entry can install a different owner while the old CAS is in flight.
+            let mut controls = lock_controls(&controls);
+            let Some(control) = controls.get_mut(&key).filter(|control| {
+                Arc::ptr_eq(&owner, &control.owner)
+                    && !control.active
+                    && control.inspection.status == AgentActivityStatus::Unknown
+            }) else {
+                return;
+            };
+            match confirm_child_write(revision, ack) {
+                Ok(()) => {
+                    control.inspection.status = AgentActivityStatus::Cancelled;
+                    control.inspection.last_error = Some("agent activity future dropped".into());
+                }
+                Err(error) => {
+                    control.inspection.last_error =
+                        Some(format!("agent child cancellation unconfirmed: {error}"));
                 }
             }
-        }
+        });
     }
 }
 
@@ -245,13 +290,11 @@ impl ActivityGuard {
             // Once the terminal write starts, a dropped future cannot tell
             // whether this revision was committed. Never race it with Cancelled.
             self.on_drop = DropAction::Reconcile;
-            store
-                .update_if_revision(record, self.child_revision)
-                .await
-                .map_err(|store_error| {
-                    AgentActivityError::ChildRunPersistence(store_error.to_string())
-                })
-                .map(|_| ())
+            confirm_child_write(
+                self.child_revision,
+                store.update_if_revision(record, self.child_revision).await,
+            )
+            .map_err(|store_error| AgentActivityError::ChildRunPersistence(store_error.to_string()))
         } else {
             Ok(())
         };
@@ -461,6 +504,11 @@ impl AgentActivity {
             .await
             .map_err(|error| AgentActivityError::ReconciliationConflict(error.to_string()))?
             .ok_or_else(|| AgentActivityError::RunNotFound(child_run_id.into()))?;
+        if existing.child_run_id != child_run_id {
+            return Err(AgentActivityError::ReconciliationConflict(
+                "child lookup returned a different child".into(),
+            ));
+        }
         if store
             .requires_journal(child_run_id)
             .await
@@ -511,12 +559,13 @@ impl AgentActivity {
         next.status = status.clone();
         next.result = result;
         next.error = error.clone();
-        store
-            .update_if_revision(next.clone(), revision)
-            .await
-            .map_err(|store_error| {
-                AgentActivityError::ReconciliationConflict(store_error.to_string())
-            })?;
+        confirm_child_write(
+            revision,
+            store.update_if_revision(next.clone(), revision).await,
+        )
+        .map_err(|store_error| {
+            AgentActivityError::ReconciliationConflict(store_error.to_string())
+        })?;
         Ok(self.record_reconciliation_inspection(&next, status, error))
     }
 
@@ -1048,6 +1097,28 @@ impl AgentActivity {
                     return Err(NodeError::NonRetryable(e.to_string()));
                 }
             };
+            let valid = match &admission {
+                ChildRunAdmission::Created(row) => {
+                    row.child_run_id == child_run_id
+                        && control_key.matches_record(row)
+                        && row.status == ChildRunStatus::Running
+                        && row.error.is_none()
+                        && row.result.is_none()
+                }
+                ChildRunAdmission::Existing(row) => {
+                    row.child_run_id == child_run_id && control_key.matches_record(row)
+                }
+            };
+            if !valid {
+                return Ok(terminal_persistence_unknown(
+                    self,
+                    &control_key,
+                    &operation_id,
+                    AgentActivityError::ChildRunPersistence(
+                        "invalid child admission receipt".into(),
+                    ),
+                ));
+            }
             match admission {
                 ChildRunAdmission::Created(record) => child_record = record,
                 ChildRunAdmission::Existing(record) => {
@@ -1119,14 +1190,25 @@ impl AgentActivity {
                                     failed.status = ChildRunStatus::Failed;
                                     failed.result = None;
                                     failed.error = Some(message.clone());
-                                    let revision = store
-                                        .revision(&failed.child_run_id)
-                                        .await
-                                        .map_err(|e| NodeError::Failed(e.to_string()))?;
-                                    store
-                                        .quarantine_completed_if_revision(failed, revision)
-                                        .await
-                                        .map_err(|e| NodeError::Failed(e.to_string()))?;
+                                    let quarantine = async {
+                                        let revision = store.revision(&failed.child_run_id).await?;
+                                        confirm_child_write(
+                                            revision,
+                                            store
+                                                .quarantine_completed_if_revision(failed, revision)
+                                                .await,
+                                        )
+                                    };
+                                    if let Err(error) = quarantine.await {
+                                        return Ok(terminal_persistence_unknown(
+                                            self,
+                                            &control_key,
+                                            &operation_id,
+                                            AgentActivityError::ChildRunPersistence(
+                                                error.to_string(),
+                                            ),
+                                        ));
+                                    }
                                     self.finish_run(
                                         &control_key,
                                         AgentActivityStatus::Failed,
@@ -1168,10 +1250,28 @@ impl AgentActivity {
             }
         }
         let child_revision = if let Some(store) = &self.child_runs {
-            store
-                .revision(&child_record.child_run_id)
-                .await
-                .map_err(|error| NodeError::Failed(error.to_string()))?
+            // The creator may lose the child to remote settlement before
+            // the revision read returns. Do not start from a stale receipt.
+            let check = async {
+                let revision = store.revision(&child_run_id).await?;
+                if store.get(&child_run_id).await?.as_ref() != Some(&child_record) {
+                    return Err(parrot_agent_durable::StoreError::Failure(
+                        "child changed during admission".into(),
+                    ));
+                }
+                Ok(revision)
+            };
+            match check.await {
+                Ok(revision) => revision,
+                Err(error) => {
+                    return Ok(terminal_persistence_unknown(
+                        self,
+                        &control_key,
+                        &operation_id,
+                        AgentActivityError::ChildRunPersistence(error.to_string()),
+                    ))
+                }
+            }
         } else {
             0
         };
