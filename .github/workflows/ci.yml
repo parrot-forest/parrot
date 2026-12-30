@@ -1247,6 +1247,7 @@ jobs:
           CARGO_BUILD_JOBS: '2'
           RUSTFLAGS: '-C debuginfo=0'
         run: |
+          bash tools/orchestration_layer_dependencies.sh
           bash tools/orchestration_durable_dependencies.sh
           cargo test --locked -p parrot-orchestration-durable --no-default-features --doc
           cargo test --locked -p parrot-orchestration-durable --no-default-features --all-targets --no-fail-fast

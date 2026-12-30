@@ -104,6 +104,7 @@ pub(super) struct Host {
     pub(super) last_control: Option<Owned<BoxedActorRef>>,
     pub(super) buckets: Vec<Owned<BoxedActorRef>>,
     pub(super) bucket_loads: Vec<usize>,
+    pub(super) workers_per_supervisor: usize,
     pub(super) authority_slots: Arc<Semaphore>,
     pub(super) release_turn: Arc<Mutex<()>>,
 }
@@ -170,12 +171,16 @@ impl Host {
                 exited: exited.clone(),
             };
             // Leave room for termination notifications in each real parent.
-            // At most eight buckets cover the public 4096-entity upper bound.
+            // Both levels are bounded by the installation policy.
             let available = self
                 .entities
                 .get(key)
                 .map(|entry| entry.bucket)
-                .or_else(|| self.bucket_loads.iter().position(|load| *load < 512));
+                .or_else(|| {
+                    self.bucket_loads
+                        .iter()
+                        .position(|load| *load < self.workers_per_supervisor)
+                });
             let bucket = match available {
                 Some(bucket) => bucket,
                 None => {

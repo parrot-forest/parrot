@@ -3,11 +3,12 @@ use super::*;
 use futures::{stream, StreamExt};
 use parrot_remote::swim::ProbeOutcome;
 
-const INTERVAL: Duration = Duration::from_millis(250);
-const DIAL_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_PARALLEL: usize = 8;
-
-async fn observe(remote: &Arc<RemoteActorSystem>, addr: &NodeAddr, suspect: bool) -> ProbeOutcome {
+async fn observe(
+    remote: &Arc<RemoteActorSystem>,
+    addr: &NodeAddr,
+    suspect: bool,
+    dial: Duration,
+) -> ProbeOutcome {
     if addr.node_id == remote.config.node_id {
         return ProbeOutcome::Reachable;
     }
@@ -23,12 +24,12 @@ async fn observe(remote: &Arc<RemoteActorSystem>, addr: &NodeAddr, suspect: bool
         }
         // A restarted peer may initiate the new link itself. When probes are
         // unavailable, require a fresh handshake to clear our previous failure.
-        return match tokio::time::timeout(DIAL_TIMEOUT, remote.connect(addr)).await {
+        return match tokio::time::timeout(dial, remote.connect(addr)).await {
             Ok(Ok(())) => ProbeOutcome::Reachable,
             _ => ProbeOutcome::Unavailable,
         };
     }
-    match tokio::time::timeout(DIAL_TIMEOUT, remote.connect(addr)).await {
+    match tokio::time::timeout(dial, remote.connect(addr)).await {
         Ok(Ok(())) => ProbeOutcome::Reachable,
         _ if remote
             .missing_direct_connections(&[&addr.node_id])
@@ -45,7 +46,7 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
     let mut failures = BTreeMap::<String, u8>::new();
     let mut retry_drain = false;
     loop {
-        tokio::time::sleep(INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(shared.policy.observation_interval_ms)).await;
         let (routes, configured, active) = {
             let placement = shared.placement.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -65,13 +66,13 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
         let available = match shared.membership {
             ShardMembership::Swim => swim_members(&shared.remote, &routes).await,
             ShardMembership::DirectProbes => {
-                probed_members(&shared.remote, &routes, &mut failures).await
+                probed_members(&shared.remote, &routes, &mut failures, shared.policy).await
             }
         };
         if available == active && !retry_drain {
             continue;
         }
-        let Ok(ring) = HashRing::try_new(&available, 256) else {
+        let Ok(ring) = HashRing::try_new(&available, shared.policy.vnodes_per_member) else {
             continue;
         };
         let placement = Placement {
@@ -111,14 +112,18 @@ async fn probed_members(
     remote: &Arc<RemoteActorSystem>,
     routes: &BTreeMap<String, NodeAddr>,
     failures: &mut BTreeMap<String, u8>,
+    policy: ShardHostPolicy,
 ) -> Vec<String> {
+    let dial = Duration::from_millis(policy.probe_dial_timeout_ms);
     let endpoints = routes
         .values()
         .map(|addr| (addr.clone(), failures.contains_key(&addr.node_id)))
         .collect::<Vec<_>>();
     let mut probes = stream::iter(endpoints)
-        .map(|(addr, suspect)| async move { (observe(remote, &addr, suspect).await, addr.node_id) })
-        .buffer_unordered(MAX_PARALLEL);
+        .map(|(addr, suspect)| async move {
+            (observe(remote, &addr, suspect, dial).await, addr.node_id)
+        })
+        .buffer_unordered(policy.probe_parallelism);
     while let Some((result, node)) = probes.next().await {
         match result {
             ProbeOutcome::Reachable => {
@@ -133,7 +138,7 @@ async fn probed_members(
     }
     routes
         .keys()
-        .filter(|node| failures.get(*node).copied().unwrap_or(0) < 2)
+        .filter(|node| failures.get(*node).copied().unwrap_or(0) < policy.probe_failure_threshold)
         .cloned()
         .collect()
 }

@@ -288,11 +288,22 @@ impl RunningNode {
         config: crate::sharding::ShardConfig,
         factory: crate::sharding::ShardFactory,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shards_with_policy(config, factory, Default::default())
+    }
+
+    /// Install a shard family with explicit local capacity and placement settings.
+    pub fn install_shards_with_policy(
+        &self,
+        config: crate::sharding::ShardConfig,
+        factory: crate::sharding::ShardFactory,
+        policy: crate::sharding::ShardHostPolicy,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         self.install_shard_host(
             config,
             factory,
             crate::sharding::fence::Fencing::Graceful,
             crate::sharding::ShardMembership::DirectProbes,
+            policy,
         )
     }
 
@@ -324,13 +335,32 @@ impl RunningNode {
         factory: crate::sharding::ShardFactory,
         membership: crate::sharding::ShardMembership,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_postgres_shards_with_policy(
+            config,
+            pool,
+            factory,
+            membership,
+            Default::default(),
+        )
+    }
+
+    /// Install a fenced family with explicit membership and host policy.
+    #[cfg(feature = "postgres")]
+    pub fn install_postgres_shards_with_policy(
+        &self,
+        config: crate::sharding::ShardConfig,
+        pool: sqlx::PgPool,
+        factory: crate::sharding::ShardFactory,
+        membership: crate::sharding::ShardMembership,
+        policy: crate::sharding::ShardHostPolicy,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let fencing = crate::sharding::fence::Fencing::Postgres {
             pool,
             group: config.directory_group.clone(),
             family: config.name.clone(),
             registered: Arc::default(),
         };
-        self.install_shard_host(config, factory, fencing, membership)
+        self.install_shard_host(config, factory, fencing, membership, policy)
     }
 
     fn install_shard_host(
@@ -339,6 +369,7 @@ impl RunningNode {
         factory: crate::sharding::ShardFactory,
         fencing: crate::sharding::fence::Fencing,
         membership: crate::sharding::ShardMembership,
+        policy: crate::sharding::ShardHostPolicy,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let factory = crate::sharding::owned::Owned::new(factory);
         Box::pin(parrot_api::trace::capture(async move {
@@ -363,6 +394,7 @@ impl RunningNode {
                 factory,
                 fencing,
                 membership,
+                policy,
             )
             .await?;
             self.shards

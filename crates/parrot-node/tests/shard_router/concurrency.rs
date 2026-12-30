@@ -1,4 +1,5 @@
 use super::*;
+use parrot_node::sharding::ShardHostPolicy;
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
 struct Release(Arc<Events>);
@@ -476,7 +477,7 @@ async fn run_node_scenario(name: &str, scenario: impl std::future::Future<Output
         return;
     }
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", name, "--show-output"])
+        .args(["--include-ignored", "--exact", name, "--show-output"])
         .env(CHILD, name)
         .kill_on_drop(true)
         .output()
@@ -493,6 +494,93 @@ async fn run_node_scenario(name: &str, scenario: impl std::future::Future<Output
         "{name} child exited with {}: {stderr}",
         output.status
     );
+}
+
+#[test]
+fn shard_policy_checks_limits_and_defaults() {
+    let mut config = ShardConfig::new("policy", vec![], "test", vec![]);
+    let defaults: ShardHostPolicy = toml::from_str("").unwrap();
+    assert_eq!(defaults, ShardHostPolicy::default());
+    assert_eq!(defaults.workers_per_supervisor, 512);
+    assert_eq!(defaults.authority_parallelism, 16);
+    assert_eq!(defaults.vnodes_per_member, 256);
+    config.max_entities = 4096;
+    defaults.validate(&config).unwrap();
+    for invalid in [
+        "max_members = 0",
+        "max_members = 65",
+        "vnodes_per_member = 0",
+        "vnodes_per_member = 257",
+        "max_supervisors = 7",
+        "max_supervisors = 513",
+        "workers_per_supervisor = 0",
+        "workers_per_supervisor = 513",
+        "authority_parallelism = 0",
+        "authority_parallelism = 4097",
+        "observation_interval_ms = 0",
+        "probe_dial_timeout_ms = 60001",
+        "probe_parallelism = 0",
+        "probe_parallelism = 65",
+        "probe_failure_threshold = 0",
+    ] {
+        let policy: ShardHostPolicy = toml::from_str(invalid).unwrap();
+        assert!(policy.validate(&config).is_err(), "{invalid}");
+    }
+    assert!(toml::from_str::<ShardHostPolicy>("max_member = 16").is_err());
+    let policy: ShardHostPolicy =
+        toml::from_str("max_members = 32\nvnodes_per_member = 512\nmax_supervisors = 8").unwrap();
+    policy.validate(&config).unwrap();
+    assert_eq!(
+        toml::from_str::<ShardHostPolicy>(&toml::to_string(&policy).unwrap()).unwrap(),
+        policy
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_policy_preserves_admission_across_membership_updates() {
+    run_node_scenario(
+        "concurrency::shard_policy_preserves_admission_across_membership_updates",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let members = vec![NodeAddr::mem("capacity-host")];
+            let mut config = ShardConfig::new("custom", members.clone(), "full-capacity", routes);
+            config.max_entities = 5;
+            let mut policy = ShardHostPolicy {
+                max_members: 1,
+                vnodes_per_member: 32,
+                workers_per_supervisor: 2,
+                max_supervisors: 2,
+                authority_parallelism: 1,
+                ..Default::default()
+            };
+            let events = new_events();
+            assert!(node
+                .install_shards_with_policy(config.clone(), factory(&events), policy)
+                .await
+                .is_err());
+            policy.max_supervisors = 3;
+            let router = node
+                .install_shards_with_policy(config, factory(&events), policy)
+                .await
+                .unwrap();
+            assert_eq!(router.host_policy(), policy);
+            assert!(router
+                .update_members(vec![members[0].clone(), NodeAddr::mem("excess")])
+                .await
+                .is_err());
+            router.update_members(members).await.unwrap();
+            for i in 0..5 {
+                let actor = reference(&node, &router, &format!("key-{i}")).await;
+                assert!(generation(actor.as_ref()).await > 0);
+            }
+            assert_eq!(events.created.lock().unwrap().len(), 5);
+            router.close().await.unwrap();
+            disposed(&events);
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

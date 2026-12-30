@@ -57,6 +57,9 @@ fn segment(text: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+mod policy;
+pub use policy::ShardHostPolicy;
+
 /// Operator-owned routing and resource limits. Members are exact authenticated
 /// routes, independent of the Directory voting configuration and SWIM suspicion.
 #[derive(Clone, Debug)]
@@ -214,9 +217,13 @@ impl Placement {
         members: Vec<NodeAddr>,
         remote: &RemoteActorSystem,
         source: ShardMembership,
+        policy: ShardHostPolicy,
     ) -> ActorResult<Self> {
-        if members.len() > 64 {
-            return Err(error("at most 64 shard members are supported"));
+        if members.len() > policy.max_members {
+            return Err(error(format!(
+                "at most {} shard members are supported",
+                policy.max_members
+            )));
         }
         let mut routes = BTreeMap::new();
         for member in members {
@@ -228,8 +235,11 @@ impl Placement {
                 return Err(error("invalid or duplicate shard member"));
             }
         }
-        let ring = HashRing::try_new(&routes.keys().cloned().collect::<Vec<_>>(), 256)
-            .map_err(|e| error(e.to_string()))?;
+        let ring = HashRing::try_new(
+            &routes.keys().cloned().collect::<Vec<_>>(),
+            policy.vnodes_per_member,
+        )
+        .map_err(|e| error(e.to_string()))?;
         let configured = Arc::new(ring);
         let active = match source {
             ShardMembership::DirectProbes => configured.clone(),
@@ -238,8 +248,11 @@ impl Placement {
                     return Err(error("SWIM shard placement requires membership gossip"));
                 }
                 Arc::new(
-                    HashRing::try_new(&reachability::swim_members(remote, &routes).await, 256)
-                        .map_err(|e| error(e.to_string()))?,
+                    HashRing::try_new(
+                        &reachability::swim_members(remote, &routes).await,
+                        policy.vnodes_per_member,
+                    )
+                    .map_err(|e| error(e.to_string()))?,
                 )
             }
         };
@@ -296,6 +309,7 @@ enum Command {
 }
 
 struct Shared {
+    policy: ShardHostPolicy,
     remote: Arc<RemoteActorSystem>,
     membership: ShardMembership,
     placement: Arc<RwLock<Placement>>,
@@ -377,11 +391,17 @@ impl ShardRouter {
     /// Empty membership drains all local entities. Fenced routers monitor only
     /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
-        let replacement = Placement::new(members, &self.0.remote, self.0.membership).await?;
+        let replacement =
+            Placement::new(members, &self.0.remote, self.0.membership, self.0.policy).await?;
         self.0
             .control(|tx| Command::Rebalance(replacement, tx), false)
             .await
     }
+    /// Installation policy, retained across membership and reachability updates.
+    pub fn host_policy(&self) -> ShardHostPolicy {
+        self.0.policy
+    }
+
     /// Close admission, drain accepted local work, retire children and release
     /// generations before retiring the parent. Cancellation after enqueue does
     /// not cancel the actor's command. Repeat to join/retry an interrupted close.
@@ -424,16 +444,10 @@ impl ShardRouter {
         factory: owned::Owned<ShardFactory>,
         fencing: fence::Fencing,
         membership: ShardMembership,
+        policy: ShardHostPolicy,
     ) -> ActorResult<Self> {
-        if !segment(&config.name, 64)
-            || !(1..=4096).contains(&config.max_entities)
-            || !(1..=4096).contains(&config.max_inflight)
-            || config.authority_timeout.is_zero()
-            || config.authority_timeout > Duration::from_secs(60)
-        {
-            return Err(error("invalid shard configuration"));
-        }
-        let placement = Placement::new(config.members, &remote, membership).await?;
+        policy.validate(&config)?;
+        let placement = Placement::new(config.members, &remote, membership, policy).await?;
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,
@@ -460,7 +474,8 @@ impl ShardRouter {
                     last_control: None,
                     buckets: Vec::new(),
                     bucket_loads: Vec::new(),
-                    authority_slots: Arc::new(Semaphore::new(16)),
+                    workers_per_supervisor: policy.workers_per_supervisor,
+                    authority_slots: Arc::new(Semaphore::new(policy.authority_parallelism)),
                     release_turn: Arc::new(Mutex::new(())),
                 }),
                 Box::new(()),
@@ -470,6 +485,7 @@ impl ShardRouter {
             .map_err(|e| error(e.to_string()))?;
         // The parent and proxy must see the same placement, including updates.
         let shared = Arc::new(Shared {
+            policy,
             remote,
             membership,
             placement: shared_placement,
