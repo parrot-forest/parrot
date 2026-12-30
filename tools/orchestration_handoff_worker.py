@@ -44,7 +44,7 @@ async def run(digest, variable, *args):
             for name in ["ca.pem", prefix + ".cert.pem", prefix + ".key.pem"]:
                 (root / name).write_text(material[name])
             env["PARROT_FSM_TLS_DIR"] = str(root)
-        for name in variable.split(","):
+        for name in filter(None, variable.split(",")):
             handler = partial(forward, "/link/" + name)
             server = await stack.enter_async_context(await asyncio.start_server(handler, "127.0.0.1", 0))
             env[name] = "127.0.0.1:" + str(server.sockets[0].getsockname()[1])

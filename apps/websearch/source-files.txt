@@ -488,6 +488,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-core/src/retry.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry.rs
+644 crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry/snapshot.rs
 644 crates/parrot-orchestration/parrot-orchestration-core/src/value.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/Cargo.toml
 644 crates/parrot-orchestration/parrot-orchestration-durable/sql/receipt_conflicts.sql

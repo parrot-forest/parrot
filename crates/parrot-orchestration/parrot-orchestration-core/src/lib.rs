@@ -27,7 +27,7 @@ pub use graph::{
 pub use retry::{NodeRetryPolicy, SideEffectClass};
 pub use schema::{SchemaDescriptor, SchemaError, SchemaKind, SchemaSource};
 pub use schema_registry::{
-    CompatibilityMode, RegisteredSchema, SchemaRef, SchemaRegistry, SchemaValidator,
+    CompatibilityMode, RegisteredSchema, SchemaRef, SchemaRegistry, SchemaSnapshot, SchemaValidator,
 };
 pub use value::{
     MediaReference, MediaValue, Metadata, OrchestrationValue, ValueError, ValueLimits,

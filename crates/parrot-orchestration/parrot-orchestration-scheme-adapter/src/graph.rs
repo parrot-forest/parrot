@@ -61,6 +61,7 @@ pub struct SchemeGraphHost {
     budget: BudgetSnapshot,
     grants: CapabilitySet,
     limit: usize,
+    idempotency_lease_ttl_ms: Option<u64>,
     catalog: Option<Catalog>,
     procedures: BTreeMap<String, BTreeMap<u64, Procedure>>,
     deployments: Mutex<Deployments>,
@@ -91,6 +92,7 @@ impl SchemeGraphHost {
             budget,
             grants,
             limit,
+            idempotency_lease_ttl_ms: None,
             catalog: None,
             procedures: BTreeMap::new(),
             deployments: Mutex::default(),
@@ -166,6 +168,24 @@ impl SchemeGraphHost {
                 async move { host.deploy(ctx, value, true).await }
             },
         )
+    }
+
+    /// Set the Start renewal interval's lease lifetime before opening a catalog.
+    /// Use the store's configured TTL to keep crash recovery within that window.
+    /// Existing hosts default to the control plane's 60 second lease.
+    pub fn with_idempotency_lease_ttl_ms(mut self, ttl_ms: u64) -> Result<Self> {
+        if ttl_ms < 2
+            || self.catalog.is_some()
+            || !self
+                .deployments
+                .get_mut()
+                .map_err(|_| Error::Denied)?
+                .is_empty()
+        {
+            return Err(Error::InvalidValue);
+        }
+        self.idempotency_lease_ttl_ms = Some(ttl_ms);
+        Ok(self)
     }
 
     /// Open an append-only deployment catalog before registering any bindings.
@@ -540,6 +560,9 @@ impl SchemeGraphHost {
             .deploy_flow(flow.clone())
             .map_err(|_| Error::InvalidValue)?;
         let mut plane = MemoryControlPlane::new(runtime.clone());
+        if let Some(ttl_ms) = self.idempotency_lease_ttl_ms {
+            plane = plane.with_idempotency_lease_ttl_ms(ttl_ms);
+        }
         let source = if let Some(catalog) = &self.catalog {
             plane = plane
                 .with_checkpoint_store(catalog.checkpoints.clone())

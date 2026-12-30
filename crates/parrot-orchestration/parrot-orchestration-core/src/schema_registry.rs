@@ -2,7 +2,10 @@ use crate::{OrchestrationValue, SchemaDescriptor, SchemaError, SchemaKind, Schem
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+mod snapshot;
+pub use snapshot::SchemaSnapshot;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CompatibilityMode {
     #[default]
     Exact,
@@ -11,7 +14,8 @@ pub enum CompatibilityMode {
     Full,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaRef {
     pub id: String,
     pub version: u64,

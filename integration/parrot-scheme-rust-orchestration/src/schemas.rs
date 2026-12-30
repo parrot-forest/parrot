@@ -421,6 +421,7 @@ async fn decision_table_cache_and_replay_share_frozen_order_schema() {
 }
 
 mod approval;
+mod deployment;
 
 #[tokio::test]
 async fn vm_authored_schema_checks_records_before_execution_and_replay() {

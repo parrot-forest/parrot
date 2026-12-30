@@ -95,7 +95,8 @@ def on_remote(args, endpoints, env, test, *, stdin_material=None):
         return subprocess.run(command, input=json.dumps(material), text=True, timeout=40,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     finally:
-        remote(args, "rm", "-f", *(link + "/" + key for key in endpoints))
+        if endpoints:
+            remote(args, "rm", "-f", *(link + "/" + key for key in endpoints))
         remote(args, "rmdir", link)
 
 
@@ -121,6 +122,26 @@ def run(args, env, endpoint, variable, settings, case, marker, away, extra=None,
     if output is not None:
         output.extend(result.stdout.splitlines())
     return "remote" if away else "local"
+
+
+def scheme_schema(args, env, root, index):
+    test = "schemas::deployment::scheme_schema_deployment"
+    publish_away = bool(index % 2) and not args.local_only
+    consume_away = not publish_away and not args.local_only
+    producer = invoke(args, env, {}, {"PARROT_SCHEMA_ROLE": "publish"}, test, publish_away)
+    check_result(producer, "SCHEMA_PUBLISHED")
+    lines = producer.stdout.splitlines()
+    payload, = [v.removeprefix("SCHEMA_BYTES ") for v in lines if v.startswith("SCHEMA_BYTES ")]
+    pin, = [v.removeprefix("SCHEMA_PIN ") for v in lines if v.startswith("SCHEMA_PIN ")]
+    digest = hashlib.sha256(bytes(json.loads(payload))).digest()
+    if digest != bytes(json.loads(pin)):
+        raise RuntimeError("producer published an inconsistent schema digest")
+    settings = {"PARROT_SCHEMA_ROLE": "consume", "PARROT_SCHEMA_BYTES": payload,
+                "PARROT_SCHEMA_PIN": pin}
+    consumer = invoke(args, env, {}, settings, test, consume_away)
+    check_result(consumer, "SCHEMA_VALIDATED")
+    return dict(publisher="remote" if publish_away else "local",
+                consumer="remote" if consume_away else "local", schema_sha256=digest.hex())
 
 
 def scheme(args, env, root, index):
@@ -489,8 +510,8 @@ def mcp(args, env, root, index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["scheme", "scheme-step", "scheme-grant", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "fsm-temporal", "mcp"], default="scheme")
-    parser.add_argument("--local-only", action="store_true", help="run Scheme partition, grant or step checks on loopback")
+    parser.add_argument("--case", choices=["scheme", "scheme-schema", "scheme-step", "scheme-grant", "scheme-dispatch", "scheme-partition", "audit", "temporal", "actor", "actor-receipt", "fsm", "fsm-temporal", "mcp"], default="scheme")
+    parser.add_argument("--local-only", action="store_true", help="run Scheme schema, partition, grant or step checks locally")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
     parser.add_argument("--remote-bin")
@@ -506,10 +527,11 @@ def main():
                        "scheme-dispatch": 3 * len(DISPATCH_CASES)}.get(args.case, 4)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PARROT_")}
     if args.local_only:
-        loopback = {"scheme-step": scheme_step, "scheme-grant": scheme_grant, "scheme-partition": scheme_dispatch}
+        loopback = {"scheme-schema": scheme_schema, "scheme-step": scheme_step,
+                    "scheme-grant": scheme_grant, "scheme-partition": scheme_dispatch}
         if (args.case not in loopback or args.cycles < 1 or args.host
                 or args.image or args.remote_bin or args.service_bin):
-            parser.error("loopback requires Scheme partition, grant or step tests without SSH options")
+            parser.error("local mode requires Scheme schema, partition, grant or step tests without SSH options")
         args.exe = args.local_bin or build(SCHEME, "--lib")
         for i in range(args.cycles):
             with tempfile.TemporaryDirectory(prefix="parrot-loopback-") as tmp:
@@ -523,6 +545,7 @@ def main():
     args.digest = remote(args, "sha256sum", args.remote_bin).split()[0]
     args.image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.image)
     cycle, manifest = {"scheme": (scheme, SCHEME), "audit": (audit, AUDIT),
+                       "scheme-schema": (scheme_schema, SCHEME),
                        "scheme-grant": (scheme_grant, SCHEME),
                        "scheme-step": (scheme_step, SCHEME),
                        "scheme-dispatch": (scheme_dispatch, SCHEME),

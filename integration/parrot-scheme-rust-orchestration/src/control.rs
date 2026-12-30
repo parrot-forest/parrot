@@ -439,6 +439,23 @@ async fn scheme_binds_shared_and_dedicated_actor_mailboxes_from_authorized_catal
 }
 
 #[tokio::test]
+async fn durable_catalog_lease_configuration_is_fixed_before_open() {
+    let template = || catalog_template(Arc::new(AtomicUsize::new(0)), "operator", 1);
+    for ttl in [0, 1] {
+        assert!(template().with_idempotency_lease_ttl_ms(ttl).is_err());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = catalog_store(root.path());
+    let graph = template()
+        .with_idempotency_lease_ttl_ms(500)
+        .unwrap()
+        .with_durable_catalog("orders-1", store.clone(), store.clone(), store)
+        .await
+        .unwrap();
+    assert!(graph.with_idempotency_lease_ttl_ms(1_000).is_err());
+}
+
+#[tokio::test]
 async fn durable_catalog_process_exits_before_start_receipt() {
     use parrot_orchestration_durable::FileIdempotencyStore;
     use parrot_orchestration_runtime::{
@@ -455,6 +472,16 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         }
         async fn claim_lease(&self, key: &str) -> Result<Option<IdempotencyLease>, DurableError> {
             self.0.claim_lease(key).await
+        }
+        async fn renew_lease(
+            &self,
+            lease: &IdempotencyLease,
+            ttl_ms: u64,
+        ) -> Result<IdempotencyLease, DurableError> {
+            self.0.renew_lease(lease, ttl_ms).await
+        }
+        async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
+            self.0.release_lease(lease).await
         }
         async fn put_lease(
             &self,
@@ -474,11 +501,14 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         .map(std::path::Path::new)
         .unwrap_or(temp.path());
     let store = catalog_store(dir);
-    let ledger = FileIdempotencyStore::new(dir.join("receipts")).with_lease_ttl_ms(500);
+    const TTL_MS: u64 = 500;
+    let ledger = FileIdempotencyStore::new(dir.join("receipts")).with_lease_ttl_ms(TTL_MS);
     let calls = Arc::new(AtomicUsize::new(0));
     let start = args(r#"("checkout" 1 "42" "new" "paid")"#);
     if writer.is_some() {
         let graph = catalog_template(calls.clone(), "operator", 1)
+            .with_idempotency_lease_ttl_ms(TTL_MS)
+            .unwrap()
             .with_durable_catalog(
                 "orders-1",
                 store.clone(),
@@ -512,6 +542,8 @@ async fn durable_catalog_process_exits_before_start_receipt() {
     let mut attempt = 0;
     for _ in 0..2 {
         let graph = catalog_template(calls.clone(), "operator", 1)
+            .with_idempotency_lease_ttl_ms(TTL_MS)
+            .unwrap()
             .with_durable_catalog("orders-1", store.clone(), store.clone(), ledger.clone())
             .await
             .unwrap();

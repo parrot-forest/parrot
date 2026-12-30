@@ -3,6 +3,7 @@ use parrot_orchestration_core::{
     OrchestrationValue, SchemaDescriptor, SchemaError, SchemaKind, SchemaSource, SchemaValidator,
 };
 use parrot_scheme::{Datum, Schema};
+use std::sync::Arc;
 
 /// Compiles a data-only S-expression using the canonical host schema types.
 /// The canonical source stays in the descriptor and survives serialization.
@@ -16,6 +17,32 @@ fn invalid() -> SchemeAdapterError {
 }
 
 impl SchemeSchema {
+    /// Rebuild a deployment with the local portable reader. No host, VM
+    /// capability, or executable validator is accepted from the sender.
+    pub fn restore_registry(
+        bytes: &[u8],
+        trusted_digest: [u8; 32],
+        scope: &str,
+        revision: u64,
+    ) -> Result<parrot_orchestration_core::SchemaRegistry, SchemaError> {
+        parrot_orchestration_core::SchemaRegistry::restore_snapshot(
+            bytes,
+            trusted_digest,
+            scope,
+            revision,
+            |descriptor| {
+                let SchemaSource::SchemeDatum(source) = &descriptor.source else {
+                    return Err(SchemaError::Unbound(descriptor.id.clone()));
+                };
+                let invalid = || SchemaError::Unbound(descriptor.id.clone());
+                let source = std::str::from_utf8(source).map_err(|_| invalid())?;
+                let compiled = Self::compile(&descriptor.id, descriptor.version, source)
+                    .map_err(|_| invalid())?;
+                Ok(Arc::new(compiled))
+            },
+        )
+    }
+
     pub fn compile(
         id: impl Into<String>,
         version: u64,
