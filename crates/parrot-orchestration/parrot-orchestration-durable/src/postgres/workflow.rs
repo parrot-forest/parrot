@@ -316,6 +316,8 @@ impl PostgresWorkflowStore {
 struct Approval {
     initial: HumanTaskRecord,
     node: Option<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_id: Option<String>,
     output: SchemaDescriptor,
 }
 
@@ -487,6 +489,7 @@ impl PostgresWorkflowStore {
         )?;
         if ctx.flow_version == 0
             || ctx.node_id.trim().is_empty()
+            || ctx.step_id.trim().is_empty()
             || ctx.input != task.input
             || task.due_unix_ms != ctx.deadline_unix_ms
         {
@@ -495,6 +498,7 @@ impl PostgresWorkflowStore {
         Ok(Approval {
             initial: task,
             node: Some((ctx.node_id.clone(), ctx.flow_version)),
+            step_id: Some(ctx.step_id.clone()),
             output: output.clone(),
         })
     }
@@ -539,6 +543,7 @@ impl HumanTaskStore for PostgresWorkflowStore {
         self.admit_task(Approval {
             initial: task,
             node: None,
+            step_id: None,
             output: SchemaDescriptor {
                 id: "workflow.untyped".into(),
                 version: 1,
@@ -634,6 +639,7 @@ impl PostgresWorkflowStore {
                 self.change_locked::<Approval, _>(tx, "approval", id, |row, receipt, _| {
                     let saved = row.as_ref().ok_or("missing approval")?;
                     if saved.node.as_ref() != Some(&(ctx.node_id.clone(), ctx.flow_version))
+                        || saved.step_id.as_ref() != Some(&ctx.step_id)
                         || saved.initial.run_id != ctx.run_id
                         || saved.initial.tenant_id != ctx.tenant_id
                         || saved.initial.task_id != id

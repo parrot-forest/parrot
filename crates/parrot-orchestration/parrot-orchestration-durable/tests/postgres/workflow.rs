@@ -167,6 +167,9 @@ async fn approval_race_and_replay_require_the_original_scope_and_schema() {
     let mut foreign = ctx.clone();
     foreign.application_id.push('2');
     assert!(human(c.clone()).execute(&node, foreign).await.is_err());
+    let mut next_step = ctx.clone();
+    next_step.step_id.push('2');
+    assert!(human(c.clone()).execute(&node, next_step).await.is_err());
     let mut other = ns.clone();
     other.run_id = "other".into();
     let isolated = reopen(other).await;

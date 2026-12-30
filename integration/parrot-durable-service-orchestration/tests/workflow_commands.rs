@@ -490,10 +490,79 @@ fn resolve(run: &str, op: &str, value: &str) -> CommandEnvelope {
 }
 
 #[tokio::test]
+async fn old_task_files_remain_direct_only_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let op = wait(root, HUMAN_TASK, "order").await;
+    let store = || FileHumanTaskStore::new(root);
+    let task = store().get("review").await.unwrap().unwrap();
+    let path = std::fs::read_dir(root.join("human-tasks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // Pre-upgrade files contained only the task, with no workflow binding.
+    std::fs::write(&path, serde_json::to_vec(&task).unwrap()).unwrap();
+    assert_eq!(store().get("review").await.unwrap(), Some(task.clone()));
+    let submit = command(
+        "legacy",
+        RunCommand::CompleteHumanTask {
+            task_id: "review".into(),
+            decision: HumanTaskDecision::Approve {
+                output: Value::text("yes"),
+            },
+        },
+    );
+    assert!(control(root, HUMAN_TASK).submit(submit).await.is_err());
+    assert_eq!(store().get("review").await.unwrap(), Some(task));
+    let direct = store()
+        .complete(
+            "review",
+            "tenant",
+            "alice",
+            0,
+            parrot_workflow_core::HumanTaskDecision::Approve {
+                output: Value::text("yes"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store().get("review").await.unwrap(), Some(direct));
+    assert!(control(root, HUMAN_TASK)
+        .submit(resolve("order", &op, "yes"))
+        .await
+        .is_err());
+    assert!(matches!(
+        FileCheckpointStore::new(root)
+            .load("order")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        CheckpointStatus::Waiting { .. }
+    ));
+}
+
+#[tokio::test]
 async fn file_task_rejects_bypass_and_only_one_controller_can_commit() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let op = wait(root, HUMAN_TASK, "order").await;
+    let reopened = FileHumanTaskStore::new(root);
+    assert!(reopened
+        .complete(
+            "review",
+            "tenant",
+            "alice",
+            0,
+            parrot_workflow_core::HumanTaskDecision::Reject {
+                output: Value::Null
+            },
+        )
+        .await
+        .is_err());
+    assert_eq!(reopened.get("review").await.unwrap().unwrap().version, 0);
     let first = control(root, HUMAN_TASK);
     let second = control(root, HUMAN_TASK);
     let approve = command(

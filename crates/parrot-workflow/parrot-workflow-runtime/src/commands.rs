@@ -1,4 +1,4 @@
-use super::{now_unix_ms, WaitEventNode};
+use super::{now_unix_ms, HumanTaskNode, WaitEventNode};
 use async_trait::async_trait;
 use parrot_orchestration_core::{NodeSpec, OrchestrationValue as Value};
 use parrot_orchestration_runtime::{
@@ -46,25 +46,31 @@ fn event_route(active: &ActiveNode) -> String {
     key
 }
 
-fn task_matches(task: &HumanTaskRecord, active: &ActiveNode) -> bool {
-    task.task_id == text(&active.node, "task_id", "task")
-        && task.run_id == active.context.run_id
-        && task.tenant_id == active.context.tenant_id
-        && task.input == active.context.input
-        && task.assignee == text(&active.node, "assignee", "")
-}
-
 fn not_waiting() -> Error {
     Error::Rejected("no unique authorized workflow wait".into())
 }
 
 impl WorkflowCommands {
-    async fn task(&self, tenant: &str, task_id: &str) -> Result<HumanTaskRecord, Error> {
+    async fn active_task(&self, active: &ActiveNode) -> Result<HumanTaskRecord, Error> {
+        let node = &active.node;
+        let expected =
+            HumanTaskNode::initial_task(text(node, "task_id", "task"), node, &active.context);
+        // Only use a bare lookup for routing. Both command admission and
+        // resolution need the store's original workflow binding.
         self.tasks
-            .get(task_id)
+            .read_task(&expected, &active.context, &node.output_schema)
             .await
             .map_err(Error::Durable)?
-            .filter(|task| task.tenant_id == tenant && task.task_id == task_id)
+            .filter(|task| {
+                task.task_id == expected.task_id
+                    && task.tenant_id == expected.tenant_id
+                    && task.run_id == expected.run_id
+                    && task.input == expected.input
+                    && task.assignee == expected.assignee
+                    && task.title == expected.title
+                    && task.candidate_groups == expected.candidate_groups
+                    && task.due_unix_ms == expected.due_unix_ms
+            })
             .ok_or_else(not_waiting)
     }
 }
@@ -72,7 +78,13 @@ impl WorkflowCommands {
 #[async_trait]
 impl ApplicationCommandHandler for WorkflowCommands {
     async fn task_run_id(&self, tenant: &str, task_id: &str) -> Result<String, Error> {
-        Ok(self.task(tenant, task_id).await?.run_id)
+        self.tasks
+            .get(task_id)
+            .await
+            .map_err(Error::Durable)?
+            .filter(|task| task.tenant_id == tenant && task.task_id == task_id)
+            .map(|task| task.run_id)
+            .ok_or_else(not_waiting)
     }
 
     async fn accept(
@@ -171,9 +183,8 @@ impl ApplicationCommandHandler for WorkflowCommands {
             } => (task_id, *expected_version, decision),
             _ => return Err(not_waiting()),
         };
-        let task = self.task(tenant, task_id).await?;
-        if !task_matches(&task, active)
-            || task.version != version
+        let task = self.active_task(active).await?;
+        if task.version != version
             || version == u64::MAX
             || task.result.is_some()
             || !matches!(
@@ -222,11 +233,10 @@ impl ApplicationCommandHandler for WorkflowCommands {
         match node.kind.as_str() {
             HUMAN_TASK => {
                 let task = self
-                    .task(tenant, text(node, "task_id", "task"))
+                    .active_task(active)
                     .await
                     .map_err(|e| fail(e.to_string()))?;
-                if !task_matches(&task, active)
-                    || task.result.as_ref() != Some(output)
+                if task.result.as_ref() != Some(output)
                     || !matches!(
                         task.status,
                         HumanTaskStatus::Approved | HumanTaskStatus::Rejected

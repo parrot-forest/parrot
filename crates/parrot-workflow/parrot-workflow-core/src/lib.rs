@@ -2,13 +2,15 @@
 
 pub mod activity;
 pub mod compensation;
+pub mod human_task;
 pub mod payment;
 use compensation::{
     CompensationClaim, CompensationLedger, CompensationProgress, CompensationReceipt,
     CompensationScope,
 };
 
-use parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue};
+use human_task::StoredHumanTask;
+use parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue, SchemaRegistry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -358,25 +360,66 @@ pub trait HumanTaskStore: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct MemoryHumanTaskStore {
-    tasks: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, HumanTaskRecord>>>,
+    tasks: Arc<tokio_orchestration::sync::RwLock<BTreeMap<String, StoredHumanTask>>>,
+    schemas: Arc<SchemaRegistry>,
+}
+
+impl MemoryHumanTaskStore {
+    pub fn with_schemas(mut self, schemas: Arc<SchemaRegistry>) -> Self {
+        self.schemas = schemas;
+        self
+    }
+
+    async fn admit(&self, incoming: StoredHumanTask) -> Result<HumanTaskRecord, String> {
+        let mut tasks = self.tasks.write().await;
+        let id = incoming.record().task_id.clone();
+        if let Some(existing) = tasks.get(&id) {
+            return existing.reopen(&incoming, &self.schemas);
+        }
+        let result = incoming.record().clone();
+        tasks.insert(id, incoming);
+        Ok(result)
+    }
 }
 
 #[async_trait]
 impl HumanTaskStore for MemoryHumanTaskStore {
+    async fn open_task(
+        &self,
+        task: HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<HumanTaskRecord, String> {
+        self.admit(StoredHumanTask::workflow(task, ctx, output, &self.schemas)?)
+            .await
+    }
+
+    async fn read_task(
+        &self,
+        task: &HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<Option<HumanTaskRecord>, String> {
+        let expected = StoredHumanTask::workflow(task.clone(), ctx, output, &self.schemas)?;
+        self.tasks
+            .read()
+            .await
+            .get(&task.task_id)
+            .map(|stored| stored.reopen(&expected, &self.schemas))
+            .transpose()
+    }
+
     async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
-        let mut tasks = self.tasks.write().await;
-        if let Some(existing) = tasks.get(&task.task_id) {
-            if existing != &task {
-                return Err("human task id already exists with different payload".into());
-            }
-            return Ok(existing.clone());
-        }
-        tasks.insert(task.task_id.clone(), task.clone());
-        Ok(task)
+        self.admit(StoredHumanTask::Direct(task)).await
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
-        Ok(self.tasks.read().await.get(task_id).cloned())
+        Ok(self
+            .tasks
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| t.record().clone()))
     }
 
     async fn complete(
@@ -395,8 +438,15 @@ impl HumanTaskStore for MemoryHumanTaskStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "invalid approval clock")?
             .as_millis() as u64;
-        task.apply_decision(tenant_id, actor, expected_version, decision, now)?;
-        Ok(task.clone())
+        task.complete(
+            tenant_id,
+            actor,
+            expected_version,
+            decision,
+            now,
+            &self.schemas,
+        )?;
+        Ok(task.record().clone())
     }
 }
 

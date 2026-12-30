@@ -29,6 +29,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Workflow approvals now bind the original step and output schema. Memory and
+  file stores validate decisions before advancing the version. Finish pending
+  approvals and resume their workflows before upgrading. Older files still
+  support direct task operations, but records without a step binding cannot
+  authorize workflow recovery. Use the same frozen schema registry on restart.
 - Memory and file approvals reject blank actors, expired decisions and version
   overflow. File approvals check deadlines again at publication. Scoped file
   approvals and event inboxes also check tenant and workflow identity.

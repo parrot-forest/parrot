@@ -1,5 +1,6 @@
 //! Workflow file stores. Shared file locking and atomic replacement live in the parent module.
 use super::*;
+use parrot_workflow_core::human_task::StoredHumanTask;
 
 const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 
@@ -692,6 +693,7 @@ impl ExternalEventInbox for FileExternalEventInbox {
 pub struct FileHumanTaskStore {
     store: FileStore,
     binding: WorkflowBinding,
+    schemas: Arc<parrot_orchestration_core::SchemaRegistry>,
 }
 
 impl FileHumanTaskStore {
@@ -699,6 +701,7 @@ impl FileHumanTaskStore {
         Self {
             store: FileStore::new(root),
             binding: WorkflowBinding::default(),
+            schemas: Default::default(),
         }
     }
 
@@ -706,7 +709,13 @@ impl FileHumanTaskStore {
         Self {
             store: FileStore::scoped(root, namespace),
             binding: WorkflowBinding(Some(namespace.clone())),
+            schemas: Default::default(),
         }
+    }
+
+    pub fn with_schemas(mut self, schemas: Arc<parrot_orchestration_core::SchemaRegistry>) -> Self {
+        self.schemas = schemas;
+        self
     }
 
     fn check_task(&self, id: &str, task: &HumanTaskRecord) -> Result<(), String> {
@@ -716,43 +725,10 @@ impl FileHumanTaskStore {
         self.binding.tenant(&task.tenant_id)?;
         self.binding.run(&task.run_id)
     }
-}
 
-#[async_trait]
-impl HumanTaskStore for FileHumanTaskStore {
-    async fn read_task(
-        &self,
-        task: &HumanTaskRecord,
-        ctx: &parrot_orchestration_core::NodeContext,
-        _output: &parrot_orchestration_core::SchemaDescriptor,
-    ) -> Result<Option<HumanTaskRecord>, String> {
-        self.binding.context(ctx)?;
-        if task.tenant_id != ctx.tenant_id || task.run_id != ctx.run_id || task.input != ctx.input {
-            return Err("human task context mismatch".into());
-        }
-        let saved = self.get(&task.task_id).await?;
-        if saved.as_ref().is_some_and(|s| {
-            s.run_id != task.run_id || s.tenant_id != task.tenant_id || s.input != task.input
-        }) {
-            return Err("human task belongs to a different request".into());
-        }
-        Ok(saved)
-    }
-
-    async fn open_task(
-        &self,
-        task: HumanTaskRecord,
-        ctx: &parrot_orchestration_core::NodeContext,
-        output: &parrot_orchestration_core::SchemaDescriptor,
-    ) -> Result<HumanTaskRecord, String> {
-        match self.read_task(&task, ctx, output).await? {
-            Some(saved) => Ok(saved),
-            None => self.create(task).await,
-        }
-    }
-
-    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
-        self.check_task(&task.task_id, &task)?;
+    async fn admit(&self, incoming: StoredHumanTask) -> Result<HumanTaskRecord, String> {
+        let task = incoming.record();
+        self.check_task(&task.task_id, task)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -764,34 +740,70 @@ impl HumanTaskStore for FileHumanTaskStore {
             .await
             .map_err(|error| error.to_string())?;
         let path = self.store.path("human-tasks", &task.task_id);
-        if let Some(existing) = self
-            .store
-            .read::<HumanTaskRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            if existing != task {
-                return Err("human task id already exists with different payload".into());
-            }
-            return Ok(existing);
+        if let Some(existing) = self.load(&task.task_id).await? {
+            return existing.reopen(&incoming, &self.schemas);
         }
         self.store
-            .write(&path, &task)
+            .write(&path, &incoming)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(task)
+        Ok(task.clone())
     }
 
-    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
+    async fn load(&self, task_id: &str) -> Result<Option<StoredHumanTask>, String> {
         let saved = self
             .store
-            .read(&self.store.path("human-tasks", task_id))
+            .read::<StoredHumanTask>(&self.store.path("human-tasks", task_id))
             .await
             .map_err(|error| error.to_string())?;
         if let Some(task) = &saved {
-            self.check_task(task_id, task)?;
+            self.check_task(task_id, task.record())?;
+            if let Some((app, runtime)) = task.workflow_owner() {
+                self.binding.identity(
+                    app,
+                    runtime,
+                    &task.record().tenant_id,
+                    &task.record().run_id,
+                )?;
+            }
         }
         Ok(saved)
+    }
+}
+
+#[async_trait]
+impl HumanTaskStore for FileHumanTaskStore {
+    async fn read_task(
+        &self,
+        task: &HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<Option<HumanTaskRecord>, String> {
+        self.binding.context(ctx)?;
+        let expected = StoredHumanTask::workflow(task.clone(), ctx, output, &self.schemas)?;
+        self.load(&task.task_id)
+            .await?
+            .map(|stored| stored.reopen(&expected, &self.schemas))
+            .transpose()
+    }
+
+    async fn open_task(
+        &self,
+        task: HumanTaskRecord,
+        ctx: &parrot_orchestration_core::NodeContext,
+        output: &parrot_orchestration_core::SchemaDescriptor,
+    ) -> Result<HumanTaskRecord, String> {
+        self.binding.context(ctx)?;
+        self.admit(StoredHumanTask::workflow(task, ctx, output, &self.schemas)?)
+            .await
+    }
+
+    async fn create(&self, task: HumanTaskRecord) -> Result<HumanTaskRecord, String> {
+        self.admit(StoredHumanTask::Direct(task)).await
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<HumanTaskRecord>, String> {
+        Ok(self.load(task_id).await?.map(|s| s.record().clone()))
     }
 
     async fn complete(
@@ -815,22 +827,26 @@ impl HumanTaskStore for FileHumanTaskStore {
             .map_err(|error| error.to_string())?;
         let path = self.store.path("human-tasks", task_id);
         let mut task = self
-            .store
-            .read::<HumanTaskRecord>(&path)
-            .await
-            .map_err(|error| error.to_string())?
+            .load(task_id)
+            .await?
             .ok_or_else(|| "human task not found".to_owned())?;
-        self.check_task(task_id, &task)?;
-        task.apply_decision(tenant_id, actor, expected_version, decision, now_unix_ms())?;
+        task.complete(
+            tenant_id,
+            actor,
+            expected_version,
+            decision,
+            now_unix_ms(),
+            &self.schemas,
+        )?;
         let written = self
             .store
-            .write_with_validity(&path, &task, task.due_unix_ms.map(|due| 0..due))
+            .write_with_validity(&path, &task, task.record().due_unix_ms.map(|due| 0..due))
             .await
             .map_err(|error| error.to_string())?;
         if !written {
             return Err("approval expired".into());
         }
-        Ok(task)
+        Ok(task.record().clone())
     }
 }
 

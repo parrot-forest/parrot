@@ -1332,6 +1332,34 @@ impl HumanTaskNode {
         self.task_id.clone()
     }
 
+    fn initial_task(task_id: &str, node: &NodeSpec, context: &NodeContext) -> HumanTaskRecord {
+        HumanTaskRecord {
+            task_id: task_id.to_owned(),
+            run_id: context.run_id.clone(),
+            tenant_id: context.tenant_id.clone(),
+            assignee: match &node.config {
+                OrchestrationValue::Map(map) => match map.get("assignee") {
+                    Some(OrchestrationValue::Text(value)) => value.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
+            candidate_groups: Vec::new(),
+            title: match &node.config {
+                OrchestrationValue::Map(map) => match map.get("title") {
+                    Some(OrchestrationValue::Text(value)) => value.clone(),
+                    _ => task_id.to_owned(),
+                },
+                _ => task_id.to_owned(),
+            },
+            input: context.input.clone(),
+            status: HumanTaskStatus::Created,
+            due_unix_ms: context.deadline_unix_ms,
+            version: 0,
+            result: None,
+        }
+    }
+
     async fn execute_registered(
         &self,
         node: &NodeSpec,
@@ -1341,31 +1369,7 @@ impl HumanTaskNode {
     ) -> Result<NodeOutcome, NodeError> {
         let task_id = self.task_key(node);
         if let Some(store) = &self.store {
-            let record = HumanTaskRecord {
-                task_id: task_id.clone(),
-                run_id: context.run_id.clone(),
-                tenant_id: context.tenant_id.clone(),
-                assignee: match &node.config {
-                    OrchestrationValue::Map(map) => match map.get("assignee") {
-                        Some(OrchestrationValue::Text(value)) => value.clone(),
-                        _ => String::new(),
-                    },
-                    _ => String::new(),
-                },
-                candidate_groups: Vec::new(),
-                title: match &node.config {
-                    OrchestrationValue::Map(map) => match map.get("title") {
-                        Some(OrchestrationValue::Text(value)) => value.clone(),
-                        _ => task_id.clone(),
-                    },
-                    _ => task_id.clone(),
-                },
-                input: context.input.clone(),
-                status: HumanTaskStatus::Created,
-                due_unix_ms: context.deadline_unix_ms,
-                version: 0,
-                result: None,
-            };
+            let record = Self::initial_task(&task_id, node, &context);
             let record = if create {
                 store
                     .open_task(record, &context, &node.output_schema)
