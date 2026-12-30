@@ -13,7 +13,7 @@ pub const REPLY_KEY: &str = "parrot:directory:ownership-result#v1";
 pub const PATH: &str = "/_directory/ownership/v1";
 pub(super) const MAGIC: &[u8] = b"\xffOWN\x01";
 const MAX_WIRE: usize = 12 * 1024;
-const MAX_RESOURCES: usize = 4096;
+pub(super) const MAX_RESOURCES: usize = 4096;
 pub(super) mod checkpoint;
 mod cluster;
 pub(super) mod control;
@@ -226,13 +226,22 @@ fn limits() -> parrot_api::message::RemoteDecodeLimits {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct State {
     records: HashMap<String, OwnershipRecord>,
     requests: HashMap<(String, String), ([u8; 32], OwnershipStatus)>,
     values: HashMap<String, OwnershipValue>,
 }
 impl State {
+    pub(super) fn occupancy(&self) -> (usize, usize, usize) {
+        let held = self.records.values().filter(|r| r.holder.is_some()).count();
+        (held, self.records.len() - held, self.requests.len())
+    }
+
+    pub(super) fn allocated(&self, resource: &str) -> bool {
+        self.records.contains_key(resource)
+    }
+
     pub(super) fn shard_control_status(
         &self,
         client: &str,

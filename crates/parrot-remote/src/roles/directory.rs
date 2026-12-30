@@ -11,6 +11,7 @@
 mod checkpoint;
 mod command;
 mod durable;
+pub use durable::capacity::{DirectoryCapacity, DirectoryReserve, SnapshotFootprint};
 mod history;
 mod nodes;
 pub use nodes::CompactNodes;

@@ -14,6 +14,7 @@ use crate::raft::{
 };
 
 use sha2::{Digest, Sha256};
+pub(super) mod capacity;
 #[cfg(test)]
 mod legacy_capacity;
 #[cfg(test)]
@@ -112,6 +113,7 @@ pub struct DirectoryRead {
 /// Explicit submit_request identities rebuild deduplication with business state;
 /// the original propose API retains its instance-local receipt semantics.
 pub struct DurableDirectory {
+    group: String,
     raft: DurableRaft,
     sm: DirectoryState<CompactNodes>,
     state_view: OnceLock<DirectorySm>,
@@ -246,6 +248,7 @@ impl DurableDirectory {
             Self::APPLICATION,
         )?;
         let mut this = Self {
+            group: cluster,
             raft,
             sm: DirectoryState::default(),
             state_view: OnceLock::new(),
@@ -387,19 +390,7 @@ impl DurableDirectory {
         let slot = (self.applied - self.raft.snapshot_index() - 1) as usize;
         let term = self.raft.log()[slot].term;
         self.ownership.prune(&self.floors);
-        let encode = if self.compressed_snapshots {
-            checkpoint::encode_compressed
-        } else {
-            checkpoint::encode
-        };
-        let bytes = encode(
-            self.applied,
-            term,
-            &self.sm,
-            &self.requests,
-            &self.ownership,
-            &self.floors,
-        )?;
+        let bytes = self.encode_checkpoint(term, &self.ownership)?;
         self.raft
             .compact_with_reserve(self.applied, bytes, MAINTENANCE_ROOM)?;
         self.applied_command_bytes = 0;
