@@ -577,20 +577,7 @@ async fn postgres_waiting_writer_sees_first_enrollment_even_with_repeatable_read
     .fetch_one(&mut *enrollment)
     .await
     .unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("set default_transaction_isolation='repeatable read'")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&database_url().unwrap())
-        .await
-        .unwrap();
-    let writer = PostgresAtomicDurableStore::new(pool, ns.clone());
+    let writer = repeatable_read_peer(&store).await;
     let call = tokio::spawn(async move { writer.save(checkpoint("run-1", 1, 0)).await });
     wait_for_blocked_worker(&store, pid).await;
     sqlx::query(
@@ -607,6 +594,120 @@ async fn postgres_waiting_writer_sees_first_enrollment_even_with_repeatable_read
     enrollment.commit().await.unwrap();
     assert!(matches!(call.await.unwrap(), Err(DurableError::Fenced)));
     assert!(store.load("run-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn postgres_idempotency_legacy_put_cannot_commit_after_lock_wait() {
+    let Some(db) = store().await else { return };
+    let key = "legacy-wait";
+    assert!(db.claim(key).await.unwrap());
+    let mut blocker = db.pool().begin().await.unwrap();
+    let (pid, expiry): (i32, i64) = sqlx::query_as(
+        "update orchestration_idempotency
+         set lease_expires_unix_ms=floor(extract(epoch from clock_timestamp()) * 1000)::bigint + 350
+         where application_id=$1 and idem_key=$2 and lease_token like 'legacy:%'
+         returning pg_backend_pid(), lease_expires_unix_ms",
+    )
+    .bind(&db.namespace().application_id)
+    .bind(key)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let peer = db.clone();
+    let delayed = tokio::spawn(async move { peer.put(key.into(), run_result()).await });
+    wait_for_blocked_expiry(&db, pid, expiry.try_into().unwrap()).await;
+    blocker.commit().await.unwrap();
+    let result = delayed.await.unwrap();
+    assert!(matches!(result, Err(DurableError::Fenced)), "{result:?}");
+    assert!(db.get(key).await.unwrap().is_none());
+    let successor = db.claim_lease(key).await.unwrap().unwrap();
+    db.put_lease(&successor, run_result()).await.unwrap();
+    assert_eq!(db.get(key).await.unwrap(), Some(run_result()));
+}
+
+async fn repeatable_read_peer(db: &PostgresAtomicDurableStore) -> PostgresAtomicDurableStore {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set default_transaction_isolation='repeatable read'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url().unwrap())
+        .await
+        .unwrap();
+    PostgresAtomicDurableStore::new(pool, db.namespace().clone())
+}
+
+#[tokio::test]
+async fn postgres_idempotency_first_put_race_observes_committed_owner() {
+    let Some(db) = store().await else { return };
+    assert_first_put_race(&db, &db).await;
+}
+
+#[tokio::test]
+async fn postgres_idempotency_first_put_handles_repeatable_read_default() {
+    let Some(db) = store().await else { return };
+    let peer = repeatable_read_peer(&db).await;
+    assert_first_put_race(&db, &peer).await;
+}
+
+async fn assert_first_put_race(
+    db: &PostgresAtomicDurableStore,
+    writer: &PostgresAtomicDurableStore,
+) {
+    let ns = db.namespace();
+    for key in ["replay", "conflict", "fenced", "rollback"] {
+        let mut first = db.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "insert into orchestration_idempotency
+             (application_id, runtime_id, tenant_id, idem_key, result, lease_token, lease_expires_unix_ms)
+             values ($1,$2,$3,$4,case when $4='fenced' then null else $5::jsonb end,
+                      case when $4='fenced' then 'owner' end,
+                      case when $4='fenced' then floor(extract(epoch from clock_timestamp())*1000)::bigint + 60000 end)
+             returning pg_backend_pid()",
+        )
+        .bind(&ns.application_id)
+        .bind(&ns.runtime_id)
+        .bind(&ns.tenant_id)
+        .bind(key)
+        .bind(serde_json::to_value(run_result()).unwrap())
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+        let peer = writer.clone();
+        let mut value = run_result();
+        if key == "conflict" || key == "rollback" {
+            value.steps += 1;
+        }
+        let request = value.clone();
+        let second = tokio::spawn(async move { peer.put(key.into(), request).await });
+        wait_for_blocked_worker(db, pid).await;
+        if key == "rollback" {
+            first.rollback().await.unwrap();
+        } else {
+            first.commit().await.unwrap();
+        }
+        let result = second.await.unwrap();
+        match key {
+            "fenced" => {
+                assert!(matches!(result, Err(DurableError::Fenced)), "{result:?}");
+                assert!(db.get(key).await.unwrap().is_none());
+                assert!(db.claim_lease(key).await.unwrap().is_none());
+            }
+            "conflict" => {
+                assert!(matches!(result, Err(DurableError::Conflict)), "{result:?}");
+                assert_eq!(db.get(key).await.unwrap(), Some(run_result()));
+            }
+            _ => {
+                result.unwrap();
+                assert_eq!(db.get(key).await.unwrap(), Some(value));
+            }
+        }
+    }
 }
 
 #[tokio::test]

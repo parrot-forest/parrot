@@ -1724,61 +1724,48 @@ impl IdempotencyStore for PostgresAtomicDurableStore {
         self.check_namespace()?;
         let value = serde_json::to_value(&result).map_err(json_error)?;
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        let existing = sqlx::query(
-            "select result, lease_token from orchestration_idempotency
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4
-             for update",
+        // ON CONFLICT arbitrates absent rows and locks the winner before
+        // evaluating the lease deadline. A rejected update keeps the lock
+        // until the next statement can classify the committed result.
+        sqlx::query("set transaction isolation level read committed")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql_error)?;
+        let written = sqlx::query(
+            "insert into orchestration_idempotency as i
+             (application_id, runtime_id, tenant_id, idem_key, result)
+             values ($1, $2, $3, $4, $5)
+             on conflict (application_id, runtime_id, tenant_id, idem_key)
+             do update set result=excluded.result, lease_token=null, lease_expires_unix_ms=null
+             where i.result is null and i.lease_token like 'legacy:%'
+               and i.lease_expires_unix_ms > floor(extract(epoch from clock_timestamp()) * 1000)::bigint",
         )
         .bind(&self.namespace.application_id)
         .bind(&self.namespace.runtime_id)
         .bind(&self.namespace.tenant_id)
         .bind(&key)
-        .fetch_optional(&mut *tx)
+        .bind(&value)
+        .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
-        if let Some(row) = existing {
-            if row
-                .try_get::<Option<String>, _>("lease_token")
-                .map_err(sql_error)?
-                .is_some_and(|token| !token.starts_with("legacy:"))
-            {
-                return Err(DurableError::Fenced);
-            }
-            if let Some(previous) = row
-                .try_get::<Option<serde_json::Value>, _>("result")
-                .map_err(sql_error)?
-            {
-                if previous != value {
-                    return Err(DurableError::Conflict);
-                }
-            }
-            sqlx::query(
-                "update orchestration_idempotency set result = $5,
-                 lease_token = null, lease_expires_unix_ms = null
-                 where application_id = $1 and runtime_id = $2 and tenant_id = $3 and idem_key = $4",
+        if written.rows_affected() == 0 {
+            let same: Option<bool> = sqlx::query_scalar(
+                "select result = $5 from orchestration_idempotency
+                 where application_id=$1 and runtime_id=$2 and tenant_id=$3 and idem_key=$4",
             )
             .bind(&self.namespace.application_id)
             .bind(&self.namespace.runtime_id)
             .bind(&self.namespace.tenant_id)
             .bind(&key)
-            .bind(value)
-            .execute(&mut *tx)
+            .bind(&value)
+            .fetch_one(&mut *tx)
             .await
             .map_err(sql_error)?;
-        } else {
-            sqlx::query(
-                "insert into orchestration_idempotency
-                 (application_id, runtime_id, tenant_id, idem_key, result)
-                 values ($1, $2, $3, $4, $5)",
-            )
-            .bind(&self.namespace.application_id)
-            .bind(&self.namespace.runtime_id)
-            .bind(&self.namespace.tenant_id)
-            .bind(&key)
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .map_err(sql_error)?;
+            return match same {
+                Some(true) => Ok(()),
+                Some(false) => Err(DurableError::Conflict),
+                None => Err(DurableError::Fenced),
+            };
         }
         self.finish_write(tx, "put", &key, 0).await
     }
