@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [features]
-postgres-archive = ["dep:sqlx", "parrot-decision-runtime/postgres"]
+postgres-archive = ["dep:sqlx", "parrot-decision-runtime/postgres", "parrot-orchestration-durable/postgres-core"]
 
 [dependencies]
 sqlx = { version = "0.8.6", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
@@ -29,3 +29,7 @@ parrot-decision-runtime = { path = "../../crates/parrot-decision/parrot-decision
 [[bin]]
 name = "durable_service"
 path = "src/bin/durable_service.rs"
+
+[[test]]
+name = "archive_promotion"
+required-features = ["postgres-archive"]

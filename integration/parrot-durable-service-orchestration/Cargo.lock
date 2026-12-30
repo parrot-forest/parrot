@@ -781,13 +781,16 @@ name = "parrot-orchestration-durable"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "futures",
  "libc",
  "parrot-orchestration-core",
  "parrot-orchestration-runtime",
  "parrot-workflow-core",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "thiserror",
  "tokio",
  "uuid",
