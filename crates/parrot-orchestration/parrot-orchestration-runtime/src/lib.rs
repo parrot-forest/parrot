@@ -2268,6 +2268,18 @@ pub struct TimerClaim {
     pub fencing_token: u64,
 }
 
+impl TimerClaim {
+    /// The scheduling cutoff is independent of the store's lease clock.
+    pub fn expiration(owner: &str, ttl_ms: u64, store_now_ms: u64) -> Result<u64, DurableError> {
+        if owner.trim().is_empty() || ttl_ms == 0 {
+            return Err(DurableError::Conflict);
+        }
+        store_now_ms
+            .checked_add(ttl_ms)
+            .ok_or(DurableError::Conflict)
+    }
+}
+
 #[async_trait]
 pub trait TimerStore: Send + Sync {
     async fn schedule(&self, timer: TimerRecord) -> Result<(), DurableError>;
@@ -2275,24 +2287,26 @@ pub trait TimerStore: Send + Sync {
     /// ack or nack so a worker crash cannot lose a timer.
     #[deprecated(note = "use claim_due followed by ack or nack")]
     async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError>;
+    /// The supplied time selects due timers. The store clock governs leases.
     async fn claim_due(
         &self,
-        now_unix_ms: u64,
+        cutoff: u64,
         owner: String,
         ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
         // The default is a compatibility fallback for external stores. Native
         // implementations should override this method so a crash does not
         // lose a due timer between read and acknowledgement.
+        let expires_unix_ms = TimerClaim::expiration(&owner, ttl_ms, now_unix_ms())?;
         #[allow(deprecated)]
-        let timers = self.due(now_unix_ms).await?;
+        let timers = self.due(cutoff).await?;
         Ok(timers
             .into_iter()
             .map(|timer| TimerClaim {
                 claim_id: format!("{}:{owner}", timer.timer_id),
                 timer,
                 owner: owner.clone(),
-                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                expires_unix_ms,
                 fencing_token: unique_timer_nonce() as u64,
             })
             .collect())
@@ -2328,12 +2342,16 @@ impl TimerStore for MemoryTimerStore {
         timers.timers.insert(timer.timer_id.clone(), timer);
         Ok(())
     }
-    async fn due(&self, now_unix_ms: u64) -> Result<Vec<TimerRecord>, DurableError> {
+    async fn due(&self, cutoff: u64) -> Result<Vec<TimerRecord>, DurableError> {
         let mut timers = self.timers.write().await;
+        let now = now_unix_ms();
+        timers.claims.retain(|_, claim| claim.expires_unix_ms > now);
         let due_ids = timers
             .timers
             .values()
-            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+            .filter(|timer| {
+                timer.due_unix_ms <= cutoff && !timers.claims.contains_key(&timer.timer_id)
+            })
             .map(|timer| timer.timer_id.clone())
             .collect::<Vec<_>>();
         let due = due_ids
@@ -2345,28 +2363,28 @@ impl TimerStore for MemoryTimerStore {
 
     async fn claim_due(
         &self,
-        now_unix_ms: u64,
+        cutoff: u64,
         owner: String,
         ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
         let mut state = self.timers.write().await;
-        state
-            .claims
-            .retain(|_, claim| claim.expires_unix_ms > now_unix_ms);
+        let now = now_unix_ms();
+        let expires_unix_ms = TimerClaim::expiration(&owner, ttl_ms, now)?;
+        state.claims.retain(|_, claim| claim.expires_unix_ms > now);
         let due = state
             .timers
             .values()
-            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+            .filter(|timer| timer.due_unix_ms <= cutoff)
             .filter(|timer| !state.claims.contains_key(&timer.timer_id))
             .cloned()
             .collect::<Vec<_>>();
         let mut claims = Vec::with_capacity(due.len());
         for timer in due {
             let claim = TimerClaim {
-                claim_id: format!("{}-{now_unix_ms}-{}", timer.timer_id, unique_timer_nonce()),
+                claim_id: format!("{}-{now}-{}", timer.timer_id, unique_timer_nonce()),
                 timer: timer.clone(),
                 owner: owner.clone(),
-                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                expires_unix_ms,
                 fencing_token: unique_timer_nonce() as u64,
             };
             state.claims.insert(timer.timer_id, claim.clone());
@@ -13366,12 +13384,19 @@ mod tests {
             })
             .await
             .unwrap();
-        let claim = timers
-            .claim_due(0, "owner".into(), 0)
+        let mut claim = timers
+            .claim_due(0, "owner".into(), 60_000)
             .await
             .unwrap()
             .pop()
             .unwrap();
+        claim.expires_unix_ms = now_unix_ms();
+        timers
+            .timers
+            .write()
+            .await
+            .claims
+            .insert("expired".into(), claim.clone());
         assert!(matches!(
             timers.ack(&claim).await,
             Err(DurableError::Fenced)

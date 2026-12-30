@@ -29,6 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Memory and file timer claims use the store clock for lease validity.
+  The query cutoff only selects due records. Empty owners, zero TTLs and
+  overflowing expirations are rejected. Legacy reads preserve live claims.
+  File stores fence stale receipts after interrupted cleanup and timer reuse.
 - Declared workflow timers now use separate delivery keys on each loop
   visit, even while a previous claim is awaiting acknowledgement. Explicit
   timer nodes keep their legacy keys unless configured with `timer_scope = "step"`.

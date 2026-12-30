@@ -907,11 +907,24 @@ mod tests {
             .unwrap()
             .pop()
             .expect("recovered timer claim");
-        assert!(TimerStore::ack(&recovered, &claim).await.is_ok());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(claim.expires_unix_ms <= now + 60_000);
+        stop(&mut restarted).await;
+        let (mut reopened, endpoint) = spawn_service(&root).await;
+        let other = client(&endpoint).await;
+        assert!(other
+            .claim_due(4_000_000_100_000, "worker-b".into(), 60_000)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(TimerStore::ack(&other, &claim).await.is_ok());
         assert!(matches!(
-            TimerStore::ack(&recovered, &claim).await,
+            TimerStore::ack(&other, &claim).await,
             Err(DurableError::Fenced)
         ));
-        stop(&mut restarted).await;
+        stop(&mut reopened).await;
     }
 }

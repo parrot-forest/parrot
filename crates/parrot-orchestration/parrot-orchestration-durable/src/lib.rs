@@ -2367,13 +2367,31 @@ impl TimerStore for FileTimerStore {
         {
             return Err(DurableError::Conflict);
         }
+        // A previous ack may have committed the list but not removed its
+        // claim. Clear that orphan before publishing another use of this id.
+        let orphan = self.store.path("timer-claims", &timer.timer_id);
+        if tokio::fs::try_exists(&orphan)
+            .await
+            .map_err(FileStoreError::from)?
+        {
+            self.store.remove(&orphan).await?;
+            #[cfg(unix)]
+            if let Some(parent) = orphan.parent() {
+                tokio::fs::File::open(parent)
+                    .await
+                    .map_err(FileStoreError::from)?
+                    .sync_all()
+                    .await
+                    .map_err(FileStoreError::from)?;
+            }
+        }
         timers.push(timer);
         self.store.write(&path, &timers).await.map_err(Into::into)
     }
 
     async fn claim_due(
         &self,
-        now_unix_ms: u64,
+        cutoff: u64,
         owner: String,
         ttl_ms: u64,
     ) -> Result<Vec<TimerClaim>, DurableError> {
@@ -2392,9 +2410,10 @@ impl TimerStore for FileTimerStore {
             .map_err(DurableError::from)?
             .unwrap_or_default();
         let mut claims = Vec::new();
+        TimerClaim::expiration(&owner, ttl_ms, now_unix_ms())?;
         for timer in timers
             .into_iter()
-            .filter(|timer| timer.due_unix_ms <= now_unix_ms)
+            .filter(|timer| timer.due_unix_ms <= cutoff)
         {
             let claim_path = self.store.path("timer-claims", &timer.timer_id);
             if let Some(existing) = self
@@ -2403,25 +2422,23 @@ impl TimerStore for FileTimerStore {
                 .await
                 .map_err(DurableError::from)?
             {
-                if existing.expires_unix_ms > now_unix_ms {
+                // A committed reschedule supersedes the old delivery even if
+                // the process stopped before deleting its claim file.
+                if existing.timer == timer && existing.expires_unix_ms > now_unix_ms() {
                     continue;
                 }
-                self.store
-                    .remove(&claim_path)
-                    .await
-                    .map_err(DurableError::from)?;
             }
+            let now = now_unix_ms();
             let claim = TimerClaim {
                 timer,
-                claim_id: format!("{}-{now_unix_ms}-{}", std::process::id(), unique_nonce()),
+                claim_id: format!("{}-{now}-{}", std::process::id(), unique_nonce()),
                 owner: owner.clone(),
-                expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
+                expires_unix_ms: TimerClaim::expiration(&owner, ttl_ms, now)?,
                 fencing_token: unique_nonce() as u64,
             };
             self.store
-                .write(&claim_path, &claim)
-                .await
-                .map_err(DurableError::from)?;
+                .write_before(&claim_path, &claim, claim.expires_unix_ms)
+                .await?;
             claims.push(claim);
         }
         Ok(claims)
@@ -2458,10 +2475,12 @@ impl TimerStore for FileTimerStore {
             .await
             .map_err(DurableError::from)?
             .unwrap_or_default();
-        let remaining = timers
-            .into_iter()
-            .filter(|timer| timer.timer_id != claim.timer.timer_id)
-            .collect::<Vec<_>>();
+        let mut remaining = timers;
+        let index = remaining
+            .iter()
+            .position(|timer| timer == &claim.timer)
+            .ok_or(DurableError::Fenced)?;
+        remaining.remove(index);
         self.store
             .write_before(&path, &remaining, current.expires_unix_ms)
             .await?;
@@ -2508,12 +2527,11 @@ impl TimerStore for FileTimerStore {
             .await
             .map_err(DurableError::from)?
             .unwrap_or_default();
-        if let Some(timer) = timers
+        let timer = timers
             .iter_mut()
-            .find(|timer| timer.timer_id == claim.timer.timer_id)
-        {
-            timer.due_unix_ms = retry_at_unix_ms;
-        }
+            .find(|timer| **timer == claim.timer)
+            .ok_or(DurableError::Fenced)?;
+        timer.due_unix_ms = retry_at_unix_ms;
         self.store
             .write_before(&path, &timers, current.expires_unix_ms)
             .await?;
@@ -3292,6 +3310,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timer_cutoff_cannot_revoke_live_file_or_memory_claims() {
+        let dir = tempdir().unwrap();
+        let file = FileTimerStore::new(dir.path());
+        let memory = parrot_orchestration_runtime::MemoryTimerStore::default();
+        for store in [&file as &dyn TimerStore, &memory] {
+            store
+                .schedule(TimerRecord {
+                    timer_id: "cutoff".into(),
+                    run_id: "run".into(),
+                    due_unix_ms: 1,
+                })
+                .await
+                .unwrap();
+            let before = now_unix_ms();
+            let claim = store
+                .claim_due(1, "first".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(claim.expires_unix_ms >= before + 60_000);
+            assert!(store
+                .claim_due(u64::MAX, "other".into(), 60_000)
+                .await
+                .unwrap()
+                .is_empty());
+            #[allow(deprecated)]
+            let legacy = store.due(u64::MAX).await.unwrap();
+            assert!(legacy.is_empty());
+            store.nack(&claim, 2).await.unwrap();
+            let next = store
+                .claim_due(u64::MAX, "other".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(next.expires_unix_ms <= now_unix_ms() + 60_000);
+            assert_ne!(next.claim_id, claim.claim_id);
+            assert!(store.ack(&claim).await.is_err());
+            store.ack(&next).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn timer_bad_lease_parameters_do_not_consume_a_delivery() {
+        let dir = tempdir().unwrap();
+        let file = FileTimerStore::new(dir.path());
+        let memory = parrot_orchestration_runtime::MemoryTimerStore::default();
+        for store in [&memory as &dyn TimerStore, &file] {
+            store
+                .schedule(TimerRecord {
+                    timer_id: "bad".into(),
+                    run_id: "run".into(),
+                    due_unix_ms: 0,
+                })
+                .await
+                .unwrap();
+            for (owner, ttl) in [(" ", 60_000), ("first", 0), ("first", u64::MAX)] {
+                assert!(store.claim_due(0, owner.into(), ttl).await.is_err());
+            }
+            let claim = store
+                .claim_due(0, "owner".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            store.ack(&claim).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn timer_reuse_after_interrupted_cleanup_fences_old_receipt() {
+        for retry in [false, true] {
+            let dir = tempdir().unwrap();
+            let open = || FileTimerStore::new(dir.path());
+            let store = open();
+            let timer = TimerRecord {
+                timer_id: "same".into(),
+                run_id: "run".into(),
+                due_unix_ms: 1,
+            };
+            store.schedule(timer.clone()).await.unwrap();
+            let stale = store
+                .claim_due(now_unix_ms(), "old".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut next = timer.clone();
+            // Simulate a committed list update followed by exit before claim removal.
+            if retry {
+                next.due_unix_ms += 1;
+                store
+                    .store
+                    .write(&dir.path().join("timers.json"), &vec![next.clone()])
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .store
+                    .write(&dir.path().join("timers.json"), &Vec::<TimerRecord>::new())
+                    .await
+                    .unwrap();
+                open().schedule(next.clone()).await.unwrap();
+            }
+            assert!(open().ack(&stale).await.is_err());
+            assert!(open().nack(&stale, 3).await.is_err());
+            let claim = open()
+                .claim_due(2, "next".into(), 60_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(claim.timer, next);
+            open().ack(&claim).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn timer_expiry_at_publish_preserves_schedule_and_claim() {
         for acknowledge in [true, false] {
             let dir = tempdir().unwrap();
@@ -3325,6 +3462,16 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty());
+            let mut expired = claim.clone();
+            expired.expires_unix_ms = now_unix_ms();
+            reopened
+                .store
+                .write(
+                    &reopened.store.path("timer-claims", &timer.timer_id),
+                    &expired,
+                )
+                .await
+                .unwrap();
             let recovered = reopened
                 .claim_due(claim.expires_unix_ms, "second".into(), 60_000)
                 .await
@@ -3348,11 +3495,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let claim = timers
-            .claim_due(0, "owner".into(), 0)
+        let mut claim = timers
+            .claim_due(0, "owner".into(), 60_000)
             .await
             .unwrap()
             .pop()
+            .unwrap();
+        claim.expires_unix_ms = now_unix_ms();
+        timers
+            .store
+            .write(&timers.store.path("timer-claims", "expired"), &claim)
+            .await
             .unwrap();
         assert!(matches!(
             timers.ack(&claim).await,
