@@ -41,6 +41,212 @@ fn disposed(events: &Events) {
     );
 }
 
+fn budget() -> parrot_node::sharding::ShardNodePolicy {
+    parrot_node::sharding::ShardNodePolicy {
+        max_entities: 6,
+        max_inflight: 8,
+        max_supervisors: 2,
+        max_inflight_bytes: 24,
+        max_key_items: 2,
+        max_key_bytes: 20,
+        max_memory_bytes: 1000,
+        reserved_bytes: 76,
+        resident_bytes: 100,
+        activation_bytes: 50,
+    }
+}
+
+#[test]
+fn node_budget_plans_peak_memory_and_rejects_overflow() {
+    let mut a = ShardConfig::new("first", vec![], "group", vec![]);
+    a.max_entities = 3;
+    a.max_inflight = 4;
+    let mut b = a.clone();
+    b.name = "second".into();
+    let family = ShardHostPolicy::default();
+    let plan = [(&a, family), (&b, family)];
+    let policy = budget();
+    let capacity = policy.plan(plan).unwrap();
+    assert_eq!(capacity.estimated_bytes, 1000);
+    assert_eq!(capacity.supervisors, 2);
+    assert_eq!(capacity.simultaneous_activations, 6);
+    assert!(policy.plan([(&a, family), (&a, family)]).is_err());
+    for (field, value) in [
+        ("max_memory_bytes", 999),
+        ("max_supervisors", 1),
+        ("max_inflight", 7),
+        ("max_entities", 5),
+        ("max_key_items", 0),
+        ("max_key_bytes", 25),
+    ] {
+        let mut json = serde_json::to_value(policy).unwrap();
+        json[field] = value.into();
+        let p: parrot_node::sharding::ShardNodePolicy = serde_json::from_value(json).unwrap();
+        assert!(p.plan(plan).is_err(), "{field}");
+    }
+    let mut bad = policy;
+    bad.activation_bytes = usize::MAX;
+    assert!(bad.plan(plan).is_err());
+    assert_eq!(
+        toml::from_str::<parrot_node::sharding::ShardNodePolicy>(
+            &toml::to_string(&policy).unwrap()
+        )
+        .unwrap(),
+        policy
+    );
+    assert_eq!(
+        serde_json::from_value::<parrot_node::sharding::ShardNodePolicy>(
+            serde_json::to_value(policy).unwrap()
+        )
+        .unwrap(),
+        policy
+    );
+}
+
+#[cfg(feature = "scheme")]
+#[test]
+fn node_budget_scheme_uses_native_checked_fields() {
+    use parrot_node::sharding::ShardNodePolicy;
+    let source = "((max-entities 6)(max-inflight 8)(max-supervisors 2)(max-inflight-bytes 24)
+                   (max-key-items 2)(max-key-bytes 20)(max-memory-bytes 1000)
+                   (reserved-bytes 76)(resident-bytes 100)(activation-bytes 50))";
+    assert_eq!(ShardNodePolicy::from_sexp(source).unwrap(), budget());
+    let expr = format!("`{}", source.replace("1000", ",(* 10 100)"));
+    assert_eq!(ShardNodePolicy::from_scheme(&expr).unwrap(), budget());
+    for value in ["-1", "0", "1.5", "#f", "25"] {
+        assert!(ShardNodePolicy::from_sexp(
+            &source.replace("bytes 20)", &format!("bytes {value})"))
+        )
+        .is_err());
+    }
+    assert!(
+        ShardNodePolicy::from_sexp(&source.replace("resident-bytes", "reserved-bytes")).is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_budget_is_shared_and_charges_live_until_completion() {
+    run_node_scenario(
+        "concurrency::node_budget_is_shared_and_charges_live_until_completion",
+        async {
+            let (_data, mut directory, mut node, routes) = isolated(30000).await;
+            assert!(node.shard_capacity().unwrap().is_none());
+            fn cost(_: &str, msg: &(dyn std::any::Any + Send)) -> Option<usize> {
+                if msg.is::<String>() {
+                    panic!("meter failed")
+                }
+                if msg.is::<NSlowEcho>() {
+                    return Some(8);
+                }
+                msg.downcast_ref::<NEcho>().map(|v| v.0 as usize)
+            }
+            node.set_shard_capacity(budget(), cost).unwrap();
+            let config = |name: &str| {
+                let mut c = ShardConfig::new(
+                    name,
+                    vec![NodeAddr::mem("capacity-host")],
+                    "full-capacity",
+                    routes.clone(),
+                );
+                c.max_entities = 3;
+                c.max_inflight = 4;
+                c
+            };
+            let events = new_events();
+            let _release = Release(events.clone());
+            let first = node
+                .install_shards(config("first"), factory(&events))
+                .await
+                .unwrap();
+            assert!(node.set_shard_capacity(budget(), cost).is_err());
+            let (a, b) = tokio::join!(
+                node.install_shards(config("second"), factory(&events)),
+                node.install_shards(config("third"), factory(&events))
+            );
+            let (other, loser) = match (a, b) {
+                (Ok(other), Err(e)) => {
+                    assert!(e.to_string().contains("entities"));
+                    (other, "third")
+                }
+                (Err(e), Ok(other)) => {
+                    assert!(e.to_string().contains("entities"));
+                    (other, "second")
+                }
+                _ => panic!("only one family fits"),
+            };
+            assert!(ActorSystem::get_actor(
+                node.facade.as_ref(),
+                &ActorPath::placeholder(format!("/shards/{loser}/blocked"))
+            )
+            .await
+            .is_none());
+            let snap = || node.shard_capacity().unwrap().unwrap();
+            assert_eq!(snap().families.len(), 2);
+            assert_eq!(snap().plan.estimated_bytes, 1000);
+            let busy = reference(&node, &first, "blocked").await;
+            let free = reference(&node, &other, "blocked").await;
+            assert!(busy.send(Box::new(())).await.is_err());
+            assert!(busy.send(Box::new(NEcho(0))).await.is_err());
+            assert!(busy.send(Box::new(NEcho(21))).await.is_err());
+            assert!(matches!(
+                busy.send(Box::new(String::new())).await,
+                Err(ActorError::Panic(_))
+            ));
+            assert_eq!(snap().total.inflight, 0);
+            assert!(events.created.lock().unwrap().is_empty());
+            let mut started = Box::pin(busy.send(Box::new(NSlowEcho(1))));
+            tokio::select! {
+                result=&mut started => panic!("unexpected result {result:?}"),
+                entered=tokio::time::timeout(WAIT,events.entered.notified()) => entered.unwrap(),
+            }
+            assert_eq!(snap().total.queue_items, 0);
+            drop(started);
+            assert_eq!(snap().total.inflight_bytes, 8);
+            assert!(busy.deliver(Box::new(NEcho(13))).await.is_err());
+            busy.deliver(Box::new(NEcho(8))).await.unwrap();
+            assert!(busy.deliver(Box::new(NEcho(1))).await.is_err());
+            let sample = snap();
+            assert_eq!(sample.total.active_entities, 1);
+            assert_eq!(sample.total.inflight_bytes, 16);
+            assert_eq!(sample.families["first"].queue_items, 1);
+            assert_eq!(sample.total.queue_bytes, 8);
+            assert!(sample.total.oldest_queued.is_some());
+            assert!(free.send(Box::new(NEcho(9))).await.is_err());
+            echo(free.as_ref(), 8).await;
+            events.work.add_permits(1);
+            first.passivate("blocked").await.unwrap();
+            other.passivate("blocked").await.unwrap();
+            assert_eq!(snap().total, parrot_node::sharding::ShardLoad::default());
+            let starting = reference(&node, &first, "late-init").await;
+            starting.deliver(Box::new(NEcho(1))).await.unwrap();
+            tokio::time::timeout(WAIT, events.entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(snap().families["first"].activating, 1);
+            events.work.add_permits(1);
+            first.passivate("late-init").await.unwrap();
+            let stopping = reference(&node, &other, "blocked-stop").await;
+            echo(stopping.as_ref(), 1).await;
+            let mut retire = Box::pin(other.passivate("blocked-stop"));
+            tokio::select! {
+                result=&mut retire => panic!("unexpected retirement {result:?}"),
+                entered=tokio::time::timeout(WAIT,events.stopping.notified()) => entered.unwrap(),
+            }
+            assert_eq!(snap().total.draining, 1);
+            events.stop.add_permits(1);
+            retire.await.unwrap();
+            assert_eq!(snap().total, parrot_node::sharding::ShardLoad::default());
+            echo(busy.as_ref(), 20).await;
+            first.close().await.unwrap();
+            other.close().await.unwrap();
+            disposed(&events);
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
 struct Forward {
     facade: std::sync::Weak<parrot::system::ParrotActorSystem>,
     target: String,

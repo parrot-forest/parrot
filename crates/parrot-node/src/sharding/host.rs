@@ -90,6 +90,7 @@ pub(super) struct Entry {
     bucket: usize,
 }
 pub(super) struct Host {
+    pub(super) accounting: Option<(Arc<capacity::Budget>, Arc<str>)>,
     pub(super) fencing: fence::Fencing,
     pub(super) node: String,
     pub(super) prefix: String,
@@ -152,6 +153,9 @@ impl Host {
             let actor = EntityWorker {
                 key: key.into(),
                 core: EntityHost {
+                    lifecycle: self.accounting.as_ref().map(|(b, name)| {
+                        Arc::new(capacity::Lifecycle::new(b.clone(), name.clone()))
+                    }),
                     recycle: recycle.clone(),
                     observed_pulse: None,
                     placement: self.placement.clone(),
@@ -452,7 +456,24 @@ impl Actor for EntityWorker {
                 let exit = trace::scope(queued.context, async {
                     match queued.command {
                         EntityCommand::Work(mut work) => {
+                            if let Some(charge) = &work.charge {
+                                charge.dispatch();
+                            }
+                            if !matches!(
+                                self.core.entities.get(&self.key),
+                                Some(Entity::Active { .. } | Entity::Retiring { .. })
+                            ) {
+                                self.core.phase(Some(capacity::Phase::Activating));
+                            }
                             let result = self.core.work(&self.key, &mut work.message, ctx).await;
+                            match self.core.entities.get(&self.key) {
+                                Some(Entity::Active { .. }) => {}
+                                Some(Entity::Retiring { .. }) => {
+                                    self.core.phase(Some(capacity::Phase::Draining))
+                                }
+                                Some(_) => self.core.phase(Some(capacity::Phase::Unresolved)),
+                                None => self.core.phase(None),
+                            }
                             self.idle.store(
                                 self.core.entities.is_empty()
                                     && self.core.recycle.get().is_none_or(|r| r.holder.is_none()),
@@ -462,11 +483,13 @@ impl Actor for EntityWorker {
                             false
                         }
                         EntityCommand::Retire(reply) => {
+                            self.core.phase(Some(capacity::Phase::Draining));
                             let result = self.core.retire(&self.key).await;
                             // A new generation gets a fresh parent scope. Keeping
                             // this handler open would strand child notifications.
                             let exit = result.is_ok();
                             if exit {
+                                self.core.phase(None);
                                 self.exited.store(true, Ordering::Release);
                                 self.idle.store(true, Ordering::Release);
                             }

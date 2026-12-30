@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{error, ActorResult, ShardConfig, ShardHostPolicy};
+use crate::sharding::ShardNodePolicy;
 use parrot_scheme::{parse_portable_sexpr, ConfigLoader, Datum};
-use serde::{de::value::MapDeserializer, Deserialize};
+use serde::de::{value::MapDeserializer, DeserializeOwned};
 
 impl ShardHostPolicy {
     /// Load a static Scheme alist without evaluating code.
@@ -36,35 +37,60 @@ impl ShardHostPolicy {
     /// Decode a native alist from a host VM. Accept dotted pairs and
     /// two-element lists. Scheme uses hyphens, serde field names use underscores.
     pub fn from_scheme_datum(datum: &Datum, config: &ShardConfig) -> ActorResult<Self> {
-        let Datum::List(entries, None) = datum else {
-            return Err(error("shard policy must be a proper association list"));
-        };
-        let mut fields = Vec::new();
-        for entry in entries {
-            let Datum::List(items, tail) = entry else {
-                return Err(error("expected a shard policy pair"));
-            };
-            let (key, value) = match (items.as_slice(), tail.as_deref()) {
-                ([key], Some(value)) | ([key, value], None) => (key, value),
-                _ => return Err(error("expected one value per shard policy field")),
-            };
-            let (Datum::Symbol(name) | Datum::String(name)) = key else {
-                return Err(error("expected a shard policy field name"));
-            };
-            if name.contains('-') && name.contains('_') {
-                return Err(error("mixed separators in shard policy field name"));
-            }
-            let number = match value {
-                Datum::Number(n) => n.as_integer().ok().and_then(|i| u64::try_from(i).ok()),
-                _ => None,
-            }
-            .ok_or_else(|| error(format!("expected a nonnegative integer for {name}")))?;
-            fields.push((name.replace('-', "_"), number));
-        }
-        let map = MapDeserializer::<_, serde::de::value::Error>::new(fields.into_iter());
-        let policy =
-            Self::deserialize(map).map_err(|e| error(format!("invalid shard policy: {e}")))?;
+        let policy: Self = decode(datum)?;
         policy.validate(config)?;
         Ok(policy)
     }
+}
+
+impl ShardNodePolicy {
+    /// Decode a static node budget without evaluating code.
+    pub fn from_sexp(source: &str) -> ActorResult<Self> {
+        let datum = parse_portable_sexpr(source)
+            .map_err(|e| error(format!("invalid shard policy datum: {e}")))?;
+        Self::from_scheme_datum(&datum)
+    }
+
+    /// Evaluate a pure Scheme budget using the shared L1 template.
+    pub fn from_scheme(source: &str) -> ActorResult<Self> {
+        let datum = ConfigLoader::load_l1_datum(source)
+            .map_err(|e| error(format!("invalid shard policy expression: {e}")))?;
+        Self::from_scheme_datum(&datum)
+    }
+
+    pub fn from_scheme_datum(datum: &Datum) -> ActorResult<Self> {
+        let policy: Self = decode(datum)?;
+        policy.validate()?;
+        Ok(policy)
+    }
+}
+
+fn decode<T: DeserializeOwned>(datum: &Datum) -> ActorResult<T> {
+    let Datum::List(entries, None) = datum else {
+        return Err(error("shard policy must be a proper association list"));
+    };
+    let mut fields = Vec::new();
+    for entry in entries {
+        let Datum::List(items, tail) = entry else {
+            return Err(error("expected a shard policy pair"));
+        };
+        let (key, value) = match (items.as_slice(), tail.as_deref()) {
+            ([key], Some(value)) | ([key, value], None) => (key, value),
+            _ => return Err(error("expected one value per shard policy field")),
+        };
+        let (Datum::Symbol(name) | Datum::String(name)) = key else {
+            return Err(error("expected a shard policy field name"));
+        };
+        if name.contains('-') && name.contains('_') {
+            return Err(error("mixed separators in shard policy field name"));
+        }
+        let number = match value {
+            Datum::Number(n) => n.as_integer().ok().and_then(|i| u64::try_from(i).ok()),
+            _ => None,
+        }
+        .ok_or_else(|| error(format!("expected a nonnegative integer for {name}")))?;
+        fields.push((name.replace('-', "_"), number));
+    }
+    let map = MapDeserializer::<_, serde::de::value::Error>::new(fields.into_iter());
+    T::deserialize(map).map_err(|e| error(format!("invalid shard policy: {e}")))
 }

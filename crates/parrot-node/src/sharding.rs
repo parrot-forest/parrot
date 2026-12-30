@@ -57,6 +57,10 @@ fn segment(text: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+pub(crate) mod capacity;
+pub use capacity::{
+    ShardCapacityPlan, ShardLoad, ShardMessageCost, ShardNodeCapacity, ShardNodePolicy,
+};
 mod policy;
 pub use policy::ShardHostPolicy;
 
@@ -284,6 +288,7 @@ struct Work {
     reply: Option<Reply>,
     _activity: Option<host::Activity>,
     _permit: OwnedSemaphorePermit,
+    charge: Option<capacity::Charge>,
 }
 impl Work {
     fn complete(self, result: ActorResult<BoxedMessage>) {
@@ -309,6 +314,9 @@ enum Command {
 }
 
 struct Shared {
+    budget: Option<Arc<capacity::Budget>>,
+    max_entities: usize,
+    max_inflight: usize,
     policy: ShardHostPolicy,
     remote: Arc<RemoteActorSystem>,
     membership: ShardMembership,
@@ -421,6 +429,9 @@ impl ShardRouter {
     pub(crate) fn name(&self) -> &str {
         &self.0.name
     }
+    pub(crate) fn add_capacity(&self, plan: &mut ShardCapacityPlan) -> ActorResult<()> {
+        plan.add_limits(self.0.max_entities, self.0.max_inflight, self.0.policy)
+    }
     pub(crate) fn reject(&self) {
         self.0.closed.store(true, Ordering::Release);
         self.1.send_replace(());
@@ -444,8 +455,9 @@ impl ShardRouter {
         factory: owned::Owned<ShardFactory>,
         fencing: fence::Fencing,
         membership: ShardMembership,
-        policy: ShardHostPolicy,
+        installation: capacity::Installation,
     ) -> ActorResult<Self> {
+        let capacity::Installation { policy, budget } = installation;
         policy.validate(&config)?;
         let placement = Placement::new(config.members, &remote, membership, policy).await?;
         let authority = OwnershipClusterClient::new(
@@ -460,6 +472,9 @@ impl ShardRouter {
         let parent = thread
             .spawn(
                 Box::new(Host {
+                    accounting: budget
+                        .as_ref()
+                        .map(|b| (b.clone(), Arc::from(config.name.as_str()))),
                     node: remote.config.node_id.clone(),
                     prefix: format!("/shards/{}/", config.name),
                     authority,
@@ -485,6 +500,9 @@ impl ShardRouter {
             .map_err(|e| error(e.to_string()))?;
         // The parent and proxy must see the same placement, including updates.
         let shared = Arc::new(Shared {
+            budget,
+            max_entities: config.max_entities,
+            max_inflight: config.max_inflight,
             policy,
             remote,
             membership,
@@ -583,6 +601,14 @@ impl RoutedRef {
                     .unwrap_or_else(|e| e.into_inner())
                     .route(&self.key)
                     .ok_or_else(|| error("no shard destination"))?;
+                let charge = self
+                    .shared
+                    .budget
+                    .as_ref()
+                    .map(|budget| {
+                        budget.acquire(&self.shared.name, &self.key, message.get().as_ref())
+                    })
+                    .transpose()?;
                 if target.node_id != self.shared.remote.config.node_id {
                     if self.direct {
                         return Err(error("stale shard destination"));
@@ -611,6 +637,9 @@ impl RoutedRef {
                             key = self.key
                         ))
                         .map_err(|e| error(e.to_string()))?;
+                    if let Some(charge) = &charge {
+                        charge.dispatch();
+                    }
                     let result = if ask {
                         resolve(call(|| remote.send(message.take()))?).await
                     } else {
@@ -625,6 +654,7 @@ impl RoutedRef {
                 self.shared
                     .enqueue(
                         Command::Work(Work {
+                            charge,
                             family: self.shared.prefix(false),
                             key: self.key.clone(),
                             message: Owned::new(message.take()),
@@ -711,6 +741,7 @@ enum Entity {
     },
 }
 struct EntityHost {
+    lifecycle: Option<Arc<capacity::Lifecycle>>,
     recycle: Arc<OnceLock<OwnershipRecord>>,
     observed_pulse: Option<(u64, String, tokio::time::Instant)>,
     placement: Arc<RwLock<Placement>>,
@@ -726,6 +757,11 @@ struct EntityHost {
     release_turn: Arc<Mutex<()>>,
 }
 impl EntityHost {
+    fn phase(&mut self, phase: Option<capacity::Phase>) {
+        if let Some(lifecycle) = &mut self.lifecycle {
+            lifecycle.set(phase);
+        }
+    }
     fn discard_claim(&mut self, key: &str, expected: Option<u64>) {
         if self.fencing.allows_takeover() {
             self.entities.insert(
@@ -915,6 +951,9 @@ impl EntityHost {
                 effect_ticket: _effect_ticket,
             };
             let mut actor = Owned::new(call(|| (self.factory.get())(entity))??);
+            if let Some(lifecycle) = &self.lifecycle {
+                actor = Owned::new(lifecycle.observe(actor.take()));
+            }
             let spawner = ctx
                 .async_spawner()
                 .ok_or_else(|| error("shard child capability unavailable"))?;

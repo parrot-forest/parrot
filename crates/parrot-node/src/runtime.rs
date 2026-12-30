@@ -75,6 +75,7 @@ pub struct RunningNode {
     shards: Arc<RwLock<(bool, Vec<crate::sharding::ShardRouter>)>>,
     singletons: Arc<RwLock<Vec<crate::singleton::SingletonRouter>>>,
     shard_install: tokio::sync::Mutex<()>,
+    shard_budget: Option<Arc<crate::sharding::capacity::Budget>>,
 }
 impl RunningNode {
     /// Re-read the credential paths from the resolved settings used at startup.
@@ -222,6 +223,7 @@ impl RunningNode {
             shards: Arc::new(RwLock::new((false, Vec::new()))),
             singletons: Arc::default(),
             shard_install: tokio::sync::Mutex::new(()),
+            shard_budget: None,
         };
         let result: Result<(), NodeError> = async {
             facade
@@ -279,6 +281,38 @@ impl RunningNode {
     /// The local Directory application API, when this node owns a group.
     pub fn directory(&self) -> Option<DirectoryHandle> {
         self.directory_handle.clone()
+    }
+    /// Opt into shared local limits before the first shard family is installed.
+    /// Supply a trusted nonblocking cost function for every accepted type.
+    pub fn set_shard_capacity(
+        &mut self,
+        policy: crate::sharding::ShardNodePolicy,
+        cost: crate::sharding::ShardMessageCost,
+    ) -> Result<(), NodeError> {
+        policy.validate()?;
+        let shards = self.shards.read().unwrap_or_else(|e| e.into_inner());
+        if shards.0 || !shards.1.is_empty() {
+            return Err("set shard capacity before installing any shard families".into());
+        }
+        self.shard_budget = Some(Arc::new(crate::sharding::capacity::Budget::new(
+            policy, cost,
+        )));
+        Ok(())
+    }
+    /// Installed limits and current work. None means metering was not enabled.
+    pub fn shard_capacity(&self) -> Result<Option<crate::sharding::ShardNodeCapacity>, NodeError> {
+        let Some(budget) = &self.shard_budget else {
+            return Ok(None);
+        };
+        let shards = self.shards.read().unwrap_or_else(|e| e.into_inner());
+        let mut plan = crate::sharding::ShardCapacityPlan::default();
+        for host in &shards.1 {
+            host.add_capacity(&mut plan)?;
+        }
+        Ok(Some(budget.snapshot(
+            budget.policy.check(plan)?,
+            shards.1.iter().map(|h| h.name()),
+        )))
     }
     /// Install an application-owned shard family. Node retains the host before
     /// publishing either prefix and closes every retained host before transport.
@@ -387,6 +421,14 @@ impl RunningNode {
             {
                 return Err("shard family is already installed".into());
             }
+            if let Some(budget) = &self.shard_budget {
+                let mut plan = crate::sharding::ShardCapacityPlan::default();
+                for host in &self.shards.read().unwrap_or_else(|e| e.into_inner()).1 {
+                    host.add_capacity(&mut plan)?;
+                }
+                plan.add(&config, policy)?;
+                budget.policy.check(plan)?;
+            }
             let host = crate::sharding::ShardRouter::start(
                 &self.thread,
                 self.remote.clone(),
@@ -394,7 +436,10 @@ impl RunningNode {
                 factory,
                 fencing,
                 membership,
-                policy,
+                crate::sharding::capacity::Installation {
+                    policy,
+                    budget: self.shard_budget.clone(),
+                },
             )
             .await?;
             self.shards
