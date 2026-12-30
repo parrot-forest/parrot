@@ -2567,12 +2567,46 @@ impl LeaseRenewal {
                 }
                 let delay = (remaining.min(ttl_ms) / 2).max(1);
                 tokio_orchestration::time::sleep(Duration::from_millis(delay)).await;
-                let Ok(next) = Self::confirm(store.as_ref(), &lease, ttl_ms).await else {
+                let remaining = lease.expires_unix_ms.saturating_sub(now_unix_ms());
+                if remaining == 0 {
+                    break;
+                }
+                let Ok(Ok(next)) = tokio_orchestration::time::timeout(
+                    Duration::from_millis(remaining),
+                    Self::confirm(store.as_ref(), &lease, ttl_ms),
+                )
+                .await
+                else {
                     break;
                 };
                 lease = next;
             }
         }))
+    }
+
+    // An unsolicited heartbeat exit (including a panic) ends ownership.
+    // Drop the execution future without publishing a terminal cancellation.
+    async fn protect<T>(
+        guard: Option<&mut Self>,
+        cancellation: &CancellationHandle,
+        run_id: &str,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, RuntimeError> {
+        let Some(guard) = guard else {
+            return Ok(work.await);
+        };
+        tokio_orchestration::select! {
+            biased;
+            _ = &mut guard.0 => {
+                cancellation.cancel();
+                Err(RuntimeError::Unknown {
+                    node: run_id.to_owned(),
+                    operation_id: format!("{run_id}:in-flight"),
+                    reason: "idempotency lease lost during execution".into(),
+                })
+            }
+            output = work => Ok(output),
+        }
     }
 
     fn cancel(&self) {
@@ -2778,7 +2812,7 @@ where
                     message: "idempotency key is already in flight".into(),
                 });
         };
-        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
+        let mut renewal_stop = self.start_idempotency_lease_renewal(&lease);
         let checkpoint = match self.checkpoints.load(&run_id).await {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
@@ -2807,68 +2841,72 @@ where
                 message: error.to_string(),
             });
         }
-        let result = match checkpoint {
-            Some(checkpoint) if checkpoint.completed => {
-                checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
-                    node: run_id.clone(),
-                    message: "completed checkpoint has no output".into(),
-                })
-            }
-            Some(checkpoint) => match checkpoint.status.clone() {
-                status @ (CheckpointStatus::Failed { .. } | CheckpointStatus::Cancelled) => {
-                    Err(status.terminal_error(&run_id).expect("terminal failure"))
-                }
-                CheckpointStatus::Waiting { node_id, wait } => Err(RuntimeError::Waiting {
-                    node: node_id,
-                    wait,
-                }),
-                CheckpointStatus::Unknown {
-                    node_id,
-                    operation_id,
-                    reason,
-                } => Err(RuntimeError::Unknown {
-                    node: node_id,
-                    operation_id,
-                    reason,
-                }),
-                CheckpointStatus::Paused => Err(RuntimeError::Paused(run_id.clone())),
-                CheckpointStatus::InFlight { .. } | CheckpointStatus::InProgress => {
-                    self.runtime
-                        .resume_from_checkpoint(
-                            checkpoint,
-                            &CancellationHandle::new(),
-                            false,
-                            self.checkpoints.clone(),
-                        )
-                        .await
-                }
-                CheckpointStatus::Completed => {
-                    checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
+        let cancellation = CancellationHandle::new();
+        let execution = async {
+            match checkpoint {
+                Some(checkpoint) if checkpoint.completed => checkpoint_result(checkpoint)
+                    .ok_or_else(|| RuntimeError::NodeFailed {
                         node: run_id.clone(),
                         message: "completed checkpoint has no output".into(),
-                    })
-                }
-            },
-            None => self
-                .runtime
-                .run_internal(
-                    run_id.clone(),
-                    input,
-                    &CancellationHandle::new(),
-                    false,
-                    None,
-                    Some(self.checkpoints.clone()),
-                    None,
-                    None,
-                    self.tenant.as_ref().map(|tenant| RunContextOverrides {
-                        tenant_id: tenant.clone(),
-                        ..Default::default()
                     }),
-                    None,
-                )
-                .await
-                .map(|(result, _)| result),
+                Some(checkpoint) => match checkpoint.status.clone() {
+                    status @ (CheckpointStatus::Failed { .. } | CheckpointStatus::Cancelled) => {
+                        Err(status.terminal_error(&run_id).expect("terminal failure"))
+                    }
+                    CheckpointStatus::Waiting { node_id, wait } => Err(RuntimeError::Waiting {
+                        node: node_id,
+                        wait,
+                    }),
+                    CheckpointStatus::Unknown {
+                        node_id,
+                        operation_id,
+                        reason,
+                    } => Err(RuntimeError::Unknown {
+                        node: node_id,
+                        operation_id,
+                        reason,
+                    }),
+                    CheckpointStatus::Paused => Err(RuntimeError::Paused(run_id.clone())),
+                    CheckpointStatus::InFlight { .. } | CheckpointStatus::InProgress => {
+                        self.runtime
+                            .resume_from_checkpoint(
+                                checkpoint,
+                                &cancellation,
+                                false,
+                                self.checkpoints.clone(),
+                            )
+                            .await
+                    }
+                    CheckpointStatus::Completed => {
+                        checkpoint_result(checkpoint).ok_or_else(|| RuntimeError::NodeFailed {
+                            node: run_id.clone(),
+                            message: "completed checkpoint has no output".into(),
+                        })
+                    }
+                },
+                None => self
+                    .runtime
+                    .run_internal(
+                        run_id.clone(),
+                        input,
+                        &cancellation,
+                        false,
+                        None,
+                        Some(self.checkpoints.clone()),
+                        None,
+                        None,
+                        self.tenant.as_ref().map(|tenant| RunContextOverrides {
+                            tenant_id: tenant.clone(),
+                            ..Default::default()
+                        }),
+                        None,
+                    )
+                    .await
+                    .map(|(result, _)| result),
+            }
         };
+        let result =
+            LeaseRenewal::protect(renewal_stop.as_mut(), &cancellation, &run_id, execution).await?;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -2993,7 +3031,8 @@ where
                     message: "resolution key is already in flight".into(),
                 });
         };
-        let renewal_stop = self.start_idempotency_lease_renewal(&lease);
+        let mut renewal_stop = self.start_idempotency_lease_renewal(&lease);
+        let cancellation = CancellationHandle::new();
         let fail = |error: DurableError| RuntimeError::NodeFailed {
             node: run_id.clone(),
             message: error.to_string(),
@@ -3042,7 +3081,7 @@ where
                             value: output,
                             identity: Some(identity.clone()),
                         },
-                        &CancellationHandle::new(),
+                        &cancellation,
                         false,
                         self.checkpoints.clone(),
                         None,
@@ -3073,8 +3112,9 @@ where
                     message: "resolution committed but run still active".into(),
                 }),
             }
-        }
-        .await;
+        };
+        let outcome =
+            LeaseRenewal::protect(renewal_stop.as_mut(), &cancellation, &run_id, outcome).await?;
         let commit = async {
             let (result, blocked) = outcome?;
             self.stop_idempotency_lease_renewal(renewal_stop, &lease)
@@ -4379,7 +4419,7 @@ impl MemoryControlPlane {
                 "idempotency key is already in flight".into(),
             ));
         };
-        let renewal_stop = LeaseRenewal::start(
+        let mut renewal_stop = LeaseRenewal::start(
             self.idempotency.clone(),
             lease.clone(),
             self.idempotency_lease_ttl_ms,
@@ -4472,22 +4512,31 @@ impl MemoryControlPlane {
         };
         let lease_for_task = lease.clone();
         tokio_orchestration::spawn(async move {
-            let result = runtime
-                .run_with_cancel_and_budget_context_and_checkpoint(
-                    run_id_for_task.clone(),
-                    request.input,
-                    &cancellation,
-                    true,
-                    request.budget,
-                    context,
-                    checkpoints,
-                )
-                .await;
+            let work = runtime.run_with_cancel_and_budget_context_and_checkpoint(
+                run_id_for_task.clone(),
+                request.input,
+                &cancellation,
+                true,
+                request.budget,
+                context,
+                checkpoints,
+            );
+            let result = LeaseRenewal::protect(
+                Some(&mut renewal_stop),
+                &cancellation,
+                &run_id_for_task,
+                work,
+            )
+            .await;
             renewal_stop.cancel();
-            if let Ok(result) = result {
-                let _ = idempotency.put_lease(&lease_for_task, result).await;
-            } else {
-                let _ = idempotency.release_lease(&lease_for_task).await;
+            match result {
+                Ok(Ok(result)) => {
+                    let _ = idempotency.put_lease(&lease_for_task, result).await;
+                }
+                Ok(Err(_)) => {
+                    let _ = idempotency.release_lease(&lease_for_task).await;
+                }
+                Err(_) => {}
             }
             cancellations.lock().await.remove(&run_id_for_task);
         });
@@ -10738,6 +10787,121 @@ mod tests {
         assert!(matches!(run.await, Err(RuntimeError::NodeFailed { .. })));
         assert!(cp.load("run").await.unwrap().is_none());
         assert_eq!(store.claims.read().await["handoff"], next);
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_loss_wins_over_simultaneously_ready_work() {
+        let mut guard = LeaseRenewal(tokio_orchestration::spawn(async {}));
+        while !guard.0.is_finished() {
+            tokio_orchestration::task::yield_now().await;
+        }
+        let cancel = CancellationHandle::new();
+        let result = LeaseRenewal::protect(Some(&mut guard), &cancel, "run", async {
+            panic!("must not poll new work after losing ownership");
+        })
+        .await;
+        assert!(matches!(result, Err(RuntimeError::Unknown { .. })));
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_loss_interrupts_active_node() {
+        renewal_loss_during_execution(false).await;
+    }
+
+    #[tokio_orchestration::test]
+    async fn durable_renewal_loss_bounds_blocked_store() {
+        renewal_loss_during_execution(true).await;
+    }
+
+    async fn renewal_loss_during_execution(block_renewal: bool) {
+        #[derive(Default)]
+        struct Pending {
+            calls: std::sync::atomic::AtomicUsize,
+            confirmed: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl NodeExecutor for Pending {
+            fn interrupted_operation_id(&self, _: &NodeSpec, _: &NodeContext) -> Option<String> {
+                Some("operation-1".into())
+            }
+            async fn recover_attempt(
+                &self,
+                _: &NodeSpec,
+                _: &NodeContext,
+            ) -> Result<Option<NodeOutcome>, RuntimeError> {
+                Ok(self
+                    .confirmed
+                    .load(Ordering::SeqCst)
+                    .then(|| NodeOutcome::Completed {
+                        output: OrchestrationValue::text("confirmed"),
+                        state_patch: None,
+                    }))
+            }
+            async fn execute(
+                &self,
+                _: &NodeSpec,
+                _: NodeContext,
+            ) -> Result<NodeOutcome, NodeError> {
+                assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+                std::future::pending().await
+            }
+        }
+        let store = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(250));
+        let operation = Arc::new(Pending::default());
+        let cp = Arc::new(MemoryCheckpointStore::default());
+        let durable = DurableRuntime::new(
+            InlineRuntime::new(
+                "app",
+                "shared",
+                flow(vec![node("charge")], vec![]),
+                NodeRegistry::default().with_executor("replace", operation.clone()),
+            )
+            .unwrap(),
+            cp.clone(),
+            store.clone(),
+        )
+        .with_idempotency_lease_ttl_ms(250);
+        let mut run = Box::pin(durable.run("busy", "run", OrchestrationValue::Null));
+        assert!(futures::poll!(&mut run).is_pending());
+        let before = cp.load("run").await.unwrap().unwrap();
+        assert!(matches!(before.status, CheckpointStatus::InFlight { .. }));
+        let mut blocked = None;
+        let mut successor = None;
+        if block_renewal {
+            blocked = Some(store.claims.write().await);
+        } else {
+            store
+                .claims
+                .write()
+                .await
+                .get_mut("busy")
+                .unwrap()
+                .expires_unix_ms = 0;
+            successor = store.claim_lease("busy").await.unwrap();
+            assert!(successor.is_some());
+        }
+        let result = tokio_orchestration::time::timeout(Duration::from_secs(2), run).await;
+        drop(blocked);
+        assert!(
+            matches!(result, Ok(Err(RuntimeError::Unknown { .. }))),
+            "{result:?}"
+        );
+        assert_eq!(cp.load("run").await.unwrap().unwrap(), before);
+        assert!(store.get("busy").await.unwrap().is_none());
+        if let Some(next) = successor {
+            assert_eq!(store.claims.read().await["busy"], next);
+            store.release_lease(&next).await.unwrap();
+        }
+        let resume = || durable.run("busy", "run", OrchestrationValue::Null);
+        assert!(matches!(resume().await, Err(RuntimeError::Unknown { .. })));
+        assert_eq!(cp.load("run").await.unwrap().unwrap(), before);
+        operation.confirmed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            resume().await.unwrap().output,
+            OrchestrationValue::text("confirmed")
+        );
+        assert_eq!(operation.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio_orchestration::test]
