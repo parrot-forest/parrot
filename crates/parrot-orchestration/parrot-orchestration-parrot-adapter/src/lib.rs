@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod deadline;
 mod managed;
+use deadline::CallDeadline;
 mod profile;
 mod trace;
 pub use managed::{
@@ -553,6 +555,29 @@ impl ActorNodeAdapter {
         }
     }
 
+    /// Cap the whole exchange, including admission, receipt and stream delivery.
+    /// The shorter of this cap, the node timeout, the absolute parent deadline
+    /// and the remaining parent budget wins. An all-zero default snapshot
+    /// supports legacy standalone callers. A configured zero limit expires
+    /// immediately. After a timeout, reconcile the original operation ID.
+    ///
+    /// ```rust
+    /// use parrot_orchestration_core::{BudgetSnapshot, NodeContext, NodeOutcome, NodeSpec};
+    /// use parrot_orchestration_parrot_adapter::ActorNodeAdapter;
+    /// use parrot_orchestration_runtime::{NodeError, NodeExecutor};
+    /// use std::time::Duration;
+    ///
+    /// async fn invoke(adapter: ActorNodeAdapter, node: &NodeSpec, ctx: NodeContext)
+    ///     -> Result<NodeOutcome, NodeError>
+    /// {
+    ///     adapter.with_timeout(Duration::from_secs(1)).execute(node, ctx).await
+    /// }
+    ///
+    /// // A context carrying this snapshot allows at most another 10 ms.
+    /// let mut budget = BudgetSnapshot::new(5, 100);
+    /// budget.consumed_wall_time_ms = 90;
+    /// assert_eq!(budget.max_wall_time_ms - budget.consumed_wall_time_ms, 10);
+    /// ```
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -841,27 +866,14 @@ impl ActorNodeAdapter {
         replied: &AtomicBool,
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
-        let now = now_unix_ms();
-        let mut timeout = [
-            self.timeout,
-            node.timeout_ms.map(Duration::from_millis),
-            self.tell_journal.as_ref().map(|_| Duration::from_secs(30)),
-            context
-                .deadline_unix_ms
-                .map(|d| Duration::from_millis(d.saturating_sub(now))),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .or_else(|| self.incremental.as_ref().map(|_| Duration::from_secs(30)));
-        let deadline_unix_ms = timeout
-            .map(|limit| now.saturating_add(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)));
+        let limit = CallDeadline::new(self, node, &context);
+        let deadline_unix_ms = limit.unix_ms;
         let operation_id = format!("{}:{}", context.run_id, context.step_id);
         let idempotency_key = format!(
             "{}:{}:{}",
             context.tenant_id, context.application_id, operation_id
         );
-        if deadline_unix_ms.is_some_and(|deadline| deadline <= now_unix_ms()) {
+        if limit.expired() {
             return Ok(NodeOutcome::Unknown {
                 operation_id,
                 reason: "actor request deadline expired before mailbox admission".into(),
@@ -879,25 +891,24 @@ impl ActorNodeAdapter {
                 })
             };
             let deadline = deadline_unix_ms.unwrap_or_default();
-            let remaining = deadline.saturating_sub(now_unix_ms());
             let path = self.actor.path();
             let nonce =
                 nonce.ok_or_else(|| NodeError::NonRetryable("missing stream binding".into()))?;
             let outcome = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
-                outcome = tokio::time::timeout(Duration::from_millis(remaining),
+                outcome = limit.wait(
                     Box::pin(subscription.admit(&path,node,&context,nonce,deadline))) => outcome,
             };
             match outcome {
-                Ok(Ok(None)) if !cancellation.is_cancelled() && now_unix_ms() < deadline => (),
-                Ok(Ok(Some(ResolutionProof::Ready(output)))) => {
+                Some(Ok(None)) if !cancellation.is_cancelled() => (),
+                Some(Ok(Some(ResolutionProof::Ready(output)))) => {
                     return Ok(NodeOutcome::Completed {
                         output,
                         state_patch: None,
                     })
                 }
-                Ok(Ok(Some(ResolutionProof::Stopped { cause, .. }))) => {
+                Some(Ok(Some(ResolutionProof::Stopped { cause, .. }))) => {
                     return Ok(match cause {
                         parrot_orchestration_runtime::ResolutionStop::Cancelled => {
                             NodeOutcome::Cancelled
@@ -941,33 +952,26 @@ impl ActorNodeAdapter {
         };
         if let (Some(factory), Some(nonce)) = (&self.incremental, nonce) {
             return self
-                .run_stream(request, factory.as_ref(), cancellation, nonce)
+                .run_stream(request, factory.as_ref(), cancellation, nonce, limit)
                 .await;
         }
         let mut offered = None;
         if let (Some(journal), Some(intent)) = (&self.tell_journal, intent) {
-            let remaining = || {
-                Duration::from_millis(
-                    deadline_unix_ms
-                        .unwrap_or_default()
-                        .saturating_sub(now_unix_ms()),
-                )
-            };
-            if remaining().is_zero() {
+            let left = limit.remaining().unwrap_or_default();
+            if left.is_zero() {
                 return Ok(tell::unknown(&operation_id));
             }
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(tell::unknown(&operation_id)),
-                result = tokio::time::timeout(remaining(),journal.offer(&mut request,intent)) => result,
+                result = tokio::time::timeout(left,journal.offer(&mut request,intent)) => result,
             };
             match result {
                 Ok(Ok(tell::Admission::Dispatch(binding))) => offered = Some(binding),
-                Ok(Ok(tell::Admission::Replay(outcome))) => return Ok(outcome),
+                Ok(Ok(tell::Admission::Replay(outcome))) if !limit.expired() => return Ok(outcome),
                 _ => return Ok(tell::unknown(&operation_id)),
             }
-            let left = remaining();
-            if left.is_zero() || cancellation.is_cancelled() {
+            if limit.expired() || cancellation.is_cancelled() {
                 if let Some(binding) = offered.take() {
                     let _ =
                         tokio::time::timeout(Duration::from_millis(50), journal.withdraw(binding))
@@ -975,7 +979,6 @@ impl ActorNodeAdapter {
                 }
                 return Ok(tell::unknown(&operation_id));
             }
-            timeout = Some(left);
         }
         let mut ask_timed_out = false;
         let mut pending = PendingExchange {
@@ -984,7 +987,7 @@ impl ActorNodeAdapter {
             offered,
             replied,
         };
-        let exchange = self.exchange(request, timeout, replied, &mut ask_timed_out);
+        let exchange = self.exchange(request, limit, replied, &mut ask_timed_out, cancellation);
         // One deadline includes the receipt provider and all sink writes,
         // including close. Acknowledgement may have been lost on timeout.
         let result = tokio::select! {
@@ -998,16 +1001,11 @@ impl ActorNodeAdapter {
                 }
                 return Err(NodeError::Cancelled);
             }
-            result = async {
-                match timeout {
-                    Some(limit) => tokio::time::timeout(limit, exchange).await.ok(),
-                    None => Some(exchange.await),
-                }
-            } => result,
+            result = limit.wait(exchange) => result,
         };
         // Both the mailbox timer and the adapter deadline can win. Cleanup
         // runs outside the timed future so expiry cannot interrupt it.
-        if result.is_none() || ask_timed_out {
+        if result.is_none() || ask_timed_out || matches!(result, Some(Err(NodeError::Cancelled))) {
             if let Some(delivery) = pending.cancel("actor exchange timed out") {
                 let _ = delivery.await;
             }
@@ -1017,16 +1015,11 @@ impl ActorNodeAdapter {
             // A handler return, including a transport error after execution,
             // cannot decide the business outcome.
             if let Some(binding) = pending.offered.take() {
-                let left = deadline_unix_ms
-                    .unwrap_or_default()
-                    .saturating_sub(now_unix_ms());
-                if left > 0 {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => (),
-                        receipt = tokio::time::timeout(Duration::from_millis(left),journal.decision(&binding)) => {
-                            if let Ok(Some(outcome)) = receipt { return Ok(outcome); }
-                        }
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => (),
+                    receipt = limit.wait(journal.decision(&binding)) => {
+                        if let Some(Some(outcome)) = receipt { return Ok(outcome); }
                     }
                 }
             }
@@ -1052,11 +1045,19 @@ impl ActorNodeAdapter {
     async fn exchange(
         &self,
         request: ActorNodeRequest,
-        timeout: Option<Duration>,
+        limit: CallDeadline,
         replied: &AtomicBool,
         ask_timed_out: &mut bool,
+        cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let operation_id = request.operation_id.clone();
+        let timeout = limit.remaining();
+        if timeout.is_some_and(|left| left.is_zero()) {
+            return Ok(NodeOutcome::Unknown {
+                operation_id,
+                reason: "actor request deadline expired before dispatch".into(),
+            });
+        }
         if self.mode == ActorCallMode::Tell {
             if let Some(provider) = &self.receipt_provider {
                 let receipt = match provider
@@ -1169,7 +1170,22 @@ impl ActorNodeAdapter {
                 final_output,
             } = *response;
             if let Some(sink) = &self.stream_sink {
+                let check_delivery = || {
+                    if cancellation.is_cancelled() {
+                        return Err(NodeError::Cancelled);
+                    }
+                    if limit.expired() {
+                        return Ok(Some(NodeOutcome::Unknown {
+                            operation_id: operation_id.clone(),
+                            reason: "actor stream delivery timed out".into(),
+                        }));
+                    }
+                    Ok(None)
+                };
                 for (sequence, chunk) in chunks.iter().enumerate() {
+                    if let Some(outcome) = check_delivery()? {
+                        return Ok(outcome);
+                    }
                     if let Err(error) = sink
                         .send(StreamChunk {
                             request_id: operation_id.clone(),
@@ -1187,6 +1203,9 @@ impl ActorNodeAdapter {
                     }
                 }
                 if let Some(final_output) = &final_output {
+                    if let Some(outcome) = check_delivery()? {
+                        return Ok(outcome);
+                    }
                     if let Err(error) = sink
                         .send(StreamChunk {
                             request_id: operation_id.clone(),
@@ -1202,6 +1221,9 @@ impl ActorNodeAdapter {
                             reason: format!("actor stream sink rejected final output: {error}"),
                         });
                     }
+                }
+                if let Some(outcome) = check_delivery()? {
+                    return Ok(outcome);
                 }
                 if let Err(error) = sink.close().await {
                     sink.cancel("stream sink failed during finish").await;

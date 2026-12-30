@@ -153,7 +153,12 @@ impl ActorStreamServer {
     {
         let (id, sequence, request) = match command {
             ActorStreamCommand::Open { nonce, request } => {
-                (ActorStreamId::new(&request, nonce), 0, Some(request))
+                let limit = CallDeadline::stream_open(&request, self.max_lifetime);
+                (
+                    ActorStreamId::new(&request, nonce),
+                    0,
+                    Some((request, limit)),
+                )
             }
             ActorStreamCommand::Next { id, sequence } => (id, sequence, None),
             ActorStreamCommand::Cancel { id } => {
@@ -175,14 +180,9 @@ impl ActorStreamServer {
         let (reply, receipt) = oneshot::channel();
         {
             let mut sessions = self.sessions.lock().await;
-            if let Some(mut request) = request {
-                let now = now_unix_ms();
-                let limit = u64::try_from(self.max_lifetime.as_millis()).unwrap_or(u64::MAX);
-                let expires = request
-                    .deadline_unix_ms
-                    .unwrap_or(0)
-                    .min(now.saturating_add(limit));
-                if expires <= now
+            if let Some((mut request, limit)) = request {
+                let expires = limit.unix_ms.unwrap_or_default();
+                if limit.expired()
                     || request.operation_id != format!("{}:{}", request.run_id, request.step_id)
                     || id.tenant_id.is_empty()
                     || id.application_id.is_empty()
@@ -208,8 +208,8 @@ impl ActorStreamServer {
                 let key = id.clone();
                 let journal = self.journal.clone();
                 request.deadline_unix_ms = Some(expires);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(expires - now);
                 tokio::spawn(async move {
+                    let stopped = || cancel.is_cancelled() || limit.expired();
                     let run = async {
                         let Some(mut first) = inbox.recv().await else {
                             return;
@@ -228,11 +228,7 @@ impl ActorStreamServer {
                             }
                         }
                         // A committed reservation can have a delayed acknowledgement.
-                        if first.reply.is_closed()
-                            || cancel.is_cancelled()
-                            || now_unix_ms() >= expires
-                            || tokio::time::Instant::now() >= deadline
-                        {
+                        if first.reply.is_closed() || stopped() {
                             return;
                         }
                         let mut producer = Box::pin(open(*request));
@@ -240,6 +236,9 @@ impl ActorStreamServer {
                         let mut pulls = futures::stream::iter([first])
                             .chain(futures::stream::poll_fn(|cx| inbox.poll_recv(cx)));
                         while let Some(mut demand) = pulls.next().await {
+                            if stopped() {
+                                break;
+                            }
                             if demand.sequence != expected {
                                 let _ = demand
                                     .reply
@@ -251,6 +250,9 @@ impl ActorStreamServer {
                                 _ = demand.reply.closed() => break,
                                 item = producer.next() => item,
                             };
+                            if stopped() {
+                                break;
+                            }
                             if let (Some(storage), Some(item)) = (&journal, &item) {
                                 let value = match item {
                                     ActorStreamItem::Chunk(value)
@@ -290,7 +292,7 @@ impl ActorStreamServer {
                                 }
                             };
                             let terminal = !matches!(body, FrameBody::Chunk(_));
-                            if demand.reply.send(body).is_err() || terminal {
+                            if stopped() || demand.reply.send(body).is_err() || terminal {
                                 break;
                             }
                             let Some(next) = expected.checked_add(1) else {
@@ -302,8 +304,7 @@ impl ActorStreamServer {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {},
-                        _ = tokio::time::sleep_until(deadline) => {},
-                        _ = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run)) => {},
+                        _ = limit.wait(futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run))) => {},
                     }
                     if let Some(sessions) = owner.upgrade() {
                         sessions.lock().await.remove(&key);
@@ -427,8 +428,21 @@ impl ActorNodeAdapter {
         factory: &SinkFactory,
         cancellation: &CancellationHandle,
         nonce: [u8; 16],
+        limit: CallDeadline,
     ) -> Result<NodeOutcome, NodeError> {
         let id = ActorStreamId::new(&request, nonce);
+        let unknown = |reason: String| {
+            Ok(NodeOutcome::Unknown {
+                operation_id: id.operation_id.clone(),
+                reason,
+            })
+        };
+        if limit.expired() {
+            return unknown("stream deadline elapsed before opening sink".into());
+        }
+        if cancellation.is_cancelled() {
+            return Err(NodeError::Cancelled);
+        }
         let mut sink = factory(&id);
         if let Some(subscription) = &self.durable {
             sink = subscription
@@ -440,17 +454,6 @@ impl ActorNodeAdapter {
             sink: sink.clone(),
             id: id.clone(),
         }));
-        let unknown = |reason: String| {
-            Ok(NodeOutcome::Unknown {
-                operation_id: id.operation_id.clone(),
-                reason,
-            })
-        };
-        let remaining = request
-            .deadline_unix_ms
-            .unwrap_or(0)
-            .saturating_sub(now_unix_ms());
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
         let run = async {
             let mut sequence = 0u64;
             let mut command = ActorStreamCommand::Open {
@@ -458,7 +461,10 @@ impl ActorNodeAdapter {
                 request: Box::new(request),
             };
             loop {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if cancellation.is_cancelled() {
+                    return Err(NodeError::Cancelled);
+                }
+                let left = limit.remaining().unwrap_or_default();
                 if left.is_zero() {
                     return unknown("stream deadline elapsed".into());
                 }
@@ -503,10 +509,22 @@ impl ActorNodeAdapter {
                     content,
                     is_final,
                 };
+                if cancellation.is_cancelled() {
+                    return Err(NodeError::Cancelled);
+                }
+                if limit.expired() {
+                    return unknown("stream deadline elapsed before delivery".into());
+                }
                 if let Err(error) = sink.send(chunk).await {
                     return unknown(format!("stream sink failed at {sequence}: {error}"));
                 }
                 if let Some(summary) = summary {
+                    if cancellation.is_cancelled() {
+                        return Err(NodeError::Cancelled);
+                    }
+                    if limit.expired() {
+                        return unknown("stream deadline elapsed before close".into());
+                    }
                     if let Err(error) = sink.close().await {
                         return unknown(format!("stream close failed: {error}"));
                     }
@@ -532,8 +550,7 @@ impl ActorNodeAdapter {
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(NodeError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => unknown("stream delivery or backpressure timed out".into()),
-            result = run => result,
+            result = limit.wait(run) => result.unwrap_or_else(|| unknown("stream delivery or backpressure timed out".into())),
         };
         if !matches!(result, Ok(NodeOutcome::Completed { .. })) {
             if let Some(cleanup) = guard.0.take() {

@@ -40,6 +40,76 @@ fn open(deadline: u64) -> ActorStreamCommand {
 }
 
 #[tokio::test]
+async fn server_budget_rejects_exhausted_open_before_reservation() {
+    let store = Arc::new(FaultStore::default());
+    let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_secs(10))
+        .with_journal(ActorStreamJournal::new(store.clone()));
+    let mut command = open(now() + 30_000);
+    let ActorStreamCommand::Open { request, .. } = &mut command else {
+        unreachable!()
+    };
+    request.budget = parrot_orchestration_core::BudgetSnapshot::new(1, 50);
+    request.budget.consumed_wall_time_ms = 50;
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    server
+        .handle(command, move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            futures::stream::empty()
+        })
+        .await;
+    assert!(store.windows.lock().unwrap().is_empty());
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    assert_eq!(server.active().await, 0);
+}
+
+#[tokio::test]
+async fn server_budget_caps_journal_and_producer() {
+    let store = Arc::new(FaultStore::default());
+    let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_secs(10))
+        .with_journal(ActorStreamJournal::new(store.clone()));
+    let mut command = open(now() + 30_000);
+    let ActorStreamCommand::Open { request, .. } = &mut command else {
+        unreachable!()
+    };
+    request.budget = parrot_orchestration_core::BudgetSnapshot::new(1, 2_000);
+    request.budget.consumed_wall_time_ms = 1_500;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let before = now();
+    server
+        .handle(command, move |request| {
+            tx.send(request.deadline_unix_ms.unwrap()).unwrap();
+            futures::stream::empty()
+        })
+        .await;
+    let end = rx.await.unwrap();
+    assert!((before + 500..=now() + 500).contains(&end));
+    assert_eq!(*store.windows.lock().unwrap(), [Some(0..end)]);
+}
+
+#[tokio::test]
+async fn server_budget_stops_before_polling_a_late_factory_result() {
+    let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_millis(100));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let count = polls.clone();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let starts = opened.clone();
+    server
+        .handle(open(now() + 30_000), move |_| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(160));
+            futures::stream::once(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                ActorStreamItem::Complete(OrchestrationValue::Null)
+            })
+        })
+        .await;
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.active().await, 0);
+}
+
+#[tokio::test]
 async fn expired_binding_does_not_allocate_sink_or_invocation() {
     let system = ThreadActorSystem::shared(Default::default());
     let actor = system
