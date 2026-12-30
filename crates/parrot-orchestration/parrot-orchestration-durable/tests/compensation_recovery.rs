@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use parrot_orchestration_core::{NodeContext, NodeOutcome, NodeSpec, OrchestrationValue, RunState};
 use parrot_orchestration_durable::{FileCompensationStack, FileCompensationStateStore};
-use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor, RuntimeError};
+use parrot_orchestration_runtime::{
+    CancellationHandle, DurableNamespace, NodeError, NodeExecutor, RuntimeError,
+};
 use parrot_workflow_core::{
     compensation::{CompensationAction, CompensationReceipt, CompensationScope},
     CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
@@ -9,6 +11,112 @@ use parrot_workflow_core::{
 };
 use parrot_workflow_runtime::{CompensationFailurePolicy, CompensationRunner};
 use std::{io::Write, path::PathBuf, sync::Arc};
+
+fn namespace() -> DurableNamespace {
+    DurableNamespace::new("workflow", "rt", "tenant", "order")
+}
+
+fn claim_scope() -> CompensationScope {
+    CompensationScope {
+        application_id: "workflow".into(),
+        runtime_id: "rt".into(),
+        tenant_id: "tenant".into(),
+        run_id: "order".into(),
+        flow_version: 1,
+        policy: CompensationFailurePolicy::Stop,
+    }
+}
+
+#[tokio::test]
+async fn scoped_stack_rejects_foreign_first_claim_and_activity_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let stack = FileCompensationStack::new_scoped(dir.path(), &namespace());
+    let valid = claim_scope();
+    let mut key = parrot_workflow_core::activity::ActivityKey {
+        application_id: valid.application_id.clone(),
+        runtime_id: valid.runtime_id.clone(),
+        tenant_id: valid.tenant_id.clone(),
+        run_id: valid.run_id.clone(),
+        flow_version: 1,
+        activity_id: "refund".into(),
+        step_id: "payment".into(),
+    };
+    key.tenant_id = "foreign".into();
+    assert!(stack.register(key.clone(), entry("refund")).await.is_err());
+    assert!(stack.registered(&key, &entry("refund")).await.is_err());
+    stack.push("order", entry("refund")).await.unwrap();
+    for axis in 0..4 {
+        let mut other = valid.clone();
+        [
+            &mut other.application_id,
+            &mut other.runtime_id,
+            &mut other.tenant_id,
+            &mut other.run_id,
+        ][axis]
+            .push('2');
+        assert!(stack.claim(&other, true).await.is_err(), "axis {axis}");
+    }
+    let CompensationAction::Dispatch(claim) = stack.claim(&valid, true).await.unwrap().action
+    else {
+        panic!("valid claimant must own first dispatch")
+    };
+    stack
+        .record(&claim, CompensationReceipt::Completed)
+        .await
+        .unwrap();
+    assert_eq!(
+        stack.claim(&valid, false).await.unwrap().action,
+        CompensationAction::Finished
+    );
+}
+
+#[tokio::test]
+async fn fixed_run_rejects_foreign_run_only_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let stack = FileCompensationStack::new_scoped(dir.path(), &namespace());
+    let state = FileCompensationStateStore::new_scoped(dir.path(), &namespace());
+    assert!(stack.push("other", entry("refund")).await.is_err());
+    assert!(stack.pop("other").await.is_err());
+    assert!(stack.clear("other").await.is_err());
+    let pending = projection(CompensationRunStatus::Pending);
+    assert!(state.get(&pending.run_id).await.is_err());
+    assert!(state.save(pending).await.is_err());
+    assert!(state.get("order").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mismatched_projection_is_rejected_before_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counter(AtomicUsize);
+    #[async_trait]
+    impl NodeExecutor for Counter {
+        async fn execute(&self, _: &NodeSpec, _: NodeContext) -> Result<NodeOutcome, NodeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(completed())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stack = Arc::new(FileCompensationStack::new_scoped(dir.path(), &namespace()));
+    stack.push("order", entry("refund")).await.unwrap();
+    let mut other = namespace();
+    other.tenant_id = "foreign".into();
+    let state = Arc::new(FileCompensationStateStore::new_scoped(dir.path(), &other));
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let runner =
+        CompensationRunner::new(stack.clone(), counter.clone()).with_state_store(state.clone());
+    assert!(runner
+        .run(
+            "order",
+            context(),
+            &CancellationHandle::new(),
+            CompensationFailurePolicy::Stop
+        )
+        .await
+        .is_err());
+    assert!(state.get("order").await.unwrap().is_none());
+    assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    assert_eq!(stack.pop("order").await.unwrap().unwrap(), entry("refund"));
+}
 
 fn projection(status: CompensationRunStatus) -> CompensationRunRecord {
     use CompensationRunStatus::*;
@@ -23,6 +131,32 @@ fn projection(status: CompensationRunStatus) -> CompensationRunRecord {
             vec![]
         },
         updated_unix_ms: 1,
+    }
+}
+
+#[tokio::test]
+async fn tenant_scoped_store_accepts_multiple_runs_and_rejects_wrong_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tenant = namespace();
+    tenant.run_id.clear();
+    let stack = FileCompensationStack::new_scoped(dir.path(), &tenant);
+    let state = FileCompensationStateStore::new_scoped(dir.path(), &tenant);
+    for id in ["order", "order-2"] {
+        let mut ctx = context();
+        ctx.run_id = id.into();
+        stack.validate_stack_context(&ctx).unwrap();
+        state.validate_state_context(&ctx).unwrap();
+        stack.push(id, entry(id)).await.unwrap();
+        let mut saved = projection(CompensationRunStatus::Pending);
+        saved.run_id = id.into();
+        state.save(saved.clone()).await.unwrap();
+        ctx.tenant_id = "other".into();
+        assert!(stack.validate_stack_context(&ctx).is_err());
+        assert!(state.validate_state_context(&ctx).is_err());
+        assert_eq!(state.get(id).await.unwrap(), Some(saved));
+    }
+    for id in ["order-2", "order"] {
+        assert_eq!(stack.pop(id).await.unwrap(), Some(entry(id)));
     }
 }
 

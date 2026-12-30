@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Compensation now checks both the stack and projection namespace before reading,
+  saving or dispatching work. Scoped file stores enforce run bindings for legacy
+  operations too. Shared custom stores should implement the new context checks.
 - Subflow stores and replay now reject mismatched child identities, incomplete
   terminal records and inconsistent metering. Scoped file stores check the
   parent namespace. Older completed records without step counts remain readable.

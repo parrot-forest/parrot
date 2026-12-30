@@ -84,6 +84,8 @@ impl NodeExecutor for CompensationRunner {
     ) -> Result<NodeOutcome, NodeError> {
         let cause = original(&ctx).map_err(NodeError::NonRetryable)?;
         let mode = policy(node).map_err(NodeError::NonRetryable)?;
+        self.validate_context(&ctx)
+            .map_err(NodeError::NonRetryable)?;
         let run = ctx.run_id.clone();
         if let Some(state) = &self.state_store {
             match state.get(&run).await.map_err(NodeError::NonRetryable)? {
@@ -164,6 +166,7 @@ impl NodeExecutor for CompensationRunner {
         if operation != format!("{}:compensation-stack", ctx.step_id) {
             return Err(store_error("compensation operation mismatch".into()));
         }
+        self.validate_context(ctx).map_err(store_error)?;
         let Some(state) = &self.state_store else {
             return Ok(ResolutionProof::Pending);
         };
@@ -211,6 +214,14 @@ fn store_error(message: String) -> RuntimeError {
 }
 
 impl CompensationRunner {
+    fn validate_context(&self, ctx: &NodeContext) -> Result<(), String> {
+        self.stack.validate_stack_context(ctx)?;
+        if let Some(store) = &self.state_store {
+            store.validate_state_context(ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn new(stack: Arc<dyn CompensationStack>, executor: Arc<dyn NodeExecutor>) -> Self {
         let state_store = stack.state_store();
         Self {
@@ -237,6 +248,7 @@ impl CompensationRunner {
                 "compensation run mismatch".into(),
             ));
         }
+        self.validate_context(&base_context).map_err(store_error)?;
         let scope = CompensationScope {
             application_id: base_context.application_id.clone(),
             runtime_id: base_context.runtime_id.clone(),

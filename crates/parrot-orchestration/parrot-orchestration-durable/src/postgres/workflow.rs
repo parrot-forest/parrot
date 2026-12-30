@@ -871,6 +871,10 @@ impl PostgresWorkflowStore {
 
 #[async_trait]
 impl CompensationStack for PostgresWorkflowStore {
+    fn validate_stack_context(&self, ctx: &NodeContext) -> Result<(), String> {
+        self.validate_parent(ctx)
+    }
+
     fn state_store(&self) -> Option<Arc<dyn CompensationStateStore>> {
         Some(Arc::new(self.clone()))
     }
@@ -969,6 +973,10 @@ impl CompensationStack for PostgresWorkflowStore {
 
 #[async_trait]
 impl CompensationStateStore for PostgresWorkflowStore {
+    fn validate_state_context(&self, ctx: &NodeContext) -> Result<(), String> {
+        self.validate_parent(ctx)
+    }
+
     async fn get(&self, run: &str) -> Result<Option<CompensationRunRecord>, String> {
         self.compensation(run, |data| Ok(data.state.clone())).await
     }

@@ -3,6 +3,55 @@ use super::*;
 
 const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 
+#[derive(Clone, Default)]
+struct WorkflowBinding(Option<DurableNamespace>);
+
+impl WorkflowBinding {
+    fn run(&self, run: &str) -> Result<(), String> {
+        if let Some(scope) = &self.0 {
+            parrot_orchestration_runtime::feed::check_scope(scope, run)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn identity(&self, app: &str, runtime: &str, tenant: &str, run: &str) -> Result<(), String> {
+        if let Some(scope) = &self.0 {
+            scope
+                .check_run_scope(&DurableNamespace::new(app, runtime, tenant, run))
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn context(&self, ctx: &parrot_orchestration_core::NodeContext) -> Result<(), String> {
+        self.identity(
+            &ctx.application_id,
+            &ctx.runtime_id,
+            &ctx.tenant_id,
+            &ctx.run_id,
+        )
+    }
+
+    fn compensation(&self, scope: &CompensationScope) -> Result<(), String> {
+        self.identity(
+            &scope.application_id,
+            &scope.runtime_id,
+            &scope.tenant_id,
+            &scope.run_id,
+        )
+    }
+
+    fn activity(&self, key: &ActivityKey) -> Result<(), String> {
+        self.identity(
+            &key.application_id,
+            &key.runtime_id,
+            &key.tenant_id,
+            &key.run_id,
+        )
+    }
+}
+
 /// File-backed compensation state. The record is written with the same
 /// temp-file, fsync and per-key stale-lock protocol as checkpoints, so a
 /// compensation failure survives a worker restart without losing the original
@@ -10,38 +59,56 @@ const EVENT_CLAIM_TTL_MS: u64 = 60_000;
 #[derive(Clone)]
 pub struct FileCompensationStateStore {
     store: FileStore,
+    binding: WorkflowBinding,
 }
 
 impl FileCompensationStateStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            binding: WorkflowBinding::default(),
         }
     }
 
     pub fn new_in_namespace(root: impl Into<PathBuf>, namespace: &str) -> Self {
         Self {
             store: FileStore::namespaced(root, namespace),
+            binding: WorkflowBinding::default(),
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            binding: WorkflowBinding(Some(namespace.clone())),
         }
     }
 }
 
 #[async_trait]
 impl CompensationStateStore for FileCompensationStateStore {
+    fn validate_state_context(
+        &self,
+        ctx: &parrot_orchestration_core::NodeContext,
+    ) -> Result<(), String> {
+        self.binding.context(ctx)
+    }
+
     async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String> {
-        self.store
-            .read(&self.store.path("compensation", run_id))
+        self.binding.run(run_id)?;
+        let saved = self
+            .store
+            .read::<CompensationRunRecord>(&self.store.path("compensation", run_id))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if saved.as_ref().is_some_and(|r| r.run_id != run_id) {
+            return Err("wrong compensation run".into());
+        }
+        Ok(saved)
     }
 
     async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
+        self.binding.run(&record.run_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -723,18 +790,21 @@ impl HumanTaskStore for FileHumanTaskStore {
 #[derive(Clone)]
 pub struct FileCompensationStack {
     store: FileStore,
+    binding: WorkflowBinding,
 }
 
 impl FileCompensationStack {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
+            binding: WorkflowBinding::default(),
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
+            binding: WorkflowBinding(Some(namespace.clone())),
         }
     }
 
@@ -743,6 +813,7 @@ impl FileCompensationStack {
         run_id: &str,
         edit: impl FnOnce(&mut CompensationLedger) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.binding.run(run_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -771,6 +842,13 @@ impl FileCompensationStack {
 
 #[async_trait]
 impl CompensationStack for FileCompensationStack {
+    fn validate_stack_context(
+        &self,
+        ctx: &parrot_orchestration_core::NodeContext,
+    ) -> Result<(), String> {
+        self.binding.context(ctx)
+    }
+
     async fn verify_terminal(
         &self,
         scope: &CompensationScope,
@@ -783,6 +861,7 @@ impl CompensationStack for FileCompensationStack {
         scope: &CompensationScope,
         record: &CompensationRunRecord,
     ) -> Result<Vec<parrot_workflow_core::compensation::CompensationFailure>, String> {
+        self.binding.compensation(scope)?;
         self.store
             .read::<CompensationLedger>(&self.store.path("compensation-stack", &scope.run_id))
             .await
@@ -795,6 +874,7 @@ impl CompensationStack for FileCompensationStack {
         scope: &CompensationScope,
         allow_start: bool,
     ) -> Result<CompensationProgress, String> {
+        self.binding.compensation(scope)?;
         self.update_ledger(&scope.run_id, |ledger| ledger.claim(scope, allow_start))
             .await
     }
@@ -804,6 +884,7 @@ impl CompensationStack for FileCompensationStack {
         expected: &CompensationClaim,
         receipt: CompensationReceipt,
     ) -> Result<(), String> {
+        self.binding.compensation(&expected.scope)?;
         self.update_ledger(&expected.scope.run_id, |ledger| {
             ledger.record(expected, receipt)
         })
@@ -817,6 +898,7 @@ impl CompensationStack for FileCompensationStack {
         .await
     }
     async fn register(&self, key: ActivityKey, entry: CompensationEntry) -> Result<(), String> {
+        self.binding.activity(&key)?;
         let run = key.run_id.clone();
         self.update_ledger(&run, |ledger| {
             ledger.insert(
@@ -834,6 +916,7 @@ impl CompensationStack for FileCompensationStack {
         key: &ActivityKey,
         entry: &CompensationEntry,
     ) -> Result<bool, String> {
+        self.binding.activity(key)?;
         let path = self.store.path("compensation-stack", &key.run_id);
         let entries = self
             .store
@@ -853,6 +936,7 @@ impl CompensationStack for FileCompensationStack {
     }
 
     async fn clear(&self, run_id: &str) -> Result<(), String> {
+        self.binding.run(run_id)?;
         let _guard = self.store.lock.lock().await;
         self.store
             .ensure_root()
@@ -883,52 +967,34 @@ impl CompensationStack for FileCompensationStack {
 #[derive(Clone)]
 pub struct FileSubflowStore {
     store: FileStore,
-    scope: Option<DurableNamespace>,
+    binding: WorkflowBinding,
 }
 
 impl FileSubflowStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             store: FileStore::new(root),
-            scope: None,
+            binding: WorkflowBinding::default(),
         }
     }
 
     pub fn new_scoped(root: impl Into<PathBuf>, namespace: &DurableNamespace) -> Self {
         Self {
             store: FileStore::scoped(root, namespace),
-            scope: Some(namespace.clone()),
+            binding: WorkflowBinding(Some(namespace.clone())),
         }
     }
 
     fn check_record(&self, id: &str, record: &SubflowRecord) -> Result<(), String> {
         record.validate_for(id)?;
-        if let Some(scope) = &self.scope {
-            scope
-                .check_run_scope(&DurableNamespace {
-                    run_id: record.parent_run_id.clone(),
-                    ..scope.clone()
-                })
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.binding.run(&record.parent_run_id)
     }
 }
 
 #[async_trait]
 impl SubflowStore for FileSubflowStore {
     fn validate_parent(&self, ctx: &parrot_orchestration_core::NodeContext) -> Result<(), String> {
-        if let Some(scope) = &self.scope {
-            scope
-                .check_run_scope(&DurableNamespace::new(
-                    &ctx.application_id,
-                    &ctx.runtime_id,
-                    &ctx.tenant_id,
-                    &ctx.run_id,
-                ))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.binding.context(ctx)
     }
 
     async fn claim_start(&self, record: SubflowRecord) -> Result<(SubflowRecord, bool), String> {

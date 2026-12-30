@@ -348,6 +348,51 @@ async fn compensation_dispatch_is_unique_and_pending_receipts_are_fenced() {
 }
 
 #[tokio::test]
+async fn compensation_node_rejects_wrong_tenant_before_pending_or_proof() {
+    use parrot_workflow_runtime::CompensationRunner;
+    let Some(base) = store().await else { return };
+    let ns = base.namespace().clone();
+    let workflow = Workflow::new(base).unwrap();
+    let mut ctx = context(&ns);
+    ctx.tenant_id = "foreign".into();
+    ctx.node_id = "order::compensate".into();
+    ctx.input = OrchestrationValue::Map(BTreeMap::from([
+        ("node_id".into(), OrchestrationValue::text("order")),
+        ("message".into(), OrchestrationValue::text("failed")),
+    ]));
+    let mut node = review();
+    node.kind = parrot_workflow_core::COMPENSATION.into();
+    node.id = ctx.node_id.clone();
+    node.config = OrchestrationValue::text("stop");
+    let runner = CompensationRunner::new(
+        Arc::new(workflow.clone()),
+        Arc::new(human(workflow.clone())),
+    );
+    assert!(runner.execute(&node, ctx.clone()).await.is_err());
+    assert!(runner
+        .resolution_proof(&node, &ctx, "step:compensation-stack")
+        .await
+        .is_err());
+    assert!(CompensationStateStore::get(&workflow, &ns.run_id)
+        .await
+        .unwrap()
+        .is_none());
+    ctx.tenant_id = ns.tenant_id.clone();
+    assert!(matches!(
+        runner.execute(&node, ctx).await.unwrap(),
+        NodeOutcome::Failed(_)
+    ));
+    assert_eq!(
+        CompensationStateStore::get(&workflow, &ns.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        parrot_workflow_core::CompensationRunStatus::Completed
+    );
+}
+
+#[tokio::test]
 async fn manual_compensation_reopens_with_original_failure_and_rejects_changed_projection() {
     let Some(base) = store().await else { return };
     let ns = base.namespace().clone();

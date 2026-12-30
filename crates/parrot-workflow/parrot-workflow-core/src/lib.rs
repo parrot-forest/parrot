@@ -646,6 +646,15 @@ impl CompensationRegistration {
 
 #[async_trait]
 pub trait CompensationStack: Send + Sync {
+    /// Check the caller before any projection access or dispatch.
+    /// An unbound stack requires isolation by its host.
+    fn validate_stack_context(
+        &self,
+        _ctx: &parrot_orchestration_core::NodeContext,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Use the same run-scoped backend for the projection when available.
     fn state_store(&self) -> Option<Arc<dyn CompensationStateStore>> {
         None
@@ -780,6 +789,14 @@ impl CompensationRunRecord {
 
 #[async_trait]
 pub trait CompensationStateStore: Send + Sync {
+    /// Check the caller before using a run-only key. Override for shared stores.
+    fn validate_state_context(
+        &self,
+        _ctx: &parrot_orchestration_core::NodeContext,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn get(&self, run_id: &str) -> Result<Option<CompensationRunRecord>, String>;
     async fn save(&self, record: CompensationRunRecord) -> Result<(), String>;
 }
