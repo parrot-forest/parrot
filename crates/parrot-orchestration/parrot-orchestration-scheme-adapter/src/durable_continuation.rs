@@ -152,6 +152,7 @@ impl DurableSchemeContinuationStore {
             ));
         }
         let mut previous: Option<Record> = None;
+        let mut previous_id = None;
         for event in &page.events {
             let Some(OrchestrationValue::Text(payload)) = &event.payload else {
                 return Err(Error::Invalid("missing continuation projection".into()));
@@ -160,10 +161,11 @@ impl DurableSchemeContinuationStore {
                 serde_json::from_str(payload).map_err(|e| Error::Invalid(e.to_string()))?;
             self.validate(id, &record)?;
             let invalid = || Error::Invalid("invalid continuation history".into());
+            let event_id = uuid::Uuid::parse_str(&event.event_id).map_err(|_| invalid())?;
             if event.run_id != stream
                 || event.node_id.as_ref() != Some(&record.node_id)
                 || event.step_id.as_ref() != Some(&record.step_id)
-                || uuid::Uuid::parse_str(&event.event_id).is_err()
+                || previous_id == Some(event_id)
             {
                 return Err(invalid());
             }
@@ -183,6 +185,7 @@ impl DurableSchemeContinuationStore {
             {
                 return Err(invalid());
             }
+            previous_id = Some(event_id);
             previous = Some(record);
         }
         Ok(previous)
@@ -281,6 +284,26 @@ mod tests {
             store.load("id").await.unwrap().unwrap().state,
             State::Pending
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_history_rejects_repeated_event_identity() {
+        let events = Arc::new(MemoryEventStore::default());
+        let scope = DurableNamespace::new("app", "runtime", "tenant", "run");
+        let store = DurableSchemeContinuationStore::new(events.clone(), scope).unwrap();
+        store.create(pending()).await.unwrap();
+        let end = store.resolve("id", 1, State::Cancelled).await.unwrap();
+        let stream = store.stream("id").unwrap();
+        let mut page = events.read_from(&stream, None, 2).await.unwrap();
+        assert_eq!(store.decode_history("id", &page).unwrap(), Some(end));
+        let first = uuid::Uuid::parse_str(&page.events[0].event_id).unwrap();
+        for duplicate in [first.to_string(), first.simple().to_string()] {
+            page.events[1].event_id = duplicate;
+            assert!(matches!(
+                store.decode_history("id", &page),
+                Err(Error::Invalid(_))
+            ));
+        }
     }
 
     #[tokio::test]

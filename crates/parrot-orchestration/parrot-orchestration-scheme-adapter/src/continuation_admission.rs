@@ -103,6 +103,16 @@ fn valid_digest(value: &str) -> bool {
     })
 }
 
+impl State {
+    // A continuation has one creation and at most one terminal CAS.
+    pub(super) fn record_version(&self) -> u64 {
+        match self {
+            Self::Pending => 1,
+            _ => 2,
+        }
+    }
+}
+
 impl Record {
     pub const BOUND_PROTOCOL_VERSION: u16 = 2;
 
@@ -117,22 +127,28 @@ impl Record {
         limits
     }
 
-    fn validate_failure(&self, state: &State) -> Result<(), Error> {
-        if let (Some(_), State::Failed { code, message, .. }) = (&self.admission, state) {
-            let limit = self.result_limits().max_encoded_bytes;
-            // Bound the raw fields before serializing escaped diagnostic text.
-            if code.len().saturating_add(message.len()) > limit
-                || code.trim().is_empty()
-                || message.trim().is_empty()
-                || serde_json::to_vec(state)
-                    .map_err(|e| Error::Invalid(e.to_string()))?
-                    .len()
-                    > limit
-            {
-                return Err(Error::Invalid(
-                    "invalid or oversized continuation failure".into(),
-                ));
-            }
+    fn validate_diagnostic(&self, state: &State) -> Result<(), Error> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let (code, text) = match state {
+            State::Failed { code, message, .. } => (Some(code), message),
+            State::Unknown { reason, .. } => (None, reason),
+            _ => return Ok(()),
+        };
+        let limit = self.result_limits().max_encoded_bytes;
+        // Bound the raw fields before serializing escaped diagnostic text.
+        if text.len().saturating_add(code.map_or(0, String::len)) > limit
+            || text.trim().is_empty()
+            || code.is_some_and(|value| value.trim().is_empty())
+            || serde_json::to_vec(state)
+                .map_err(|e| Error::Invalid(e.to_string()))?
+                .len()
+                > limit
+        {
+            return Err(Error::Invalid(
+                "invalid or oversized continuation diagnostic".into(),
+            ));
         }
         Ok(())
     }
@@ -175,7 +191,7 @@ impl Record {
     }
 
     fn validate_result(&self, state: &State, updated_at: u64) -> Result<(), Error> {
-        self.validate_failure(state)?;
+        self.validate_diagnostic(state)?;
         if let State::Completed { output } = state {
             if self.admission.is_some() && self.deadline_unix_ms.is_some_and(|d| updated_at >= d) {
                 return Err(Error::Invalid("late continuation result".into()));
@@ -241,11 +257,7 @@ impl Record {
         self.validate()?;
         let mut normalized = expected.clone();
         normalized.updated_at_unix_ms = self.updated_at_unix_ms;
-        normalized.version = if matches!(self.state, State::Pending) {
-            1
-        } else {
-            2
-        };
+        normalized.version = self.state.record_version();
         normalized.state = self.state.clone();
         if expected.version != 1 || !matches!(expected.state, State::Pending) || &normalized != self
         {

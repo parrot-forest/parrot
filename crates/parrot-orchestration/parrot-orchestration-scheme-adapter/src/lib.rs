@@ -1141,9 +1141,13 @@ impl SchemeContinuationRecord {
                 )));
             }
         }
-        if self.version == 0 {
+        // Legacy files with an exhausted revision remain readable for
+        // inspection. They cannot be resolved or published into a VM.
+        if self.version == 0
+            || (self.admission.is_some() && self.version != self.state.record_version())
+        {
             return Err(SchemeContinuationError::Invalid(
-                "continuation version must be non-zero".into(),
+                "continuation version does not match its state".into(),
             ));
         }
         if self.generation == 0 {
@@ -1178,10 +1182,13 @@ impl SchemeContinuationRecord {
     }
 
     fn resolved(&self, state: SchemeContinuationState) -> Result<Self, SchemeContinuationError> {
+        if self.version != 1 || !matches!(self.state, SchemeContinuationState::Pending) {
+            return Err(SchemeContinuationError::Invalid(
+                "expected a pending continuation at revision 1".into(),
+            ));
+        }
         let mut next = self.clone();
-        next.version = self.version.checked_add(1).ok_or_else(|| {
-            SchemeContinuationError::Invalid("continuation version exhausted".into())
-        })?;
+        next.version = 2;
         next.state = state;
         next.updated_at_unix_ms = now_unix_ms();
         next.validate()?;
@@ -1745,6 +1752,11 @@ fn publish_continuation(
     record: &SchemeContinuationRecord,
     token: &PendingToken,
 ) -> Result<bool, SchemeAdapterError> {
+    if record.version != record.state.record_version() {
+        return Err(SchemeAdapterError::Conversion(
+            "continuation version does not match its state".into(),
+        ));
+    }
     match &record.state {
         SchemeContinuationState::Pending => Ok(false),
         SchemeContinuationState::Completed { output } => {

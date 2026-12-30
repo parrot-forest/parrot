@@ -104,6 +104,73 @@ fn failure(code: &str, message: &str) -> State {
     }
 }
 
+fn uncertain(reason: &str) -> State {
+    State::Unknown {
+        reason: reason.into(),
+        retryable: true,
+    }
+}
+
+#[test]
+fn recovery_unknown_obeys_encoded_budget_and_legacy_policy() {
+    let mut pending = record();
+    let state = uncertain("receipt \"pending\"\n");
+    let size = serde_json::to_vec(&state).unwrap().len() as u64;
+    let budget = &mut pending.admission.as_mut().unwrap().budget;
+    budget.max_bytes = size + 7;
+    budget.consumed_bytes = 7;
+    pending.resolved(state.clone()).unwrap();
+    pending.admission.as_mut().unwrap().budget.consumed_bytes += 1;
+    assert!(matches!(pending.resolved(state), Err(Error::Invalid(_))));
+    pending.resolved(State::Cancelled).unwrap();
+    pending.admission = None;
+    pending.protocol_version = Record::PROTOCOL_VERSION;
+    pending.resolved(uncertain("")).unwrap();
+}
+
+#[test]
+fn recovery_only_accepts_the_pending_and_terminal_revisions() {
+    let mut pending = record();
+    let mut terminal = pending.resolved(completed("2/3")).unwrap();
+    for version in [2, 3, u64::MAX] {
+        pending.version = version;
+        assert!(matches!(pending.validate(), Err(Error::Invalid(_))));
+    }
+    for version in [1, 3, u64::MAX] {
+        terminal.version = version;
+        assert!(matches!(terminal.validate(), Err(Error::Invalid(_))));
+    }
+    pending.admission = None;
+    pending.protocol_version = Record::PROTOCOL_VERSION;
+    for version in [2, 3, u64::MAX] {
+        pending.version = version;
+        pending.validate().unwrap();
+        assert!(matches!(
+            pending.resolved(State::Cancelled),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn recovery_file_rejects_inconsistent_status_before_resolution() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = FileSchemeContinuationStore::new(&root);
+    let mut cp = record();
+    store.create(cp.clone()).await.unwrap();
+    cp.version = 2;
+    let path = store.path_for("call");
+    let bytes = serde_json::to_vec(&cp).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let read = store.load("call").await;
+    let write = store.resolve("call", 2, completed("2/3")).await;
+    let after = std::fs::read(path).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(matches!(read, Err(Error::Invalid(_))));
+    assert!(matches!(write, Err(Error::Invalid(_))));
+    assert_eq!(bytes, after);
+}
+
 #[test]
 fn failure_budget_uses_encoded_bytes_and_keeps_legacy_compatibility() {
     let mut pending = record();
@@ -139,7 +206,12 @@ async fn invalid_terminal_never_reaches_external_store() {
     }
     let pending = record();
     let store = ReadOnly(pending.clone());
-    for state in [failure(" ", "error"), failure("E", " "), completed("(")] {
+    for state in [
+        failure(" ", "error"),
+        failure("E", " "),
+        completed("("),
+        uncertain("  "),
+    ] {
         assert!(matches!(
             commit_continuation(&store, &pending, state).await,
             Err(Error::Invalid(_))
@@ -156,6 +228,7 @@ async fn check_store(store: &dyn SchemeContinuationStore) {
     for state in [
         failure("", "error"),
         failure("E", "  "),
+        uncertain(" \t"),
         completed("("),
         completed("2/3 1"),
         completed(" 2/3"),

@@ -203,6 +203,15 @@ async fn service_restart_after_lost_ack() {
     ));
     let mut vm = suspended_vm();
     let token = vm.pending_operation().unwrap();
+    for version in [1, 3, u64::MAX] {
+        let mut invalid = recovered.clone();
+        invalid.version = version;
+        assert!(replay_continuation(&invalid, &token).is_err());
+        assert!(matches!(
+            token.state(),
+            parrot_scheme_rust::PendingState::Pending
+        ));
+    }
     assert!(replay_continuation(&recovered, &token).unwrap());
     assert!(!replay_continuation(&recovered, &token).unwrap());
     let RunState::Complete(done) = drive_pending(&mut vm) else {
