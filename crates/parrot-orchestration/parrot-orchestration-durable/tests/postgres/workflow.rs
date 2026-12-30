@@ -373,6 +373,9 @@ async fn manual_compensation_reopens_with_original_failure_and_rejects_changed_p
     a.save(record.clone()).await.unwrap();
     drop(a);
     let b = reopen(ns).await;
+    let mut retry = record.clone();
+    retry.updated_unix_ms += 1;
+    b.save(retry).await.unwrap();
     assert_eq!(
         CompensationStateStore::get(&b, &s.run_id)
             .await

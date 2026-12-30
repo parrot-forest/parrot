@@ -1006,23 +1006,8 @@ impl CompensationStateStore for PostgresWorkflowStore {
         use CompensationRunStatus::*;
         let run = record.run_id.clone();
         self.compensation(&run, |data| {
-            if let Some(old) = &data.state {
-                if old.original_error != record.original_error
-                    || old.attempted > record.attempted
-                    || !record.failures.starts_with(&old.failures)
-                {
-                    return Err("compensation projection regression".into());
-                }
-                if matches!(old.status, Completed | Failed | ManualIntervention) {
-                    return if old.status == record.status
-                        && old.attempted == record.attempted
-                        && old.failures == record.failures
-                    {
-                        Ok(())
-                    } else {
-                        Err("compensation projection is terminal".into())
-                    };
-                }
+            if !record.should_write(data.state.as_ref())? {
+                return Ok(());
             }
             match &data.ledger {
                 CompensationLedger::Open(_)

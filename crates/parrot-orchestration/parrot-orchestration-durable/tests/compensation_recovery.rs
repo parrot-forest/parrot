@@ -4,10 +4,110 @@ use parrot_orchestration_durable::{FileCompensationStack, FileCompensationStateS
 use parrot_orchestration_runtime::{CancellationHandle, NodeError, NodeExecutor, RuntimeError};
 use parrot_workflow_core::{
     compensation::{CompensationAction, CompensationReceipt, CompensationScope},
-    CompensationEntry, CompensationRunStatus, CompensationStack, CompensationStateStore,
+    CompensationEntry, CompensationRunRecord, CompensationRunStatus, CompensationStack,
+    CompensationStateStore, MemoryCompensationStateStore,
 };
 use parrot_workflow_runtime::{CompensationFailurePolicy, CompensationRunner};
 use std::{io::Write, path::PathBuf, sync::Arc};
+
+fn projection(status: CompensationRunStatus) -> CompensationRunRecord {
+    use CompensationRunStatus::*;
+    CompensationRunRecord {
+        run_id: format!("order-{status:?}"),
+        status,
+        original_error: Some("checkout failed".into()),
+        attempted: if status == Pending { 0 } else { 2 },
+        failures: if matches!(status, Failed | ManualIntervention | Running) {
+            vec!["refund refused".into()]
+        } else {
+            vec![]
+        },
+        updated_unix_ms: 1,
+    }
+}
+
+async fn check_projection(store: &dyn CompensationStateStore) {
+    use CompensationRunStatus::*;
+    for status in [Pending, Running, Failed, ManualIntervention, Completed] {
+        let saved = projection(status);
+        store.save(saved.clone()).await.unwrap();
+        let mut conflict = saved.clone();
+        conflict.original_error = Some("another cause".into());
+        assert!(store.save(conflict).await.is_err(), "{status:?} lost cause");
+        if status != Pending {
+            let mut earlier = saved.clone();
+            earlier.attempted -= 1;
+            assert!(store.save(earlier).await.is_err());
+        }
+        if !saved.failures.is_empty() {
+            let mut changed = saved.clone();
+            changed.failures[0] = "other".into();
+            assert!(store.save(changed).await.is_err());
+        }
+        if matches!(status, Failed | ManualIntervention | Completed) {
+            let mut retry = saved.clone();
+            retry.updated_unix_ms += 100;
+            store.save(retry).await.unwrap();
+            let mut stale = saved.clone();
+            stale.status = Running;
+            stale.attempted += 1;
+            assert!(store.save(stale).await.is_err());
+        }
+        assert_eq!(
+            store.get(&saved.run_id).await.unwrap().as_ref(),
+            Some(&saved)
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_projection_never_replaces_the_original_cause_or_terminal_receipt() {
+    check_projection(&MemoryCompensationStateStore::default()).await;
+}
+
+#[tokio::test]
+async fn file_projection_never_replaces_the_original_cause_or_terminal_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    check_projection(&FileCompensationStateStore::new(dir.path())).await;
+}
+
+#[tokio::test]
+async fn running_projection_only_adds_failures_for_new_receipts() {
+    let store = MemoryCompensationStateStore::default();
+    let mut running = projection(CompensationRunStatus::Running);
+    running.attempted = 3;
+    running.failures.clear();
+    store.save(running.clone()).await.unwrap();
+    running.failures.push("third failed".into());
+    assert!(store.save(running.clone()).await.is_err());
+    running.status = CompensationRunStatus::Failed;
+    running.failures.push("extra failure".into());
+    assert!(store.save(running.clone()).await.is_err());
+    running.failures.pop();
+    store.save(running).await.unwrap();
+}
+
+#[tokio::test]
+async fn competing_file_writers_cannot_reopen_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = FileCompensationStateStore::new(dir.path());
+    let b = FileCompensationStateStore::new(dir.path());
+    let mut failed = projection(CompensationRunStatus::Failed);
+    let mut running = failed.clone();
+    running.status = CompensationRunStatus::Running;
+    running.failures.clear();
+    a.save(running.clone()).await.unwrap();
+    let mut other = failed.clone();
+    other.failures[0] = "conflicting result".into();
+    let (left, right) = tokio::join!(a.save(failed.clone()), b.save(other.clone()));
+    assert_ne!(left.is_ok(), right.is_ok());
+    if right.is_ok() {
+        failed = other;
+    }
+    assert!(b.save(running).await.is_err());
+    let reopened = FileCompensationStateStore::new(dir.path());
+    assert_eq!(reopened.get(&failed.run_id).await.unwrap(), Some(failed));
+}
 
 fn context() -> NodeContext {
     NodeContext {
@@ -191,6 +291,63 @@ async fn concurrent_stacks_grant_one_dispatch_and_reject_stale_receipts() {
         a.claim(&scope, false).await.unwrap().action,
         CompensationAction::Finished
     );
+}
+
+#[test]
+fn impossible_failure_history_cannot_be_replayed_or_advance_a_claim() {
+    use parrot_workflow_core::compensation::CompensationLedger;
+    for policy in [
+        CompensationFailurePolicy::ManualIntervention,
+        CompensationFailurePolicy::Continue,
+    ] {
+        let mut ledger = CompensationLedger::default();
+        for id in ["release", "refund"] {
+            ledger
+                .insert(
+                    "order",
+                    parrot_workflow_core::CompensationRegistration {
+                        step: None,
+                        entry: entry(id),
+                    },
+                )
+                .unwrap();
+        }
+        let scope = CompensationScope {
+            application_id: "workflow".into(),
+            runtime_id: "rt".into(),
+            tenant_id: "tenant".into(),
+            run_id: "order".into(),
+            flow_version: 1,
+            policy,
+        };
+        let mut record = projection(CompensationRunStatus::ManualIntervention);
+        record.run_id = "order".into();
+        record.attempted = 1;
+        if policy == CompensationFailurePolicy::Continue {
+            record.status = CompensationRunStatus::Failed;
+            record.failures.push("release failed".into());
+            record.attempted = 2;
+        }
+        for reason in &record.failures {
+            let CompensationAction::Dispatch(claim) = ledger.claim(&scope, true).unwrap().action
+            else {
+                panic!("expected exclusive claim")
+            };
+            ledger
+                .record(&claim, CompensationReceipt::Failed(reason.clone()))
+                .unwrap();
+        }
+        ledger.verify_terminal(&scope, &record).unwrap();
+        let mut corrupt = ledger.clone();
+        let CompensationLedger::Running { failures, .. } = &mut corrupt else {
+            unreachable!()
+        };
+        failures[0].compensation_node_id = "release".into();
+        assert!(corrupt.terminal_failures(&scope, &record).is_err());
+        assert!(corrupt.claim(&scope, false).is_err());
+        record.run_id = "other".into();
+        assert!(ledger.terminal_failures(&scope, &record).is_err());
+    }
 }
 
 #[test]

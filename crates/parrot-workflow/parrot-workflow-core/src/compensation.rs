@@ -80,6 +80,43 @@ impl Default for CompensationLedger {
 }
 
 impl CompensationLedger {
+    fn verify_history(&self) -> Result<(), String> {
+        let Self::Running {
+            scope,
+            entries,
+            confirmed,
+            failures,
+            active,
+        } = self
+        else {
+            return Ok(());
+        };
+        let count = *confirmed as usize;
+        if count > entries.len() || failures.len() > count {
+            return Err("invalid compensation progress".into());
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        // Only failures are persisted. Successful entries can occur between
+        // them when the policy allows continuing after a failure.
+        let valid = if scope.policy == CompensationFailurePolicy::Continue {
+            let mut completed = entries.iter().rev().take(count);
+            failures
+                .iter()
+                .all(|f| completed.any(|r| r.entry.compensation_node_id == f.compensation_node_id))
+        } else {
+            failures.len() == 1
+                && active.is_none()
+                && failures[0].compensation_node_id
+                    == entries[entries.len() - count].entry.compensation_node_id
+        };
+        if !valid {
+            return Err("compensation failure history does not match dispatch order".into());
+        }
+        Ok(())
+    }
+
     /// Read the verified receipt details from the same ledger snapshot.
     pub fn terminal_failures(
         &self,
@@ -99,6 +136,10 @@ impl CompensationLedger {
         record: &super::CompensationRunRecord,
     ) -> Result<(), String> {
         use super::CompensationRunStatus;
+        if record.run_id != scope.run_id {
+            return Err("wrong compensation run".into());
+        }
+        self.verify_history()?;
         match self {
             Self::Open(_) if record.status == CompensationRunStatus::ManualIntervention => Ok(()),
             Self::Running {
@@ -179,6 +220,7 @@ impl CompensationLedger {
         requested: &CompensationScope,
         allow_start: bool,
     ) -> Result<CompensationProgress, String> {
+        self.verify_history()?;
         if let Self::Open(entries) = self {
             if !allow_start {
                 return Err("legacy compensation run requires reconciliation".into());
@@ -220,10 +262,7 @@ impl CompensationLedger {
         else {
             unreachable!()
         };
-        if scope != requested
-            || *confirmed as usize > entries.len()
-            || failures.len() > *confirmed as usize
-        {
+        if scope != requested {
             return Err("compensation scope or progress conflict".into());
         }
         let stopped = !failures.is_empty() && scope.policy != CompensationFailurePolicy::Continue;
@@ -263,6 +302,7 @@ impl CompensationLedger {
         expected: &CompensationClaim,
         receipt: CompensationReceipt,
     ) -> Result<(), String> {
+        self.verify_history()?;
         let Self::Running {
             scope,
             entries,

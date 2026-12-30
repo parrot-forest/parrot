@@ -53,19 +53,13 @@ impl CompensationStateStore for FileCompensationStateStore {
             .await
             .map_err(|error| error.to_string())?;
         let path = self.store.path("compensation", &record.run_id);
-        if let Some(existing) = self
+        let existing = self
             .store
             .read::<CompensationRunRecord>(&path)
             .await
-            .map_err(|error| error.to_string())?
-        {
-            if matches!(
-                existing.status,
-                CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
-            ) && existing.status != record.status
-            {
-                return Err("terminal compensation state cannot regress".into());
-            }
+            .map_err(|error| error.to_string())?;
+        if !record.should_write(existing.as_ref())? {
+            return Ok(());
         }
         self.store
             .write(&path, &record)

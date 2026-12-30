@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Memory, file and PostgreSQL compensation stores reject changes to the
+  original cause, earlier attempts, impossible failure histories and conflicting
+  terminal writes. Replaying a terminal projection preserves its first timestamp.
 - Workflow manual compensation reports retain the failed node and reason on
   replay from sealed memory, file and PostgreSQL ledgers. The stored format
   is unchanged. Custom stacks may implement `terminal_failures` to recover

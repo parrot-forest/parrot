@@ -678,6 +678,48 @@ pub struct CompensationRunRecord {
 }
 
 impl CompensationRunRecord {
+    /// Check a proposed projection while holding the store's write lock.
+    /// An identical terminal retry keeps the original receipt and timestamp.
+    pub fn should_write(&self, previous: Option<&Self>) -> Result<bool, String> {
+        use CompensationRunStatus::*;
+        let failures = self.failures.len();
+        let attempts = self.attempted as usize;
+        let valid = match self.status {
+            Pending => attempts == 0 && failures == 0,
+            Running => failures < attempts,
+            Completed => failures == 0,
+            Failed | ManualIntervention => failures > 0 && failures <= attempts,
+        };
+        if self.run_id.trim().is_empty() || !valid {
+            return Err("invalid compensation projection".into());
+        }
+        let Some(old) = previous else {
+            return Ok(true);
+        };
+        // Running counts the current claim before its receipt is known.
+        let confirmed = |r: &Self| r.attempted.saturating_sub(u32::from(r.status == Running));
+        let new_receipts = confirmed(self).saturating_sub(confirmed(old));
+        if old.run_id != self.run_id
+            || old.original_error != self.original_error
+            || old.attempted > self.attempted
+            || !self.failures.starts_with(&old.failures)
+            || (old.status == Running && self.status == Pending)
+            || failures.saturating_sub(old.failures.len()) > new_receipts as usize
+        {
+            return Err("compensation projection regression".into());
+        }
+        if matches!(old.status, Completed | Failed | ManualIntervention) {
+            if old.status != self.status
+                || old.attempted != self.attempted
+                || old.failures != self.failures
+            {
+                return Err("compensation projection is terminal".into());
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn legacy_failures(&self) -> Vec<compensation::CompensationFailure> {
         self.failures
             .iter()
@@ -708,16 +750,9 @@ impl CompensationStateStore for MemoryCompensationStateStore {
 
     async fn save(&self, record: CompensationRunRecord) -> Result<(), String> {
         let mut records = self.records.write().await;
-        if let Some(existing) = records.get(&record.run_id) {
-            if matches!(
-                existing.status,
-                CompensationRunStatus::Completed | CompensationRunStatus::ManualIntervention
-            ) && existing.status != record.status
-            {
-                return Err("terminal compensation record cannot regress".into());
-            }
+        if record.should_write(records.get(&record.run_id))? {
+            records.insert(record.run_id.clone(), record);
         }
-        records.insert(record.run_id.clone(), record);
         Ok(())
     }
 }
