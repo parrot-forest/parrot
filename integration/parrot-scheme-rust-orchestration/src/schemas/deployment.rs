@@ -2,6 +2,9 @@ use super::*;
 use parrot_orchestration_core::{SchemaError, SchemaSnapshot};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "postgres-contracts")]
+mod signed;
+
 const SCOPE: &str = "billing/tenant-a";
 const REVISION: u64 = 21;
 
@@ -63,6 +66,10 @@ async fn publish() -> SchemaSnapshot {
 
 async fn consume(bytes: &[u8], digest: [u8; 32]) {
     let registry = SchemeSchema::restore_registry(bytes, digest, SCOPE, REVISION).unwrap();
+    exercise(registry, bytes).await;
+}
+
+async fn exercise(registry: SchemaRegistry, bytes: &[u8]) {
     let first = registry.get("invoice", 1).unwrap();
     let price = registry.get("price", 1).unwrap();
     let next = registry.get("invoice", 2).unwrap();

@@ -171,6 +171,17 @@ SCENARIOS = {
 
 # The PostgreSQL job and the release rehearsal use the same exact test names.
 POSTGRES_SCENARIOS = {
+    "scheme-schema-postgres": (
+        "scheme-rust",
+        "schemas::deployment::signed::concurrent_publishers_choose_one_digest_and_one_authority",
+        "schemas::deployment::signed::damaged_snapshot_or_signature_never_reaches_the_scheme_compiler",
+        "schemas::deployment::signed::invalid_releases_never_replace_the_registry",
+        "schemas::deployment::signed::new_revision_during_compilation_fences_old_read",
+        "schemas::deployment::signed::restart_rebuilds_the_signed_scheme_registry_and_runs_the_flow",
+        "schemas::deployment::signed::revocation_and_regrant_do_not_reset_the_revision_floor",
+        "schemas::deployment::signed::revocation_during_compilation_fences_both_install_and_restore",
+        "schemas::deployment::signed::signed_release_is_bound_to_every_namespace_component_and_scope",
+    ),
     "scheme-approval-postgres": (
         "scheme-rust",
         "schemas::approval::postgres_approval_restarts_with_a_new_pool_and_vm",

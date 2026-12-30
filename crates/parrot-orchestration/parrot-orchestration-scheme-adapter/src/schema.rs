@@ -30,17 +30,25 @@ impl SchemeSchema {
             trusted_digest,
             scope,
             revision,
-            |descriptor| {
-                let SchemaSource::SchemeDatum(source) = &descriptor.source else {
-                    return Err(SchemaError::Unbound(descriptor.id.clone()));
-                };
-                let invalid = || SchemaError::Unbound(descriptor.id.clone());
-                let source = std::str::from_utf8(source).map_err(|_| invalid())?;
-                let compiled = Self::compile(&descriptor.id, descriptor.version, source)
-                    .map_err(|_| invalid())?;
-                Ok(Arc::new(compiled))
-            },
+            Self::compile_descriptor,
         )
+    }
+
+    /// Local compiler for registry restoration, including signed deployments.
+    pub fn compile_descriptor(
+        descriptor: &SchemaDescriptor,
+    ) -> Result<Arc<dyn SchemaValidator>, SchemaError> {
+        let invalid = || SchemaError::Unbound(descriptor.id.clone());
+        let SchemaSource::SchemeDatum(source) = &descriptor.source else {
+            return Err(invalid());
+        };
+        let source = std::str::from_utf8(source).map_err(|_| invalid())?;
+        let compiled =
+            Self::compile(&descriptor.id, descriptor.version, source).map_err(|_| invalid())?;
+        if compiled.descriptor() != descriptor {
+            return Err(invalid());
+        }
+        Ok(Arc::new(compiled))
     }
 
     pub fn compile(

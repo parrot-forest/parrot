@@ -1824,6 +1824,7 @@ dependencies = [
  "parrot-workflow-core",
  "parrot-workflow-runtime",
  "rcgen",
+ "ring",
  "serde_json",
  "sqlx",
  "tempfile",

@@ -26,6 +26,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+ring = "0.17"
 parrot = { package = "parrot-actor", path = "../../crates/parrot" }
 parrot-api = { path = "../../crates/parrot-api" }
 parrot-orchestration-parrot-adapter = { path = "../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter", features = ["remote"] }

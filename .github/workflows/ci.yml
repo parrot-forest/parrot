@@ -1156,6 +1156,7 @@ jobs:
         run: |
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --no-default-features --features postgres-core --test postgres --test runtime_atomic -- --nocapture
           python3 -B scripts/ci_cargo_test.py --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts live::mtls::policy -- --nocapture
+          python3 -B scripts/orchestration_scenarios.py scheme-schema-postgres
           python3 -B scripts/ci_cargo_test.py --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts control::subscription::archive:: -- --nocapture
           python3 -B scripts/orchestration_scenarios.py scheme-approval-postgres
           cargo clippy --locked --manifest-path integration/parrot-scheme-rust-orchestration/Cargo.toml --features postgres-contracts --all-targets -- -D warnings

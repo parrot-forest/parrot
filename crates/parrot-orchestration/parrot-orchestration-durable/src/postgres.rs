@@ -27,6 +27,7 @@ mod feed;
 pub use feed::{FeedPage, FeedSnapshot};
 mod history;
 mod retention;
+pub mod schema_deployment;
 mod wait_cancel;
 pub use authority::PostgresCapabilityAuthority;
 pub use history::ArchiveReport;
@@ -92,6 +93,19 @@ pub use worker::{
 /// key so two tenants or runtime instances cannot observe one another's data.
 /// Deployments should apply this text through their normal migration tooling.
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists orchestration_schema_authorities (
+  application_id text not null, runtime_id text not null, tenant_id text not null, scope text not null,
+  epoch bigint not null check(epoch>0), public_key bytea check(octet_length(public_key)=32),
+  primary key(application_id,runtime_id,tenant_id,scope)
+);
+create table if not exists orchestration_schema_deployments (
+  application_id text not null, runtime_id text not null, tenant_id text not null, scope text not null,
+  epoch bigint not null check(epoch>0), revision bigint not null check(revision>0),
+  digest bytea not null check(octet_length(digest)=32),
+  signature bytea not null check(octet_length(signature)=64),
+  snapshot bytea not null check(octet_length(snapshot) between 1 and 16777216),
+  primary key(application_id,runtime_id,tenant_id,scope)
+);
 create table if not exists orchestration_operation_authorities (
   application_id text not null, runtime_id text not null, tenant_id text not null,
   revision bigint not null check(revision>0), public_keys jsonb,
