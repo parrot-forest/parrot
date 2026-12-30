@@ -1,5 +1,5 @@
 use crate::{
-    ActorCapabilityMask, ActorHostBackend, CapabilityRegistry, Datum, Error, Failure,
+    ActorCapabilityMask, ActorCommand, ActorHostBackend, CapabilityRegistry, Datum, Error, Failure,
     LocalActorBackend, Result,
     actor_lib::{ActiveSliceContext, SliceGuard},
     runtime::{SharedTemplate, VmExecutionMode, default_shared_template},
@@ -22,6 +22,8 @@ pub struct SchemeActorConfig {
     pub slice: u64,
     pub capabilities: ActorCapabilityMask,
     pub max_concurrent_outbound: usize,
+    /// Per-invocation deadline, including startup, VM slices and host calls.
+    /// Expiry after execution begins retires the partially executed VM.
     pub default_timeout: Duration,
     /// When true, recoverable downstream failures are routed back via `PendingToken::fail`
     /// so Scheme `(guard ...)` can catch and handle them.
@@ -435,12 +437,29 @@ impl SchemeActor {
         if vm.is_running() {
             return Reply::state(self.generation, Status::Busy);
         }
+        let Some(deadline) = Instant::now().checked_add(self.config.default_timeout) else {
+            return Reply::failure(
+                self.generation,
+                VmError::new(ErrorKind::Range, "resident deadline overflow"),
+            );
+        };
+        let expired = || {
+            Reply::failure(
+                self.generation,
+                VmError::new(
+                    ErrorKind::HostTimeout,
+                    "resident invocation deadline expired",
+                ),
+            )
+        };
+        if Instant::now() >= deadline {
+            return expired();
+        }
         if let Err(err) = vm.start_named(name, source) {
             return Reply::failure(self.generation, err);
         }
 
         let (tx, mut rx) = mpsc::channel(self.config.max_concurrent_outbound.max(1));
-        let deadline = Instant::now() + self.config.default_timeout;
         let registry = std::mem::take(&mut self.registry);
         let mut invocation = ResidentInvocation {
             slot: &mut self.vm,
@@ -463,38 +482,72 @@ impl SchemeActor {
         };
         let slice_ctx = &mut invocation.context;
 
+        let mut resuming = false;
         let result = loop {
+            // Return through ResidentInvocation::drop on expiry, even if
+            // this slice completed after mutating the interaction state.
+            if Instant::now() >= deadline {
+                return expired();
+            }
             let step = {
                 let _guard = SliceGuard::enter(slice_ctx);
                 vm.run_slice(self.config.slice)
             };
+            if Instant::now() >= deadline {
+                return expired();
+            }
             match step {
-                Ok(RunState::Yielded) => tokio::task::yield_now().await,
+                Ok(RunState::Yielded) => {
+                    resuming = false;
+                    tokio::task::yield_now().await;
+                }
                 Ok(RunState::Waiting { remaining }) => {
-                    let Ok(pending) = rx.try_recv() else {
+                    let Ok(mut pending) = rx.try_recv() else {
+                        // A one-step slice can finish VM maintenance while
+                        // the already resolved token still occupies host_wait.
+                        if resuming {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
                         break Reply::failure(
                             self.generation,
                             VmError::new(ErrorKind::State, "missing pending command"),
                         );
                     };
-                    let budget = remaining.min(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(1)),
-                    );
-                    let outcome = tokio::time::timeout(
-                        budget,
-                        self.backend
-                            .handle_command(&self.config.path, pending.command),
-                    )
-                    .await;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return expired();
+                    }
+                    let budget = remaining.min(left).min(pending.token.remaining());
+                    if let ActorCommand::Ask { timeout, .. }
+                    | ActorCommand::ParrotAsk { timeout, .. } = &mut pending.command
+                    {
+                        *timeout = budget.min(*timeout);
+                    }
+                    // A zero-duration Tokio timeout can still poll a ready
+                    // future once. Never dispatch an expired child command.
+                    let outcome = if budget.is_zero() {
+                        None
+                    } else {
+                        tokio::time::timeout(
+                            budget,
+                            self.backend
+                                .handle_command(&self.config.path, pending.command),
+                        )
+                        .await
+                        .ok()
+                    };
+                    if Instant::now() >= deadline {
+                        return expired();
+                    }
+                    resuming = true;
                     match outcome {
-                        Ok(Ok(val)) => {
+                        Some(Ok(val)) => {
                             if let Err(err) = pending.token.succeed(vec![val]) {
                                 break Reply::failure(self.generation, err);
                             }
                         }
-                        Ok(Err(err)) => {
+                        Some(Err(err)) => {
                             if self.config.recoverable_errors && is_recoverable_error(&err) {
                                 let kind = match &err {
                                     Error::Actor(
@@ -516,7 +569,7 @@ impl SchemeActor {
                                 );
                             }
                         }
-                        Err(_) => {
+                        None => {
                             if self.config.recoverable_errors {
                                 let _ = pending
                                     .token
@@ -540,6 +593,9 @@ impl SchemeActor {
                     } else {
                         None
                     };
+                    if Instant::now() >= deadline {
+                        return expired();
+                    }
                     break Reply {
                         generation: self.generation,
                         status: Status::Succeeded,
