@@ -138,8 +138,9 @@ pub trait ActorHostBackend: Send + Sync + 'static {
 
 type DatumHandler = Arc<dyn Fn(Datum) -> Result<Datum> + Send + Sync>;
 
-/// Lightweight in-process actor/service backend for standalone testing, Mode B composition,
-/// and local actor orchestration.
+/// In-process simulation for tests and standalone examples. Spawn echoes
+/// messages, Watch tests existence and scheduling fires immediately. Production
+/// lifecycle and timer commands require a real control host.
 #[derive(Default)]
 pub struct LocalActorBackend {
     actors: Mutex<BTreeMap<String, DatumHandler>>,

@@ -83,6 +83,8 @@ pub enum Error {
     InvalidModule,
     Duplicate,
     Denied,
+    /// This host has no implementation of the requested capability.
+    Unsupported,
     InvalidValue,
     Limit,
     Cycle,

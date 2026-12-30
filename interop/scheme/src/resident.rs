@@ -623,6 +623,7 @@ pub(crate) fn is_recoverable_error(err: &Error) -> bool {
     matches!(
         err,
         Error::Denied
+            | Error::Unsupported
             | Error::Busy
             | Error::InvalidKey
             | Error::InvalidValue
@@ -795,6 +796,7 @@ type AsyncDatumHandler = Arc<
 #[derive(Default)]
 pub struct ParrotSystemBackend {
     local: LocalActorBackend,
+    control: std::sync::RwLock<Option<Arc<dyn ActorHostBackend>>>,
     async_actors: std::sync::Mutex<std::collections::BTreeMap<String, AsyncDatumHandler>>,
     remote: std::sync::Mutex<Option<Arc<parrot_remote::RemoteActorSystem>>>,
 }
@@ -802,6 +804,18 @@ pub struct ParrotSystemBackend {
 impl ParrotSystemBackend {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Explicit authority for lifecycle and scheduling commands. Use a
+    /// dedicated backend per trust domain. The bound host must authorize the
+    /// calling actor and target before performing an operation. Revocation
+    /// affects subsequent dispatches, not operations already accepted.
+    pub fn set_control_host(&self, host: Option<Arc<dyn ActorHostBackend>>) {
+        let old = std::mem::replace(
+            &mut *self.control.write().unwrap_or_else(|e| e.into_inner()),
+            host,
+        );
+        drop(old);
     }
 
     /// Construct a backend connected to a real Parrot Wire 1.0 [`parrot_remote::RemoteActorSystem`].
@@ -1005,6 +1019,20 @@ impl ActorHostBackend for ParrotSystemBackend {
         Box::pin(async move {
             let remote = self.remote();
             match &command {
+                crate::ActorCommand::Spawn { .. }
+                | crate::ActorCommand::Stop { .. }
+                | crate::ActorCommand::Watch { .. }
+                | crate::ActorCommand::ScheduleOnce { .. }
+                | crate::ActorCommand::SchedulePeriodic { .. }
+                | crate::ActorCommand::ScheduleCancel { .. } => {
+                    let host = self
+                        .control
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .ok_or(Error::Unsupported)?;
+                    return host.handle_command(&actor_path, command).await;
+                }
                 crate::ActorCommand::Ask {
                     target,
                     body,
