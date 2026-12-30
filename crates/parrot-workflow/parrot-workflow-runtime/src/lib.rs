@@ -1293,7 +1293,9 @@ impl HumanTaskNode {
         if self.store.is_none() {
             return Ok(ResolutionProof::External);
         }
-        if self.task_key(node) != operation {
+        if Self::task_key(node, ctx, &self.task_id).map_err(RuntimeError::InvalidInput)?
+            != operation
+        {
             return Err(RuntimeError::InvalidInput(
                 "wrong approval operation".into(),
             ));
@@ -1323,13 +1325,42 @@ impl HumanTaskNode {
         }
     }
 
-    fn task_key(&self, node: &NodeSpec) -> String {
-        if let OrchestrationValue::Map(map) = &node.config {
-            if let Some(OrchestrationValue::Text(value)) = map.get("task_id") {
-                return value.clone();
-            }
+    fn task_key(node: &NodeSpec, ctx: &NodeContext, fallback: &str) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let OrchestrationValue::Map(map) = &node.config else {
+            return Ok(fallback.to_owned());
+        };
+        let id = match map.get("task_id") {
+            Some(OrchestrationValue::Text(id)) if !id.trim().is_empty() => id.as_str(),
+            None => fallback,
+            _ => return Err("invalid approval task id".into()),
+        };
+        match map.get("task_scope") {
+            None => return Ok(id.to_owned()),
+            Some(OrchestrationValue::Text(scope)) if scope == "step" => {}
+            _ => return Err("invalid approval task scope".into()),
         }
-        self.task_id.clone()
+        // Length framing keeps identifiers unambiguous. The bounded key fits
+        // encoded file names. Retries of the same step reuse the admission.
+        let mut digest = Sha256::new();
+        digest.update(b"parrot.workflow.approval.v1");
+        digest.update(ctx.flow_version.to_be_bytes());
+        for field in [
+            ctx.application_id.as_str(),
+            &ctx.runtime_id,
+            &ctx.tenant_id,
+            &ctx.run_id,
+            &ctx.node_id,
+            &ctx.step_id,
+            id,
+        ] {
+            if field.trim().is_empty() {
+                return Err("missing step-scoped approval identity".into());
+            }
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        Ok(format!("approval-v1-{:x}", digest.finalize()))
     }
 
     fn initial_task(task_id: &str, node: &NodeSpec, context: &NodeContext) -> HumanTaskRecord {
@@ -1367,7 +1398,8 @@ impl HumanTaskNode {
         schemas: &parrot_orchestration_core::SchemaRegistry,
         create: bool,
     ) -> Result<NodeOutcome, NodeError> {
-        let task_id = self.task_key(node);
+        let task_id =
+            Self::task_key(node, &context, &self.task_id).map_err(NodeError::NonRetryable)?;
         if let Some(store) = &self.store {
             let record = Self::initial_task(&task_id, node, &context);
             let record = if create {
@@ -3191,6 +3223,46 @@ mod tests {
             WaitEventNode::wait_key("wait-a", "order.paid", "order-1"),
             WaitEventNode::wait_key("wait-b", "order.paid", "order-1")
         );
+    }
+
+    #[test]
+    fn approval_key_is_stable_across_retries_and_separates_visits() {
+        use OrchestrationValue as Value;
+        let mut ctx = wait_context();
+        ctx.run_id = "r".repeat(1024);
+        let mut config = BTreeMap::from([("task_id".into(), Value::text("review"))]);
+        let key = |ctx: &NodeContext, config: &BTreeMap<String, Value>| {
+            HumanTaskNode::task_key(
+                &node("review", HUMAN_TASK, Value::Map(config.clone())),
+                ctx,
+                "task",
+            )
+        };
+        assert_eq!(key(&ctx, &config).unwrap(), "review");
+        config.insert("task_scope".into(), Value::text("step"));
+        let initial = key(&ctx, &config).unwrap();
+        assert!(initial.len() < 100);
+        ctx.attempt += 1;
+        assert_eq!(initial, key(&ctx, &config).unwrap());
+        for axis in 0..6 {
+            let mut other = ctx.clone();
+            [
+                &mut other.application_id,
+                &mut other.runtime_id,
+                &mut other.tenant_id,
+                &mut other.run_id,
+                &mut other.node_id,
+                &mut other.step_id,
+            ][axis]
+                .push('2');
+            assert_ne!(initial, key(&other, &config).unwrap());
+        }
+        ctx.flow_version += 1;
+        assert_ne!(initial, key(&ctx, &config).unwrap());
+        ctx.tenant_id.clear();
+        assert!(key(&ctx, &config).is_err());
+        config.insert("task_scope".into(), Value::text("unknown"));
+        assert!(key(&wait_context(), &config).is_err());
     }
 
     #[tokio_orchestration::test]

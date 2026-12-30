@@ -356,6 +356,9 @@ fn assert_payment_route(events: &[parrot_orchestration_core::OrchestrationEvent]
     assert_eq!(visited, ["input", "receipt"]);
 }
 
+const DECLARED: &str = "declared";
+const REVIEW_LOOP: &str = "review-loop";
+
 fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
     let schema = SchemaDescriptor {
         id: "text".into(),
@@ -414,6 +417,48 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
             });
         }
     }
+    let mut human_tasks = Vec::new();
+    if matches!(kind, DECLARED | REVIEW_LOOP) {
+        if kind == DECLARED {
+            flow.nodes.clear();
+        } else {
+            let start = &mut flow.nodes[0];
+            start.kind = parrot_workflow_core::ACTIVITY.into();
+            start.config = Value::Null;
+            let mut header = start.clone();
+            header.id = "round".into();
+            flow.nodes.push(
+                header
+                    .with_loop_policy(parrot_orchestration_core::LoopPolicy {
+                        max_iterations: 2,
+                        counter_key: "review-round".into(),
+                        allow_reentry: false,
+                    })
+                    .unwrap(),
+            );
+            flow.policies.allow_cycles = true;
+            for (from, to, condition) in [
+                ("input", "round", TransitionCondition::Always),
+                ("round", "review", TransitionCondition::Always),
+                (
+                    "review",
+                    "round",
+                    TransitionCondition::OutputEquals(Value::text("again")),
+                ),
+            ] {
+                flow.transitions.push(TransitionSpec {
+                    from: from.into(),
+                    to: to.into(),
+                    condition,
+                });
+            }
+        }
+        human_tasks.push(parrot_workflow_core::HumanTaskSpec {
+            id: "review".into(),
+            assignee: "alice".into(),
+            title: "Review order".into(),
+        });
+    }
     WorkflowRuntime::new(
         WorkflowDefinition {
             id: flow.id.clone(),
@@ -422,7 +467,7 @@ fn workflow(root: &Path, kind: &str) -> WorkflowRuntime {
             activities: vec![],
             timers: vec![],
             wait_events: vec![],
-            human_tasks: vec![],
+            human_tasks,
             subflows: vec![],
             compensation: Default::default(),
         },
@@ -487,6 +532,114 @@ fn resolve(run: &str, op: &str, value: &str) -> CommandEnvelope {
             output: Value::text(value),
         },
     )
+}
+
+#[tokio::test]
+async fn declared_approval_reentry_needs_a_fresh_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let first = wait(root, REVIEW_LOOP, "order").await;
+    let approve = |op: &str, value: &str| {
+        command(
+            &format!("approve-{value}"),
+            RunCommand::CompleteHumanTask {
+                task_id: op.into(),
+                decision: HumanTaskDecision::Approve {
+                    output: Value::text(value),
+                },
+            },
+        )
+    };
+    let reopen = || control(root, REVIEW_LOOP);
+    reopen().submit(approve(&first, "again")).await.unwrap();
+    assert_eq!(
+        reopen()
+            .submit(resolve("order", &first, "again"))
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Waiting
+    );
+    let checkpoint = FileCheckpointStore::new(root)
+        .load("order")
+        .await
+        .unwrap()
+        .unwrap();
+    let [active] = checkpoint.active_nodes.as_slice() else {
+        panic!("expected one review")
+    };
+    let parrot_orchestration_runtime::ActiveNodeOutcome::Waiting { wait } = &active.outcome else {
+        panic!("expected waiting review")
+    };
+    let second = &wait.key;
+    assert_ne!(second, &first);
+    assert!(reopen().submit(approve(&first, "stale")).await.is_err());
+    assert!(reopen()
+        .submit(resolve("order", second, "unconfirmed"))
+        .await
+        .is_err());
+    assert_eq!(
+        FileHumanTaskStore::new(root)
+            .get(second)
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        0
+    );
+    reopen().submit(approve(second, "done")).await.unwrap();
+    assert_eq!(
+        reopen()
+            .submit(resolve("order", second, "done"))
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn declared_approval_is_independent_for_concurrent_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (one, two) = tokio::join!(wait(root, DECLARED, "one"), wait(root, DECLARED, "two"));
+    assert_ne!(one, two);
+    let approve = |run: &str, op: &str| {
+        command(
+            &format!("approve-{run}-{op}"),
+            RunCommand::CompleteHumanTaskAtVersion {
+                run_id: run.into(),
+                task_id: op.into(),
+                expected_version: 0,
+                decision: HumanTaskDecision::Approve {
+                    output: Value::text(run),
+                },
+            },
+        )
+    };
+    assert!(control(root, DECLARED)
+        .submit(approve("one", &two))
+        .await
+        .is_err());
+    for (run, op) in [("one", one), ("two", two)] {
+        let initial = FileHumanTaskStore::new(root)
+            .get(&op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.run_id, run);
+        assert_eq!(initial.version, 0);
+        assert_eq!(initial.title, "Review order");
+        control(root, DECLARED)
+            .submit(approve(run, &op))
+            .await
+            .unwrap();
+        let resumed = control(root, DECLARED)
+            .submit(resolve(run, &op, run))
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, RunStatus::Completed);
+    }
 }
 
 #[tokio::test]

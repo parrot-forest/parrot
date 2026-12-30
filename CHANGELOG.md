@@ -29,6 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Workflow validation now resolves declared resources before checking graph
+  edges. Generated HumanTask nodes use step-scoped task ids. Complete them
+  using the returned wait key. Handwritten nodes retain fixed ids unless
+  configured with `task_scope = "step"`. Version the flow before redeploying.
 - Workflow approvals now bind the original step and output schema. Memory and
   file stores validate decisions before advancing the version. Finish pending
   approvals and resume their workflows before upgrading. Older files still

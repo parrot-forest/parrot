@@ -1047,6 +1047,7 @@ pub struct WaitEventSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HumanTaskSpec {
+    /// Logical node id. Use the wait handle key to complete a specific visit.
     pub id: String,
     pub assignee: String,
     pub title: String,
@@ -1138,6 +1139,11 @@ pub enum WorkflowError {
 
 impl WorkflowDefinition {
     pub fn validate(&self) -> Result<(), WorkflowError> {
+        // Edges may refer to nodes supplied by workflow declarations.
+        self.lower().map(|_| ())
+    }
+
+    fn validate_resources(&self) -> Result<(), WorkflowError> {
         if self.id.trim().is_empty() {
             return Err(WorkflowError::EmptyId);
         }
@@ -1150,9 +1156,6 @@ impl WorkflowDefinition {
                 graph: self.flow.version,
             });
         }
-        self.flow
-            .validate()
-            .map_err(|e| WorkflowError::Graph(e.to_string()))?;
         let mut ids = std::collections::BTreeSet::new();
         for id in self
             .activities
@@ -1421,7 +1424,7 @@ impl WorkflowDefinition {
     /// not yet have a graph node become deterministic resource nodes with
     /// their retry and correlation configuration attached.
     pub fn lower(&self) -> Result<FlowDefinition, WorkflowError> {
-        self.validate()?;
+        self.validate_resources()?;
         let mut flow = self.flow.clone();
         let mut ids = flow
             .nodes
@@ -1518,6 +1521,7 @@ impl WorkflowDefinition {
                 HUMAN_TASK,
                 OrchestrationValue::Map(BTreeMap::from([
                     ("task_id".into(), OrchestrationValue::text(task.id.clone())),
+                    ("task_scope".into(), OrchestrationValue::text("step")),
                     (
                         "assignee".into(),
                         OrchestrationValue::text(task.assignee.clone()),
@@ -1684,6 +1688,42 @@ mod tests {
             subflows: Vec::new(),
             compensation: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn graph_references_are_checked_after_resource_lowering() {
+        use parrot_orchestration_core::{TransitionCondition, TransitionSpec};
+        let mut def = valid_definition();
+        def.flow.nodes.clear();
+        assert!(def.validate().is_err());
+        def.human_tasks.push(HumanTaskSpec {
+            id: "review".into(),
+            assignee: "alice".into(),
+            title: "Review".into(),
+        });
+        def.validate().unwrap();
+        def.flow.transitions.push(TransitionSpec {
+            from: "review".into(),
+            to: "post".into(),
+            condition: TransitionCondition::Always,
+        });
+        assert!(def.validate().is_err());
+        def.activities.push(ActivitySpec {
+            id: "post".into(),
+            name: "post".into(),
+            input: OrchestrationValue::Null,
+            retry_policy: Default::default(),
+            compensation: None,
+        });
+        def.validate().unwrap();
+        let graph = def.lower().unwrap();
+        assert_eq!(graph.node("review").unwrap().kind, HUMAN_TASK);
+        assert_eq!(graph.node("post").unwrap().kind, ACTIVITY);
+        def.human_tasks.push(def.human_tasks[0].clone());
+        assert_eq!(
+            def.validate(),
+            Err(WorkflowError::DuplicateResource("review".into()))
+        );
     }
 
     #[test]

@@ -67,6 +67,8 @@ SCENARIOS = {
         "order_survives_lost_ack_and_process_restart",
         "file_task_rejects_bypass_and_only_one_controller_can_commit",
         "old_task_files_remain_direct_only_after_reopen",
+        "declared_approval_is_independent_for_concurrent_orders",
+        "declared_approval_reentry_needs_a_fresh_receipt",
         "journal_replays_original_event_and_resolution_after_process_exit",
         "checkpointed_payment_survives_exit_before_ack_and_claim_expiry",
     ),

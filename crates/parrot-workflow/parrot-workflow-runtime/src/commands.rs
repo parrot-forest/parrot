@@ -53,8 +53,8 @@ fn not_waiting() -> Error {
 impl WorkflowCommands {
     async fn active_task(&self, active: &ActiveNode) -> Result<HumanTaskRecord, Error> {
         let node = &active.node;
-        let expected =
-            HumanTaskNode::initial_task(text(node, "task_id", "task"), node, &active.context);
+        let id = HumanTaskNode::task_key(node, &active.context, "task").map_err(Error::Rejected)?;
+        let expected = HumanTaskNode::initial_task(&id, node, &active.context);
         // Only use a bare lookup for routing. Both command admission and
         // resolution need the store's original workflow binding.
         self.tasks
@@ -119,7 +119,8 @@ impl ApplicationCommandHandler for WorkflowCommands {
                 | RunCommand::CompleteHumanTaskAtVersion { task_id, .. } => {
                     node.kind == HUMAN_TASK
                         && &wait.key == task_id
-                        && task_id == text(node, "task_id", "task")
+                        && HumanTaskNode::task_key(node, &active.context, "task")
+                            .is_ok_and(|key| key == *task_id)
                 }
                 _ => false,
             }
