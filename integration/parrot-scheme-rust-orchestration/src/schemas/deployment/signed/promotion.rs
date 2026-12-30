@@ -55,7 +55,7 @@ async fn deploy(case: &str) -> Bootstrap {
         .unwrap();
     approval::prepare(&db, registry).await;
     let mut current = original;
-    if case != "active" {
+    if matches!(case, "revoked" | "rotated") {
         store.revise_authority(1, None).await.unwrap();
         if case == "rotated" {
             let (new_key, trust) = issuer(3);
@@ -103,7 +103,7 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
         epoch: 1,
         minimum_revision: REVISION,
     };
-    if case != "active" {
+    if matches!(case, "revoked" | "rotated") {
         assert!(matches!(
             store.restore(old, |_| panic!("old grant admitted")).await,
             Err(DurableError::Fenced)
@@ -147,9 +147,16 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
 #[ignore = "requires the signed schema PostgreSQL promotion controller"]
 async fn participant() {
     let case = std::env::var("PARROT_SCHEMA_CASE").unwrap();
-    assert!(matches!(case.as_str(), "active" | "revoked" | "rotated"));
+    assert!(matches!(
+        case.as_str(),
+        "active" | "revoked" | "rotated" | "posted" | "unposted"
+    ));
     let phase = std::env::var("PARROT_SCHEMA_PHASE").unwrap();
     match phase.as_str() {
+        "invoice" => approval::ledger::write(&case).await,
+        "dispatch" => {
+            approval::ledger::dispatch(serde_json::from_reader(std::io::stdin()).unwrap()).await
+        }
         "deploy" => println!(
             "SCHEMA_BOOTSTRAP {}",
             serde_json::to_string(&deploy(&case).await).unwrap()

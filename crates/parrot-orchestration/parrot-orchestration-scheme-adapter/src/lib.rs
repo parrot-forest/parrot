@@ -34,6 +34,8 @@ pub use parrot_scheme_rust::{HostReference, PendingToken, VmTemplate};
 mod continuation_admission;
 mod control;
 mod graph;
+mod receipts;
+pub use receipts::{ReceiptBoundSchemeNode, SchemeReceiptSource};
 #[cfg(feature = "native")]
 pub mod native;
 mod schema;
@@ -1849,6 +1851,72 @@ mod tests {
             trace: TraceContext::default(),
             deadline_unix_ms: None,
         }
+    }
+
+    #[tokio::test]
+    async fn receipt_recovery_checks_identity_and_reconfirms_the_output() {
+        use parrot_orchestration_runtime::{ResolutionProof, RuntimeError};
+        struct Source(AtomicU64);
+        #[async_trait]
+        impl SchemeReceiptSource for Source {
+            async fn lookup(
+                &self,
+                _: &NodeSpec,
+                ctx: &NodeContext,
+                operation: &str,
+            ) -> Result<Option<OrchestrationValue>, RuntimeError> {
+                assert_eq!(operation, "run:step");
+                assert_eq!(ctx.tenant_id, "tenant");
+                Ok(match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 | 4 => None,
+                    1 | 2 => Some(OrchestrationValue::Integer(8)),
+                    _ => Some(OrchestrationValue::Integer(9)),
+                })
+            }
+        }
+        let host = parrot_scheme::Registry::new().build();
+        let scope = host
+            .scope(&[], Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let source = Arc::new(Source(AtomicU64::new(0)));
+        let node =
+            SchemeNode::new(scope, "unused.ss", "(import (rnrs)) 0").with_receipts(source.clone());
+        let spec = node_spec();
+        let mut ctx = node_context();
+        let op = node.interrupted_operation_id(&spec, &ctx).unwrap();
+        assert!(node
+            .resolution_proof(&spec, &ctx, "run:other")
+            .await
+            .is_err());
+        ctx.attempt = 0;
+        assert!(node.recover_attempt(&spec, &ctx).await.is_err());
+        ctx.attempt = 1;
+        ctx.node_id = "other".into();
+        assert!(node.recover_attempt(&spec, &ctx).await.is_err());
+        ctx.node_id = spec.id.clone();
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+        assert!(node.recover_attempt(&spec, &ctx).await.unwrap().is_none());
+        let first = OrchestrationValue::Integer(8);
+        assert_eq!(
+            node.resolution_proof(&spec, &ctx, &op).await.unwrap(),
+            ResolutionProof::Ready(first.clone())
+        );
+        node.confirm_resolution(&spec, &ctx, &op, &first)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert!(
+                matches!(node.confirm_resolution(&spec, &ctx, &op, &first).await,
+                Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == op)
+            );
+        }
+        assert!(matches!(
+            node.recover_attempt(&spec, &ctx).await.unwrap(),
+            Some(NodeOutcome::Completed {
+                output: OrchestrationValue::Integer(9),
+                state_patch: None
+            })
+        ));
     }
 
     #[test]

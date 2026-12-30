@@ -23,11 +23,16 @@ STATE = """select jsonb_build_array(a.application_id, a.runtime_id, a.tenant_id,
     from orchestration_schema_authorities a full join orchestration_schema_deployments d
     using(application_id,runtime_id,tenant_id,scope)"""
 CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3)}
+FAULTS = {"posted": 87, "unposted": 86}
+INVOICE_URL = "PARROT_INVOICE_DATABASE_URL"
+POSTINGS = """select jsonb_build_array(count(*),max(amount),
+    max(encode(sha256(convert_to(identity::text,'UTF8')),'hex'))) from postings"""
 APPROVAL_URL = "PARROT_APPROVAL_DATABASE_URL"
 APPROVAL = """select jsonb_build_object(
     'application',r.application_id,'runtime',r.runtime_id,'tenant',r.tenant_id,'run',r.run_id,
     'version',r.checkpoint_version,'completed',r.checkpoint->'completed',
     'waiting',r.checkpoint->'status' ? 'Waiting',
+    'in_flight',r.checkpoint->'status' ? 'InFlight',
     'terminal',r.checkpoint->>'status' = 'Completed',
     'checkpoint',encode(sha256(convert_to(r.checkpoint::text,'UTF8')),'hex'),
     'receipt',encode(sha256(convert_to(to_jsonb(w)::text,'UTF8')),'hex'),
@@ -40,24 +45,58 @@ def verify_pending(before, app, markers):
     if ([before[k] for k in ("application", "runtime", "tenant", "run", "task", "kind")] !=
             [app, "consumer", "tenant-a", "pending-invoice", "approve-price", "approval"]
             or before["waiting"] is not True or before["completed"] is not False
-            or before["terminal"] is not False or before["resumable"] is not True
+            or before["terminal"] is not False or before["in_flight"] is not False
+            or before["resumable"] is not True
             or before["version"] < 1 or not before["receipt"] or not before["checkpoint"]
             or markers != [f"SCHEMA_APPROVAL waiting {before['version']}"]):
         raise RuntimeError("missing approved waiting run")
 
 
 def verify_approval(before, after, case, markers):
-    if case == "revoked":
-        if before != after or markers:
-            raise RuntimeError("revoked recovery changed the pending run")
+    if case in ("revoked", "unposted"):
+        expected = [] if case == "revoked" else [f"SCHEMA_LEDGER unknown {before['version']}"]
+        if before != after or markers != expected:
+            raise RuntimeError("unconfirmed recovery changed the pending run")
         return
     expected = f"SCHEMA_APPROVAL completed {before['version']} {after['version']} 7 8 1"
+    if case == "posted":
+        expected = f"SCHEMA_LEDGER committed {before['version']} {after['version']} 8"
     if (markers != [expected] or after["completed"] is not True or after["waiting"] is not False
-          or after["terminal"] is not True or after["version"] <= before["version"]
-          or not after["checkpoint"] or after["checkpoint"] == before["checkpoint"]
-          or any(after[k] != v for k, v in before.items()
-                 if k not in ("version", "completed", "waiting", "terminal", "checkpoint"))):
+            or after["in_flight"] is not False or after["terminal"] is not True
+            or after["version"] <= before["version"]
+            or not after["checkpoint"] or after["checkpoint"] == before["checkpoint"]
+            or any(after[k] != v for k, v in before.items()
+                   if k not in ("version", "completed", "waiting", "terminal", "in_flight", "checkpoint"))):
         raise RuntimeError("missing terminal checkpoint or changed approval")
+
+
+def invoice_url(db, role):
+    return db[URL].replace("fixture@", role + "@").replace("/postgres?", "/invoices?")
+
+
+def inject_failure(args, db, case, bootstrap, original):
+    sql(db, 55433, "create database invoices")
+    ledger = dict(db, PGDATABASE="invoices")
+    sql(ledger, 55433, """create role invoice_writer login;
+        create role invoice_reader login;
+        create table postings(identity jsonb primary key, amount bigint not null);
+        grant insert on postings to invoice_writer;
+        grant select on postings to invoice_reader""")
+    participant(args, {**db, INVOICE_URL: invoice_url(db, "invoice_writer")},
+                case, "dispatch", bootstrap)
+    current = json.loads(sql(db, 55433, APPROVAL))
+    if (current["in_flight"] is not True or current["waiting"] or current["completed"]
+            or current["version"] <= original["version"] or current["receipt"] != original["receipt"]):
+        raise RuntimeError("missing unresolved dispatch")
+    posted = json.loads(sql(ledger, 55433, POSTINGS))
+    if case == "posted":
+        if posted[:2] != [1, 8] or not posted[2]:
+            raise RuntimeError("expected one committed invoice")
+    elif posted != [0, None, None]:
+        raise RuntimeError("uncommitted invoice survived exit")
+    if json.loads(sql(ledger, 55434, POSTINGS)) != posted:
+        raise RuntimeError("invoice ledger not replicated")
+    return current, posted
 
 
 @contextmanager
@@ -81,6 +120,7 @@ def recovery_command(args, link, case, test):
                "--mount", f"type=bind,source={args.remote_bin},target=/worker,readonly",
                "-e", f"{URL}=postgresql://schema_reader@localhost:55434/postgres?host=%2Fdb",
                "-e", f"{APPROVAL_URL}=postgresql://workflow_resumer@localhost:55434/postgres?host=%2Fdb",
+               "-e", f"{INVOICE_URL}=postgresql://invoice_reader@localhost:55434/invoices?host=%2Fdb",
                "-e", "PARROT_SCHEMA_PHASE=recover", "-e", f"PARROT_SCHEMA_CASE={case}",
                "--entrypoint", "python3", args.image, "-B", "-c", check, args.worker_sha256, *test)
 
@@ -98,12 +138,16 @@ def participant(args, db, case, phase, bootstrap=None, link=None):
         env={**db, "PARROT_SCHEMA_CASE": case, "PARROT_SCHEMA_PHASE": phase},
         text=True, input=json.dumps(bootstrap), stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=45)
+    if phase == "dispatch":
+        if result.returncode != FAULTS[case]:
+            raise RuntimeError(f"unexpected dispatch exit {result.returncode}: {result.stdout}")
+        return
     marker = f"SCHEMA_PHASE {phase} {case}"
     check_result(result, marker)
     lines = result.stdout.splitlines()
     if [line for line in lines if line.startswith("SCHEMA_PHASE ")] != [marker]:
         raise RuntimeError("unexpected schema phase")
-    approval = [line for line in lines if line.startswith("SCHEMA_APPROVAL ")]
+    approval = [line for line in lines if line.startswith(("SCHEMA_APPROVAL ", "SCHEMA_LEDGER "))]
     if phase == "deploy":
         line, = (s for s in result.stdout.splitlines() if s.startswith("SCHEMA_BOOTSTRAP "))
         return json.loads(line.split(" ", 1)[1]), approval
@@ -149,9 +193,14 @@ def cycle(args, case):
             pending = sql(db, 55433, APPROVAL)
             original = json.loads(pending)
             verify_pending(original, app, waiting)
+            posted = None
+            if case in FAULTS:
+                original, posted = inject_failure(args, db, case, bootstrap, original)
+                pending = sql(db, 55433, APPROVAL)
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("standby missing approval")
-            expected = [app, "consumer", "tenant-a", "billing/tenant-a", *CASES[case],
+            epoch = CASES["active" if case in FAULTS else case]
+            expected = [app, "consumer", "tenant-a", "billing/tenant-a", *epoch,
                         21, bytes(digest).hex(), bytes(digest).hex()]
             if json.loads(before)[:-1] != expected or sql(db, 55434, STATE) != before:
                 raise RuntimeError("signed registry was not fully replicated")
@@ -165,10 +214,13 @@ def cycle(args, case):
             if sql(db, 55434, APPROVAL) != pending:
                 raise RuntimeError("promotion changed approval")
             reader = {**db, URL: db[URL].replace("fixture@", "schema_reader@"),
+                      INVOICE_URL: invoice_url(db, "invoice_reader"),
                       APPROVAL_URL: db[URL].replace("fixture@", "workflow_resumer@")}
             worker, markers = participant(args, reader, case, "recover", bootstrap, link)
             final = json.loads(sql(db, 55434, APPROVAL))
             verify_approval(original, final, case, markers)
+            if posted is not None and json.loads(sql(dict(db, PGDATABASE="invoices"), 55434, POSTINGS)) != posted:
+                raise RuntimeError("recovery modified business ledger")
             if sql(db, 55434, STATE) != before:
                 raise RuntimeError("read-only recovery modified the registry")
             return dict(case=case, postgres=sql(db, 55434, "show server_version"),
@@ -177,8 +229,9 @@ def cycle(args, case):
                         approval_completed=final["completed"], receipt=final["receipt"],
                         approval_results=markers, approval_role="workflow_resumer" if markers else None,
                         vm_results=[] if case == "revoked" else [6],
-                        outcome="fenced" if case == "revoked" else "restored",
-                        epoch=CASES[case][0], digest=bytes(digest).hex(), old_primary_stopped=True)
+                        invoice=posted, dispatch_exit=FAULTS.get(case),
+                        outcome={"revoked": "fenced", "unposted": "unknown"}.get(case, "restored"),
+                        epoch=epoch[0], digest=bytes(digest).hex(), old_primary_stopped=True)
 
 
 def main():
@@ -207,7 +260,7 @@ def main():
     print(json.dumps(dict(binary=hashlib.sha256(args.exe.read_bytes()).hexdigest(),
                           recovery_binary=args.worker_sha256, recovery_image=args.image,
                           standby="local" if args.local_only else args.standby_image)), flush=True)
-    for case in CASES:
+    for case in (*CASES, *FAULTS):
         print(json.dumps(cycle(args, case)), flush=True)
 
 

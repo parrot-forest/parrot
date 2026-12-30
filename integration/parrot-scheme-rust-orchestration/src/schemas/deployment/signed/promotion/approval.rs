@@ -15,6 +15,7 @@ use parrot_workflow_runtime::workflow_registry_with_durable_stores;
 
 const RUN: &str = "pending-invoice";
 const TASK: &str = "approve-price";
+pub(super) mod ledger;
 
 struct Counted {
     node: SchemeNode,
@@ -23,6 +24,10 @@ struct Counted {
 
 #[async_trait::async_trait]
 impl NodeExecutor for Counted {
+    fn interrupted_operation_id(&self, spec: &NodeSpec, ctx: &NodeContext) -> Option<String> {
+        self.node.interrupted_operation_id(spec, ctx)
+    }
+
     async fn execute(&self, spec: &NodeSpec, ctx: NodeContext) -> Result<NodeOutcome, NodeError> {
         self.execute_with_cancel(spec, ctx, &CancellationHandle::new())
             .await
@@ -62,7 +67,11 @@ impl Approval {
                 .unwrap()
                 .with_schemas(registry.clone()),
         );
-        let host = Registry::new().for_tenant("tenant-a").unwrap();
+        let mut services = Registry::new();
+        if ledger::enabled() {
+            ledger::register(&mut services, cp.clone());
+        }
+        let host = services.for_tenant("tenant-a").unwrap();
         let increment = Arc::new(Counted {
             node: SchemeNode::new(
                 context(&host),
@@ -71,6 +80,11 @@ impl Approval {
             ),
             calls: AtomicUsize::new(0),
         });
+        let executor: Arc<dyn NodeExecutor> = if ledger::enabled() {
+            ledger::executor(&host)
+        } else {
+            increment.clone()
+        };
         let nodes = workflow_registry_with_durable_stores(
             Arc::new(ReplaceNode),
             Arc::new(MemoryTimerStore::default()),
@@ -78,7 +92,7 @@ impl Approval {
             tasks.clone(),
             Arc::new(MemoryCompensationStack::default()),
         )
-        .with_executor("scheme.node", increment.clone());
+        .with_executor("scheme.node", executor);
         let price = registry.get("price", 1).unwrap().descriptor.clone();
         let mut flow = runtime(Arc::new(ReplaceNode)).flow().clone();
         flow.id = "approve-and-increment".into();
@@ -91,6 +105,16 @@ impl Approval {
         ]));
         review.output_schema = price.clone();
         let mut compute = node("increment");
+        if ledger::enabled() {
+            use parrot_orchestration_core::{NodeRetryPolicy, SideEffectClass};
+            flow.id = "approve-and-post".into();
+            compute = compute
+                .with_retry_policy(NodeRetryPolicy {
+                    effect: Some(SideEffectClass::ExternalWrite),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
         compute.input_schema = price.clone();
         compute.output_schema = price.clone();
         flow.output_schema = price;
@@ -172,6 +196,11 @@ pub(super) async fn resume(
         .fetch_one(&pool).await.unwrap();
     assert!(permitted);
     let a = Approval::new(pool, &release.application, registry);
+    if ledger::enabled() {
+        store.require_current(trust, release).await.unwrap();
+        ledger::reconcile(a).await;
+        return;
+    }
     let saved = a.cp.load(RUN).await.unwrap().unwrap();
     assert!(matches!(saved.status, CheckpointStatus::Waiting { .. }));
     a.engine.validate_checkpoint(&saved).unwrap();

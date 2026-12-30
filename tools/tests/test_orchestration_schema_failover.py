@@ -17,7 +17,7 @@ class SchemaRecoveryTests(unittest.TestCase):
     completed = "SCHEMA_APPROVAL completed 3 7 7 8 1"
     pending = dict(application="app", runtime="consumer", tenant="tenant-a",
                    run="pending-invoice", task="approve-price", kind="approval",
-                   resumable=True, waiting=True, terminal=False, completed=False,
+                   resumable=True, waiting=True, terminal=False, completed=False, in_flight=False,
                    version=3, receipt="receipt", checkpoint="before")
     finished = dict(pending, waiting=False, terminal=True, completed=True, version=7,
                     checkpoint="after")
@@ -86,6 +86,33 @@ class SchemaRecoveryTests(unittest.TestCase):
                 self.recover("active", [*markers, self.vm])
         with self.assertRaises(RuntimeError):
             self.recover("active", [self.backend, self.vm], code=1)
+
+    def test_invoice_recovery_cannot_fabricate_or_repeat_a_commit(self):
+        sent = dict(self.pending, waiting=False, in_flight=True, version=5)
+        committed = "SCHEMA_LEDGER committed 5 7 8"
+        unresolved = "SCHEMA_LEDGER unknown 5"
+        controller.verify_approval(sent, self.finished, "posted", [committed])
+        controller.verify_approval(sent, sent, "unposted", [unresolved])
+        for case, after, markers in (
+                ("posted", self.finished, [committed, committed]),
+                ("posted", dict(self.finished, in_flight=True), [committed]),
+                ("posted", self.finished, [self.completed]),
+                ("unposted", self.finished, [unresolved]),
+                ("unposted", sent, [committed]),
+                ("unposted", dict(sent, checkpoint="other"), [unresolved])):
+            with self.subTest(case=case, markers=markers), self.assertRaises(RuntimeError):
+                controller.verify_approval(sent, after, case, markers)
+
+    def test_only_the_selected_dispatch_exit_is_accepted(self):
+        args = SimpleNamespace(remote_bin=None, exe="participant")
+        for case, code in (("posted", 87), ("unposted", 86)):
+            with patch.object(controller.subprocess, "run") as launch:
+                launch.return_value = subprocess.CompletedProcess([], code, "")
+                controller.participant(args, {}, case, "dispatch")
+                for wrong in (0, 101, 173 - code):
+                    launch.return_value = subprocess.CompletedProcess([], wrong, "")
+                    with self.subTest(case=case, code=wrong), self.assertRaises(RuntimeError):
+                        controller.participant(args, {}, case, "dispatch")
 
     def test_missing_remote_socket_never_launches_local_fallback(self):
         with patch.object(controller.subprocess, "run") as launch:
