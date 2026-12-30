@@ -6,6 +6,8 @@
 pub(crate) mod fence;
 mod host;
 pub(crate) mod owned;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 mod reachability;
 
 use host::Host;
@@ -109,14 +111,14 @@ pub struct ShardEntity {
     pub value: Option<OwnershipValue>,
     authority: OwnershipClusterClient,
     #[cfg(feature = "postgres")]
-    effect_ticket: Option<uuid::Uuid>,
+    effect_ticket: Option<postgres::Activation>,
 }
 impl ShardEntity {
     /// Bearer ticket for this activation's PostgreSQL effect receiver. Pass it
     /// to require_current in the same transaction as the matching business write.
     #[cfg(feature = "postgres")]
     pub fn postgres_effect_ticket(&self) -> Option<uuid::Uuid> {
-        self.effect_ticket
+        self.effect_ticket.as_ref().map(|a| a.ticket)
     }
     /// Commit a state write under an application-persisted window and opaque request ID.
     /// Retry with the same window, ID, generation, expected revision and value.
@@ -948,7 +950,9 @@ impl EntityHost {
                 value,
                 authority: self.authority.clone(),
                 #[cfg(feature = "postgres")]
-                effect_ticket: _effect_ticket,
+                effect_ticket: _effect_ticket.and_then(|ticket| {
+                    postgres::Activation::new(&self.fencing, &record.resource, key, ticket)
+                }),
             };
             let mut actor = Owned::new(call(|| (self.factory.get())(entity))??);
             if let Some(lifecycle) = &self.lifecycle {

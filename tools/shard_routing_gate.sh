@@ -274,3 +274,7 @@ done
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Skipped'" 3
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed'" 3
 printf 'PASS expiry before dispatch, partial effects and skipped unsent rows\n'
+if [[ "${1:-}" == "--rust" ]]; then
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::host_transactions
+fi
