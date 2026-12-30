@@ -5,7 +5,9 @@
 use super::{fence::Fencing, ShardEntity};
 use sqlx::{postgres::PgArguments, query::Query, Error, PgTransaction, Postgres, Row};
 use uuid::Uuid;
+mod admission;
 mod effects;
+pub use admission::{AdmissionFailure, DurableAdmission, Rejection};
 #[cfg(test)]
 mod tests;
 pub use effects::{Dispatch, Effect, EffectBatch};

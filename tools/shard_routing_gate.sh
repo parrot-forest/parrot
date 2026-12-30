@@ -80,7 +80,7 @@ identity="'tenant','app','family','entity','issuer','alpha'"
 reject "SET synchronous_commit=off; $admit" 55000
 reject "SET ROLE app_reader; $admit" 42501
 reject "SET ROLE app_reader; $lookup($identity)" 42501
-reject "$accept($proof,'entity','issuer','alpha','v1:input',clock_timestamp(),2,12)" 22023
+reject "$accept($proof,'entity','issuer','alpha','v1:input',clock_timestamp(),2,12)" PR001
 check "BEGIN; $admit; ROLLBACK" "1|Pending||t"
 check "$lookup($identity)" ""
 pids=()

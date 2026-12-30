@@ -101,7 +101,7 @@ BEGIN
     END IF;
     now_at:=clock_timestamp();
     IF deadline IS NULL OR NOT isfinite(deadline) OR deadline<=now_at THEN
-        RAISE EXCEPTION 'admission expired' USING ERRCODE='22023';
+        RAISE EXCEPTION 'admission expired' USING ERRCODE='PR001';
     END IF;
     IF e.last_seq-e.through_seq>=max_items OR octet_length(input_bytes)>max_bytes-e.queued_bytes THEN
         RAISE EXCEPTION 'entity queue capacity exhausted' USING ERRCODE='53000';

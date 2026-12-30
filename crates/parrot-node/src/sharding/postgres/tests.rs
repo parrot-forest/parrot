@@ -190,6 +190,64 @@ async fn host_transactions() -> Result<(), Error> {
         Some(b"confirmed".to_vec())
     );
     tx.commit().await?;
+    let durable = || Submission {
+        operation: "durable",
+        ..request()
+    };
+    for (input, reason) in [
+        (
+            Submission {
+                deadline_ms: 0,
+                ..durable()
+            },
+            Rejection::Expired,
+        ),
+        (
+            Submission {
+                max_bytes: 1,
+                ..durable()
+            },
+            Rejection::Capacity,
+        ),
+        (
+            Submission {
+                max_items: 0,
+                ..durable()
+            },
+            Rejection::Invalid,
+        ),
+    ] {
+        assert_eq!(
+            op.accept_and_commit(&pool, input).await,
+            Err(AdmissionFailure::Rejected(reason))
+        );
+    }
+    assert_eq!(
+        other.accept_and_commit(&pool, durable()).await,
+        Err(AdmissionFailure::Rejected(Rejection::Precondition))
+    );
+    let Ok(DurableAdmission::Accepted(first)) = op.accept_and_commit(&pool, durable()).await else {
+        panic!("expected committed receipt")
+    };
+    assert_eq!(
+        op.accept_and_commit(&pool, durable()).await,
+        Ok(DurableAdmission::Replay(first))
+    );
+    assert_eq!(
+        op.accept_and_commit(
+            &pool,
+            Submission {
+                canonical_input: b"changed",
+                ..durable()
+            }
+        )
+        .await,
+        Err(AdmissionFailure::Rejected(Rejection::Conflict))
+    );
     pool.close().await;
+    assert_eq!(
+        op.accept_and_commit(&pool, durable()).await,
+        Err(AdmissionFailure::Rejected(Rejection::Unavailable))
+    );
     Ok(())
 }
