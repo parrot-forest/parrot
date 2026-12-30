@@ -247,6 +247,107 @@ async fn node_budget_is_shared_and_charges_live_until_completion() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_thousand_requests_share_one_cold_activation() {
+    run_node_scenario(
+        "concurrency::ten_thousand_requests_share_one_cold_activation",
+        async {
+            let (_data, mut directory, mut node, routes) = isolated(30000).await;
+            let mut limits = budget();
+            limits.max_key_items = 32;
+            limits.max_key_bytes = 256;
+            limits.max_inflight_bytes = 264;
+            limits.max_inflight = 256;
+            limits.max_memory_bytes = 4096;
+            node.set_shard_capacity(limits, |_, msg| {
+                if let Some(bytes) = msg.downcast_ref::<Vec<u8>>() {
+                    return Some(bytes.len());
+                }
+                msg.is::<NEcho>().then_some(8)
+            })
+            .unwrap();
+            let events = new_events();
+            let _release = Release(events.clone());
+            let mut cfg = ShardConfig::new(
+                "burst",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            cfg.max_entities = 2;
+            let router = node.install_shards(cfg, factory(&events)).await.unwrap();
+            let target = reference(&node, &router, "late-init").await;
+            let mut group = tokio::task::JoinSet::new();
+            let gate = Arc::new(tokio::sync::Barrier::new(10001));
+            for i in 0..10000 {
+                let actor = target.clone_boxed();
+                let start = gate.clone();
+                group.spawn(async move {
+                    start.wait().await;
+                    let result = if i % 100 == 0 {
+                        actor.deliver(Box::new(vec![0u8; 256 * 1024])).await
+                    } else {
+                        actor.deliver(Box::new(NEcho(i))).await
+                    };
+                    (i, result)
+                });
+            }
+            let mut admitted = Vec::new();
+            let mut refused = 0;
+            tokio::time::timeout(WAIT, async {
+                gate.wait().await;
+                events.entered.notified().await;
+                while let Some(result) = group.join_next().await {
+                    let (id, outcome) = result.unwrap();
+                    match outcome {
+                        Ok(()) => admitted.push(id),
+                        Err(ActorError::MessageHandlingError(reason))
+                            if reason.contains("capacity") || reason.contains("byte limit") =>
+                        {
+                            refused += 1
+                        }
+                        unexpected => panic!("unexpected burst admission: {unexpected:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!((admitted.len(), refused), (32, 9968));
+            let load = node.shard_capacity().unwrap().unwrap().total;
+            assert_eq!(
+                (load.activating, load.inflight, load.queue_items),
+                (1, 32, 31)
+            );
+            assert_eq!((load.inflight_bytes, load.queue_bytes), (256, 248));
+            assert_eq!(events.created.lock().unwrap().len(), 1);
+            let neighbor = reference(&node, &router, "neighbor").await;
+            independent(neighbor.as_ref(), 10001).await;
+            events.work.add_permits(1);
+            router.passivate("late-init").await.unwrap();
+            let mut processed: Vec<_> = events
+                .processed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(key, id, _)| (key == "late-init").then_some(*id))
+                .collect();
+            processed.sort_unstable();
+            admitted.sort_unstable();
+            assert_eq!(processed, admitted);
+            assert!(processed.iter().all(|id| id % 100 != 0));
+            router.close().await.unwrap();
+            disposed(&events);
+            assert_eq!(
+                node.shard_capacity().unwrap().unwrap().total,
+                Default::default()
+            );
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
 struct Forward {
     facade: std::sync::Weak<parrot::system::ParrotActorSystem>,
     target: String,
