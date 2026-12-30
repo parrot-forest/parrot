@@ -797,6 +797,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_lease_restart_preserves_generation_and_rejects_stale_owner() {
+        use parrot_orchestration_runtime::LeaseStore;
+        let root = tempfile::tempdir().unwrap();
+        let (mut first, endpoint) = spawn_service(&root).await;
+        let store = client(&endpoint).await;
+        let old = store
+            .acquire("job".into(), "worker".into(), 0, 30_000)
+            .await
+            .unwrap();
+        stop(&mut first).await;
+        let (mut second, endpoint) = spawn_service(&root).await;
+        let peer = client(&endpoint).await;
+        assert!(matches!(
+            peer.acquire("job".into(), "worker".into(), u64::MAX, 30_000)
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        peer.release_fenced(&old).await.unwrap();
+        stop(&mut second).await;
+        let (mut third, endpoint) = spawn_service(&root).await;
+        let resumed = client(&endpoint).await;
+        let next = resumed
+            .acquire("job".into(), "worker".into(), 0, 30_000)
+            .await
+            .unwrap();
+        assert!(next.fencing_token > old.fencing_token);
+        assert!(matches!(
+            resumed.release_fenced(&old).await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            resumed
+                .renew("job", "worker", old.fencing_token, 0, 30_000)
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        resumed
+            .renew("job", "worker", next.fencing_token, 0, 30_000)
+            .await
+            .unwrap();
+        resumed.release_fenced(&next).await.unwrap();
+        stop(&mut third).await;
+    }
+
+    #[tokio::test]
     async fn service_restart_keeps_token_ownership_across_legacy_calls() {
         let root = tempfile::tempdir().unwrap();
         let (mut first, endpoint) = spawn_service(&root).await;

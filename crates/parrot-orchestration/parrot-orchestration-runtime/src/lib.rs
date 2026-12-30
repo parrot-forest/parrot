@@ -2187,6 +2187,79 @@ pub struct Lease {
     pub fencing_token: u64,
 }
 
+impl Lease {
+    fn expiry(key: &str, owner: &str, ttl_ms: u64, now: u64) -> Result<u64, DurableError> {
+        if key.trim().is_empty() || owner.trim().is_empty() || ttl_ms == 0 {
+            return Err(DurableError::Conflict);
+        }
+        now.checked_add(ttl_ms).ok_or(DurableError::Conflict)
+    }
+
+    /// Issue under the storage lock, preserving the last released generation.
+    pub fn issue(
+        key: String,
+        owner: String,
+        ttl_ms: u64,
+        previous: Option<&Self>,
+    ) -> Result<Self, DurableError> {
+        let now = now_unix_ms();
+        let expires_unix_ms = Self::expiry(&key, &owner, ttl_ms, now)?;
+        let last = match previous {
+            Some(row) if row.key != key || row.fencing_token == 0 => {
+                return Err(DurableError::Fenced)
+            }
+            Some(row) if row.expires_unix_ms > now => return Err(DurableError::Conflict),
+            Some(row) => row.fencing_token,
+            None => 0,
+        };
+        Ok(Self {
+            key,
+            owner,
+            expires_unix_ms,
+            fencing_token: last.checked_add(1).ok_or(DurableError::Fenced)?,
+        })
+    }
+
+    /// Apply to the currently stored generation while holding its write lock.
+    pub fn extend(
+        &mut self,
+        key: &str,
+        owner: &str,
+        token: u64,
+        ttl_ms: u64,
+    ) -> Result<(), DurableError> {
+        let now = now_unix_ms();
+        self.require_current(key, owner, token, now)?;
+        self.expires_unix_ms = Self::expiry(key, owner, ttl_ms, now)?;
+        Ok(())
+    }
+
+    /// Mark the generation inactive without deleting its fencing history.
+    pub fn retire(&mut self, grant: &Self) -> Result<(), DurableError> {
+        self.require_current(&grant.key, &grant.owner, grant.fencing_token, now_unix_ms())?;
+        self.expires_unix_ms = 0;
+        Ok(())
+    }
+
+    fn require_current(
+        &self,
+        key: &str,
+        owner: &str,
+        token: u64,
+        now: u64,
+    ) -> Result<(), DurableError> {
+        if self.key != key
+            || self.owner != owner
+            || token == 0
+            || self.fencing_token != token
+            || self.expires_unix_ms <= now
+        {
+            return Err(DurableError::Fenced);
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub trait LeaseStore: Send + Sync {
     /// Enroll a run in mandatory checkpoint and atomic commit fencing.
@@ -2211,6 +2284,8 @@ pub trait LeaseStore: Send + Sync {
         ))
     }
 
+    /// Built-in stores sample their own clock under lock. The supplied time
+    /// is retained for compatibility and does not confer authority.
     async fn acquire(
         &self,
         key: String,
@@ -2232,13 +2307,15 @@ pub trait LeaseStore: Send + Sync {
         let _ = (key, owner, fencing_token, now_unix_ms, ttl_ms);
         Err(DurableError::Store("lease renewal is not supported".into()))
     }
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError>;
+    /// An owner name alone cannot identify a generation. Use release_fenced.
+    async fn release(&self, _key: &str, _owner: &str) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct MemoryLeaseStore {
     leases: Arc<RwLock<HashMap<String, Lease>>>,
-    generations: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 #[async_trait]
@@ -2247,26 +2324,11 @@ impl LeaseStore for MemoryLeaseStore {
         &self,
         key: String,
         owner: String,
-        now_unix_ms: u64,
+        _now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         let mut leases = self.leases.write().await;
-        if let Some(existing) = leases.get(&key) {
-            if existing.expires_unix_ms > now_unix_ms && existing.owner != owner {
-                return Err(DurableError::Conflict);
-            }
-        }
-        let mut generations = self.generations.write().await;
-        let fencing_token = generations
-            .entry(key.clone())
-            .and_modify(|token| *token = token.saturating_add(1))
-            .or_insert(1);
-        let lease = Lease {
-            key: key.clone(),
-            owner,
-            expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
-            fencing_token: *fencing_token,
-        };
+        let lease = Lease::issue(key.clone(), owner, ttl_ms, leases.get(&key))?;
         leases.insert(key, lease.clone());
         Ok(lease)
     }
@@ -2276,27 +2338,21 @@ impl LeaseStore for MemoryLeaseStore {
         key: &str,
         owner: &str,
         fencing_token: u64,
-        now_unix_ms: u64,
+        _now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         let mut leases = self.leases.write().await;
         let lease = leases.get_mut(key).ok_or(DurableError::Fenced)?;
-        if lease.owner != owner
-            || lease.fencing_token != fencing_token
-            || lease.expires_unix_ms <= now_unix_ms
-        {
-            return Err(DurableError::Fenced);
-        }
-        lease.expires_unix_ms = now_unix_ms.saturating_add(ttl_ms);
+        lease.extend(key, owner, fencing_token, ttl_ms)?;
         Ok(lease.clone())
     }
 
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
+    async fn release_fenced(&self, grant: &Lease) -> Result<(), DurableError> {
         let mut leases = self.leases.write().await;
-        if leases.get(key).is_some_and(|lease| lease.owner == owner) {
-            leases.remove(key);
-        }
-        Ok(())
+        leases
+            .get_mut(&grant.key)
+            .ok_or(DurableError::Fenced)?
+            .retire(grant)
     }
 }
 
@@ -11168,16 +11224,17 @@ mod tests {
             Err(DurableError::Conflict)
         ));
         let leases = MemoryLeaseStore::default();
+        let before = now_unix_ms();
         let lease = leases
-            .acquire("worker".into(), "a".into(), 10, 100)
+            .acquire("worker".into(), "a".into(), 10, 30_000)
             .await
             .unwrap();
         let renewed = leases
-            .renew("worker", "a", lease.fencing_token, 20, 200)
+            .renew("worker", "a", lease.fencing_token, 20, 60_000)
             .await
             .unwrap();
         assert_eq!(renewed.fencing_token, lease.fencing_token);
-        assert_eq!(renewed.expires_unix_ms, 220);
+        assert!((before + 60_000..=now_unix_ms() + 60_000).contains(&renewed.expires_unix_ms));
         assert!(matches!(
             leases
                 .renew("worker", "stale", lease.fencing_token, 30, 200)
@@ -11185,14 +11242,25 @@ mod tests {
             Err(DurableError::Fenced)
         ));
         assert!(matches!(
+            leases.acquire("worker".into(), "b".into(), 20, 100).await,
+            Err(DurableError::Conflict)
+        ));
+        leases
+            .leases
+            .write()
+            .await
+            .get_mut("worker")
+            .unwrap()
+            .expires_unix_ms = now_unix_ms();
+        assert!(matches!(
             leases
-                .renew("worker", "a", lease.fencing_token, 221, 200)
+                .renew("worker", "a", lease.fencing_token, 0, 200)
                 .await,
             Err(DurableError::Fenced)
         ));
         assert!(matches!(
-            leases.acquire("worker".into(), "b".into(), 20, 100).await,
-            Err(DurableError::Conflict)
+            leases.release_fenced(&renewed).await,
+            Err(DurableError::Fenced)
         ));
         let timers = MemoryTimerStore::default();
         let timer_now = now_unix_ms();

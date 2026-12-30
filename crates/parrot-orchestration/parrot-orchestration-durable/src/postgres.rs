@@ -2012,14 +2012,13 @@ impl PostgresAtomicDurableStore {
         let row = sqlx::query(
             "insert into orchestration_leases as l
              (application_id, runtime_id, tenant_id, lease_key, owner, fencing_token, expires_unix_ms, reserved_slots, reserved_classes)
-             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6, $9, $10)
+             values ($1, $2, $3, $4, $5, $7, floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6, $8, $9)
              on conflict (application_id, runtime_id, tenant_id, lease_key) do update set
                reserved_slots = excluded.reserved_slots,
                reserved_classes = excluded.reserved_classes,
                owner = excluded.owner, fencing_token = greatest(l.fencing_token + 1, excluded.fencing_token),
                expires_unix_ms = floor(extract(epoch from clock_timestamp()) * 1000)::bigint + $6
              where l.expires_unix_ms <= floor(extract(epoch from clock_timestamp()) * 1000)::bigint
-                or ($8 and l.owner = excluded.owner)
              returning fencing_token, expires_unix_ms",
         )
         .bind(&self.namespace.application_id)
@@ -2029,7 +2028,6 @@ impl PostgresAtomicDurableStore {
         .bind(&owner)
         .bind(ttl)
         .bind(initial)
-        .bind(run.is_none())
         .bind(slots)
         .bind(classes)
         .fetch_optional(&mut *tx)
@@ -2152,26 +2150,6 @@ impl LeaseStore for PostgresAtomicDurableStore {
                 "lease expiry",
             )?,
         })
-    }
-
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
-        self.check_namespace()?;
-        if key.starts_with(RUN_LEASE_PREFIX) {
-            return Err(DurableError::Fenced);
-        }
-        sqlx::query(
-            "update orchestration_leases set expires_unix_ms = 0
-             where application_id = $1 and runtime_id = $2 and tenant_id = $3 and lease_key = $4 and owner = $5",
-        )
-        .bind(&self.namespace.application_id)
-        .bind(&self.namespace.runtime_id)
-        .bind(&self.namespace.tenant_id)
-        .bind(key)
-        .bind(owner)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| self.write_error("release", key, 0, e))
-        .map(|_| ())
     }
 }
 

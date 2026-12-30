@@ -493,8 +493,8 @@ impl LeaseStore for FileDurableServiceStore {
             .await
     }
 
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
-        self.lease.release(key, owner).await
+    async fn release_fenced(&self, lease: &Lease) -> Result<(), DurableError> {
+        self.lease.release_fenced(lease).await
     }
 }
 
@@ -2092,7 +2092,7 @@ impl LeaseStore for FileLeaseStore {
         &self,
         key: String,
         owner: String,
-        now_unix_ms: u64,
+        _now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         let _guard = self.store.lock.lock().await;
@@ -2103,29 +2103,19 @@ impl LeaseStore for FileLeaseStore {
             .await
             .map_err(DurableError::from)?;
         let path = self.store.path("leases", &key);
-        let previous_fencing_token = if let Some(existing) = self
+        let previous = self
             .store
             .read::<Lease>(&path)
             .await
-            .map_err(DurableError::from)?
-        {
-            if existing.expires_unix_ms > now_unix_ms && existing.owner != owner {
-                return Err(DurableError::Conflict);
-            }
-            existing.fencing_token
-        } else {
-            0
-        };
-        let lease = Lease {
-            key,
-            owner,
-            expires_unix_ms: now_unix_ms.saturating_add(ttl_ms),
-            fencing_token: previous_fencing_token.saturating_add(1),
-        };
+            .map_err(DurableError::from)?;
+        let lease = Lease::issue(key, owner, ttl_ms, previous.as_ref())?;
         self.store
             .write(&path, &lease)
             .await
             .map_err(DurableError::from)?;
+        if lease.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
         Ok(lease)
     }
 
@@ -2134,7 +2124,7 @@ impl LeaseStore for FileLeaseStore {
         key: &str,
         owner: &str,
         fencing_token: u64,
-        now_unix_ms: u64,
+        _now_unix_ms: u64,
         ttl_ms: u64,
     ) -> Result<Lease, DurableError> {
         let _guard = self.store.lock.lock().await;
@@ -2151,39 +2141,38 @@ impl LeaseStore for FileLeaseStore {
             .await
             .map_err(DurableError::from)?
             .ok_or(DurableError::Fenced)?;
-        if lease.owner != owner
-            || lease.fencing_token != fencing_token
-            || lease.expires_unix_ms <= now_unix_ms
-        {
-            return Err(DurableError::Fenced);
-        }
-        lease.expires_unix_ms = now_unix_ms.saturating_add(ttl_ms);
+        lease.extend(key, owner, fencing_token, ttl_ms)?;
         self.store
             .write(&path, &lease)
             .await
             .map_err(DurableError::from)?;
+        if lease.expires_unix_ms <= now_unix_ms() {
+            return Err(DurableError::Fenced);
+        }
         Ok(lease)
     }
 
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
+    async fn release_fenced(&self, grant: &Lease) -> Result<(), DurableError> {
+        let key = &grant.key;
         let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
         let _file_guard = self
             .store
             .acquire_file_lock("leases", key)
             .await
             .map_err(DurableError::from)?;
         let path = self.store.path("leases", key);
-        if let Some(existing) = self
+        let mut existing = self
             .store
             .read::<Lease>(&path)
             .await
             .map_err(DurableError::from)?
-        {
-            if existing.owner == owner {
-                self.store.remove(&path).await.map_err(DurableError::from)?;
-            }
-        }
-        Ok(())
+            .ok_or(DurableError::Fenced)?;
+        existing.retire(grant)?;
+        self.store
+            .write(&path, &existing)
+            .await
+            .map_err(DurableError::from)
     }
 }
 
@@ -3094,8 +3083,8 @@ mod tests {
         assert_eq!(fresh_checkpoint, unknown);
 
         let leases = FileLeaseStore::new(dir.path());
-        leases
-            .acquire("worker".into(), "owner-a".into(), 100, 10)
+        let mut initial = leases
+            .acquire("worker".into(), "owner-a".into(), 100, 30_000)
             .await
             .unwrap();
         assert!(matches!(
@@ -3104,27 +3093,37 @@ mod tests {
                 .await,
             Err(DurableError::Conflict)
         ));
+        let path = leases.store.path("leases", "worker");
+        initial.expires_unix_ms = now_unix_ms();
+        leases.store.write(&path, &initial).await.unwrap();
         let renewed = FileLeaseStore::new(dir.path())
-            .acquire("worker".into(), "owner-b".into(), 110, 10)
+            .acquire("worker".into(), "owner-b".into(), 110, 30_000)
             .await
             .unwrap();
         assert_eq!(renewed.owner, "owner-b");
-        let extended = FileLeaseStore::new(dir.path())
-            .renew("worker", "owner-b", renewed.fencing_token, 111, 20)
+        assert!(renewed.fencing_token > initial.fencing_token);
+        let mut extended = FileLeaseStore::new(dir.path())
+            .renew("worker", "owner-b", renewed.fencing_token, 111, 60_000)
             .await
             .unwrap();
         assert_eq!(extended.fencing_token, renewed.fencing_token);
-        assert_eq!(extended.expires_unix_ms, 131);
+        assert!(extended.expires_unix_ms >= renewed.expires_unix_ms + 30_000);
         assert!(matches!(
             FileLeaseStore::new(dir.path())
                 .renew("worker", "owner-a", renewed.fencing_token, 112, 20)
                 .await,
             Err(DurableError::Fenced)
         ));
+        extended.expires_unix_ms = now_unix_ms();
+        leases.store.write(&path, &extended).await.unwrap();
         assert!(matches!(
             FileLeaseStore::new(dir.path())
-                .renew("worker", "owner-b", renewed.fencing_token, 131, 20)
+                .renew("worker", "owner-b", renewed.fencing_token, 0, 20)
                 .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            leases.release_fenced(&renewed).await,
             Err(DurableError::Fenced)
         ));
 
@@ -3601,11 +3600,12 @@ mod tests {
 
         let leases = FileLeaseStore::new_in_namespace(dir.path(), "tenant-a");
         let first = leases
-            .acquire("worker".into(), "a".into(), 0, 1)
+            .acquire("worker".into(), "a".into(), 0, 30_000)
             .await
             .unwrap();
+        leases.release_fenced(&first).await.unwrap();
         let second = leases
-            .acquire("worker".into(), "b".into(), 2, 1)
+            .acquire("worker".into(), "b".into(), 2, 30_000)
             .await
             .unwrap();
         assert!(second.fencing_token > first.fencing_token);

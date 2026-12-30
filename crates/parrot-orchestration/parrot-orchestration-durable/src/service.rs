@@ -854,19 +854,6 @@ where
             (id, _) => Err(Self::wrong_value(id, "lease renew")),
         }
     }
-
-    async fn release(&self, key: &str, owner: &str) -> Result<(), DurableError> {
-        match self
-            .request(DurableServiceOperation::LeaseRelease {
-                key: key.to_owned(),
-                owner: owner.to_owned(),
-            })
-            .await?
-        {
-            (_, DurableServiceValue::Unit) => Ok(()),
-            (id, _) => Err(Self::wrong_value(id, "lease release")),
-        }
-    }
 }
 
 #[async_trait]
@@ -1355,10 +1342,7 @@ where
                         .renew(&key, &owner, fencing_token, now_unix_ms, ttl_ms)
                         .await?,
                 )),
-                DurableServiceOperation::LeaseRelease { key, owner } => {
-                    LeaseStore::release(&*self.store, &key, &owner).await?;
-                    Ok(DurableServiceValue::Unit)
-                }
+                DurableServiceOperation::LeaseRelease { .. } => Err(DurableError::Fenced),
                 DurableServiceOperation::TimerSchedule { timer } => {
                     self.store.schedule(timer).await?;
                     Ok(DurableServiceValue::Unit)
@@ -1655,26 +1639,15 @@ mod tests {
     async fn unsupported_run_fencing_never_falls_back_to_a_work_lease() {
         let root = tempfile::tempdir().unwrap();
         let server = service(root.path());
-        for op in [
-            DurableServiceOperation::RunLeaseAcquire {
-                run_id: "run-a".into(),
-                owner: "worker".into(),
-                ttl_ms: 30_000,
-            },
-            DurableServiceOperation::LeaseReleaseFenced {
-                lease: Lease {
-                    key: "task".into(),
-                    owner: "worker".into(),
-                    fencing_token: 1,
-                    expires_unix_ms: 1,
-                },
-            },
-        ] {
-            assert!(matches!(
-                server.handle(request(op)).await.result,
-                Err(DurableServiceError::Store(_))
-            ));
-        }
+        let op = DurableServiceOperation::RunLeaseAcquire {
+            run_id: "run-a".into(),
+            owner: "worker".into(),
+            ttl_ms: 30_000,
+        };
+        assert!(matches!(
+            server.handle(request(op)).await.result,
+            Err(DurableServiceError::Store(_))
+        ));
         for op in [
             DurableServiceOperation::RunLeaseAcquire {
                 run_id: "run-b".into(),
@@ -1708,6 +1681,46 @@ mod tests {
                 Err(DurableServiceError::Conflict)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn work_lease_service_restart_rejects_legacy_and_stale_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let claim = || {
+            request(DurableServiceOperation::LeaseAcquire {
+                key: "task".into(),
+                owner: "worker".into(),
+                now_unix_ms: u64::MAX,
+                ttl_ms: 30_000,
+            })
+        };
+        let release = |lease| request(DurableServiceOperation::LeaseReleaseFenced { lease });
+        let server = service(root.path());
+        let DurableServiceValue::Lease(old) = server.handle(claim()).await.result.unwrap() else {
+            panic!()
+        };
+        server.handle(release(old.clone())).await.result.unwrap();
+        drop(server);
+        let server = service(root.path());
+        let DurableServiceValue::Lease(next) = server.handle(claim()).await.result.unwrap() else {
+            panic!()
+        };
+        assert!(next.fencing_token > old.fencing_token);
+        let legacy = request(DurableServiceOperation::LeaseRelease {
+            key: old.key.clone(),
+            owner: old.owner.clone(),
+        });
+        for req in [legacy, release(old)] {
+            assert!(matches!(
+                server.handle(req).await.result,
+                Err(DurableServiceError::Fenced)
+            ));
+        }
+        assert!(matches!(
+            server.handle(claim()).await.result,
+            Err(DurableServiceError::Conflict)
+        ));
+        server.handle(release(next)).await.result.unwrap();
     }
 
     #[tokio::test]

@@ -1494,14 +1494,34 @@ async fn postgres_first_claim_and_lease_are_exclusive_and_never_reuse_fences() {
     assert_eq!(claims.len(), 1);
     assert_eq!(leases.len(), 1);
     let old = &leases[0];
-    LeaseStore::release(&store, "job", &old.owner)
-        .await
-        .unwrap();
+    assert!(matches!(
+        LeaseStore::release(&store, "job", &old.owner).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        store
+            .acquire("job".into(), old.owner.clone(), 11, 30_000)
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    store.release_fenced(old).await.unwrap();
     let next = store
-        .acquire("job".into(), old.owner.clone(), 11, 100)
+        .acquire("job".into(), old.owner.clone(), 11, 30_000)
         .await
         .unwrap();
     assert!(next.fencing_token > old.fencing_token);
+    assert!(matches!(
+        store.release_fenced(old).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        LeaseStore::release(&store, "job", &old.owner).await,
+        Err(DurableError::Fenced)
+    ));
+    store
+        .renew("job", &old.owner, next.fencing_token, 0, 30_000)
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .renew("job", &old.owner, old.fencing_token, 12, 100)
