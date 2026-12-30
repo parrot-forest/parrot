@@ -726,6 +726,17 @@ async fn unknown_completed_journal_settles_parent_exactly_once() {
         .await
         .unwrap_err();
     assert!(matches!(error, RuntimeError::Unknown { .. }), "{error:?}");
+    drop(first);
+    // The replacement workflow owns only persisted state and the call counter.
+    Box::pin(verify_completed_journal(ledger, calls, store, token)).await;
+}
+
+async fn verify_completed_journal(
+    ledger: Arc<MemoryStore>,
+    calls: Arc<AtomicUsize>,
+    store: Arc<MemoryCheckpointStore>,
+    token: CancellationHandle,
+) {
     let cp = store.load("order").await.unwrap().unwrap();
     assert!(matches!(cp.status, CheckpointStatus::Unknown { .. }));
     let activity = &cp.active_nodes[0];

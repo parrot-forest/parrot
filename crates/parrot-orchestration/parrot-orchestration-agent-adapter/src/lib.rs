@@ -904,13 +904,16 @@ impl NodeExecutor for AgentActivity {
             .ok_or_else(|| NodeError::NonRetryable("AgentActivity deadline overflow".into()))?;
         // Cover admission, journal I/O and the final child CAS with the same
         // clock. A missing acknowledgement cannot prove the child stopped.
+        // Keep the child graph out of the select frame on small worker stacks.
+        let execute =
+            Box::pin(self.execute_before(node, context, cancellation, deadline, &operation_id));
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => Ok(NodeOutcome::Unknown {
                 operation_id: operation_id.clone(),
                 reason: "AgentActivity deadline expired".into(),
             }),
-            result = self.execute_before(node, context, cancellation, deadline, &operation_id) => result,
+            result = execute => result,
         }
     }
 }
@@ -1238,12 +1241,12 @@ impl AgentActivity {
             Some(m) => usage.with_provider_token_counter(m.provider_token_counter()),
             None => usage,
         };
-        let run = usage.scope(self.runner.run_with_context(
+        let run = usage.scope(Box::pin(self.runner.run_with_context(
             child_run_id.clone(),
             input,
             &agent_cancellation,
             overrides,
-        ));
+        )));
         use parrot_orchestration_runtime::observation::{observe, Outcome};
         let run = observe("orchestration.agent", run, |result| {
             if result.is_ok() {

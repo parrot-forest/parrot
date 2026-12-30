@@ -236,11 +236,12 @@ impl GraphRunner {
                 totals: meter.totals(),
             });
             meter
-                .scope(self.drive_journal(run, store, cancel, overrides, deadline))
+                .scope(Box::pin(
+                    self.drive_journal(run, store, cancel, overrides, deadline),
+                ))
                 .await
         } else {
-            self.drive_journal(run, store, cancel, overrides, deadline)
-                .await
+            Box::pin(self.drive_journal(run, store, cancel, overrides, deadline)).await
         }
     }
 

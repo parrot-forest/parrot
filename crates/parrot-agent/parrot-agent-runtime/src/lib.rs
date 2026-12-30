@@ -308,9 +308,14 @@ impl GraphRunner {
                 }
                 Err(e) => return Err(e.into()),
             };
-            return self
-                .run_journal_until(&mut run, store.as_ref(), cancellation, overrides, deadline)
-                .await;
+            return Box::pin(self.run_journal_until(
+                &mut run,
+                store.as_ref(),
+                cancellation,
+                overrides,
+                deadline,
+            ))
+            .await;
         }
         self.schedule(run_id.into(), input, cancellation, false)
             .await
@@ -354,12 +359,17 @@ impl GraphRunner {
                 }
                 Err(error) => return Err(error.into()),
             };
-            return self
-                .run_journal_until(&mut run, store.as_ref(), cancellation, overrides, deadline)
-                .await;
+            // Nested workflow callers should not carry both scheduler frames.
+            return Box::pin(self.run_journal_until(
+                &mut run,
+                store.as_ref(),
+                cancellation,
+                overrides,
+                deadline,
+            ))
+            .await;
         }
-        self.schedule_with_overrides(id, input, cancellation, false, overrides)
-            .await
+        Box::pin(self.schedule_with_overrides(id, input, cancellation, false, overrides)).await
     }
 
     /// Like [`Self::run`], with fan-out and deterministic joins in node ID order.

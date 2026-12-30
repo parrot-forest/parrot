@@ -880,6 +880,30 @@ jobs:
           RUSTFLAGS: '-C debuginfo=0'
         run: cargo clippy --locked --manifest-path integration/parrot-mcp-orchestration/Cargo.toml --all-targets -- -D warnings
 
+  orchestration-agent-stack:
+    name: Agent workflow and journal recovery on a 1 MiB stack
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # Only the test executable inherits the limit. rustc needs its own stack.
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: 'env RUST_MIN_STACK=1048576'
+      CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: 'env RUST_MIN_STACK=1048576'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: agent-small-stack
+      - name: Exercise admission, cancellation and recovery with the standard worker stack constrained
+        run: cargo test --locked -p parrot-orchestration-agent-adapter --test application_stack -- --test-threads=1
+
   orchestration-windows:
     name: Orchestration Windows file recovery and application contracts
     runs-on: windows-2025
