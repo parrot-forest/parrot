@@ -45,6 +45,9 @@ impl FsmBackend for Probe {
 
 #[derive(Clone, Copy)]
 enum Handoff {
+    HoldConfirmation,
+    LateFinalRenewal,
+    LostTerminalAck,
     AfterIntent,
     BeforeClaimReturns,
     WrongKey,
@@ -113,6 +116,9 @@ impl IdempotencyStore for HandoffStore {
         result: RunResult,
     ) -> Result<(), DurableError> {
         self.inner.put_lease(lease, result).await?;
+        if matches!(self.phase, Handoff::LostTerminalAck) && !lease.key.starts_with("fsm-intent:") {
+            std::future::pending::<()>().await;
+        }
         if lease.key.starts_with("fsm-intent:") && matches!(self.phase, Handoff::AfterIntent) {
             self.transfer().await;
         }
@@ -124,7 +130,12 @@ impl IdempotencyStore for HandoffStore {
         lease: &IdempotencyLease,
         ttl_ms: u64,
     ) -> Result<IdempotencyLease, DurableError> {
-        let _ = self.first_ttl.set(ttl_ms);
+        if self.first_ttl.set(ttl_ms).is_err() && matches!(self.phase, Handoff::LateFinalRenewal) {
+            std::thread::sleep(Duration::from_millis(180));
+        }
+        if matches!(self.phase, Handoff::HoldConfirmation) {
+            std::future::pending::<()>().await;
+        }
         let mut result = self.inner.renew_lease(lease, ttl_ms).await?;
         match self.phase {
             Handoff::WrongKey => result.key.push_str("-wrong"),
@@ -139,6 +150,165 @@ impl IdempotencyStore for HandoffStore {
     async fn release_lease(&self, lease: &IdempotencyLease) -> Result<(), DurableError> {
         self.inner.release_lease(lease).await
     }
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_bounds_store_confirmation() {
+    let store = Arc::new(HandoffStore::new(Handoff::HoldConfirmation));
+    let probe = Arc::new(Probe::default());
+    let backend = DurableFsmBackend::new(probe.clone(), store, "decision");
+    let mut req = request();
+    req.deadline_unix_ms = Some(now_unix_ms() + 80);
+    let response = tokio::time::timeout(Duration::from_secs(2), backend.execute(req.clone()))
+        .await
+        .expect("confirmation exceeded dispatch deadline")
+        .unwrap();
+    assert!(response.unknown);
+    assert_eq!(response.operation_id.as_ref(), Some(&req.idempotency_key));
+    assert_eq!(probe.executions.load(Ordering::SeqCst), 0);
+    assert!(backend.admitted(&req, &backend.key(&req)).await.unwrap());
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_stops_renewal_without_redispatch() {
+    let store = Arc::new(MemoryIdempotencyStore::default().with_lease_ttl_ms(120));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let inner = FnFsmBackend::new(move |_: FsmRequest| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::future::pending()
+    });
+    let backend =
+        DurableFsmBackend::new(Arc::new(inner), store.clone(), "decision").with_lease_ttl_ms(120);
+    let mut req = request();
+    req.deadline_unix_ms = Some(now_unix_ms() + 240);
+    let response = tokio::time::timeout(Duration::from_secs(2), backend.execute(req.clone()))
+        .await
+        .expect("unbounded renewal")
+        .unwrap();
+    assert!(response.unknown);
+    assert_eq!(response.operation_id.as_ref(), Some(&req.idempotency_key));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let lease = store
+        .claim_lease(&backend.key(&req))
+        .await
+        .unwrap()
+        .unwrap();
+    store.release_lease(&lease).await.unwrap();
+    req.deadline_unix_ms = None;
+    assert!(backend.execute(req).await.unwrap().unknown);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_discards_synchronous_late_receipt() {
+    let inner = FnFsmBackend::new(|request: FsmRequest| async move {
+        std::thread::sleep(Duration::from_millis(120));
+        let mut receipt = DurableFsmBackend::unknown(&request, "late");
+        receipt.unknown = false;
+        Ok(receipt)
+    });
+    let backend = DurableFsmBackend::new(
+        Arc::new(inner),
+        Arc::new(MemoryIdempotencyStore::default()),
+        "decision",
+    );
+    let mut req = request();
+    req.deadline_unix_ms = Some(now_unix_ms() + 60);
+    let response = backend.execute(req.clone()).await.unwrap();
+    assert!(response.unknown);
+    assert_eq!(response.operation_id.as_ref(), Some(&req.idempotency_key));
+    assert!(backend.lookup_terminal(&req).await.unwrap().is_none());
+}
+
+fn stalled_backend() -> Arc<dyn FsmBackend> {
+    Arc::new(FnFsmBackend::new(|_: FsmRequest| std::future::pending()))
+}
+
+async fn terminal_deadline(phase: Handoff, committed: bool) {
+    let store = Arc::new(HandoffStore::new(phase));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let inner = FnFsmBackend::new(move |req: FsmRequest| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let mut receipt = DurableFsmBackend::unknown(&req, "confirmed");
+            receipt.unknown = false;
+            Ok(receipt)
+        }
+    });
+    let backend =
+        DurableFsmBackend::new(Arc::new(inner), store, "decision").with_lease_ttl_ms(5_000);
+    let mut req = request();
+    req.deadline_unix_ms = Some(now_unix_ms() + 100);
+    let result = tokio::time::timeout(Duration::from_secs(2), backend.execute(req.clone()))
+        .await
+        .expect("terminal write exceeded deadline")
+        .unwrap();
+    assert!(result.unknown);
+    assert_eq!(result.operation_id.as_ref(), Some(&req.idempotency_key));
+    assert_eq!(
+        backend.lookup_terminal(&req).await.unwrap().is_some(),
+        committed
+    );
+    assert_eq!(
+        backend.execute(req.clone()).await.unwrap().unknown,
+        !committed
+    );
+    assert_eq!(backend.reconcile(&req).await.unwrap().unknown, !committed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_rechecks_after_completion_renewal() {
+    terminal_deadline(Handoff::LateFinalRenewal, false).await;
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_recovers_lost_terminal_ack() {
+    terminal_deadline(Handoff::LostTerminalAck, true).await;
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_bounds_inline_node() {
+    let mut ctx = super::tests::context();
+    ctx.deadline_unix_ms = Some(now_unix_ms() + 80);
+    let node = FsmNode::new(stalled_backend());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        node.execute(&super::tests::node(), ctx),
+    )
+    .await
+    .expect("node exceeded deadline")
+    .unwrap();
+    assert!(
+        matches!(outcome, NodeOutcome::Unknown { operation_id, .. } if operation_id == "run:fsm:step")
+    );
+}
+
+#[tokio_orchestration::test]
+async fn dispatch_deadline_bounds_decision_probability() {
+    let policy = FsmProbabilityBackend::new(stalled_backend(), "orders", "v1");
+    let mut ctx =
+        parrot_decision_core::ProbabilityRequestContext::for_policy("credit", "v1", None, 1);
+    ctx.deadline_unix_ms = Some(now_unix_ms() + 80);
+    ctx.idempotency_key = Some("credit-1".into());
+    let request = parrot_decision_core::ProbabilityRequest {
+        policy_id: "credit".into(),
+        policy_version: "v1".into(),
+        input: OrchestrationValue::Null,
+        seed: None,
+        max_samples: 1,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        policy.evaluate_with_context(request, ctx, ProbabilityCall::Execute),
+    )
+    .await
+    .expect("probability exceeded deadline");
+    assert!(
+        matches!(result, Err(DecisionError::OutcomeUnknown { operation_id: Some(id), .. }) if id == "credit-1")
+    );
 }
 
 async fn check_handoff(phase: Handoff) {

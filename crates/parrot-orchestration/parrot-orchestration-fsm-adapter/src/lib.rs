@@ -161,29 +161,17 @@ impl FsmTemporalStateBridge {
                 self.backend.execute(request).await
             }
         };
-        let response = match deadline {
-            None => call.await,
-            Some(end) => {
-                let remaining = end.saturating_sub(now_unix_ms());
-                if remaining == 0 {
-                    return Err(temporal_unknown(operation_id));
-                }
-                let result = tokio::time::timeout(Duration::from_millis(remaining), call).await;
-                // A backend can finish synchronously in a single long poll.
-                if now_unix_ms() >= end {
-                    return Err(temporal_unknown(operation_id));
-                }
-                result.map_err(|_| temporal_unknown(operation_id.clone()))?
-            }
-        }
-        .map_err(|error| match error {
-            FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {
-                reason: "FSM temporal operation was cancelled".into(),
-                retryable: false,
-                operation_id: Some(operation_id.clone()),
-            },
-            error => DecisionError::Temporal(error.to_string()),
-        })?;
+        let response = within_deadline(deadline, call)
+            .await
+            .ok_or_else(|| temporal_unknown(operation_id.clone()))?
+            .map_err(|error| match error {
+                FsmAdapterError::Cancelled => DecisionError::OutcomeUnknown {
+                    reason: "FSM temporal operation was cancelled".into(),
+                    retryable: false,
+                    operation_id: Some(operation_id.clone()),
+                },
+                error => DecisionError::Temporal(error.to_string()),
+            })?;
         if response.unknown
             || response
                 .operation_id
@@ -493,9 +481,24 @@ impl FsmProbabilityBackend {
                 "replay_digest": context.replay_digest.clone().unwrap_or_else(|| format!("{}:{}", request.policy_id, request.policy_version)),
             }),
         };
+        let expired = || DecisionError::OutcomeUnknown {
+            reason: "FSM probability deadline expired".into(),
+            retryable: true,
+            operation_id: Some(operation_id.clone()),
+        };
         let response = match call {
-            ProbabilityCall::Execute => self.backend.execute(operation).await,
-            ProbabilityCall::Reconcile => match self.backend.reconcile(&operation).await {
+            ProbabilityCall::Execute => {
+                within_deadline(operation.deadline_unix_ms, self.backend.execute(operation))
+                    .await
+                    .ok_or_else(expired)?
+            }
+            ProbabilityCall::Reconcile => match within_deadline(
+                operation.deadline_unix_ms,
+                self.backend.reconcile(&operation),
+            )
+            .await
+            .ok_or_else(expired)?
+            {
                 Ok(Some(receipt)) if receipt.confirms(&operation) => Ok(receipt),
                 Err(error @ FsmAdapterError::Configuration(_)) => Err(error),
                 _ => {
@@ -680,6 +683,7 @@ impl DurableFsmBackend {
         request: &FsmRequest,
         lease: &mut IdempotencyLease,
         response: FsmResponse,
+        dispatch_deadline: Option<u64>,
     ) -> Result<FsmResponse, FsmAdapterError> {
         if !response.valid_terminal(request) {
             return Ok(Self::unknown(request, "unconfirmed FSM receipt"));
@@ -690,6 +694,9 @@ impl DurableFsmBackend {
                 request,
                 "FSM completion lease could not be confirmed",
             ));
+        }
+        if dispatch_deadline.is_some_and(|end| end <= now_unix_ms()) {
+            return Ok(Self::unknown(request, "FSM deadline elapsed before commit"));
         }
         match self.idempotency.put_lease(lease, result).await {
             Ok(()) => Ok(response),
@@ -994,7 +1001,8 @@ impl DurableFsmBackend {
             .await;
         match result {
             Ok(Ok(Some(response))) if response.confirms(request) => {
-                self.persist_terminal(request, &mut lease, response).await
+                self.persist_terminal(request, &mut lease, response, None)
+                    .await
             }
             Err(_) => Ok(Self::unknown(request, "FSM reconciliation lost its lease")),
             Ok(other) => {
@@ -1065,14 +1073,32 @@ impl FsmBackend for DurableFsmBackend {
     }
 
     async fn execute(&self, request: FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
+        // Completed receipts remain readable after the original dispatch deadline.
+        // Never turn an expired read into a new admission.
+        let deadline = request.deadline_unix_ms.filter(|end| *end > now_unix_ms());
+        within_deadline(deadline, self.dispatch(&request))
+            .await
+            .unwrap_or_else(|| Ok(Self::unknown(&request, "FSM dispatch deadline elapsed")))
+    }
+
+    async fn reconcile(
+        &self,
+        request: &FsmRequest,
+    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
+        DurableFsmBackend::reconcile(self, request).await.map(Some)
+    }
+}
+
+impl DurableFsmBackend {
+    async fn dispatch(&self, request: &FsmRequest) -> Result<FsmResponse, FsmAdapterError> {
         if request.idempotency_key.trim().is_empty() {
             return Err(FsmAdapterError::Configuration(
                 "durable FSM backend requires a non-empty idempotency key".into(),
             ));
         }
         let initialize = request.deadline_unix_ms.is_none_or(|d| d > now_unix_ms());
-        let Some(key) = self.ledger_key(&request, initialize).await? else {
-            return Ok(Self::unknown(&request, "FSM ledger migration in progress"));
+        let Some(key) = self.ledger_key(request, initialize).await? else {
+            return Ok(Self::unknown(request, "FSM ledger migration in progress"));
         };
         if let Some(result) = self
             .idempotency
@@ -1080,10 +1106,10 @@ impl FsmBackend for DurableFsmBackend {
             .await
             .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
         {
-            return self.replay(&request, &key, result).await;
+            return self.replay(request, &key, result).await;
         }
         if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
-            return Ok(Self::unknown(&request, "FSM dispatch deadline elapsed"));
+            return Ok(Self::unknown(request, "FSM dispatch deadline elapsed"));
         }
         let Some(mut lease) = self
             .idempotency
@@ -1097,23 +1123,26 @@ impl FsmBackend for DurableFsmBackend {
                 .await
                 .map_err(|error| FsmAdapterError::Backend(error.to_string()))?
             {
-                return self.replay(&request, &key, result).await;
+                return self.replay(request, &key, result).await;
             }
             return Ok(Self::unknown(
-                &request,
+                request,
                 "another worker currently owns the FSM operation lease",
             ));
         };
         if !Self::live_claim(&lease, &key) {
-            return Ok(Self::unknown(&request, "invalid FSM dispatch claim"));
+            return Ok(Self::unknown(request, "invalid FSM dispatch claim"));
         }
-        match self.record_dispatch(&request, &key).await {
+        if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) {
+            return Ok(Self::unknown(request, "FSM dispatch deadline elapsed"));
+        }
+        match self.record_dispatch(request, &key).await {
             Ok(true) => {}
             other => {
                 let _ = self.idempotency.release_lease(&lease).await;
                 other?;
                 return Ok(Self::unknown(
-                    &request,
+                    request,
                     "FSM dispatch may already have occurred; reconcile before retry",
                 ));
             }
@@ -1126,20 +1155,19 @@ impl FsmBackend for DurableFsmBackend {
             )
             .await
         {
-            Err(_) => Ok(Self::unknown(&request, "FSM execution lost its lease")),
+            _ if request.deadline_unix_ms.is_some_and(|d| d <= now_unix_ms()) => {
+                Ok(Self::unknown(request, "FSM dispatch deadline elapsed"))
+            }
+            Err(_) => Ok(Self::unknown(request, "FSM execution lost its lease")),
             Ok(Err(error)) => {
                 let _ = self.idempotency.release_lease(&lease).await;
                 Err(error)
             }
-            Ok(Ok(response)) => self.persist_terminal(&request, &mut lease, response).await,
+            Ok(Ok(response)) => {
+                self.persist_terminal(request, &mut lease, response, request.deadline_unix_ms)
+                    .await
+            }
         }
-    }
-
-    async fn reconcile(
-        &self,
-        request: &FsmRequest,
-    ) -> Result<Option<FsmResponse>, FsmAdapterError> {
-        DurableFsmBackend::reconcile(self, request).await.map(Some)
     }
 }
 
@@ -1804,11 +1832,17 @@ impl NodeExecutor for FsmNode {
                 reason: "FSM parent deadline expired before backend admission".into(),
             });
         }
-        let call = self.backend.execute(request);
+        let call = within_deadline(request.deadline_unix_ms, self.backend.execute(request));
         let response =
             match futures::future::select(Box::pin(call), Box::pin(cancellation.cancelled())).await
             {
-                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Left((Some(result), _)) => result,
+                futures::future::Either::Left((None, _)) => {
+                    return Ok(NodeOutcome::Unknown {
+                        operation_id,
+                        reason: "FSM parent deadline expired during execution".into(),
+                    });
+                }
                 futures::future::Either::Right((_, _)) => {
                     // Dropping the backend future cannot prove that the
                     // operation was never admitted. Preserve a stable
@@ -1836,6 +1870,24 @@ impl NodeExecutor for FsmNode {
             state_patch: None,
         })
     }
+}
+
+async fn within_deadline<T>(
+    deadline: Option<u64>,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(end) = deadline else {
+        return Some(call.await);
+    };
+    let remaining = end.saturating_sub(now_unix_ms());
+    if remaining == 0 {
+        return None;
+    }
+    let result = tokio::time::timeout(Duration::from_millis(remaining), call)
+        .await
+        .ok()?;
+    // An implementation may return synchronously after a single long poll.
+    (now_unix_ms() < end).then_some(result)
 }
 
 fn now_unix_ms() -> u64 {
@@ -1986,7 +2038,7 @@ mod tests {
             kind: SchemaKind::Any,
         }
     }
-    fn node() -> NodeSpec {
+    pub(super) fn node() -> NodeSpec {
         NodeSpec {
             id: "fsm".into(),
             kind: "fsm.transition".into(),
