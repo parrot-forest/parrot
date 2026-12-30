@@ -7,6 +7,8 @@ use parrot_orchestration_runtime::{DurableError, DurableNamespace};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sqlx::PgPool;
 
+mod promotion;
+
 async fn pool() -> PgPool {
     let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL")
         .expect("postgres-contracts requires a disposable PostgreSQL database");

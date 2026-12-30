@@ -11,6 +11,51 @@ REPORTER = Path(__file__).resolve().parents[1] / "ci_cargo_test.py"
 
 
 class ReporterTest(unittest.TestCase):
+    def make(self, source, *targets):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "Makefile").write_text(source)
+            return subprocess.run(
+                [sys.executable, "-B", str(REPORTER), "--make", *targets],
+                cwd=folder, capture_output=True, text=True, timeout=30,
+            )
+
+    def test_make_preserves_order_shared_dependencies_and_error_code(self):
+        result = self.make(
+            "prepare:\n\t@echo ONCE\n"
+            "one: prepare\n\t@echo FIRST\n"
+            "two: prepare\n"
+            "\t@echo 'FAILED tests/test_example.py::TestWorker::test_timeout[param] - details'\n"
+            "\t@echo 'make: *** [Makefile:8: ignored] Error 1 (ignored)'\n"
+            "\t@echo 'FAILED tests/test_example.py::test_bad%0Ainvalid'\n"
+            "\t@exit 9\n"
+            "three:\n\t@echo NOT_RUN\n",
+            "one", "two", "three",
+        )
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.stdout.count("ONCE"), 1)
+        self.assertIn("FIRST\nFAILED", result.stdout)
+        self.assertNotIn("NOT_RUN", result.stdout)
+        self.assertEqual([s for s in result.stdout.splitlines() if s.startswith("::error")], [
+            "::error title=Make target failure::two",
+            "::error title=Python test failure::test_example.py::TestWorker::test_timeout",
+        ])
+
+    def test_make_success_emits_no_annotations(self):
+        result = self.make("pass:\n\t@echo 'FAILED test_retried.py::test_once'\n", "pass")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("::error", result.stdout)
+
+    def test_make_prerequisite_error_and_bounded_annotations(self):
+        result = self.make(
+            "all: prepare\nprepare:\n"
+            + "".join(f"\t@echo 'ERROR tests/test_failure.py::test_case{i}'\n" for i in range(20))
+            + "\t@exit 1\n", "all",
+        )
+        self.assertEqual(result.returncode, 2, result.stdout)
+        errors = [s for s in result.stdout.splitlines() if s.startswith("::error")]
+        self.assertEqual(len(errors), 10)
+        self.assertEqual(errors[0], "::error title=Make target failure::prepare")
+
     def cargo(self, source):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

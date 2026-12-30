@@ -1,4 +1,4 @@
-"""Stream Cargo output and identify failing targets and tests in GitHub Checks."""
+"""Stream Cargo or Make output and identify failing targets in GitHub Checks."""
 
 import re
 import subprocess
@@ -15,9 +15,20 @@ TARGET = re.compile(
     rb"--(?:lib|doc|(?:test|bin|example|bench) [a-zA-Z0-9_.-]{1,256}))`"
 )
 MAX_ERRORS = 10
+MAKE_TARGET = re.compile(
+    rb"(?:g?make)(?:\[\d+\])?: \*\*\* \[(?:Makefile:\d+: )?([a-zA-Z0-9_-]{1,128})\] "
+    rb"(?:Error \d+|Terminated|Killed)"
+)
+PYTEST = re.compile(
+    rb"(?:FAILED|ERROR) (?:[a-zA-Z0-9_.-]{1,128}/){0,16}(test_[a-zA-Z0-9_]{1,128}\.py"
+    rb"(?:::[a-zA-Z0-9_]{1,128}){0,4})(?=\[| - |$)"
+)
 
 
 def run(command):
+    make = command[0] == "make"
+    recipes = set()
+    python_tests = set()
     failures = set()
     targets = set()
     at_line_start = True
@@ -27,6 +38,13 @@ def run(command):
             sys.stdout.buffer.flush()
             at_line_start = line.endswith(b"\n")
             line = line.rstrip(b"\r\n")
+            if make:
+                recipe = MAKE_TARGET.fullmatch(line)
+                if recipe and len(recipes) < MAX_ERRORS:
+                    recipes.add(recipe[1].decode("ascii"))
+                case = PYTEST.match(line)
+                if case and len(python_tests) < MAX_ERRORS:
+                    python_tests.add(case[1].decode("ascii"))
             match = FAILED.fullmatch(line) or COMPILER.match(line)
             if match and len(failures) < MAX_ERRORS:
                 failures.add(match[1].decode("ascii"))
@@ -36,14 +54,19 @@ def run(command):
     if proc.returncode:
         if not at_line_start:
             print()
-        for target in sorted(targets):
-            print(f"::error title=Cargo target failure::{target}")
-        for name in sorted(failures)[:MAX_ERRORS - len(targets)]:
-            print(f"::error title=Rust test failure::{name}")
-        if not targets and not failures:
-            print(f"::error title=Cargo failure::cargo test exited with status {proc.returncode}")
+        remaining = MAX_ERRORS
+        for title, identifiers in (("Make target", recipes), ("Cargo target", targets),
+                                   ("Python test", python_tests), ("Rust test", failures)):
+            for name in sorted(identifiers)[:remaining]:
+                print(f"::error title={title} failure::{name}")
+                remaining -= 1
+        if remaining == MAX_ERRORS:
+            title, tool = ("Make", "make") if make else ("Cargo", "cargo test")
+            print(f"::error title={title} failure::{tool} exited with status {proc.returncode}")
     return proc.returncode
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--make"]:
+        sys.exit(run(["make", *sys.argv[2:]]))
     sys.exit(run(["cargo", "test", "--color", "never", *sys.argv[1:]]))

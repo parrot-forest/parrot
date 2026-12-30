@@ -1201,6 +1201,7 @@ jobs:
           python3 -B tools/orchestration_actor_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only
           python3 -B tools/orchestration_scheme_failover.py --local-only --interrupt-commit
+          python3 -B tools/orchestration_schema_failover.py --local-only
           python3 -B tools/orchestration_scheme_mtls.py --local-only
           python3 -B tools/orchestration_scheme_mtls.py --local-only --read-expiry
           python3 -B tools/orchestration_settlement_handoff.py --local-only
@@ -1850,7 +1851,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install wasm-tools --version 1.261.0 --locked
       - name: Python, Erlang and component business contracts
-        run: make check-py test-ray-mtls test-python-delivery check-erl test-app-polyglot test-crawler-app test-crawler-business test-crawler-manifest
+        run: python3 -B scripts/ci_cargo_test.py --make check-py test-ray-mtls test-python-delivery check-erl test-app-polyglot test-crawler-app test-crawler-business test-crawler-manifest
       - name: Crawler direct and registry launcher contracts
         run: python3 apps/crawler-lab/tests/run_launcher_integration.py
       - name: Generic CLI startup signal and retirement contracts
