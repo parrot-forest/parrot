@@ -41,7 +41,7 @@ reject() {
     fi
 }
 sql -c 'SHOW server_version'
-for migration in deploy/postgres-shards/00{1,2,3}_*.sql; do
+for migration in deploy/postgres-shards/00{1,2,3,4}_*.sql; do
     sql -f "$migration"
 done
 old="00000000-0000-4000-8000-000000000001"
@@ -70,6 +70,37 @@ reject "SET ROLE app_reader; $src_guard" 42501
 reject "SET ROLE app_reader; $observe" 42501
 reject "SET ROLE app_reader; UPDATE parrot_shard.routing_gate SET phase='active'" 42501
 printf 'PASS initialization, scope, group, ticket and role isolation\n'
+
+proof="ROW($scope,2,1,$source)::parrot_shard.route_proof"
+accept="SELECT * FROM parrot_shard.accept_operation"
+deadline="clock_timestamp()+interval '1 day'"
+admit="$accept($proof,'entity','issuer','alpha','v1:input',$deadline,2,12)"
+lookup="SELECT operation_seq,outcome FROM parrot_shard.lookup_operation"
+identity="'tenant','app','family','entity','issuer','alpha'"
+reject "SET synchronous_commit=off; $admit" 55000
+reject "SET ROLE app_reader; $admit" 42501
+reject "SET ROLE app_reader; $lookup($identity)" 42501
+reject "$accept($proof,'entity','issuer','alpha','v1:input',clock_timestamp(),2,12)" 22023
+check "BEGIN; $admit; ROLLBACK" "1|Pending||t"
+check "$lookup($identity)" ""
+pids=()
+for i in {1..8}; do
+    sql -c "$admit" >"$base/accept-$i" &
+    pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+test "$(grep -hxc '1|Pending||t' "$base"/accept-* | awk '{s+=$1} END{print s}')" = 1
+test "$(grep -hxc '1|Pending||f' "$base"/accept-* | awk '{s+=$1} END{print s}')" = 7
+check "$lookup($identity)" "1|Pending"
+check "$lookup('tenant','app','family','entity','other','alpha')" ""
+check "$lookup('other','app','family','entity','issuer','alpha')" ""
+reject "$accept($proof,'entity','issuer','alpha','v2:input',$deadline,2,12)" P0003
+reject "$accept($proof,'entity','issuer','beta','12345',$deadline,2,12)" 53000
+check "$accept($proof,'entity','other','alpha','1234',$deadline,2,12)" "2|Pending||t"
+reject "$accept($proof,'entity','issuer','beta','',$deadline,2,12)" 53000
+check "$admit" "1|Pending||f"
+check "SELECT last_seq,queued_bytes FROM parrot_shard.entity_state" "2|12"
+printf 'PASS concurrent replay, caller isolation, rollback and queue bounds\n'
 
 # Hold an authorized transaction open via stdin until the contender times out.
 mkfifo "$base/in"
@@ -110,6 +141,11 @@ printf 'PASS cutover, old ticket still locally valid, old route denied\n'
 pg_ctl -D "$data" -m immediate -w stop >/dev/null
 start_cluster
 check "$observe" "5|2|dst|bucket-b|active|18"
+check "$lookup($identity)" "1|Pending"
+reject "$admit" 55000
+successor="ROW($scope,5,2,$target)::parrot_shard.route_proof"
+check "$accept($successor,'entity','issuer','alpha','v1:input',$deadline,2,12)" "1|Pending||f"
+printf 'PASS durable receipt after crash and new-owner reconciliation\n'
 check "$dst_guard" ""
 reject "$src_guard" 55000
 check "SELECT parrot_shard.freeze_route($scope,5)" 6
