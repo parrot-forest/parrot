@@ -20,12 +20,45 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
     import publish_crates as release
     import release_native
     import native_contracts
+    import orchestration_scenarios as scenarios
     import release_registry as registry
     import release_orchestration as orchestration
     import release_inventory as inventory
 
 
 class OrchestrationArchiveTests(unittest.TestCase):
+    def test_scenario_coverage_survives_consistent_listing_and_report_removal(self):
+        self.assertEqual({row[0] for row in scenarios.SCENARIOS.values()}, set(orchestration.CASES))
+        with tempfile.TemporaryDirectory() as tmp:
+            listing = Path(tmp) / 'consumer.tests'
+
+            def check(names):
+                listing.write_text(''.join(f'{n}: test\n' for n in names)
+                                   + f'\n{len(names)} tests, 0 benchmarks\n')
+                record = dict(tests=names, ignored=0, ignored_tests=[], listing=registry.digest(listing))
+                orchestration.verify_tests(case, listing, record)
+
+            for case, sentinel in orchestration.CASES.items():
+                required = scenarios.requirements(case)
+                self.assertIn(sentinel, {name.split('::')[-1] for name in required})
+                check(sorted(required))
+                for test in sorted(required):
+                    others = sorted(required - {test})
+                    for substitute in ([], ['renamed::' + test], [test, test]):
+                        with self.subTest(case=case, test=test, substitute=substitute):
+                            with self.assertRaises(ValueError):
+                                check(others + substitute)
+
+    def test_scenario_runner_rejects_incomplete_success(self):
+        topic = 'actor-stream'
+        _, *names = scenarios.SCENARIOS[topic]
+        for subset in ([], names[:-1], names + names[:1]):
+            output = ''.join(f'test {n} ... ok\n' for n in subset)
+            result = subprocess.CompletedProcess([], 0, stdout=output)
+            with patch.object(subprocess, 'run', return_value=result), patch('sys.stdout', io.StringIO()):
+                with self.assertRaises(ValueError):
+                    scenarios.run(topic)
+
     def test_all_consumer_manifests_preserve_features_aliases_and_constraints(self):
         versions = archives.release_plan()
         self.assertEqual(len(orchestration.CASES), 6)
@@ -92,17 +125,18 @@ class OrchestrationArchiveTests(unittest.TestCase):
                          (['nested::restart'], ['worker']))
 
     def test_listing_preserves_multiplicity_and_allows_only_known_controller(self):
-        sentinel = orchestration.CASES['scheme-rust']
+        required = sorted(scenarios.requirements('scheme-rust'))
         controller = 'durable::federation::live::mtls::promotion::worker'
         with tempfile.TemporaryDirectory() as temp:
             listing = Path(temp) / 'scheme-rust.tests'
-            text = (f'{sentinel}: test\nsame: test\n\n2 tests, 0 benchmarks\n'
+            text = (''.join(f'{n}: test\n' for n in required)
+                    + f'same: test\n\n{len(required)+1} tests, 0 benchmarks\n'
                     f'same: test\n{controller}: test\n\n2 tests, 0 benchmarks\n')
             listing.write_text(text)
-            record = dict(listing=registry.digest(listing), tests=[sentinel, 'same', 'same'],
+            record = dict(listing=registry.digest(listing), tests=required + ['same', 'same'],
                           ignored=1, ignored_tests=[controller])
             orchestration.verify_tests('scheme-rust', listing, record)
-            with patch.dict(record, tests=[sentinel, 'same']), self.assertRaises(ValueError):
+            with patch.dict(record, tests=required + ['same']), self.assertRaises(ValueError):
                 orchestration.verify_tests('scheme-rust', listing, record)
             with patch.dict(record, ignored=True), self.assertRaises(ValueError):
                 orchestration.verify_tests('scheme-rust', listing, record)
@@ -122,7 +156,7 @@ class OrchestrationArchiveTests(unittest.TestCase):
             locks = root / 'orchestration-locks'
             locks.mkdir()
             records = {}
-            for case, test in orchestration.CASES.items():
+            for case in orchestration.CASES:
                 fixture = f'parrot-{case}-orchestration'
                 path = archives.ROOT / 'integration' / fixture / 'Cargo.toml'
                 _, required = orchestration.registry_manifest(path.read_text(), versions)
@@ -136,9 +170,11 @@ class OrchestrationArchiveTests(unittest.TestCase):
                                 f'source="{registry.CRATES_IO}"\nchecksum="{selected[name]}"\n')
                 lock.write_text(''.join(rows))
                 plan = locks / f'{case}.tests'
-                plan.write_text(f'{test}: test\nsecond: test\n\n2 tests, 0 benchmarks\n')
+                tests = sorted(scenarios.requirements(case) | {'second'})
+                plan.write_text(''.join(f'{n}: test\n' for n in tests)
+                                + f'\n{len(tests)} tests, 0 benchmarks\n')
                 records[case] = dict(archives=selected, lock=registry.digest(lock),
-                                     listing=registry.digest(plan), tests=sorted([test, 'second']),
+                                     listing=registry.digest(plan), tests=tests,
                                      ignored=0, ignored_tests=[])
 
             def verify():

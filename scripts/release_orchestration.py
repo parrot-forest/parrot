@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tomllib
 
+from orchestration_scenarios import verify_scenarios
 from release_registry import CRATES_IO, digest, is_local_release_member
 
 
@@ -108,6 +109,7 @@ def verify_tests(case, listing, record):
             or not set(ignored).issubset(CONTROLLER_TESTS.get(case, set()))
             or not any(t.split("::")[-1] == CASES[case] for t in tests)):
         raise ValueError(f"{case}: test results differ from the Cargo listing or controller policy")
+    verify_scenarios(case, tests)
 
 
 def verify_report(output, commit, versions, hashes):

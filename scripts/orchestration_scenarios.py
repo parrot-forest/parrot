@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Public consumer contracts required by the release verifier."""
+
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import subprocess
+
+
+# Entries bind a standalone consumer to exact libtest names, including modules.
+# An interruption can be Unknown or an exit before acknowledgement. Pure
+# conversion tests have no recovery or external dispatch boundary.
+SCENARIOS = {
+    "actor-call": (
+        "actor",
+        "real_actor_checkpoint_and_task_share_trace_and_retry_without_business_fields",
+        "tests::direct_tell_timeout_cancels_the_original_operation_without_redispatch",
+        "tests::independent_process_restart_reconnect_preserves_operation_idempotency",
+        "tests::durable_tell_reconciles_business_commit_after_target_exit_without_redispatch",
+    ),
+    "actor-stream": (
+        "actor",
+        "tests::bound_stream_concurrent_open_and_completed_retry_invoke_producer_once",
+        "tests::partial_stream_business_receipt_resumes_success_failure_and_cancel",
+        "tests::bound_stream_recovery_uses_only_runtime_checkpoint_and_journal",
+        "tests::durable_stream_replays_only_unconfirmed_tail_in_an_independent_process",
+    ),
+    "durable": (
+        "durable-service",
+        "tests::company_service_process_preserves_atomic_replay_and_namespace_contract",
+        "tests::service_restart_keeps_token_ownership_across_legacy_calls",
+        "tests::company_service_reconnects_after_restart_and_fences_idempotency_and_timers",
+        "tests::lost_commit_reply_is_unknown_and_reconciled_after_process_restart",
+    ),
+    "feed": (
+        "durable-service",
+        "restart_after_lost_ack_keeps_monitor_and_business_positions_separate",
+        "dedicated_endpoint_denies_wrong_scope_private_history_and_consumer",
+        "impossible_snapshot_is_not_installed_or_acknowledged",
+        "corrupt_or_unrelated_responses_are_unknown",
+    ),
+    "decision-audit": (
+        "durable-service",
+        "tests::audit_cursor_resumes_incremental_signed_export_after_restart",
+        "tests::signed_audit_survives_restart_and_rejects_key_or_record_replacement",
+        "tests::signed_export_handoff_after_lost_cursor_ack",
+        "tests::audit_cursor_serializes_two_clients_and_recovers_lost_ack",
+    ),
+    "workflow": (
+        "durable-service",
+        "order_survives_lost_ack_and_process_restart",
+        "file_task_rejects_bypass_and_only_one_controller_can_commit",
+        "journal_replays_original_event_and_resolution_after_process_exit",
+        "checkpointed_payment_survives_exit_before_ack_and_claim_expiry",
+    ),
+    "fsm": (
+        "fsm",
+        "tests::orchestration_node_reaches_real_thread_actor_over_json_and_datum",
+        "tests::temporal_actor_one_winner_per_tenant_and_key",
+        "tests::temporal_actor_load_and_cas",
+        "tests::temporal_actor_lost_receipt_never_refires_during_lookup",
+    ),
+    "decision-fsm": (
+        "fsm-process",
+        "tests::decision_recomputes_exact_distribution_after_actor_restart",
+        "tests::temporal_process_reads_committed_revisions",
+        "tests::independent_fsm_process_restart_reconnect_preserves_event_idempotency",
+        "tests::decision_recovers_lost_receipt_without_reexecuting_after_target_exit",
+    ),
+    "mcp-fact": (
+        "mcp",
+        "remote_http_mcp_fact_preserves_structured_values",
+        "recovery::json_rpc_restart_queries_status_then_replays_offline",
+        "recovery::restart_queries_status_then_replays_offline",
+        "remote_http_disconnect_after_dispatch_is_unknown",
+    ),
+    "mcp-session": (
+        "mcp",
+        "ledger::ledger_stdio_closes_once_and_account_restores",
+        "ledger::ledger_competing_owners_fencing_and_policy_drift",
+        "ledger::ledger_process_exit_preserves_unsettled_usage_and_remaining_quota",
+        "ledger::ledger_cancel_after_send_holds_reservation",
+    ),
+    "scheme-datum": (
+        "scheme-rust",
+        "canonical_datum_roundtrip_preserves_tagged_values",
+        "projection::duplicate_map_keys_never_collapse",
+    ),
+    "scheme-schema": (
+        "scheme-rust",
+        "schemas::portable_schema_vm_multimedia_contract_round_trip",
+        "schemas::invalid_scheme_source_and_record_spoofing_are_rejected",
+        "schemas::migration_uses_only_its_own_workflow_and_target_scheme_schema",
+    ),
+    "scheme-runtime": (
+        "scheme-rust",
+        "control::scheme_composes_and_runs_a_tenant_scoped_graph",
+        "control::step::scheme_step_control_requires_the_inspected_revision_and_grant",
+        "control::scheme_pause_at_node_boundary_and_resume_once",
+        "control::scheme_cancel_preserves_unknown_until_authorized_resolution",
+    ),
+    "scheme-node": (
+        "scheme-rust",
+        "rust_runtime_executes_a_scheme_node_through_shared_host",
+        "projection::native_scheme_node_rejects_ambiguous_results",
+        "interrupt::dropped_scheme_dispatch_recovers_original_operation",
+        "interrupt::outer_timeout_does_not_reissue_scheme_call",
+    ),
+    "scheme-control": (
+        "scheme-rust",
+        "control::scheme_drives_workflow_agent_and_decision_without_cross_tenant_access",
+        "control::durable_catalog_concurrent_replicas_bind_once_and_reject_policy_drift",
+        "control::durable_catalog_restart_replays_completed_order_without_redeploy",
+        "control::durable_catalog_lost_ack_corruption_and_revocation",
+    ),
+    "scheme-feed": (
+        "scheme-rust",
+        "control::subscription::subscription_maximum_batch_requires_all_pages_before_ack",
+        "control::subscription::subscription_inconsistent_cursor_never_replays_or_advances",
+        "control::subscription::subscription_process_restart_replays_only_without_ack",
+        "control::subscription::subscription_reconciles_source_loss_during_poll_and_ack",
+    ),
+    "scheme-dispatch": (
+        "scheme-rust",
+        "durable::federation::live::restart::dispatch_once_allows_one_worker_and_replays_into_a_new_vm",
+        "durable::federation::live::restart::faults::cancel_during_live_check_prevents_submission",
+        "durable::federation::live::restart::persisted_route_recovers_without_caller_credentials_or_vm_state",
+        "durable::federation::live::restart::faults::dispatch_once_lost_claim_ack_and_revocation_do_not_authorize_a_callback",
+    ),
+    "scheme-resolution": (
+        "scheme-rust",
+        "durable::federation::live::restart::settlement::reconcile_dispatch_two_readers_only_commit_once",
+        "durable::federation::live::restart::settlement::reconcile_dispatch_rejects_wrong_scope_request_and_non_final_receipts",
+        "durable::federation::live::restart::settlement::reconcile_dispatch_lost_ack_reloads_the_winner_without_a_lookup",
+        "durable::federation::live::restart::settlement::reconcile_dispatch_lookup_timeout_keeps_original_claim_and_wait",
+    ),
+    "scheme-mtls": (
+        "scheme-rust",
+        "durable::federation::live::mtls::only_bound_certificate_scope_and_operation_reach_the_journal",
+        "durable::federation::live::mtls::rejects_plaintext_missing_client_certificate_and_missing_or_wrong_alpn",
+        "durable::federation::live::mtls::certificate_rotation_after_commit_requires_lookup_and_exact_vm_replay",
+        "durable::federation::live::mtls::restart_tls::commit_boundary",
+    ),
+}
+
+
+def requirements(consumer):
+    names = {name for case, *tests in SCENARIOS.values() if case == consumer
+             for name in tests}
+    if not names:
+        raise ValueError(f"unmapped orchestration consumer: {consumer}")
+    return names
+
+
+def verify_scenarios(consumer, passed):
+    counts = Counter(passed)
+    invalid = sorted(name for name in requirements(consumer) if counts[name] != 1)
+    if invalid:
+        raise ValueError(f"{consumer}: missing or ambiguous release scenarios: {invalid}")
+
+
+def run(topic):
+    consumer, *names = SCENARIOS[topic]
+    root = Path(__file__).resolve().parents[1]
+    manifest = f"integration/parrot-{consumer}-orchestration/Cargo.toml"
+    args = ["cargo", "test", "--locked", "--manifest-path", manifest,
+            "--all-targets", "--no-fail-fast", "--color", "never", "--", "--exact", *names]
+    result = subprocess.run(args, cwd=root, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    passed = re.findall(r"^test ([\w:]+) \.\.\. ok$", result.stdout, re.MULTILINE)
+    if sorted(passed) != sorted(names):
+        raise ValueError(f"{topic}: expected {names}, observed {passed}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("topic", nargs="?", choices=sorted(SCENARIOS))
+    args = parser.parse_args()
+    if args.topic:
+        run(args.topic)
+        return
+    for name, (consumer, *tests) in SCENARIOS.items():
+        print(f"{name}  integration/parrot-{consumer}-orchestration")
+        for phase, test in zip(("success", "boundary", "recovery", "interruption"), tests):
+            print(f"  {phase}  {test}")
+
+
+if __name__ == "__main__":
+    main()
