@@ -8,7 +8,7 @@ async fn imported_summary_checks_every_page_and_recovers_lost_ack() {
     let store = Arc::new(LoseReply::default());
     let journal = ActorStreamJournal::new(store.clone());
     let id = id();
-    journal.begin(&id).await.unwrap();
+    journal.begin(&id, u64::MAX).await.unwrap();
     let mut manifest = ActorStreamManifest::new(&id).unwrap();
     let mut changed = manifest.clone();
     for i in 0..130 {
@@ -70,7 +70,7 @@ async fn imported_stop_fences_late_completion_and_conflicting_recovery() {
         )
         .unwrap();
     assert!(journal.reconcile(&id, &cancelled).await.is_err());
-    journal.begin(&id).await.unwrap();
+    journal.begin(&id, u64::MAX).await.unwrap();
     let (cancel, fail) = tokio::join!(
         journal.reconcile(&id, &cancelled),
         journal.reconcile(&id, &failed)
@@ -92,7 +92,7 @@ async fn imported_stop_fences_late_completion_and_conflicting_recovery() {
 async fn producer_and_recovery_cannot_replace_one_another_or_use_foreign_receipts() {
     let journal = ActorStreamJournal::new(Arc::new(MemoryAtomicDurableStore::default()));
     let id = id();
-    journal.begin(&id).await.unwrap();
+    journal.begin(&id, u64::MAX).await.unwrap();
     let mut other = id.clone();
     other.tenant_id.push('x');
     let end = ActorStreamOutcome::Completed(Value::Null);

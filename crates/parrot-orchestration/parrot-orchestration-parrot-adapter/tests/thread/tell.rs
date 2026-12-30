@@ -1,9 +1,9 @@
+use super::store::FaultStore;
 use super::*;
-use parrot_orchestration_core::{NodeContext, NodeOutcome, OrchestrationEvent};
+use parrot_orchestration_core::{NodeContext, NodeOutcome};
 use parrot_orchestration_parrot_adapter::{ActorTellJournal, ActorTellOutcome, ActorTellReceipt};
 use parrot_orchestration_runtime::{
-    AtomicDurableStore, CheckpointStore, DurableCommitRequest, DurableError, EventStore,
-    MemoryAtomicDurableStore, ResolutionProof, ResolutionStop, RunCheckpoint,
+    CheckpointStore, DurableError, EventStore, ResolutionProof, ResolutionStop,
 };
 
 #[derive(Default)]
@@ -33,63 +33,6 @@ impl DeliveryReceiptProvider for Transport {
             status: DeliveryReceiptStatus::Completed,
             detail: None,
         })
-    }
-}
-
-#[derive(Default)]
-struct FaultStore {
-    inner: MemoryAtomicDurableStore,
-    lose_version: AtomicUsize,
-    lock_time: Mutex<Option<u64>>,
-    windows: Mutex<Vec<Option<std::ops::Range<u64>>>>,
-}
-
-#[async_trait]
-impl AtomicDurableStore for FaultStore {
-    async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
-        self.commit_with_validity(request, None).await
-    }
-
-    async fn commit_with_validity(
-        &self,
-        request: DurableCommitRequest,
-        validity: Option<std::ops::Range<u64>>,
-    ) -> Result<(), DurableError> {
-        self.windows.lock().unwrap().push(validity.clone());
-        if let (Some(time), Some(window)) = (*self.lock_time.lock().unwrap(), &validity) {
-            if !window.contains(&time) {
-                return Err(DurableError::Fenced);
-            }
-        }
-        let version = request.checkpoint.checkpoint_version;
-        self.inner.commit_with_validity(request, validity).await?;
-        if self.lose_version.load(Ordering::SeqCst) == version as usize {
-            return Err(DurableError::Unknown {
-                operation_id: "commit".into(),
-                reason: "lost ack".into(),
-            });
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl CheckpointStore for FaultStore {
-    async fn load(&self, key: &str) -> Result<Option<RunCheckpoint>, DurableError> {
-        self.inner.load(key).await
-    }
-    async fn save(&self, row: RunCheckpoint) -> Result<(), DurableError> {
-        self.inner.save(row).await
-    }
-}
-
-#[async_trait]
-impl EventStore for FaultStore {
-    async fn append(&self, e: OrchestrationEvent) -> Result<(), DurableError> {
-        self.inner.append(e).await
-    }
-    async fn read(&self, key: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
-        self.inner.read(key).await
     }
 }
 

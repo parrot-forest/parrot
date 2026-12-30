@@ -149,9 +149,31 @@ impl ActorStreamJournal {
             .await
     }
 
-    /// Version one reserves an invocation before invoking the producer factory.
-    pub(super) async fn begin(&self, id: &ActorStreamId) -> Result<(), DurableError> {
-        self.commit(id, &stream_key(id), 0, None, None).await
+    // Both sides reserve version one under a deadline. Recording frames and
+    // consumer receipts afterwards must remain possible during recovery.
+    async fn reserve(&self, checkpoint: RunCheckpoint, deadline: u64) -> Result<(), DurableError> {
+        self.store
+            .commit_with_validity(
+                DurableCommitRequest {
+                    checkpoint,
+                    expected_checkpoint_version: 0,
+                    expected_event_sequence: 0,
+                    events: vec![],
+                    effects: vec![],
+                    fencing_token: 1,
+                },
+                Some(0..deadline),
+            )
+            .await
+    }
+
+    pub(super) async fn begin(
+        &self,
+        id: &ActorStreamId,
+        deadline: u64,
+    ) -> Result<(), DurableError> {
+        self.reserve(snapshot(id, &stream_key(id), 1, None), deadline)
+            .await
     }
 
     pub(super) async fn append(
@@ -488,7 +510,15 @@ mod tests {
     #[async_trait]
     impl AtomicDurableStore for LoseReply {
         async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
-            self.inner.commit(request).await?;
+            self.commit_with_validity(request, None).await
+        }
+
+        async fn commit_with_validity(
+            &self,
+            request: DurableCommitRequest,
+            validity: Option<std::ops::Range<u64>>,
+        ) -> Result<(), DurableError> {
+            self.inner.commit_with_validity(request, validity).await?;
             if self.lose.swap(false, Ordering::SeqCst) {
                 return Err(DurableError::Unknown {
                     operation_id: "commit".into(),
@@ -524,7 +554,7 @@ mod tests {
         let store = Arc::new(LoseReply::default());
         let journal = ActorStreamJournal::new(store.clone());
         let id = id();
-        journal.begin(&id).await.unwrap();
+        journal.begin(&id, u64::MAX).await.unwrap();
         store.lose.store(true, Ordering::SeqCst);
         assert!(matches!(
             journal.append(&id, 0, Value::Integer(42), false).await,
@@ -590,7 +620,7 @@ mod tests {
         let db = Arc::new(MemoryAtomicDurableStore::default());
         let journal = ActorStreamJournal::new(db.clone());
         let id = id();
-        journal.begin(&id).await.unwrap();
+        journal.begin(&id, u64::MAX).await.unwrap();
         journal
             .append(&id, 0, Value::Integer(42), terminal)
             .await
@@ -630,7 +660,8 @@ mod tests {
         let db = Arc::new(MemoryAtomicDurableStore::default());
         let journal = ActorStreamJournal::new(db.clone());
         let id = id();
-        let (left, right) = tokio::join!(journal.begin(&id), journal.begin(&id));
+        let (left, right) =
+            tokio::join!(journal.begin(&id, u64::MAX), journal.begin(&id, u64::MAX));
         assert_ne!(left.is_ok(), right.is_ok());
         assert!(journal
             .append(&id, 1, Value::Integer(42), false)

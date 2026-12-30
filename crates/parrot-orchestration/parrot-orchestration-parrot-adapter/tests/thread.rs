@@ -28,6 +28,10 @@ use std::time::Duration;
 
 #[path = "thread/managed.rs"]
 mod managed;
+#[path = "thread/store.rs"]
+mod store;
+#[path = "thread/stream.rs"]
+mod stream;
 #[path = "thread/tell.rs"]
 mod tell;
 

@@ -98,21 +98,11 @@ impl Subscription {
         node: &NodeSpec,
         ctx: &NodeContext,
         nonce: [u8; 16],
+        deadline: u64,
     ) -> Result<Option<ResolutionProof>, DurableError> {
         let id = identity(ctx, nonce);
         let checkpoint = self.binding(actor, node, ctx, &id)?;
-        let result = self
-            .journal
-            .store
-            .commit(DurableCommitRequest {
-                checkpoint,
-                expected_checkpoint_version: 0,
-                expected_event_sequence: 0,
-                events: vec![],
-                effects: vec![],
-                fencing_token: 1,
-            })
-            .await;
+        let result = self.journal.reserve(checkpoint, deadline).await;
         match result {
             Ok(()) => Ok(None),
             Err(DurableError::Conflict) => self.proof(actor, node, ctx).await.map(Some),
@@ -406,17 +396,22 @@ mod tests {
         };
         store.lose.store(true, Ordering::SeqCst);
         assert!(matches!(
-            sub.admit("target", &node, &ctx, [1; 16]).await,
+            sub.admit("target", &node, &ctx, [1; 16], u64::MAX).await,
             Err(DurableError::Unknown { .. })
         ));
         assert_eq!(
-            sub.admit("target", &node, &ctx, [2; 16]).await.unwrap(),
+            sub.admit("target", &node, &ctx, [2; 16], u64::MAX)
+                .await
+                .unwrap(),
             Some(ResolutionProof::Pending)
         );
         let mut row = store.load(&key(&ctx).unwrap()).await.unwrap().unwrap();
         row.input = None;
         store.save(row).await.unwrap();
-        assert!(sub.admit("target", &node, &ctx, [3; 16]).await.is_err());
+        assert!(sub
+            .admit("target", &node, &ctx, [3; 16], u64::MAX)
+            .await
+            .is_err());
         assert!(reader.recover_attempt(&node, &ctx).await.is_err());
     }
 }

@@ -175,13 +175,14 @@ impl ActorStreamServer {
         let (reply, receipt) = oneshot::channel();
         {
             let mut sessions = self.sessions.lock().await;
-            if let Some(request) = request {
-                let remaining = request
+            if let Some(mut request) = request {
+                let now = now_unix_ms();
+                let limit = u64::try_from(self.max_lifetime.as_millis()).unwrap_or(u64::MAX);
+                let expires = request
                     .deadline_unix_ms
                     .unwrap_or(0)
-                    .saturating_sub(now_unix_ms());
-                let lifetime = Duration::from_millis(remaining).min(self.max_lifetime);
-                if lifetime.is_zero()
+                    .min(now.saturating_add(limit));
+                if expires <= now
                     || request.operation_id != format!("{}:{}", request.run_id, request.step_id)
                     || id.tenant_id.is_empty()
                     || id.application_id.is_empty()
@@ -206,22 +207,39 @@ impl ActorStreamServer {
                 let owner = Arc::downgrade(&self.sessions);
                 let key = id.clone();
                 let journal = self.journal.clone();
-                let deadline = tokio::time::Instant::now() + lifetime;
+                request.deadline_unix_ms = Some(expires);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(expires - now);
                 tokio::spawn(async move {
                     let run = async {
+                        let Some(mut first) = inbox.recv().await else {
+                            return;
+                        };
                         if let Some(storage) = &journal {
-                            if storage.begin(&key).await.is_err() {
-                                if let Some(demand) = inbox.recv().await {
-                                    let _ = demand.reply.send(FrameBody::Unknown(
-                                        "stream reservation unconfirmed".into(),
-                                    ));
-                                }
+                            let reservation = tokio::select! {
+                                biased;
+                                _ = first.reply.closed() => return,
+                                result = storage.begin(&key, expires) => result,
+                            };
+                            if reservation.is_err() {
+                                let _ = first.reply.send(FrameBody::Unknown(
+                                    "stream reservation unconfirmed".into(),
+                                ));
                                 return;
                             }
                         }
+                        // A committed reservation can have a delayed acknowledgement.
+                        if first.reply.is_closed()
+                            || cancel.is_cancelled()
+                            || now_unix_ms() >= expires
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            return;
+                        }
                         let mut producer = Box::pin(open(*request));
                         let mut expected = 0u64;
-                        while let Some(mut demand) = inbox.recv().await {
+                        let mut pulls = futures::stream::iter([first])
+                            .chain(futures::stream::poll_fn(|cx| inbox.poll_recv(cx)));
+                        while let Some(mut demand) = pulls.next().await {
                             if demand.sequence != expected {
                                 let _ = demand
                                     .reply

@@ -878,9 +878,8 @@ impl ActorNodeAdapter {
                     reason: "actor stream admission or consumption unconfirmed".into(),
                 })
             };
-            let remaining = deadline_unix_ms
-                .unwrap_or_default()
-                .saturating_sub(now_unix_ms());
+            let deadline = deadline_unix_ms.unwrap_or_default();
+            let remaining = deadline.saturating_sub(now_unix_ms());
             let path = self.actor.path();
             let nonce =
                 nonce.ok_or_else(|| NodeError::NonRetryable("missing stream binding".into()))?;
@@ -888,10 +887,10 @@ impl ActorNodeAdapter {
                 biased;
                 _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
                 outcome = tokio::time::timeout(Duration::from_millis(remaining),
-                    Box::pin(subscription.admit(&path,node,&context,nonce))) => outcome,
+                    Box::pin(subscription.admit(&path,node,&context,nonce,deadline))) => outcome,
             };
             match outcome {
-                Ok(Ok(None)) => (),
+                Ok(Ok(None)) if !cancellation.is_cancelled() && now_unix_ms() < deadline => (),
                 Ok(Ok(Some(ResolutionProof::Ready(output)))) => {
                     return Ok(NodeOutcome::Completed {
                         output,
