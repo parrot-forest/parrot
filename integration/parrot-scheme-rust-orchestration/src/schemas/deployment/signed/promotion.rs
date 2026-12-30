@@ -3,6 +3,43 @@ use super::*;
 
 type Bootstrap = (String, [u8; 32], [u8; 32], [u8; 32]);
 
+async fn run_price_node(registry: SchemaRegistry, application: &str) {
+    let price = registry.get("price", 1).unwrap().descriptor.clone();
+    let host = Registry::new().for_tenant("tenant-a").unwrap();
+    let executor = Arc::new(SchemeNode::new(
+        context(&host),
+        "increment-price.ss",
+        "(import (rnrs) (parrot actor)) (+ (request) 1)",
+    ));
+    let mut flow = runtime(executor.clone()).flow().clone();
+    flow.input_schema = price.clone();
+    flow.state_schema = price.clone();
+    flow.output_schema = price.clone();
+    flow.nodes[0].input_schema = price.clone();
+    flow.nodes[0].output_schema = price;
+    let engine = InlineRuntime::new(
+        application,
+        "consumer",
+        flow,
+        NodeRegistry::default().with_executor("scheme.node", executor),
+    )
+    .unwrap()
+    .with_schema_registry(Arc::new(registry))
+    .unwrap();
+    assert!(matches!(
+        engine
+            .run("invalid-price", OrchestrationValue::text("5"))
+            .await,
+        Err(RuntimeError::InvalidInput(_))
+    ));
+    let result = engine
+        .run("valid-price", OrchestrationValue::Integer(5))
+        .await
+        .unwrap();
+    assert_eq!(result.output, OrchestrationValue::Integer(6));
+    println!("SCHEMA_VM validated 5 6");
+}
+
 async fn deploy(case: &str) -> Bootstrap {
     let (db, key, original) = setup().await;
     let snapshot = publish().await;
@@ -38,6 +75,20 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
     let db = PostgresAtomicDurableStore::new(
         pool().await,
         DurableNamespace::new(app, "consumer", "tenant-a", ""),
+    );
+    let direct: bool = sqlx::query_scalar(
+        "select current_user = 'schema_reader' and inet_server_addr() is null
+         and not pg_is_in_recovery() and current_setting('port') = '55434'
+         and not has_table_privilege('orchestration_schema_authorities', 'INSERT,UPDATE,DELETE,TRUNCATE')
+         and not has_table_privilege('orchestration_schema_deployments', 'INSERT,UPDATE,DELETE,TRUNCATE')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(direct);
+    println!(
+        "SCHEMA_BACKEND {} promoted unix reader",
+        std::env::consts::OS
     );
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
     let old = SchemaTrust {
@@ -78,6 +129,9 @@ async fn recover(case: &str, (app, old_key, new_key, digest): Bootstrap) {
     assert_eq!(registry.deployment_pin().unwrap(), Some(digest));
     let rebuilt = registry.deployment_snapshot(SCOPE, REVISION).unwrap();
     assert_eq!(rebuilt.digest(), digest);
+    store.require_current(trust, &current).await.unwrap();
+    run_price_node(registry.clone(), &current.application).await;
+    store.require_current(trust, &current).await.unwrap();
     exercise(registry, rebuilt.as_bytes()).await;
 }
 
