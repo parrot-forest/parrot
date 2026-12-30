@@ -18,8 +18,22 @@ Parrot workspace itself remains VM-independent.
 
 The tests cover canonical Datum roundtrip, Rust runtime execution through a
 `SchemeNode`, cancellation propagation, and the public VM API boundary. The CI
-`scheme-contracts` job runs this manifest directly on Ubuntu and macOS in both
-debug and release matrix entries.
+`scheme-contracts` job runs the consumer on Ubuntu and macOS before checking
+out a sibling Scheme repository. Reproduce a cell from a clean Git checkout
+without a sibling `parrot-scheme-rust` using Python 3.12 and a fresh output path.
+
+```sh
+python3 -B scripts/check_orchestration_scheme_consumer.py --profile release --features legacy --output "$(mktemp -d)/consumer"
+```
+
+Select `debug` or `release` and `default` or `legacy`. Legacy enables
+`parrot/parrot_envelope_legacy` on the fixture's actor dependency. The check
+matches Cargo artifacts against the locked crates.io VM, local bridge, actor
+features and requested build profile. It compares the Cargo listing with the
+executed tests and required release scenarios. Only the independent mTLS
+promotion worker is ignored. Its controller and PostgreSQL scenarios require
+separate runs. Each successful cell saves `consumer.tests`, `consumer.log` and
+`consumer.json` with the commit, lock and executable digests.
 
 ## Workflow approval recovery
 
