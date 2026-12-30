@@ -711,6 +711,14 @@ mod tests {
         endpoint: String,
         reads: usize,
     ) -> (String, tokio::task::JoinHandle<String>) {
+        lose_write_ack(endpoint, reads, false).await
+    }
+
+    async fn lose_write_ack(
+        endpoint: String,
+        reads: usize,
+        outbox: bool,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         use parrot_orchestration_durable::service::DurableServiceOperation;
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = proxy.local_addr().unwrap().to_string();
@@ -739,11 +747,18 @@ mod tests {
                     downstream.write_all(&bytes).await.unwrap();
                     continue;
                 }
-                assert!(matches!(
-                    request.operation,
-                    DurableServiceOperation::Commit(_)
-                        | DurableServiceOperation::CommitWithin { .. }
-                ));
+                if outbox {
+                    assert!(matches!(
+                        request.operation,
+                        DurableServiceOperation::OutboxAck { .. }
+                    ));
+                } else {
+                    assert!(matches!(
+                        request.operation,
+                        DurableServiceOperation::Commit(_)
+                            | DurableServiceOperation::CommitWithin { .. }
+                    ));
+                }
                 let ack: DurableServiceResponse = transport.call(request).await.unwrap();
                 assert_eq!(ack.request_id, id);
                 assert_eq!(ack.result, Ok(DurableServiceValue::Unit));
@@ -754,6 +769,38 @@ mod tests {
             unreachable!()
         });
         (address, discard_ack)
+    }
+
+    #[tokio::test]
+    async fn lost_outbox_ack_after_commit_stays_delivered_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut service, endpoint) = spawn_service(&root).await;
+        let store = client(&endpoint).await;
+        let effect = OutboxRecord {
+            outbox_id: "purchase".into(),
+            tenant_id: TENANT.into(),
+            operation_id: "order".into(),
+            payload: OrchestrationValue::Null,
+            attempts: 0,
+            delivered: false,
+        };
+        store.enqueue(effect.clone()).await.unwrap();
+        assert_eq!(
+            store.pending(TENANT, 1).await.unwrap(),
+            std::slice::from_ref(&effect)
+        );
+        let (address, lost) = lose_write_ack(endpoint, 0, true).await;
+        let result = OutboxStore::ack(&client(&address).await, "purchase").await;
+        let expected = lost.await.unwrap();
+        assert!(
+            matches!(result, Err(DurableError::Unknown { operation_id, .. }) if operation_id == expected)
+        );
+        stop(&mut service).await;
+        let (mut restarted, endpoint) = spawn_service(&root).await;
+        let peer = client(&endpoint).await;
+        peer.enqueue(effect).await.unwrap();
+        assert!(peer.pending(TENANT, 1).await.unwrap().is_empty());
+        stop(&mut restarted).await;
     }
 
     #[tokio::test]

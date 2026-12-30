@@ -1670,6 +1670,22 @@ impl PostgresAtomicDurableStore {
 
 #[async_trait]
 impl OutboxStore for PostgresAtomicDurableStore {
+    async fn ack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.check_namespace()?;
+        if self.namespace.tenant_id != tenant {
+            return Err(DurableError::Conflict);
+        }
+        OutboxStore::ack(self, id).await
+    }
+
+    async fn nack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.check_namespace()?;
+        if self.namespace.tenant_id != tenant {
+            return Err(DurableError::Conflict);
+        }
+        OutboxStore::nack(self, id).await
+    }
+
     async fn enqueue(&self, record: OutboxRecord) -> Result<(), DurableError> {
         self.check_namespace()?;
         if record.tenant_id != self.namespace.tenant_id {

@@ -62,6 +62,43 @@ fn event(id: &str) -> OrchestrationEvent {
     }
 }
 
+#[tokio::test]
+async fn outbox_receipt_rejects_records_outside_the_request() {
+    use parrot_orchestration_core::OrchestrationValue;
+    use parrot_orchestration_runtime::{OutboxRecord, OutboxStore};
+    let effect = OutboxRecord {
+        outbox_id: "a".into(),
+        operation_id: "purchase".into(),
+        tenant_id: "tenant".into(),
+        payload: OrchestrationValue::Null,
+        attempts: 1,
+        delivered: false,
+    };
+    for (records, limit) in [
+        (
+            vec![OutboxRecord {
+                tenant_id: "other".into(),
+                ..effect.clone()
+            }],
+            1,
+        ),
+        (
+            vec![OutboxRecord {
+                delivered: true,
+                ..effect.clone()
+            }],
+            1,
+        ),
+        (vec![effect.clone(), effect.clone()], 2),
+        (vec![effect.clone()], 0),
+    ] {
+        let (c, wire) = client(DurableServiceValue::OutboxRecords(records));
+        unknown(&wire, c.pending("tenant", limit).await);
+    }
+    let (c, _) = client(DurableServiceValue::OutboxRecords(vec![effect.clone()]));
+    assert_eq!(c.pending("tenant", 1).await.unwrap(), [effect]);
+}
+
 fn cursor(offset: usize) -> EventCursor {
     EventCursor {
         run_id: "run".into(),

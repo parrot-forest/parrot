@@ -709,7 +709,12 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::OutboxRecords(records)) => Ok(records),
+            (_, DurableServiceValue::OutboxRecords(records))
+                if self.namespace.tenant_id == tenant_id
+                    && OutboxRecord::validate_pending(&records, tenant_id, limit).is_ok() =>
+            {
+                Ok(records)
+            }
             (id, _) => Err(Self::wrong_value(id, "outbox pending")),
         }
     }
@@ -1381,12 +1386,18 @@ where
                         self.store.pending(&tenant_id, limit).await?,
                     ))
                 }
-                DurableServiceOperation::OutboxAck { outbox_id, .. } => {
-                    OutboxStore::ack(&*self.store, &outbox_id).await?;
+                DurableServiceOperation::OutboxAck {
+                    outbox_id,
+                    tenant_id,
+                } => {
+                    self.store.ack_for_tenant(&tenant_id, &outbox_id).await?;
                     Ok(DurableServiceValue::Unit)
                 }
-                DurableServiceOperation::OutboxNack { outbox_id, .. } => {
-                    OutboxStore::nack(&*self.store, &outbox_id).await?;
+                DurableServiceOperation::OutboxNack {
+                    outbox_id,
+                    tenant_id,
+                } => {
+                    self.store.nack_for_tenant(&tenant_id, &outbox_id).await?;
                     Ok(DurableServiceValue::Unit)
                 }
                 DurableServiceOperation::IdempotencyGet { key } => Ok(
@@ -1916,6 +1927,40 @@ mod tests {
             assert_eq!(
                 DurableServiceError::from(DurableError::from(decoded)),
                 error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_settlement_checks_the_stored_tenant_not_only_the_envelope() {
+        let root = tempfile::tempdir().unwrap();
+        let server = service(root.path());
+        let row = OutboxRecord {
+            outbox_id: "other-row".into(),
+            tenant_id: "tenant-b".into(),
+            operation_id: "order".into(),
+            payload: OrchestrationValue::Null,
+            attempts: 0,
+            delivered: false,
+        };
+        server.store.enqueue(row.clone()).await.unwrap();
+        for op in [
+            DurableServiceOperation::OutboxNack {
+                outbox_id: row.outbox_id.clone(),
+                tenant_id: "tenant-a".into(),
+            },
+            DurableServiceOperation::OutboxAck {
+                outbox_id: row.outbox_id.clone(),
+                tenant_id: "tenant-a".into(),
+            },
+        ] {
+            assert!(matches!(
+                server.handle(request(op)).await.result,
+                Err(DurableServiceError::Conflict)
+            ));
+            assert_eq!(
+                server.store.pending("tenant-b", 1).await.unwrap(),
+                std::slice::from_ref(&row)
             );
         }
     }

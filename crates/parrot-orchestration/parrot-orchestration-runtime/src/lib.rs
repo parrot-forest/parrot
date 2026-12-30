@@ -1510,6 +1510,29 @@ pub struct OutboxRecord {
 }
 
 impl OutboxRecord {
+    /// Validate the entire selection before the first irreversible delivery.
+    pub fn validate_pending(
+        records: &[Self],
+        tenant: &str,
+        limit: usize,
+    ) -> Result<(), DurableError> {
+        if tenant.trim().is_empty() || records.len() > limit {
+            return Err(DurableError::Conflict);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(records.len());
+        for record in records {
+            if record.tenant_id != tenant
+                || record.delivered
+                || record.outbox_id.trim().is_empty()
+                || record.operation_id.trim().is_empty()
+                || !seen.insert(&record.outbox_id)
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     /// Delivery state may advance independently of the original enqueue.
     pub fn same_effect(&self, other: &Self) -> bool {
         self.outbox_id == other.outbox_id
@@ -1988,11 +2011,24 @@ pub trait OutboxStore: Send + Sync {
     ) -> Result<Vec<OutboxRecord>, DurableError>;
     async fn ack(&self, outbox_id: &str) -> Result<(), DurableError>;
 
+    /// Service-facing acknowledgements must check the stored tenant in the
+    /// same critical section as the update. An id alone is not sufficient.
+    async fn ack_for_tenant(&self, _tenant: &str, _outbox_id: &str) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
+    }
+
+    /// Atomically verify tenant ownership before updating the retry count.
+    async fn nack_for_tenant(&self, _tenant: &str, _outbox_id: &str) -> Result<(), DurableError> {
+        Err(DurableError::Fenced)
+    }
+
     /// Records a failed delivery attempt while keeping the effect pending.
     /// Durable implementations must update this under the same record lock as
     /// `ack` so a restart cannot lose retry accounting.
     async fn nack(&self, _outbox_id: &str) -> Result<(), DurableError> {
-        Ok(())
+        Err(DurableError::Store(
+            "outbox retry accounting is not supported".into(),
+        ))
     }
 }
 
@@ -2020,13 +2056,25 @@ where
 
     pub async fn drain_once(&self, tenant_id: &str, limit: usize) -> Result<usize, DurableError> {
         let records = self.store.pending(tenant_id, limit).await?;
+        OutboxRecord::validate_pending(&records, tenant_id, limit)?;
         let mut delivered = 0;
         for record in records {
             if let Err(error) = self.publisher.publish(&record).await {
-                self.store.nack(&record.outbox_id).await?;
+                let accounting = self.store.nack(&record.outbox_id).await;
+                // A failed counter update cannot establish non-delivery.
+                if !matches!(error, DurableError::Unknown { .. }) {
+                    accounting?;
+                }
                 return Err(error);
             }
-            self.store.ack(&record.outbox_id).await?;
+            if let Err(error) = self.store.ack(&record.outbox_id).await {
+                return Err(DurableError::Unknown {
+                    operation_id: record.operation_id,
+                    reason: format!(
+                        "published outbox record but acknowledgement was not confirmed: {error}"
+                    ),
+                });
+            }
             delivered += 1;
         }
         Ok(delivered)

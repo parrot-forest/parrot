@@ -423,6 +423,14 @@ impl OutboxStore for FileDurableServiceStore {
     async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
         self.atomic.nack(outbox_id).await
     }
+
+    async fn ack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.atomic.ack_for_tenant(tenant, id).await
+    }
+
+    async fn nack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.atomic.nack_for_tenant(tenant, id).await
+    }
 }
 
 #[async_trait]
@@ -900,29 +908,29 @@ impl OutboxStore for FileAtomicDurableStore {
     }
 
     async fn ack(&self, outbox_id: &str) -> Result<(), DurableError> {
-        self.mutate_effect(outbox_id, |effect| {
-            effect.delivered = true;
-            Ok(())
-        })
-        .await
+        self.mutate_effect(outbox_id, None, true).await
     }
 
     async fn nack(&self, outbox_id: &str) -> Result<(), DurableError> {
-        self.mutate_effect(outbox_id, |effect| {
-            if !effect.delivered {
-                increment_outbox_attempts(effect)?;
-            }
-            Ok(())
-        })
-        .await
+        self.mutate_effect(outbox_id, None, false).await
+    }
+
+    async fn ack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.mutate_effect(id, Some(tenant), true).await
+    }
+
+    async fn nack_for_tenant(&self, tenant: &str, id: &str) -> Result<(), DurableError> {
+        self.mutate_effect(id, Some(tenant), false).await
     }
 }
 
 impl FileAtomicDurableStore {
-    async fn mutate_effect<F>(&self, outbox_id: &str, mutator: F) -> Result<(), DurableError>
-    where
-        F: FnOnce(&mut OutboxRecord) -> Result<(), DurableError>,
-    {
+    async fn mutate_effect(
+        &self,
+        outbox_id: &str,
+        tenant: Option<&str>,
+        delivered: bool,
+    ) -> Result<(), DurableError> {
         let _guard = self.store.lock.lock().await;
         let _effects = self.lock_effects().await?;
         let (run, original) = self
@@ -939,10 +947,16 @@ impl FileAtomicDurableStore {
             .effects
             .get_mut(outbox_id)
             .ok_or(DurableError::Conflict)?;
-        if !effect.same_effect(&original) {
+        if !effect.same_effect(&original)
+            || tenant.is_some_and(|t| t.trim().is_empty() || effect.tenant_id != t)
+        {
             return Err(DurableError::Conflict);
         }
-        mutator(effect)?;
+        if delivered {
+            effect.delivered = true;
+        } else if !effect.delivered {
+            increment_outbox_attempts(effect)?;
+        }
         self.store
             .write(&self.store.path("atomic", &run), &record)
             .await

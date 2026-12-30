@@ -1042,6 +1042,33 @@ async fn postgres_run_lease_expiry_during_blocked_commit_rolls_back_all_writes()
 }
 
 #[tokio::test]
+async fn postgres_outbox_settlement_is_tenant_bound() {
+    let Some(db) = store().await else { return };
+    let row = OutboxRecord {
+        outbox_id: "purchase".into(),
+        tenant_id: "tenant-a".into(),
+        operation_id: "order".into(),
+        payload: OrchestrationValue::Null,
+        attempts: 0,
+        delivered: false,
+    };
+    db.enqueue(row.clone()).await.unwrap();
+    assert!(matches!(
+        db.ack_for_tenant("tenant-b", "purchase").await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        db.nack_for_tenant("tenant-b", "purchase").await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(db.pending("tenant-a", 1).await.unwrap(), [row]);
+    db.nack_for_tenant("tenant-a", "purchase").await.unwrap();
+    assert_eq!(db.pending("tenant-a", 1).await.unwrap()[0].attempts, 1);
+    db.ack_for_tenant("tenant-a", "purchase").await.unwrap();
+    assert!(db.pending("tenant-a", 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn postgres_concurrent_outbox_replay_checks_the_winning_payload() {
     let Some(store) = store().await else { return };
     let ns = store.namespace();
