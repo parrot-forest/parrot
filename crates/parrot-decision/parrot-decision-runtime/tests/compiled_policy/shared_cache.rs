@@ -1,6 +1,8 @@
 use super::*;
 #[path = "fact_deadline.rs"]
 mod fact_deadline;
+#[path = "cache_handoff.rs"]
+mod handoff;
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]

@@ -1,4 +1,4 @@
-"""Recover queued nodes or event consumers after synchronous PostgreSQL promotion."""
+"""Recover queued nodes, subscriptions and Decision caches after PostgreSQL promotion."""
 import argparse
 import hashlib
 import json
@@ -37,6 +37,17 @@ SCHEME_SNAPSHOT = """select jsonb_build_object(
     'source', (select checkpoint from orchestration_runs where application_id<>'scheme-subscriber'),
     'log', (select jsonb_agg(to_jsonb(e) order by sequence) from orchestration_events e))"""
 
+DECISION_SNAPSHOT = """select jsonb_build_object(
+    'head', (select revision from decision_policy_heads),
+    'plans', (select jsonb_agg(to_jsonb(d) order by revision) from decision_policy_deployments d),
+    'packages', (select jsonb_agg(to_jsonb(p) order by version) from decision_policy_packages p),
+    'fixed', (select to_jsonb(s) from decision_policy_selected s where run_id='fixed'),
+    'fresh', (select revision from decision_policy_selected where run_id='fresh'),
+    'facts', (select jsonb_agg(to_jsonb(f) order by snapshot_id) from decision_fact_snapshots f),
+    'access', (select jsonb_agg(to_jsonb(a) order by revision,access_key) from decision_cache_access a),
+    'cache', (select coalesce(jsonb_agg(to_jsonb(c) order by access_key),'[]'::jsonb)
+              from decision_shared_cache c))"""
+
 
 def run_role(args, env, role, payload=""):
     sockets = []
@@ -47,13 +58,20 @@ def run_role(args, env, role, payload=""):
             return output
         result = subprocess.run(cmd, env=child_env, input=payload + "\n", timeout=40,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if args.case == "scheme-subscription":
+        if args.case in ("scheme-subscription", "decision-cache"):
             if result.returncode or result.stdout.count("test result: ok. 1 passed; 0 failed; 0 ignored") != 1:
                 raise RuntimeError(f"{role} failed: {result.stdout}")
-            report, = [json.loads(line.removeprefix("SUBSCRIPTION ")) for line in result.stdout.splitlines()
-                       if line.startswith("SUBSCRIPTION ")]
-            if report["role"] != role or report["calls"] != int(role == "owner"):
-                raise RuntimeError("scheme subscriber repeated workflow execution")
+            prefix = "DECISION_CACHE " if args.case == "decision-cache" else "SUBSCRIPTION "
+            report, = [json.loads(line.removeprefix(prefix)) for line in result.stdout.splitlines()
+                       if line.startswith(prefix)]
+            if report["role"] != role:
+                raise RuntimeError("unexpected worker phase")
+            if args.case == "scheme-subscription":
+                if report["calls"] != int(role == "owner"):
+                    raise RuntimeError("scheme subscriber repeated workflow execution")
+            elif report["revoked"] != (args.fault == "revoked") or report["calls"] != int(
+                    role in ("owner", "renew", "replay")):
+                raise RuntimeError("unexpected fact read count or access state")
             return report
         if role == "owner":
             if result.returncode != args.crash:
@@ -106,6 +124,47 @@ def recover_subscription(args, env, saved, owner):
                 stale_rejected=True, standby=sql(env, 55434, "show server_version"))
 
 
+def verify_decision(snapshot, revision, head, deployed):
+    access = snapshot["access"]
+    enabled = revision != 2
+    active = {a["access_key"] for a in access if a["revision"] == revision}
+    if (snapshot["head"] != head or len(snapshot["plans"]) != head
+            or len(snapshot["packages"]) != 2 or len(snapshot["facts"]) != 1
+            or snapshot["fixed"]["revision"] != 1 or len(active) != 2
+            or len(access) != 2 * revision):
+        raise RuntimeError("inconsistent Decision deployment or access history")
+    for index in range(1, revision + 1):
+        if {a["access_key"] for a in access if a["revision"] == index and
+                a["enabled"] == (index != 2)} != active:
+            raise RuntimeError("missing Decision cache grant or revocation")
+    rows = snapshot["cache"]
+    if (len(rows) != (2 if enabled else 0)
+            or {r["access_key"] for r in rows} != (active if enabled else set())
+            or any(r["revision"] != revision or r["deployment"] != deployed for r in rows)
+            or snapshot["fresh"] != (2 if deployed == 2 else None)):
+        raise RuntimeError("unexpected cache contents or new run revision")
+
+
+def recover_decision(args, env, saved, owner):
+    previous = saved
+    calls = [owner["calls"]]
+    for role, revision, head, deployed in (
+            ("takeover", 2, 1, 1), ("stale", 2, 1, 1), ("renew", 3, 2, 1), ("replay", 3, 2, 2)):
+        calls.append(run_role(args, env, role)["calls"])
+        current = json.loads(sql(env, 55434, DECISION_SNAPSHOT))
+        verify_decision(current, revision, head, deployed)
+        if (any(current[k] != saved[k] for k in ("fixed", "facts", "packages"))
+                or any(current[k][:len(previous[k])] != previous[k] for k in ("plans", "access"))
+                or (role == "stale" and current != previous)):
+            raise RuntimeError("Decision recovery modified committed history")
+        previous = current
+    return dict(owner="remote" if args.remote_owner else "local", fault=args.fault,
+                takeover="local" if args.local_only or args.remote_owner else "remote",
+                calls=calls, stale_rejected=True, fixed=previous["fixed"]["revision"],
+                fresh=previous["fresh"], access_revision=previous["access"][-1]["revision"],
+                standby=sql(env, 55434, "show server_version"))
+
+
 def cycle(args, env, primary, standby):
     wait_until(lambda: sql(env, 55433, "select count(*) from pg_stat_replication "
                            "where state='streaming' and sync_state='sync'") == "1",
@@ -113,10 +172,13 @@ def cycle(args, env, primary, standby):
     if sql(env, 55433, "show synchronous_commit") != "remote_apply":
         raise RuntimeError("owner must wait for standby replay")
     output = run_role(args, env, "owner")
-    query = {"feed": FEED_SNAPSHOT, "scheme-subscription": SCHEME_SNAPSHOT}.get(args.case, SNAPSHOT)
+    query = {"feed": FEED_SNAPSHOT, "scheme-subscription": SCHEME_SNAPSHOT,
+             "decision-cache": DECISION_SNAPSHOT}.get(args.case, SNAPSHOT)
     before = sql(env, 55433, query)
     saved = json.loads(before)
-    if args.case == "scheme-subscription":
+    if args.case == "decision-cache":
+        verify_decision(saved, 2 if args.fault == "revoked" else 1, 1, 1)
+    elif args.case == "scheme-subscription":
         verify_subscription(saved, output, 1)
     elif args.case == "feed":
         delivered, = [line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("FEED_DELIVERY ")]
@@ -145,6 +207,8 @@ def cycle(args, env, primary, standby):
         failover_with_probe(env, primary, *standby, query, before)
     if sql(env, 55434, "select pg_is_in_recovery()") != "f" or sql(env, 55434, query) != before:
         raise RuntimeError("standby promotion lost committed state")
+    if args.case == "decision-cache":
+        return recover_decision(args, env, saved, output)
     if args.case == "scheme-subscription":
         return recover_subscription(args, env, saved, output)
     if args.case == "feed":
@@ -188,7 +252,8 @@ def cycle(args, env, primary, standby):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["queue", "feed", "classes", "scheme-subscription"], default="queue")
+    parser.add_argument("--case", choices=["queue", "feed", "classes", "scheme-subscription", "decision-cache"],
+                        default="queue")
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int, default=22)
@@ -210,13 +275,22 @@ def main():
         args.standby_image = remote(args, "docker", "image", "inspect", "--format", "{{.Id}}", args.standby_image)
         metadata.update(remote=remote(args, "uname", "-sm"), image=args.image, standby=args.standby_image,
                         remote_binary=remote(args, "sha256sum", args.remote_bin).split()[0])
-    args.exe = args.local_bin or (build_external(SCHEME, "--features", "postgres-contracts", "--lib")
-                                  if args.case == "scheme-subscription" else build())
+    if args.local_bin:
+        args.exe = args.local_bin
+    elif args.case == "decision-cache":
+        args.exe = build_external("crates/parrot-decision/parrot-decision-runtime/Cargo.toml",
+                                  "--features", "postgres", "--test", "compiled_policy")
+    elif args.case == "scheme-subscription":
+        args.exe = build_external(SCHEME, "--features", "postgres-contracts", "--lib")
+    else:
+        args.exe = build()
     metadata.update(local_binary=hashlib.sha256(args.exe.read_bytes()).hexdigest())
     print(json.dumps(metadata), flush=True)
     for index in range(2 if args.local_only else 4):
         fault_index = index if args.local_only else index // 2
-        if args.case != "scheme-subscription":
+        if args.case == "decision-cache":
+            args.fault = ("warm", "revoked")[fault_index]
+        elif args.case != "scheme-subscription":
             args.crash = {"feed": 91, "queue": 81, "classes": 86}[args.case] + fault_index
             args.fault = ("unacked", "commit")[fault_index]
         args.remote_owner = not args.local_only and index % 2 == 1

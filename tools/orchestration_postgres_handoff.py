@@ -54,11 +54,16 @@ def invocation(args, env, exe, role, sockets, remote_owner):
         settings["PARROT_FEED_FAULT"] = args.fault
     elif args.case == "scheme-subscription":
         case = ["--ignored", "--exact", "control::subscription::handoff::subscription_handoff", "--nocapture"]
+    elif args.case == "decision-cache":
+        case = ["--ignored", "--exact", "postgres::shared_cache::handoff::decision_cache_handoff", "--nocapture"]
+        settings["PARROT_CACHE_HANDOFF"] = args.fault
     holder = role == "settlement-holder"
     if args.case == "settlement":
         case = args.settlement_test
         tag = f"&application_name={role}"
     owner_side = role in ("owner", "stale", "owner-charge", "owner-journal", "stale-pending", "settlement-writer")
+    if args.case == "decision-cache" and role == "replay":
+        owner_side = True
     if getattr(args, "local_only", False) or owner_side != remote_owner:
         if holder:
             return ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1"], {**env, "PGAPPNAME": role}
