@@ -341,9 +341,12 @@ pub struct FileDecisionAuditArchive {
     root: Arc<PathBuf>,
     lock_wait: Duration,
     stale_lock_after: Duration,
+    verifier: Option<Arc<dyn DecisionAuditVerifier>>,
 }
 
 impl FileDecisionAuditArchive {
+    /// Opens a local archive with structural and checksum validation. Use
+    /// [Self::with_verifier] to authenticate the records against trusted keys.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, DecisionAuditArchiveError> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(archive_file_error)?;
@@ -351,7 +354,15 @@ impl FileDecisionAuditArchive {
             root: Arc::new(root),
             lock_wait: Duration::from_secs(5),
             stale_lock_after: Duration::from_secs(30),
+            verifier: None,
         })
+    }
+
+    /// Authenticate each record before write, retry, load and enumeration.
+    /// The verifier is host configuration and must be set again on reopen.
+    pub fn with_verifier(mut self, verifier: Arc<dyn DecisionAuditVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
     }
 
     pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
@@ -374,7 +385,7 @@ impl FileDecisionAuditArchive {
         let consumer_id = consumer_id.into();
         validate_archive_scope(&tenant_id, "tenant")?;
         validate_archive_scope(&consumer_id, "consumer")?;
-        validate_archive_records(&tenant_id, &records)?;
+        validate_archive_records(&tenant_id, &records, self.verifier.as_deref())?;
         let payload = serde_json::to_vec(&records)
             .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
         let payload_sha256 = archive_digest(&payload);
@@ -396,18 +407,31 @@ impl FileDecisionAuditArchive {
             created_unix_ms: now_unix_ms(),
         };
         let scope = self.scope_path(&tenant_id, &consumer_id);
-        fs::create_dir_all(&scope).map_err(archive_file_error)?;
+        if !self.scope_exists(&scope)? {
+            match fs::create_dir(&scope) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !self.scope_exists(&scope)? {
+                        return Err(archive_file_error(e));
+                    }
+                }
+                Err(e) => return Err(archive_file_error(e)),
+            }
+            sync_directory(self.root())
+                .map_err(|e| DecisionAuditArchiveError::Store(e.to_string()))?;
+        }
         let path = scope.join(format!("{archive_id}.segment.json"));
         let _lock = self.acquire_lock(&path)?;
-        if path.exists() {
-            let existing = self.read_path(&path)?;
-            if existing.records == records
-                && existing.manifest.tenant_id == tenant_id
-                && existing.manifest.consumer_id == consumer_id
-            {
-                return Ok(existing.manifest);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let existing = self.read_path(&path, &tenant_id, &consumer_id)?;
+                if existing.records == records {
+                    return Ok(existing.manifest);
+                }
+                return Err(DecisionAuditArchiveError::Conflict);
             }
-            return Err(DecisionAuditArchiveError::Conflict);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(archive_file_error(e)),
         }
         let envelope = DecisionAuditArchiveEnvelope {
             manifest: manifest.clone(),
@@ -420,10 +444,11 @@ impl FileDecisionAuditArchive {
             std::process::id(),
             FILE_AUDIT_NONCE.fetch_add(1, Ordering::Relaxed)
         ));
+        let mut file = File::create_new(&temporary).map_err(archive_file_error)?;
         let result = (|| {
-            let mut file = File::create(&temporary).map_err(archive_file_error)?;
             file.write_all(&bytes).map_err(archive_file_error)?;
             file.sync_all().map_err(archive_file_error)?;
+            drop(file);
             fs::rename(&temporary, &path).map_err(archive_file_error)?;
             sync_directory(&scope)
                 .map_err(|error| DecisionAuditArchiveError::Store(error.to_string()))
@@ -439,7 +464,6 @@ impl FileDecisionAuditArchive {
         validate_archive_scope(&manifest.tenant_id, "tenant")?;
         validate_archive_scope(&manifest.consumer_id, "consumer")?;
         if !valid_archive_digest(&manifest.archive_id)
-            || !valid_archive_digest(&manifest.payload_sha256)
             || manifest.archive_id != manifest.payload_sha256
             || manifest.record_count == 0
             || manifest.first_event_id.is_empty()
@@ -449,22 +473,16 @@ impl FileDecisionAuditArchive {
                 "invalid audit archive manifest".into(),
             ));
         }
-        let path = self
-            .scope_path(&manifest.tenant_id, &manifest.consumer_id)
-            .join(format!("{}.segment.json", manifest.archive_id));
-        let envelope = self.read_path(&path)?;
+        let scope = self.scope_path(&manifest.tenant_id, &manifest.consumer_id);
+        if !self.scope_exists(&scope)? {
+            return Err(DecisionAuditArchiveError::Store(
+                "missing audit archive scope".into(),
+            ));
+        }
+        let path = scope.join(format!("{}.segment.json", manifest.archive_id));
+        let envelope = self.read_path(&path, &manifest.tenant_id, &manifest.consumer_id)?;
         if envelope.manifest != *manifest {
             return Err(DecisionAuditArchiveError::Conflict);
-        }
-        validate_archive_records(&manifest.tenant_id, &envelope.records)?;
-        let payload = serde_json::to_vec(&envelope.records)
-            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
-        if archive_digest(&payload) != manifest.payload_sha256
-            || envelope.records.len() as u64 != manifest.record_count
-        {
-            return Err(DecisionAuditArchiveError::Decode(
-                "audit archive checksum or count mismatch".into(),
-            ));
         }
         Ok(envelope.records)
     }
@@ -477,9 +495,10 @@ impl FileDecisionAuditArchive {
         validate_archive_scope(tenant_id, "tenant")?;
         validate_archive_scope(consumer_id, "consumer")?;
         let scope = self.scope_path(tenant_id, consumer_id);
-        let Ok(entries) = fs::read_dir(scope) else {
+        if !self.scope_exists(&scope)? {
             return Ok(Vec::new());
-        };
+        }
+        let entries = fs::read_dir(scope).map_err(archive_file_error)?;
         let mut manifests = Vec::new();
         for entry in entries {
             let entry = entry.map_err(archive_file_error)?;
@@ -488,7 +507,10 @@ impl FileDecisionAuditArchive {
                 .extension()
                 .is_some_and(|extension| extension == "json")
             {
-                manifests.push(self.read_path(&entry.path())?.manifest);
+                manifests.push(
+                    self.read_path(&entry.path(), tenant_id, consumer_id)?
+                        .manifest,
+                );
             }
         }
         manifests.sort_by(|left, right| {
@@ -505,16 +527,62 @@ impl FileDecisionAuditArchive {
         ))
     }
 
+    fn scope_exists(&self, scope: &Path) -> Result<bool, DecisionAuditArchiveError> {
+        match fs::symlink_metadata(scope) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(DecisionAuditArchiveError::Store(
+                "invalid archive directory".into(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A missing mount/root is not an empty subscription.
+                if fs::metadata(self.root())
+                    .map_err(archive_file_error)?
+                    .is_dir()
+                {
+                    Ok(false)
+                } else {
+                    Err(DecisionAuditArchiveError::Store(
+                        "invalid archive root".into(),
+                    ))
+                }
+            }
+            Err(e) => Err(archive_file_error(e)),
+        }
+    }
+
     fn read_path(
         &self,
         path: &Path,
+        tenant: &str,
+        consumer: &str,
     ) -> Result<DecisionAuditArchiveEnvelope, DecisionAuditArchiveError> {
-        let mut bytes = Vec::new();
-        File::open(path)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
-            .map_err(archive_file_error)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))
+        if !fs::symlink_metadata(path)
+            .map_err(archive_file_error)?
+            .is_file()
+        {
+            return Err(DecisionAuditArchiveError::Store(
+                "invalid audit segment file".into(),
+            ));
+        }
+        let bytes = fs::read(path).map_err(archive_file_error)?;
+        let envelope: DecisionAuditArchiveEnvelope = serde_json::from_slice(&bytes)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        let m = &envelope.manifest;
+        if m.tenant_id != tenant
+            || m.consumer_id != consumer
+            || !valid_archive_digest(&m.archive_id)
+            || path.file_name()
+                != Some(std::ffi::OsStr::new(&format!(
+                    "{}.segment.json",
+                    m.archive_id
+                )))
+        {
+            return Err(DecisionAuditArchiveError::Decode(
+                "audit archive scope or name mismatch".into(),
+            ));
+        }
+        envelope.validate(self.verifier.as_deref())?;
+        Ok(envelope)
     }
 
     fn acquire_lock(&self, path: &Path) -> Result<FileAuditLock, DecisionAuditArchiveError> {
@@ -562,6 +630,33 @@ impl FileDecisionAuditArchive {
     }
 }
 
+impl DecisionAuditArchiveEnvelope {
+    fn validate(
+        &self,
+        verifier: Option<&dyn DecisionAuditVerifier>,
+    ) -> Result<(), DecisionAuditArchiveError> {
+        let m = &self.manifest;
+        if m.record_count == 0
+            || self.records.len() as u64 != m.record_count
+            || self.records.first().map(|item| &item.event_id) != Some(&m.first_event_id)
+            || self.records.last().map(|item| &item.event_id) != Some(&m.last_event_id)
+            || m.archive_id != m.payload_sha256
+        {
+            return Err(DecisionAuditArchiveError::Decode(
+                "audit archive manifest mismatch".into(),
+            ));
+        }
+        let payload = serde_json::to_vec(&self.records)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        if archive_digest(&payload) != m.payload_sha256 {
+            return Err(DecisionAuditArchiveError::Decode(
+                "audit archive checksum mismatch".into(),
+            ));
+        }
+        validate_archive_records(&m.tenant_id, &self.records, verifier)
+    }
+}
+
 fn archive_file_error(error: std::io::Error) -> DecisionAuditArchiveError {
     DecisionAuditArchiveError::Store(error.to_string())
 }
@@ -578,6 +673,7 @@ fn validate_archive_scope(value: &str, label: &str) -> Result<(), DecisionAuditA
 fn validate_archive_records(
     tenant_id: &str,
     records: &[DecisionAuditArchiveRecord],
+    verifier: Option<&dyn DecisionAuditVerifier>,
 ) -> Result<(), DecisionAuditArchiveError> {
     if records.is_empty() {
         return Err(DecisionAuditArchiveError::Store(
@@ -597,6 +693,16 @@ fn validate_archive_records(
             return Err(DecisionAuditArchiveError::Decode(
                 "invalid or duplicate audit archive record".into(),
             ));
+        }
+        if let Some(verifier) = verifier {
+            let valid = verifier
+                .verify(&item.event_id, &item.record, &item.signature)
+                .map_err(|e| DecisionAuditArchiveError::Store(e.to_string()))?;
+            if !valid {
+                return Err(DecisionAuditArchiveError::Decode(
+                    "untrusted audit record signature".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -3343,6 +3449,240 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn file_audit_archive_distinguishes_empty_scope_from_storage_failure() {
+        let root = archive_root();
+        let archive = FileDecisionAuditArchive::new(&root).unwrap();
+        assert!(archive
+            .list_segments("tenant", "consumer")
+            .unwrap()
+            .is_empty());
+        fs::write(archive.scope_path("tenant", "consumer"), b"not a directory").unwrap();
+        let result = archive.list_segments("tenant", "consumer");
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(result, Err(DecisionAuditArchiveError::Store(_))));
+        assert!(matches!(
+            archive.list_segments("tenant", "consumer"),
+            Err(DecisionAuditArchiveError::Store(_))
+        ));
+    }
+
+    fn archive_fixture() -> (
+        FileDecisionAuditArchive,
+        PathBuf,
+        DecisionAuditArchiveEnvelope,
+    ) {
+        let archive = FileDecisionAuditArchive::new(archive_root()).unwrap();
+        let signer = HmacSha256DecisionAuditSigner::new("archive-key", b"archive-secret").unwrap();
+        let records = vec![
+            archive_item(&signer, "event-2", "tenant"),
+            archive_item(&signer, "event-1", "tenant"),
+        ];
+        let manifest = archive
+            .write_segment("tenant", "consumer", records.clone())
+            .unwrap();
+        let path = archive
+            .scope_path("tenant", "consumer")
+            .join(format!("{}.segment.json", manifest.archive_id));
+        (
+            archive,
+            path,
+            DecisionAuditArchiveEnvelope { manifest, records },
+        )
+    }
+
+    #[test]
+    fn file_audit_archive_retries_reject_damaged_manifest() {
+        let (archive, path, mut envelope) = archive_fixture();
+        envelope.manifest.record_count += 1;
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let retry = archive.write_segment("tenant", "consumer", envelope.records);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(archive.root()).unwrap();
+        assert!(matches!(retry, Err(DecisionAuditArchiveError::Decode(_))));
+    }
+
+    #[test]
+    fn file_audit_archive_rechecks_event_boundaries_against_payload() {
+        let (archive, path, original) = archive_fixture();
+        let results = [true, false].map(|first| {
+            let mut changed = original.clone();
+            if first {
+                changed.manifest.first_event_id = "event-1".into();
+            } else {
+                changed.manifest.last_event_id = "event-2".into();
+            }
+            fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            archive.load_segment(&changed.manifest)
+        });
+        fs::remove_dir_all(archive.root()).unwrap();
+        for result in results {
+            assert!(matches!(result, Err(DecisionAuditArchiveError::Decode(_))));
+        }
+    }
+
+    #[test]
+    fn file_audit_archive_list_rejects_foreign_and_misnamed_segments() {
+        let (archive, path, _) = archive_fixture();
+        let mut results = vec![];
+        for (tenant, consumer) in [("other", "consumer"), ("tenant", "other")] {
+            let scope = archive.scope_path(tenant, consumer);
+            fs::create_dir(&scope).unwrap();
+            fs::copy(&path, scope.join(path.file_name().unwrap())).unwrap();
+            results.push(archive.list_segments(tenant, consumer));
+        }
+        for name in ["wrong.segment.json", "unrelated.json"] {
+            let wrong = path.with_file_name(name);
+            fs::copy(&path, &wrong).unwrap();
+            results.push(archive.list_segments("tenant", "consumer"));
+            fs::remove_file(wrong).unwrap();
+        }
+        fs::remove_dir_all(archive.root()).unwrap();
+        for result in results {
+            assert!(matches!(result, Err(DecisionAuditArchiveError::Decode(_))));
+        }
+    }
+
+    #[test]
+    fn file_audit_archive_list_rechecks_payload_and_manifest() {
+        let (archive, path, original) = archive_fixture();
+        let mut results = vec![];
+        for case in 0..6 {
+            let mut changed = original.clone();
+            match case {
+                0 => changed.records[0].record.trace_id = "changed".into(),
+                1 => changed.manifest.payload_sha256 = "0".repeat(64),
+                2 => changed.manifest.record_count += 1,
+                3 => changed.manifest.last_event_id = "event-2".into(),
+                4 => changed.records.clear(),
+                _ => changed.manifest.archive_id = "1".repeat(64),
+            }
+            fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            results.push(archive.list_segments("tenant", "consumer"));
+        }
+        fs::write(path, b"{").unwrap();
+        results.push(archive.list_segments("tenant", "consumer"));
+        fs::remove_dir_all(archive.root()).unwrap();
+        for result in results {
+            assert!(matches!(result, Err(DecisionAuditArchiveError::Decode(_))));
+        }
+    }
+
+    #[test]
+    fn file_audit_archive_verifies_before_write_and_after_reopen() {
+        let signer = Arc::new(HmacSha256DecisionAuditSigner::new("key", b"test-secret").unwrap());
+        let root = archive_root();
+        let archive = FileDecisionAuditArchive::new(&root)
+            .unwrap()
+            .with_verifier(signer.clone());
+        let record = archive_item(&signer, "event", "tenant");
+        let mut changed = record.clone();
+        changed.record.trace_id = "changed".into();
+        assert!(matches!(
+            archive.write_segment("tenant", "consumer", vec![changed]),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
+        assert!(archive
+            .list_segments("tenant", "consumer")
+            .unwrap()
+            .is_empty());
+        let manifest = archive
+            .write_segment("tenant", "consumer", vec![record.clone()])
+            .unwrap();
+        let reopened = FileDecisionAuditArchive::new(&root).unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "key".to_owned(),
+            HmacSha256DecisionAuditSigner::new("key", b"test-secret").unwrap(),
+        );
+        let trusted = reopened.clone().with_verifier(Arc::new(keys));
+        assert_eq!(
+            trusted.load_segment(&manifest).unwrap(),
+            vec![record.clone()]
+        );
+        assert_eq!(
+            trusted
+                .write_segment("tenant", "consumer", vec![record.clone()])
+                .unwrap(),
+            manifest
+        );
+        let revoked = reopened
+            .with_verifier(Arc::new(
+                BTreeMap::<String, HmacSha256DecisionAuditSigner>::new(),
+            ));
+        assert!(matches!(
+            revoked.load_segment(&manifest),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
+        assert!(matches!(
+            revoked.list_segments("tenant", "consumer"),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
+        assert!(matches!(
+            revoked.write_segment("tenant", "consumer", vec![record]),
+            Err(DecisionAuditArchiveError::Decode(_))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_audit_archive_rejects_verifier_outage_on_retry() {
+        struct Unavailable;
+        impl DecisionAuditVerifier for Unavailable {
+            fn verify(
+                &self,
+                _: &str,
+                _: &DecisionAuditRecord,
+                _: &DecisionAuditSignature,
+            ) -> Result<bool, DecisionAuditError> {
+                Err(DecisionAuditError::Store("unavailable".into()))
+            }
+        }
+        let (archive, path, envelope) = archive_fixture();
+        let bytes = fs::read(&path).unwrap();
+        let offline = archive.with_verifier(Arc::new(Unavailable));
+        assert!(matches!(
+            offline.write_segment("tenant", "consumer", envelope.records),
+            Err(DecisionAuditArchiveError::Store(_))
+        ));
+        assert!(matches!(
+            offline.list_segments("tenant", "consumer"),
+            Err(DecisionAuditArchiveError::Store(_))
+        ));
+        assert!(matches!(
+            offline.load_segment(&envelope.manifest),
+            Err(DecisionAuditArchiveError::Store(_))
+        ));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(offline.root()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_audit_archive_rejects_symlinked_segments_and_scopes() {
+        use std::os::unix::fs::symlink;
+        let (archive, path, envelope) = archive_fixture();
+        let scope = path.parent().unwrap();
+        let moved = archive.root().join("moved");
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        for move_scope in [false, true] {
+            if move_scope {
+                fs::remove_file(&path).unwrap();
+                fs::rename(&moved, &path).unwrap();
+                fs::rename(scope, &moved).unwrap();
+                symlink(&moved, scope).unwrap();
+            }
+            assert!(archive.load_segment(&envelope.manifest).is_err());
+            assert!(archive.list_segments("tenant", "consumer").is_err());
+            assert!(archive
+                .write_segment("tenant", "consumer", envelope.records.clone())
+                .is_err());
+        }
+        fs::remove_dir_all(archive.root()).unwrap();
     }
 
     #[test]
