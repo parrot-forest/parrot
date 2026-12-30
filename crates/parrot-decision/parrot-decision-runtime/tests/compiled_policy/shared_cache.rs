@@ -1,4 +1,6 @@
 use super::*;
+#[path = "fact_deadline.rs"]
+mod fact_deadline;
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]

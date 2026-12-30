@@ -7,6 +7,7 @@ use parrot_decision_core::{
 use ring::hmac;
 use serde::de::DeserializeOwned;
 use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub enum CacheResource {
@@ -326,6 +327,31 @@ pub struct PostgresFactProvider<P> {
     route: CacheResource,
 }
 
+// One monotonic budget covers pool admission, both transactions and the provider.
+// Also bound server-side statements: dropping a SQLx future alone does not
+// interrupt a statement waiting on a lock.
+async fn fact_transaction(
+    store: &PostgresPolicyStore,
+    until: Instant,
+) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = store.begin().await?;
+    let ms = until.saturating_duration_since(Instant::now()).as_millis();
+    if ms == 0 {
+        return Err(Invalid);
+    }
+    if let Ok(limit) = i32::try_from(ms) {
+        sqlx::query(
+            "select set_config('statement_timeout', least($1::int,
+             nullif(extract(epoch from current_setting('statement_timeout')::interval)*1000,0)::int
+             )::text, true)",
+        )
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(tx)
+}
+
 impl<P: ExternalFactProvider> PostgresFactProvider<P> {
     pub fn new(
         cache: PostgresDecisionCache,
@@ -364,89 +390,119 @@ impl<P: ExternalFactProvider> PostgresFactProvider<P> {
         {
             return Err(invalid());
         }
+        let started = Instant::now();
+        let budget = req
+            .deadline
+            .saturating_sub(req.now_unix_ms.max(crate::now_unix_ms()));
+        if budget == 0 {
+            return Err(invalid());
+        }
+        let until = started
+            .checked_add(Duration::from_millis(budget))
+            .ok_or_else(invalid)?;
         let can_cache = self.provider.allows_gateway_cache() && self.cache.ttl_ms > 0;
         let key = hash(
             &encode(&("external-fact-v1", &req.idempotency_key, self.cache.ttl_ms))
                 .map_err(|_| invalid())?,
         );
-        let mut tx = self.cache.store.begin().await.map_err(|_| invalid())?;
-        let ticket = self
-            .cache
-            .authorize(&mut tx, &self.route)
-            .await
-            .map_err(|_| invalid())?;
-        let current =
-            u64::try_from(now(&mut tx).await.map_err(|_| invalid())?).map_err(|_| invalid())?;
-        let remaining = req
-            .deadline
-            .checked_sub(current)
-            .filter(|t| *t > 0)
-            .ok_or_else(invalid)?;
-        if can_cache {
-            if let Some(value) = self
-                .cache
-                .read::<FactResponse>(&mut tx, ticket, &key)
-                .await
-                .map_err(|_| invalid())?
-            {
-                if !cacheable(&value) {
-                    return Err(invalid());
-                }
-                tx.commit().await.map_err(|_| invalid())?;
-                return Ok(CacheRead { hit: true, value });
+        let (ticket, cached, until) = timeout_at(until, async {
+            let mut tx = fact_transaction(&self.cache.store, until).await?;
+            let ticket = self.cache.authorize(&mut tx, &self.route).await?;
+            let cached = if can_cache {
+                self.cache
+                    .read::<FactResponse>(&mut tx, ticket, &key)
+                    .await?
+            } else {
+                None
+            };
+            if cached.as_ref().is_some_and(|value| !cacheable(value)) {
+                return Err(Invalid);
             }
-        }
-        tx.commit().await.map_err(|_| invalid())?;
-        req.now_unix_ms = current;
-        let value = tokio::time::timeout(
-            Duration::from_millis(remaining),
-            self.provider.fetch(req.clone()),
-        )
+            // Sample after any cache lock wait. Never extend the local deadline
+            // when the database clock is behind the caller.
+            let sampled = Instant::now();
+            let current = u64::try_from(now(&mut tx).await?).map_err(|_| Invalid)?;
+            let left = req.deadline.checked_sub(current).ok_or(Invalid)?;
+            let end = sampled
+                .checked_add(Duration::from_millis(left))
+                .ok_or(Invalid)?;
+            tx.commit().await?;
+            Ok((ticket, cached, until.min(end)))
+        })
         .await
-        .map_err(|_| unknown())??;
-        let mut tx = self.cache.store.begin().await.map_err(|_| unknown())?;
-        let after = self
-            .cache
-            .authorize(&mut tx, &self.route)
+        .map_err(|_| invalid())?
+        .map_err(|_| invalid())?;
+        let remaining = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+        req.now_unix_ms = (req.deadline - remaining).max(crate::now_unix_ms());
+        if req.now_unix_ms >= req.deadline {
+            return Err(invalid());
+        }
+        if let Some(value) = cached {
+            return Ok(CacheRead { hit: true, value });
+        }
+        let outcome = timeout_at(until, self.provider.fetch(req.clone()))
             .await
             .map_err(|_| unknown())?;
-        let completed =
-            u64::try_from(now(&mut tx).await.map_err(|_| unknown())?).map_err(|_| unknown())?;
-        if ticket != after || completed >= req.deadline {
+        if Instant::now() >= until || crate::now_unix_ms() >= req.deadline {
             return Err(unknown());
         }
-        if value.value.is_some() && !cacheable(&value) {
+        let value = outcome?;
+        timeout_at(
+            until,
+            self.finish(ticket, &key, &value, can_cache, req.deadline, until),
+        )
+        .await
+        .map_err(|_| unknown())?
+        .map_err(|_| unknown())?;
+        if Instant::now() >= until || crate::now_unix_ms() >= req.deadline {
             return Err(unknown());
         }
-        if can_cache && cacheable(&value) {
+        Ok(CacheRead { hit: false, value })
+    }
+
+    async fn finish(
+        &self,
+        ticket: Ticket,
+        key: &[u8; 32],
+        value: &FactResponse,
+        can_cache: bool,
+        deadline: u64,
+        until: Instant,
+    ) -> Result<()> {
+        let mut tx = fact_transaction(&self.cache.store, until).await?;
+        let after = self.cache.authorize(&mut tx, &self.route).await?;
+        if ticket != after {
+            return Err(Denied);
+        }
+        if value.value.is_some() && !cacheable(value) {
+            return Err(Invalid);
+        }
+        if can_cache && cacheable(value) {
             // Two ordinary reads can miss together. Never replace a different
             // live answer for the same idempotency identity with a late reply.
             sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,39))")
                 .bind(serde_json::json!([self.cache.store.scope, ticket.resource, key]).to_string())
                 .execute(&mut *tx)
-                .await
-                .map_err(|_| unknown())?;
+                .await?;
             let existing = self
                 .cache
-                .read::<FactResponse>(&mut tx, ticket, &key)
-                .await
-                .map_err(|_| unknown())?;
+                .read::<FactResponse>(&mut tx, ticket, key)
+                .await?;
             if let Some(existing) = existing {
-                if existing != value {
-                    return Err(unknown());
+                if &existing != value {
+                    return Err(Conflict);
                 }
             } else {
-                self.cache
-                    .write(&mut tx, ticket, &key, &value)
-                    .await
-                    .map_err(|_| unknown())?;
-            }
-            if now(&mut tx).await.map_err(|_| unknown())? as u64 >= req.deadline {
-                return Err(unknown());
+                self.cache.write(&mut tx, ticket, key, value).await?;
             }
         }
-        tx.commit().await.map_err(|_| unknown())?;
-        Ok(CacheRead { hit: false, value })
+        if u64::try_from(now(&mut tx).await?).map_err(|_| Invalid)? >= deadline
+            || Instant::now() >= until
+        {
+            return Err(Invalid);
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 
