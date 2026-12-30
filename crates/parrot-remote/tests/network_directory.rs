@@ -191,8 +191,43 @@ async fn three_replica_contract(compacted: bool) {
 
     let lagging = (first + 1) % 3;
     let stale = nodes[lagging].as_ref().unwrap().handle();
+    let reserve = parrot_remote::roles::directory::DirectoryReserve {
+        records: 2,
+        snapshot_bytes: 32,
+    };
+    assert!(matches!(
+        stale.capacity_report(&[""], &[], reserve).await,
+        Err(NetworkDirectoryError::Invalid(_))
+    ));
+    let long = "a".repeat(4096);
+    assert!(matches!(
+        stale
+            .capacity_report(&vec![long.as_str(); 2048], &[], reserve)
+            .await,
+        Err(NetworkDirectoryError::Capacity)
+    ));
+    let preview = stale
+        .capacity_report(&["a", "b"], &["a", "c"], reserve)
+        .await
+        .unwrap();
+    assert_eq!(preview.group, "network-contract");
+    assert_eq!(preview.applied_index, 1);
+    assert_eq!(preview.remaining_records(), Some(4091));
+    assert_eq!(preview.new_migration, 1);
+    assert!(preview.remaining_snapshot_bytes().is_some());
+    assert_eq!(
+        preview,
+        handle
+            .capacity_report(&["a", "b"], &["a", "c"], reserve)
+            .await
+            .unwrap()
+    );
     let remote = nodes[lagging].as_ref().unwrap().remote().clone();
     nodes[lagging].take().unwrap().close().await.unwrap();
+    assert!(matches!(
+        stale.capacity_report(&[], &[], reserve).await,
+        Err(NetworkDirectoryError::Closed)
+    ));
     assert!(matches!(
         stale.propose(&put("closed")).await,
         Err(NetworkDirectoryError::Closed)

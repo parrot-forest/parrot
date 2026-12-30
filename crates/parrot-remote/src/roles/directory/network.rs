@@ -3,8 +3,8 @@
 //! sender per peer reconnects and delivers its outbox. Queries are local reads.
 use super::membership::{MembershipOperation, MembershipStatus, MembershipVersion};
 use super::{
-    DirCmd, DirEntry, DirQuery, DurableDirectory, DurableDirectoryError, DurableDirectoryProposal,
-    DurableDirectoryStatus,
+    DirCmd, DirEntry, DirQuery, DirectoryCapacity, DirectoryReserve, DurableDirectory,
+    DurableDirectoryError, DurableDirectoryProposal, DurableDirectoryStatus,
 };
 use crate::transport::FrameSender;
 use crate::{
@@ -208,6 +208,13 @@ enum Request {
         DurableDirectoryProposal,
         oneshot::Sender<Result<DurableDirectoryStatus>>,
     ),
+    Capacity {
+        keys: Vec<String>,
+        planned: usize,
+        reserve: DirectoryReserve,
+        reply: oneshot::Sender<Result<DirectoryCapacity>>,
+        _slot: OwnedSemaphorePermit,
+    },
     Compact(oneshot::Sender<Result<u64>>),
 }
 struct Command {
@@ -370,6 +377,7 @@ impl Reads {
 #[derive(Clone)]
 pub struct DirectoryHandle {
     interrupted_read: watch::Receiver<Option<InterruptedRead>>,
+    capacity_slot: Arc<Semaphore>,
     group: Arc<str>,
     reads: Arc<Semaphore>,
     tx: sync::SyncSender<Command>,
@@ -391,6 +399,43 @@ impl DirectoryHandle {
         let size = bytes.len();
         let (tx, rx) = oneshot::channel();
         self.submit(Request::Membership(bytes, Instant::now(), tx), size)?;
+        self.response(rx).await
+    }
+    /// Preview this replica's applied checkpoint on its disk owner. This local
+    /// maintenance read is neither a quorum read nor a reservation. Only one
+    /// preview can be outstanding, including after the caller drops its waiter.
+    pub async fn capacity_report(
+        &self,
+        planned: &[&str],
+        migrating: &[&str],
+        reserve: DirectoryReserve,
+    ) -> Result<DirectoryCapacity> {
+        self.check()?;
+        let slot = self
+            .capacity_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NetworkDirectoryError::Capacity)?;
+        let inputs = planned.iter().chain(migrating);
+        let mut bytes = 0usize;
+        for key in inputs.clone() {
+            super::ownership::validate_resource(key).map_err(invalid)?;
+            bytes += key.len() + std::mem::size_of::<String>() + std::mem::size_of::<&str>();
+            if bytes > COMMAND_BYTES {
+                return Err(NetworkDirectoryError::Capacity);
+            }
+        }
+        let (reply, rx) = oneshot::channel();
+        self.submit(
+            Request::Capacity {
+                keys: inputs.map(|key| (*key).to_owned()).collect(),
+                planned: planned.len(),
+                reserve,
+                reply,
+                _slot: slot,
+            },
+            bytes,
+        )?;
         self.response(rx).await
     }
     /// Schedule a durable application checkpoint on the group's disk owner.
@@ -843,6 +888,7 @@ impl NetworkDirectory {
         let (interruptions, interrupted_read) = watch::channel(None);
         let handle = DirectoryHandle {
             interrupted_read,
+            capacity_slot: Arc::new(Semaphore::new(1)),
             group: Arc::from(group.as_str()),
             reads: Arc::new(Semaphore::new(READ_SLOTS)),
             tx,
@@ -1272,6 +1318,23 @@ fn apply(
         }
         Request::Status(receipt, reply) => {
             let _ = reply.send(owner.proposal_status(&receipt).map_err(operation));
+        }
+        Request::Capacity {
+            keys,
+            planned,
+            reserve,
+            reply,
+            _slot,
+        } => {
+            if !reply.is_closed() {
+                let refs: Vec<_> = keys.iter().map(String::as_str).collect();
+                let (planned, migrating) = refs.split_at(planned);
+                let result = owner
+                    .capacity_report(planned, migrating, reserve)
+                    .map_err(durable_error);
+                drop(_slot);
+                let _ = reply.send(result);
+            }
         }
         Request::Compact(reply) => {
             if !reply.is_closed() {
