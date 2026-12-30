@@ -4,6 +4,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{collections::BTreeMap, sync::Arc};
 use PolicyStoreError::*;
+#[path = "archive.rs"]
+mod archive;
 #[path = "shared_cache.rs"]
 mod shared_cache;
 

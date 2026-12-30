@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 
+pub mod audit_archive;
 mod durable_audit;
 mod durable_temporal;
 pub use durable_audit::{
@@ -383,29 +384,13 @@ impl FileDecisionAuditArchive {
     ) -> Result<DecisionAuditArchiveManifest, DecisionAuditArchiveError> {
         let tenant_id = tenant_id.into();
         let consumer_id = consumer_id.into();
-        validate_archive_scope(&tenant_id, "tenant")?;
-        validate_archive_scope(&consumer_id, "consumer")?;
-        validate_archive_records(&tenant_id, &records, self.verifier.as_deref())?;
-        let payload = serde_json::to_vec(&records)
-            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
-        let payload_sha256 = archive_digest(&payload);
-        let archive_id = payload_sha256.clone();
-        let manifest = DecisionAuditArchiveManifest {
-            archive_id: archive_id.clone(),
-            tenant_id: tenant_id.clone(),
-            consumer_id: consumer_id.clone(),
-            first_event_id: records
-                .first()
-                .map(|item| item.event_id.clone())
-                .unwrap_or_default(),
-            last_event_id: records
-                .last()
-                .map(|item| item.event_id.clone())
-                .unwrap_or_default(),
-            record_count: records.len() as u64,
-            payload_sha256,
-            created_unix_ms: now_unix_ms(),
-        };
+        let envelope = DecisionAuditArchiveEnvelope::new(
+            &tenant_id,
+            &consumer_id,
+            records,
+            self.verifier.as_deref(),
+        )?;
+        let archive_id = &envelope.manifest.archive_id;
         let scope = self.scope_path(&tenant_id, &consumer_id);
         if !self.scope_exists(&scope)? {
             match fs::create_dir(&scope) {
@@ -425,7 +410,7 @@ impl FileDecisionAuditArchive {
         match fs::symlink_metadata(&path) {
             Ok(_) => {
                 let existing = self.read_path(&path, &tenant_id, &consumer_id)?;
-                if existing.records == records {
+                if existing.records == envelope.records {
                     return Ok(existing.manifest);
                 }
                 return Err(DecisionAuditArchiveError::Conflict);
@@ -433,10 +418,6 @@ impl FileDecisionAuditArchive {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(archive_file_error(e)),
         }
-        let envelope = DecisionAuditArchiveEnvelope {
-            manifest: manifest.clone(),
-            records,
-        };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
         let temporary = scope.join(format!(
@@ -454,7 +435,7 @@ impl FileDecisionAuditArchive {
                 .map_err(|error| DecisionAuditArchiveError::Store(error.to_string()))
         })();
         let _ = fs::remove_file(&temporary);
-        result.map(|()| manifest)
+        result.map(|()| envelope.manifest)
     }
 
     pub fn load_segment(
@@ -631,6 +612,31 @@ impl FileDecisionAuditArchive {
 }
 
 impl DecisionAuditArchiveEnvelope {
+    fn new(
+        tenant: &str,
+        consumer: &str,
+        records: Vec<DecisionAuditArchiveRecord>,
+        verifier: Option<&dyn DecisionAuditVerifier>,
+    ) -> Result<Self, DecisionAuditArchiveError> {
+        validate_archive_scope(tenant, "tenant")?;
+        validate_archive_scope(consumer, "consumer")?;
+        validate_archive_records(tenant, &records, verifier)?;
+        let payload = serde_json::to_vec(&records)
+            .map_err(|error| DecisionAuditArchiveError::Decode(error.to_string()))?;
+        let payload_sha256 = archive_digest(&payload);
+        let manifest = DecisionAuditArchiveManifest {
+            archive_id: payload_sha256.clone(),
+            tenant_id: tenant.into(),
+            consumer_id: consumer.into(),
+            first_event_id: records[0].event_id.clone(),
+            last_event_id: records[records.len() - 1].event_id.clone(),
+            record_count: records.len() as u64,
+            payload_sha256,
+            created_unix_ms: now_unix_ms(),
+        };
+        Ok(Self { manifest, records })
+    }
+
     fn validate(
         &self,
         verifier: Option<&dyn DecisionAuditVerifier>,
@@ -1109,7 +1115,7 @@ impl DecisionAuditPublisher for IdempotentDecisionAuditPublisher {
 
 /// A read position and an optional opaque subscription revision. Return this
 /// snapshot unchanged to the same store when acknowledging the page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DecisionAuditCursorSnapshot {
     pub position: Option<EventCursor>,
     pub version: Option<String>,
@@ -1465,40 +1471,8 @@ impl EventStoreDecisionAuditExporter {
         cursor: Option<&EventCursor>,
         limit: usize,
     ) -> Result<(DecisionAuditExportPage, Option<EventCursor>), DecisionAuditError> {
-        if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
-            return Err(DecisionAuditError::Store(
-                "audit cursor belongs to another run".into(),
-            ));
-        }
-        let page = self
-            .event_store
-            .read_from(run_id, cursor, limit)
-            .await
-            .map_err(DecisionAuditError::from)?;
-        let offset = cursor
-            .map_or(0, |c| c.offset)
-            .checked_add(page.events.len())
-            .ok_or_else(|| DecisionAuditError::Store("audit cursor overflow".into()))?;
-        if page.events.len() > limit
-            || page.events.iter().any(|event| event.run_id != run_id)
-            || page
-                .next
-                .as_ref()
-                .is_some_and(|next| next.run_id != run_id || next.offset != offset)
-            || (limit != 0 && page.events.is_empty() && page.next.is_some())
-        {
-            return Err(DecisionAuditError::Store("invalid audit event page".into()));
-        }
-        // None in page.next means EOF for this snapshot. Keep the consumed
-        // position, including skipped events, for the next polling cycle.
-        let position = if page.events.is_empty() {
-            cursor.cloned()
-        } else {
-            Some(EventCursor {
-                run_id: run_id.into(),
-                offset,
-            })
-        };
+        let (page, position) =
+            read_audit_page(self.event_store.as_ref(), run_id, cursor, limit).await?;
         Ok((self.publish_page(page).await?, position))
     }
 
@@ -1543,6 +1517,48 @@ impl EventStoreDecisionAuditExporter {
         }
         Ok(DecisionAuditExportPage { next, exported })
     }
+}
+
+async fn read_audit_page(
+    event_store: &dyn EventStore,
+    run_id: &str,
+    cursor: Option<&EventCursor>,
+    limit: usize,
+) -> Result<(EventPage, Option<EventCursor>), DecisionAuditError> {
+    if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
+        return Err(DecisionAuditError::Store(
+            "audit cursor belongs to another run".into(),
+        ));
+    }
+    let page = event_store
+        .read_from(run_id, cursor, limit)
+        .await
+        .map_err(DecisionAuditError::from)?;
+    let offset = cursor
+        .map_or(0, |c| c.offset)
+        .checked_add(page.events.len())
+        .ok_or_else(|| DecisionAuditError::Store("audit cursor overflow".into()))?;
+    if page.events.len() > limit
+        || page.events.iter().any(|event| event.run_id != run_id)
+        || page
+            .next
+            .as_ref()
+            .is_some_and(|next| next.run_id != run_id || next.offset != offset)
+        || (limit != 0 && page.events.is_empty() && page.next.is_some())
+    {
+        return Err(DecisionAuditError::Store("invalid audit event page".into()));
+    }
+    // None in page.next means EOF for this snapshot. Keep the consumed
+    // position, including skipped events, for the next polling cycle.
+    let position = if page.events.is_empty() {
+        cursor.cloned()
+    } else {
+        Some(EventCursor {
+            run_id: run_id.into(),
+            offset,
+        })
+    };
+    Ok((page, position))
 }
 
 fn audit_record_from_payload(
