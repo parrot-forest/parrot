@@ -153,6 +153,30 @@ async fn disconnect_after_dispatch_is_an_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn ordinary_read_recovers_after_disconnect_without_caching_unknown() {
+    let (provider, transport, requests) = provider().await;
+    let gateway = ProviderFactGateway::new(provider, ["facts.read".into()]);
+    transport.disconnect();
+    assert!(matches!(
+        gateway.fetch(request("facts.read")).await,
+        DecisionOutcome::Unknown(_)
+    ));
+    transport.reconnect();
+    let result = gateway.fetch(request("facts.read")).await;
+    assert!(matches!(result, DecisionOutcome::Decided { .. }));
+    assert_eq!(gateway.fetch(request("facts.read")).await, result);
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r, McpRequest::ToolsCall { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn content_fallback_is_supported_when_structured_result_is_absent() {
     struct TextServer;
     #[async_trait]

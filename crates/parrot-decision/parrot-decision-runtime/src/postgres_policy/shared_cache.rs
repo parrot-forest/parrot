@@ -415,7 +415,7 @@ impl<P: ExternalFactProvider> PostgresFactProvider<P> {
             } else {
                 None
             };
-            if cached.as_ref().is_some_and(|value| !cacheable(value)) {
+            if cached.as_ref().is_some_and(|value| !value.is_cacheable()) {
                 return Err(Invalid);
             }
             // Sample after any cache lock wait. Never extend the local deadline
@@ -474,10 +474,11 @@ impl<P: ExternalFactProvider> PostgresFactProvider<P> {
         if ticket != after {
             return Err(Denied);
         }
-        if value.value.is_some() && !cacheable(value) {
+        let confirmed = value.is_cacheable();
+        if value.value.is_some() && !confirmed {
             return Err(Invalid);
         }
-        if can_cache && cacheable(value) {
+        if can_cache && confirmed {
             // Two ordinary reads can miss together. Never replace a different
             // live answer for the same idempotency identity with a late reply.
             sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,39))")
@@ -504,15 +505,6 @@ impl<P: ExternalFactProvider> PostgresFactProvider<P> {
         tx.commit().await?;
         Ok(())
     }
-}
-
-fn cacheable(value: &FactResponse) -> bool {
-    value.unknown.is_none()
-        && valid(&value.source_version)
-        && value
-            .value
-            .as_ref()
-            .is_some_and(|v| v.validate(Default::default()).is_ok())
 }
 
 #[async_trait::async_trait]

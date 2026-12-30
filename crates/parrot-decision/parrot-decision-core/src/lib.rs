@@ -1206,9 +1206,40 @@ pub struct FactResponse {
     pub unknown: Option<UnknownOutcome>,
 }
 
+impl FactResponse {
+    /// A structurally valid, confirmed fact. The provider must also allow reuse.
+    /// The source version must be nonblank, at most 256 bytes, and contain no
+    /// control characters. An explicit null value is distinct from a missing fact.
+    ///
+    /// ```
+    /// use parrot_decision_core::FactResponse;
+    /// use parrot_orchestration_core::OrchestrationValue;
+    ///
+    /// let mut fact = FactResponse {
+    ///     source_version: "catalog-v2".into(),
+    ///     value: Some(OrchestrationValue::Null),
+    ///     unknown: None,
+    /// };
+    /// assert!(fact.is_cacheable());
+    /// fact.value = None;
+    /// assert!(!fact.is_cacheable());
+    /// ```
+    pub fn is_cacheable(&self) -> bool {
+        self.unknown.is_none()
+            && !self.source_version.trim().is_empty()
+            && self.source_version.len() <= 256
+            && !self.source_version.chars().any(char::is_control)
+            && self
+                .value
+                .as_ref()
+                .is_some_and(|v| v.validate(Default::default()).is_ok())
+    }
+}
+
 /// Cache boundary for external facts. The key is derived from the request's
 /// tenant, provider, fact name, capability and idempotency key. Implementations must not
-/// reuse a response across those dimensions.
+/// reuse a response across those dimensions. Report conflicting live fills as
+/// `DecisionError::OutcomeUnknown` with the original idempotency key.
 pub trait FactCache: Send + Sync {
     fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse>;
     fn put(
@@ -1226,6 +1257,45 @@ struct FactCacheEntry {
     expires_at_unix_ms: u64,
 }
 
+impl FactCacheEntry {
+    fn new(
+        request: &FactRequest,
+        response: FactResponse,
+        expires_at_unix_ms: u64,
+    ) -> Result<Self, DecisionError> {
+        if expires_at_unix_ms <= request.now_unix_ms || !response.is_cacheable() {
+            return Err(DecisionError::InvalidCache("invalid fact or expiry".into()));
+        }
+        Ok(Self {
+            request: request.clone(),
+            response,
+            expires_at_unix_ms,
+        })
+    }
+
+    fn valid_for(&self, request: &FactRequest) -> bool {
+        self.request.now_unix_ms < self.expires_at_unix_ms
+            && fact_cache_key(&self.request) == fact_cache_key(request)
+            && self.response.is_cacheable()
+    }
+
+    // Check under the writer lock. An identical concurrent answer must not
+    // extend the original TTL, and a stale writer must not replace a newer fact.
+    fn may_replace(&self, old: &Self) -> Result<bool, DecisionError> {
+        if old.expires_at_unix_ms <= self.request.now_unix_ms || !old.valid_for(&self.request) {
+            return Ok(true);
+        }
+        if old.response != self.response {
+            return Err(DecisionError::OutcomeUnknown {
+                operation_id: Some(self.request.idempotency_key.clone()),
+                reason: "conflicting external fact for the same operation".into(),
+                retryable: false,
+            });
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct InMemoryFactCache {
     entries: Arc<RwLock<BTreeMap<String, FactCacheEntry>>>,
@@ -1235,12 +1305,12 @@ impl FactCache for InMemoryFactCache {
     fn get(&self, request: &FactRequest, now_unix_ms: u64) -> Option<FactResponse> {
         let key = fact_cache_key(request);
         let mut entries = self.entries.write().ok()?;
-        let entry = entries.get(&key)?.clone();
+        let entry = entries.get(&key)?;
         if entry.expires_at_unix_ms <= now_unix_ms {
             entries.remove(&key);
             return None;
         }
-        Some(entry.response)
+        (entry.request.now_unix_ms <= now_unix_ms).then(|| entry.response.clone())
     }
 
     fn put(
@@ -1249,22 +1319,18 @@ impl FactCache for InMemoryFactCache {
         response: FactResponse,
         expires_at_unix_ms: u64,
     ) -> Result<(), DecisionError> {
-        if expires_at_unix_ms <= request.now_unix_ms {
-            return Err(DecisionError::InvalidCache(
-                "fact cache expiry must be after request time".into(),
-            ));
-        }
-        self.entries
+        let entry = FactCacheEntry::new(request, response, expires_at_unix_ms)?;
+        let key = fact_cache_key(request);
+        let mut entries = self
+            .entries
             .write()
-            .map_err(|_| DecisionError::InvalidCache("fact cache lock poisoned".into()))?
-            .insert(
-                fact_cache_key(request),
-                FactCacheEntry {
-                    request: request.clone(),
-                    response,
-                    expires_at_unix_ms,
-                },
-            );
+            .map_err(|_| DecisionError::InvalidCache("fact cache lock poisoned".into()))?;
+        if let Some(old) = entries.get(&key) {
+            if !entry.may_replace(old)? {
+                return Ok(());
+            }
+        }
+        entries.insert(key, entry);
         Ok(())
     }
 }
@@ -1302,7 +1368,8 @@ impl FactCache for FileFactCache {
         let entry = read_json_record::<FactCacheEntry>(&path).ok().flatten()?;
         // An unlocked reader must not unlink a replacement written after its read.
         if entry.expires_at_unix_ms <= now_unix_ms
-            || fact_cache_key(&entry.request) != fact_cache_key(request)
+            || entry.request.now_unix_ms > now_unix_ms
+            || !entry.valid_for(request)
         {
             return None;
         }
@@ -1315,23 +1382,24 @@ impl FactCache for FileFactCache {
         response: FactResponse,
         expires_at_unix_ms: u64,
     ) -> Result<(), DecisionError> {
-        if expires_at_unix_ms <= request.now_unix_ms {
-            return Err(DecisionError::InvalidCache(
-                "fact cache expiry must be after request time".into(),
-            ));
-        }
+        let entry = FactCacheEntry::new(request, response, expires_at_unix_ms)?;
         let path = self.path_for(request);
         let _lock = FileDecisionLock::acquire(&path)
             .map_err(|error| DecisionError::InvalidCache(format!("fact cache lock: {error}")))?;
-        atomic_write_json(
-            &path,
-            &FactCacheEntry {
-                request: request.clone(),
-                response,
-                expires_at_unix_ms,
-            },
-        )
-        .map_err(|error| DecisionError::InvalidCache(format!("fact cache write: {error}")))
+        match fs::read(&path) {
+            Ok(bytes) => {
+                // A malformed legacy entry is a miss. An I/O failure is not.
+                if let Ok(old) = serde_json::from_slice::<FactCacheEntry>(&bytes) {
+                    if !entry.may_replace(&old)? {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DecisionError::InvalidCache(e.to_string())),
+        }
+        atomic_write_json(&path, &entry)
+            .map_err(|error| DecisionError::InvalidCache(format!("fact cache write: {error}")))
     }
 }
 
@@ -1447,35 +1515,12 @@ where
         if let Some(response) = use_cache
             .then(|| self.cache.get(&request, request.now_unix_ms))
             .flatten()
+            .filter(FactResponse::is_cacheable)
         {
             if let Some(metrics) = &self.metrics {
                 increment(&metrics.fact_cache_hits, 1);
             }
-            return match response.unknown {
-                Some(unknown) => DecisionOutcome::Unknown(unknown),
-                None => response.value.as_ref().map_or_else(
-                    || {
-                        unknown(
-                            UnknownReason::MissingFact {
-                                name: request.fact_name.clone(),
-                            },
-                            false,
-                            "cached provider response contained no value".into(),
-                        )
-                    },
-                    |value| DecisionOutcome::Decided {
-                        result: DecisionResult {
-                            output: value.clone(),
-                            explanation: DecisionExplanation {
-                                matched: Vec::new(),
-                                evaluated_rules: Vec::new(),
-                                policy_version: response.source_version.clone(),
-                            },
-                        },
-                        actions: Vec::new(),
-                    },
-                ),
-            };
+            return fact_outcome(response, &request.fact_name);
         }
         if let Some(metrics) = &self.metrics {
             if use_cache {
@@ -1490,52 +1535,28 @@ where
                 &metrics.fact_latency_us,
                 start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
             );
-            if !matches!(
-                &response,
-                Ok(FactResponse {
-                    value: Some(_),
-                    unknown: None,
-                    ..
-                })
-            ) {
-                metrics.record_external_unknown();
-            }
         }
-        match response {
-            Ok(response) => {
+        let response = response.and_then(|response| {
+            if response.unknown.is_none() && response.value.is_some() {
+                if !response.is_cacheable() {
+                    return Err(DecisionError::InvalidOutput("invalid external fact".into()));
+                }
                 if use_cache {
-                    let _ = self.cache.put(
+                    // Cache I/O is best effort, but conflicting answers cannot
+                    // be presented as a confirmed decision.
+                    if let Err(error @ DecisionError::OutcomeUnknown { .. }) = self.cache.put(
                         &request,
                         response.clone(),
                         request.now_unix_ms.saturating_add(self.cache_ttl_ms),
-                    );
-                }
-                if let Some(unknown) = response.unknown {
-                    DecisionOutcome::Unknown(unknown)
-                } else if let Some(value) = response.value {
-                    DecisionOutcome::Decided {
-                        result: DecisionResult {
-                            output: value,
-                            explanation: DecisionExplanation {
-                                matched: Vec::new(),
-                                evaluated_rules: Vec::new(),
-                                policy_version: response.source_version,
-                            },
-                        },
-                        actions: Vec::new(),
+                    ) {
+                        return Err(error);
                     }
-                } else {
-                    DecisionOutcome::Unknown(UnknownOutcome {
-                        reason: UnknownReason::MissingFact {
-                            name: request.fact_name,
-                        },
-                        retryable: false,
-                        explanation: "provider returned no fact value".into(),
-                        input_digest: None,
-                        snapshot_id: None,
-                    })
                 }
             }
+            Ok(response)
+        });
+        let outcome = match response {
+            Ok(response) => fact_outcome(response, &request.fact_name),
             Err(DecisionError::OutcomeUnknown {
                 reason,
                 retryable,
@@ -1562,7 +1583,37 @@ where
                 input_digest: None,
                 snapshot_id: None,
             }),
+        };
+        if let (Some(metrics), DecisionOutcome::Unknown(_)) = (&self.metrics, &outcome) {
+            metrics.record_external_unknown();
         }
+        outcome
+    }
+}
+
+fn fact_outcome(response: FactResponse, name: &str) -> DecisionOutcome {
+    if let Some(unknown) = response.unknown {
+        return DecisionOutcome::Unknown(unknown);
+    }
+    match response.value {
+        Some(output) => DecisionOutcome::Decided {
+            result: DecisionResult {
+                output,
+                explanation: DecisionExplanation {
+                    matched: Vec::new(),
+                    evaluated_rules: Vec::new(),
+                    policy_version: response.source_version,
+                },
+            },
+            actions: Vec::new(),
+        },
+        None => DecisionOutcome::Unknown(UnknownOutcome {
+            reason: UnknownReason::MissingFact { name: name.into() },
+            retryable: false,
+            explanation: "provider returned no fact value".into(),
+            input_digest: None,
+            snapshot_id: None,
+        }),
     }
 }
 
