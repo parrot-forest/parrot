@@ -277,4 +277,6 @@ printf 'PASS expiry before dispatch, partial effects and skipped unsent rows\n'
 if [[ "${1:-}" == "--rust" ]]; then
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --lib -- --ignored --exact sharding::postgres::tests::host_transactions
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --test shard_router -- --ignored --exact concurrency::postgres_operation_survives_real_reactivation
 fi

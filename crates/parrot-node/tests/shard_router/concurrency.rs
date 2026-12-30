@@ -348,6 +348,147 @@ async fn ten_thousand_requests_share_one_cold_activation() {
     .await;
 }
 
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the isolated database from tools/shard_routing_gate.sh --rust"]
+async fn postgres_operation_survives_real_reactivation() {
+    use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
+    let socket = std::env::var("PARROT_GATE_TEST_SOCKET").unwrap();
+    let db = sqlx::PgPool::connect_with(
+        sqlx::postgres::PgConnectOptions::new()
+            .socket(socket)
+            .port(5432)
+            .username("postgres")
+            .database("postgres"),
+    )
+    .await
+    .unwrap();
+    let (_data, mut directory, node, routes) = isolated(30000).await;
+    let cfg = ShardConfig::new(
+        "reactivate",
+        vec![NodeAddr::mem("capacity-host")],
+        "full-capacity",
+        routes,
+    );
+    let events = new_events();
+    let create = factory(&events);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let router = node
+        .install_postgres_shards(
+            cfg,
+            db.clone(),
+            Arc::new(move |entity| {
+                tx.try_send(entity.clone()).unwrap();
+                create(entity)
+            }),
+        )
+        .await
+        .unwrap();
+    let actor = reference(&node, &router, "document").await;
+    let generation_one = generation(actor.as_ref()).await;
+    let old = rx.recv().await.unwrap();
+    assert_eq!(generation_one, old.generation);
+    let resource = router.path("document").unwrap();
+    assert_eq!(old.resource, resource);
+    let version: i64 = sqlx::query_scalar(
+        "SELECT parrot_shard.create_route('tenant','app','reactivate','unit',1,'full-capacity',$1)",
+    )
+    .bind(&resource)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let active:i64=sqlx::query_scalar("SELECT parrot_shard.activate_route('tenant','app','reactivate','unit',$1,1,'full-capacity',$2,$3::text::uuid,0)")
+        .bind(version).bind(&resource).bind(old.postgres_effect_ticket().unwrap().to_string()).fetch_one(&db).await.unwrap();
+    let route = Route {
+        tenant: "tenant",
+        application: "app",
+        unit: b"unit",
+        version: active,
+        layout: 1,
+    };
+    let original = old.postgres_operations(route).unwrap();
+    let submit = || Submission {
+        caller: "authenticated",
+        operation: "once",
+        canonical_input: b"contract-v1:input",
+        deadline_ms: i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 60000,
+        max_items: 2,
+        max_bytes: 1024,
+    };
+    let mut tx = db.begin().await.unwrap();
+    assert!(matches!(
+        original.accept(&mut tx, submit()).await.unwrap(),
+        Admission::Inserted(_)
+    ));
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let Next::Compute(stale) = original.claim(&mut tx, 60000).await.unwrap() else {
+        panic!("missing claim")
+    };
+    tx.commit().await.unwrap();
+    router.passivate("document").await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let failure = original
+        .complete(&mut tx, &stale, b"old", b"late")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.as_database_error().unwrap().code().as_deref(),
+        Some("55000")
+    );
+    tx.rollback().await.unwrap();
+    let generation_two = generation(actor.as_ref()).await;
+    assert!(generation_two > generation_one);
+    let current = rx.recv().await.unwrap();
+    assert_ne!(
+        old.postgres_effect_ticket(),
+        current.postgres_effect_ticket()
+    );
+    let live = current.postgres_operations(route).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let Next::Compute(recovered) = live.claim(&mut tx, 60000).await.unwrap() else {
+        panic!("no recovery")
+    };
+    assert!(recovered.epoch > stale.epoch);
+    assert_eq!(stale.sequence, recovered.sequence);
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    assert!(live
+        .complete(&mut tx, &stale, b"old", b"late")
+        .await
+        .is_err());
+    assert_eq!(
+        live.complete(&mut tx, &recovered, b"new", b"receipt")
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let Admission::Replay(result) = live.accept(&mut tx, submit()).await.unwrap() else {
+        panic!("duplicate acceptance")
+    };
+    assert_eq!(result.status, Status::Completed);
+    assert_eq!(result.result.as_deref(), Some(b"receipt".as_slice()));
+    assert!(matches!(
+        live.claim(&mut tx, 60000).await.unwrap(),
+        Next::EmptyOrBusy
+    ));
+    tx.commit().await.unwrap();
+    router.close().await.unwrap();
+    disposed(&events);
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+    db.close().await;
+}
+
 struct Forward {
     facade: std::sync::Weak<parrot::system::ParrotActorSystem>,
     target: String,
