@@ -13,7 +13,7 @@ apps/websearch/run.sh --help
 apps/websearch/deploy/run-registry.sh --help
 ```
 
-两个入口共用 [launcher.py](../apps/websearch/deploy/launcher.py)。默认构建当前 release 制品，使用独立运行目录、OS 分配的网关端口、拥有的进程组与监督流程。
+两个入口共用 [launcher.py](../../../apps/websearch/deploy/launcher.py)。默认构建当前 release 制品，使用独立运行目录、OS 分配的网关端口、拥有的进程组与监督流程。
 
 `WS_PROFILE=dev` 选择开发构建。`WS_SKIP_BUILD=1` 明确使用已有制品，此时才可用 `WS_BIN` 选择应用二进制。不要在构建失败后回退到旧文件并把它当成功。
 
@@ -124,7 +124,7 @@ SSH 连接、目标权限、运行时和网络由你准备。目录不应覆盖�
 
 ## 10. 容器运行
 
-先阅读[镜像说明](../deploy/images/README.md)。需要 Docker Compose、BuildKit、匹配的 Rust musl target、cargo-zigbuild/Zig，以及对应 CPU 平台支持。不是安装 Docker 后就自动拥有所有跨编译依赖。
+先阅读[镜像说明](../../../deploy/images/README.md)。需要 Docker Compose、BuildKit、匹配的 Rust musl target、cargo-zigbuild/Zig，以及对应 CPU 平台支持。不是安装 Docker 后就自动拥有所有跨编译依赖。
 
 ```bash
 WS_PLATFORM=linux/amd64 apps/websearch/deploy/compose.sh up \

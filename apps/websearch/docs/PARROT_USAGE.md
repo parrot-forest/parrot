@@ -8,7 +8,7 @@ Websearch 使用 Rust、Erlang/OTP、Ray/Python、Akka/JVM 四种运行时。浏
 
 Parrot 提供连接、握手、远程引用、codec 注册、请求/回复、组件部署与停止，以及清单装配。Websearch 实现 URL 调度协议、HTTP 安全规则、分词、完整文档索引、快照与抓取任务恢复。后者不是开启框架开关就能获得的能力。
 
-主要入口是 [main.rs](../src/main.rs)、[application.rs](../src/application.rs)、[workload.rs](../src/workload.rs)。初学者可先阅读[完整教程](../../../documents/README.md)。
+主要入口是 [main.rs](../src/main.rs)、[application.rs](../src/application.rs)、[workload.rs](../src/workload.rs)。初学者可先阅读[完整教程](../../../documents/cases/websearch/README.md)。
 
 ## 2. RemoteActorSystem：连接三个网关
 

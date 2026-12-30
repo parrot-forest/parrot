@@ -1,6 +1,6 @@
 # 04 一次抓取的完整旅程
 
-本章把第一章的一次运行展开成连续步骤。核心阅读入口是 [workload.rs](../apps/websearch/src/workload.rs)、[indexing.rs](../apps/websearch/src/indexing.rs) 与 [SearchComponent.scala](../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala)。
+本章把第一章的一次运行展开成连续步骤。核心阅读入口是 [workload.rs](../../../apps/websearch/src/workload.rs)、[indexing.rs](../../../apps/websearch/src/indexing.rs) 与 [SearchComponent.scala](../../../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala)。
 
 ## 1. 输入校验与启动前检查
 
@@ -52,7 +52,7 @@ CLI 先解析 seed、预算、深度、数据目录与网络模式。未知参�
 
 robots 有独立的下载大小、时间、并发与缓存上限。当前实现的主要边界包括 500 KiB robots 内容、256 origin、约 8 MiB 缓存和 16 个并发下载额度；成功缓存约 24 小时。部分普通 4xx 可短时允许，401/403/429 等和网络失败有更保守的处理。
 
-不要把 404 robots 与 403 robots 等同处理。前者可能表示网站没有规则文件，后者可能表示明确拒绝访问。精确状态行为以 [robots.rs](../apps/websearch/src/robots.rs) 为准。
+不要把 404 robots 与 403 robots 等同处理。前者可能表示网站没有规则文件，后者可能表示明确拒绝访问。精确状态行为以 [robots.rs](../../../apps/websearch/src/robots.rs) 为准。
 
 页面链路有总期限，robots 也有独立期限，避免大量卡住的请求永久占用抓取资源。现有约 200ms 的调度节奏不应解释为每 origin、每跳严格限速；若业务需要遵守更严格站点配额，需要实现专门调度。
 

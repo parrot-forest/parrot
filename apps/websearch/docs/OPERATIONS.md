@@ -17,7 +17,7 @@ erl -noshell -eval 'io:format("~s~n",[erlang:system_info(otp_release)]),halt().'
 jar --version
 ```
 
-开发环境可用 venv 安装 Python 协议包、Ray 与 jieba，具体步骤见[入门指南](../../../documents/01-getting-started.md)。需要固定部署依赖时，在 CPython 3.11 专用环境中使用仓库锁定安装器：
+开发环境可用 venv 安装 Python 协议包、Ray 与 jieba，具体步骤见[入门指南](../../../documents/cases/websearch/01-getting-started.md)。需要固定部署依赖时，在 CPython 3.11 专用环境中使用仓库锁定安装器：
 
 ```bash
 source .venv/bin/activate
@@ -43,7 +43,7 @@ JVM build.sh 校验配置解析依赖清单/SHA256，并使用固定 jar 时间�
 
 ## 2. 本机 direct 与 registry
 
-建议先按[本地语料实验](../../../documents/01-getting-started.md)运行，无需依赖公网网页。以下给出一次受预算限制的公网开发运行：
+建议先按[本地语料实验](../../../documents/cases/websearch/01-getting-started.md)运行，无需依赖公网网页。以下给出一次受预算限制的公网开发运行：
 
 ```bash
 apps/websearch/run.sh --insecure-development \
@@ -298,7 +298,7 @@ manifest 的 --gateway-process-limit 默认 64。完整抓取同时拥有三个�
 
 ## 8. 参数与测试参考
 
-原始 CLI 的权威帮助在 cli.rs/--help，完整中文参数解释见[使用者参考](../../../documents/10-reference-and-troubleshooting.md)。覆盖 manifest、runtime-root、gateway-process-limit、pages、sites、maxdepth、port、data、index-data、keep、serve-only、bind、wait、node-root、crawl-origin、insecure-development、validate-only、help 与 --。
+原始 CLI 的权威帮助在 cli.rs/--help，完整中文参数解释见[使用者参考](../../../documents/cases/websearch/10-reference-and-troubleshooting.md)。覆盖 manifest、runtime-root、gateway-process-limit、pages、sites、maxdepth、port、data、index-data、keep、serve-only、bind、wait、node-root、crawl-origin、insecure-development、validate-only、help 与 --。
 
 参数错误先于数据修改返回 2，帮助返回 0；Web 绑定或注册启动失败返回 3。data 默认 ./data，pages 50000、sites 100、maxdepth 10、port 8080、wait 60 秒。具体组合限制以代码检查为准。
 

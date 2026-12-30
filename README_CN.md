@@ -23,6 +23,8 @@
 
 ## 简介
 
+[开发者手册](documents/README.md) · [架构设计](documents/architecture/README.md) · [API 分级与用法](documents/api/README.md) · [WebSearch 案例](documents/cases/websearch/README.md)。本地浏览器打开 `documents/index.html` 可离线检索公开接口。
+
 **Parrot** 是一个基于 Rust 构建的高性能 Actor 框架，提供统一的 Actor 抽象接口（`parrot-api`）、可插拔的 **Actix** 与 **Thread** 执行引擎、基于 TCP / QUIC mTLS 的 **Wire 1.0** 远程与联邦协议栈，以及覆盖 **Rust、JVM/Scala、Python、Erlang、C++ 与 TypeScript** 的多语言互操作网关。
 
 ### 核心特性

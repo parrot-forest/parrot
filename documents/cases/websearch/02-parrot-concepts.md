@@ -1,6 +1,6 @@
 # 02 Parrot 核心概念与第一个 Actor
 
-本章使用真实的 [quickstart 源码](../crates/parrot/examples/quickstart.rs) 建立概念，再把概念映射到 Websearch。建议边读边打开源码，避免把 API 名称当成无法解释的魔法。
+本章使用真实的 [quickstart 源码](../../../crates/parrot/examples/quickstart.rs) 建立概念，再把概念映射到 Websearch。建议边读边打开源码，避免把 API 名称当成无法解释的魔法。
 
 ## 1. Actor 为什么适合这个例子
 
@@ -106,6 +106,6 @@ Parrot 负责跨语言连接、消息类型路由、请求/回复、远程组件
 tokio = { path = "/absolute/path/to/parrot/vendor/tokio" }
 ```
 
-这个 patch 要写在你自己的 workspace 根部，依赖仓库的 patch 不会自动传递。原因和补丁维护边界见 [Tokio 补丁说明](../vendor/tokio/PARROT_PATCH.md)。路径只是示意，不能原样用于另一台机器。
+这个 patch 要写在你自己的 workspace 根部，依赖仓库的 patch 不会自动传递。原因和补丁维护边界见 [Tokio 补丁说明](../../../vendor/tokio/PARROT_PATCH.md)。路径只是示意，不能原样用于另一台机器。
 
 不要仅凭 Websearch 成功就推断默认 crates.io Tokio、所有 feature 组合和所有引擎等价可用。先以真实最小程序验证你的依赖和引擎组合，再接入远程组件。

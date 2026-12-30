@@ -12,7 +12,7 @@
 
 ## 2. 修改分词和停用词
 
-入口为 [tokenizer.py](../apps/websearch/python/tokenizer.py) 的 `_tokenize` 与 `_STOP`。修改过滤规则会改变 TF、文档长度、词项数和搜索排名，因此不是只改变显示效果。
+入口为 [tokenizer.py](../../../apps/websearch/python/tokenizer.py) 的 `_tokenize` 与 `_STOP`。修改过滤规则会改变 TF、文档长度、词项数和搜索排名，因此不是只改变显示效果。
 
 开发步骤：准备包含旧词、新词、停用词和零有效词的文档；记录预期 term 集；验证 Terms；验证完整文档提交；检查 JVM 查询分词是否兼容；重启 JVM 后再次比较。
 
@@ -20,7 +20,7 @@
 
 ## 3. 扩展 HTML 抽取
 
-先定位 Rust 抽取函数与 [HTML 测试](../apps/websearch/src/html_tests.rs)。如果支持新的标签、正文提取或编码，至少准备畸形标签、注释、script/style、相对链接、Unicode 与超大输入。
+先定位 Rust 抽取函数与 [HTML 测试](../../../apps/websearch/src/html_tests.rs)。如果支持新的标签、正文提取或编码，至少准备畸形标签、注释、script/style、相对链接、Unicode 与超大输入。
 
 保持职责清晰：抽取器输出纯文本和规范化链接；tokenizer 不应被迫重新解析 HTML。若改成浏览器渲染抓取，需要重新设计执行隔离、资源限制、重定向和目标访问策略，不能仅在函数名里写 browser。
 
@@ -84,7 +84,7 @@ apps/websearch/tests/run_all.sh
 
 最后一个入口默认执行构建与真实 Rust/Erlang/Ray/JVM 业务场景，要求所有依赖齐备。`--no-build` 明确测试已有 debug 制品，不应把它记录为新源码构建成功。`--fast` 是兼容入口，不是可以省略所有真实组件的替代方案。
 
-具体范围与前提见 [测试说明](../apps/websearch/tests/README.md)。其中可能保留历史批次结论；你自己的验收结论应以本次结果为准。
+具体范围与前提见 [测试说明](../../../apps/websearch/tests/README.md)。其中可能保留历史批次结论；你自己的验收结论应以本次结果为准。
 
 ### 网络受限环境
 
@@ -139,19 +139,19 @@ robots：提供明确拒绝路径，记录真实 HTTP 请求，断言禁止页�
 
 生命周期：部署回执丢失但远端组件实际存在时，停止流程仍应请求精确实例回收。只断言 socket EOF 不能证明 Actor 已销毁。
 
-租约与单例：注入时间和 `quorum_ok` 的本地测试应检查过期／确认丢失的实际降级事件、同代次不能复活、续约与旧观察、单调时间和期限边界；它不等于kill进程、分区、持久fencing或真实接管耗时。执行端唯一性必须观测旧／新owner的真实副作用和旧命令拒绝，不能只看两份内存状态。SWIM Alive不提供互斥多数授予；当前实现边界见 [Singleton租约](../docs/SINGLETON_LEASE.md)。
+租约与单例：注入时间和 `quorum_ok` 的本地测试应检查过期／确认丢失的实际降级事件、同代次不能复活、续约与旧观察、单调时间和期限边界；它不等于kill进程、分区、持久fencing或真实接管耗时。执行端唯一性必须观测旧／新owner的真实副作用和旧命令拒绝，不能只看两份内存状态。SWIM Alive不提供互斥多数授予；当前实现边界见 [Singleton租约](../../../docs/SINGLETON_LEASE.md)。
 
-分片：保存成员移除前的真实owner映射，断言精确迁移键集、未受影响记录及旧宿主保留；空成员集也须请求退休。spawn前先预留代次，所有回调携带原lease；同key同node替代后，陈旧回调不得激活、退休或删除新记录。验证取消构造、成员恢复和真实退休后才能重建。实际本地状态交接须使用不同实例、原实例退休回执及明确的checkpoint和效果ID；对同一实例累计发送不能证明drain或迁移。新增／移除节点的最小扰动、无效配置原子拒绝及地址字节边界另有公开契约，见[本地分片契约](../docs/SHARDING.md)。独立进程kill／分区／重启、网络重试／去重和接收端fencing仍需真实端到端测试。
+分片：保存成员移除前的真实owner映射，断言精确迁移键集、未受影响记录及旧宿主保留；空成员集也须请求退休。spawn前先预留代次，所有回调携带原lease；同key同node替代后，陈旧回调不得激活、退休或删除新记录。验证取消构造、成员恢复和真实退休后才能重建。实际本地状态交接须使用不同实例、原实例退休回执及明确的checkpoint和效果ID；对同一实例累计发送不能证明drain或迁移。新增／移除节点的最小扰动、无效配置原子拒绝及地址字节边界另有公开契约，见[本地分片契约](../../../docs/SHARDING.md)。独立进程kill／分区／重启、网络重试／去重和接收端fencing仍需真实端到端测试。
 
-生命周期追踪：分别核对构造器的创建身份、实际初始化/停止钩子的独立子身份、future 清理和记录终态。挂起不应提前完成，未调用的钩子不应有记录；首次停止请求的等待者取消后，后续等待者不能替换它的父身份。工厂单次失败测试应显式选择停止策略，重启测试则单独验证替代代次及触发失败的真实消息。动态工厂在代次交替时可能拒绝投递，应等待替代初始化的真实进入门再验证业务，不能误套类型化工厂的保留邮箱契约。见[生命周期钩子追踪](../docs/ACTOR_LIFECYCLE_TRACE.md)。
+生命周期追踪：分别核对构造器的创建身份、实际初始化/停止钩子的独立子身份、future 清理和记录终态。挂起不应提前完成，未调用的钩子不应有记录；首次停止请求的等待者取消后，后续等待者不能替换它的父身份。工厂单次失败测试应显式选择停止策略，重启测试则单独验证替代代次及触发失败的真实消息。动态工厂在代次交替时可能拒绝投递，应等待替代初始化的真实进入门再验证业务，不能误套类型化工厂的保留邮箱契约。见[生命周期钩子追踪](../../../docs/ACTOR_LIFECYCLE_TRACE.md)。
 
-Native生命周期：用真实Rust／C动态库验证load／construct／drain／retire，等待独立C构造／dlclose进入门后再检查记录仍在途，取消等待不能提前完成。记录必须与实际hook调用一一对应，缓存drain回执不产生新调用，失败加载不伪造构造／drain，ABI panic与普通错误分开检查；同时核对业务回复、destroy次数和真实退休。首次stop显式None不能被后续身份覆盖。HTTP按实际kind和父子身份核对，测试枚举所有kind时按种类数量分配容量并检查零淘汰。宿主记录不证明guest收到生命周期追踪能力，见[Native worker生命周期](../docs/NATIVE_WORKER_LIFECYCLE.md)。
+Native生命周期：用真实Rust／C动态库验证load／construct／drain／retire，等待独立C构造／dlclose进入门后再检查记录仍在途，取消等待不能提前完成。记录必须与实际hook调用一一对应，缓存drain回执不产生新调用，失败加载不伪造构造／drain，ABI panic与普通错误分开检查；同时核对业务回复、destroy次数和真实退休。首次stop显式None不能被后续身份覆盖。HTTP按实际kind和父子身份核对，测试枚举所有kind时按种类数量分配容量并检查零淘汰。宿主记录不证明guest收到生命周期追踪能力，见[Native worker生命周期](../../../docs/NATIVE_WORKER_LIFECYCLE.md)。
 
-Native guest生命周期另用可选独立ABI验证：将guest实际观察身份与host阶段记录比较，检查嵌套span及成功／错误／panic的未结束终态。构造、消息、drain和销毁间过期句柄不得复用；每次真实调用分别有256额度，不能因完成早就无限录制。失败drain仍销毁，多个实例必须先全部drain再开始销毁，每次destroy无论返回码都实际释放且不重试。兼容性同时验证旧入口不隐式启用扩展、旧guest回退及依赖库外来descriptor拒绝；取消等待和关闭recorder不能提前结束正在执行的hook。实际HTTP与Node本地管理测试不冒称独立网络或跨平台认证，见[Native guest生命周期](../docs/NATIVE_GUEST_LIFECYCLE.md)。
+Native guest生命周期另用可选独立ABI验证：将guest实际观察身份与host阶段记录比较，检查嵌套span及成功／错误／panic的未结束终态。构造、消息、drain和销毁间过期句柄不得复用；每次真实调用分别有256额度，不能因完成早就无限录制。失败drain仍销毁，多个实例必须先全部drain再开始销毁，每次destroy无论返回码都实际释放且不重试。兼容性同时验证旧入口不隐式启用扩展、旧guest回退及依赖库外来descriptor拒绝；取消等待和关闭recorder不能提前结束正在执行的hook。实际HTTP与Node本地管理测试不冒称独立网络或跨平台认证，见[Native guest生命周期](../../../docs/NATIVE_GUEST_LIFECYCLE.md)。
 
-Wasm录制适配器：使用实际component测试宿主返回零ID、跨trace、根span复用、活跃／已完成子span复用时的拒绝。既要检查返回原因，也要检查拒绝项没有发布句柄或占用额度、所有owner恰好析构一次、已完成状态保持、未结束状态为Error，以及下一调用从新实例执行；拒绝项析构panic不能替换原错误。正常256项额度和同步／异步ASK、TELL、启动、drain应单独作为正控，不能只检查错误代码编译成功。身份历史按调用有界，不把本次去重声称为跨调用全局唯一性或认证，见[Wasm追踪](../docs/WASM_TRACE_CONTEXT.md)。
+Wasm录制适配器：使用实际component测试宿主返回零ID、跨trace、根span复用、活跃／已完成子span复用时的拒绝。既要检查返回原因，也要检查拒绝项没有发布句柄或占用额度、所有owner恰好析构一次、已完成状态保持、未结束状态为Error，以及下一调用从新实例执行；拒绝项析构panic不能替换原错误。正常256项额度和同步／异步ASK、TELL、启动、drain应单独作为正控，不能只检查错误代码编译成功。身份历史按调用有界，不把本次去重声称为跨调用全局唯一性或认证，见[Wasm追踪](../../../docs/WASM_TRACE_CONTEXT.md)。
 
-Wasm恢复启动：对实际毒化Store的恢复on_start与随后业务／drain分别核对根身份、guest子记录、256+256预算及跨trap句柄的精确接续。新增`recovery_recording`契约和App录制测试检查健康／未启动／显式启动／重建失败不伪造恢复、默认拒绝、显式None、identity-only与关闭recorder、失败恢复不执行后续阶段、scope工厂／回调／析构错误和取消。真实宿主消息、HTTP及Node Stop测试核对完整父链；构造消息请求future应置于trace作用域内，不能构造后才安装上下文。异步挂起测试检查import构造、每次poll、正常及取消Drop的上下文、尚未结束的真实recording owner，以及作用域返回后的TLS隔离；完整future析构失败传播仍单列F1/F2，不从本批局部通过外推。命令与限制见[恢复启动](../docs/WASM_TRACE_CONTEXT.md#recovery-startup)。
+Wasm恢复启动：对实际毒化Store的恢复on_start与随后业务／drain分别核对根身份、guest子记录、256+256预算及跨trap句柄的精确接续。新增`recovery_recording`契约和App录制测试检查健康／未启动／显式启动／重建失败不伪造恢复、默认拒绝、显式None、identity-only与关闭recorder、失败恢复不执行后续阶段、scope工厂／回调／析构错误和取消。真实宿主消息、HTTP及Node Stop测试核对完整父链；构造消息请求future应置于trace作用域内，不能构造后才安装上下文。异步挂起测试检查import构造、每次poll、正常及取消Drop的上下文、尚未结束的真实recording owner，以及作用域返回后的TLS隔离；完整future析构失败传播仍单列F1/F2，不从本批局部通过外推。命令与限制见[恢复启动](../../../docs/WASM_TRACE_CONTEXT.md#recovery-startup)。
 
 Wasm异步回归要分别覆盖host future构造、poll、完成后Drop和取消Drop。构造／poll
 失败且清理正常时允许毒化Store重建；future、订阅或恢复scope清理失败则保存首次
@@ -182,7 +182,7 @@ future，检查传入capability析构受保护、未读取parent／运行guest�
 
 并发退休：先用明确的进入门确认构造器或析构器正在执行，再检查停止结果、路径预留和真实资源归还。不要把机器调度耗时当作业务截止时间。Tokio 的阻塞任务可能抑制虚拟时间自动推进，`sleep` 又有毫秒取整；测试应显式推进到配置期限之后，再等待对应回执，不能只推进恰好相同的时长便假定定时器已就绪。推进测试时钟不改变生产期限，也不替代退休语义断言。
 
-夹具看门狗：它只限制失控测试，不证明生产行为正确。报告超时前先释放夹具锁，释放守卫应能处理锁中毒，避免首个失败变成析构期间再次 panic 和进程 abort。用受控调度延迟验证夹具仍能检查原契约，同时保留原失败。工厂退休测试的真实修正与对照见 [native 服务批次记录](../docs/review/independent-2026-10-08/native-services-20261110/README.md)。
+夹具看门狗：它只限制失控测试，不证明生产行为正确。报告超时前先释放夹具锁，释放守卫应能处理锁中毒，避免首个失败变成析构期间再次 panic 和进程 abort。用受控调度延迟验证夹具仍能检查原契约，同时保留原失败。工厂退休测试的真实修正与对照见 [native 服务批次记录](../../../docs/review/independent-2026-10-08/native-services-20261110/README.md)。
 
 端口所有权：启动自己的监听进程占用候选端口，验证应用选择实际端口或明确失败，且无关进程仍存活。避免用“连接某端口成功”证明本次应用就绪。
 
@@ -222,7 +222,7 @@ FIFO 拒绝用例在独立子进程执行实际 loader，父进程在五秒内�
 
 ## 11. 项目级检查与证据边界
 
-完整 workspace 需要 Node/npm、C++ 编译器、Wasm 工具和额外业务产物，准备过程见[根 README](../README.md)。`cargo test -p websearch` 不是全项目门禁；主机端到端不是容器门禁；debug 正确性不是 release 性能结论。
+完整 workspace 需要 Node/npm、C++ 编译器、Wasm 工具和额外业务产物，准备过程见[根 README](../../../README.md)。`cargo test -p websearch` 不是全项目门禁；主机端到端不是容器门禁；debug 正确性不是 release 性能结论。
 
 建议每次验收记录：源码 revision、dirty 状态、构建 profile、锁文件与依赖、平台、运行命令、成功/失败/未运行、日志路径和未覆盖范围。
 

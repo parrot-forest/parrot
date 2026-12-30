@@ -1,0 +1,3209 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parrot 开发者手册</title><link href="style.css" rel="stylesheet"><link rel="icon" href="../assets/logo.jpg"></head>
+<body><header><button id="menu" type="button" title="章节目录" aria-label="章节目录"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-menu"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <line x1="4" x2="20" y1="12" y2="12" />
+  <line x1="4" x2="20" y1="6" y2="6" />
+  <line x1="4" x2="20" y1="18" y2="18" />
+</svg>
+</button>
+<a class="brand" href="#home"><img src="../assets/logo.jpg" alt="">Parrot <span>开发者手册</span></a>
+<a class="lookup" href="#api"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-search"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="11" cy="11" r="8" />
+  <path d="m21 21-4.3-4.3" />
+</svg>
+查找 API</a>
+<button id="theme" type="button" title="切换明暗主题" aria-label="切换明暗主题"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-sun-moon"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 8a2.83 2.83 0 0 0 4 4 4 4 0 1 1-4-4" />
+  <path d="M12 2v2" />
+  <path d="M12 20v2" />
+  <path d="m4.9 4.9 1.4 1.4" />
+  <path d="m17.7 17.7 1.4 1.4" />
+  <path d="M2 12h2" />
+  <path d="M20 12h2" />
+  <path d="m6.3 17.7-1.4 1.4" />
+  <path d="m19.1 4.9-1.4 1.4" />
+</svg>
+</button></header>
+<div id="layout"><nav id="sidebar" aria-label="章节"><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-book-open"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 7v14" />
+  <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
+</svg>
+开发手册</b><a href="#home">阅读路线</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-layers"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
+</svg>
+架构设计</b><a href="#architecture">架构总览</a><a href="#execution">请求如何执行</a><a href="#recovery">故障与恢复</a><a href="#extensions">扩展与部署</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-braces"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
+  <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
+</svg>
+API 使用指南</b><a href="#api">API 使用与稳定性</a><a href="#actor">第一个 Actor</a><a href="#lifecycle">生命周期与请求诊断</a><a href="#host">配置、装配与插件</a><a href="#remote">远程 Actor 与 Wire</a><a href="#sharding">分片、目录与写权</a><a href="#graph">图定义与内存执行</a><a href="#adapters">Actor 节点与 AgentActivity</a><a href="#durable">持久化、领取与对账</a><a href="#workflow">Workflow 与等待恢复</a><a href="#decision">Decision 规则与回放</a><a href="#fsm">FSM 独立状态机</a><a href="#agent">Agent、Provider 与 MCP</a><a href="#scheme">Scheme、Datum 与 Wire v2</a><a href="#interop">跨语言接入与诊断</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-globe"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="10" />
+  <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+  <path d="M2 12h20" />
+</svg>
+WebSearch 案例</b><a href="#websearch">案例概览</a><a href="#01-getting-started">01 环境准备与第一次运行</a><a href="#02-parrot-concepts">02 Parrot 核心概念与第一个 Actor</a><a href="#03-websearch-architecture">03 Websearch 总体架构与源码地图</a><a href="#04-crawl-and-index">04 一次抓取的完整旅程</a><a href="#05-wire-and-protocol">05 跨语言消息与 Wire 原理</a><a href="#06-manifest-and-lifecycle">06 清单装配与生命周期</a><a href="#07-storage-and-recovery">07 持久化、重启与故障恢复</a><a href="#08-deployment-and-operations">08 运行、部署与日常运维</a><a href="#09-development-and-testing">09 开发扩展与正确验证</a><a href="#10-reference-and-troubleshooting">10 命令行、接口与排障参考</a></section></nav>
+<main><div class="crumb"><span id="group"></span><a id="md">Markdown <!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-file-text"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+  <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+  <path d="M10 9H8" />
+  <path d="M16 13H8" />
+  <path d="M16 17H8" />
+</svg>
+</a></div>
+<article></article><footer></footer></main>
+<aside><b>本页目录</b><div id="outline"></div><a href="#api">API 索引 <!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-arrow-up-right"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M7 7h10v10" />
+  <path d="M7 17 17 7" />
+</svg>
+</a></aside></div>
+<noscript>请阅读 <a href="README.md">Markdown 版</a></noscript>
+<template id="page-home" data-title="阅读路线" data-group="开发手册" data-source="README.md"><h1>Parrot 开发者手册</h1><div class="stamp">Rust · 31 篇手册 · 38 个库</div>
+<p>一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。</p>
+<div class="paths"><a href="#architecture"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-layers"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
+</svg>
+架构设计<!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-arrow-up-right"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M7 7h10v10" />
+  <path d="M7 17 17 7" />
+</svg>
+</a><a href="#api"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-braces"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
+  <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
+</svg>
+API 使用指南<!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-arrow-up-right"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M7 7h10v10" />
+  <path d="M7 17 17 7" />
+</svg>
+</a><a href="#websearch"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-globe"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="12" cy="12" r="10" />
+  <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+  <path d="M2 12h20" />
+</svg>
+WebSearch 案例<!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-arrow-up-right"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M7 7h10v10" />
+  <path d="M7 17 17 7" />
+</svg>
+</a></div>
+<h2>从任务选择入口</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>我想做什么</th>
+<th>先读</th>
+<th>验证结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>启动第一个 Actor</td>
+<td><a href="#actor">方法、消息与引用</a></td>
+<td>顺序读出 2、5，退出时关闭宿主</td>
+</tr>
+<tr>
+<td>将本地服务放到集群</td>
+<td><a href="#remote">远程调用</a> · <a href="#sharding">分片与写权</a></td>
+<td>能区分拒绝、已确认、结果未知</td>
+</tr>
+<tr>
+<td>让纯函数在图中执行</td>
+<td><a href="#graph">Core 与 Runtime</a></td>
+<td>输入去掉前后空格，不启动 Actor</td>
+</tr>
+<tr>
+<td>实现审批、规则或状态转移</td>
+<td><a href="#workflow">Workflow</a> · <a href="#decision">Decision</a> · <a href="#fsm">FSM</a></td>
+<td>等待可恢复，决策可解释，状态可重放</td>
+</tr>
+<tr>
+<td>接入模型或脚本</td>
+<td><a href="#agent">Agent 与 MCP</a> · <a href="#scheme">Scheme</a></td>
+<td>工具调用可追溯，越权调用被拒绝</td>
+</tr>
+<tr>
+<td>从真实应用理解部署</td>
+<td><a href="#websearch">WebSearch 十章</a></td>
+<td>用仓内语料验证抓取、检索和重启</td>
+</tr>
+</tbody></table></div>
+<h2>阅读基线</h2>
+<p>本手册以 <code>e0b422ad</code> 的源码为准。稳定性建议按使用场景分级，详见 <a href="#api">API 分级</a>。HTML 版支持从本地文件打开，源码链接使用仓库相对位置。主仓的 <code>docs</code> 子模块包含设计与验收资料，<code>documents</code> 保存开发者手册。构建和更新方式见<a href="tools/README.md">维护说明</a>。</p>
+</template>
+<template id="page-architecture" data-title="架构总览" data-group="架构设计" data-source="architecture/README.md"><h1>架构总览</h1>
+<p>从一个有状态的计数器出发。单机版让 Actor 串行修改状态，跨机版增加路由和写权；只有在需要让多个步骤共同等待、恢复时，才让编排运行时参与。</p>
+<div class="layers">
+<div><strong>应用</strong><a href="#workflow">Workflow</a><a href="#decision">Decision</a><a href="#agent">Agent</a><a href="#fsm">FSM</a></div>
+<div><strong>编排</strong><a href="#graph">Runtime → Core</a><a href="#adapters">显式适配器</a><a href="#durable">Durable</a></div>
+<div><strong>可选宿主</strong><a href="#sharding">Node</a><a href="#remote">Remote + Directory</a><a href="#scheme">Scheme</a></div>
+<div><strong>本地基础</strong><a href="#actor">Actor API</a><a href="#lifecycle">Thread / Actix</a><a href="#host">Config</a></div>
+</div>
+
+
+<h2>三条运行路径</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>创建者负责</th>
+<th>运行时负责</th>
+<th>保留在业务侧</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>本地 Actor</td>
+<td>选择 Thread、Actix 或门面，注册协议与监督关系</td>
+<td>邮箱、生命周期、等待与退出通知</td>
+<td>消息类型、状态转换、幂等要求</td>
+</tr>
+<tr>
+<td>分布式 Actor</td>
+<td>安装 Node、Remote、Directory 和可选写入围栏</td>
+<td>连接、寻址、分片宿主、所有权检查</td>
+<td>稳定资源键、事务、外部效果凭证</td>
+</tr>
+<tr>
+<td>编排</td>
+<td>定义图和 Schema，注册执行器与持久化实现</td>
+<td>准入、预算、转换、暂停与恢复</td>
+<td>授权策略、补偿规则、未知结果裁定</td>
+</tr>
+</tbody></table></div>
+<p><code>parrot-api</code> 提供协议，<code>parrot-actor</code> 提供引擎。<code>parrot-config</code> 依赖协议，上层将配置解析为引擎和远程选项。普通 Actor 无需加载模型、图、数据库或 Scheme VM。多语言系统通过 Wire、宿主或 ABI 接入，各自声明支持范围。</p>
+<h2>编排的依赖方向</h2>
+<p><code>parrot-orchestration-runtime</code> 依赖 <code>core</code> 的中立契约。应用先选择内存执行器，只有处理 Actor 节点时才装配 <code>parrot-adapter</code>。Workflow、Decision 和 Agent 拥有各自定义与状态。FSM 可以独立部署，也能向 Decision 提供历史相关转移。</p>
+<p>共享 Actor Runtime 的使用者只释放自己的任务，创建专用实例的应用负责排空与关闭。存储由宿主注入。把编排持久化库放进 Actor 底层会让普通应用无条件承担上层依赖。</p>
+<h2>进一步阅读</h2>
+<ul>
+<li><a href="#execution">请求如何执行</a> 覆盖入口、排队、执行、回执和关闭。</li>
+<li><a href="#recovery">故障与恢复</a> 说明分片、写权和持久执行。</li>
+<li><a href="#extensions">扩展与部署</a> 说明组件、互操作和新应用如何接入。</li>
+<li><a href="../docs/PARROT_PLATFORM_DECISIONS.md">现行架构决策</a> · <a href="../tools/orchestration_layer_dependencies.sh">分层检查脚本</a> · <a href="../Cargo.toml">工作区清单</a>。</li>
+</ul>
+</template>
+<template id="page-execution" data-title="请求如何执行" data-group="架构设计" data-source="architecture/execution.md"><h1>请求如何执行</h1>
+<p>以“给账户增加 2 个积分”为例，调用者需要知道操作有没有生效。先决定业务需要哪个证据，再选择消息类型。</p>
+<h2>从入口到结果</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>系统发生了什么</th>
+<th>调用方能证明什么</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>创建</td>
+<td>系统接纳 Actor，安排初始化</td>
+<td>获得引用，若依赖初始化则需要另等就绪</td>
+</tr>
+<tr>
+<td>接纳</td>
+<td>邮箱检查状态、容量与消息类型</td>
+<td>Tell 成功只说明相应接纳条件已满足</td>
+</tr>
+<tr>
+<td>处理</td>
+<td>引擎调用处理器，可能发出子调用</td>
+<td>超时或丢弃 Future 后仍可能继续处理</td>
+</tr>
+<tr>
+<td>回复</td>
+<td>Ask 返回类型化结果</td>
+<td>由处理器定义回复是否在业务提交之后</td>
+</tr>
+<tr>
+<td>持久确认</td>
+<td>同一事务写入操作号、结果和待发送记录</td>
+<td>可用操作号查回结果，外部效果还需目标端凭证</td>
+</tr>
+<tr>
+<td>关闭</td>
+<td>先关闭入口再排空，观察实例结束与清理</td>
+<td>发起停止、观察到终止和资源清理有不同时间点</td>
+</tr>
+</tbody></table></div>
+<p>用同一发送方对同一计数器顺序调用 Add、Read 可以验证基本消息关系。换成并发发送方、重启后的新实例或不同连接时，需要用序号或业务版本明确顺序。仅凭路径相同无法确认接收者仍是原实例。</p>
+<h2>预算如何传递</h2>
+<p>假设父步骤总额 100 ms，已经耗去 90 ms，节点配置 1 s，绝对截止还有 40 ms。适配器最多只能再等 10 ms。排队、建连和等待回复共享剩余额度。进程内用单调时钟扣减，跨机绝对时间另受时钟偏差影响。</p>
+<p>操作号跨重试保持稳定。若请求已经派发而回复缺失，应按原号查询。只有证明未执行、操作幂等或业务明确承担重复风险时才考虑重试。当前旧版 Actor 取消通知不能单独证明远端停止。</p>
+<h2>并行和所有权</h2>
+<p>一个调度线程可以服务许多 Actor。阻塞文件访问和长 CPU 计算会拖慢同一执行资源上的其他请求。专用线程隔离运行成本，消息队列依然要有容量。对于必须共用线程的非 Send 状态，使用本地执行模型，在线程之间只传可传输的数据。</p>
+<p>对上层图，节点返回 Waiting 后要保存等待原因，返回 Unknown 后要保存操作号。并行 Join 等待所有必需输入，合并顺序应由图显式决定。切勿用任务完成先后决定非交换的业务更新。</p>
+<p><a href="#actor">首个 Actor</a> · <a href="../docs/REQUEST-EVENTS.md">请求事件</a> · <a href="../docs/ACTOR-CONCURRENCY.md">线程与并发</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs">期限实现</a></p>
+</template>
+<template id="page-recovery" data-title="故障与恢复" data-group="架构设计" data-source="architecture/recovery.md"><h1>故障与恢复</h1>
+<p>把“已接收”“可提交”“已产生外部效果”分成三条记录。一个订单即使经历换主和重新投递，仍然需要能从原操作号定位结果。</p>
+<h2>所有权与写入</h2>
+<p>Directory 记录资源归属和代次。成员活性、哈希环和路由缓存只帮助定位宿主。受保护的数据写入还要由目标存储核对票据。旧进程即使继续计算，也不能用已失效的代次提交。</p>
+<ol>
+<li>调用方为同一业务意图保留一个操作号，重试时只增加尝试号。</li>
+<li>宿主在准入前检查作用域、容量和剩余期限。只有持久接收事务成功，才可承诺进程崩溃后仍能查账。</li>
+<li>提交时重新检查写权，尽可能在同一事务中保存业务状态、结果和 Outbox。</li>
+<li>发送外部动作后丢失确认时，先查目标账本。目的端既不幂等也不可查询时，保留 Unknown 和人工处理入口。</li>
+</ol>
+<h2>复原边界</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>故障点</th>
+<th>首先读取</th>
+<th>接下来做什么</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>接纳前明确拒绝</td>
+<td>原因、容量与剩余期限</td>
+<td>对可恢复的拒绝限次退避</td>
+</tr>
+<tr>
+<td>旧主连接尚未断开</td>
+<td>当前写入票据和提交水位</td>
+<td>围栏生效前保持目标不可写</td>
+</tr>
+<tr>
+<td>已提交但回复丢失</td>
+<td>同租户同操作号的回执</td>
+<td>返回已知结果，异参冲突拒绝</td>
+</tr>
+<tr>
+<td>并行图部分完成</td>
+<td>检查点版本、每个活动分支、等待与未知记录</td>
+<td>逐分支恢复，只唤醒匹配事件</td>
+</tr>
+<tr>
+<td>外部动作已发生</td>
+<td>目标回执、费用和补偿记录</td>
+<td>先结算正向结果，再决定补偿</td>
+</tr>
+</tbody></table></div>
+<h2>容量与演进</h2>
+<p>单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。当前 <a href="#sharding">ShardHostPolicy</a> 支持启动时安装。自动 TTL 钝化、受管分区迁移和多权威组在线切换按<a href="../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md">独立实施计划</a>验收。不能直接把布局草案写进安装配置。</p>
+<p><a href="../docs/SHARD_POSTGRES_FENCE.md">写入围栏</a> · <a href="../docs/DURABLE_DIRECTORY.md">持久目录</a> · <a href="#durable">编排存储</a></p>
+</template>
+<template id="page-extensions" data-title="扩展与部署" data-group="架构设计" data-source="architecture/extensions.md"><h1>扩展与部署</h1>
+<p>按边界选择扩展点。新增服务需要定义协议，新增节点需要绑定执行器，新增模型供应商只实现 Provider。每条路径都应保留可替换的测试实现。</p>
+<h2>组合根</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>需求</th>
+<th>注册位置</th>
+<th>停止与升级</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>业务 Actor</td>
+<td>宿主创建类型化引用，将该引用交给调用者</td>
+<td>先停止接纳，再等待清理。重建后重新解析引用</td>
+</tr>
+<tr>
+<td>新节点</td>
+<td>NodeRegistry 将 kind 映射到 NodeExecutor</td>
+<td>图固定版本，旧检查点按原定义恢复</td>
+</tr>
+<tr>
+<td>新模型</td>
+<td>Provider 实现声明能力与预算</td>
+<td>应用装配路由。已接收工具调用先查账</td>
+</tr>
+<tr>
+<td>Scheme 程序</td>
+<td>宿主注册真实能力，模板按租户与版本隔离</td>
+<td>令牌随宿主代次失效，拒绝旧代恢复</td>
+</tr>
+<tr>
+<td>动态组件</td>
+<td>App 计划声明制品、身份与接线，Node 按特性装载</td>
+<td>保留回执、排空与释放顺序，升级前验证旧版本</td>
+</tr>
+</tbody></table></div>
+<h2>从单进程到多进程</h2>
+<p>先用内存节点验证输入输出和错误，再接 Actor 适配器验证取消和消息语义。跨进程后增加身份校验、消息版本与帧上限。外部资源用受控引用传递，消费时重新验证大小、权限与有效期。远端语言有各自的协议子集，Rust 本地 trait 不会自动出现在网关。</p>
+<p>服务负载上升先观察邮箱等待、在途数量和字节，再看请求超时与尾延迟。记录运行、步骤、操作和尝试标识，避免把消息正文或敏感能力句柄写入日志。控制面和数据面需要独立的容量。做发布演练时保留原制品和配置摘要，切回原实现前确认新写入能被旧实现正确读取。</p>
+<h2>对照实际系统</h2>
+<p><a href="#03-websearch-architecture">WebSearch 拓扑</a> 展示 Rust 装配与多语言处理器的分工。<a href="#host">应用装配</a> 和<a href="#interop">跨语言</a> 说明哪些职责可以复用。新增业务模型和业务专用协议应留在应用仓。</p>
+</template>
+<template id="page-api" data-title="API 使用与稳定性" data-group="API 使用指南" data-source="api/README.md"><h1>API 使用与稳定性</h1>
+<p>从应用需要的最小契约开始。Actor 应用先看 <code>parrot::stable</code> 与 <code>parrot_api::stable</code>，纯内存图直接依赖 Core 和 Runtime。涉及持久化、跨进程或 VM 时，在应用的装配入口注入具体实现。</p>
+<div class="search">
+<input id="symbol" type="search" placeholder="搜索符号或路径，如 NodeExecutor" aria-label="搜索 API">
+<select id="pkg" aria-label="选择库"><option value="">全部库</option></select>
+<select id="risk" aria-label="选择风险等级"><option value="">全部级别</option><option>稳定入口</option><option>锁版可用</option><option>实验 / 慎用</option><option>不要新用</option></select>
+</div>
+<div class="stats"><span id="count" role="status"></span><span>全特性 · e0b422ad</span></div>
+<div id="results"></div>
+<div id="pager"><button type="button" id="prev" title="上一页" aria-label="上一页">←</button><span></span><button type="button" id="next" title="下一页" aria-label="下一页">→</button></div>
+
+
+<h2>分级规则</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>级别</th>
+<th>判断依据</th>
+<th>采用方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>稳定入口</td>
+<td>源码明确收敛的应用门面，且用法属于其支持范围</td>
+<td>优先导入 stable 下的类型、调用方法和启动函数。不要直接创建底层邮箱</td>
+</tr>
+<tr>
+<td>锁版可用</td>
+<td>有公开契约与对应消费者、示例或测试</td>
+<td>固定依赖与锁文件。升级时验证枚举、字段、错误和旧数据</td>
+</tr>
+<tr>
+<td>实验 / 慎用</td>
+<td>扩展、具体后端、特性组合，或缺少独立兼容承诺</td>
+<td>包在应用边界内，先在目标环境测试故障和回退</td>
+</tr>
+<tr>
+<td>不要新用</td>
+<td>已弃用、迁移兼容、测试专用，或不适合作业务依赖的内部表示</td>
+<td>按替代表迁移。只有 rustdoc 标记的弃用项属于源码正式弃用</td>
+</tr>
+</tbody></table></div>
+<p><code>e0b422ad</code> 仍使用 0.x 系列。这里的稳定入口指当前版本的兼容导向门面。Cargo 的 <code>0.1.3</code> 要求通常允许后续 0.1 补丁，精确锁定可用 <code>=0.1.3</code>。0.2 可能破坏兼容。版本号不能证明功能已发布到注册表，也无法代替同版跨平台验证。源码基线、发布件、特性开关与消费者锁文件需要分别核对。</p>
+<h2>依赖路线</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>应用</th>
+<th>可以直接使用的契约</th>
+<th>需要隔离的部分</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><a href="#actor">Actor</a> · <a href="#lifecycle">生命周期</a></td>
+<td>两个 stable 门面、类型化消息与请求</td>
+<td>引擎 SPI、动态擦除、运行线程</td>
+</tr>
+<tr>
+<td><a href="#host">宿主</a> · <a href="#interop">互操作</a></td>
+<td>配置对象与显式清单校验</td>
+<td>装配环境、动态库、Wasm 和网关</td>
+</tr>
+<tr>
+<td><a href="#remote">远程</a> · <a href="#sharding">分片</a></td>
+<td>版本化协议和安装校验</td>
+<td>连接、轮换、接管、目录写权</td>
+</tr>
+<tr>
+<td><a href="#graph">图执行</a> · <a href="#adapters">节点适配</a></td>
+<td>FlowDefinition、NodeExecutor、MemoryNode</td>
+<td>Actor、AgentActivity 与跨机执行</td>
+</tr>
+<tr>
+<td><a href="#durable">持久化</a> · <a href="#workflow">流程</a></td>
+<td>存储 trait、领域定义和等待条件</td>
+<td>存储格式、恢复处理器与流程展开</td>
+</tr>
+<tr>
+<td><a href="#decision">决策</a> · <a href="#fsm">状态</a></td>
+<td>确定性规则、可验证的状态定义</td>
+<td>概率、跨机定时器与持久后端</td>
+</tr>
+<tr>
+<td><a href="#agent">Agent</a> · <a href="#scheme">Scheme</a></td>
+<td>Provider 抽象、Scheme v2 帧</td>
+<td>具体供应商、真实工具、VM 和跨语言授权</td>
+</tr>
+</tbody></table></div>
+<h2>应该替换的入口</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>旧用法</th>
+<th>新代码选择</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>TimerStore::due</code></td>
+<td><code>claim_due</code> 后按领取凭据 <code>ack</code> 或 <code>nack</code></td>
+<td>避免读取即消费，后端须支持领取协议</td>
+</tr>
+<tr>
+<td><code>Frame::route_hint</code></td>
+<td><code>Frame::try_route_hint</code></td>
+<td>返回长度错误，防止截断</td>
+</tr>
+<tr>
+<td><code>InlineSchemeHost</code>、<code>SchemeDatum</code>、compatibility 重导出</td>
+<td><code>parrot_scheme::Datum</code>、<code>scheme_api::wire</code> 和真实适配器</td>
+<td>迁移兼容，不能把 JSON 当成原生值</td>
+</tr>
+<tr>
+<td>将 <code>RunCheckpoint</code> 的字段、文件锁、SQL 表、审计文件或 Agent Journal 当作业务协议</td>
+<td>存储 trait、版本化 DTO 与操作回执</td>
+<td>这些存储布局可能迁移，禁止手改生产状态</td>
+</tr>
+<tr>
+<td>把传输成功或取消送达记为外部动作完成</td>
+<td>查业务回执和原操作号</td>
+<td>消除重复写入与误报成功</td>
+</tr>
+</tbody></table></div>
+<h2>索引范围</h2>
+<p>页面按 rustdoc 的公开路径收录库入口、重导出、公开字段、枚举分支、trait 成员与固有方法。别名可能重复。跨库通配重导出在定义库检索。未展开所有 trait 实现、宏调用生成的业务类型与隐藏项。特性列表表示该包提供的开关，具体路径按全特性构建可见性记录。签名摘录用于定位，完整约束见对应源码。未逐项验证的接口默认慎用。</p>
+<p><a href="../crates/parrot/src/stable.rs">稳定门面源码</a> · <a href="../crates/parrot-api/src/stable.rs">协议门面源码</a> · <a href="../docs/API-SURFACE.md">兼容基线</a> · <a href="../docs/API-PACKAGE-MATRIX.md">独立消费者矩阵</a> · <a href="../docs/R5-RELEASE-GATES.md">发布要求</a></p>
+</template>
+<template id="page-actor" data-title="第一个 Actor" data-group="API 使用指南" data-source="api/actor.md"><h1>第一个 Actor</h1>
+<p>在仓库根目录创建 <code>first-counter</code> 子目录。下面两份文件组成独立工程，路径依赖指向本仓当前源码。业务只需直接依赖主包和 Tokio。Cargo 包名是 <code>parrot-actor</code>，Rust 库名为 <code>parrot</code>。</p>
+<h2>依赖与开关</h2>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[package]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;first-counter&quot;</span>
+<span class="hljs-attr">version</span> = <span class="hljs-string">&quot;0.1.0&quot;</span>
+<span class="hljs-attr">edition</span> = <span class="hljs-string">&quot;2024&quot;</span>
+
+<span class="hljs-section">[dependencies]</span>
+<span class="hljs-attr">parrot-actor</span> = { path = <span class="hljs-string">&quot;../crates/parrot&quot;</span>, features = [<span class="hljs-string">&quot;actor-macros&quot;</span>] }
+<span class="hljs-attr">tokio</span> = { version = <span class="hljs-string">&quot;1&quot;</span>, features = [<span class="hljs-string">&quot;macros&quot;</span>, <span class="hljs-string">&quot;rt-multi-thread&quot;</span>] }
+
+<span class="hljs-section">[workspace]</span></code></pre></div><h2>消息、状态和类型化引用</h2>
+<p>保存为 <code>first-counter/src/main.rs</code>。<code>#[actor]</code> 为 Counter 生成托管包装、请求类型与调用引用。<code>#[tell]</code> 表示只等接纳，<code>#[ask]</code> 表示需要回复。示例使用包含宏的 prelude；稳定门面使用 <code>parrot::stable::prelude::*</code> 时可显式导入 <code>parrot::stable::actor</code>。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot::prelude::*;
+<span class="hljs-keyword">use</span> std::time::Duration;
+
+<span class="hljs-keyword">enum</span> <span class="hljs-title class_">Command</span> {
+    <span class="hljs-title function_ invoke__">Add</span>(<span class="hljs-type">u64</span>),
+    Read,
+}
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Counter</span>;
+
+<span class="hljs-meta">#[actor(message = Command, state = u64)]</span>
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">Counter</span> {
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">pre_start</span>(&amp;<span class="hljs-keyword">self</span>) <span class="hljs-punctuation">-&gt;</span> ActorResult&lt;<span class="hljs-type">u64</span>&gt; {
+        <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-number">0</span>)
+    }
+
+    <span class="hljs-meta">#[tell(Command::Add(n))]</span>
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">add</span>(&amp;<span class="hljs-keyword">self</span>, n: <span class="hljs-type">u64</span>, state: &amp;<span class="hljs-keyword">mut</span> <span class="hljs-type">u64</span>) {
+        *state += n;
+    }
+
+    <span class="hljs-meta">#[ask(Command::Read)]</span>
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">read</span>(&amp;<span class="hljs-keyword">self</span>, state: &amp;<span class="hljs-type">u64</span>) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">u64</span> {
+        *state
+    }
+}
+
+<span class="hljs-keyword">type</span> <span class="hljs-title class_">Result</span>&lt;T&gt; = std::result::<span class="hljs-type">Result</span>&lt;T, <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt;;
+
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">count</span>(system: &amp;std::sync::Arc&lt;ThreadActorSystem&gt;) <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;()&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">raw</span> = system
+        .spawn_typed::&lt;_, CounterRequest&gt;(CounterManaged::<span class="hljs-title function_ invoke__">from</span>(Counter), <span class="hljs-string">&quot;/counter&quot;</span>)
+        .<span class="hljs-keyword">await</span>?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">client</span> = <span class="hljs-title function_ invoke__">CounterRef</span>(raw);
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">requests</span> = <span class="hljs-title function_ invoke__">CounterRequests</span>(client.<span class="hljs-title function_ invoke__">clone</span>(), WaitPolicy::<span class="hljs-title function_ invoke__">Within</span>(Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">2</span>)));
+    <span class="hljs-keyword">for</span> <span class="hljs-variable">n</span> <span class="hljs-keyword">in</span> [<span class="hljs-number">2</span>, <span class="hljs-number">3</span>] {
+        client.<span class="hljs-title function_ invoke__">add</span>(n).<span class="hljs-keyword">await</span>?;
+        <span class="hljs-built_in">println!</span>(<span class="hljs-string">&quot;{}&quot;</span>, requests.<span class="hljs-title function_ invoke__">read</span>().<span class="hljs-keyword">await</span>?);
+    }
+    client.<span class="hljs-number">0</span>.<span class="hljs-title function_ invoke__">stop</span>().<span class="hljs-keyword">await</span>?;
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}
+
+<span class="hljs-meta">#[tokio::main]</span>
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;()&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">system</span> = <span class="hljs-title function_ invoke__">start_thread</span>(<span class="hljs-built_in">Default</span>::<span class="hljs-title function_ invoke__">default</span>())?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">result</span> = <span class="hljs-title function_ invoke__">count</span>(&amp;system).<span class="hljs-keyword">await</span>;
+    <span class="hljs-title function_ invoke__">close_thread</span>(&amp;system).<span class="hljs-keyword">await</span>?;
+    result
+}</code></pre></div><h2>运行与预期</h2>
+<div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>cargo run --manifest-path first-counter/Cargo.toml</code></pre></div><p>依次输出 <code>2</code> 和 <code>5</code>。<code>CounterManaged</code> 把业务状态交给引擎，<code>CounterRequests</code> 只改变请求等待策略。Read 必须等 Add 处理后才能观察新值。计数器停止和宿主关闭是两次独立操作。测试中把 <code>pre_start</code> 改为返回错误，用就绪凭证确认失败，在初始化成功前不要对外公布地址。</p>
+<h2>迁移现有 Actor</h2>
+<p>已有 <code>Message</code> 与 <code>TypedReceive</code> 的实现可以沿用原协议。为每条消息声明其关联结果，使用 <code>ref_for</code> 缩小可发送的类型集合。已有动态接收器继续通过 <code>ActorRefExt::ask</code> 和 <code>tell</code> 调用，运行时需额外处理类型不符。仅确实需要动态接线时才转换成擦除引用，转换后复核请求期限。</p>
+<p><a href="../docs/COUNTER-OPTIONS.md">手工与派生版本</a> · <a href="../docs/ACTOR-METHODS.md">方法宏限制</a> · <a href="../crates/parrot/examples/api_showcase.rs">完整 API 示例</a></p>
+</template>
+<template id="page-lifecycle" data-title="生命周期与请求诊断" data-group="API 使用指南" data-source="api/lifecycle.md"><h1>生命周期与请求诊断</h1>
+<p><strong>稳定入口</strong> 覆盖 <code>parrot_api::stable</code> 的生命周期、请求和错误类型。自定义引擎、线程隔离和监督实现需要单独验证。创建、就绪、停止与清理分开观察。</p>
+<h2>启动与退出</h2>
+<ol>
+<li>单一 Thread 系统由 <code>start_thread</code> 创建，并由创建方 <code>close_thread</code>。需要托管引擎时选 <code>start_managed</code>，需要手工装配时选 <code>empty_facade</code>，两者均通过 <code>close_facade</code> 关闭。</li>
+<li>对支持就绪收据的类型化创建入口，保存 <code>StartupReceipt</code>，核对 <code>same_creation</code> 后使用 <code>wait_until</code>。等待过期仍须检查是否已启动。初始化失败不要发布引用。</li>
+<li>单个实例异常选择 OneForOne。需要同组重建时先确认共享依赖能同时恢复，再考虑 OneForAll。DeathWatch 用于观察指定实例的终止，不能代替业务确认。</li>
+<li>退出先停止上游接纳，处理完已确认工作，再请求 <code>stop</code>。检查 <code>retirement_status</code>，按上限等待 <code>wait_retirement_until</code>，最后关闭拥有的系统。</li>
+</ol>
+<h2>诊断一次请求</h2>
+<p>下面的片段假定 <code>client</code> 是已有的 TypedActorRef，<code>message</code> 是它接收的消息。将父期限穿过多次调用时复用同一份 deadline。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot::stable::prelude::{ExecutionOutcome, RequestDeadline};
+<span class="hljs-keyword">use</span> std::time::Duration;
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">limit</span> = RequestDeadline::<span class="hljs-title function_ invoke__">after</span>(Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">2</span>));
+<span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Err</span>(err) = client.<span class="hljs-title function_ invoke__">ask_diagnosed</span>(message, limit.<span class="hljs-title function_ invoke__">wait_policy</span>()).<span class="hljs-keyword">await</span> {
+    <span class="hljs-built_in">eprintln!</span>(<span class="hljs-string">&quot;{:?} {:?}&quot;</span>, err.<span class="hljs-title function_ invoke__">stage</span>(), err.<span class="hljs-title function_ invoke__">kind</span>());
+    <span class="hljs-keyword">match</span> err.<span class="hljs-title function_ invoke__">outcome</span>() {
+        ExecutionOutcome::NotAdmitted =&gt; <span class="hljs-built_in">eprintln!</span>(<span class="hljs-string">&quot;未接纳，检查容量和剩余期限&quot;</span>),
+        ExecutionOutcome::Unknown =&gt; <span class="hljs-built_in">eprintln!</span>(<span class="hljs-string">&quot;按原操作号对账&quot;</span>),
+    }
+}</code></pre></div><p><code>WaitPolicy::Within</code> 在调用时创建相对等待。<code>Until</code> 使用绝对单调时刻。<code>Inherit</code> 继承默认设置。显式 <code>Unbounded</code> 会取消等待上限。业务重试应同时受总期限、每次上限、退避与 <code>ReplaySafety</code> 约束。</p>
+<h2>引擎与示例</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>可执行源码</th>
+<th>观察点</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>线程亲和</td>
+<td><a href="../crates/parrot/examples/local_runtime.rs">local_runtime</a></td>
+<td>本地状态和引用跨线程限制</td>
+</tr>
+<tr>
+<td>Actix</td>
+<td><a href="../crates/parrot/examples/actix_basic.rs">actix_basic</a></td>
+<td>执行上下文与关闭</td>
+</tr>
+<tr>
+<td>子级失败</td>
+<td><a href="../crates/parrot/examples/typed_supervision.rs">typed_supervision</a></td>
+<td>重启策略与旧引用</td>
+</tr>
+<tr>
+<td>实例终止</td>
+<td><a href="../crates/parrot/examples/typed_death_watch.rs">typed_death_watch</a></td>
+<td>目标身份、通知次数</td>
+</tr>
+<tr>
+<td>超时</td>
+<td><a href="../crates/parrot/examples/operation_timeouts.rs">operation_timeouts</a></td>
+<td>业务结果与等待超时的区别</td>
+</tr>
+</tbody></table></div>
+<p>从仓库根目录执行 <code>cargo run --locked -p parrot-actor --example typed_supervision</code>。其余示例替换末尾名字。</p>
+</template>
+<template id="page-host" data-title="配置、装配与插件" data-group="API 使用指南" data-source="api/host.md"><h1>配置、装配与插件</h1>
+<p><strong>锁版可用</strong> 的配置和清单解析适合放在服务启动阶段。动态加载和多节点部署按目标平台验收。</p>
+<h2>读取运行参数</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_config::ParrotConfig;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">settings</span> = ParrotConfig::<span class="hljs-title function_ invoke__">builder</span>()
+    .<span class="hljs-title function_ invoke__">load_default_locations</span>()?
+    .<span class="hljs-title function_ invoke__">thread_shared_pool_size</span>(<span class="hljs-number">8</span>)
+    .<span class="hljs-title function_ invoke__">build</span>()?;</code></pre></div><p>显式覆盖优先于文件，未配置的项才使用默认值。<code>PARROT_CONFIG</code> 明确指定的文件缺失时停止启动。默认位置没有文件时可以沿用默认配置。先处理 <code>ConfigError</code>，再将解析结果交给对应引擎。不要把分片策略的 Scheme 输入误用于整个 TOML 配置文件。</p>
+<h2>从清单生成部署计划</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_app::{AppManifest, plan_with_limits};
+<span class="hljs-keyword">let</span> <span class="hljs-variable">app</span> = AppManifest::<span class="hljs-title function_ invoke__">from_file_with_limits</span>(path, &amp;limits)?;
+app.<span class="hljs-title function_ invoke__">validate_or_err</span>()?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">plan</span> = <span class="hljs-title function_ invoke__">plan_with_limits</span>(&amp;app, topology, &amp;limits)?;</code></pre></div><p>这里 <code>path</code> 是 <code>&amp;Path</code>，<code>topology</code> 实现 <code>TopologyView</code>，<code>limits</code> 是 <code>ApplicationLimits</code>。解析、校验、规划、运行是四个步骤。使用 <code>app.component(name)</code> 查找组件。先校验依赖、接线和目标，再交宿主创建。规划成功不会启动进程。部分启动失败时按实际已创建实例反向清理。</p>
+<h2>插件边界</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>类型</th>
+<th>所需包和开关</th>
+<th>验收</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>原生服务</td>
+<td>parrot-app 的 host</td>
+<td><a href="../crates/parrot-app/examples/native_services.rs">native_services</a> 核对绑定与销毁</td>
+</tr>
+<tr>
+<td>动态库</td>
+<td>parrot-abi、dylib</td>
+<td><a href="../crates/parrot-app/examples/dylib_manifest.rs">dylib_manifest</a> 验证 ABI 版本、制品信任、排空后卸载</td>
+</tr>
+<tr>
+<td>Wasm</td>
+<td>parrot-wasm 的 runtime、宿主 wasm</td>
+<td><a href="../crates/parrot-app/examples/wasm_manifest.rs">wasm_manifest</a> 检查导入、资源限额、异常恢复与句柄释放</td>
+</tr>
+<tr>
+<td>Scheme</td>
+<td>宿主 scheme</td>
+<td>注册原生能力和可调用入口，逐个验证权限与超时</td>
+</tr>
+</tbody></table></div>
+<p>生命周期钩子失败也要完成资源释放。不要跨实例缓存原生指针或 Wasm 句柄。用 <a href="../crates/parrot-app/examples/record_replay.rs">record_replay</a> 验证录制与回放，外部副作用必须在回放边界隔离。</p>
+</template>
+<template id="page-remote" data-title="远程 Actor 与 Wire" data-group="API 使用指南" data-source="api/remote.md"><h1>远程 Actor 与 Wire</h1>
+<p><strong>实验 / 慎用</strong> 的范围包括网络配置、证书轮换与跨语言取消。固定 type key、请求和回复类型之后，再接入真实节点。</p>
+<h2>连接与寻址</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_remote::{RemoteActorSystem, RemoteConfig, NodeAddr};
+<span class="hljs-keyword">let</span> <span class="hljs-variable">cfg</span> = RemoteConfig::<span class="hljs-title function_ invoke__">tcp</span>(<span class="hljs-string">&quot;source.test&quot;</span>, <span class="hljs-title function_ invoke__">Some</span>(bind))
+    .<span class="hljs-title function_ invoke__">with_mtls</span>(credentials, <span class="hljs-type">Vec</span>::&lt;<span class="hljs-type">String</span>&gt;::<span class="hljs-title function_ invoke__">new</span>());
+<span class="hljs-keyword">let</span> <span class="hljs-variable">source</span> = RemoteActorSystem::<span class="hljs-title function_ invoke__">new</span>(cfg, lookup)?;
+source.<span class="hljs-title function_ invoke__">start</span>().<span class="hljs-keyword">await</span>?;
+source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr::<span class="hljs-title function_ invoke__">tcp</span>(<span class="hljs-string">&quot;target.test&quot;</span>, addr)).<span class="hljs-keyword">await</span>?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">remote</span> = source.<span class="hljs-title function_ invoke__">remote_ref</span>(<span class="hljs-string">&quot;parrot://target.test/target&quot;</span>)?;</code></pre></div><p><code>bind</code> 和 <code>addr</code> 是 SocketAddr，<code>credentials</code> 为节点 TLS 配置。<code>lookup</code> 是实现 <code>LocalLookup</code> 的 Arc，将本地路径解析为可接受消息的 Actor 引用。证书与节点身份必须匹配。示例展示成功路径，启动后的所有退出路径都要调用 <code>source.shutdown().await</code>。开发网络的免认证配置不要用于生产。</p>
+<h2>消息选择</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>目标</th>
+<th>入口</th>
+<th>失败处理</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>请求计算值</td>
+<td>ActorRefExt::ask 或显式超时调用</td>
+<td>校验返回类型。超时后按操作号查结果</td>
+</tr>
+<tr>
+<td>只要求接纳</td>
+<td>tell</td>
+<td>接纳后处理失败需独立事件或业务通知</td>
+</tr>
+<tr>
+<td>要求远端确认</td>
+<td>RemoteActorRef::deliver_with_ack</td>
+<td>明确确认点，确认丢失不等于业务失败</td>
+</tr>
+<tr>
+<td>有序大结果</td>
+<td><a href="#adapters">增量流适配</a></td>
+<td>按块预算处理，追踪连续已消费序号</td>
+</tr>
+</tbody></table></div>
+<p>Wire 1.0 的帧版本、路由和业务消息版本各自演进。<code>Frame::try_route_hint</code> 对过长输入返回错误。两端用相同编码、type key 和固定向量测试。连接恢复后重新核验对端能力与授权。按 <a href="../docs/WIRE_INTEROP_CONTRACT.md">Wire 契约</a> 检查方向、帧长和协议限制。</p>
+<h2>实际验证</h2>
+<div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>cargo <span class="hljs-built_in">test</span> --locked -p parrot-orchestration-parrot-adapter --features remote --<span class="hljs-built_in">test</span> remote</code></pre></div><p><a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs">远程测试</a> 展示内存、TCP、QUIC 和临时 CA 下的 mTLS 流程。临时证书用例无法证明目标环境 CA 管理与轮换策略。</p>
+</template>
+<template id="page-sharding" data-title="分片、目录与写权" data-group="API 使用指南" data-source="api/sharding.md"><h1>分片、目录与写权</h1>
+<p><strong>锁版可用</strong> 的入口是 <code>ShardHostPolicy</code> 的安装校验。生产迁移和故障接管需要宿主、Directory 与外部存储一起验证。</p>
+<h2>首选 Scheme 配置</h2>
+<p>打开 <code>parrot-node/scheme</code>。已有 <code>ShardConfig</code>、<code>ShardFactory</code> 与运行中的 <code>RunningNode</code> 时，按以下顺序安装。</p>
+<div class="listing"><div>scheme<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-comment">;; Evaluate at startup with ShardHostPolicy::from_scheme.</span>
+(<span class="hljs-name"><span class="hljs-built_in">let</span></span> ((<span class="hljs-name">capacity</span> <span class="hljs-number">1024</span>) (<span class="hljs-name">workers</span> <span class="hljs-number">128</span>))
+  (<span class="hljs-name"><span class="hljs-built_in">list</span></span> (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;max-members</span> <span class="hljs-number">32</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;vnodes-per-member</span> <span class="hljs-number">256</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;workers-per-supervisor</span> workers)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;max-supervisors</span> (<span class="hljs-name">div</span> capacity workers))
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;authority-parallelism</span> <span class="hljs-number">8</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;observation-interval-ms</span> <span class="hljs-number">500</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;probe-dial-timeout-ms</span> <span class="hljs-number">500</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;probe-parallelism</span> <span class="hljs-number">4</span>)
+        (<span class="hljs-name"><span class="hljs-built_in">cons</span></span> <span class="hljs-symbol">&#x27;probe-failure-threshold</span> <span class="hljs-number">3</span>)))
+</code></pre></div><div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_node::sharding::ShardHostPolicy;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">policy</span> = ShardHostPolicy::<span class="hljs-title function_ invoke__">from_scheme</span>(text, &amp;config)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">router</span> = node.<span class="hljs-title function_ invoke__">install_shards_with_policy</span>(config, factory, policy).<span class="hljs-keyword">await</span>?;
+<span class="hljs-built_in">assert_eq!</span>(router.<span class="hljs-title function_ invoke__">host_policy</span>(), policy);
+<span class="hljs-keyword">let</span> <span class="hljs-variable">path</span> = router.<span class="hljs-title function_ invoke__">path</span>(<span class="hljs-string">&quot;item-42&quot;</span>)?;</code></pre></div><p>只读关联表用 <code>from_sexp</code>，宿主已有 Datum 用 <code>from_scheme_datum</code>。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 <code>validate(&amp;config)</code>。静态配置见 <a href="../crates/parrot-node/examples/shard-policy.sexp">shard-policy.sexp</a>。未知字段、归一化重名和无效范围都应在安装前失败。</p>
+<h2>容量核对</h2>
+<p><code>max_entities</code> 默认 1024，<code>max_inflight</code> 默认 256，各自范围 1 至 4096。<code>max_members</code> 上限 64。示例允许 8 组，每组 128 个 worker，最多覆盖 1024 个实体。<code>vnodes_per_member</code> 调整哈希环采样密度，不能拿来配置业务分区数量。更改哈希设置前排空整族并保持所有宿主一致。</p>
+<h2>操作与恢复</h2>
+<p>成员变化通过 <code>update_members</code>，单键退役通过 <code>passivate</code>，宿主退出时 <code>close</code>。旧资源释放后仍可能占用目录记录。检查剩余资源槽、快照字节和迁移期间新旧键的并集。读取所有权后在受保护写事务中复核票据，失败则停止旧代写入。</p>
+<p><a href="../crates/parrot-node/examples/sharded_register.rs">分片寄存器</a> · <a href="../crates/parrot-remote/examples/directory_read.rs">目录读</a> · <a href="../crates/parrot-remote/examples/durable_directory.rs">持久目录</a> · <a href="../deploy/postgres-shards/001_fence.sql">围栏 SQL</a></p>
+</template>
+<template id="page-graph" data-title="图定义与内存执行" data-group="API 使用指南" data-source="api/graph.md"><h1>图定义与内存执行</h1>
+<p><strong>锁版可用</strong> 的核心是 <code>parrot-orchestration-core</code> 的图和值模型，以及 <code>parrot-orchestration-runtime</code> 的节点契约。只运行这个例子无需安装分布式宿主。</p>
+<h2>完整示例</h2>
+<div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>cargo run --locked -p parrot-orchestration-runtime --example normalize</code></pre></div><p>该例直接取自 <a href="../crates/parrot-orchestration/parrot-orchestration-runtime/examples/normalize.rs">normalize.rs</a>。<code>tokio_orchestration</code> 是工作区为 Tokio 配置的依赖别名。外部工程使用自己的 Tokio 依赖名。程序用断言检查结果，无标准输出也可成功。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_core::{
+    ExecutionPolicies, ExecutionProfile, FlowDefinition, NodeSpec, OrchestrationValue,
+    SchemaDescriptor,
+};
+<span class="hljs-keyword">use</span> parrot_orchestration_runtime::{InlineRuntime, MemoryNode, NodeRegistry};
+<span class="hljs-keyword">use</span> std::collections::BTreeMap;
+<span class="hljs-keyword">use</span> std::sync::Arc;
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">main</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt; {
+    tokio_orchestration::runtime::Builder::<span class="hljs-title function_ invoke__">new_current_thread</span>()
+        .<span class="hljs-title function_ invoke__">enable_time</span>()
+        .<span class="hljs-title function_ invoke__">build</span>()?
+        .<span class="hljs-title function_ invoke__">block_on</span>(<span class="hljs-title function_ invoke__">normalize</span>())
+}
+
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">normalize</span>() <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;(), <span class="hljs-type">Box</span>&lt;<span class="hljs-keyword">dyn</span> std::error::Error&gt;&gt; {
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">flow</span> = FlowDefinition {
+        id: <span class="hljs-string">&quot;normalize&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+        version: <span class="hljs-number">1</span>,
+        input_schema: SchemaDescriptor::<span class="hljs-title function_ invoke__">any</span>(<span class="hljs-string">&quot;input&quot;</span>)?,
+        state_schema: SchemaDescriptor::<span class="hljs-title function_ invoke__">any</span>(<span class="hljs-string">&quot;state&quot;</span>)?,
+        output_schema: SchemaDescriptor::<span class="hljs-title function_ invoke__">any</span>(<span class="hljs-string">&quot;output&quot;</span>)?,
+        nodes: <span class="hljs-built_in">vec!</span>[NodeSpec {
+            id: <span class="hljs-string">&quot;normalize&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+            kind: <span class="hljs-string">&quot;memory.normalize&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+            version: <span class="hljs-string">&quot;1&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+            input_schema: SchemaDescriptor::<span class="hljs-title function_ invoke__">any</span>(<span class="hljs-string">&quot;node-input&quot;</span>)?,
+            output_schema: SchemaDescriptor::<span class="hljs-title function_ invoke__">any</span>(<span class="hljs-string">&quot;node-output&quot;</span>)?,
+            config: OrchestrationValue::Null,
+            execution: ExecutionProfile::Inline,
+            timeout_ms: <span class="hljs-literal">None</span>,
+            max_attempts: <span class="hljs-number">1</span>,
+            required_capabilities: <span class="hljs-built_in">Default</span>::<span class="hljs-title function_ invoke__">default</span>(),
+            metadata: BTreeMap::<span class="hljs-title function_ invoke__">new</span>(),
+        }],
+        transitions: <span class="hljs-built_in">vec!</span>[],
+        policies: ExecutionPolicies::<span class="hljs-title function_ invoke__">default</span>(),
+    };
+
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">registry</span> = NodeRegistry::<span class="hljs-title function_ invoke__">default</span>().<span class="hljs-title function_ invoke__">with_executor</span>(
+        <span class="hljs-string">&quot;memory.normalize&quot;</span>,
+        Arc::<span class="hljs-title function_ invoke__">new</span>(MemoryNode::<span class="hljs-title function_ invoke__">new</span>(|context| <span class="hljs-keyword">match</span> context.input {
+            OrchestrationValue::<span class="hljs-title function_ invoke__">Text</span>(value) =&gt; <span class="hljs-title function_ invoke__">Ok</span>(OrchestrationValue::<span class="hljs-title function_ invoke__">text</span>(value.<span class="hljs-title function_ invoke__">trim</span>())),
+            value =&gt; <span class="hljs-title function_ invoke__">Ok</span>(value),
+        })),
+    );
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">runtime</span> = InlineRuntime::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-string">&quot;demo&quot;</span>, <span class="hljs-string">&quot;inline&quot;</span>, flow, registry)?;
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">result</span> = runtime
+        .<span class="hljs-title function_ invoke__">run</span>(<span class="hljs-string">&quot;normalize-1&quot;</span>, OrchestrationValue::<span class="hljs-title function_ invoke__">text</span>(<span class="hljs-string">&quot; hello &quot;</span>))
+        .<span class="hljs-keyword">await</span>?;
+    <span class="hljs-built_in">assert_eq!</span>(result.output, OrchestrationValue::<span class="hljs-title function_ invoke__">text</span>(<span class="hljs-string">&quot;hello&quot;</span>));
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}
+</code></pre></div><h2>设计输入输出</h2>
+<p>给 FlowDefinition 固定 id 和版本。流程输入、状态、输出分别使用独立 Schema。示例用 <code>SchemaDescriptor::any</code> 接受任意值，生产时应通过 <code>SchemaRegistry</code> 注册带版本的定义。原生 Scheme Schema 走<a href="#scheme">宿主编译入口</a>，JSON Schema 仅使用已支持子集。校验器不认识的关键字应在注册时处理。</p>
+<p><code>OrchestrationValue</code> 能表达文本、二进制、列表、映射与媒体。媒体声明类型，选择一种数据来源。大对象用 <code>MediaReference</code>，消费端重新检查授权。<code>validate</code> 检查深度、节点数、编码大小和数值有效性。不要把非有限浮点数投影成空值。</p>
+<h2>注册与执行</h2>
+<p><code>NodeSpec.id</code> 标识图中的位置，<code>kind</code> 对应注册表键，<code>version</code> 固定该节点定义。轻量同步转换使用 MemoryNode。异步服务实现 NodeExecutor，读取 NodeContext 中的租户、应用、输入、预算和追踪信息。只返回必要的状态增量。网络写入要提供稳定操作号和恢复方案。</p>
+<p><code>TransitionSpec</code> 和 <code>TransitionCondition</code> 描述边。并行合并使用 JoinPolicy，循环显式限制次数。声明 SideEffectClass 和 NodeRetryPolicy，避免把非幂等写入交给通用重试。ExecutionProfile 指定执行位置，ExecutionDispatcher 负责分派。条件分支、Join、暂停和恢复的组合见 <a href="../crates/parrot-orchestration/parrot-orchestration-runtime/examples/orchestration_showcase.rs">showcase</a>。</p>
+<h2>状态与事件</h2>
+<p><code>RunRequest</code> 发起运行，<code>RunCommand</code> 控制生命周期。读取 <code>RunResult</code> 的状态后再使用输出。区分取消、可恢复等待和需要对账的未知结果。EventBus 面向订阅，持久回放应使用有游标的 EventStore。不要把运行时内部检查点当业务 DTO。</p>
+</template>
+<template id="page-adapters" data-title="Actor 节点与 AgentActivity" data-group="API 使用指南" data-source="api/adapters.md"><h1>Actor 节点与 AgentActivity</h1>
+<p><strong>实验 / 慎用</strong>。在应用装配层把具体适配器注册成 NodeExecutor。业务只传业务请求、预算和操作号，统一返回结果或待确认状态。</p>
+<h2>共享 Actor 实例</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_parrot_adapter::ActorRuntimeRegistry;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">systems</span> = ActorRuntimeRegistry::<span class="hljs-title function_ invoke__">default</span>();
+<span class="hljs-keyword">let</span> <span class="hljs-variable">host</span> = systems.<span class="hljs-title function_ invoke__">register_shared</span>(<span class="hljs-string">&quot;shared&quot;</span>, system.<span class="hljs-title function_ invoke__">clone</span>(), <span class="hljs-number">32</span>)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">node</span> = host.<span class="hljs-title function_ invoke__">bind</span>(<span class="hljs-string">&quot;tenant&quot;</span>, <span class="hljs-string">&quot;app&quot;</span>, <span class="hljs-string">&quot;price.lookup&quot;</span>, <span class="hljs-string">&quot;/price&quot;</span>)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">profile</span> = host.<span class="hljs-title function_ invoke__">profile</span>();</code></pre></div><p><code>system</code> 是已运行的 Arc&lt;ThreadActorSystem&gt;。将 node 注册到 <code>price.lookup</code>，NodeSpec.execution 采用 profile。绑定时校验实际路径，执行时需匹配租户、应用、节点与执行配置。另建实例用 <code>dedicated</code>，指定归属、系统配置和并发上限。停止登记的共享运行时只应影响其管理的任务。</p>
+<h2>调用方式与证据</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>需要</th>
+<th>调用</th>
+<th>结果处理</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>请求业务结果</td>
+<td><code>ActorNodeAdapter::new(actor)</code></td>
+<td>ActorNodeRequest 输入，ActorNodeResponse 输出</td>
+</tr>
+<tr>
+<td>无业务返回值</td>
+<td><code>with_tell</code></td>
+<td>按接纳或回执语义处理。需要完成凭据时显式装配 DeliveryReceiptProvider</td>
+</tr>
+<tr>
+<td>远端确认</td>
+<td><code>remote_tell</code>，开启 remote</td>
+<td>核对操作号。失联、回执丢失、状态不确定都需要对账</td>
+</tr>
+<tr>
+<td>聚合结果</td>
+<td><code>with_stream</code></td>
+<td>一次取回响应；大结果优先改用增量拉取</td>
+</tr>
+<tr>
+<td>增量与背压</td>
+<td><code>with_incremental_stream</code> 加 ChannelStreamSink</td>
+<td>使用有界队列。消费者慢时暂停后续拉取，核对序号与终帧</td>
+</tr>
+<tr>
+<td>需要重启恢复</td>
+<td><code>with_durable_tell</code> 或 <code>with_durable_stream</code></td>
+<td>明确 journal 作用域和消费身份，检查回执和游标后再续做</td>
+</tr>
+</tbody></table></div>
+<p>父剩余预算、绝对期限、节点限制和 <code>with_timeout</code> 取最短。<code>ActorCancelRequest</code> 的旧通知只能请求协作停止。即使调用 Future 被丢弃也需保留未决操作，切勿据此重试收费动作。</p>
+<h2>Agent 子运行</h2>
+<p><code>AgentActivity::new(Arc&lt;GraphRunner&gt;)</code> 连接图与模型运行器。按部署注入 <code>with_child_run_store</code>、<code>with_journal</code> 和 <code>with_media_store</code>，用 <code>with_media_uri_policy</code> 限定来源。对同一运行的多个步骤使用 <code>inspect_step</code>、<code>pause_step</code>、<code>resume_step</code>、<code>cancel_step</code>，避免控制其他子运行。恢复时 <code>reconcile_child</code> 对齐子状态、费用与外部效果，再决定父步骤结果。</p>
+<p><a href="../integration/parrot-actor-orchestration/README.md">Actor 独立消费者</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs">Agent 适配器</a></p>
+</template>
+<template id="page-durable" data-title="持久化、领取与对账" data-group="API 使用指南" data-source="api/durable.md"><h1>持久化、领取与对账</h1>
+<p><strong>锁版可用</strong> 的扩展点包括 Runtime 中的存储 trait。具体文件、PostgreSQL 和服务协议按部署环境隔离。使用前检查目标实现是否真正支持所需方法，继承默认实现可能返回不支持。</p>
+<h2>按事务选择接口</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>契约</th>
+<th>调用顺序</th>
+<th>冲突或中断</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>CheckpointStore</td>
+<td>load → compare_and_set，带租约使用 compare_and_set_fenced</td>
+<td>冲突后重新读版本和分支，不用 save 强行覆盖</td>
+</tr>
+<tr>
+<td>AtomicDurableStore</td>
+<td>commit 或 commit_with_validity</td>
+<td>只有同一后端的事务能力才能证明同时提交</td>
+</tr>
+<tr>
+<td>EventStore</td>
+<td>append_batch_if → read_from</td>
+<td>用返回游标续读，持久消费成功后再推进</td>
+</tr>
+<tr>
+<td>IdempotencyStore 与 LeaseStore</td>
+<td>固定命名空间与操作键，取得当前领取权</td>
+<td>旧持有者迟到须拒绝。过期不证明外部调用没有执行</td>
+</tr>
+<tr>
+<td>OutboxStore</td>
+<td>enqueue → pending → ack_for_tenant 或 nack_for_tenant</td>
+<td>发布成功但未确认时由接收端去重或查账</td>
+</tr>
+</tbody></table></div>
+<h2>计时器消费</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">claims</span> = timers.<span class="hljs-title function_ invoke__">claim_due</span>(now_ms, owner.<span class="hljs-title function_ invoke__">to_owned</span>(), ttl_ms).<span class="hljs-keyword">await</span>?;
+<span class="hljs-keyword">for</span> <span class="hljs-variable">claim</span> <span class="hljs-keyword">in</span> claims {
+    <span class="hljs-keyword">match</span> <span class="hljs-title function_ invoke__">wake_and_persist</span>(&amp;claim).<span class="hljs-keyword">await</span> {
+        <span class="hljs-title function_ invoke__">Ok</span>(()) =&gt; timers.<span class="hljs-title function_ invoke__">ack</span>(&amp;claim).<span class="hljs-keyword">await</span>?,
+        <span class="hljs-title function_ invoke__">Err</span>(_) =&gt; timers.<span class="hljs-title function_ invoke__">nack</span>(&amp;claim, retry_at_ms).<span class="hljs-keyword">await</span>?,
+    }
+}</code></pre></div><p><code>timers</code> 实现 TimerStore。<code>wake_and_persist</code> 是应用实现的幂等唤醒函数，失败分支假定可以安全重试。先写入等待状态和唤醒凭证，再确认领取。遇到未知外部效果时先持久登记未决，避免再次发起相同副作用。不要继续用已弃用的 <code>due</code>。</p>
+<h2>从参考实现到部署</h2>
+<p>单写者示例可用 FileCheckpointStore、FileEventStore、FileTimerStore 或 FileAtomicDurableStore。锁文件和内部记录格式不属于应用接口。跨机部署使用满足所需原子性和隔离级别的后端。PostgreSQL 特性、迁移和租约要在独立数据库上验证。先模拟写入后丢回复，再测试旧领取者迟到、跨租户同名操作、重复定时与中途重启。</p>
+<p><a href="../crates/parrot-orchestration/parrot-orchestration-durable/src/lib.rs">存储实现</a> · <a href="../integration/parrot-durable-service-orchestration/README.md">服务独立消费者</a> · <a href="../docs/PARROT_ORCHESTRATION_PRODUCTION_HARDENING_DESIGN.md">持久化加固设计</a></p>
+</template>
+<template id="page-workflow" data-title="Workflow 与等待恢复" data-group="API 使用指南" data-source="api/workflow.md"><h1>Workflow 与等待恢复</h1>
+<p><strong>锁版可用</strong> 的是领域定义和基础进程内执行。跨机调度、迁移和外部补偿按实验路径管理。以申请审批为例，申请受理后等待审核，通过后触发子流程，拒绝或失败时释放已占资源。</p>
+<h2>从定义到运行</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_workflow_runtime::WorkflowRuntime;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">flow</span> = definition.<span class="hljs-title function_ invoke__">lower</span>()?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">runtime</span> = WorkflowRuntime::<span class="hljs-title function_ invoke__">new</span>(definition, registry)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">result</span> = runtime.<span class="hljs-title function_ invoke__">run</span>(<span class="hljs-string">&quot;request-017&quot;</span>, input).<span class="hljs-keyword">await</span>?;</code></pre></div><p><code>definition</code> 是 WorkflowDefinition。<code>lower</code> 可单独检查生成图，构造运行时时由实现处理展开。<code>registry</code> 要有活动执行器以及相应的计时、事件、人工任务和子流程支持。按场景选择 <code>workflow_registry_with_timer_store</code>、<code>workflow_registry_with_durable_stores</code> 等入口。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>定义</th>
+<th>实现责任</th>
+<th>恢复要点</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>ActivitySpec</td>
+<td>调用注册的工作处理器</td>
+<td>持久保存操作号，重试前核对幂等性</td>
+</tr>
+<tr>
+<td>TimerSpec</td>
+<td>交 TimerStore 调度</td>
+<td>绑定原运行与步骤，重复到期只推进一次</td>
+</tr>
+<tr>
+<td>WaitEventSpec</td>
+<td>ExternalEventInbox 按租户、类型和关联键领取</td>
+<td>保存消费结果后确认，失败释放或对账</td>
+</tr>
+<tr>
+<td>HumanTaskSpec</td>
+<td>HumanTaskStore 保存任务与决定</td>
+<td>核对审批者、任务版本与最终状态</td>
+</tr>
+<tr>
+<td>SubflowSpec</td>
+<td>SubflowStore 关联父子运行</td>
+<td>检查完成命令所属运行，防止重复启动</td>
+</tr>
+<tr>
+<td>CompensationRegistration</td>
+<td>为成功动作登记逆操作</td>
+<td>正向结果未知先查账，记录补偿失败和重试进度</td>
+</tr>
+</tbody></table></div>
+<h2>持久运行</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">result</span> = runtime.<span class="hljs-title function_ invoke__">run_durable</span>(key, run_id, input, checkpoints, idempotency).<span class="hljs-keyword">await</span>?;</code></pre></div><p>相同业务请求复用 key 和 run_id。出现待确认结果后，由可信来源核实真实输出，再调用 <code>resolve_durable(key, run_id, operation_id, output, checkpoints, idempotency)</code>。不同部署版本之间先检查 WorkflowVersionRegistry 与 MigrationPlan。不要直接修改 ActivityNode、TimerNode 或 WaitEventNode 的内部状态来跳过等待。</p>
+<p><a href="../crates/parrot-workflow/parrot-workflow-core/src/lib.rs">领域定义</a> · <a href="../crates/parrot-workflow/parrot-workflow-runtime/src/lib.rs">执行入口</a> · <a href="../docs/PARROT_ORCHESTRATION_TUTORIAL.md">流程教程</a></p>
+</template>
+<template id="page-decision" data-title="Decision 规则与回放" data-group="API 使用指南" data-source="api/decision.md"><h1>Decision 规则与回放</h1>
+<p><strong>锁版可用</strong> 的范围是进程内确定性判断。给输入固定 Schema、策略版本、缺失值处理和冲突策略。用 <code>RuleSet</code> 表达规则集合，用 <code>DecisionTable</code> 与 <code>DecisionTableRow</code> 组织表格。规则由 <code>Predicate</code> 和结果构成。</p>
+<h2>先确定冲突策略</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_decision_core::ConflictStrategy;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">strategy</span> = ConflictStrategy::FirstMatch;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">result</span> = rules.<span class="hljs-title function_ invoke__">evaluate_with_budget</span>(&amp;input, strategy, <span class="hljs-number">512</span>, <span class="hljs-number">24</span>)?;</code></pre></div><p><code>rules</code> 是已校验的 RuleSet。最后两个入参分别限制谓词节点总数和深度，示例值需按规则规模调整。含外部 Schema 时走 <code>evaluate_registered</code>。频繁评估可用 <code>CompiledRuleSet::compile</code>。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>选择</th>
+<th>行为与测试</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>FirstMatch</td>
+<td>按声明顺序。故意把后一条优先级调高，仍应命中第一条满足条件的规则</td>
+</tr>
+<tr>
+<td>HighestPriority、MostSpecific</td>
+<td>比较优先级或特异性，补充相等边界测试</td>
+</tr>
+<tr>
+<td>ErrorOnTie、Collect</td>
+<td>前者需要处理并列错误，后者需要为收集结果定义输出 Schema</td>
+</tr>
+<tr>
+<td>DenyOverrides、PermitOverrides</td>
+<td>事先明确许可与拒绝结果的表达，测试冲突与无匹配</td>
+</tr>
+</tbody></table></div>
+<h2>解释与再现</h2>
+<p>保存规则版本、输入摘要、事实快照和解释。<code>record(&amp;input, strategy)</code> 生成 DecisionRecord，使用相同规则和 <code>replay(&amp;record, strategy)</code> 校验历史结果。正式切换前用 <code>diff</code>、<code>canonical_digest</code> 或含注册表的对应接口检查变化。缺失事实用 UnknownOutcome 保留原因，不能悄悄当作否定答案。</p>
+<p><strong>实验 / 慎用</strong> 涵盖外部事实、评分校准、概率采样、时序、灰度、实验分流和审计后端。影子评估只读。缓存键包含租户、策略和事实版本。概率回放还须保存分布与采样。要根据上一次状态决定下一步时交给 <a href="#fsm">FSM</a>。</p>
+<p><a href="../docs/PARROT_DECISION_ENGINE.md">决策组件清单</a> · <a href="../crates/parrot-decision/parrot-decision-core/src/lib.rs">规则实现</a> · <a href="../crates/parrot-decision/parrot-decision-runtime/src/lib.rs">运行适配</a></p>
+</template>
+<template id="page-fsm" data-title="FSM 独立状态机" data-group="API 使用指南" data-source="api/fsm.md"><h1>FSM 独立状态机</h1>
+<p><strong>锁版可用</strong> 的起点是 <code>parrot-fsm</code> 的确定性状态定义。单机状态机可以独立于 Decision 和编排使用。每个实例保留当前状态、时间和上下文，事件决定下一次转移。</p>
+<h2>运行订单示例</h2>
+<div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>cargo run --locked -p parrot-fsm --example deterministic_order
+cargo run --locked -p parrot-fsm --example probabilistic_multi_rv_risk</code></pre></div><p>从 <a href="../crates/parrot-fsm/parrot-fsm/examples/deterministic_order.rs">确定性订单源码</a> 提取的构建片段如下。<code>OrderState</code>、动作处理器和收尾构建见完整示例。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">builder</span> = StateMachine::builder::&lt;OrderState&gt;(<span class="hljs-string">&quot;order-flow&quot;</span>)
+    .<span class="hljs-title function_ invoke__">initial_state</span>(OrderState::Created)
+    .<span class="hljs-title function_ invoke__">state</span>(OrderState::Created)
+    .<span class="hljs-title function_ invoke__">timeout</span>(Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">1800</span>))
+    .<span class="hljs-title function_ invoke__">done</span>()
+    .<span class="hljs-title function_ invoke__">state</span>(OrderState::Paid)
+    .<span class="hljs-title function_ invoke__">done</span>()
+    .<span class="hljs-title function_ invoke__">transition</span>(OrderState::Created, OrderState::Paid)
+    .<span class="hljs-title function_ invoke__">id</span>(<span class="hljs-string">&quot;pay-order&quot;</span>)
+    .<span class="hljs-title function_ invoke__">on</span>(<span class="hljs-string">&quot;pay&quot;</span>)
+    .<span class="hljs-title function_ invoke__">guard</span>(Guard::<span class="hljs-title function_ invoke__">ctx_gt</span>(<span class="hljs-string">&quot;amount&quot;</span>, <span class="hljs-number">0</span>))
+    .<span class="hljs-title function_ invoke__">action</span>(<span class="hljs-string">&quot;charge_payment&quot;</span>)
+    .<span class="hljs-title function_ invoke__">done</span>();</code></pre></div><p>先为动作名绑定真实处理器。验证金额为零不会扣费，再验证合法支付、重复事件和超时。测试用 ManualClock 固定时间。概率模型另保存随机变量、抽样与定义版本，用<a href="../crates/parrot-fsm/parrot-fsm/examples/probabilistic_multi_rv_risk.rs">多变量示例</a>核对。</p>
+<h2>按需接入</h2>
+<p>Actor 投影由 parrot-fsm-actor 负责。图节点用 <code>FsmNode::new(backend)</code> 注入 <code>Arc&lt;dyn FsmBackend&gt;</code>。实现 execute、按需提供 reconcile 和时态查询。持久化场景需核对状态版本、转移回执与外部效果。对账前不要重放不可逆动作。<code>FsmRequest</code>、<code>DynEngineBackend</code>、文件布局和跨进程投影宜留在适配边界。</p>
+<p>Scheme 入口复用 <code>parrot-fsm-scheme</code> 的 SchemeFsmLoader、SchemeFsmHost 与处理器绑定。<a href="../integration/parrot-fsm-orchestration/README.md">进程内消费者</a> · <a href="../integration/parrot-fsm-process-orchestration/README.md">跨进程消费者</a></p>
+</template>
+<template id="page-agent" data-title="Agent、Provider 与 MCP" data-group="API 使用指南" data-source="api/agent.md"><h1>Agent、Provider 与 MCP</h1>
+<p><strong>锁版可用</strong> 的核心是 <code>parrot-agent-provider-api</code>。上层使用 Provider，注入原生供应商或企业网关。模型凭据、HTTP 客户端、供应商错误码与账务表留在具体实现中。</p>
+<h2>模型请求</h2>
+<p>先通过 <code>id</code> 和 <code>capabilities</code> 判断路由。ModelRequest 使用稳定 RequestId，文本、图像、语音、视频与文件按能力和大小准入。结构化输出和工具调用也须分别检查。单次应答走 <code>complete</code>，检查 ModelResponse、FinishReason 和 RunUsage。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_agent_provider_api::{ModelRequest, ModelResponse, Provider, ProviderError};
+
+<span class="hljs-keyword">async</span> <span class="hljs-keyword">fn</span> <span class="hljs-title function_">invoke</span>(p: &amp;<span class="hljs-keyword">dyn</span> Provider, input: ModelRequest)
+    <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;ModelResponse, ProviderError&gt;
+{
+    p.<span class="hljs-title function_ invoke__">complete</span>(input).<span class="hljs-keyword">await</span>
+}</code></pre></div><h2>增量输出与费用</h2>
+<p><code>stream</code> 的返回类型是 <code>Result&lt;Vec&lt;ProviderEvent&gt;, ProviderError&gt;</code>，拿到向量时这一批已经完成。逐块输出使用 <code>stream_into(request, tx)</code>。同时启动接收循环并限制 channel 容量，避免先等待生产者返回而无人排空。测试首帧早于最后一帧且消费者提前退出能被观察到。对端声明支持 streaming 仍须验实际实现。</p>
+<p>ProviderRouter 负责具体选择与用量。会话按 Session 与 Turn 隔离。GraphRunner 通过 <code>with_executor</code>、<code>with_events</code> 和 <code>with_journal</code> 装配，运行使用 <code>run</code>、<code>run_with_cancel</code> 或 <code>run_journal</code>。模型已接收请求但响应丢失时先核对 Provider 回执，保留费用预留。禁止直接将供应商原始响应或内部 Journal 作为业务存档格式。</p>
+<h2>MCP 工具</h2>
+<ol>
+<li>选择 MemoryTransport 做协议测试，再按部署选择 JsonRpcStdioTransport、StreamableHttpTransport 或 ActorMcpTransport。</li>
+<li>创建 McpSession，调用 <code>initialize</code>，核对 <code>capabilities</code> 后使用 <code>list_tools</code> 或 <code>discover_tools</code>。资源、提示分别通过 <code>list_resources</code>、<code>read_resource</code> 和 <code>get_prompt</code> 读取。</li>
+<li>完整收集工具参数、校验 Schema，检查审批和剩余预算。ToolRegistry 只暴露允许的工具。调用 <code>call_tool</code> 后持久记录结果和操作标识。</li>
+<li>长任务用 <code>get_task</code> 查询，<code>cancel_task</code> 后核实实际终态。重连重新检查能力。结束时 <code>close</code>，未确认的非幂等工具不能自动重试。</li>
+</ol>
+<p><strong>实验 / 慎用</strong> 包括真实供应商限额、跨机接管、并行工具、媒体读取和账务对账。MCP 提供工具与上下文，模型路由由 Provider 负责。</p>
+<p><a href="../crates/parrot-agent/parrot-agent/examples/scenario_matrix.rs">场景矩阵</a> · <a href="../integration/parrot-mcp-orchestration/README.md">MCP 消费者</a> · <a href="../crates/parrot-agent/parrot-agent-cli/Cargo.toml">CLI</a> · <a href="../docs/PARROT_AGENT_GUIDE.md">Agent 手册</a></p>
+</template>
+<template id="page-scheme" data-title="Scheme、Datum 与 Wire v2" data-group="API 使用指南" data-source="api/scheme.md"><h1>Scheme、Datum 与 Wire v2</h1>
+<p>以原生 Scheme 表达值和 Schema。<code>parrot-orchestration-scheme-api::wire</code> 提供 VM 无关帧，宿主和节点使用 <code>parrot-orchestration-scheme-adapter</code>。Wire v2 和 Actor 网络层 Wire 1.0 分别版本化。</p>
+<h2>编解码</h2>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_scheme_api::wire::{
+    SchemeHeader, SchemeWireEnvelope, WireError,
+};
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">frame</span>(header: SchemeHeader, payload: <span class="hljs-type">Vec</span>&lt;<span class="hljs-type">u8</span>&gt;, version: <span class="hljs-type">u64</span>)
+    <span class="hljs-punctuation">-&gt;</span> <span class="hljs-type">Result</span>&lt;SchemeWireEnvelope, WireError&gt;
+{
+    <span class="hljs-keyword">let</span> <span class="hljs-variable">bytes</span> = SchemeWireEnvelope::<span class="hljs-title function_ invoke__">new</span>(header, payload)?.<span class="hljs-title function_ invoke__">encode</span>()?;
+    SchemeWireEnvelope::<span class="hljs-title function_ invoke__">decode</span>(&amp;bytes, version)
+}</code></pre></div><p>encoding 使用 ENCODING。设置 request_id、租户、应用、消息类型、flow_version、追踪、能力和预算。对已有运行的控制消息提供 run_id。版本必须匹配且非零。MAX_HEADER 为 64 KiB，MAX_PAYLOAD 为 1 MiB 减 28 字节。摘要用于完整性检查，宿主仍要从认证上下文核对权限。头里没有独立 operation_id 和 event_id 字段，应用需在相应消息契约中保存这些标识。</p>
+<h2>双向接入</h2>
+<ul>
+<li>Rust 主控使用 <code>SchemeSchema::compile(id, version, source)</code> 编译定义，<code>SchemeNode::new(context, source_name, source)</code> 建立节点。长期驻留的执行器按租户复用模板，限制排队与执行时间。</li>
+<li>Scheme 主控通过 SchemeGraphHost 和 SchemeControl 暴露受权图操作。复用 <code>parrot_scheme</code> 的 Datum、HostReference、CapabilityRegistry 与 PendingToken。异步恢复要同时核对运行身份、令牌代次和宿主能力。</li>
+<li>C 调用者先核对 <code>parrot_orch_abi_version</code>，建立 host 和 run，按 create、start、observe、complete 或 cancel 操作。返回缓冲用 <code>parrot_orch_buffer_free</code>，先释放 run 再释放 host。具体指针与所有权按 <a href="../crates/parrot-orchestration/parrot-orchestration-scheme-ffi/src/lib.rs">FFI 实现</a> 核对。</li>
+</ul>
+<p><strong>不要新用</strong> compatibility 下的 SchemeDatum 和 InlineSchemeHost。JSON 只作显式投影。不要按请求创建 OS 线程与 Tokio Runtime。同步阻塞宿主需要隔离，协作式切片无法抢占任意阻塞操作。</p>
+<p><a href="../integration/parrot-scheme-rust-orchestration/README.md">独立消费者</a> · <a href="../interop/scheme/examples/README.md">原生示例</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs">帧实现</a></p>
+</template>
+<template id="page-interop" data-title="跨语言接入与诊断" data-group="API 使用指南" data-source="api/interop.md"><h1>跨语言接入与诊断</h1>
+<p>固定对端协议方向、type key、编码、帧长、超时和错误映射。先用同一组固定样本核对编解码，再启动两个独立进程。跨语言联通与宿主生命周期需要分别验收。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>入口</th>
+<th>首次接入</th>
+<th>需要单独验证</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><a href="../docs/JVM_CODEC_CONTRACT.md">JVM 与 Akka</a></td>
+<td>对照共享向量实现请求和回复，按需接网关</td>
+<td>JVM 制品版本、Actor 退出与重连后的路径</td>
+</tr>
+<tr>
+<td><a href="../interop/python/README.md">Python 与 Ray</a></td>
+<td>固定 Python 环境，先运行协议示例，再绑定任务执行器</td>
+<td>资源调度、进程回收、媒体引用与断线</td>
+</tr>
+<tr>
+<td><a href="../docs/ERLANG_NETWORKING.md">Erlang</a></td>
+<td>按支持方向协商连接和消息类型</td>
+<td>进程重启、超时与对端能力变化</td>
+</tr>
+<tr>
+<td><a href="../docs/CPP_LITE_CONTRACT.md">C++ Lite</a></td>
+<td>以轻量契约和 TLS 桥为界</td>
+<td>对象寿命、错误返回、缓冲和资源释放</td>
+</tr>
+<tr>
+<td><a href="../docs/TYPESCRIPT_LITE_CONTRACT.md">TypeScript Lite</a></td>
+<td>对照支持的帧、整数和二进制表示</td>
+<td>大整数精度、长度边界和不支持操作</td>
+</tr>
+<tr>
+<td><a href="#scheme">Scheme</a></td>
+<td>区分原生 Datum、网络 Wire 与编排 v2 封套</td>
+<td>编码、能力、令牌、宿主换代</td>
+</tr>
+</tbody></table></div>
+<h2>最小互通实验</h2>
+<p>从字符串、空列表、二进制和非 ASCII 键开始。用正常上限与超限各发一次，验证错误可解析。再让接收方在提交后断连，证明原操作号仍可查询。若对端缺少需要的取消或恢复能力，应在派发业务前拒绝。</p>
+<h2>排障顺序</h2>
+<p>先看连接和节点身份，再查协议协商和服务路径，最后看接纳、处理和回复事件。按 trace、run、step 和操作号关联，避免记录完整媒体、授权内容和私密文本。用 <a href="../docs/WIRE_TRACE_CONTEXT.md">Wire 追踪</a>、<a href="../docs/OBSERVABILITY.md">观测接口</a> 与 <a href="#05-wire-and-protocol">真实案例</a> 复核端到端路径。</p>
+</template>
+<template id="page-websearch" data-title="案例概览" data-group="WebSearch 案例" data-source="cases/websearch/README.md"><h1>Parrot 使用者指南：从第一个 Actor 到 Websearch</h1>
+<p>这套中文文档面向第一次接触 Parrot 的开发者。主线是仓库内真实的 <code>apps/websearch</code> 应用：先运行一个受控的小网站，再理解 Rust、Erlang、Python/Ray、Scala/Akka 如何通过 Parrot 组成搜索系统，最后学习持久化、重启、部署和扩展。</p>
+<p>文档依据当前源码编写，本次核对日期为 2026-11-19。本文档集的编写不代表这里列出的集成测试已经在你的机器执行通过。软件版本、依赖可用性、磁盘语义和网络条件仍需按章节验证。</p>
+<h2>阅读路线</h2>
+<ol>
+<li><a href="#01-getting-started">环境准备与第一次运行</a>：安装依赖、构建、运行本地实验、观察搜索、正常停止。</li>
+<li><a href="#02-parrot-concepts">Parrot 核心概念与第一个 Actor</a>：Actor、消息、引用、ask/tell、引擎、远程组件。</li>
+<li><a href="#03-websearch-architecture">Websearch 总体架构与源码地图</a>：四种运行时的责任、控制面和数据面、三种装配方式。</li>
+<li><a href="#04-crawl-and-index">一次抓取的完整旅程</a>：调度、网络安全、HTML、分词、完整文档替换、BM25 和页面查询。</li>
+<li><a href="#05-wire-and-protocol">跨语言消息与 Wire 原理</a>：连接、路由、编解码、回复验证、协议演进。</li>
+<li><a href="#06-manifest-and-lifecycle">清单装配与生命周期</a>：真实清单逐段解释、Props、wiring、启动、排空、停止、所有权。</li>
+<li><a href="#07-storage-and-recovery">持久化、重启与故障恢复</a>：日志、快照、检查点、重放、幂等、备份与恢复。</li>
+<li><a href="#08-deployment-and-operations">运行、部署与日常运维</a>：direct、registry、容器、分发、宿主包、日志与容量。</li>
+<li><a href="#09-development-and-testing">开发扩展与正确验证</a>：新增消息、替换组件、新业务 Actor、回归与真实端到端测试。</li>
+<li><a href="#10-reference-and-troubleshooting">命令行、接口与排障参考</a>：完整 CLI 导航、参数语义、HTTP、常见故障与能力边界。</li>
+</ol>
+<p>第一次使用建议按顺序阅读前四章。准备修改业务时再深入第五、六、九章；要保留数据前必须阅读第七章。遇到运行错误先查第十章，避免直接删除数据目录。</p>
+<h2>你将实际学会什么</h2>
+<ul>
+<li>定义带结果类型的消息，创建 Actor，通过引用请求业务结果。</li>
+<li>区分运行时引擎、网关、应用组件、制品、远程引用和逻辑接线。</li>
+<li>把业务边界设计为消息协议，让语言和运行时独立演进。</li>
+<li>使用清单描述拓扑，同时理解装配器为何仍需要具体的业务宿主。</li>
+<li>区分入队、内存处理、持久化确认和本地任务完成，设计可重放流程。</li>
+<li>从页面、索引、进程和磁盘四个层面验证真实运行，而不是只看“启动成功”。</li>
+</ul>
+<h2>本书使用约定</h2>
+<p>所有命令默认从仓库根目录执行，除非明确写出别的目录。<code>/absolute/...</code>、<code>APP_IP</code>、<code>user@host</code> 等是需要替换的占位符。独立终端需要分别激活同一个 Python 虚拟环境。</p>
+<p>示例中的 <code>--insecure-development</code> 是明确选择未认证的开发网络形态，适用于受控实验网络；它不提供 TLS、身份认证或租户隔离。它不是“提高兼容性”的通用参数，不应被当成生产安全配置。</p>
+<p>本书中的“落盘”指应用执行并成功确认对应的文件同步流程；不承诺在任意硬件、文件系统或断电条件下自动满足所有数据库级保障。“恢复”指本示例实现的日志和完整快照恢复，不等于分布式共识、任意节点接管或全局 exactly-once。</p>
+<h2>与仓库其他文档的关系</h2>
+<p>本目录提供循序渐进的用户教程。配套的 <a href="../apps/websearch/README.md">Websearch 说明</a>、<a href="../apps/websearch/docs/ARCHITECTURE.md">源码架构说明</a>、<a href="../apps/websearch/docs/PARROT_USAGE.md">能力使用说明</a> 和 <a href="../apps/websearch/docs/OPERATIONS.md">运维说明</a> 已按当前源码统一核对。源码是行为定义的唯一依据；实际组件地址和端口取本次部署回执，文档不将示意名称当作固定实例地址。</p>
+<p>学习框架整体结构可继续阅读<a href="../README.md">仓库 README</a>。Websearch 只演示其实际使用的能力，不能据此推断所有引擎、协议、集群能力都已经经过同等验证。</p>
+</template>
+<template id="page-01-getting-started" data-title="01 环境准备与第一次运行" data-group="WebSearch 案例" data-source="cases/websearch/01-getting-started.md"><h1>01 环境准备与第一次运行</h1>
+<p>目标：在本机真实启动 Rust 应用、Erlang frontier、Ray tokenizer 和 JVM search，抓取随本书提供的三页网站，并从浏览器搜索到结果。这个实验使用真实 HTTP 和真实跨语言组件，不需要访问公网网页。</p>
+<h2>1. 准备工作目录</h2>
+<p>进入包含 <code>Cargo.toml</code> 的仓库根目录。获取代码时建议同时获取子模块：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>git submodule update --init --recursive
+git status --short</code></pre></div><p>子模块中包括协议向量等资料。不要为了运行教程重置已有修改，也不要在不了解数据用途时执行清理命令。</p>
+<p>首次下载 Rust crates、Maven 依赖和 Python 包仍需要网络。这里的“本地实验”指被抓取的网站和应用进程在本机，不代表首次安装可以离线完成。</p>
+<h2>2. 安装并检查依赖</h2>
+<p>准备 Rust/Cargo、CPython 3.11、Java 21/JDK、Maven、Erlang/OTP、<code>make</code>、<code>unzip</code>。仓库 README 记录的当前 Rust 验证工具链为 1.98.1；这不是仓库自动安装或锁定工具链的承诺。Erlang 可优先使用 OTP 27，并让编译与运行使用同一个 OTP 系列。不要把旧文档中的最低版本当成所有当前测试的支持矩阵。</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>rustc --version
+cargo --version
+python3 --version
+java -version
+mvn -version
+erl -noshell -<span class="hljs-built_in">eval</span> <span class="hljs-string">&#x27;io:format(&quot;~s~n&quot;,[erlang:system_info(otp_release)]),halt().&#x27;</span>
+erlc -<span class="hljs-built_in">help</span>
+jar --version
+unzip -v</code></pre></div><p><code>erlc -help</code> 的退出码取决于工具实现，用它观察命令是否存在即可。JDK 必须同时提供 <code>java</code> 和 <code>jar</code>。只安装 JRE 不足以完成源码构建。</p>
+<p>创建独立 Python 环境：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>python3 -m venv .venv
+<span class="hljs-built_in">source</span> .venv/bin/activate
+python3 -m pip install --upgrade pip
+python3 -m pip install -e <span class="hljs-string">&#x27;./interop/python[ray,test]&#x27;</span>
+python3 -m pip install jieba
+python3 -c <span class="hljs-string">&#x27;import ray, jieba; print(&quot;Python dependencies OK&quot;)&#x27;</span></code></pre></div><p>选择 Ray 支持的 Python、操作系统和 CPU 架构组合。若 pip 找不到 Ray wheel，先检查版本兼容性，不要直接跳过 tokenizer。<code>jieba</code> 是业务依赖，需要单独安装；Parrot Python 协议包可导入并不说明分词器已经可运行。</p>
+<p>这些命令适合类 Unix 的源码开发环境。Windows 原生运行、所有 Linux 发行版和所有架构没有因本教程而得到统一验证。容器有独立入口，见第八章。</p>
+<h2>3. 先运行最小 Actor 示例</h2>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>cargo run --locked -p parrot-actor --example quickstart</code></pre></div><p>预期业务输出包含：</p>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>Actix: count=5
+Thread: count=5</code></pre></div><p>它证明当前机器能构建并运行两个本地引擎的最小示例。它不测试 Erlang、Ray、JVM 或 Websearch。下一章解释这段程序。</p>
+<h2>4. 构建 Websearch 与网关</h2>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>make build-jvm build-erl
+CARGO_BUILD_JOBS=2 apps/websearch/build.sh</code></pre></div><p>先构建通用网关，再构建业务组件，是因为 JVM 业务编译需要通用网关提供的桥接接口与 Maven 依赖。<code>build.sh</code> 默认构建 release Rust 应用，编译 Scala 搜索组件、预编译 frontier，并检查 Python 依赖。构建脚本不会替你安装系统运行时。</p>
+<p>主要产物：</p>
+<ul>
+<li><code>target/release/websearch</code>：Rust 抓取、编排与 Web 服务。</li>
+<li><code>interop/jvm/target/parrot-protocol-jvm-0.1.1.jar</code>：通用 JVM 网关。</li>
+<li><code>apps/websearch/jvm/target/websearch-jvm-1.0.0.jar</code>：搜索业务及其打包依赖。</li>
+<li><code>apps/websearch/erlang/frontier.beam</code>：Erlang 业务模块。</li>
+<li><code>apps/websearch/python/tokenizer.py</code>：Python 业务源文件，由宿主加载。</li>
+</ul>
+<p>自定义 Cargo target 目录会改变 Rust 产物位置。启动器会使用 Cargo 报告的可执行文件；手工启动时要使用你实际生成的路径。</p>
+<p>开发迭代可执行 <code>apps/websearch/build.sh --profile dev</code>，后续启动器配合 <code>WS_PROFILE=dev</code>。不要把旧 release 文件当成当前源码的构建结果。</p>
+<h2>5. 终端 A：启动本地测试网站</h2>
+<p>本书已提供静态语料：入口页链接两个子页面，两个页面交叉链接，并包含一个 robots 禁止路径。</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>python3 -m http.server 18080 --<span class="hljs-built_in">bind</span> 127.0.0.1 \
+  --directory documents/cases/websearch/examples/websearch-site</code></pre></div><p>浏览器打开 <code>http://127.0.0.1:18080/</code>，确认能看到“Parrot 本地实验站”。这个 HTTP 服务只是被抓取目标，不是 Parrot 网关，也不是搜索 UI。</p>
+<p>实验使用固定端口是为了容易理解。若 18080 被占用，换一个空闲端口，并同时修改后续 origin 和 seed。不要终止不属于你的进程。</p>
+<h2>6. 终端 B：启动完整应用</h2>
+<p>先激活虚拟环境，再从仓库根目录执行：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-built_in">source</span> .venv/bin/activate
+apps/websearch/run.sh \
+  --insecure-development \
+  --data <span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/.local-websearch-guide&quot;</span> \
+  --crawl-origin http://127.0.0.1:18080 \
+  --pages 10 --sites 10 --maxdepth 2 --port 0 \
+  http://127.0.0.1:18080/</code></pre></div><p>这条命令的含义：</p>
+<ul>
+<li><code>run.sh</code> 通过受监督启动器构建并启动真实本机网关，应用主动连接它们。</li>
+<li><code>--data</code> 选择一个专属、明确的持久化目录。首次运行请使用新的目录。</li>
+<li><code>--crawl-origin</code> 把抓取限定为这个协议、IP 和端口，并关闭内置公网种子回填。</li>
+<li>显式 IP origin 允许本次受控实验访问本机地址；普通公网模式默认拒绝本机和私网目标。</li>
+<li><code>--pages 10</code> 是尝试预算，包括失败和 robots 拒绝，不是保证生成十篇文档。</li>
+<li><code>--sites 10</code> 让这个只有一个站点的小语料在队列耗尽时结束抓取；无需达到十个站点才可检索。</li>
+<li><code>--maxdepth 2</code> 允许遍历入口和子页；去重防止循环链接导致无限抓取。</li>
+<li><code>--port 0</code> 请求操作系统分配搜索 UI 端口，避免预先猜测端口是否空闲。</li>
+</ul>
+<p>启动器默认会构建 release 当前源码，因此首次运行可能较慢。已经完成构建、明确要使用已有产物时才能加环境变量 <code>WS_SKIP_BUILD=1</code>。它不能作为“这次源码重新构建成功”的证据。</p>
+<p>查找启动器输出：</p>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>WEBSEARCH_READY=http://127.0.0.1:实际端口</code></pre></div><p>同时记录 <code>WS_RUN_DIR</code>。它包含本次拥有的日志和最终结果。不要把文档中的“实际端口”原样粘贴到浏览器。</p>
+<h2>7. 在浏览器中观察结果</h2>
+<p>打开 READY 给出的地址，依次观察：</p>
+<ol>
+<li>搜索 <code>鹦鹉实验</code>：应能命中实验内容。</li>
+<li>搜索 <code>消息可靠性</code>：检查结果是否指向消息教程页。</li>
+<li>打开 <code>/docs</code>：观察被索引站点及其页面统计。</li>
+<li>打开 <code>/terms</code>：观察真实切出的词项和文档频率。</li>
+<li>打开 <code>/stats</code>：确认 JVM 搜索组件返回结构化状态。</li>
+</ol>
+<p>可用 curl 访问真实端口，例如：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>curl -f http://127.0.0.1:实际端口/stats
+curl -f -G --data-urlencode <span class="hljs-string">&#x27;q=消息可靠性&#x27;</span> \
+  http://127.0.0.1:实际端口/search</code></pre></div><p><code>/search</code> 返回 HTML，不是 JSON 搜索 API。中文分词可能受词典版本影响，不应仅凭某个自然语言短语的命中数量建立严格回归。正式验收使用独立固定语料与精确断言，见第九章。</p>
+<p>被禁止的 <code>private.html</code> 不应出现在索引中。终端 A 的访问日志可以帮助区分抓取请求与浏览器手工访问；手工打开该页本身并不说明爬虫违反 robots。</p>
+<p>抓取结束后搜索服务仍然运行。看到“索引段落盘”不是整个应用退出，也不是可以强杀所有进程的信号。</p>
+<h2>8. 停止与只读式服务重启</h2>
+<p>在终端 B 按 Ctrl-C，等待启动器完成排空和进程回收。不要立刻用 SIGKILL 代替正常停止。</p>
+<p>保持相同数据目录，只提供查询服务：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/run.sh --insecure-development \
+  --data <span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/.local-websearch-guide&quot;</span> --serve-only --port 0</code></pre></div><p>此模式不接受 seed，不继续抓取，启动器只需 JVM 业务网关。再次搜索原内容，观察重启后结果是否保留。</p>
+<p>继续抓取使用 <code>--keep</code>，并重新提供限定 origin 和 seed。<strong>省略 <code>--keep</code> 的普通抓取是冷启动，会重置原索引。</strong> 不要用普通首次启动命令随意检查已有数据。</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/run.sh --insecure-development \
+  --data <span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/.local-websearch-guide&quot;</span> --keep \
+  --crawl-origin http://127.0.0.1:18080 \
+  --pages 10 --sites 10 --maxdepth 2 --port 0 \
+  http://127.0.0.1:18080/</code></pre></div><p>已经发现或完成的 URL 可能被去重，不保证重新下载已修改页面。<code>--keep</code> 是恢复和保留机制，不是定时全量重抓功能。要比较不同网页版本，使用独立数据目录做冷启动实验，或按第九章为更新策略实现并验证完整流程。</p>
+<h2>9. 这次实验到底验证了什么</h2>
+<p>你观察到了本机四种运行时的真实业务链、HTTP 抓取、分词、索引和重启查询。它没有证明公网抓取覆盖率、跨机器网络安全、高并发性能、断电恢复或所有语言 SDK 的正确性。</p>
+<p>如果失败，保留 <code>WS_RUN_DIR</code> 与数据目录，先按第十章定位。不要通过跳过 Ray、伪造健康响应或返回固定搜索结果来“完成”教程。</p>
+</template>
+<template id="page-02-parrot-concepts" data-title="02 Parrot 核心概念与第一个 Actor" data-group="WebSearch 案例" data-source="cases/websearch/02-parrot-concepts.md"><h1>02 Parrot 核心概念与第一个 Actor</h1>
+<p>本章使用真实的 <a href="../crates/parrot/examples/quickstart.rs">quickstart 源码</a> 建立概念，再把概念映射到 Websearch。建议边读边打开源码，避免把 API 名称当成无法解释的魔法。</p>
+<h2>1. Actor 为什么适合这个例子</h2>
+<p>Actor 把状态与处理消息的逻辑放在一个对象边界中。外部通过引用发送消息，而不是直接取得内部可变集合。搜索组件拥有倒排表，frontier 拥有 URL 队列；它们对外暴露“请求下一批 URL”“替换文档”“查询”等操作。</p>
+<p>这种边界有两个好处：调用方无需知道内部集合怎么组织；组件可以移动到另一种运行时，只要保留协议。但是 Actor 不会自动让磁盘持久化、远程请求恰好执行一次，也不会自动防止队列无限增长。业务仍需定义限额、失败语义和恢复方案。</p>
+<h2>2. 消息与结果类型</h2>
+<p>quickstart 中的定义：</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-meta">#[derive(Debug, Clone, Message)]</span>
+<span class="hljs-meta">#[message(result = <span class="hljs-string">&quot;u32&quot;</span>)]</span>
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Increment</span>(<span class="hljs-type">u32</span>);
+
+<span class="hljs-meta">#[derive(Debug, Clone, Message)]</span>
+<span class="hljs-meta">#[message(result = <span class="hljs-string">&quot;String&quot;</span>)]</span>
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Describe</span>;</code></pre></div><p><code>Increment(2)</code> 表达“增加 2”，其结果是新的计数 <code>u32</code>。<code>Describe</code> 没有入参，返回说明字符串。结果类型属于消息契约，调用者无需从任意字符串猜测返回值。</p>
+<p>本地 typed API 的类型安全并不自动提供跨语言编码。要发往远端，仍需为消息注册 codec，并让接收端实现相同字节布局。Websearch 正是这样做的。</p>
+<h2>3. Actor 的状态和处理函数</h2>
+<p>核心逻辑可缩写为：</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">if</span> <span class="hljs-keyword">let</span> <span class="hljs-variable">Some</span>(<span class="hljs-title function_ invoke__">Increment</span>(amount)) = msg.downcast_ref::&lt;Increment&gt;() {
+    <span class="hljs-keyword">self</span>.<span class="hljs-number">0</span> += amount;
+    <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-keyword">self</span>.<span class="hljs-number">0</span>))
+} <span class="hljs-keyword">else</span> <span class="hljs-keyword">if</span> msg.is::&lt;Describe&gt;() {
+    <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-built_in">format!</span>(<span class="hljs-string">&quot;count={}&quot;</span>, <span class="hljs-keyword">self</span>.<span class="hljs-number">0</span>)))
+} <span class="hljs-keyword">else</span> {
+    <span class="hljs-title function_ invoke__">Err</span>(ActorError::<span class="hljs-title function_ invoke__">MessageHandlingError</span>(<span class="hljs-string">&quot;unknown message&quot;</span>.<span class="hljs-title function_ invoke__">into</span>()))
+}</code></pre></div><p>这里是源码片段，完整可编译程序以 quickstart 为准。计数保存在 <code>self.0</code>；函数通过识别消息类型选择操作，通过 <code>ActorResult&lt;BoxedMessage&gt;</code> 表达业务成功或失败。</p>
+<p>未知消息应显式失败，不能随意返回一个看似成功的默认值。在跨语言场景中，回复类型、字段数量和计数也必须校验，否则错误组件可能污染下一阶段。</p>
+<h2>4. 引擎、上下文与 derive</h2>
+<p>quickstart 给同一组消息提供 Actix 与 thread 两套 Actor 实现。每个模块使用 <code>__parrot_engine</code> 指向对应引擎，并用 <code>ParrotActor</code> 选择相应上下文。这里的统一是公共消息与调用接口统一，并不意味着所有引擎共享完全一样的内部调度器。</p>
+<p>Actix 示例需要 Actix System/arbiter 环境；thread 示例使用 <code>ThreadActorSystem::shared(Default::default())</code>，该方法安装 Actor 上下文使用的弱系统引用。不要未经核对就把任意构造器互换。</p>
+<p>Websearch 清单宿主实际使用 thread 系统承载 Rust workflow Actor。它并不要求你把所有 Rust 抓取函数重写成细粒度 Actor。</p>
+<h2>5. ask、send 和 tell</h2>
+<p>quickstart 的 thread 调用：</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">actor</span> = system
+    .<span class="hljs-title function_ invoke__">spawn_root_typed_thread</span>(<span class="hljs-title function_ invoke__">Counter</span>(<span class="hljs-number">0</span>), EmptyConfig)
+    .<span class="hljs-keyword">await</span>?;
+<span class="hljs-built_in">assert_eq!</span>(ActorRefExt::<span class="hljs-title function_ invoke__">ask</span>(&amp;actor, <span class="hljs-title function_ invoke__">Increment</span>(<span class="hljs-number">2</span>)).<span class="hljs-keyword">await</span>?, <span class="hljs-number">2</span>);
+<span class="hljs-built_in">assert_eq!</span>(ActorRefExt::<span class="hljs-title function_ invoke__">ask</span>(&amp;actor, <span class="hljs-title function_ invoke__">Increment</span>(<span class="hljs-number">3</span>)).<span class="hljs-keyword">await</span>?, <span class="hljs-number">5</span>);</code></pre></div><p>显式选择 <code>ActorRefExt::ask</code> 是因为 thread 引用还有固有的 boxed ask 方法。学习时保留示例的写法，能够直接获得消息声明的结果类型。</p>
+<p>理解三层确认：</p>
+<ol>
+<li>admission：消息被本地发送或接收机制接受。</li>
+<li>business completion：处理函数返回结果。</li>
+<li>durability：业务定义的持久化操作确认完成。</li>
+</ol>
+<p><code>tell(...).await</code> 的完成表示入队/接纳语义，不应当作业务执行完成。Websearch 使用 boxed <code>send</code> 请求跨语言回复；即使文档写入返回 <code>DocumentsAck</code>，它仍只是内存索引处理完成，后面还要等待持久化检查点。</p>
+<h2>6. 引用不是对象指针</h2>
+<p>本地引用定位运行时中的 Actor。远程引用还需要节点身份、目标路径和网络链路。业务通过引用表达目标，不直接调用远端对象的方法。</p>
+<p><code>parrot://节点/路径</code> 是理解寻址的形式；实际路径由部署回执给出。示例文档里的 <code>/user/search</code> 经常是角色示意，当前独立编排器会生成带应用身份和运行代际的组件名。不要在自己的工具中硬编码别人的实际部署地址。</p>
+<h2>7. 引擎、网关、组件和制品分别是什么</h2>
+<ul>
+<li>引擎：Actor 的执行环境，例如 thread、Actix、Akka、BEAM 或 Ray 适配环境。</li>
+<li>网关：实现 Parrot Wire 与管理协议、接收部署并桥接到具体运行时的进程。</li>
+<li>组件：被网关或本地宿主部署的一组业务行为，例如 search。</li>
+<li>制品：组件需要加载的文件和入口，例如 JVM jar、Python 模块、Beam 模块或已链接的 Rust Props 工厂。</li>
+<li>清单：声明组件、依赖、配置和接线的应用描述。</li>
+</ul>
+<p>网关可以保持运行而组件被停止、重建；组件停止也不等于数据目录被删除。进程、Actor、网络连接和磁盘资源有不同生命周期。</p>
+<h2>8. Parrot 在 Websearch 中真正负责什么</h2>
+<p>Parrot 负责跨语言连接、消息类型路由、请求/回复、远程组件管理，以及清单宿主的应用装配。Websearch 自己负责 HTTP 抓取、robots、文本抽取、索引协议、日志检查点和搜索 UI。</p>
+<p>这样的分工意味着你可以复用 Parrot 做图像任务、数据转换或业务服务，但需要为自己的操作定义消息与持久化规则。直接复用 <code>CheckpointV2</code> 的名字不会自动获得 Websearch 的恢复正确性。</p>
+<h2>9. 在仓库之外使用 Parrot</h2>
+<p>最稳妥的第一步是在本仓库运行示例。创建独立 workspace 后，按根 README 配置依赖，并特别处理 vendored Tokio：</p>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[patch.crates-io]</span>
+<span class="hljs-attr">tokio</span> = { path = <span class="hljs-string">&quot;/absolute/path/to/parrot/vendor/tokio&quot;</span> }</code></pre></div><p>这个 patch 要写在你自己的 workspace 根部，依赖仓库的 patch 不会自动传递。原因和补丁维护边界见 <a href="../vendor/tokio/PARROT_PATCH.md">Tokio 补丁说明</a>。路径只是示意，不能原样用于另一台机器。</p>
+<p>不要仅凭 Websearch 成功就推断默认 crates.io Tokio、所有 feature 组合和所有引擎等价可用。先以真实最小程序验证你的依赖和引擎组合，再接入远程组件。</p>
+</template>
+<template id="page-03-websearch-architecture" data-title="03 Websearch 总体架构与源码地图" data-group="WebSearch 案例" data-source="cases/websearch/03-websearch-architecture.md"><h1>03 Websearch 总体架构与源码地图</h1>
+<h2>1. 系统目标与边界</h2>
+<p>Websearch 是一个用于学习真实多语言编排的搜索应用：从 HTTP(S) 网页获得内容，抽取文本，中文分词，建立倒排索引，提供 BM25 搜索和浏览页面。它有实际持久化与崩溃重放机制，但不是完整商业搜索引擎。</p>
+<p>它不执行网页 JavaScript，不是分布式浏览器集群；没有因为使用 Actor 就自动拥有多机分片、复制共识或任意节点自动接管。学习价值在于清楚看到语言边界、状态边界和确认边界如何配合。</p>
+<h2>2. 四个业务角色</h2>
+<div class="listing"><div>mermaid<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>flowchart LR
+    B[浏览器] --&gt;|HTTP 查询与页面| C[Rust crawler 与 Web 服务]
+    C --&gt;|Parrot Push Next Size| F[Erlang frontier]
+    C --&gt;|HTTP 页面与 robots| W[受允许的网站]
+    C --&gt;|Parrot Tokenize| T[Ray Python tokenizer]
+    T --&gt;|词项与词频| C
+    C --&gt;|完整文档 检查点 查询| S[Akka JVM search]
+    C --&gt; J[本地抓取日志]
+    S --&gt; D[JVM 完整索引快照]</code></pre></div><p>Erlang frontier 维护私有 ETS 队列与发现集合，以深度和单调序号组织 BFS。它不承担持久化恢复权威，丢失进程后需要 Rust 日志帮助重建。</p>
+<p>Rust 是业务协调者，负责安全 HTTP 客户端、文本与链接提取、任务日志、批次提交、组件管理及搜索页面。它不是只转发消息的薄壳。</p>
+<p>Python tokenizer 使用 jieba 对页面文本切词，过滤停用词并计算 TF。Ray 提供组件执行宿主。tokenizer 的内存统计不是最终持久化索引。</p>
+<p>JVM search 在 Akka Actor 中维护文档、倒排项和检索逻辑，使用 jieba-analysis 对查询切词，并保存可恢复的完整索引快照。最终搜索依据在这里。</p>
+<p>浏览器访问 Rust 生成的 HTML 和少量页面 JavaScript。当前这条 UI 链路不要求浏览器直接使用 TypeScript Lite 或直接连接 Parrot Wire。仓库有 TS 协议实现，不代表这个 demo 的浏览器用到了它。</p>
+<h2>3. 为什么拆成这些角色</h2>
+<p>frontier 把“什么该抓、先抓哪个”与网络 I/O 隔离；tokenizer 把语言处理依赖从抓取器隔离；search 把索引更新和查询状态收拢到单一业务边界。Rust 把这些阶段串起来，同时管理网络安全与持久化顺序。</p>
+<p>这种拆分适合教学和异构组件复用。代价是每批处理要跨多条连接，维护多语言依赖，并处理更多中间失败。小规模单机产品完全可以选更少运行时；这里的设计重点是演示 Parrot 的真实编排能力，而不是证明四种语言必然最快。</p>
+<h2>4. 控制面与数据面</h2>
+<p>控制面处理连接、握手、部署、停止、生命周期和接线。<code>DeployComponent</code> 属于管理协议，它告诉网关“加载哪个制品、创建哪个组件”。</p>
+<p>数据面处理 <code>Push</code>、<code>Tokenize</code>、<code>IndexDocuments</code> 和 <code>Search</code> 等业务消息。一次部署成功并不证明它能正确处理业务；健康检查成功也不证明最终数据已经落盘。</p>
+<p>两者都经过 Parrot 网络，但使用不同的契约。测试时应分别验证，不能用管理 ACK 代替一次真正的索引和搜索。</p>
+<h2>5. 三种运行入口</h2>
+<p>direct：应用主动拨号连接已知网关。<code>run.sh</code> 自动创建本机网关并传递实际端口，也可以手工连接远端地址。</p>
+<p>registry：应用监听，网关主动反拨注册。<code>deploy/run-registry.sh</code> 是本机监督入口；跨机可以使用 <code>start-remote.sh</code>。这里的 registry 是运行连接与身份注册入口，不能直接等同于完整的服务发现、认证中心或高可用注册集群。</p>
+<p>manifest：Rust 应用内置的宿主读取 <code>websearch.app.toml</code>，规划组件，创建网关，部署业务，再把引用注入 workflow Actor。它是声明式应用装配，不是另一套搜索算法。</p>
+<p>同一业务逻辑可以在不同入口下运行。测试其中一个入口不能证明另两个入口的启动、接线和回收均正确。</p>
+<h2>6. 关键源码怎么读</h2>
+<ul>
+<li><a href="../apps/websearch/src/main.rs">main.rs</a>：消息包装、HTTP 客户端、HTML/UI、主入口与跨模块胶水。</li>
+<li><a href="../apps/websearch/src/cli.rs">cli.rs</a>：参数解析、输入验证和默认值。</li>
+<li><a href="../apps/websearch/src/application.rs">application.rs</a>：清单配置、Props 工厂、接线与 workflow 生命周期。</li>
+<li><a href="../apps/websearch/src/host_runtime.rs">host_runtime.rs</a>：宿主运行资源定位。</li>
+<li><a href="../apps/websearch/src/workload.rs">workload.rs</a>：真实抓取循环、恢复、发现、完成和提交顺序。</li>
+<li><a href="../apps/websearch/src/indexing.rs">indexing.rs</a>：分词、回复验证、完整文档批次编码。</li>
+<li><a href="../apps/websearch/src/protocol.rs">protocol.rs</a> 与 <a href="../apps/websearch/src/json_protocol.rs">json_protocol.rs</a>：有界二进制与 JSON 回复解析。</li>
+<li><a href="../apps/websearch/src/robots.rs">robots.rs</a>：robots 解析、缓存与网络访问约束。</li>
+<li><a href="../apps/websearch/src/crawl_journal.rs">crawl_journal.rs</a>：任务与检查点日志。</li>
+<li><a href="../apps/websearch/src/component_identity.rs">component_identity.rs</a> 与 <a href="../apps/websearch/src/components.rs">components.rs</a>：持久化身份和精确组件回收。</li>
+<li><a href="../apps/websearch/src/index_preparation.rs">index_preparation.rs</a>、<a href="../apps/websearch/src/journal_compaction.rs">journal_compaction.rs</a>、<a href="../apps/websearch/src/shutdown.rs">shutdown.rs</a>：准备、压缩与关闭。</li>
+<li><a href="../apps/websearch/erlang/frontier.erl">frontier.erl</a>、<a href="../apps/websearch/python/tokenizer.py">tokenizer.py</a>：两个独立语言业务实现。</li>
+<li><a href="../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala">SearchComponent.scala</a>：索引与搜索 Actor。</li>
+<li><a href="../apps/websearch/jvm/src/main/scala/websearch/search/SnapshotStore.scala">SnapshotStore.scala</a>：快照读取、校验和持久化。</li>
+</ul>
+<p>建议阅读顺序：CLI → workload 主循环 → indexing → search → journal → application。先理解业务流，再深入框架源码，学习成本更低。</p>
+<h2>7. 不要混淆的几种身份</h2>
+<p>URL 标识抓取对象，doc ID 标识索引文档，应用 identity 标识数据目录归属，run ID 标识本次运行，node ID 标识网络节点，组件路径标识一次部署实例。</p>
+<p>这些身份解决不同问题。仅仅知道“我要连接 search”不足以安全回收旧组件；仅仅看到同一个 URL 也不足以断言远端索引属于同一次冷启动。后续章节会解释为什么应用身份和索引 epoch 都要持久化。</p>
+</template>
+<template id="page-04-crawl-and-index" data-title="04 一次抓取的完整旅程" data-group="WebSearch 案例" data-source="cases/websearch/04-crawl-and-index.md"><h1>04 一次抓取的完整旅程</h1>
+<p>本章把第一章的一次运行展开成连续步骤。核心阅读入口是 <a href="../apps/websearch/src/workload.rs">workload.rs</a>、<a href="../apps/websearch/src/indexing.rs">indexing.rs</a> 与 <a href="../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala">SearchComponent.scala</a>。</p>
+<h2>1. 输入校验与启动前检查</h2>
+<p>CLI 先解析 seed、预算、深度、数据目录与网络模式。未知参数、重复的单值参数、非法数字、非法 URL 等应尽早失败。端口和数据目录也有启动顺序约束，避免一个根本无法提供 Web 服务的任务先破坏已有数据。</p>
+<p>不要把“能解析成 URL”当成“允许访问”。URL 还需要满足 HTTP(S)、无凭据、origin 范围和实际网络地址安全规则。</p>
+<h2>2. 发现任务为什么先记日志</h2>
+<p>入口 URL 和新链接先形成持久化的发现意图，再送到 frontier。理由是：如果先 Push 成功，随后本地崩溃，而 frontier 本身又没有磁盘状态，这个任务可能没有任何恢复依据。</p>
+<p>日志承担“有哪些任务尚需处理”的恢复责任；frontier 承担当前运行的高效调度。把恢复与调度拆开，比假设 ETS 永不丢失更明确。</p>
+<p>恢复时可以重发任务；frontier 的去重与文档完整替换让重放可控。这是业务层配合协议获得的可靠性，不是 TCP 自动提供的效果。</p>
+<h2>3. frontier 如何实现 BFS</h2>
+<p><code>Push</code> 携带 URL 和深度。frontier 用私有 ETS 保存已见 URL，队列按 <code>{depth, sequence}</code> 排序；sequence 保持同层插入顺序。</p>
+<p><code>Next(n)</code> 不简单地任取 n 个任务，而是按当前最浅深度取任务。Rust 协调层还要处理已取出但未结束的同层任务，形成层级屏障：不能因为队列暂时只剩深层任务就越过仍在途的浅层工作。</p>
+<p>第一章的循环链接用于观察去重：<code>actors.html</code> 指向 <code>search.html</code>，反向也成立，但不应无限重复。深度限制是遍历边界，去重是身份边界，两者不能互相替代。</p>
+<p><code>PushAck</code> 表示新接受的数量，可能小于提交数，因为其中有重复 URL。索引 <code>DocumentsAck</code> 则应等于该批完整文档数。不同 ACK 的计数语义不同，不能统一写成“只要大于零就成功”。</p>
+<h2>4. 尝试预算与站点目标</h2>
+<p><code>--pages</code> 限制抓取尝试，失败和 robots 拒绝也消耗预算。这样才能限制坏站点导致的无限工作；它不是“成功索引文档数量”。</p>
+<p><code>--sites</code> 是成功站点目标，按 host/port 区分。<code>--maxdepth</code> 是链接深度限制。三者分别约束工作量、覆盖目标和图遍历范围。</p>
+<p>当前主循环的目标提前结束条件还考虑达到最大深度的站点数，因此不是“看到 N 个首页就一定立刻停止”。此外，队列耗尽、预算耗尽和停止请求也会结束抓取。小语料站不必真的达到 sites 才能完成可用的索引。</p>
+<p>没有显式 origin 限制时，应用可使用内置公网种子，并在条件满足时回填种子。因此教学实验必须传 <code>--crawl-origin</code>，不能只给本机 seed 就认为整个运行一定不会访问公网。</p>
+<h2>5. HTTP 抓取之前的安全检查</h2>
+<p>普通公网模式拒绝私网、loopback、link-local 和保留地址，并检查 DNS 结果。域名解析结果中出现不允许的地址不能被当成安全公网目标。爬虫禁用环境代理，避免一个不可信 URL 经由环境代理绕开目标检查。</p>
+<p><code>--crawl-origin</code> 是严格的 scheme、host、有效端口范围。显式允许 <code>http://127.0.0.1:18080</code> 不代表允许 <code>http://127.0.0.1:18081</code>，也不代表允许同机所有服务。使用域名 origin 仍需通过相应地址检查。</p>
+<p>重定向每一跳都要重新检查目标和 robots，最多允许有限跳数。仅校验初始 URL 会留下“公网地址重定向到内网服务”的漏洞。</p>
+<p>这些规则保护抓取目标访问，不构成完整操作系统网络沙箱。若部署环境要求严格出口限制，应结合防火墙、隔离网络和实测。</p>
+<h2>6. robots 为什么也是业务正确性的一部分</h2>
+<p>抓取器使用 <code>ParrotWebSearch/1.0</code> User-Agent，对应产品标识 <code>ParrotWebSearch</code>。robots 支持 Allow/Disallow、最长匹配、相同长度 Allow 优先，以及通配与结尾匹配等规则。</p>
+<p>robots 有独立的下载大小、时间、并发与缓存上限。当前实现的主要边界包括 500 KiB robots 内容、256 origin、约 8 MiB 缓存和 16 个并发下载额度；成功缓存约 24 小时。部分普通 4xx 可短时允许，401/403/429 等和网络失败有更保守的处理。</p>
+<p>不要把 404 robots 与 403 robots 等同处理。前者可能表示网站没有规则文件，后者可能表示明确拒绝访问。精确状态行为以 <a href="../apps/websearch/src/robots.rs">robots.rs</a> 为准。</p>
+<p>页面链路有总期限，robots 也有独立期限，避免大量卡住的请求永久占用抓取资源。现有约 200ms 的调度节奏不应解释为每 origin、每跳严格限速；若业务需要遵守更严格站点配额，需要实现专门调度。</p>
+<h2>7. 限制页面大小为什么不能只看 Content-Length</h2>
+<p>当前页面预算为 1 MiB，按读取到的解压后内容控制。服务端可能不发送 Content-Length，或者压缩包很小但展开后极大，因此既要预检声明长度，也要流式累计实际字节。</p>
+<p>超预算页面应失败，不能悄悄截断后当成完整页面索引。截断可能造成正文、链接或编码边界损坏，并误导用户认为结果完整。</p>
+<p>字符集转换和 HTML 解析还会占额外内存，因此“1 MiB 页面预算”不等于“单任务只需 1 MiB 内存”。同理，Wire 大小限制不等于 JVM 索引总内存上限。</p>
+<h2>8. HTML 到文档</h2>
+<p>Rust 抽取标题、可索引文本和链接，处理相对地址，并进行必要规范化。编码处理覆盖 UTF-8 和部分常见中文编码，GBK 相关转换使用进程内 <code>encoding_rs</code>。</p>
+<p>这是轻量 HTML 抽取，不是完整浏览器或 HTML5 DOM 引擎。动态渲染正文、复杂错误页面和特殊编码都可能影响抽取质量。tokenizer 收到的是抽取后的文本，不是需要它解析的整页 HTML。</p>
+<p>文档 ID 根据 URL 稳定计算。业务提交前还会检查同一 ID 是否对应不同 URL，发现冲突则拒绝，避免静默覆盖另一篇文档。最终重定向 URL 可能让多个输入收敛到同一个文档，批内提交会处理这种重复。</p>
+<h2>9. Python 分词做了什么</h2>
+<p><code>Tokenize</code> 收到 <code>(doc_id, text)</code> 列表，先将 ASCII 大写字母转小写，再通过 jieba 切词，过滤停用词、空白和长度很短的词，最后用 Counter 计算每个词项的词频 TF。这样 <code>BM25</code> 与 <code>bm25</code> 会合并为同一个词，与 JVM 查询的 ASCII 规则一致。此规则不承诺完整 Unicode 大小写折叠或两种 jieba 的中文切词完全一致。</p>
+<p>例如正文中某个有效词出现三次，返回一条 <code>(term, doc_id, 3)</code>，而不是把三条重复词发送给索引器。这样减少网络数据，也使每文档词项唯一性容易验证。</p>
+<p>Python 的分词调用有锁；dispatcher 的统计状态属于本次部署实例。回复完整编码和大小验证完成后才提交统计状态，避免返回一半失败却先改变统计。</p>
+<p>当前回复上限为 65,536 条与 8 MiB。重复 doc ID、过大回复和错误载荷应报错。Rust 还会校验词项非空、TF 非零、doc ID 属于本批、同文档词项不重复。Python 成功返回不是省略 Rust 校验的理由。</p>
+<h2>10. 为什么发送完整文档而不是词频增量</h2>
+<p>当前正常写入路径是 <code>IndexDocuments</code>，把文档元数据和完整词集合一起提交。JVM 替换这个 ID 的旧内容：删除旧倒排引用，再安装新文档与词频。</p>
+<p>假设第一次文档包含“消息、持久化”，更新后只包含“搜索”。正确结果必须删除旧词。若只做 <code>tf += delta</code>，崩溃重试会累计两遍，旧词也无法自然消失。</p>
+<p>完整替换还需要处理零词项文档：它可能有标题和 URL，但所有词被过滤。不能因为词项为空就丢掉元数据，也不能遗留旧词。</p>
+<p>Rust 按载荷预算拆批，但不把单篇文档拆成语义不完整的多段写入。业务载荷约保留在 15 MiB 内，给 Wire 路由等字段预留空间；单文档超过预算则明确失败。</p>
+<h2>11. 从内存 ACK 到持久化检查点</h2>
+<div class="listing"><div>mermaid<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>sequenceDiagram
+    participant R as Rust
+    participant T as tokenizer
+    participant S as search
+    participant J as 本地 journal
+    R-&gt;&gt;T: Tokenize 文本
+    T--&gt;&gt;R: Terms
+    R-&gt;&gt;R: 校验所有词项
+    R-&gt;&gt;S: IndexDocuments 完整文档
+    S--&gt;&gt;R: DocumentsAck 内存已接受
+    R-&gt;&gt;S: CheckpointV2
+    S-&gt;&gt;S: 写完整快照并同步
+    S--&gt;&gt;R: CheckpointV2Ack epoch generation
+    R-&gt;&gt;J: 记录任务完成并同步</code></pre></div><p>这个顺序保证本地完成记录不会领先于已确认的远端持久化。崩溃落在最后两步之间时，本地仍可能重放已持久化文档；完整替换使这种至少一次提交不累加词频。</p>
+<p>不能把该流程简化为“RPC 成功所以不会丢数据”，也不能把它称为网络 exactly-once。更多恢复边界见第七章。</p>
+<h2>12. 查询与 BM25</h2>
+<p>浏览器把 <code>q</code> 交给 Rust <code>/search</code>，Rust 发 <code>Search(k, query)</code> 给 JVM。JVM 用 jieba-analysis 切查询词，从倒排表获取候选文档，按 BM25 累计分数。</p>
+<p>当前参数为 <code>k1=1.2</code>、<code>b=0.75</code>。对一个词的主要贡献是：</p>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>idf = ln(1 + (N - df + 0.5) / (df + 0.5))
+score(term, doc) = idf * tf * (k1 + 1)
+                   / (tf + k1 * (1 - b + b * dl / max(avgdl, 1)))</code></pre></div><p>N 是文档数，df 是包含该词的文档数，tf 是文档词频，dl 是文档长度，avgdl 是平均长度。代码对空库和长度做边界处理。最终按分数降序、同分按文档 ID 排序，保证稳定性。</p>
+<p>词频并非越高越线性加分：分母使贡献趋于饱和。长文档也不会单靠更多字词无条件占优。若要验证算法，必须用独立计算的数值与精确文档集合，不能只断言“结果非空”。</p>
+<p>Python jieba 与 JVM jieba-analysis 是不同实现，不能仅因名字相近就保证所有词完全一致。停用词和单字过滤也会影响召回。搜索质量调优要同时观察 <code>/terms</code> 与查询分词，而不是盲目修改 BM25 参数。此前保留大写词项的旧索引不会在 keep/serve-only 时自动重新分词；升级后用新目录冷启动重建，验证结果后再切换数据目录，保留原库供回退。</p>
+<h2>13. Web 展示与边界</h2>
+<p>Rust 将搜索结果渲染为 HTML，处理文本与属性转义；结果链接还需检查方案。查询高亮不能破坏转义或把网页标题变成可执行脚本。</p>
+<p>UI 每页十条，查询页号限制在 1 到 10，最多展示一百条排名结果。<code>/docs</code> 按站点聚合，不是所有原始文档的 JSON 导出；<code>/terms</code> 展示词项及 df。<code>/stats</code> 反映搜索组件状态，不能单独证明爬虫仍健康或所有任务完成。</p>
+</template>
+<template id="page-05-wire-and-protocol" data-title="05 跨语言消息与 Wire 原理" data-group="WebSearch 案例" data-source="cases/websearch/05-wire-and-protocol.md"><h1>05 跨语言消息与 Wire 原理</h1>
+<p>本章帮助你独立实现或修改一个业务消息。它不是完整 Wire 规范的替代品；管理协议、帧格式和各语言 codec 仍需查阅对应框架源码与协议文档。</p>
+<h2>1. 连接与远程 Actor 系统</h2>
+<p>Rust 创建 <code>RemoteActorSystem</code>，启动后维护到多个节点的 TCP 长连接。direct 由应用拨号，registry 由网关反拨，连接建立后都要完成握手并登记活跃链路。</p>
+<p>握手交换节点身份、能力、帧长度和拓扑等信息。能力协商说明对方声称支持什么，真正操作还要检查返回值。节点身份不是密码，TCP 成功也不是身份认证。</p>
+<p>一个节点上的多次业务调用复用连接，不是每条消息创建一个 TCP 会话。连接复用降低开销，也要求实现正确处理请求并发、回复关联、心跳、断连和资源限额。</p>
+<h2>2. 路径、type key 和关联 ID</h2>
+<p>路径回答“给哪个组件”；type key 回答“执行哪种协议消息”；关联 ID 回答“这个回复属于哪个请求”。三者不能互相代替。</p>
+<p>例如同一个 search 路径可以接收 <code>bin:ws/Search</code>、<code>bin:ws/Healthz</code> 和 <code>bin:ws/CheckpointV2</code>。收到 Search 的回复时，还要检查预期回复类型，不能把 Healthz 的字节当搜索结果解析。</p>
+<p>请求等待表关联目标节点，因此某条链路断开时可以失败该节点的等待请求，而不应误伤其他节点。超时只说明调用方没有及时获得可用结果，不能证明远端没有执行操作。</p>
+<h2>3. Rust 为什么需要独立包装类型</h2>
+<p><a href="../apps/websearch/src/main.rs">main.rs</a> 使用消息注册宏将不同 Rust 类型映射到不同 type key。例如 <code>WsPush</code> 对应 <code>bin:ws/Push</code>。</p>
+<p>注册表在发送时根据类型查找编码器，在接收时根据 type key 查找解码器。即使两个消息都携带 <code>Vec&lt;u8&gt;</code>，也不应随意共用同一个消息类型，否则类型到 key 的映射会发生歧义。</p>
+<p>本应用的 <code>bin:ws/*</code> 业务消息使用手工定义的定宽、小端字节协议。<strong><code>bin:</code> 前缀不意味着自动套用 Rust bincode 布局。</strong> 管理消息的编码也不能直接用来推断业务载荷布局。</p>
+<h2>4. 基础字节约定</h2>
+<p>本章所写整数均为 little-endian。<code>u16/u32/u64</code> 分别占 2/4/8 字节。字符串为 <code>[字节数 u32][UTF-8 字节]</code>，长度不是 Unicode 字符数，也不是 Python <code>len(str)</code>。</p>
+<p>例如中文“消息”是两个字符，但 UTF-8 通常占六字节，长度字段应写 6。Python 使用 <code>struct.pack(&#39;&lt;I&#39;, len(text.encode(&#39;utf-8&#39;)))</code>，不能写字符数量。</p>
+<p>每种解析都必须消费完整载荷。多余尾字节不是可随意忽略的内容，因为它可能表示版本不匹配、拼包错误或恶意输入。</p>
+<h2>5. frontier 协议</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>Push:
+  count:u32
+  repeat count:
+    url:string
+    depth:u16
+PushAck:
+  newly_accepted:u32
+
+Next:
+  wanted:u32
+Batch:
+  count:u32
+  repeat count:
+    url:string
+    depth:u16
+
+Size: 空载荷
+SizeR: queued:u32 seen:u32</code></pre></div><p>PushAck 是新增计数，不是总队列长度。SizeR 的两个字段都是 u32，不能照搬历史注释写成 u64。Next 得到的批次可能少于 wanted，尤其在当前最浅层任务不足时。</p>
+<h2>6. tokenizer 协议</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>Tokenize:
+  count:u32
+  repeat count:
+    doc_id:u64
+    text:string
+Terms:
+  count:u32
+  repeat count:
+    term:string
+    doc_id:u64
+    tf:u32
+
+IndexStats: 空载荷
+IndexStatsR: term_count:u32 posting_count:u64</code></pre></div><p>Terms 的一条记录是一个文档中的一个唯一词项。posting_count 统计词项与文档的关联数，不是原文字符数，也不是所有 TF 的总和。</p>
+<p>词项回复的校验应先于任何本批文档提交。若错误回复夹带另一个 doc ID，索引器不能替调用方默默接收。</p>
+<h2>7. 完整文档与查询协议</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>IndexDocuments:
+  count:u32
+  repeat count:
+    doc_id:u64
+    url:string
+    title:string
+    snippet_source:string
+    term_count:u32
+    repeat term_count:
+      term:string
+      tf:u32
+DocumentsAck: accepted_documents:u32
+
+Search:
+  k:u32
+  query:string
+SearchResult:
+  UTF-8 JSON 搜索结果数组</code></pre></div><p>Rust 构造摘要来源时只保留有限 Unicode 字符，JVM 再生成有限长度摘要；它不是保留整份网页源文档的归档服务。要做全文下载或审计存档，需要独立设计存储。</p>
+<p>还可在源码找到 <code>DocMeta</code>、<code>IndexTerms</code>、<code>Flush</code>、<code>Clear</code>、<code>ListDocs</code>、<code>ListTerms</code>、<code>CrawlStateV2</code>、<code>PrepareIndex</code>、<code>CheckpointV2</code> 等消息。旧的分离式索引消息不是推荐恢复路径；正常抓取使用完整文档写入和版本化检查点。</p>
+<p>控制与持久化消息关系到 epoch、generation 和历史验证，不能凭本章几行布局自行简化实现。修改前应同时阅读 Rust 解码、JVM 分派和对应契约测试。</p>
+<h2>8. JSON 回复同样是协议</h2>
+<p>Search、Healthz 和浏览回复虽然是 JSON，也需要 schema、字段类型、数值范围、字符串转义和完整消费验证。把任意 <code>serde_json::Value</code> 渲染进页面会把协议错误延后到更难定位的位置。</p>
+<p>大计数必须保持精确整数，不能经过浮点数中转。控制字符与 Unicode 转义需要正确处理，数值格式不应受 JVM 默认 Locale 影响。错误回复应该产生明确 5xx，不能伪装成空结果。</p>
+<h2>9. 有界解码为什么放在业务入口</h2>
+<p><a href="../apps/websearch/src/protocol.rs">protocol.rs</a> 使用 <code>PayloadReader</code> 检查数量、最小记录长度、UTF-8、字段边界和尾部。示例中批次最多 65,536 项，传输帧也有长度限制。</p>
+<p>只在分配 Vec 后检查长度太晚；恶意 count 会先触发巨大分配。只检查 TCP 帧大小也不够，短载荷可以声称包含数十亿项。因此需要“帧预算 + 字段预算 + 数量预算 + 完整消费”多层验证。</p>
+<h2>10. 添加消息的正确步骤</h2>
+<ol>
+<li>先写清 type key、请求与回复布局、上限、错误与重试语义。</li>
+<li>Rust 新增独立消息类型及 codec 注册。</li>
+<li>接收语言新增 handler，完成全部输入校验后再改变状态。</li>
+<li>调用方校验回复类型、结构与业务计数。</li>
+<li>用独立手工字节向量验证双方，而不是让同一个 encoder 给自己出题。</li>
+<li>通过真实网关连接跑成功、截断、尾部、未知类型和超时场景。</li>
+</ol>
+<p>不兼容改动应采用新版本 key 或明确版本协商，不能把旧 key 下的 u32 改成 u64 后只更新 Rust。Golden vectors 和跨语言测试的目的就是暴露这种分歧。</p>
+<h2>11. 从 Wire 能获得什么，不能获得什么</h2>
+<p>Wire 提供统一传输和路由，RPC 提供关联回复；它们不自动保证业务事务、磁盘落盘、幂等或跨节点原子提交。连接断开、超时、重连时，副作用是否发生可能不确定。</p>
+<p>因此 Websearch 在业务层实现发现日志、完整文档替换和检查点。其他应用也应根据自己的副作用设计恢复标准，而不是仅依赖 send 返回成功。</p>
+</template>
+<template id="page-06-manifest-and-lifecycle" data-title="06 清单装配与生命周期" data-group="WebSearch 案例" data-source="cases/websearch/06-manifest-and-lifecycle.md"><h1>06 清单装配与生命周期</h1>
+<p>本章解释为什么真实 Parrot 应用不只是“启动几个进程”。清单还要决定谁先启动、业务引用怎样注入、失败后谁负责清理，以及什么时刻才能停止网关。</p>
+<h2>1. 运行原始清单</h2>
+<p>完成第一章构建后，保持本地实验网站运行：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>./target/release/websearch --insecure-development \
+  --manifest apps/websearch/websearch.app.toml \
+  --data <span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/.local-websearch-manifest&quot;</span> \
+  --crawl-origin http://127.0.0.1:18080 \
+  --pages 10 --sites 10 --maxdepth 2 --port 0 \
+  http://127.0.0.1:18080/</code></pre></div><p>此入口由应用内置宿主创建所需网关，与 <code>run.sh</code> 的外部监督路径不同。不要同时在同一数据目录启动另一份应用。命令中的 Rust 二进制路径需与实际 Cargo 构建位置一致。</p>
+<h2>2. 顶层身份与组件声明</h2>
+<p><a href="../apps/websearch/websearch.app.toml">原始清单</a> 的顶层 name/version 描述应用。组件分别声明 name、engine、artifact、deps、hooks 和 config。</p>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[[components]]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;frontier&quot;</span>
+<span class="hljs-attr">engine</span> = <span class="hljs-string">&quot;erlang&quot;</span>
+<span class="hljs-attr">artifact</span> = { Beam = { app = <span class="hljs-string">&quot;frontier&quot;</span>, uri = <span class="hljs-string">&quot;erlang/&quot;</span> } }</code></pre></div><p>这里 <code>Beam</code> 决定制品方言，<code>uri</code> 指明业务文件位置。清单相对路径以清单目录解析，不是随意以当前 shell 目录推断。这个差别是移动清单、打包安装时最常见的错误来源之一。</p>
+<p>Python 声明使用 <code>PyModule</code>，指定 <code>module=&quot;tokenizer&quot;</code> 和 <code>uri=&quot;python/&quot;</code>；JVM 声明使用 <code>Jvm</code>，指定 <code>main_class=&quot;websearch.search.SearchComponent&quot;</code> 和业务 jar 路径。语言宿主必须支持对应制品方言。</p>
+<h2>3. deps 是装配顺序，不是数据流</h2>
+<p>清单中 tokenizer 依赖 frontier，search 依赖 tokenizer，crawler 依赖三个远端角色。装配器据此规划启动次序和失败回滚。</p>
+<p><code>deps</code> 不代表 frontier 会自动把数据发送给 tokenizer。实际数据流仍是 Rust 调用 frontier、Rust 调用 tokenizer、Rust 提交 search。引用路由需要 wiring，业务调用还需要真实代码。</p>
+<p>增加一个依赖不会自动调用新组件。把能力写进清单但没有注入引用和执行路径，也不算功能完成。</p>
+<h2>4. Rust crawler 为什么是 Props</h2>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[[components]]</span>
+<span class="hljs-attr">name</span> = <span class="hljs-string">&quot;crawler&quot;</span>
+<span class="hljs-attr">engine</span> = <span class="hljs-string">&quot;parrot&quot;</span>
+<span class="hljs-attr">artifact</span> = { Props = { factory = <span class="hljs-string">&quot;websearch.crawler&quot;</span> } }
+<span class="hljs-attr">deps</span> = [<span class="hljs-string">&quot;frontier&quot;</span>, <span class="hljs-string">&quot;tokenizer&quot;</span>, <span class="hljs-string">&quot;search&quot;</span>]
+<span class="hljs-attr">hooks</span> = { <span class="hljs-literal">on</span>_start = <span class="hljs-string">&quot;.&quot;</span>, <span class="hljs-literal">on</span>_drain = <span class="hljs-string">&quot;.&quot;</span>, <span class="hljs-literal">on</span>_stop = <span class="hljs-string">&quot;.&quot;</span> }</code></pre></div><p><code>websearch.crawler</code> 是已链接进 Websearch 宿主的真实工厂。应用注册工厂后，宿主在 thread 引擎中创建 workflow Actor，注入配置、远程路由和生命周期。</p>
+<p>它不是动态库路径，不是 Wasm 模块，也不是任意 <code>parrot-app</code> 二进制都认识的内置工厂。仅复制 TOML 到一个没有这个工厂的通用宿主，无法凭名字创建业务。</p>
+<p>这演示了 Props 的适用场景：业务与宿主一起编译，启动时选择配置和拓扑。若要改成插件部署，需要实现对应制品加载与生命周期，不应只改 artifact 名称。</p>
+<h2>5. 配置为什么分两层</h2>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[components.config]</span>
+<span class="hljs-attr">settings</span> = <span class="hljs-string">&#x27;{&quot;sites&quot;:100,&quot;maxdepth&quot;:10,&quot;pages&quot;:50000,&quot;port&quot;:8080,&quot;data&quot;:&quot;./data&quot;}&#x27;</span></code></pre></div><p>这段是 crawler 自己解释的业务配置。当前实现要求 <code>settings</code> JSON，使用严格字段检查。显式 CLI 参数覆盖相应清单业务值，未显式提供的值来自清单与默认配置。</p>
+<p>框架配置另放 <code>config_overlay</code>，例如：</p>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[config_overlay.thread]</span>
+<span class="hljs-attr">shared_pool_size</span> = <span class="hljs-number">4</span></code></pre></div><p>线程池配置属于框架，抓取页数属于业务。把 sites 塞进框架 overlay 不会让 crawler 自动读到它；反之，调整业务 JSON 也不等于调整运行时调度器。</p>
+<h2>6. wiring 如何把逻辑角色接到真实引用</h2>
+<div class="listing"><div>toml<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-section">[[wiring]]</span>
+<span class="hljs-attr">from</span> = <span class="hljs-string">&quot;crawler:/user/search&quot;</span>
+<span class="hljs-attr">to</span> = <span class="hljs-string">&quot;search:/user/search&quot;</span>
+<span class="hljs-attr">qos</span> = <span class="hljs-string">&quot;lan&quot;</span></code></pre></div><p>左端是 crawler 要使用的逻辑出口，右端是目标组件的逻辑入口。装配器获得真实部署地址后建立路由，业务使用注入引用访问，而不是硬编码一次运行的随机组件名。</p>
+<p>frontier 和 tokenizer 有对应两条 wiring。<code>qos=&quot;lan&quot;</code> 描述组件间的链路配置意图，不限制 crawler 访问公网，也不保证业务 exactly-once。HTTP 抓取范围由 crawler 参数控制。</p>
+<p>接线验证不仅要看 TOML 能解析，还要验证真实目标收到业务消息。把三个引用都错误接到同一组件，管理部署可能仍然成功，但业务会在类型或载荷验证阶段失败。</p>
+<h2>7. 从解析到业务运行的阶段</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>解析参数与清单
+  -&gt; 检查路径、制品与拓扑
+  -&gt; 计算有效配置和依赖计划
+  -&gt; 启动拥有的网关并完成握手
+  -&gt; 部署远端业务组件
+  -&gt; 创建 Rust workflow Actor 与接线
+  -&gt; 生命周期启动，进入抓取和 Web 服务
+  -&gt; 排空业务与持久化
+  -&gt; 停止组件与回收网关</code></pre></div><p><code>--validate-only</code> 用于提前检查输入；它不执行真实业务、不能证明 jar 一定成功加载，也不能证明远端 handler 的语义正确。它应在网络绑定和数据修改前返回。</p>
+<p>清单模式不能与手工 direct 地址、<code>--node-root</code> 随意混用。<code>--runtime-root</code> 指本机完整运行资源树，必须是绝对路径；业务制品根和通用运行资源根不是同一个概念。</p>
+<h2>8. 停止、排空与资源所有权</h2>
+<p>on_start 启动业务。on_drain 请求停止产生新工作，结束当前批次并完成必要持久化。on_stop 负责终止业务资源。精确先后顺序由实际宿主与 workflow 实现保证，不能在 hook 名称里写“drain”就当成已实现。</p>
+<p>搜索组件仍需要接收最后的检查点，因此不能先关 JVM 网关再等待抓取器落盘。HTTP 在途请求也需要考虑，不能把页面服务 socket 关闭等同于任务完成。</p>
+<p>独立编排器记录本次尝试部署的组件，即使部署回执丢失也会尝试精确回收。<code>Components::retire</code> 并发请求各节点停止；一个节点没有回复不应阻塞其他节点收到停止请求。组件已不存在可作为幂等成功，其它拒绝和超时必须暴露。</p>
+<h2>9. 为什么组件名带身份和代际</h2>
+<p>当前组件名形如 <code>ws-&lt;identity&gt;-&lt;role&gt;-&lt;run&gt;</code>。同一个网关上可以有多次应用运行，固定 <code>/user/search</code> 容易让第二个进程误停第一个进程的业务。</p>
+<p>应用把精确部署意图写入 <code>remote.components</code>，重启后只清理自己记录的旧实例。随机 identity 来自自己的数据目录；丢掉 identity 后不能凭一个角色名安全认领旧组件。</p>
+<p>这解决示例中的归属和回收问题，不是面向恶意租户的认证或分布式 fencing。共享网关的权限边界仍需单独设计。</p>
+<h2>10. 建议的学习实验</h2>
+<p>先用独立数据目录分别运行 direct 与 manifest，比较搜索结果、启动日志、组件路径和停止过程。再在复制到独立实验目录的清单中故意写错一个工厂或制品路径，检查启动失败与资源回收。</p>
+<p>实验判断依据应是实际进程、实际组件状态、退出码与错误日志。只看到“计划生成成功”不能证明组件已运行；只看到 TCP 断开也不能证明远端组件已停止。</p>
+</template>
+<template id="page-07-storage-and-recovery" data-title="07 持久化、重启与故障恢复" data-group="WebSearch 案例" data-source="cases/websearch/07-storage-and-recovery.md"><h1>07 持久化、重启与故障恢复</h1>
+<p>本章应在首次复用数据目录前阅读。Websearch 的恢复依赖本地任务日志与远端索引快照的对应关系，不能只备份其中一个文件后假设所有状态自然一致。</p>
+<h2>1. 两个目录、两个状态主体</h2>
+<p>Rust 的 <code>--data</code> 保存抓取日志与应用身份。JVM 的 <code>--index-data</code> 保存真正的索引。在本机监督入口中，默认会协调使用相同数据根，但这只是两个服务的路径选择，不意味着远端部署时磁盘自动共享。</p>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>Rust 数据根
+  .crawl.lock          抓取目录锁
+  crawl.journal        任务、完成和检查点恢复依据
+  dedupe.tsv           兼容性去重投影，不是恢复权威
+  remote.identity      持久化应用身份与关联信息
+  remote.components    精确远端部署意图
+
+JVM 数据根
+  .search.lock         搜索目录锁
+  index/
+    seg-....segment    完整索引代际快照</code></pre></div><p>具体文件是否已出现取决于当前阶段。锁文件存在不等于进程仍活着；但不要在活进程持锁时删除锁文件绕过保护。先确认所有权和实际进程状态。</p>
+<p><code>--index-data /srv/search-A</code> 指 <strong>JVM 所在机器</strong>的绝对路径，不是把 Rust 本机文件传到那里。该选择会被持久化，后续 keep/serve-only 要遵守绑定关系。</p>
+<h2>2. 三种启动语义</h2>
+<p>普通抓取：没有 <code>--keep</code> 和 <code>--serve-only</code> 时，开始新索引。程序执行有序冷重置，而不只是“在原索引上继续添加”。</p>
+<p><code>--keep</code>：保留索引和已发现集合，校验检查点归属，恢复未完成任务并接受新任务。它不是强制重抓所有旧 URL。</p>
+<p><code>--serve-only</code>：隐含保留语义，只提供已有索引查询，不抓取且拒绝 seed。独立启动器只启动 JVM 角色；manifest 也按服务模式裁剪必要角色。</p>
+<p>如果你只是想查看旧库，请使用 serve-only。用默认抓取命令启动后再发现数据清空，不是一个无副作用的“试启动”。</p>
+<h2>3. 冷重置为什么也需要日志</h2>
+<p>冷重置采用持久化 reset intent、JVM Clear 创建新 epoch、本地 Begin 等阶段。因为重置中也可能崩溃，程序必须知道“正在开始一个新库”，不能把旧任务与新空库错误拼接。</p>
+<p>Clear 不是仅清除一个内存 HashMap；其持久化结果必须使整个 JVM 重启后仍然是新状态。测试只检查当前进程的空结果不够。</p>
+<h2>4. 检查点由什么组成</h2>
+<p>当前版本化检查点含 16 字节 epoch、u64 generation 与 32 字节摘要，回复总长为 56 字节。epoch 标识一条冷启动谱系，generation 标识同一谱系内的快照代际，摘要绑定具体内容。</p>
+<p>同 epoch 且 generation 较大只是时间关系，还不足以证明新快照继承了旧检查点。JVM 要校验 ancestry 中的摘要关系，防止被同代际的另一份分叉索引冒充。</p>
+<p>这也是为什么不能手工编辑 generation 让程序“继续”。错误应通过恢复正确的数据对或明确冷启动处理，而不是绕过校验。</p>
+<h2>5. 完成记录的关键顺序</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>持久化发现意图
+  -&gt; frontier 调度与抓取
+  -&gt; 分词并验证
+  -&gt; JVM 完整文档替换
+  -&gt; DocumentsAck
+  -&gt; JVM CheckpointV2 并确认同步
+  -&gt; 本地 Complete 记录并同步</code></pre></div><p>DocumentsAck 之前失败：不宣称该批文档成功。DocumentsAck 之后、检查点之前失败：内存可能已有文档，但持久化未知。检查点之后、本地 Complete 之前失败：远端已有文档，本地可能重放。Complete 确认后：恢复可依据这条匹配检查点的完成记录。</p>
+<p>重放同一完整文档替换原词集合，因此不会累积 TF。副作用发生次数仍可能大于一次，这属于业务幂等下的至少一次提交，而不是所有网络消息恰好一次。</p>
+<h2>6. JVM 快照如何保存</h2>
+<p>当前快照是完整索引，不是任意多小段的增量合并数据库。写入使用临时文件、文件同步、原子发布和目录同步等步骤；确认失败会被视为效果可能不确定，组件采取保守失败策略，不能继续返回“已持久化”。</p>
+<p>最新格式为 v5，保存当前 epoch 的代际与历史摘要。旧格式 v1 到 v4 可读取并迁移；旧程序不一定能读取新 v5。升级前应保留可恢复备份，不能认为二进制回滚天然兼容新数据。</p>
+<p>最新快照损坏时应明确失败，不能默默选一个旧文件继续服务。否则用户看到“启动成功”，实际却悄悄丢失最近提交。</p>
+<p>背景清理可保留最新完整快照并压缩历史存储，但必须先完成必要历史验证。历史摘要条目也有上限，不代表可以无限运行而无需关注容量。</p>
+<h2>7. 准备索引与服务模式</h2>
+<p>恢复前的 <code>PrepareIndex</code> 支持检查旧历史。当前协调逻辑有轮询和总超时，不是一个无限阻塞的初始化调用。服务模式不应为了查询而不必要地重写索引准备状态，冷 Clear 则有独立路径。</p>
+<p>初始化耗时长时，先检查快照数量、磁盘 I/O 和历史校验日志；不要直接扩大所有超时掩盖损坏或无法访问的目录。</p>
+<h2>8. 本地 journal 与压缩</h2>
+<p>当前日志格式标识为 <code>PRWSJ2\n</code>，记录通过前向摘要关联，支持任务快照分块与 Seal。恢复必须检查完整性和结构，不应忽略中间坏记录继续猜测状态。</p>
+<p>日志有约 256 MiB 总预算、2 MiB 单记录预算和 100,000 任务预算。达到一定冗余历史后可以压缩为新的任务快照，先写 <code>.crawl.journal.next</code>，再同步和发布。</p>
+<p>压缩的目的不是忘掉去重集合，而是在保留必要发现与完成状态的前提下去掉重复历史。只保存 pending、丢掉已发现集合，会使重启后反复抓同一站点。</p>
+<p>旧日志迁移有兼容路径；没有摘要的历史不能凭空获得已有内容证明，需要按实现采用保守重放。<code>dedupe.tsv</code> 仅为投影，不应单独拿它替代 journal。</p>
+<h2>9. 主要容量边界</h2>
+<p>JVM 快照当前有约 256 MiB 文件、1,000,000 文档、1,000,000 词项、16,000,000 postings 和 16 MiB 字符串等硬上限；历史代际/摘要数量也有限。精确校验见 SnapshotStore。</p>
+<p>这些是拒绝异常输入或资源耗尽的边界，不是推荐生产容量。完整快照发布需要额外磁盘空间，Actor 内存索引需要额外堆内存，Python/Ray 与 JVM 各自还有运行时开销。</p>
+<p>容量估算要观测实际语料：平均文本长度、不同词项数、posting 数、快照大小、提交延迟和峰值内存。不能只用 <code>--pages</code> 推导堆容量。</p>
+<h2>10. 正确备份与恢复步骤</h2>
+<ol>
+<li>正常停止抓取和服务，确认最后持久化及退出结果。</li>
+<li>确认 Rust 和 JVM 都不再写对应数据根。</li>
+<li>成套备份 journal、identity、component intent 与 JVM 索引；记录两个目录的关联、程序版本和制品摘要。</li>
+<li>将备份恢复到独立位置，使用匹配配置启动 serve-only。</li>
+<li>比较文档数、URL 集合、查询结果和分数，检查无新的网页抓取请求。</li>
+<li>确认恢复可用后再考虑以 keep 恢复工作。</li>
+</ol>
+<p>活跃写入时直接递归复制两个目录不是一致性备份协议。跨机路径变化还可能触及持久化的 index-data 绑定，需要按程序规则规划迁移，而不是随手改 identity。</p>
+<h2>11. 常见失败的正确反应</h2>
+<p>目录锁冲突：找出占有进程，确认是否启动重复实例。不要删锁强行并发。</p>
+<p>epoch、generation 或摘要不匹配：保留原目录，检查是否把 journal 配错索引、是否回滚了部分备份或复用了别的应用目录。不要修改摘要让检查通过。</p>
+<p>最新快照损坏：复制保存故障证据，从已验证的一致备份恢复；若允许丢弃旧库，应明确选择新目录冷启动。不能宣称“自动回退后无损恢复”。</p>
+<p>同步或磁盘写入失败：确认剩余空间、目录权限和文件系统状态。上次操作可能生效也可能没完全持久化，不要凭一次异常就断言什么都没有写。</p>
+<h2>12. 如何证明恢复正确</h2>
+<p>至少比较崩溃前后的精确 URL 集合与分数，验证重复提交不增加 TF，更新删除旧词、零词更新清掉旧 postings，检查 journal 不会提前完成任务。</p>
+<p>还要在远端检查点之后、本地完成之前注入故障，重启整个 JVM，而不只是重建 Rust 对象。进程 SIGKILL 测试与真正断电文件系统测试是不同证据，不能互相替代。</p>
+</template>
+<template id="page-08-deployment-and-operations" data-title="08 运行、部署与日常运维" data-group="WebSearch 案例" data-source="cases/websearch/08-deployment-and-operations.md"><h1>08 运行、部署与日常运维</h1>
+<h2>1. 先选运行方式</h2>
+<p>学习业务用本机 direct 启动器；学习反拨用 registry 启动器；学习声明式装配用 manifest。需要分机器运行时再使用远端网关，容器和宿主包则解决不同的交付边界。</p>
+<p>所有未认证远端示例仅适合受控开发网络。隔离网络能减少暴露面，但不会把 plaintext 管理协议变成已认证的生产部署。</p>
+<h2>2. 本机启动器的工作</h2>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/run.sh --<span class="hljs-built_in">help</span>
+apps/websearch/deploy/run-registry.sh --<span class="hljs-built_in">help</span></code></pre></div><p>两个入口共用 <a href="../apps/websearch/deploy/launcher.py">launcher.py</a>。默认构建当前 release 制品，使用独立运行目录、OS 分配的网关端口、拥有的进程组与监督流程。</p>
+<p><code>WS_PROFILE=dev</code> 选择开发构建。<code>WS_SKIP_BUILD=1</code> 明确使用已有制品，此时才可用 <code>WS_BIN</code> 选择应用二进制。不要在构建失败后回退到旧文件并把它当成功。</p>
+<p>启动器不会自动加 <code>--insecure-development</code>，需要由调用者明确决定。第一章命令已显式写出。</p>
+<h2>3. 运行目录与日志</h2>
+<p>每次启动输出 <code>WS_RUN_DIR</code>，包含本次有界轮转日志和最终 <code>result.json</code>。如设置这个变量，必须选择尚不存在的独立路径；启动器拒绝复用已有目录，避免把旧日志误当新结果。</p>
+<p>没有显式数据参数时，启动器把数据放进本次运行目录。要跨次复用，使用 <code>--data</code> 绝对路径或 <code>WS_DATA</code>。<code>--keep</code> 与 <code>--serve-only</code> 要求明确数据位置，以免误选新建空目录。</p>
+<p><code>result.json</code> 应结合日志和业务检查解读；某份结果文件存在不能证明这次应用成功，更不能证明之后进程一直健康。</p>
+<h2>4. 就绪、健康、完成和退出</h2>
+<p>就绪意味着本次拥有的进程仍活着，并且实际 <code>/stats</code> 返回有效结构。READY 日志本身不是健康证明，某个旧进程在同端口响应也不能替代本次实例验证。</p>
+<p>健康需要持续检查网关和业务响应。抓取完成是没有更多计划工作或预算/目标达成，并完成检查点。退出则需要服务停止和资源回收。</p>
+<p>自动化脚本应分别记录这些状态。比如 <code>/stats</code> 返回 200 时，抓取仍可能在进行；任务完成后，Web 服务也可能仍正常运行。</p>
+<h2>5. 启动器环境变量</h2>
+<ul>
+<li><code>WS_PROFILE</code>：<code>dev</code> 或默认 release。</li>
+<li><code>WS_SKIP_BUILD</code>：显式跳过本次源码构建。</li>
+<li><code>WS_BIN</code>：跳过构建时选择已有二进制。</li>
+<li><code>WS_RUN_DIR</code>：本次独占、尚不存在的证据目录。</li>
+<li><code>WS_DATA</code>：明确的持久化数据位置。</li>
+<li><code>WS_PORT</code>、<code>WS_SITES</code>、<code>WS_DEPTH</code>：对应 CLI 的默认值，显式 CLI 优先。</li>
+<li><code>WS_STARTUP_TIMEOUT</code>：启动就绪期限，默认 180 秒。</li>
+<li><code>WS_BUILD_TIMEOUT</code>：每项构建期限，默认 1200 秒。</li>
+<li><code>WS_TIMEOUT</code>：可选整个运行期限。</li>
+<li><code>WS_RAY_HTTP_PROXY</code>：仅 Ray 侧代理，不改变 Rust 抓取器禁用环境代理的行为。</li>
+</ul>
+<p>这些变量属于启动工具，不等于原始 Rust CLI 都识别相同变量。自动化时保留最终命令、数据路径和运行目录。</p>
+<h2>6. 正常停止</h2>
+<p>INT/TERM 先给应用机会结束当前批次、持久化和回收组件，随后再停止网关进程组。启动器有有限宽限期，不能无限等待失联网关。</p>
+<p>父启动进程遭 SIGKILL 时无法执行普通 finally，但 guardian 可通过控制通道 EOF 回收拥有的进程。它不替代业务检查点，也不意味着强杀与正常停止有相同数据保障。</p>
+<p>不要使用全局 <code>pkill java</code>、<code>ray stop</code> 或删除共享 <code>/tmp</code> 的方式“清理教程”。这些命令可能破坏其他项目。清理应依据本次拥有的进程与目录。</p>
+<h2>7. 本机 registry 实验</h2>
+<p>保持第一章的测试网站运行，改用另一个数据目录：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/deploy/run-registry.sh --insecure-development \
+  --data <span class="hljs-string">&quot;<span class="hljs-variable">$PWD</span>/.local-websearch-registry&quot;</span> \
+  --crawl-origin http://127.0.0.1:18080 \
+  --pages 10 --sites 10 --maxdepth 2 --port 0 \
+  http://127.0.0.1:18080/</code></pre></div><p>主要差异是网关主动回连应用，而业务协议和持久化规则相同。注册是否完成要看真正活跃的连接与预期身份，不能只看“知道这个地址”。</p>
+<h2>8. 远端分发与 registry</h2>
+<p>先构建并分发到每台目标机器上的<strong>新版本目录</strong>：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/deploy/distribute.sh user@host-a,user@host-b,user@host-c \
+  --root /opt/parrot/websearch-guide-v1</code></pre></div><p>SSH 连接、目标权限、运行时和网络由你准备。目录不应覆盖已有发布。分发包含完整依赖并验证归档，但不提供跨多台机器的原子发布事务，也不能替代可信签名与发布来源管理。</p>
+<p>应用机器执行，替换 APP_IP 和 seed：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>./target/release/websearch --insecure-development \
+  --<span class="hljs-built_in">bind</span> 0.0.0.0:19870 --<span class="hljs-built_in">wait</span> 60 \
+  --node-root /opt/parrot/websearch-guide-v1 \
+  --data /absolute/local-journal --index-data /var/lib/websearch-guide \
+  --pages 100 https://example.org/</code></pre></div><p>三个目标机器分别执行包内对应脚本，源码工作树内的形式如下：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>/opt/parrot/websearch-guide-v1/start-remote.sh erl APP_IP:19870 \
+  --root /opt/parrot/websearch-guide-v1
+/opt/parrot/websearch-guide-v1/start-remote.sh ray APP_IP:19870 \
+  --root /opt/parrot/websearch-guide-v1
+/opt/parrot/websearch-guide-v1/start-remote.sh jvm APP_IP:19870 \
+  --root /opt/parrot/websearch-guide-v1 --data /var/lib/websearch-guide</code></pre></div><p>这三条命令应在各自目标机器执行，不是同时复制到应用终端。分发后的脚本就在发布根目录。<code>--node-root</code> 是远端业务制品根；应用的 <code>--data</code> 是本地 journal；<code>--index-data</code> 和 JVM 启动脚本的 <code>--data</code> 要协调为同一远端索引根。</p>
+<p>当前角色期望的网关身份包括 <code>erl-gw-1</code>、<code>ray-gw-1</code>、<code>jvm-search-1</code>。serve-only 只需 JVM。注册超时先检查身份、路由、防火墙和握手，不要通过随机放宽预期身份绕过错误。</p>
+<h2>9. 手工 direct 连接</h2>
+<p>网关已独立启动并部署文件就位时，可使用：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>./target/release/websearch --insecure-development \
+  erl=10.0.0.11:19871 ray=10.0.0.12:19873 jvm=10.0.0.13:19872 \
+  --node-root /opt/parrot/websearch-guide-v1 \
+  --data /absolute/local-journal --index-data /var/lib/websearch-guide \
+  --pages 100 https://example.org/</code></pre></div><p>地址是示意，必须换成你实际运行的网关。direct 参数使用具体 IP 和非零端口；IPv6 使用 <code>[地址]:端口</code>。网关连接地址与 crawler 允许访问的网页 origin 是两类独立配置。</p>
+<h2>10. 容器运行</h2>
+<p>先阅读<a href="../deploy/images/README.md">镜像说明</a>。需要 Docker Compose、BuildKit、匹配的 Rust musl target、cargo-zigbuild/Zig，以及对应 CPU 平台支持。不是安装 Docker 后就自动拥有所有跨编译依赖。</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>WS_PLATFORM=linux/amd64 apps/websearch/deploy/compose.sh up \
+  --insecure-development --pages 20 https://example.org/
+apps/websearch/deploy/compose.sh ps
+apps/websearch/deploy/compose.sh stats
+apps/websearch/deploy/compose.sh search Parrot
+apps/websearch/deploy/compose.sh logs app
+apps/websearch/deploy/compose.sh down</code></pre></div><p>ARM64 使用 <code>WS_PLATFORM=linux/arm64</code>；包装器当前默认是 ARM64，不应在 AMD64 主机上忽略平台。以实际打印的 Web 发布地址为准，默认宿主映射为 loopback 8188。</p>
+<p>镜像封装通用运行时和协议层，业务制品按部署配置挂载；<code>file://</code> 制品地址指容器内路径。宿主能看到某个 jar 不代表容器能看到同一路径。</p>
+<p><code>compose.sh down</code> 先停应用，保留网关给最终提交使用，再关闭服务。<strong><code>compose.sh down -v</code> 会删除卷中的持久化数据。</strong> 不要把 <code>-v</code> 当例行停止参数。</p>
+<p>Ray 容器需要 init/subreaper 处理孤儿进程，仓库 Compose 已有相应配置。容器内进程回收与业务 Actor 退休仍是两个层面。</p>
+<p>本机语料的 <code>127.0.0.1</code> 在容器中指容器自身。不要原样把第一章命令搬进容器后期待访问宿主 HTTP 服务；需要在容器网络中部署语料或明确配置可达且被允许的目标。</p>
+<h2>11. 原生宿主包</h2>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>python3 apps/websearch/deploy/package_host.py \
+  --output /absolute/new-output/websearch-host.tar.gz</code></pre></div><p>脚本构建宿主并收集运行资源、业务制品、依赖、MANIFEST 和 RELEASE 元数据，输出位置应为新文件。包内指南说明如何使用接收器校验和安装。</p>
+<p>包可脱离源码与构建机 Maven 缓存运行，但仍需要兼容的操作系统/架构、Python/Ray/jieba、Java 与 Erlang。它不是包含所有系统运行时的独立静态程序。</p>
+<p>安装后以包内 <code>bin/websearch --manifest ...</code> 运行，数据放到发布目录之外的绝对路径。默认清单相对 data 不适合只读发布目录。<code>--runtime-root</code> 可明确选择完整本机运行资源根。</p>
+<h2>12. 日常运维检查</h2>
+<p>至少记录：版本与制品摘要、运行模式、实际端口、数据目录绑定、各进程存活、索引文档/词项数、提交耗时、最新检查点、磁盘空间、失败与退出码。</p>
+<p>查询超时先区分 HTTP 入口、Parrot 请求、JVM Actor 队列和磁盘提交。CPU 高先判断 tokenizer 分词、HTML 处理还是 JVM 快照；不要笼统增加所有线程池。</p>
+<p>对外提供服务之前，独立设计认证、TLS、管理面网络隔离、反向代理限制、备份恢复、容量和告警。当前教程没有完成这些生产验收，不应把未认证跨机示例称为安全上线方案。</p>
+</template>
+<template id="page-09-development-and-testing" data-title="09 开发扩展与正确验证" data-group="WebSearch 案例" data-source="cases/websearch/09-development-and-testing.md"><h1>09 开发扩展与正确验证</h1>
+<p>本章从使用者过渡到开发者：修改搜索质量、增加组件或实现新业务时，如何让 Parrot 的消息和生命周期真正接到端到端流程。</p>
+<h2>1. 先建立可重复基线</h2>
+<p>保留第一次成功运行的源码版本、构建模式、依赖版本、语料、参数、数据目录和结果。新行为使用新的数据目录验证，避免旧索引让错误代码看似成功。</p>
+<p>第一章语料同时由 <code>run_tutorial_integration.py</code> 启动独占 HTTP 服务进行真实回归：检查精确三页、中文与 BM25 查询、robots 禁止页零请求，以及整个 JVM 重启后的结果和分数。网站首页统一链接到 <code>/</code>；HTTP 服务也能提供 <code>/index.html</code>，但它是另一个 URL，不能依靠页面内容相同获得 URL 去重。其它业务回归应使用每次唯一的搜索标识，并保存实际请求记录。</p>
+<p>验证问题要具体：想证明“新词能搜索”就比较精确 URL；想证明“重试不重复累加”就比较 TF 或 BM25 分数；想证明“停止能清理”就检查实际组件和进程，而不是只看退出码。</p>
+<h2>2. 修改分词和停用词</h2>
+<p>入口为 <a href="../apps/websearch/python/tokenizer.py">tokenizer.py</a> 的 <code>_tokenize</code> 与 <code>_STOP</code>。修改过滤规则会改变 TF、文档长度、词项数和搜索排名，因此不是只改变显示效果。</p>
+<p>开发步骤：准备包含旧词、新词、停用词和零有效词的文档；记录预期 term 集；验证 Terms；验证完整文档提交；检查 JVM 查询分词是否兼容；重启 JVM 后再次比较。</p>
+<p>只改 Python 停用词不能保证 JVM 查询端同步变化。词典版本也应作为发布输入记录。已有文档不会因为代码升级自动重新抓取和分词，必须规划重新索引或明确更新流程。</p>
+<h2>3. 扩展 HTML 抽取</h2>
+<p>先定位 Rust 抽取函数与 <a href="../apps/websearch/src/html_tests.rs">HTML 测试</a>。如果支持新的标签、正文提取或编码，至少准备畸形标签、注释、script/style、相对链接、Unicode 与超大输入。</p>
+<p>保持职责清晰：抽取器输出纯文本和规范化链接；tokenizer 不应被迫重新解析 HTML。若改成浏览器渲染抓取，需要重新设计执行隔离、资源限制、重定向和目标访问策略，不能仅在函数名里写 browser。</p>
+<h2>4. 新增一个业务消息</h2>
+<p>例子：希望 search 提供按文档 ID 查询元数据的功能。先定义 <code>GetDocumentV1</code> 与结果协议，明确不存在时的结果、字符串上限和读一致性。</p>
+<p>实现要跨越 Rust 类型注册、请求编码、JVM handler、回复编码、Rust 解码、业务调用与 UI/接口。若只写了 JVM handler，使用者无法调用，就没有完成接线。</p>
+<p>测试覆盖成功、不存在、错误类型、截断、尾部字节、无效 UTF-8 和超过上限。最后通过真实 Wire 与实际 HTTP 使用入口验证。遵循第五章的版本化规则。</p>
+<h2>5. 新增一个独立组件</h2>
+<p>例如在分词前增加语言检测：</p>
+<p>当前 Websearch 专用清单宿主要求输入恰好四个组件，并严格解析三个远端角色，因此新增第五组件首先需要扩展 <code>application.rs</code> 的拓扑校验、角色解析和 workflow 引用结构。以下是需要开发的完整步骤，不是仅编辑现有 TOML 就能启用的功能。</p>
+<ol>
+<li>定义检测输入、结果、预算和失败策略。</li>
+<li>选择运行时与已有网关方言，提供真实入口和制品。</li>
+<li>扩展宿主拓扑与角色校验，在清单声明组件与依赖，增加必要 wiring。</li>
+<li>在宿主/业务中取得引用，实际调用并使用结果。</li>
+<li>定义超时后停止、跳过还是重试，说明对任务完成记录的影响。</li>
+<li>将启动失败、部署中断和停止回收纳入生命周期。</li>
+<li>用真实语料证明检测结果改变后续行为，并在重启恢复后保持一致。</li>
+</ol>
+<p>“清单多了一段”只能证明声明存在；没有真实调用和结果影响就不能算功能完成。</p>
+<h2>6. 把 Websearch 的模式用于自己的应用</h2>
+<p>可以复用的模式是：Actor 封装状态，消息定义操作边界，网关屏蔽运行时差异，清单描述拓扑，宿主提供业务工厂，持久化确认定义恢复顺序。</p>
+<p>应重新设计的部分包括 URL 身份、页面预算、词项布局、索引快照和抓取日志。比如支付或邮件发送不能通过“完整替换文档”获得相同幂等性质，需要各自业务键、去重记录和外部系统确认。</p>
+<p>从最小本地 Actor 开始，再用两个进程跑一条真实远程请求，最后加入清单与恢复。不要在第一步同时启用全部框架 feature，导致无法判断错误来自哪里。</p>
+<h2>7. 分层测试入口</h2>
+<p>Rust 业务解析与局部逻辑：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>CARGO_BUILD_JOBS=2 cargo <span class="hljs-built_in">test</span> --locked -p websearch</code></pre></div><p>Python 启动工具、部署与测试辅助契约：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>python3 -m unittest discover -s apps/websearch/tests -p <span class="hljs-string">&#x27;test_*.py&#x27;</span> -v</code></pre></div><p>真实 JVM Actor 的索引、存储与检索契约：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>bash apps/websearch/jvm/test.sh</code></pre></div><p>Websearch 主机多语言端到端：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>apps/websearch/tests/run_all.sh</code></pre></div><p>最后一个入口默认执行构建与真实 Rust/Erlang/Ray/JVM 业务场景，要求所有依赖齐备。<code>--no-build</code> 明确测试已有 debug 制品，不应把它记录为新源码构建成功。<code>--fast</code> 是兼容入口，不是可以省略所有真实组件的替代方案。</p>
+<p>具体范围与前提见 <a href="../apps/websearch/tests/README.md">测试说明</a>。其中可能保留历史批次结论；你自己的验收结论应以本次结果为准。</p>
+<h3>网络受限环境</h3>
+<p>真实 TCP/UDP 合同需要允许监听回环端口。<code>crates/parrot/tests/support/network.rs</code>
+的能力探测默认在 bind 失败时报错；仅当错误为权限拒绝，并显式设置
+<code>PARROT_ALLOW_NETWORK_TEST_SKIP=1</code> 时，采用该 helper 的测试才会提前返回并打印原因。
+此开关仅适用于受限环境中的局部检查，不能用于网络或发布验收。Rust 测试 harness
+会将这种提前返回显示为通过，因此记录结果时必须另外列出未执行的协议场景。
+其它 bind 错误继续失败，不能通过该开关隐藏。</p>
+<p>完整 workspace 还需要先准备实际业务制品及语言工具链，例如
+<code>make build-crawler-business build-crawler-components build-ts</code>，并先安装 TypeScript
+项目锁定的 npm 依赖。源码冻结包不自动包含 <code>node_modules</code>、JAR、BEAM 或业务构建回执。
+大量真实运行时并行测试会消耗文件描述符；Linux 完整回归可显式使用
+<code>ulimit -n 65536</code> 与 <code>RUST_TEST_THREADS=4</code>，同时保留默认环境下的首次失败记录。
+此配置不证明低资源条件下的正确性；线程耗尽合同由独立受限门禁验证。</p>
+<h2>8. 按目标增加真实入口门禁</h2>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>python3 apps/websearch/tests/run_launcher_integration.py
+python3 apps/websearch/tests/run_tutorial_integration.py
+python3 apps/websearch/tests/run_manifest_integration.py
+python3 apps/websearch/tests/run_distribution_integration.py
+python3 scripts/verify_websearch_images.py</code></pre></div><p>分别覆盖监督启动入口、本书实际语料与服务重启、清单装配、可迁移分发和容器矩阵。它们依赖不同工具和产物，应按各脚本与测试说明准备。教程门禁默认重建，显式 <code>--no-build --binary /absolute/path/to/websearch</code> 可复用指定产物，报告会记录跳过构建及其摘要。分发集成使用本地 shell 替代 SSH 传输，因此不证明真实 SSH 认证与异构机器兼容。</p>
+<p>组件生命周期还可以运行：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>CARGO_BUILD_JOBS=2 cargo <span class="hljs-built_in">test</span> --locked -p websearch \
+  --<span class="hljs-built_in">test</span> component_lifecycle_process</code></pre></div><p>其可控 TCP 对端有利于精确注入管理失败，但不能替代真实 Erlang/Ray/JVM 组件测试。不同夹具提供不同证据，不应混成“完整系统通过”。</p>
+<h2>9. 什么样的断言能证伪缺陷</h2>
+<p>文档替换：先写含 A/B 的文档，再用同 ID 写只含 C 的文档。断言 A/B 搜不到，C 只关联预期文档，重复写 C 的分数不变。</p>
+<p>零词文档：先写有词文档，再替换为空词集合。断言旧 postings 删除，但元数据仍存在，重启后保持相同状态。</p>
+<p>持久化：观察确认后杀死整个 JVM，使用相同数据根重新启动，比较精确结果。仅重建 Rust 客户端不能证明磁盘恢复。</p>
+<p>任务重放：在远端检查点成功、本地完成尚未记录的窗口中断，恢复后检查 URL 与分数不变，未完成任务没有丢失。</p>
+<p>安全抓取：公网 URL 重定向到私网目标应被拒绝，且目标服务实际请求计数为零。只断言抓取器返回错误，无法排除请求已经发出。</p>
+<p>robots：提供明确拒绝路径，记录真实 HTTP 请求，断言禁止页面没有被请求和索引。不要只看搜索不到，因为抽取或分词错误也会造成相同结果。</p>
+<p>生命周期：部署回执丢失但远端组件实际存在时，停止流程仍应请求精确实例回收。只断言 socket EOF 不能证明 Actor 已销毁。</p>
+<p>租约与单例：注入时间和 <code>quorum_ok</code> 的本地测试应检查过期／确认丢失的实际降级事件、同代次不能复活、续约与旧观察、单调时间和期限边界；它不等于kill进程、分区、持久fencing或真实接管耗时。执行端唯一性必须观测旧／新owner的真实副作用和旧命令拒绝，不能只看两份内存状态。SWIM Alive不提供互斥多数授予；当前实现边界见 <a href="../docs/SINGLETON_LEASE.md">Singleton租约</a>。</p>
+<p>分片：保存成员移除前的真实owner映射，断言精确迁移键集、未受影响记录及旧宿主保留；空成员集也须请求退休。spawn前先预留代次，所有回调携带原lease；同key同node替代后，陈旧回调不得激活、退休或删除新记录。验证取消构造、成员恢复和真实退休后才能重建。实际本地状态交接须使用不同实例、原实例退休回执及明确的checkpoint和效果ID；对同一实例累计发送不能证明drain或迁移。新增／移除节点的最小扰动、无效配置原子拒绝及地址字节边界另有公开契约，见<a href="../docs/SHARDING.md">本地分片契约</a>。独立进程kill／分区／重启、网络重试／去重和接收端fencing仍需真实端到端测试。</p>
+<p>生命周期追踪：分别核对构造器的创建身份、实际初始化/停止钩子的独立子身份、future 清理和记录终态。挂起不应提前完成，未调用的钩子不应有记录；首次停止请求的等待者取消后，后续等待者不能替换它的父身份。工厂单次失败测试应显式选择停止策略，重启测试则单独验证替代代次及触发失败的真实消息。动态工厂在代次交替时可能拒绝投递，应等待替代初始化的真实进入门再验证业务，不能误套类型化工厂的保留邮箱契约。见<a href="../docs/ACTOR_LIFECYCLE_TRACE.md">生命周期钩子追踪</a>。</p>
+<p>Native生命周期：用真实Rust／C动态库验证load／construct／drain／retire，等待独立C构造／dlclose进入门后再检查记录仍在途，取消等待不能提前完成。记录必须与实际hook调用一一对应，缓存drain回执不产生新调用，失败加载不伪造构造／drain，ABI panic与普通错误分开检查；同时核对业务回复、destroy次数和真实退休。首次stop显式None不能被后续身份覆盖。HTTP按实际kind和父子身份核对，测试枚举所有kind时按种类数量分配容量并检查零淘汰。宿主记录不证明guest收到生命周期追踪能力，见<a href="../docs/NATIVE_WORKER_LIFECYCLE.md">Native worker生命周期</a>。</p>
+<p>Native guest生命周期另用可选独立ABI验证：将guest实际观察身份与host阶段记录比较，检查嵌套span及成功／错误／panic的未结束终态。构造、消息、drain和销毁间过期句柄不得复用；每次真实调用分别有256额度，不能因完成早就无限录制。失败drain仍销毁，多个实例必须先全部drain再开始销毁，每次destroy无论返回码都实际释放且不重试。兼容性同时验证旧入口不隐式启用扩展、旧guest回退及依赖库外来descriptor拒绝；取消等待和关闭recorder不能提前结束正在执行的hook。实际HTTP与Node本地管理测试不冒称独立网络或跨平台认证，见<a href="../docs/NATIVE_GUEST_LIFECYCLE.md">Native guest生命周期</a>。</p>
+<p>Wasm录制适配器：使用实际component测试宿主返回零ID、跨trace、根span复用、活跃／已完成子span复用时的拒绝。既要检查返回原因，也要检查拒绝项没有发布句柄或占用额度、所有owner恰好析构一次、已完成状态保持、未结束状态为Error，以及下一调用从新实例执行；拒绝项析构panic不能替换原错误。正常256项额度和同步／异步ASK、TELL、启动、drain应单独作为正控，不能只检查错误代码编译成功。身份历史按调用有界，不把本次去重声称为跨调用全局唯一性或认证，见<a href="../docs/WASM_TRACE_CONTEXT.md">Wasm追踪</a>。</p>
+<p>Wasm恢复启动：对实际毒化Store的恢复on_start与随后业务／drain分别核对根身份、guest子记录、256+256预算及跨trap句柄的精确接续。新增<code>recovery_recording</code>契约和App录制测试检查健康／未启动／显式启动／重建失败不伪造恢复、默认拒绝、显式None、identity-only与关闭recorder、失败恢复不执行后续阶段、scope工厂／回调／析构错误和取消。真实宿主消息、HTTP及Node Stop测试核对完整父链；构造消息请求future应置于trace作用域内，不能构造后才安装上下文。异步挂起测试检查import构造、每次poll、正常及取消Drop的上下文、尚未结束的真实recording owner，以及作用域返回后的TLS隔离；完整future析构失败传播仍单列F1/F2，不从本批局部通过外推。命令与限制见<a href="../docs/WASM_TRACE_CONTEXT.md#recovery-startup">恢复启动</a>。</p>
+<p>Wasm异步回归要分别覆盖host future构造、poll、完成后Drop和取消Drop。构造／poll
+失败且清理正常时允许毒化Store重建；future、订阅或恢复scope清理失败则保存首次
+错误，<code>cleanup_error()</code>可在取消后查询，<code>is_alive()</code>为false，不得重建后继续执行。
+已接纳recording的显式finish、未结束span退休及root析构／finish失败遵守同一契约，
+覆盖同步、异步和恢复取消；同步恢复scope析构失败也不得丢失。较早future错误不被
+后续recording失败覆盖，后续兄弟span收到Panicked，已发出的终态不倒改；准入前拒绝
+或未poll的recording清理不得改变组件状态。使用实际component的
+<code>cargo test -p parrot-wasm --all-features --test recording_cleanup</code>验证这些边界。
+服务订阅还须验证同一次调用的后续副作用：<code>next</code>因EOF、Closed或非法事件退休接收器时，
+析构失败必须在返回guest前trap，不能等最终退出时才报告错误。使用实际component的
+<code>cargo test -p parrot-wasm --all-features --test service_next_cleanup</code>，让guest在next后
+紧接注册及TELL，分别检查ASK／TELL／启动／drain／恢复启动没有越过清理失败，兄弟
+接收器仍逐项退休且每个owner只析构一次；正常退休、4096字节UTF-8事件、超时及
+普通非终结错误应作为独立正控，保持正常继续执行和handle存活语义。
+检查实际guest／恢复／App lifecycle记录为Panicked，并验证drain重复查询保存真实
+清理错误且不重调guest。还须直接丢弃尚未poll的初始化／ASK／TELL／start／drain
+future，检查传入capability析构受保护、未读取parent／运行guest或改变状态。
+<code>async_cleanup</code>的三个ignored入口是由父测试实际执行的进程内故障worker，父测试
+必须断言子进程成功及确实执行一项测试，不能只看父进程退出码。独立源码变体的
+编译失败、signal／abort、零测试和过期二进制都不能算行为检出；冻结tar要保留
+有效修改时间，并从编译日志和新增用例核实确实执行变化后的源码。</p>
+<p>追踪导出：按真实 kind 和因果身份查找记录，同一路径可能同时有初始化和消息记录。
+初始化成功、后续启动消息失败时不能把初始化也判为失败。HTTP 可将初始化与应用
+启动根拆成不同批次；失败回执须核对已确认、待确认和未导出余项的总账，重试保持
+原批次，环形缓冲丢失不能被 HTTP 成功掩盖。</p>
+<p>并发退休：先用明确的进入门确认构造器或析构器正在执行，再检查停止结果、路径预留和真实资源归还。不要把机器调度耗时当作业务截止时间。Tokio 的阻塞任务可能抑制虚拟时间自动推进，<code>sleep</code> 又有毫秒取整；测试应显式推进到配置期限之后，再等待对应回执，不能只推进恰好相同的时长便假定定时器已就绪。推进测试时钟不改变生产期限，也不替代退休语义断言。</p>
+<p>夹具看门狗：它只限制失控测试，不证明生产行为正确。报告超时前先释放夹具锁，释放守卫应能处理锁中毒，避免首个失败变成析构期间再次 panic 和进程 abort。用受控调度延迟验证夹具仍能检查原契约，同时保留原失败。工厂退休测试的真实修正与对照见 <a href="../docs/review/independent-2026-10-08/native-services-20261110/README.md">native 服务批次记录</a>。</p>
+<p>端口所有权：启动自己的监听进程占用候选端口，验证应用选择实际端口或明确失败，且无关进程仍存活。避免用“连接某端口成功”证明本次应用就绪。</p>
+<p>宿主委托 future：用独立子进程覆盖构造、poll、取消和完成后的 Drop，分别注入
+future 与 panic payload 析构异常。创建输出必须用真实 actor 验证：检查兜底清理
+之前已经实际退休、失败组件未执行 START、依赖最后停止、原引用未调用用户克隆
+或路径回调，并检查 context 可重新装配。组合业务错误、future 析构失败和依赖
+回滚失败时，既要检查所有诊断，也要检查 <code>primary_error()</code> 仍保留原类别。
+部分创建错误另验证其返回的原身份全部被接管，不能只检查错误文本。
+入口为 <code>cargo test -p parrot-app --features host --test host_future_ownership</code>。</p>
+<p>还要检查外层 async 块内部直接 await 的委托。<code>resolver_future_disposal</code> 除原有
+timeout/取消合同外，新增本地/网关查找、接线、派发和本地存活查询的构造异常、
+poll 与 Drop 连续异常及返回后析构失败合同。七种 poll/Drop 组合在只保护外层时
+实际 SIGABRT；修复直接委托边界后，31 项全部通过。父进程必须同时检查子进程
+状态和实际执行计数，检查兜底前真实退休，不能用 runtime 退出掩盖跳过的回滚。</p>
+<p>原生路径用例必须先构造当前文件系统支持的路径。Linux 使用非法 UTF-8 字节，
+macOS 等平台使用受支持的非 ASCII 名称；分别保留直接路径和符号链接读取断言。
+创建文件时返回 EILSEQ 只说明夹具前提不成立，不能当作加载器已经拒绝路径。
+FIFO 拒绝用例在独立子进程执行实际 loader，父进程在五秒内检查类型化错误、
+实际执行一项测试和成功退出，超时则终止并回收子进程。仅在同一异步 runtime
+外套 timeout 无法阻止阻塞 open 卡住测试。</p>
+<p><code>dylib_assembly</code> 的独立合同使用受限子进程调度，每次只运行一个合同进程，
+避免不同测试的动态库加载/卸载消耗彼此的生命周期期限。单项合同内仍运行原有
+并发、32 worker 负载及原截止时间，父进程检查实际执行且负责超时回收。
+此调整不证明生产中的 OS loader 竞争消失；需要独立的集成负载测试评估该风险。</p>
+<h2>10. 故障注入要改变真实业务边界</h2>
+<p>有效例子包括修改一条真实 Terms 回复中的 doc ID、把 DocumentsAck 数量改错、截断 Checkpoint 回复、让落盘同步失败、在指定窗口终止进程。</p>
+<p>预期应同时检查：非零退出或明确错误、没有错误完成标记、本地日志没有提前完成、远端状态符合可恢复规则、拥有的资源得到回收。</p>
+<p>只在一个模拟函数里返回 Err，而真实调用根本没有经过该函数，不能验证端到端失败处理。测试夹具也可能有错误，应记录实际线上 type key、请求和状态变化。</p>
+<h2>11. 项目级检查与证据边界</h2>
+<p>完整 workspace 需要 Node/npm、C++ 编译器、Wasm 工具和额外业务产物，准备过程见<a href="../README.md">根 README</a>。<code>cargo test -p websearch</code> 不是全项目门禁；主机端到端不是容器门禁；debug 正确性不是 release 性能结论。</p>
+<p>建议每次验收记录：源码 revision、dirty 状态、构建 profile、锁文件与依赖、平台、运行命令、成功/失败/未运行、日志路径和未覆盖范围。</p>
+<p>缺依赖应记为未执行或失败，不能写通过；被 ignore 的测试没有自动获得覆盖；只看到 CI 配置存在也不代表远端 CI 已成功。</p>
+<h2>12. 推荐练习</h2>
+<p>先在本地语料新增一页和链接，使用新目录冷启动，验证新 URL；再通过 keep 新增未发现 URL，观察追加与去重；然后运行 serve-only，确认不再请求语料站。</p>
+<p>接着在独立实验分支实现词项规则调整，写出精确 Terms 测试和 JVM 重启搜索测试。最后尝试新增只读消息，完成协议、handler、调用和 HTTP 展示全链。</p>
+<p>练习完成标准是可观察的真实业务行为与相应失败验证，不是修改行数、测试数量或漂亮的架构图。</p>
+</template>
+<template id="page-10-reference-and-troubleshooting" data-title="10 命令行、接口与排障参考" data-group="WebSearch 案例" data-source="cases/websearch/10-reference-and-troubleshooting.md"><h1>10 命令行、接口与排障参考</h1>
+<h2>1. 原始 CLI 形式</h2>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>websearch [HTTP(S)-seed ...] [erl=IP:PORT] [ray=IP:PORT] [jvm=IP:PORT]</code></pre></div><p>权威帮助由当前二进制输出：</p>
+<div class="listing"><div>bash<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>./target/release/websearch --<span class="hljs-built_in">help</span></code></pre></div><p>一般把选项放在 <code>--</code> 之前，把 seed 放在其后。单值选项重复通常被拒绝；<code>--crawl-origin</code> 可重复提供不同 origin。不要假设 shell 工具的“最后一个值生效”约定在这里也成立。</p>
+<h2>2. 抓取与网页参数</h2>
+<ul>
+<li><code>--pages N</code>：最大抓取尝试，默认 50000，必须大于零；失败也消耗。</li>
+<li><code>--sites N</code>：成功 host/port 目标，默认 100，必须大于零。</li>
+<li><code>--maxdepth N</code>：链接深度，默认 10，范围 0 到 65535；0 用于限制在种子层。</li>
+<li><code>--crawl-origin URL</code>：允许的精确 scheme/host/有效端口，可重复。显式 IP 可授权私网目标，域名仍受地址检查。</li>
+<li><code>--port N</code>：Web 服务端口，默认 8080；0 请求 OS 分配，范围受 u16 限制。</li>
+<li>seed：合法 HTTP(S) URL，不应携带用户名密码。<code>--</code> 后都按 seed 解析。</li>
+</ul>
+<p>未给 seed 时，普通模式使用内置种子；队列耗尽且目标未达成时也可能回填。origin 模式以列出的根为默认 seed，并禁用内置回填。</p>
+<p>Web 显式端口被占用时会尝试后续有限候选，最多二十个偏移；接近端口上界时不会溢出回绕。全部不可用则失败。始终访问应用实际报告的端口。</p>
+<p>当前原始 Web listener 绑定 <code>0.0.0.0</code>，即所有 IPv4 接口。READY 显示 loopback 访问地址不表示服务只监听 loopback。本机实验应在受控环境运行；需要限制暴露时使用系统防火墙、网络隔离或受控端口映射。</p>
+<h2>3. 数据与服务参数</h2>
+<ul>
+<li><code>--data DIR</code>：Rust journal/identity 目录，原始 CLI 默认 <code>./data</code>。启动器另有每次独立目录策略。</li>
+<li><code>--index-data DIR</code>：JVM 上的绝对索引数据根，会持久化用于后续运行。</li>
+<li><code>--keep</code>：保留已有索引与发现集合，恢复并继续工作。</li>
+<li><code>--serve-only</code>：隐含 keep，不抓取，拒绝 seed。</li>
+</ul>
+<p>没有 keep/serve-only 的普通抓取会创建新索引状态。不要把 data 路径一致误解为所有启动都会自动保留历史。</p>
+<h2>4. 网络与远端制品参数</h2>
+<ul>
+<li><code>erl=IP:PORT</code>、<code>ray=IP:PORT</code>、<code>jvm=IP:PORT</code>：direct 网关地址，具体 IP、非零端口，IPv6 使用方括号。</li>
+<li><code>--bind IP:PORT</code>：应用监听等待反拨，支持端口 0。跨机监听地址和网关连接地址必须可达。</li>
+<li><code>--wait N</code>：注册期限秒数，默认 60，范围 1 到 86400。</li>
+<li><code>--node-root DIR</code>：远端网关看到的绝对业务制品根。</li>
+<li><code>--insecure-development</code>：显式允许未认证远端开发模式，不提供 TLS 或认证。</li>
+</ul>
+<p>默认 direct 地址在原始应用中为本机 Erlang 19871、Ray 19873、JVM 19872。监督启动器会分配自己的动态端口，因此调试启动器时不要强行访问这些固定默认值。</p>
+<h2>5. 清单与检查参数</h2>
+<ul>
+<li><code>--manifest FILE</code>：启用本应用内置的清单宿主。</li>
+<li><code>--runtime-root DIR</code>：清单模式的本机网关运行资源根，要求绝对路径；安装宿主包可自动发现。</li>
+<li><code>--gateway-process-limit N</code>：清单宿主拥有的网关/编译器进程组上限，默认 64。</li>
+<li><code>--validate-only</code>：输入验证后退出，不启动真实业务、不修改存储或绑定服务端口。</li>
+<li><code>--help</code> / <code>-h</code>：显示帮助。</li>
+</ul>
+<p>runtime-root、gateway-process-limit 有适用模式限制，manifest 不允许混用手工 direct 地址或 node-root。具体组合以 CLI 错误为准，不要通过删校验来让配置“被接受”。</p>
+<h2>6. HTTP 入口</h2>
+<p><code>/</code>：搜索首页与导航。页面由 Rust 生成。</p>
+<p><code>/search?q=关键词&amp;p=1</code>：返回 HTML 搜索结果。p 是从 1 开始的结果页，限制在 1 到 10，每页十条。空查询重定向首页。</p>
+<p><code>/stats</code>：返回 JVM 健康统计 JSON。正常 200，远端或协议失败可返回 502。它不提供整个应用所有组件的统一健康证明。</p>
+<p><code>/docs?p=0</code>：按站点聚合的文档浏览 HTML。这里 p 从 0 开始，分页粒度与搜索不同。</p>
+<p><code>/terms?p=0</code>：词项及文档频率浏览 HTML，同样使用从 0 开始的分页。</p>
+<p>不要把 HTTP UI 当成已承诺稳定的通用 REST SDK。需要机器可读搜索 API 时，应定义和实现明确 schema、版本与错误语义。</p>
+<h2>7. 启动失败：缺少 JVM jar 或类</h2>
+<p>先确认 <code>make build-jvm</code>，再执行 Websearch build。检查业务 jar、通用网关 jar、classpath 与 jieba 词典资源。业务源码存在不代表 jar 已重新构建。</p>
+<p>容器中检查挂载点，远端检查 node-root，宿主包检查 runtime 树。构建机 <code>~/.m2</code> 的绝对路径不能直接当成另一台机器的运行依赖。</p>
+<h2>8. 启动失败：Ray 或 jieba 不可用</h2>
+<p>在启动所使用的同一个 shell 执行 <code>python3 -c &#39;import ray, jieba&#39;</code>。检查 venv 是否激活、Python 是否是支持版本、Ray wheel 是否适合平台、依赖是否完整。</p>
+<p>不要只在另一个终端导入成功就认为启动器也用了那个解释器。容器镜像使用独立锁定依赖，宿主 pip 安装不改变容器内容。</p>
+<h2>9. 注册超时或连接拒绝</h2>
+<p>确认应用监听已建立、网关进程仍活着、APP_IP 是网关可达地址、端口与防火墙正确、节点身份符合预期。<code>0.0.0.0</code> 是监听通配地址，不应作为跨机目标地址。</p>
+<p>检查是否混淆 Web 端口与 Wire 注册端口；浏览器端口不是网关握手入口。serve-only 只需要 JVM，不应等待不存在的其他角色。</p>
+<h2>10. 页面能打开但搜不到内容</h2>
+<p>先查 <code>/stats</code> 文档数，再看 <code>/docs</code> 和 <code>/terms</code>，再查抓取日志及语料 HTTP 日志。判断是没抓到、robots 拒绝、编码/抽取失败、词被过滤、索引未提交还是查询分词不同。</p>
+<p>确认访问的是本次 READY 地址，数据目录不是空的新目录。不要仅通过延长 sleep 等待一个已经退出的抓取器。</p>
+<p>自然语言单字可能被过滤，脚本渲染正文可能没有被抽取。先用第一章受控语料排除网络和网页差异，再排查目标网站。</p>
+<h2>11. 本机 URL 被拒绝</h2>
+<p>这是默认目标安全策略的预期行为。受控实验显式传 <code>--crawl-origin http://127.0.0.1:18080</code>，且 seed 协议和端口完全匹配。</p>
+<p>不要把所有私网限制删掉，也不要用代理把目标绕过去。需要抓企业内网时应逐项设计授权 origin、部署网络和访问控制，并验证重定向不能越界。</p>
+<h2>12. --keep 没有更新修改过的网页</h2>
+<p>keep 保留发现集合，已见 URL 不保证再次抓取。这不是通用 freshness 调度器。可在新目录冷启动对比，或开发有版本/期限的重抓机制，并验证它与任务日志、ID 和文档替换配合。</p>
+<h2>13. 重启后索引消失</h2>
+<p>先检查是否误用了不带 keep 的普通抓取、启动器是否选择了新的运行目录、JVM WS_DATA/index-data 是否变化、容器是否删除了卷。</p>
+<p>不要立即重复启动更多实例。如果是路径配错，先停止并成套保护已有目录，再恢复正确绑定。若已明确执行冷重置，不能靠修改去重文件恢复被替换的索引。</p>
+<h2>14. 日志说已落盘，但退出仍失败</h2>
+<p>落盘之后还可能发生组件退休、HTTP 排空或网关回收失败。保留所有错误，检查最终退出码和 result；不能截取一行成功日志作为本次完整运行成功的依据。</p>
+<p>反过来，落盘请求超时不意味着磁盘一定没写。继续处理前按第七章验证检查点，不要盲目提交不幂等的增量。</p>
+<h2>15. Bad payload、未知类型或确认数量错误</h2>
+<p>核对 Rust 与对端是否使用同版本制品，type key 是否一致，整数宽度和小端是否一致，字符串长度是否按 UTF-8 字节计算，是否有尾部字节。</p>
+<p>错误回复应导致显式失败。不要把错误转为空 Vec、忽略缺失或类型错误的必需字段，或接受任意 ACK 数量来“提高容错”；那可能把协议错误变成静默数据损坏。当前结构化 JSON 回复允许未知扩展字段，以便兼容新增字段；这不允许省略必需字段、放宽数值范围或接受二进制载荷的尾部字节。清单业务 settings 另有严格字段检查，不应把两种规则混用。</p>
+<h2>16. 数据锁、摘要或历史错误</h2>
+<p>依次检查是否有并发实例、Rust/JVM 是否配对、备份是否成套、是否降级读取新格式、是否手工移动或改写数据。保存原始文件及版本信息。</p>
+<p>这些错误不是建议用户删除 lock、journal 或最新 segment 的提示。只有明确接受丢弃旧状态时，才选择新的数据目录冷启动。</p>
+<h2>17. 当前能力边界速查</h2>
+<ul>
+<li>真实支持：跨 Erlang/Ray/JVM 的业务请求、Rust 编排、HTTP 抓取、分词、完整索引与搜索、检查点恢复、清单接线及拥有资源的生命周期处理。</li>
+<li>需要独立验收：公网网页质量、DNS/网络攻击模型、真实跨机发布、容器平台、文件系统断电行为和高负载性能。</li>
+<li>不能从本 demo 推断：生产认证/TLS、全局 exactly-once、任意节点接管、复制共识、全网分片搜索、完整浏览器渲染或严格逐 origin 限速。</li>
+</ul>
+<h2>18. 提交一个有用的问题报告</h2>
+<p>提供源码 revision、平台/架构、Rust/Java/OTP/Python/Ray 版本、准确命令、运行模式、实际端口、WS_RUN_DIR、退出码、最小语料和可重现步骤。涉及恢复时注明冷启动/keep/serve-only、两个数据根和最后已知检查点。</p>
+<p>不要在公开问题中附访问凭据、敏感网页内容或不必要的内网地址。保留原始证据用于本地排查，并尽量以第一章的小语料复现。</p>
+<p>回到<a href="#websearch">文档首页</a>选择下一章，或查看<a href="#09-development-and-testing">测试指南</a>为问题建立能失败的回归用例。</p>
+</template>
+<script src="api/inventory.js"></script><script src="reader.js"></script></body></html>

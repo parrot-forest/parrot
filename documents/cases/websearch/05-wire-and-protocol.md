@@ -20,7 +20,7 @@ Rust 创建 `RemoteActorSystem`，启动后维护到多个节点的 TCP 长连�
 
 ## 3. Rust 为什么需要独立包装类型
 
-[main.rs](../apps/websearch/src/main.rs) 使用消息注册宏将不同 Rust 类型映射到不同 type key。例如 `WsPush` 对应 `bin:ws/Push`。
+[main.rs](../../../apps/websearch/src/main.rs) 使用消息注册宏将不同 Rust 类型映射到不同 type key。例如 `WsPush` 对应 `bin:ws/Push`。
 
 注册表在发送时根据类型查找编码器，在接收时根据 type key 查找解码器。即使两个消息都携带 `Vec<u8>`，也不应随意共用同一个消息类型，否则类型到 key 的映射会发生歧义。
 
@@ -119,7 +119,7 @@ Search、Healthz 和浏览回复虽然是 JSON，也需要 schema、字段类型
 
 ## 9. 有界解码为什么放在业务入口
 
-[protocol.rs](../apps/websearch/src/protocol.rs) 使用 `PayloadReader` 检查数量、最小记录长度、UTF-8、字段边界和尾部。示例中批次最多 65,536 项，传输帧也有长度限制。
+[protocol.rs](../../../apps/websearch/src/protocol.rs) 使用 `PayloadReader` 检查数量、最小记录长度、UTF-8、字段边界和尾部。示例中批次最多 65,536 项，传输帧也有长度限制。
 
 只在分配 Vec 后检查长度太晚；恶意 count 会先触发巨大分配。只检查 TCP 帧大小也不够，短载荷可以声称包含数十亿项。因此需要“帧预算 + 字段预算 + 数量预算 + 完整消费”多层验证。
 

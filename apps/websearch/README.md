@@ -26,7 +26,7 @@ Websearch 使用上述四种运行时，不是 Parrot 全部能力的演示或�
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | 运维手册——编译/部署/parrot 部署机制沙盘推演/监控/故障排查 |
 
 本 README 同时说明启动、持久化与恢复契约；三份技术文档按相同实现展开。
-循序渐进的完整教程与本地网页语料见 [documents](../../documents/README.md)。
+循序渐进的完整教程与本地网页语料见 [documents](../../documents/cases/websearch/README.md)。
 
 ## 获取运行版本的源码
 
@@ -59,7 +59,7 @@ apps/websearch/run.sh --insecure-development --serve-only --port 0 --data /absol
 ```
 
 公网 seed 不保证当前可访问。希望范围可控且无需公网网页时，使用
-[本地入门实验](../../documents/01-getting-started.md)。`--insecure-development`
+[本地入门实验](../../documents/cases/websearch/01-getting-started.md)。`--insecure-development`
 明确选择未认证开发连接，不提供 TLS 或生产权限隔离。
 原始 HTTP listener 绑定 `0.0.0.0`；READY 中的 loopback 地址不表示只监听本机。
 

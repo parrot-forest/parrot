@@ -211,7 +211,7 @@ JVM契约另覆盖摘要格式/每字节截断/完整CRC坏祖先/真实10万摘
 
 ## 使用者教程原语料
 
-`python3 apps/websearch/tests/run_tutorial_integration.py` 默认构建当前 dev 应用与网关，使用 `documents/examples/websearch-site` 原文件和真实 shell 启动器。显式 `--no-build --binary /absolute/path/to/websearch` 可复用已有产物，报告记录路径和 SHA-256，不代表本轮新构建。结果与失败数据保留在打印的 `/tmp/ws-tutorial-*` 目录。
+`python3 apps/websearch/tests/run_tutorial_integration.py` 默认构建当前 dev 应用与网关，使用 `documents/cases/websearch/examples/websearch-site` 原文件和真实 shell 启动器。显式 `--no-build --binary /absolute/path/to/websearch` 可复用已有产物，报告记录路径和 SHA-256，不代表本轮新构建。结果与失败数据保留在打印的 `/tmp/ws-tutorial-*` 目录。
 
 断言精确三页及 URL、中文查询、`BM25`/`bm25`/`Bm25` 相同结果和分数、禁止词零结果；HTTP 请求恰好为 robots、根页和两个子页各一次，不允许 `/index.html` 别名或禁止页请求。正常停止整个进程组后，serve-only 启动全新 JVM，结果分数不变且无新增抓取，并核对应用退出0、启动器信号退出143及各 guardian 退休。
 

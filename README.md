@@ -23,6 +23,8 @@
 
 ## Overview
 
+[Chinese developer handbook](documents/README.md) · [Architecture](documents/architecture/README.md) · [API stability and usage](documents/api/README.md) · [WebSearch case study](documents/cases/websearch/README.md). Open `documents/index.html` locally for the searchable reference.
+
 **Parrot** is a Rust actor framework providing a unified actor abstraction (`parrot-api`), pluggable **Actix** and **Thread** execution engines, a secure **Wire 1.0** remote/federation protocol over TCP and QUIC, and polyglot gateways spanning **Rust, JVM/Scala, Python, Erlang, C++, and TypeScript**.
 
 ### Key Features

@@ -56,20 +56,20 @@ manifest：Rust 应用内置的宿主读取 `websearch.app.toml`，规划组件�
 
 ## 6. 关键源码怎么读
 
-- [main.rs](../apps/websearch/src/main.rs)：消息包装、HTTP 客户端、HTML/UI、主入口与跨模块胶水。
-- [cli.rs](../apps/websearch/src/cli.rs)：参数解析、输入验证和默认值。
-- [application.rs](../apps/websearch/src/application.rs)：清单配置、Props 工厂、接线与 workflow 生命周期。
-- [host_runtime.rs](../apps/websearch/src/host_runtime.rs)：宿主运行资源定位。
-- [workload.rs](../apps/websearch/src/workload.rs)：真实抓取循环、恢复、发现、完成和提交顺序。
-- [indexing.rs](../apps/websearch/src/indexing.rs)：分词、回复验证、完整文档批次编码。
-- [protocol.rs](../apps/websearch/src/protocol.rs) 与 [json_protocol.rs](../apps/websearch/src/json_protocol.rs)：有界二进制与 JSON 回复解析。
-- [robots.rs](../apps/websearch/src/robots.rs)：robots 解析、缓存与网络访问约束。
-- [crawl_journal.rs](../apps/websearch/src/crawl_journal.rs)：任务与检查点日志。
-- [component_identity.rs](../apps/websearch/src/component_identity.rs) 与 [components.rs](../apps/websearch/src/components.rs)：持久化身份和精确组件回收。
-- [index_preparation.rs](../apps/websearch/src/index_preparation.rs)、[journal_compaction.rs](../apps/websearch/src/journal_compaction.rs)、[shutdown.rs](../apps/websearch/src/shutdown.rs)：准备、压缩与关闭。
-- [frontier.erl](../apps/websearch/erlang/frontier.erl)、[tokenizer.py](../apps/websearch/python/tokenizer.py)：两个独立语言业务实现。
-- [SearchComponent.scala](../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala)：索引与搜索 Actor。
-- [SnapshotStore.scala](../apps/websearch/jvm/src/main/scala/websearch/search/SnapshotStore.scala)：快照读取、校验和持久化。
+- [main.rs](../../../apps/websearch/src/main.rs)：消息包装、HTTP 客户端、HTML/UI、主入口与跨模块胶水。
+- [cli.rs](../../../apps/websearch/src/cli.rs)：参数解析、输入验证和默认值。
+- [application.rs](../../../apps/websearch/src/application.rs)：清单配置、Props 工厂、接线与 workflow 生命周期。
+- [host_runtime.rs](../../../apps/websearch/src/host_runtime.rs)：宿主运行资源定位。
+- [workload.rs](../../../apps/websearch/src/workload.rs)：真实抓取循环、恢复、发现、完成和提交顺序。
+- [indexing.rs](../../../apps/websearch/src/indexing.rs)：分词、回复验证、完整文档批次编码。
+- [protocol.rs](../../../apps/websearch/src/protocol.rs) 与 [json_protocol.rs](../../../apps/websearch/src/json_protocol.rs)：有界二进制与 JSON 回复解析。
+- [robots.rs](../../../apps/websearch/src/robots.rs)：robots 解析、缓存与网络访问约束。
+- [crawl_journal.rs](../../../apps/websearch/src/crawl_journal.rs)：任务与检查点日志。
+- [component_identity.rs](../../../apps/websearch/src/component_identity.rs) 与 [components.rs](../../../apps/websearch/src/components.rs)：持久化身份和精确组件回收。
+- [index_preparation.rs](../../../apps/websearch/src/index_preparation.rs)、[journal_compaction.rs](../../../apps/websearch/src/journal_compaction.rs)、[shutdown.rs](../../../apps/websearch/src/shutdown.rs)：准备、压缩与关闭。
+- [frontier.erl](../../../apps/websearch/erlang/frontier.erl)、[tokenizer.py](../../../apps/websearch/python/tokenizer.py)：两个独立语言业务实现。
+- [SearchComponent.scala](../../../apps/websearch/jvm/src/main/scala/websearch/search/SearchComponent.scala)：索引与搜索 Actor。
+- [SnapshotStore.scala](../../../apps/websearch/jvm/src/main/scala/websearch/search/SnapshotStore.scala)：快照读取、校验和持久化。
 
 建议阅读顺序：CLI → workload 主循环 → indexing → search → journal → application。先理解业务流，再深入框架源码，学习成本更低。
 

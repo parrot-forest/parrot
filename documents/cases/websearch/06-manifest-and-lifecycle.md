@@ -19,7 +19,7 @@
 
 ## 2. 顶层身份与组件声明
 
-[原始清单](../apps/websearch/websearch.app.toml) 的顶层 name/version 描述应用。组件分别声明 name、engine、artifact、deps、hooks 和 config。
+[原始清单](../../../apps/websearch/websearch.app.toml) 的顶层 name/version 描述应用。组件分别声明 name、engine、artifact、deps、hooks 和 config。
 
 ```toml
 [[components]]

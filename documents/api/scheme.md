@@ -1,0 +1,29 @@
+# Scheme、Datum 与 Wire v2
+
+以原生 Scheme 表达值和 Schema。`parrot-orchestration-scheme-api::wire` 提供 VM 无关帧，宿主和节点使用 `parrot-orchestration-scheme-adapter`。Wire v2 和 Actor 网络层 Wire 1.0 分别版本化。
+
+## 编解码
+
+```rust
+use parrot_orchestration_scheme_api::wire::{
+    SchemeHeader, SchemeWireEnvelope, WireError,
+};
+fn frame(header: SchemeHeader, payload: Vec<u8>, version: u64)
+    -> Result<SchemeWireEnvelope, WireError>
+{
+    let bytes = SchemeWireEnvelope::new(header, payload)?.encode()?;
+    SchemeWireEnvelope::decode(&bytes, version)
+}
+```
+
+encoding 使用 ENCODING。设置 request_id、租户、应用、消息类型、flow_version、追踪、能力和预算。对已有运行的控制消息提供 run_id。版本必须匹配且非零。MAX_HEADER 为 64 KiB，MAX_PAYLOAD 为 1 MiB 减 28 字节。摘要用于完整性检查，宿主仍要从认证上下文核对权限。头里没有独立 operation_id 和 event_id 字段，应用需在相应消息契约中保存这些标识。
+
+## 双向接入
+
+- Rust 主控使用 `SchemeSchema::compile(id, version, source)` 编译定义，`SchemeNode::new(context, source_name, source)` 建立节点。长期驻留的执行器按租户复用模板，限制排队与执行时间。
+- Scheme 主控通过 SchemeGraphHost 和 SchemeControl 暴露受权图操作。复用 `parrot_scheme` 的 Datum、HostReference、CapabilityRegistry 与 PendingToken。异步恢复要同时核对运行身份、令牌代次和宿主能力。
+- C 调用者先核对 `parrot_orch_abi_version`，建立 host 和 run，按 create、start、observe、complete 或 cancel 操作。返回缓冲用 `parrot_orch_buffer_free`，先释放 run 再释放 host。具体指针与所有权按 [FFI 实现](../../crates/parrot-orchestration/parrot-orchestration-scheme-ffi/src/lib.rs) 核对。
+
+**不要新用** compatibility 下的 SchemeDatum 和 InlineSchemeHost。JSON 只作显式投影。不要按请求创建 OS 线程与 Tokio Runtime。同步阻塞宿主需要隔离，协作式切片无法抢占任意阻塞操作。
+
+[独立消费者](../../integration/parrot-scheme-rust-orchestration/README.md) · [原生示例](../../interop/scheme/examples/README.md) · [帧实现](../../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs)

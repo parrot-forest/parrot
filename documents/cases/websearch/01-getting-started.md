@@ -90,7 +90,7 @@ CARGO_BUILD_JOBS=2 apps/websearch/build.sh
 
 ```bash
 python3 -m http.server 18080 --bind 127.0.0.1 \
-  --directory documents/examples/websearch-site
+  --directory documents/cases/websearch/examples/websearch-site
 ```
 
 浏览器打开 `http://127.0.0.1:18080/`，确认能看到“Parrot 本地实验站”。这个 HTTP 服务只是被抓取目标，不是 Parrot 网关，也不是搜索 UI。

@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "name": "parrot-handbook",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "inventory": "node inventory.mjs",
+    "test": "node check.mjs"
+  },
+  "devDependencies": {
+    "marked": "15.0.12",
+    "highlight.js": "11.11.1",
+    "lucide-static": "0.468.0",
+    "playwright-core": "1.53.2"
+  }
+}

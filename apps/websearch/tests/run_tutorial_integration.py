@@ -16,7 +16,7 @@ import threading
 
 import run_integration as web
 
-SITE = web.REPO / "documents/examples/websearch-site"
+SITE = web.REPO / "documents/cases/websearch/examples/websearch-site"
 
 
 class TutorialSite:
