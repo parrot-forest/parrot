@@ -28,7 +28,8 @@ class SchemaRecoveryTests(unittest.TestCase):
     def recover(self, case, markers, code=0, authority=None):
         if authority is None:
             authority = [{"active": "SCHEMA_AUTHORITY 1 true", "revoked": "SCHEMA_AUTHORITY 2 false",
-                          "rotated": "SCHEMA_AUTHORITY 3 true"}.get(case, "SCHEMA_AUTHORITY 1 true")]
+                          "rotated": "SCHEMA_AUTHORITY 3 true",
+                          "root-rotated": "SCHEMA_AUTHORITY 2 true"}.get(case, "SCHEMA_AUTHORITY 1 true")]
         markers = [*markers, *authority]
         out = "\n".join([*markers, f"SCHEMA_PHASE recover {case}", self.summary])
         result = subprocess.CompletedProcess([], code, out)
@@ -38,13 +39,23 @@ class SchemaRecoveryTests(unittest.TestCase):
             return controller.participant(args, {}, case, "recover", link="/db")
 
     def test_remote_success_requires_correct_vm_response(self):
-        for case in ("active", "rotated"):
+        for case in ("active", "rotated", "root-rotated"):
             worker, markers = self.recover(case, [self.backend, self.vm, self.completed])
             self.assertEqual(worker, "linux")
             controller.verify_approval(self.pending, self.finished, case, markers)
             for extra in ([], [self.vm, self.vm], ["SCHEMA_VM validated 5 7"]):
                 with self.subTest(case=case, extra=extra), self.assertRaises(RuntimeError):
                     self.recover(case, [self.backend, *extra])
+
+    def test_root_change_requires_a_distinct_deployment_marker(self):
+        args = SimpleNamespace(remote_bin=None, exe="participant")
+        good = "SCHEMA_ROOT transitioned 1 2"
+        for markers in ([], [good,good], ["SCHEMA_ROOT transitioned 1 3"]):
+            output = "\n".join([*markers, "SCHEMA_PHASE deploy root-rotated", self.summary])
+            with patch.object(controller.subprocess, "run",
+                              return_value=subprocess.CompletedProcess([], 0, output)):
+                with self.subTest(markers=markers), self.assertRaisesRegex(RuntimeError, "root transition"):
+                    controller.participant(args, {}, "root-rotated", "deploy")
 
     def test_authority_must_be_reported_once_and_match_the_epoch(self):
         for signals in ([], ["SCHEMA_AUTHORITY 2 true"], ["SCHEMA_AUTHORITY 1 true"]*2):

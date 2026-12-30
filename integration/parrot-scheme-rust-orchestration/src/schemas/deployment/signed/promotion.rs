@@ -44,7 +44,7 @@ async fn run_price_node(registry: SchemaRegistry, application: &str) {
 
 async fn deploy(case: &str) -> Bootstrap {
     let db = database().await;
-    let (admin, root) = grants::root();
+    let (admin, mut root) = grants::root();
     let (key, original) = issuer(1);
     let snapshot = publish().await;
     let store = PostgresSchemaDeployments::new(&db, SCOPE).unwrap();
@@ -66,6 +66,38 @@ async fn deploy(case: &str) -> Bootstrap {
         .unwrap();
     approval::prepare(&db, registry).await;
     let mut epoch = 1;
+    if case == "root-rotated" {
+        let (next_admin, mut next_root) = grants::root();
+        next_root.minimum_epoch = 2;
+        grants::rotate(
+            &store,
+            (&admin, root),
+            (&next_admin, next_root),
+            original.public_key,
+        )
+        .await
+        .unwrap();
+        assert!(store.require_authorized(root, &first).await.is_err());
+        assert!(store.require_authorized(next_root, &first).await.is_err());
+        let next = store.release(2, REVISION, snapshot.digest());
+        store
+            .install_authorized(
+                next_root,
+                &next,
+                &sign(&key, &next),
+                snapshot.as_bytes(),
+                SchemeSchema::compile_descriptor,
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .restore_authorized(root, |_| panic!("old root admitted"))
+            .await
+            .is_err());
+        root = next_root;
+        epoch = 2;
+        println!("SCHEMA_ROOT transitioned 1 2");
+    }
     if matches!(case, "revoked" | "rotated") {
         grants::publish(&store, &admin, root, 2, None).await;
         epoch = 2;
@@ -165,7 +197,7 @@ async fn participant() {
     let case = std::env::var("PARROT_SCHEMA_CASE").unwrap();
     assert!(matches!(
         case.as_str(),
-        "active" | "revoked" | "rotated" | "posted" | "unposted"
+        "active" | "revoked" | "rotated" | "root-rotated" | "posted" | "unposted"
     ));
     let phase = std::env::var("PARROT_SCHEMA_PHASE").unwrap();
     match phase.as_str() {

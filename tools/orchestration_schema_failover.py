@@ -25,7 +25,8 @@ STATE = """select jsonb_build_array(a.application_id, a.runtime_id, a.tenant_id,
     using(application_id,runtime_id,tenant_id,scope)
     join orchestration_schema_grants g on g.application_id=a.application_id
     and g.runtime_id=a.runtime_id and g.tenant_id=a.tenant_id and g.scope=a.scope and g.epoch=a.epoch"""
-CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3)}
+CASES = {"active": (1, True, 1), "revoked": (2, False, 1), "rotated": (3, True, 3),
+         "root-rotated": (2, True, 2)}
 FAULTS = {"posted": 87, "unposted": 86}
 MODES = ("direct", "resident", "restartable")
 INVOICE_MODE = "PARROT_INVOICE_MODE"
@@ -200,6 +201,9 @@ def participant(args, db, case, phase, bootstrap=None, link=None, mode="direct")
     marker = f"SCHEMA_PHASE {phase} {case}"
     check_result(result, marker)
     lines = result.stdout.splitlines()
+    transition = ["SCHEMA_ROOT transitioned 1 2"] if phase == "deploy" and case == "root-rotated" else []
+    if [line for line in lines if line.startswith("SCHEMA_ROOT ")] != transition:
+        raise RuntimeError("unexpected root transition")
     if [line for line in lines if line.startswith("SCHEMA_PHASE ")] != [marker]:
         raise RuntimeError("unexpected schema phase")
     approval = [line for line in lines if line.startswith(("SCHEMA_APPROVAL ", "SCHEMA_LEDGER "))]

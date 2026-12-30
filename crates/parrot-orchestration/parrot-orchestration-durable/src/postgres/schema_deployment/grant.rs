@@ -43,7 +43,39 @@ impl SchemaAuthorityGrant {
         serde_json::to_vec(&("parrot.schema-authority.v1", self)).map_err(json_error)
     }
 
-    fn check(&self, root: SchemaTrustRoot, signature: &[u8]) -> Result<(), DurableError> {
+    /// Bytes for the retiring root to sign, binding its consent to this exact
+    /// next decision and to the independently provisioned replacement key.
+    pub fn rotation_bytes(
+        &self,
+        current: SchemaTrustRoot,
+        next: SchemaTrustRoot,
+    ) -> Result<Vec<u8>, DurableError> {
+        self.signing_bytes()?;
+        positive(current.minimum_epoch)?;
+        positive(current.minimum_revision)?;
+        if current.public_key == next.public_key
+            || current.public_key == [0; 32]
+            || next.public_key == [0; 32]
+            || self.issuer == Some(current.public_key)
+            || self.issuer == Some(next.public_key)
+            || next.minimum_epoch != self.epoch
+            || self.epoch <= current.minimum_epoch
+            || next.minimum_revision < current.minimum_revision
+            || self.minimum_revision < next.minimum_revision
+        {
+            return Err(DurableError::Conflict);
+        }
+        serde_json::to_vec(&(
+            "parrot.schema-root-transition.v1",
+            current.public_key,
+            next.public_key,
+            next.minimum_revision,
+            self,
+        ))
+        .map_err(json_error)
+    }
+
+    fn check_signature(&self, root: SchemaTrustRoot, signature: &[u8]) -> Result<(), DurableError> {
         positive(root.minimum_epoch)?;
         positive(root.minimum_revision)?;
         if root.public_key == [0; 32] || self.issuer == Some(root.public_key) {
@@ -51,7 +83,11 @@ impl SchemaAuthorityGrant {
         }
         UnparsedPublicKey::new(&ED25519, root.public_key)
             .verify(&self.signing_bytes()?, signature)
-            .map_err(|_| DurableError::Conflict)?;
+            .map_err(|_| DurableError::Conflict)
+    }
+
+    fn check(&self, root: SchemaTrustRoot, signature: &[u8]) -> Result<(), DurableError> {
+        self.check_signature(root, signature)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| DurableError::Fenced)?
@@ -75,6 +111,33 @@ impl PostgresSchemaDeployments<'_> {
         grant: &SchemaAuthorityGrant,
         signature: &[u8],
     ) -> Result<(), DurableError> {
+        self.commit_grant(root, root, grant, signature).await
+    }
+
+    /// Change the signing root in one administrative CAS. The previous root
+    /// signs rotation_bytes and the new root signs the normal grant bytes.
+    /// Update reader pins independently once the new head is confirmed.
+    pub async fn rotate_root(
+        &self,
+        current: SchemaTrustRoot,
+        next: SchemaTrustRoot,
+        grant: &SchemaAuthorityGrant,
+        consent: &[u8],
+        signature: &[u8],
+    ) -> Result<(), DurableError> {
+        UnparsedPublicKey::new(&ED25519, current.public_key)
+            .verify(&grant.rotation_bytes(current, next)?, consent)
+            .map_err(|_| DurableError::Conflict)?;
+        self.commit_grant(current, next, grant, signature).await
+    }
+
+    async fn commit_grant(
+        &self,
+        previous_root: SchemaTrustRoot,
+        root: SchemaTrustRoot,
+        grant: &SchemaAuthorityGrant,
+        signature: &[u8],
+    ) -> Result<(), DurableError> {
         let n = self.db.namespace();
         if grant.application != n.application_id
             || grant.runtime != n.runtime_id
@@ -85,6 +148,21 @@ impl PostgresSchemaDeployments<'_> {
         }
         grant.check(root, signature)?;
         let mut tx = self.begin().await?;
+        let rotating = previous_root.public_key != root.public_key;
+        match self.read_grant(&mut tx).await? {
+            Some((previous, proof)) => {
+                // Expiry disallows execution, but does not remove the root pin.
+                previous.check_signature(previous_root, &proof)?;
+                if rotating
+                    && (previous.epoch < previous_root.minimum_epoch
+                        || previous.issuer == Some(root.public_key))
+                {
+                    return Err(DurableError::Fenced);
+                }
+            }
+            None if rotating => return Err(DurableError::Fenced),
+            None => {}
+        }
         self.change_authority(&mut tx, grant.epoch, grant.issuer)
             .await?;
         let result=sqlx::query("insert into orchestration_schema_grants as g
@@ -122,13 +200,24 @@ impl PostgresSchemaDeployments<'_> {
         root: SchemaTrustRoot,
         conn: &mut sqlx::PgConnection,
     ) -> Result<SchemaAuthorityGrant, DurableError> {
+        let (grant, signature) = self.read_grant(conn).await?.ok_or(DurableError::Fenced)?;
+        grant.check(root, &signature)?;
+        Ok(grant)
+    }
+
+    async fn read_grant(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Option<(SchemaAuthorityGrant, Vec<u8>)>, DurableError> {
         let n = self.db.namespace();
         let row=sqlx::query("select a.epoch,a.public_key,g.minimum_revision,g.valid_from_ms,g.valid_until_ms,g.signature
-            from orchestration_schema_authorities a join orchestration_schema_grants g
+            from orchestration_schema_grants g left join orchestration_schema_authorities a
             using(application_id,runtime_id,tenant_id,scope,epoch)
             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and scope=$4")
             .bind(&n.application_id).bind(&n.runtime_id).bind(&n.tenant_id).bind(self.scope)
-            .fetch_optional(conn).await.map_err(sql_error)?.ok_or(DurableError::Fenced)?;
+            .fetch_optional(conn).await.map_err(sql_error)?;
+        let Some(row) = row else { return Ok(None) };
+        let epoch: Option<i64> = row.try_get("epoch").map_err(sql_error)?;
         let issuer: Option<&[u8]> = row.try_get("public_key").map_err(sql_error)?;
         let read = |field: &str| db_u64(row.try_get(field).map_err(sql_error)?, field);
         let grant = SchemaAuthorityGrant {
@@ -136,7 +225,7 @@ impl PostgresSchemaDeployments<'_> {
             runtime: n.runtime_id.clone(),
             tenant: n.tenant_id.clone(),
             scope: self.scope.into(),
-            epoch: read("epoch")?,
+            epoch: db_u64(epoch.ok_or(DurableError::Fenced)?, "epoch")?,
             issuer: issuer
                 .map(|v| v.try_into().map_err(|_| DurableError::Conflict))
                 .transpose()?,
@@ -144,8 +233,7 @@ impl PostgresSchemaDeployments<'_> {
             valid_from_ms: read("valid_from_ms")?,
             valid_until_ms: read("valid_until_ms")?,
         };
-        grant.check(root, row.try_get("signature").map_err(sql_error)?)?;
-        Ok(grant)
+        Ok(Some((grant, row.try_get("signature").map_err(sql_error)?)))
     }
 
     /// Obtain a point-in-time release key for a publisher.
