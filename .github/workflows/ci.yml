@@ -1174,7 +1174,7 @@ jobs:
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-durable --features postgres --test runtime_atomic -- --nocapture
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-orchestration-agent-adapter --features postgres --test application_stack postgres:: -- --ignored --nocapture
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-decision-runtime --features postgres --test compiled_policy postgres:: -- --ignored --nocapture
-          python3 -B scripts/ci_cargo_test.py --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --features postgres-archive --test contract tests::archive:: -- --ignored --nocapture
+          python3 -B scripts/orchestration_scenarios.py decision-archive-postgres
           cargo clippy --locked --manifest-path integration/parrot-durable-service-orchestration/Cargo.toml --features postgres-archive --all-targets -- -D warnings
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-agent-providers --features remote,postgres --test remote_stream postgres:: -- --ignored --nocapture
           python3 -B scripts/ci_cargo_test.py --locked -p parrot-agent-providers --features postgres --test postgres_usage -- --ignored --nocapture

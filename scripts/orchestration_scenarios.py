@@ -171,6 +171,10 @@ SCENARIOS = {
 
 # The PostgreSQL job and the release rehearsal use the same exact test names.
 POSTGRES_SCENARIOS = {
+    "decision-archive-postgres": (
+        "durable-service",
+        "tests::archive::receipt_survives_lost_commit_ack_service_restart_and_later_pages",
+    ),
     "scheme-schema-postgres": (
         "scheme-rust",
         "schemas::deployment::signed::concurrent_publishers_choose_one_digest_and_one_authority",
@@ -224,7 +228,10 @@ def run(topic, *, staged_root=None, env=None):
     args = ["cargo", "test", lock_mode, "--manifest-path", manifest]
     if postgres:
         args.extend(["--features", "postgres-contracts"])
-    args.extend(["--all-targets", "--no-fail-fast", "--color", "never", "--", "--exact", *names])
+    args.extend(["--all-targets", "--no-fail-fast", "--color", "never", "--"])
+    if topic == "decision-archive-postgres":
+        args.append("--ignored")
+    args.extend(["--exact", *names])
     result = subprocess.run(args, cwd=root, env=env, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="", flush=True)
     result.check_returncode()

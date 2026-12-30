@@ -91,6 +91,7 @@ class OrchestrationArchiveTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--manifest-path') + 1],
                                  f'integration/parrot-{case}-orchestration/Cargo.toml')
                 self.assertEqual(args[args.index('--features') + 1], 'postgres-contracts')
+                self.assertEqual('--ignored' in args, topic == 'decision-archive-postgres')
                 self.assertEqual(args[args.index('--exact') + 1:], names)
 
     def test_database_rehearsal_requires_explicit_connection_before_packaging(self):
@@ -137,6 +138,8 @@ class OrchestrationArchiveTests(unittest.TestCase):
                 data = tomllib.loads(path.read_text())
                 text, required = orchestration.registry_manifest(path.read_text(), versions)
                 projected = tomllib.loads(text)
+                self.assertEqual(projected.get('test'), data.get('test'))
+                self.assertEqual(projected.get('features'), data.get('features'))
                 self.assertIn('parrot-orchestration-runtime', required)
                 for group in ('dependencies', 'dev-dependencies'):
                     for key, dep in data.get(group, {}).items():
@@ -145,6 +148,19 @@ class OrchestrationArchiveTests(unittest.TestCase):
                             dep.pop('path')
                             dep.setdefault('version', '=' + versions[dep.get('package', key)])
                         self.assertEqual(actual, dep)
+
+    def test_fixture_tests_cannot_escape_or_disable_the_harness(self):
+        text = (archives.ROOT / 'integration/parrot-durable-service-orchestration/Cargo.toml').read_text()
+        versions = archives.release_plan()
+        explicit = text + '\npath = "tests/archive_promotion.rs"\n'
+        orchestration.registry_manifest(explicit, versions)
+        for bad in (explicit.replace('tests/archive_promotion.rs', '../archive_promotion.rs'),
+                    explicit.replace('tests/archive_promotion.rs', 'tests/other.rs'),
+                    text.replace('required-features = ["postgres-archive"]', 'required-features = ["unknown"]'),
+                    text + '\nharness = false\n', text.replace('[[test]]', '[test]')):
+            self.assertNotEqual(text, bad)
+            with self.assertRaises(ValueError):
+                orchestration.registry_manifest(bad, versions)
 
     def test_unrecognized_sources_and_overrides_are_not_staged(self):
         base = '[workspace]\n[dependencies]\nparrot-test = { path = "../../crates/test" }\n'

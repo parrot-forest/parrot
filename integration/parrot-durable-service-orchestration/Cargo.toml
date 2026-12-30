@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [features]
+postgres-contracts = ["postgres-archive"]
 postgres-archive = ["dep:sqlx", "parrot-decision-runtime/postgres", "parrot-orchestration-durable/postgres-core"]
 
 [dependencies]

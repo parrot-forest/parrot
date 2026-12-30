@@ -31,9 +31,21 @@ CONTROLLER_TESTS = {
 def registry_manifest(text, versions):
     data = tomllib.loads(text)
     if data.get("workspace") != {} or data.keys() - {
-        "package", "workspace", "dependencies", "dev-dependencies", "bin", "features"
+        "package", "workspace", "dependencies", "dev-dependencies", "bin", "features", "test"
     }:
         raise ValueError("unexpected fixture manifest layout")
+    targets = data.get("test", [])
+    if not isinstance(targets, list):
+        raise ValueError("invalid fixture test targets")
+    for target in targets:
+        if not isinstance(target, dict) or set(target) - {"path"} != {"name", "required-features"}:
+            raise ValueError("unexpected fixture test layout")
+        name, features = target["name"], target["required-features"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name)
+                or ("path" in target and target["path"] != f"tests/{name}.rs")
+                or not isinstance(features, list) or not features
+                or not all(isinstance(f, str) and f in data.get("features", {}) for f in features)):
+            raise ValueError("unexpected fixture test path or feature")
     required = set()
     for section in ("dependencies", "dev-dependencies"):
         for alias, dep in data.get(section, {}).items():
